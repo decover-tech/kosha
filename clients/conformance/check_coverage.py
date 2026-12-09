@@ -49,6 +49,10 @@ EXCLUDED = {
     "KoshaService_GetExport": "exports (#347) are off unless KOSHA_EXPORTS is set; reachable through request()",
     "KoshaService_DeleteExport": "exports (#347) are off unless KOSHA_EXPORTS is set; reachable through request()",
     "KoshaService_DownloadExport": "exports (#347) are off unless KOSHA_EXPORTS is set; reachable through request()",
+    "KoshaService_PutSynonymSet": "tenant synonym sets (#947) are covered by server HTTP + Python client tests; reachable through request()",
+    "KoshaService_ListSynonymSets": "tenant synonym sets (#947) are covered by server HTTP + Python client tests; reachable through request()",
+    "KoshaService_GetSynonymSet": "tenant synonym sets (#947) are covered by server HTTP + Python client tests; reachable through request()",
+    "KoshaService_DeleteSynonymSet": "tenant synonym sets (#947) are covered by server HTTP + Python client tests; reachable through request()",
 }
 
 

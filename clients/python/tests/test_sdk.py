@@ -296,3 +296,24 @@ def test_whoami_embedding_models_and_namespace_details():
     assert k.list_namespaces() == ["a"]
     assert k.list_namespaces(details=True) == [{"name": "a", "documents": 3, "segments": 1, "manifest_version": 7}]
     assert [c[1] for c in t.calls[:2]] == ["v1/whoami", "v1/embedding-models"]
+
+
+def test_synonym_set_crud_methods():
+    k, t = client({
+        "dishes": {"name": "dishes", "rules": ["kottu roti, koththu"], "rule_count": 1, "revision": "sha256:abc", "updated_at_ms": 1},
+        "synonyms?limit=50&after=a&prefix=d": {"synonyms": [{"name": "dishes", "rule_count": 1}], "has_more": False},
+    })
+    put_res = k.put_synonym_set("dishes", ["kottu roti, koththu"])
+    assert put_res["name"] == "dishes"
+    get_res = k.get_synonym_set("dishes")
+    assert get_res["rule_count"] == 1
+    list_res = k.list_synonym_sets(limit=50, prefix="d", after="a")
+    assert list_res["has_more"] is False
+    k.delete_synonym_set("dishes")
+    assert [(m, p) for m, p, _ in t.calls] == [
+        ("PUT", "v1/synonyms/dishes"),
+        ("GET", "v1/synonyms/dishes"),
+        ("GET", "v1/synonyms?limit=50&after=a&prefix=d"),
+        ("DELETE", "v1/synonyms/dishes"),
+    ]
+    assert t.calls[0][2] == {"rules": ["kottu roti, koththu"]}

@@ -193,7 +193,9 @@ pub fn requirement(method: &str, path: &str) -> Requirement {
         };
         let ns = crate::path_decode(ns);
         let scope = match (method, action) {
-            ("POST", "search" | "msearch" | "read" | "exists" | "hint_cache_warm") => Read,
+            ("POST", "search" | "msearch" | "complete" | "read" | "exists" | "hint_cache_warm") => {
+                Read
+            }
             ("GET", "schema" | "branches" | "stats" | "metadata") => Read,
             ("POST", "documents" | "replace" | "update" | "flush" | "delete") => Write,
             ("POST", "schema" | "shards" | "metadata") => Admin,
@@ -219,6 +221,18 @@ pub fn requirement(method: &str, path: &str) -> Requirement {
         // Self-service billing (#349): putting a payment method on file
         // moves the tenant to a paid plan, so it takes the admin scope.
         ("POST", "/v1/billing/checkout" | "/v1/billing/portal") => scoped(Admin, Target::Tenant),
+        // Tenant-scoped synonym sets (#947).
+        ("GET", "/v1/synonyms") => scoped(Read, Target::Tenant),
+        ("GET", p)
+            if p.starts_with("/v1/synonyms/") && !p["/v1/synonyms/".len()..].contains('/') =>
+        {
+            scoped(Read, Target::Tenant)
+        }
+        ("PUT" | "DELETE", p)
+            if p.starts_with("/v1/synonyms/") && !p["/v1/synonyms/".len()..].contains('/') =>
+        {
+            scoped(Admin, Target::Tenant)
+        }
         // Stripe's deliveries carry a signature, not a key; `dispatch`
         // answers them before authentication.
         ("POST", "/v1/billing/webhooks/stripe") => Requirement::Open,
@@ -440,6 +454,7 @@ mod tests {
         ("POST", "/exists", Scope::Read),
         ("GET", "/search?ns=docs&q=x", Scope::Read),
         ("POST", "/v1/namespaces/docs/msearch", Scope::Read),
+        ("POST", "/v1/namespaces/docs/complete", Scope::Read),
         ("POST", "/v1/namespaces/docs/documents", Scope::Write),
         ("POST", "/v1/namespaces/docs/replace", Scope::Write),
         ("POST", "/v1/namespaces/docs/update", Scope::Write),
@@ -471,6 +486,10 @@ mod tests {
             Scope::Read,
         ),
         ("DELETE", "/v1/namespaces/docs/exports/exp-1", Scope::Read),
+        ("GET", "/v1/synonyms", Scope::Read),
+        ("GET", "/v1/synonyms/dishes", Scope::Read),
+        ("PUT", "/v1/synonyms/dishes", Scope::Admin),
+        ("DELETE", "/v1/synonyms/dishes", Scope::Admin),
     ];
 
     /// The routes of `ROUTES` that answer for the whole tenant and refuse a
@@ -480,6 +499,10 @@ mod tests {
         ("GET", "/v1/billing"),
         ("POST", "/v1/billing/checkout"),
         ("POST", "/v1/billing/portal"),
+        ("GET", "/v1/synonyms"),
+        ("GET", "/v1/synonyms/dishes"),
+        ("PUT", "/v1/synonyms/dishes"),
+        ("DELETE", "/v1/synonyms/dishes"),
     ];
 
     /// The routes of `ROUTES` that answer for the whole tenant but narrow
@@ -641,6 +664,11 @@ mod tests {
                 ("DELETE", "/v1/namespaces/docs/exports/exp-1"),
             ],
             source: Some((include_str!("exports.rs"), "\npub(crate) fn route(")),
+        },
+        Delegate {
+            call: "synonyms::route(request_line, body, tenant, state)",
+            routes: crate::synonyms::ROUTES,
+            source: Some((include_str!("synonyms.rs"), "\npub(crate) fn route(")),
         },
         Delegate {
             call: "namespace_deletion::route_admin(request_line, body, state)",

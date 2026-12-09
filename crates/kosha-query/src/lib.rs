@@ -18,10 +18,11 @@ use kosha_core::prefix::MatchBoolPrefixQuery;
 use kosha_core::tenancy::{tenant_of_namespace, TenantCacheStats, TenantLedger, TenantShares};
 use kosha_core::{
     segment_may_contain_terms, AggBucket, AggBucketResult, AggCompositeBucket, AggCompositeResult,
-    Aggregation, AggregationResults, Bm25Params, Bm25StatsScope, DocSet, DocumentId, FieldType,
-    FilterClause, FilterStore, HighlightConfig, KoshaError, Manifest, ManifestEntry, MetricKind,
-    NamespaceId, RankDetails, RrfParams, ScoredDocument, SearchQuery, SearchResult, SortSpec,
-    TermBloomMode, TotalHitsRelation,
+    Aggregation, AggregationResults, AnalysisConfig, Bm25Params, Bm25StatsScope, DocSet,
+    DocumentId, FieldType, FilterClause, FilterStore, HighlightConfig, KoshaError, Manifest,
+    ManifestEntry, MetricKind, NamespaceId, RankDetails, ResolvedSynonyms, RrfParams,
+    ScoredDocument, SearchQuery, SearchResult, SortSpec, SynonymAlt, SynonymSlot, TermBloomMode,
+    TotalHitsRelation, MAX_SYNONYM_EXPANSIONS_PER_TOKEN,
 };
 use kosha_core::{AnalyzerSpec, FieldBoost, Footer, SegmentAnalysis};
 use kosha_segment::namespace_centroids::{Snapshot as NamespaceCentroidSnapshot, FILE_NAME};
@@ -1603,8 +1604,20 @@ pub fn namespace_stats_terms<'a>(
     query: &SearchQuery,
     analyses: impl IntoIterator<Item = Option<&'a SegmentAnalysis>>,
 ) -> Option<Vec<String>> {
-    (uses_namespace_stats(query) && query.fuzzy.is_none())
-        .then(|| QueryAnalysis::new(query).union_terms(analyses))
+    namespace_stats_terms_with_analysis(query, analyses, None, &ResolvedSynonyms::new())
+}
+
+/// Like [`namespace_stats_terms`], additionally accounting for namespace
+/// `search_analyzer` overrides and query-time tenant synonym sets (#947).
+pub fn namespace_stats_terms_with_analysis<'a>(
+    query: &SearchQuery,
+    analyses: impl IntoIterator<Item = Option<&'a SegmentAnalysis>>,
+    analysis_config: Option<&AnalysisConfig>,
+    synonyms: &ResolvedSynonyms,
+) -> Option<Vec<String>> {
+    (uses_namespace_stats(query) && query.fuzzy.is_none()).then(|| {
+        QueryAnalysis::new_with_analysis(query, analysis_config, synonyms).union_terms(analyses)
+    })
 }
 
 /// Like [`namespace_stats_terms`], but takes `(analysis, has_field_index)` per
@@ -1614,8 +1627,26 @@ pub fn namespace_stats_terms_for_segments<'a>(
     query: &SearchQuery,
     segments: impl IntoIterator<Item = (Option<&'a SegmentAnalysis>, bool)>,
 ) -> Option<Vec<String>> {
-    (uses_namespace_stats(query) && query.fuzzy.is_none())
-        .then(|| QueryAnalysis::new(query).union_terms_for_segments(segments))
+    namespace_stats_terms_for_segments_with_analysis(
+        query,
+        segments,
+        None,
+        &ResolvedSynonyms::new(),
+    )
+}
+
+/// Like [`namespace_stats_terms_for_segments`], additionally accounting for
+/// namespace `search_analyzer` overrides and query-time tenant synonym sets (#947).
+pub fn namespace_stats_terms_for_segments_with_analysis<'a>(
+    query: &SearchQuery,
+    segments: impl IntoIterator<Item = (Option<&'a SegmentAnalysis>, bool)>,
+    analysis_config: Option<&AnalysisConfig>,
+    synonyms: &ResolvedSynonyms,
+) -> Option<Vec<String>> {
+    (uses_namespace_stats(query) && query.fuzzy.is_none()).then(|| {
+        QueryAnalysis::new_with_analysis(query, analysis_config, synonyms)
+            .union_terms_for_segments(segments)
+    })
 }
 
 /// Whether a lexical query that prunes segments by time/column range skips
@@ -1649,56 +1680,104 @@ pub fn uses_namespace_stats(query: &SearchQuery) -> bool {
 /// The request's lexical text read by one analysis chain.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnalyzedQuery {
-    /// `query_text`'s terms.
+    /// `query_text`'s terms (every constituent term across `slots`; identical
+    /// to `analyzer.analyze(text)` when no synonyms are expanded).
     pub terms: Vec<String>,
     /// `query_text`'s terms with their positions: the query "slots" a
     /// multi-field AND query (#249) needs matched in some field.
     pub positioned: Vec<(String, u32)>,
+    /// `query_text`'s query-time synonym slots (#947).
+    pub slots: Vec<SynonymSlot>,
+    /// True when `slots` contains multi-alternative or multi-word synonym
+    /// expansion (requiring blended-IDF slot scoring instead of plain per-term
+    /// WAND/BM25).
+    pub has_query_synonyms: bool,
     /// `match_phrase.phrase`'s terms and their positions (relative; a
     /// `stop` filter leaves gaps, matched against the same gaps in the
     /// index).
     pub phrase: Option<Vec<(String, u32)>>,
+    /// `match_phrase.phrase`'s query-time synonym slots (#947).
+    pub phrase_slots: Option<Vec<SynonymSlot>>,
+    /// True when `phrase_slots` contains synonym expansion.
+    pub has_phrase_synonyms: bool,
+    /// Single-token synonym expansions for the final prefix token of
+    /// `match_phrase` when `last_as_prefix` is true (#947 + #945).
+    pub phrase_prefix_synonym_terms: Vec<String>,
     /// `fuzzy.value`'s tokens (#201), each expanded on its own.
     pub fuzzy: Vec<String>,
+    /// Per-token synonym expansions for `fuzzy.value` (#947), parallel to
+    /// `fuzzy` when synonyms are active, else empty.
+    pub fuzzy_synonyms: Vec<Vec<(String, u8)>>,
     /// `match_bool_prefix.query`'s tokens and positions (#945): leading
     /// tokens score as exact BM25 terms, the last token expands as a prefix.
     pub prefix_positioned: Vec<(String, u32)>,
+    /// Leading exact slots of `match_bool_prefix.query` after synonym
+    /// expansion (#947).
+    pub prefix_leading_slots: Vec<SynonymSlot>,
+    /// Final prefix token of `match_bool_prefix.query`, if non-empty.
+    pub prefix_last_token: Option<(String, u32)>,
+    /// Single-token synonym expansions whose synonym key starts with the final
+    /// token of `match_bool_prefix.query` (#947 + #945).
+    pub prefix_synonym_terms: Vec<String>,
+    /// True when `match_bool_prefix` carries any synonym expansion.
+    pub has_prefix_synonyms: bool,
 }
 
 impl AnalyzedQuery {
-    /// Leading exact tokens of `match_bool_prefix` (everything before the last
-    /// token, which expands as a prefix).
+    /// Leading exact terms of `match_bool_prefix` (all constituent terms of
+    /// leading slots, before the final prefix token).
     pub fn prefix_leading_terms(&self) -> impl Iterator<Item = &str> {
-        let end = self.prefix_positioned.len().saturating_sub(1);
-        self.prefix_positioned[..end]
+        self.prefix_leading_slots
             .iter()
-            .map(|(t, _)| t.as_str())
+            .flat_map(SynonymSlot::constituent_terms)
     }
 
-    /// Leading exact tokens of `match_phrase` when `last_as_prefix` is true.
+    /// Leading exact terms of `match_phrase` when `last_as_prefix` is true.
     pub fn phrase_leading_terms(&self) -> Vec<String> {
-        match &self.phrase {
-            Some(phrase) if phrase.len() > 1 => phrase[..phrase.len() - 1]
+        match &self.phrase_slots {
+            Some(slots) if slots.len() > 1 => slots[..slots.len() - 1]
                 .iter()
-                .map(|(t, _)| t.clone())
+                .flat_map(SynonymSlot::constituent_terms)
+                .map(str::to_string)
                 .collect(),
             _ => Vec::new(),
         }
     }
 
+    /// Constituent terms of `match_phrase` (excluding the final prefix slot
+    /// when `last_as_prefix` is true, plus any `phrase_prefix_synonym_terms`).
+    pub fn phrase_constituent_terms(&self, last_as_prefix: bool) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(ref slots) = self.phrase_slots {
+            let end = if last_as_prefix {
+                slots.len().saturating_sub(1)
+            } else {
+                slots.len()
+            };
+            for slot in &slots[..end] {
+                out.extend(slot.constituent_terms().map(str::to_string));
+            }
+            if last_as_prefix {
+                out.extend(self.phrase_prefix_synonym_terms.iter().cloned());
+            }
+        }
+        out
+    }
+
     /// The terms the lexical leg scores with: the phrase's when there is
     /// one (as before #220), else `query_text`'s.
     pub fn scoring_terms(&self) -> Vec<String> {
-        match &self.phrase {
-            Some(phrase) => phrase.iter().map(|(t, _)| t.clone()).collect(),
-            None => self.terms.clone(),
+        if self.phrase_slots.is_some() {
+            self.phrase_constituent_terms(false)
+        } else {
+            self.terms.clone()
         }
     }
 
     fn is_empty(&self) -> bool {
-        match &self.phrase {
-            Some(phrase) => phrase.is_empty(),
-            None => self.terms.is_empty(),
+        match &self.phrase_slots {
+            Some(slots) => slots.is_empty(),
+            None => self.slots.is_empty(),
         }
     }
 }
@@ -1706,15 +1785,44 @@ impl AnalyzedQuery {
 /// Pre-hashed bloom probes ([`kosha_core::bloom_key_hashes`]).
 type BloomProbes = Vec<(u64, u64)>;
 
+/// Whether `slot` may match `bloom`: at least one alternative must have all of
+/// its constituent terms pass the bloom filter (#947).
+fn slot_may_match_bloom(slot: &SynonymSlot, bloom: Option<&kosha_core::BloomFilter>) -> bool {
+    let Some(bloom) = bloom else {
+        return true;
+    };
+    slot.alternatives
+        .iter()
+        .any(|alt| alt.as_slice().iter().all(|t| bloom.may_contain(t)))
+}
+
+/// Whether `slots` may match `bloom` under `mode` (`And` = every slot,
+/// `Or` = any slot). An empty slot list never prunes.
+fn slots_may_match_bloom(
+    slots: &[SynonymSlot],
+    mode: TermBloomMode,
+    bloom: Option<&kosha_core::BloomFilter>,
+) -> bool {
+    if slots.is_empty() {
+        return true;
+    }
+    match mode {
+        TermBloomMode::And => slots.iter().all(|s| slot_may_match_bloom(s, bloom)),
+        TermBloomMode::Or => slots.iter().any(|s| slot_may_match_bloom(s, bloom)),
+    }
+}
+
 /// A request's lexical text, analyzed lazily once per distinct chain and
 /// shared by every segment of the request (#220, #221).
 ///
 /// A query only matches the terms a segment's analyzer wrote, so it is
 /// analyzed **per segment** with the chains in that segment's footer
-/// (`Footer::analysis`; absent = the legacy `standard@1` chain). A
-/// segment whose fields used more than one chain gets one reading per
-/// chain, and a document matches if it matches any one reading in full
-/// (scored with the best) — see [`Searcher::score_segment`].
+/// (`Footer::analysis`; absent = the legacy `standard@1` chain), layered with
+/// any query-time `search_analyzer` / `synonym:<set>` overrides from the
+/// namespace's current schema (#947). A segment whose fields used more than
+/// one chain gets one reading per chain, and a document matches if it matches
+/// any one reading in full (scored with the best) — see
+/// [`Searcher::score_segment`].
 pub struct QueryAnalysis {
     text: String,
     phrase: Option<String>,
@@ -1736,6 +1844,16 @@ pub struct QueryAnalysis {
     match_bool_prefix: Option<MatchBoolPrefixQuery>,
     /// Parsed `match_bool_prefix` field boosts, `None` = combined index.
     prefix_fields: Option<Vec<FieldBoost>>,
+    /// Optional namespace-level resolved analysis config (carries query-time
+    /// `search_analyzer` / `default_search_analyzer` / `synonym:<set>` specs,
+    /// #947).
+    analysis_config: Option<AnalysisConfig>,
+    /// Tenant synonym sets resolved for this query (#947).
+    synonyms: ResolvedSynonyms,
+    /// True when `analysis_config` references at least one non-empty set in
+    /// `synonyms` (or a composite child does). Gates off single-term WAND /
+    /// MaxScore fast paths that assume unblended 1-term BM25 scoring.
+    has_active_synonyms: bool,
     /// Fuzzy-bloom probes per token: the hashes of its deletion
     /// neighbourhood, computed once and shared by every segment.
     fuzzy_probes: Mutex<HashMap<String, Arc<BloomProbes>>>,
@@ -1752,6 +1870,17 @@ pub struct QueryAnalysis {
 
 impl QueryAnalysis {
     pub fn new(query: &SearchQuery) -> Self {
+        Self::new_with_analysis(query, None, &ResolvedSynonyms::new())
+    }
+
+    /// Build a [`QueryAnalysis`] layered with optional namespace query-time
+    /// analyzer overrides (`search_analyzer` / `default_search_analyzer`) and
+    /// resolved tenant synonym sets (#947).
+    pub fn new_with_analysis(
+        query: &SearchQuery,
+        analysis_config: Option<&AnalysisConfig>,
+        synonyms: &ResolvedSynonyms,
+    ) -> Self {
         let text = query.query_text.clone();
         let phrase = query.match_phrase.as_ref().map(|mp| mp.phrase.clone());
         let phrase_last_as_prefix = query
@@ -1763,12 +1892,15 @@ impl QueryAnalysis {
         let prefix_fields = match_bool_prefix
             .as_ref()
             .and_then(|mbp| mbp.field_boosts());
+        let empty_syns = ResolvedSynonyms::new();
         let legacy = Arc::new(Self::analyze(
             &Analyzer::new(&AnalyzerSpec::legacy()),
             &text,
             phrase.as_deref(),
-            fuzzy.as_ref().map(|fuzzy| fuzzy.value.as_str()),
+            phrase_last_as_prefix,
+            fuzzy.as_ref(),
             match_bool_prefix.as_ref().map(|mbp| mbp.query.as_str()),
+            &empty_syns,
         ));
         let composite: Vec<(QueryAnalysis, Vec<FieldBoost>)> = query
             .composite_rank()
@@ -1788,7 +1920,7 @@ impl QueryAnalysis {
                         child.match_bool_prefix = None;
                         child.wildcard = None;
                         (
-                            QueryAnalysis::new(&child),
+                            QueryAnalysis::new_with_analysis(&child, analysis_config, synonyms),
                             vec![FieldBoost {
                                 field,
                                 boost: weight,
@@ -1798,8 +1930,36 @@ impl QueryAnalysis {
                     .collect()
             })
             .unwrap_or_default();
+
+        let spec_uses_active_synonyms = |spec: &AnalyzerSpec| -> bool {
+            spec.referenced_synonym_sets()
+                .into_iter()
+                .any(|set| synonyms.get(set).is_some_and(|s| s.rule_count > 0))
+        };
+        let self_has_active_synonyms = !synonyms.is_empty()
+            && analysis_config.is_some_and(|cfg| {
+                cfg.search_default
+                    .as_ref()
+                    .is_some_and(&spec_uses_active_synonyms)
+                    || cfg.search_fields.values().any(&spec_uses_active_synonyms)
+            });
+        let has_active_synonyms = self_has_active_synonyms
+            || composite
+                .iter()
+                .any(|(child, _)| child.has_active_synonyms());
+
+        let search_default_has_text = analysis_config
+            .and_then(|cfg| cfg.search_default.as_ref())
+            .is_some_and(|sd| {
+                !Analyzer::new(&sd.for_query())
+                    .analyze_query_slots(&text, synonyms)
+                    .is_empty()
+            });
+
         Self {
-            has_text: !legacy.terms.is_empty() || query.composite_rank().is_some(),
+            has_text: !legacy.terms.is_empty()
+                || search_default_has_text
+                || query.composite_rank().is_some(),
             composite,
             text,
             phrase,
@@ -1812,10 +1972,19 @@ impl QueryAnalysis {
             fuzzy,
             match_bool_prefix,
             prefix_fields,
+            analysis_config: analysis_config.cloned(),
+            synonyms: synonyms.clone(),
+            has_active_synonyms,
             fuzzy_probes: Mutex::new(HashMap::new()),
             legacy,
             by_chain: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// True when this query's schema attaches at least one non-empty synonym
+    /// set (#947).
+    pub fn has_active_synonyms(&self) -> bool {
+        self.has_active_synonyms
     }
 
     /// The request's `fuzzy` clause, if any.
@@ -1838,16 +2007,94 @@ impl QueryAnalysis {
         self.prefix_fields.as_deref()
     }
 
+    /// Effective query-time chains for a combined `_all` reading on a segment
+    /// with footer `analysis`, incorporating any namespace `search_analyzer` /
+    /// `synonym:<set>` overrides (#947).
+    fn effective_segment_chains(&self, analysis: Option<&SegmentAnalysis>) -> Vec<AnalyzerSpec> {
+        let Some(ref config) = self.analysis_config else {
+            return kosha_core::analysis::segment_query_chains(analysis);
+        };
+        if !config.has_search_overrides() {
+            return kosha_core::analysis::segment_query_chains(analysis);
+        }
+        let mut out = Vec::new();
+        let mut push_unique = |spec: AnalyzerSpec| {
+            let q = spec.for_query();
+            if !out.contains(&q) {
+                out.push(q);
+            }
+        };
+        match analysis {
+            None => {
+                if let Some(ref sd) = config.search_default {
+                    push_unique(sd.clone());
+                } else {
+                    push_unique(AnalyzerSpec::legacy());
+                }
+                for sf in config.search_fields.values() {
+                    push_unique(sf.clone());
+                }
+            }
+            Some(sa) => {
+                if sa.default_used || sa.fields.is_empty() {
+                    let base = config.search_default.as_ref().unwrap_or(&sa.default);
+                    push_unique(base.clone());
+                }
+                for (fname, fspec) in &sa.fields {
+                    let eff = config.search_fields.get(fname).unwrap_or(fspec);
+                    push_unique(eff.clone());
+                }
+                for (fname, sspec) in &config.search_fields {
+                    if !sa.fields.contains_key(fname) {
+                        push_unique(sspec.clone());
+                    }
+                }
+            }
+        }
+        if out.is_empty() {
+            out.push(AnalyzerSpec::legacy());
+        }
+        out
+    }
+
+    /// Effective query-time chain for `field` on a segment with footer
+    /// `analysis`, incorporating namespace `search_analyzer` / `synonym:<set>`
+    /// overrides (#947).
+    fn effective_field_chain(
+        &self,
+        analysis: Option<&SegmentAnalysis>,
+        field: &str,
+    ) -> AnalyzerSpec {
+        if let Some(ref config) = self.analysis_config {
+            if field == kosha_core::fields::ALL_FIELD {
+                if let Some(ref sd) = config.search_default {
+                    return sd.clone();
+                }
+            } else if let Some(sf) = config.search_fields.get(field) {
+                return sf.clone();
+            } else if let Some(ref sd) = config.search_default {
+                let has_custom_index_chain = analysis
+                    .is_some_and(|sa| sa.fields.contains_key(field))
+                    || config.fields.contains_key(field);
+                if !has_custom_index_chain {
+                    return sd.clone();
+                }
+            }
+        }
+        segment_field_chain(analysis, field)
+    }
+
     /// Readings of `match_bool_prefix.query` on a segment without per-field
     /// indexes or on the combined index.
     pub fn prefix_readings(&self, analysis: Option<&SegmentAnalysis>) -> Vec<Arc<AnalyzedQuery>> {
         let mut readings: Vec<Arc<AnalyzedQuery>> = Vec::new();
-        for chain in kosha_core::analysis::segment_query_chains(analysis) {
+        for chain in self.effective_segment_chains(analysis) {
             let reading = self.for_chain(&chain);
-            if !readings
-                .iter()
-                .any(|r| r.prefix_positioned == reading.prefix_positioned)
-            {
+            if !readings.iter().any(|r| {
+                r.prefix_positioned == reading.prefix_positioned
+                    && r.prefix_leading_slots == reading.prefix_leading_slots
+                    && r.prefix_synonym_terms == reading.prefix_synonym_terms
+            }) {
                 readings.push(reading);
             }
         }
@@ -1856,7 +2103,7 @@ impl QueryAnalysis {
 
     /// Whether a segment with `footer` may match a `match_bool_prefix` query
     /// (#945). Checks field existence (when restricted) and — under AND —
-    /// tests ONLY the leading exact tokens against `term_bloom`, never the
+    /// tests ONLY the leading exact slots against `term_bloom`, never the
     /// final prefix token.
     fn prefix_segment_may_match(&self, mode: TermBloomMode, footer: &Footer) -> bool {
         if self.match_bool_prefix.is_none() {
@@ -1876,22 +2123,23 @@ impl QueryAnalysis {
                     .iter()
                     .map(|f| self.for_field(footer.analysis.as_ref(), &f.field))
                     .collect();
-                let leading: Vec<Vec<String>> = readings
-                    .iter()
-                    .map(|r| r.prefix_leading_terms().map(str::to_string).collect())
-                    .collect();
-                if leading.iter().all(|l| l.is_empty()) {
+                if readings.iter().all(|r| r.prefix_leading_slots.is_empty()) {
                     return true;
                 }
-                let same = leading.windows(2).all(|w| w[0] == w[1]);
+                let same = readings
+                    .windows(2)
+                    .all(|w| w[0].prefix_leading_slots == w[1].prefix_leading_slots);
                 if same {
-                    return segment_may_contain_terms(
-                        &leading[0],
+                    return slots_may_match_bloom(
+                        &readings[0].prefix_leading_slots,
                         TermBloomMode::And,
                         footer.term_bloom.as_ref(),
                     );
                 }
-                let mut union: Vec<String> = leading.into_iter().flatten().collect();
+                let mut union: Vec<String> = readings
+                    .iter()
+                    .flat_map(|r| r.prefix_leading_terms().map(str::to_string))
+                    .collect();
                 union.sort();
                 union.dedup();
                 return segment_may_contain_terms(
@@ -1908,14 +2156,11 @@ impl QueryAnalysis {
         self.prefix_readings(footer.analysis.as_ref())
             .iter()
             .any(|reading| {
-                let leading: Vec<String> =
-                    reading.prefix_leading_terms().map(str::to_string).collect();
-                leading.is_empty()
-                    || segment_may_contain_terms(
-                        &leading,
-                        TermBloomMode::And,
-                        footer.term_bloom.as_ref(),
-                    )
+                slots_may_match_bloom(
+                    &reading.prefix_leading_slots,
+                    TermBloomMode::And,
+                    footer.term_bloom.as_ref(),
+                )
             })
     }
 
@@ -1938,9 +2183,12 @@ impl QueryAnalysis {
             return vec![self.for_field(analysis, field)];
         }
         let mut readings: Vec<Arc<AnalyzedQuery>> = Vec::new();
-        for chain in kosha_core::analysis::segment_query_chains(analysis) {
+        for chain in self.effective_segment_chains(analysis) {
             let reading = self.for_chain(&chain);
-            if !readings.iter().any(|r| r.fuzzy == reading.fuzzy) {
+            if !readings
+                .iter()
+                .any(|r| r.fuzzy == reading.fuzzy && r.fuzzy_synonyms == reading.fuzzy_synonyms)
+            {
                 readings.push(reading);
             }
         }
@@ -1951,8 +2199,9 @@ impl QueryAnalysis {
     /// blooms (#201): some reading's tokens must each (AND) or one of them
     /// (OR) possibly be there. An exact token is tested against the term
     /// bloom, a one-edit token's deletion neighbourhood against the fuzzy
-    /// bloom (see [`kosha_core::fuzzy`]). A two-edit token, or a segment
-    /// without the bloom it needs, can't be ruled out.
+    /// bloom (see [`kosha_core::fuzzy`]), and any synonym expansion against
+    /// the term bloom (#947). A two-edit token, or a segment without the
+    /// bloom it needs, can't be ruled out.
     fn fuzzy_segment_may_match(&self, mode: TermBloomMode, footer: &Footer) -> bool {
         let Some(ref fuzzy) = self.fuzzy else {
             return true;
@@ -1962,8 +2211,8 @@ impl QueryAnalysis {
                 return false; // the segment has no such field: no hits
             }
         }
-        let token_may_match = |token: &String| -> bool {
-            match fuzzy.params_for(token).max_edits {
+        let token_may_match = |token: &String, syn_exps: Option<&[(String, u8)]>| -> bool {
+            let direct_ok = match fuzzy.params_for(token).max_edits {
                 0 => footer
                     .term_bloom
                     .as_ref()
@@ -1989,15 +2238,30 @@ impl QueryAnalysis {
                     probes.iter().any(|&h| bloom.may_contain_hashed(h))
                 }
                 _ => true,
+            };
+            if direct_ok {
+                return true;
             }
+            syn_exps.is_some_and(|exps| {
+                exps.iter().any(|(term, _)| {
+                    footer
+                        .term_bloom
+                        .as_ref()
+                        .is_none_or(|bloom| bloom.may_contain(term))
+                })
+            })
         };
         self.fuzzy_readings(footer.analysis.as_ref(), footer.field_index.is_some())
             .iter()
             .any(|reading| {
                 !reading.fuzzy.is_empty()
                     && match mode {
-                        TermBloomMode::And => reading.fuzzy.iter().all(token_may_match),
-                        TermBloomMode::Or => reading.fuzzy.iter().any(token_may_match),
+                        TermBloomMode::And => reading.fuzzy.iter().enumerate().all(|(i, tok)| {
+                            token_may_match(tok, reading.fuzzy_synonyms.get(i).map(Vec::as_slice))
+                        }),
+                        TermBloomMode::Or => reading.fuzzy.iter().enumerate().any(|(i, tok)| {
+                            token_may_match(tok, reading.fuzzy_synonyms.get(i).map(Vec::as_slice))
+                        }),
                     }
             })
     }
@@ -2024,9 +2288,10 @@ impl QueryAnalysis {
     }
 
     /// The query as a segment with `analysis` indexed `field` (`_all`:
-    /// the segment's default chain).
+    /// the segment's default chain), layered with any namespace
+    /// `search_analyzer` / `synonym:<set>` override (#947).
     pub fn for_field(&self, analysis: Option<&SegmentAnalysis>, field: &str) -> Arc<AnalyzedQuery> {
-        self.for_chain(&segment_field_chain(analysis, field))
+        self.for_chain(&self.effective_field_chain(analysis, field))
     }
 
     /// The inverted-index keys a field query reads in a segment with
@@ -2054,17 +2319,8 @@ impl QueryAnalysis {
         if let Some(ref fields) = self.phrase_fields {
             for field in fields {
                 let reading = self.for_field(analysis, field);
-                if let Some(ref phrase) = reading.phrase {
-                    let end = if self.phrase_last_as_prefix {
-                        phrase.len().saturating_sub(1)
-                    } else {
-                        phrase.len()
-                    };
-                    keys.extend(
-                        phrase[..end]
-                            .iter()
-                            .map(|(term, _)| field_term_key(field, term)),
-                    );
+                for term in reading.phrase_constituent_terms(self.phrase_last_as_prefix) {
+                    keys.push(field_term_key(field, &term));
                 }
                 keys.push(field_norms_key(field));
             }
@@ -2074,10 +2330,17 @@ impl QueryAnalysis {
                 let reading = self.for_field(analysis, &boost.field);
                 if boost.is_all() {
                     keys.extend(reading.prefix_leading_terms().map(str::to_string));
+                    keys.extend(reading.prefix_synonym_terms.iter().cloned());
                 } else {
                     keys.extend(
                         reading
                             .prefix_leading_terms()
+                            .map(|term| field_term_key(&boost.field, term)),
+                    );
+                    keys.extend(
+                        reading
+                            .prefix_synonym_terms
+                            .iter()
                             .map(|term| field_term_key(&boost.field, term)),
                     );
                     keys.push(field_norms_key(&boost.field));
@@ -2107,19 +2370,137 @@ impl QueryAnalysis {
         analyzer: &Analyzer,
         text: &str,
         phrase: Option<&str>,
-        fuzzy: Option<&str>,
+        phrase_last_as_prefix: bool,
+        fuzzy: Option<&FuzzyQuery>,
         match_bool_prefix: Option<&str>,
+        synonyms: &ResolvedSynonyms,
     ) -> AnalyzedQuery {
+        let slots = analyzer.analyze_query_slots(text, synonyms);
+        let has_query_synonyms = slots.iter().any(|s| s.has_expansion() || s.span_len > 1);
+        let (terms, positioned) = if !has_query_synonyms {
+            let mut terms = Vec::with_capacity(slots.len());
+            let mut positioned = Vec::with_capacity(slots.len());
+            for slot in &slots {
+                if let Some(SynonymAlt::Single(t)) = slot.alternatives.first() {
+                    terms.push(t.clone());
+                    positioned.push((t.clone(), slot.position));
+                }
+            }
+            (terms, positioned)
+        } else {
+            let mut terms = Vec::new();
+            let mut seen = HashSet::new();
+            let mut positioned = Vec::new();
+            for slot in &slots {
+                for term in slot.constituent_terms() {
+                    if seen.insert(term.to_string()) {
+                        terms.push(term.to_string());
+                    }
+                    positioned.push((term.to_string(), slot.position));
+                }
+            }
+            (terms, positioned)
+        };
+
+        let (phrase_slots, phrase_out, has_phrase_synonyms, phrase_prefix_synonym_terms) =
+            match phrase {
+                None => (None, None, false, Vec::new()),
+                Some(phrase_text) if phrase_last_as_prefix => {
+                    let (mut leading_slots, last_tok, prefix_syns) = analyzer
+                        .analyze_prefix_query_with_synonyms(
+                            phrase_text,
+                            synonyms,
+                            MAX_SYNONYM_EXPANSIONS_PER_TOKEN,
+                        );
+                    if let Some((last_term, last_pos)) = last_tok {
+                        leading_slots.push(SynonymSlot::single(last_term, last_pos));
+                    }
+                    let has_ps = !prefix_syns.is_empty()
+                        || leading_slots
+                            .iter()
+                            .any(|s| s.has_expansion() || s.span_len > 1);
+                    let flat: Vec<(String, u32)> = leading_slots
+                        .iter()
+                        .flat_map(|s| {
+                            s.constituent_terms()
+                                .map(move |t| (t.to_string(), s.position))
+                        })
+                        .collect();
+                    (Some(leading_slots), Some(flat), has_ps, prefix_syns)
+                }
+                Some(phrase_text) => {
+                    let pslots = analyzer.analyze_query_slots(phrase_text, synonyms);
+                    let has_ps = pslots.iter().any(|s| s.has_expansion() || s.span_len > 1);
+                    let flat: Vec<(String, u32)> = pslots
+                        .iter()
+                        .flat_map(|s| {
+                            s.constituent_terms()
+                                .map(move |t| (t.to_string(), s.position))
+                        })
+                        .collect();
+                    (Some(pslots), Some(flat), has_ps, Vec::new())
+                }
+            };
+
+        let (fuzzy_tokens, fuzzy_synonyms) = match fuzzy {
+            None => (Vec::new(), Vec::new()),
+            Some(fq) => analyzer.analyze_fuzzy_query_with_synonyms(
+                &fq.value,
+                synonyms,
+                |tok| {
+                    let p = fq.params_for(tok);
+                    (p.max_edits, p.transpositions, p.prefix_length)
+                },
+                MAX_SYNONYM_EXPANSIONS_PER_TOKEN,
+            ),
+        };
+
+        let (
+            prefix_leading_slots,
+            prefix_last_token,
+            prefix_synonym_terms,
+            prefix_positioned,
+            has_prefix_synonyms,
+        ) = match match_bool_prefix {
+            None => (Vec::new(), None, Vec::new(), Vec::new(), false),
+            Some(value) => {
+                let (leading, last, syn_terms) = analyzer.analyze_prefix_query_with_synonyms(
+                    value,
+                    synonyms,
+                    MAX_SYNONYM_EXPANSIONS_PER_TOKEN,
+                );
+                let has_pref_syn = !syn_terms.is_empty()
+                    || leading.iter().any(|s| s.has_expansion() || s.span_len > 1);
+                let mut flat: Vec<(String, u32)> = leading
+                    .iter()
+                    .flat_map(|s| {
+                        s.constituent_terms()
+                            .map(move |t| (t.to_string(), s.position))
+                    })
+                    .collect();
+                if let Some((ref t, pos)) = last {
+                    flat.push((t.clone(), pos));
+                }
+                (leading, last, syn_terms, flat, has_pref_syn)
+            }
+        };
+
         AnalyzedQuery {
-            terms: analyzer.analyze(text),
-            positioned: analyzer.analyze_with_positions(text),
-            phrase: phrase.map(|phrase| analyzer.analyze_with_positions(phrase)),
-            fuzzy: fuzzy
-                .map(|value| analyzer.analyze(value))
-                .unwrap_or_default(),
-            prefix_positioned: match_bool_prefix
-                .map(|value| analyzer.analyze_with_positions(value))
-                .unwrap_or_default(),
+            terms,
+            positioned,
+            slots,
+            has_query_synonyms,
+            phrase: phrase_out,
+            phrase_slots,
+            has_phrase_synonyms,
+            phrase_prefix_synonym_terms,
+            fuzzy: fuzzy_tokens,
+            fuzzy_synonyms,
+            prefix_positioned,
+            prefix_leading_slots,
+            prefix_last_token,
+            prefix_synonym_terms,
+            has_prefix_synonyms,
         }
     }
 
@@ -2135,10 +2516,12 @@ impl QueryAnalysis {
             &Analyzer::new(&query_spec),
             &self.text,
             self.phrase.as_deref(),
-            self.fuzzy.as_ref().map(|fuzzy| fuzzy.value.as_str()),
+            self.phrase_last_as_prefix,
+            self.fuzzy.as_ref(),
             self.match_bool_prefix
                 .as_ref()
                 .map(|mbp| mbp.query.as_str()),
+            &self.synonyms,
         ));
         Arc::clone(
             self.by_chain
@@ -2153,12 +2536,15 @@ impl QueryAnalysis {
     /// holds `analysis`. Never empty. Readings with no terms are dropped
     /// unless every reading is empty.
     pub fn for_segment(&self, analysis: Option<&SegmentAnalysis>) -> Vec<Arc<AnalyzedQuery>> {
-        let Some(analysis) = analysis else {
+        let has_overrides = self
+            .analysis_config
+            .as_ref()
+            .is_some_and(AnalysisConfig::has_search_overrides);
+        if analysis.is_none() && !has_overrides {
             return vec![Arc::clone(&self.legacy)];
-        };
-        let analysis = Some(analysis);
+        }
         let mut readings: Vec<Arc<AnalyzedQuery>> = Vec::new();
-        for chain in kosha_core::analysis::segment_query_chains(analysis) {
+        for chain in self.effective_segment_chains(analysis) {
             let reading = self.for_chain(&chain);
             if !readings.iter().any(|r| **r == *reading) {
                 readings.push(reading);
@@ -2215,36 +2601,26 @@ impl QueryAnalysis {
                         terms.extend(reading.terms.iter().cloned());
                     }
                     if include_combined_phrase {
-                        if let Some(ref phrase) = reading.phrase {
-                            let end = if self.phrase_last_as_prefix {
-                                phrase.len().saturating_sub(1)
-                            } else {
-                                phrase.len()
-                            };
-                            terms.extend(phrase[..end].iter().map(|(t, _)| t.clone()));
-                        }
+                        terms.extend(reading.phrase_constituent_terms(self.phrase_last_as_prefix));
                     }
                     if include_combined_prefix {
                         terms.extend(reading.prefix_leading_terms().map(str::to_string));
+                        terms.extend(reading.prefix_synonym_terms.iter().cloned());
                     }
                 }
             }
             terms.extend(self.field_keys(analysis));
         }
         if seen.is_empty() {
-            // No segments: the legacy reading, as before #220.
-            let reading = self.for_segment(None);
-            terms.extend(reading[0].terms.iter().cloned());
-            if let Some(ref phrase) = reading[0].phrase {
-                let end = if self.phrase_last_as_prefix {
-                    phrase.len().saturating_sub(1)
-                } else {
-                    phrase.len()
-                };
-                terms.extend(phrase[..end].iter().map(|(t, _)| t.clone()));
-            }
-            if self.match_bool_prefix.is_some() {
-                terms.extend(reading[0].prefix_leading_terms().map(str::to_string));
+            // No segments: the legacy/default reading, as before #220.
+            let readings = self.for_segment(None);
+            for reading in &readings {
+                terms.extend(reading.terms.iter().cloned());
+                terms.extend(reading.phrase_constituent_terms(self.phrase_last_as_prefix));
+                if self.match_bool_prefix.is_some() {
+                    terms.extend(reading.prefix_leading_terms().map(str::to_string));
+                    terms.extend(reading.prefix_synonym_terms.iter().cloned());
+                }
             }
             terms.extend(self.field_keys(None));
         }
@@ -2655,6 +3031,455 @@ fn segment_phrase_slop(reader: &SegmentReader, positions: &[u32], slop: u32) -> 
     }
 }
 
+// ─── Synonym slot & multi-word synonym scoring (issue #947) ─────────────────
+
+const MAX_SYNONYM_PHRASE_PATHS: usize = 64;
+
+fn prefixed_term_key(key_prefix: &str, term: &str) -> String {
+    if key_prefix.is_empty() {
+        term.to_string()
+    } else {
+        let mut s = String::with_capacity(key_prefix.len() + term.len());
+        s.push_str(key_prefix);
+        s.push_str(term);
+        s
+    }
+}
+
+/// True when no alternative in `slot` has all of its constituent terms present
+/// in `reader`'s dictionary (so the slot cannot match any document in this
+/// segment).
+fn slot_missing_in_segment(slot: &SynonymSlot, reader: &SegmentReader, key_prefix: &str) -> bool {
+    slot.alternatives.iter().all(|alt| {
+        alt.as_slice()
+            .iter()
+            .any(|term| !reader.contains_term(&prefixed_term_key(key_prefix, term)))
+    })
+}
+
+/// Count consecutive (slop 0) occurrences of a multi-word phrase whose sorted
+/// position lists for one document are `postings_list`. Because every step is
+/// strictly `+1`, matches never straddle `DEFAULT_POSITION_GAP` between values
+/// of a multi-valued field.
+fn count_consecutive_phrase_matches(postings_list: &[&[u32]]) -> u32 {
+    if postings_list.len() < 2 {
+        return postings_list.first().map_or(0, |p| p.len() as u32);
+    }
+    let mut count = 0u32;
+    for &start_pos in postings_list[0] {
+        let mut ok = true;
+        for (i, positions) in postings_list[1..].iter().enumerate() {
+            let expected = start_pos.saturating_add(i as u32 + 1);
+            if positions.binary_search(&expected).is_err() {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            count = count.saturating_add(1);
+        }
+    }
+    count
+}
+
+/// Evaluate one [`SynonymSlot`] on one field (or `_all` when `key_prefix` is
+/// empty) using Lucene `SynonymQuery`-style blended DF (`min(N, sum(alt_df))`)
+/// and combined TF across all matching alternatives (both single-word terms and
+/// consecutive multi-word phrases) so synonyms never outscore a direct match.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_synonym_slot(
+    reader: &SegmentReader,
+    segment: &str,
+    slot: &SynonymSlot,
+    key_prefix: &str,
+    boost: f64,
+    scorer: &Bm25Scorer,
+    lengths: Option<&[u32]>,
+    rejected: &dyn Fn(u32) -> bool,
+    wanted: Option<&dyn Fn(u32) -> bool>,
+    span_fetch: Option<VectorSpanFetch<'_>>,
+) -> Result<DocScores, KoshaError> {
+    let mut all_keys: Vec<String> = Vec::new();
+    for term in slot.constituent_terms() {
+        let key = prefixed_term_key(key_prefix, term);
+        if !all_keys.contains(&key) {
+            all_keys.push(key);
+        }
+    }
+    if all_keys.is_empty() {
+        return Ok(DocScores::default());
+    }
+    let _tier_holds = reader.fetch_tier_tails(all_keys.iter().map(String::as_str), span_fetch);
+
+    let mut blended_df: u64 = 0;
+    let mut doc_tfs: HashMap<u32, u32, rustc_hash::FxBuildHasher> = HashMap::default();
+    let mut block: Vec<ScoringPosting> = Vec::with_capacity(SCORING_BLOCK_LEN);
+
+    for alt in &slot.alternatives {
+        match alt {
+            SynonymAlt::Single(term) => {
+                let key = prefixed_term_key(key_prefix, term);
+                let mut postings =
+                    reader.read_scoring_postings_for_terms(std::slice::from_ref(&key))?;
+                if !reader.is_tiered() && reader.take_blob_read_failure() {
+                    return Err(KoshaError::CorruptSegment(format!(
+                        "segment {segment}: posting blob unreadable for synonym term \
+                         (evicted or corrupt) — retry after rehydration"
+                    )));
+                }
+                let seg_df = postings.first().map_or(0, |(_, list)| {
+                    u32::try_from(list.doc_count()).unwrap_or(u32::MAX)
+                });
+                let alt_df = scorer.doc_frequency(&key, seg_df) as u64;
+                blended_df = blended_df.saturating_add(alt_df);
+                if let Some((_, list)) = postings.pop() {
+                    for_each_scoring_posting(&list, &mut block, segment, |doc_seq, tf| {
+                        if rejected(doc_seq) || wanted.is_some_and(|w| !w(doc_seq)) {
+                            return;
+                        }
+                        let e = doc_tfs.entry(doc_seq).or_insert(0);
+                        *e = e.saturating_add(tf);
+                    })?;
+                }
+            }
+            SynonymAlt::Phrase(tokens) => {
+                let keys: Vec<String> = tokens
+                    .iter()
+                    .map(|t| prefixed_term_key(key_prefix, t))
+                    .collect();
+                let lists = keys
+                    .iter()
+                    .map(|k| reader.read_postings(k))
+                    .collect::<Result<Vec<_>, _>>()?;
+                if !reader.is_tiered() && reader.take_blob_read_failure() {
+                    return Err(KoshaError::CorruptSegment(format!(
+                        "segment {segment}: posting blob unreadable for multi-word synonym \
+                         (evicted or corrupt) — retry after rehydration"
+                    )));
+                }
+                let alt_df = keys
+                    .iter()
+                    .zip(&lists)
+                    .map(|(k, list)| {
+                        let seg_df = list
+                            .as_ref()
+                            .map_or(0, |v| u32::try_from(v.len()).unwrap_or(u32::MAX));
+                        scorer.doc_frequency(k, seg_df) as u64
+                    })
+                    .min()
+                    .unwrap_or(0);
+                blended_df = blended_df.saturating_add(alt_df);
+                if lists
+                    .iter()
+                    .any(|l| l.as_ref().is_none_or(|v| v.is_empty()))
+                {
+                    continue;
+                }
+                let ordered = reader.has_ordered_postings();
+                let maps: Vec<HashMap<u32, &[u32], rustc_hash::FxBuildHasher>> = if ordered {
+                    Vec::new()
+                } else {
+                    lists
+                        .iter()
+                        .map(|opt| {
+                            opt.as_ref()
+                                .unwrap()
+                                .iter()
+                                .map(|p| (p.doc_id, p.positions.as_slice()))
+                                .collect()
+                        })
+                        .collect()
+                };
+                let lookup_pos = |idx: usize, doc_seq: u32| -> Option<&[u32]> {
+                    if ordered {
+                        let ps = lists[idx].as_ref().unwrap();
+                        ps.binary_search_by_key(&doc_seq, |p| p.doc_id)
+                            .ok()
+                            .map(|i| ps[i].positions.as_slice())
+                    } else {
+                        maps[idx].get(&doc_seq).copied()
+                    }
+                };
+                let shortest = (0..lists.len())
+                    .min_by_key(|&i| lists[i].as_ref().unwrap().len())
+                    .expect("phrase has >= 2 tokens");
+                let mut candidates: Vec<u32> = lists[shortest]
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .map(|p| p.doc_id)
+                    .filter(|&d| !rejected(d) && wanted.is_none_or(|w| w(d)))
+                    .collect();
+                for idx in 0..lists.len() {
+                    if idx == shortest {
+                        continue;
+                    }
+                    candidates.retain(|&d| lookup_pos(idx, d).is_some());
+                    if candidates.is_empty() {
+                        break;
+                    }
+                }
+                let mut pos_slices: Vec<&[u32]> = Vec::with_capacity(lists.len());
+                for doc_seq in candidates {
+                    pos_slices.clear();
+                    for idx in 0..lists.len() {
+                        if let Some(pos) = lookup_pos(idx, doc_seq) {
+                            pos_slices.push(pos);
+                        }
+                    }
+                    if pos_slices.len() == lists.len() {
+                        let phrase_tf = count_consecutive_phrase_matches(&pos_slices);
+                        if phrase_tf > 0 {
+                            let e = doc_tfs.entry(doc_seq).or_insert(0);
+                            *e = e.saturating_add(phrase_tf);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let max_df = scorer.match_all_doc_frequency().max(1);
+    let blended_df = u32::try_from(blended_df).unwrap_or(u32::MAX).min(max_df);
+    if blended_df == 0 || doc_tfs.is_empty() {
+        return Ok(DocScores::default());
+    }
+
+    let mut scores = DocScores::default();
+    scores.reserve(doc_tfs.len());
+    for (doc_seq, tf) in doc_tfs {
+        let Some(doc_len) = (match lengths {
+            Some(lens) => Some(lens.get(doc_seq as usize).copied().unwrap_or(0)),
+            None => reader.doc_meta(doc_seq).map(|m| m.field_length),
+        }) else {
+            continue;
+        };
+        let s = boost * scorer.score_term(tf, blended_df, doc_len);
+        scores.insert(doc_seq, s);
+    }
+    Ok(scores)
+}
+
+/// Score a sequence of [`SynonymSlot`]s on one field (or `_all` when
+/// `key_prefix` is empty) under `operator` (`And` or `Or`).
+#[allow(clippy::too_many_arguments)]
+fn score_synonym_slots(
+    reader: &SegmentReader,
+    segment: &str,
+    slots: &[SynonymSlot],
+    key_prefix: &str,
+    operator: kosha_core::QueryOperator,
+    scorer: &Bm25Scorer,
+    lengths: Option<&[u32]>,
+    rejected: &dyn Fn(u32) -> bool,
+    span_fetch: Option<VectorSpanFetch<'_>>,
+) -> Result<DocScores, KoshaError> {
+    if slots.is_empty() {
+        return Ok(DocScores::default());
+    }
+    let and = operator == kosha_core::QueryOperator::And;
+    if and
+        && slots
+            .iter()
+            .any(|slot| slot_missing_in_segment(slot, reader, key_prefix))
+    {
+        if !reader.is_tiered() && reader.take_blob_read_failure() {
+            return Err(KoshaError::CorruptSegment(format!(
+                "segment {segment}: dictionary block unreadable \
+                 (evicted or corrupt) — retry after rehydration"
+            )));
+        }
+        return Ok(DocScores::default());
+    }
+    if !reader.is_tiered() && reader.take_blob_read_failure() {
+        return Err(KoshaError::CorruptSegment(format!(
+            "segment {segment}: dictionary block unreadable \
+             (evicted or corrupt) — retry after rehydration"
+        )));
+    }
+    let mut union = SlotUnion::new(reader.doc_count() as usize, and, SlotCombine::Sum);
+    for slot in slots {
+        let slot_scores = {
+            let wanted = |doc_seq: u32| union.wanted(doc_seq);
+            evaluate_synonym_slot(
+                reader,
+                segment,
+                slot,
+                key_prefix,
+                1.0,
+                scorer,
+                lengths,
+                rejected,
+                Some(&wanted),
+                span_fetch,
+            )?
+        };
+        union.begin_slot(if slot_scores.is_empty() { 0 } else { 1 });
+        for (doc_seq, score) in slot_scores {
+            union.add(doc_seq, score);
+        }
+        if !union.end_slot() {
+            break;
+        }
+    }
+    Ok(union.into_scores())
+}
+
+/// Enumerate up to [`MAX_SYNONYM_PHRASE_PATHS`] flattened `(terms, positions)`
+/// phrase paths through `slots`, preserving inter-slot stopword gaps (#947).
+fn enumerate_synonym_phrase_paths(slots: &[SynonymSlot]) -> Vec<(Vec<String>, Vec<u32>)> {
+    if slots.is_empty() {
+        return Vec::new();
+    }
+    let mut paths: Vec<(Vec<String>, Vec<u32>, u32, u32)> =
+        vec![(Vec::new(), Vec::new(), 0u32, slots[0].position)];
+    for (idx, slot) in slots.iter().enumerate() {
+        let mut next = Vec::new();
+        for (terms, positions, cursor, prev_end) in &paths {
+            let gap = if idx == 0 {
+                0
+            } else {
+                slot.position.saturating_sub(*prev_end)
+            };
+            let alt_start = if idx == 0 {
+                0
+            } else {
+                cursor.saturating_add(gap)
+            };
+            let next_prev_end = slot.position.saturating_add(slot.span_len);
+            for alt in &slot.alternatives {
+                if next.len() >= MAX_SYNONYM_PHRASE_PATHS {
+                    break;
+                }
+                let mut t = terms.clone();
+                let mut p = positions.clone();
+                for (offset, tok) in alt.as_slice().iter().enumerate() {
+                    t.push(tok.clone());
+                    p.push(alt_start.saturating_add(offset as u32));
+                }
+                let next_cursor = alt_start.saturating_add(alt.token_len() as u32);
+                next.push((t, p, next_cursor, next_prev_end));
+            }
+            if next.len() >= MAX_SYNONYM_PHRASE_PATHS {
+                break;
+            }
+        }
+        paths = next;
+    }
+    paths.into_iter().map(|(t, p, _, _)| (t, p)).collect()
+}
+
+/// Score a `match_phrase` reading whose slots contain synonym expansion (#947).
+#[allow(clippy::too_many_arguments)]
+fn score_synonym_phrase_reading(
+    reader: &SegmentReader,
+    segment: &str,
+    slots: &[SynonymSlot],
+    key_prefix: &str,
+    requested_slop: u32,
+    scorer: &Bm25Scorer,
+    lengths: Option<&[u32]>,
+    rejected: &dyn Fn(u32) -> bool,
+    span_fetch: Option<VectorSpanFetch<'_>>,
+) -> Result<DocScores, KoshaError> {
+    let mut scored = score_synonym_slots(
+        reader,
+        segment,
+        slots,
+        key_prefix,
+        kosha_core::QueryOperator::And,
+        scorer,
+        lengths,
+        rejected,
+        span_fetch,
+    )?;
+    if scored.is_empty() {
+        return Ok(scored);
+    }
+    let paths = enumerate_synonym_phrase_paths(slots);
+    if paths.is_empty() {
+        return Ok(DocScores::default());
+    }
+    let mut unique_keys: Vec<String> = Vec::new();
+    for (terms, _) in &paths {
+        for t in terms {
+            let k = prefixed_term_key(key_prefix, t);
+            if !unique_keys.contains(&k) {
+                unique_keys.push(k);
+            }
+        }
+    }
+    let _tier_holds = reader.fetch_tier_tails(unique_keys.iter().map(String::as_str), span_fetch);
+    let postings_data = unique_keys
+        .iter()
+        .map(|k| reader.read_postings(k))
+        .collect::<Result<Vec<_>, _>>()?;
+    if !reader.is_tiered() && reader.take_blob_read_failure() {
+        return Err(KoshaError::CorruptSegment(format!(
+            "segment {segment}: posting blob unreadable for a synonym phrase \
+             term (evicted or corrupt) — retry after rehydration"
+        )));
+    }
+    let pos_by_key: HashMap<&str, HashMap<u32, &[u32], rustc_hash::FxBuildHasher>> = unique_keys
+        .iter()
+        .zip(&postings_data)
+        .map(|(k, opt)| {
+            let map = opt
+                .as_ref()
+                .map(|ps| {
+                    ps.iter()
+                        .map(|p| (p.doc_id, p.positions.as_slice()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            (k.as_str(), map)
+        })
+        .collect();
+    let compiled_paths: Vec<(Vec<String>, Vec<u32>, u32)> = paths
+        .into_iter()
+        .map(|(terms, positions)| {
+            let slop = segment_phrase_slop(reader, &positions, requested_slop);
+            let keys = terms
+                .iter()
+                .map(|t| prefixed_term_key(key_prefix, t))
+                .collect();
+            (keys, positions, slop)
+        })
+        .collect();
+
+    let doc_ids: Vec<u32> = scored.keys().copied().collect();
+    let mut term_positions: Vec<&[u32]> = Vec::new();
+    for doc_id in doc_ids {
+        let mut best_phrase = 0.0f64;
+        for (keys, positions, slop) in &compiled_paths {
+            term_positions.clear();
+            let mut all_present = true;
+            for k in keys {
+                if let Some(pos) = pos_by_key.get(k.as_str()).and_then(|m| m.get(&doc_id)) {
+                    term_positions.push(*pos);
+                } else {
+                    all_present = false;
+                    break;
+                }
+            }
+            if !all_present {
+                continue;
+            }
+            let ps = match_phrase_score_at(&term_positions, positions, *slop);
+            if ps > best_phrase {
+                best_phrase = ps;
+                break;
+            }
+        }
+        if best_phrase == 0.0 {
+            scored.remove(&doc_id);
+        } else {
+            *scored.get_mut(&doc_id).unwrap() *= 1.0 + best_phrase * 0.5;
+        }
+    }
+    Ok(scored)
+}
+
 // ─── Fuzzy matching (issue #201) ────────────────────────────────────────────
 
 /// Score a `fuzzy` clause on one segment.
@@ -2724,7 +3549,7 @@ fn score_fuzzy_query(
     for reading in &readings {
         // A token is a slot; its expansions combine by their best tier.
         let mut union = SlotUnion::new(reader.doc_count() as usize, and, SlotCombine::Max);
-        for token in &reading.fuzzy {
+        for (token_idx, token) in reading.fuzzy.iter().enumerate() {
             let expansions = kosha_core::fuzzy::expand(
                 &dict,
                 &key_prefix,
@@ -2732,12 +3557,24 @@ fn score_fuzzy_query(
                 &fuzzy.params_for(token),
                 &mut ExpandStats::default(),
             );
-            let keys: Vec<String> = expansions.iter().map(|e| e.key.clone()).collect();
-            let _tier_holds = reader.fetch_tier_tails(keys.iter().map(String::as_str), span_fetch);
-            let edits_of: HashMap<&str, u8> = expansions
+            let mut keys: Vec<String> = expansions.iter().map(|e| e.key.clone()).collect();
+            let mut edits_of: HashMap<String, u8> = expansions
                 .iter()
-                .map(|e| (e.key.as_str(), e.edits))
+                .map(|e| (e.key.clone(), e.edits))
                 .collect();
+            if let Some(syn_exps) = reading.fuzzy_synonyms.get(token_idx) {
+                for (syn_term, syn_edits) in syn_exps {
+                    let key = prefixed_term_key(&key_prefix, syn_term);
+                    match edits_of.get_mut(&key) {
+                        Some(existing) => *existing = (*existing).min(*syn_edits),
+                        None => {
+                            edits_of.insert(key.clone(), *syn_edits);
+                            keys.push(key);
+                        }
+                    }
+                }
+            }
+            let _tier_holds = reader.fetch_tier_tails(keys.iter().map(String::as_str), span_fetch);
             // `(doc_seq, tf)` only: positions are never read here.
             let postings = reader.read_scoring_postings_for_terms(&keys)?;
             if !reader.is_tiered() && reader.take_blob_read_failure() {
@@ -2749,7 +3586,7 @@ fn score_fuzzy_query(
             // Best tier per document over the token's expansions.
             union.begin_slot(postings.len());
             for (key, list) in &postings {
-                let edits = edits_of.get(key).copied().unwrap_or(MAX_FUZZY_EDITS);
+                let edits = edits_of.get(*key).copied().unwrap_or(MAX_FUZZY_EDITS);
                 let tier = f64::from(MAX_FUZZY_EDITS.saturating_sub(edits));
                 for_each_scoring_posting(list, &mut block, segment, |doc_seq, tf| {
                     if !union.wanted(doc_seq) || rejected(doc_seq) {
@@ -2875,6 +3712,7 @@ fn try_score_single_slot_prefix_topk(
     span_fetch: Option<VectorSpanFetch<'_>>,
 ) -> Result<Option<SegmentOutput>, KoshaError> {
     if query.knn.is_some()
+        || analysis.has_active_synonyms()
         || query.search_after.as_ref().is_some_and(|a| !a.is_empty())
         || !sort_is_default_ranking(&query.sort)
         || query.collapse.is_some()
@@ -3212,35 +4050,42 @@ fn score_match_bool_prefix_query(
         enum SlotEntry {
             Exact {
                 field_idx: usize,
-                key: String,
+                key_prefix: String,
+                slot: SynonymSlot,
             },
             Prefix {
                 field_idx: usize,
                 key_prefix: String,
                 token: String,
                 exact_edge_ngram: bool,
+                synonym_terms: Vec<String>,
             },
         }
         let mut scoring: Vec<FieldScoring> = Vec::with_capacity(fields.len());
-        let mut slots: std::collections::BTreeMap<u32, Vec<SlotEntry>> =
-            std::collections::BTreeMap::new();
+        let mut raw_entries: Vec<(u32, u32, Option<SlotEntry>)> = Vec::new();
+        let mut any_multi_span = false;
         for (i, field) in fields.iter().enumerate() {
             let reading = analysis.for_field(segment_analysis, &field.field);
             let present = field.is_all() || field_index.fields.contains_key(&field.field);
             let index_spec = segment_field_chain(segment_analysis, &field.field);
-            let tokens = &reading.prefix_positioned;
-            for (idx, (term, slot)) in tokens.iter().enumerate() {
-                let entry = slots.entry(*slot).or_default();
-                if !present {
-                    continue;
+            let key_prefix = if field.is_all() {
+                String::new()
+            } else {
+                field_term_key(&field.field, "")
+            };
+            for lead_slot in &reading.prefix_leading_slots {
+                if lead_slot.span_len > 1 {
+                    any_multi_span = true;
                 }
-                let is_last = idx + 1 == tokens.len();
-                if is_last {
-                    let key_prefix = if field.is_all() {
-                        String::new()
-                    } else {
-                        field_term_key(&field.field, "")
-                    };
+                let entry = present.then(|| SlotEntry::Exact {
+                    field_idx: i,
+                    key_prefix: key_prefix.clone(),
+                    slot: lead_slot.clone(),
+                });
+                raw_entries.push((lead_slot.position, lead_slot.span_len, entry));
+            }
+            if let Some((ref term, pos)) = reading.prefix_last_token {
+                let entry = if present {
                     let exact_edge_ngram = if field.is_all() {
                         segment_analysis.is_some_and(|sa| {
                             sa.chains()
@@ -3250,20 +4095,17 @@ fn score_match_bool_prefix_query(
                     } else {
                         spec_covers_exact_prefix(&index_spec, term)
                     };
-                    entry.push(SlotEntry::Prefix {
+                    Some(SlotEntry::Prefix {
                         field_idx: i,
-                        key_prefix,
+                        key_prefix: key_prefix.clone(),
                         token: term.clone(),
                         exact_edge_ngram,
-                    });
+                        synonym_terms: reading.prefix_synonym_terms.clone(),
+                    })
                 } else {
-                    let key = if field.is_all() {
-                        term.clone()
-                    } else {
-                        field_term_key(&field.field, term)
-                    };
-                    entry.push(SlotEntry::Exact { field_idx: i, key });
-                }
+                    None
+                };
+                raw_entries.push((pos, 1, entry));
             }
             scoring.push(if present && !field.is_all() {
                 let stats = &field_index.fields[&field.field];
@@ -3286,7 +4128,7 @@ fn score_match_bool_prefix_query(
             });
         }
 
-        if slots.is_empty() {
+        if raw_entries.is_empty() {
             return Ok((DocScores::default(), false));
         }
 
@@ -3297,95 +4139,222 @@ fn score_match_bool_prefix_query(
             }
         };
 
-        let mut union = SlotUnion::new(reader.doc_count() as usize, and, SlotCombine::Sum);
         let mut field_prefix_acc = ScoreAcc::new(0, reader.doc_count() as usize);
+        let mut eval_entry = |entry: &SlotEntry,
+                              wanted: Option<&dyn Fn(u32) -> bool>,
+                              any_truncated: &mut bool,
+                              emit: &mut dyn FnMut(u32, f64)|
+         -> Result<(), KoshaError> {
+            match entry {
+                SlotEntry::Exact {
+                    field_idx,
+                    key_prefix,
+                    slot,
+                } => {
+                    let field = &scoring[*field_idx];
+                    let scorer = field.scorer.as_ref().unwrap_or(combined);
+                    if !slot.has_expansion() {
+                        if let Some(SynonymAlt::Single(term)) = slot.alternatives.first() {
+                            let key = prefixed_term_key(key_prefix, term);
+                            let _tier_holds =
+                                reader.fetch_tier_tails(std::iter::once(key.as_str()), span_fetch);
+                            let mut postings = reader
+                                .read_scoring_postings_for_terms(std::slice::from_ref(&key))?;
+                            if !reader.is_tiered() && reader.take_blob_read_failure() {
+                                return Err(KoshaError::CorruptSegment(format!(
+                                    "segment {segment}: posting blob unreadable for match_bool_prefix \
+                                     term (evicted or corrupt) — retry after rehydration"
+                                )));
+                            }
+                            if let Some((_, list)) = postings.pop() {
+                                let segment_df =
+                                    u32::try_from(list.doc_count()).unwrap_or(u32::MAX);
+                                let df = scorer.doc_frequency(&key, segment_df);
+                                for_each_scoring_posting(
+                                    &list,
+                                    &mut block,
+                                    segment,
+                                    |doc_seq, tf| {
+                                        if wanted.is_some_and(|w| !w(doc_seq)) || rejected(doc_seq)
+                                        {
+                                            return;
+                                        }
+                                        let Some(length) = length_of(field, doc_seq) else {
+                                            return;
+                                        };
+                                        emit(
+                                            doc_seq,
+                                            field.boost * scorer.score_term(tf, df, length),
+                                        );
+                                    },
+                                )?;
+                            }
+                        }
+                    } else {
+                        let slot_scores = evaluate_synonym_slot(
+                            reader,
+                            segment,
+                            slot,
+                            key_prefix,
+                            field.boost,
+                            scorer,
+                            field.lengths.as_deref().map(Vec::as_slice),
+                            rejected,
+                            wanted,
+                            span_fetch,
+                        )?;
+                        for (doc_seq, s) in slot_scores {
+                            emit(doc_seq, s);
+                        }
+                    }
+                }
+                SlotEntry::Prefix {
+                    field_idx,
+                    key_prefix,
+                    token,
+                    exact_edge_ngram,
+                    synonym_terms,
+                } => {
+                    let expand_params = mbp.params_for(token);
+                    let expanded = expand_prefix_key(
+                        reader,
+                        key_prefix,
+                        token,
+                        &expand_params,
+                        *exact_edge_ngram,
+                    )?;
+                    *any_truncated |= expanded.truncated;
+                    let mut keys: Vec<String> =
+                        expanded.expansions.iter().map(|e| e.key.clone()).collect();
+                    let mut meta_of: HashMap<String, (u8, bool)> = expanded
+                        .expansions
+                        .iter()
+                        .map(|e| (e.key.clone(), (e.edits, e.exact)))
+                        .collect();
+                    for syn_term in synonym_terms {
+                        let key = prefixed_term_key(key_prefix, syn_term);
+                        let is_exact = syn_term == token;
+                        match meta_of.get_mut(&key) {
+                            Some((edits, exact)) => {
+                                *edits = 0;
+                                *exact |= is_exact;
+                            }
+                            None => {
+                                meta_of.insert(key.clone(), (0, is_exact));
+                                keys.push(key);
+                            }
+                        }
+                    }
+                    if keys.is_empty() {
+                        return Ok(());
+                    }
+                    let _tier_holds =
+                        reader.fetch_tier_tails(keys.iter().map(String::as_str), span_fetch);
+                    let postings = reader.read_scoring_postings_for_terms(&keys)?;
+                    if !reader.is_tiered() && reader.take_blob_read_failure() {
+                        return Err(KoshaError::CorruptSegment(format!(
+                            "segment {segment}: posting blob unreadable for a prefix expansion \
+                             (evicted or corrupt) — retry after rehydration"
+                        )));
+                    }
+                    let field = &scoring[*field_idx];
+                    let scorer = field.scorer.as_ref().unwrap_or(combined);
+                    field_prefix_acc.clear();
+                    for (key, list) in &postings {
+                        let (edits, exact) = meta_of.get(*key).copied().unwrap_or((0, false));
+                        let tier = prefix_expansion_tier(edits, exact, fuzzy_mode);
+                        for_each_scoring_posting(list, &mut block, segment, |doc_seq, tf| {
+                            if wanted.is_some_and(|w| !w(doc_seq)) || rejected(doc_seq) {
+                                return;
+                            }
+                            let Some(length) = length_of(field, doc_seq) else {
+                                return;
+                            };
+                            let s = field.boost * (tier + scorer.tf_norm(tf, length));
+                            field_prefix_acc.max(doc_seq, s);
+                        })?;
+                    }
+                    field_prefix_acc.for_each(&mut *emit);
+                }
+            }
+            Ok(())
+        };
+
+        if any_multi_span && and {
+            // Multi-word synonym collapse in a multi-field AND prefix query:
+            // track covered query positions per doc so a 2-token synonym match
+            // in one field satisfies both positions.
+            let mut all_positions: Vec<u32> = Vec::new();
+            for (pos, span_len, _) in &raw_entries {
+                for p in *pos..pos.saturating_add(*span_len) {
+                    all_positions.push(p);
+                }
+            }
+            all_positions.sort_unstable();
+            all_positions.dedup();
+            let num_pos = all_positions.len();
+            let words = num_pos.div_ceil(64).max(1);
+            let mut doc_state: HashMap<u32, (f64, Vec<u64>), rustc_hash::FxBuildHasher> =
+                HashMap::default();
+            for (pos, span_len, entry) in &raw_entries {
+                let Some(entry) = entry else { continue };
+                let mut mask = vec![0u64; words];
+                for p in *pos..pos.saturating_add(*span_len) {
+                    if let Ok(bit) = all_positions.binary_search(&p) {
+                        mask[bit / 64] |= 1u64 << (bit % 64);
+                    }
+                }
+                eval_entry(entry, None, &mut any_truncated, &mut |doc_seq, s| {
+                    let st = doc_state
+                        .entry(doc_seq)
+                        .or_insert_with(|| (0.0, vec![0u64; words]));
+                    st.0 += s;
+                    for (dst, src) in st.1.iter_mut().zip(&mask) {
+                        *dst |= *src;
+                    }
+                })?;
+            }
+            let mut full = vec![0u64; words];
+            for bit in 0..num_pos {
+                full[bit / 64] |= 1u64 << (bit % 64);
+            }
+            let scores: DocScores = doc_state
+                .into_iter()
+                .filter(|(_, (_, mask))| *mask == full)
+                .map(|(doc, (score, _))| (doc, score))
+                .collect();
+            return Ok((scores, any_truncated));
+        }
+
+        let mut slots: std::collections::BTreeMap<u32, Vec<SlotEntry>> =
+            std::collections::BTreeMap::new();
+        for (pos, _, entry) in raw_entries {
+            let bucket = slots.entry(pos).or_default();
+            if let Some(entry) = entry {
+                bucket.push(entry);
+            }
+        }
+        let mut union = SlotUnion::new(reader.doc_count() as usize, and, SlotCombine::Sum);
         for entries in slots.values() {
             let has_prefix = entries
                 .iter()
                 .any(|e| matches!(e, SlotEntry::Prefix { .. }));
             union.begin_slot(if has_prefix { 2 } else { entries.len() });
             for entry in entries {
-                match entry {
-                    SlotEntry::Exact { field_idx, key } => {
-                        let _tier_holds =
-                            reader.fetch_tier_tails(std::iter::once(key.as_str()), span_fetch);
-                        let mut postings =
-                            reader.read_scoring_postings_for_terms(std::slice::from_ref(key))?;
-                        if !reader.is_tiered() && reader.take_blob_read_failure() {
-                            return Err(KoshaError::CorruptSegment(format!(
-                                "segment {segment}: posting blob unreadable for match_bool_prefix \
-                                 term (evicted or corrupt) — retry after rehydration"
-                            )));
-                        }
-                        if let Some((_, list)) = postings.pop() {
-                            let field = &scoring[*field_idx];
-                            let scorer = field.scorer.as_ref().unwrap_or(combined);
-                            let segment_df = u32::try_from(list.doc_count()).unwrap_or(u32::MAX);
-                            let df = scorer.doc_frequency(key, segment_df);
-                            for_each_scoring_posting(&list, &mut block, segment, |doc_seq, tf| {
-                                if !union.wanted(doc_seq) || rejected(doc_seq) {
-                                    return;
-                                }
-                                let Some(length) = length_of(field, doc_seq) else {
-                                    return;
-                                };
-                                union.add(doc_seq, field.boost * scorer.score_term(tf, df, length));
-                            })?;
-                        }
-                    }
-                    SlotEntry::Prefix {
-                        field_idx,
-                        key_prefix,
-                        token,
-                        exact_edge_ngram,
-                    } => {
-                        let expand_params = mbp.params_for(token);
-                        let expanded = expand_prefix_key(
-                            reader,
-                            key_prefix,
-                            token,
-                            &expand_params,
-                            *exact_edge_ngram,
-                        )?;
-                        any_truncated |= expanded.truncated;
-                        if expanded.expansions.is_empty() {
-                            continue;
-                        }
-                        let keys: Vec<String> =
-                            expanded.expansions.iter().map(|e| e.key.clone()).collect();
-                        let _tier_holds =
-                            reader.fetch_tier_tails(keys.iter().map(String::as_str), span_fetch);
-                        let meta_of: HashMap<&str, (u8, bool)> = expanded
-                            .expansions
-                            .iter()
-                            .map(|e| (e.key.as_str(), (e.edits, e.exact)))
-                            .collect();
-                        let postings = reader.read_scoring_postings_for_terms(&keys)?;
-                        if !reader.is_tiered() && reader.take_blob_read_failure() {
-                            return Err(KoshaError::CorruptSegment(format!(
-                                "segment {segment}: posting blob unreadable for a prefix expansion \
-                                 (evicted or corrupt) — retry after rehydration"
-                            )));
-                        }
-                        let field = &scoring[*field_idx];
-                        let scorer = field.scorer.as_ref().unwrap_or(combined);
-                        field_prefix_acc.clear();
-                        for (key, list) in &postings {
-                            let (edits, exact) = meta_of.get(key).copied().unwrap_or((0, false));
-                            let tier = prefix_expansion_tier(edits, exact, fuzzy_mode);
-                            for_each_scoring_posting(list, &mut block, segment, |doc_seq, tf| {
-                                if !union.wanted(doc_seq) || rejected(doc_seq) {
-                                    return;
-                                }
-                                let Some(length) = length_of(field, doc_seq) else {
-                                    return;
-                                };
-                                let s = field.boost * (tier + scorer.tf_norm(tf, length));
-                                field_prefix_acc.max(doc_seq, s);
-                            })?;
-                        }
-                        field_prefix_acc.for_each(|doc_seq, s| union.add(doc_seq, s));
-                    }
+                let mut slot_hits: Vec<(u32, f64)> = Vec::new();
+                {
+                    let wanted = |doc_seq: u32| union.wanted(doc_seq);
+                    eval_entry(
+                        entry,
+                        Some(&wanted),
+                        &mut any_truncated,
+                        &mut |doc_seq, s| {
+                            slot_hits.push((doc_seq, s));
+                        },
+                    )?;
+                }
+                for (doc_seq, s) in slot_hits {
+                    union.add(doc_seq, s);
                 }
             }
             if !union.end_slot() {
@@ -3407,36 +4376,60 @@ fn score_match_bool_prefix_query(
         })
     };
     for reading in &readings {
-        let tokens = &reading.prefix_positioned;
-        if tokens.is_empty() {
+        let Some((ref last_token, _)) = reading.prefix_last_token else {
             continue;
-        }
+        };
         let mut union = SlotUnion::new(reader.doc_count() as usize, and, SlotCombine::Sum);
-        let leading = &tokens[..tokens.len() - 1];
         let mut alive = true;
-        for (term, _) in leading {
-            let _tier_holds = reader.fetch_tier_tails(std::iter::once(term.as_str()), span_fetch);
-            let mut postings =
-                reader.read_scoring_postings_for_terms(std::slice::from_ref(term))?;
-            if !reader.is_tiered() && reader.take_blob_read_failure() {
-                return Err(KoshaError::CorruptSegment(format!(
-                    "segment {segment}: posting blob unreadable for match_bool_prefix \
-                     term (evicted or corrupt) — retry after rehydration"
-                )));
-            }
-            union.begin_slot(postings.len());
-            if let Some((_, list)) = postings.pop() {
-                let segment_df = u32::try_from(list.doc_count()).unwrap_or(u32::MAX);
-                let df = combined.doc_frequency(term, segment_df);
-                for_each_scoring_posting(&list, &mut block, segment, |doc_seq, tf| {
-                    if !union.wanted(doc_seq) || rejected(doc_seq) {
-                        return;
-                    }
-                    let Some(meta) = reader.doc_meta(doc_seq) else {
-                        return;
-                    };
-                    union.add(doc_seq, combined.score_term(tf, df, meta.field_length));
-                })?;
+        for lead_slot in &reading.prefix_leading_slots {
+            if !lead_slot.has_expansion() {
+                let Some(SynonymAlt::Single(term)) = lead_slot.alternatives.first() else {
+                    continue;
+                };
+                let _tier_holds =
+                    reader.fetch_tier_tails(std::iter::once(term.as_str()), span_fetch);
+                let mut postings =
+                    reader.read_scoring_postings_for_terms(std::slice::from_ref(term))?;
+                if !reader.is_tiered() && reader.take_blob_read_failure() {
+                    return Err(KoshaError::CorruptSegment(format!(
+                        "segment {segment}: posting blob unreadable for match_bool_prefix \
+                         term (evicted or corrupt) — retry after rehydration"
+                    )));
+                }
+                union.begin_slot(postings.len());
+                if let Some((_, list)) = postings.pop() {
+                    let segment_df = u32::try_from(list.doc_count()).unwrap_or(u32::MAX);
+                    let df = combined.doc_frequency(term, segment_df);
+                    for_each_scoring_posting(&list, &mut block, segment, |doc_seq, tf| {
+                        if !union.wanted(doc_seq) || rejected(doc_seq) {
+                            return;
+                        }
+                        let Some(meta) = reader.doc_meta(doc_seq) else {
+                            return;
+                        };
+                        union.add(doc_seq, combined.score_term(tf, df, meta.field_length));
+                    })?;
+                }
+            } else {
+                let slot_scores = {
+                    let wanted = |doc_seq: u32| union.wanted(doc_seq);
+                    evaluate_synonym_slot(
+                        reader,
+                        segment,
+                        lead_slot,
+                        "",
+                        1.0,
+                        combined,
+                        None,
+                        rejected,
+                        Some(&wanted),
+                        span_fetch,
+                    )?
+                };
+                union.begin_slot(if slot_scores.is_empty() { 0 } else { 1 });
+                for (doc_seq, s) in slot_scores {
+                    union.add(doc_seq, s);
+                }
             }
             if !union.end_slot() {
                 alive = false;
@@ -3444,7 +4437,6 @@ fn score_match_bool_prefix_query(
             }
         }
         if alive {
-            let last_token = &tokens[tokens.len() - 1].0;
             let expand_params = mbp.params_for(last_token);
             let expanded = expand_prefix_key(
                 reader,
@@ -3454,13 +4446,26 @@ fn score_match_bool_prefix_query(
                 all_edge_ngram(last_token),
             )?;
             any_truncated |= expanded.truncated;
-            let keys: Vec<String> = expanded.expansions.iter().map(|e| e.key.clone()).collect();
-            let _tier_holds = reader.fetch_tier_tails(keys.iter().map(String::as_str), span_fetch);
-            let meta_of: HashMap<&str, (u8, bool)> = expanded
+            let mut keys: Vec<String> = expanded.expansions.iter().map(|e| e.key.clone()).collect();
+            let mut meta_of: HashMap<String, (u8, bool)> = expanded
                 .expansions
                 .iter()
-                .map(|e| (e.key.as_str(), (e.edits, e.exact)))
+                .map(|e| (e.key.clone(), (e.edits, e.exact)))
                 .collect();
+            for syn_term in &reading.prefix_synonym_terms {
+                let is_exact = syn_term == last_token;
+                match meta_of.get_mut(syn_term) {
+                    Some((edits, exact)) => {
+                        *edits = 0;
+                        *exact |= is_exact;
+                    }
+                    None => {
+                        meta_of.insert(syn_term.clone(), (0, is_exact));
+                        keys.push(syn_term.clone());
+                    }
+                }
+            }
+            let _tier_holds = reader.fetch_tier_tails(keys.iter().map(String::as_str), span_fetch);
             let postings = reader.read_scoring_postings_for_terms(&keys)?;
             if !reader.is_tiered() && reader.take_blob_read_failure() {
                 return Err(KoshaError::CorruptSegment(format!(
@@ -3471,7 +4476,7 @@ fn score_match_bool_prefix_query(
             union.begin_slot(postings.len().max(2));
             field_prefix_acc.clear();
             for (key, list) in &postings {
-                let (edits, exact) = meta_of.get(key).copied().unwrap_or((0, false));
+                let (edits, exact) = meta_of.get(*key).copied().unwrap_or((0, false));
                 let tier = prefix_expansion_tier(edits, exact, fuzzy_mode);
                 for_each_scoring_posting(list, &mut block, segment, |doc_seq, tf| {
                     if !union.wanted(doc_seq) || rejected(doc_seq) {
@@ -3512,6 +4517,7 @@ fn score_one_phrase_prefix(
     slop: u32,
     max_expansions: usize,
     exact_edge_ngram: bool,
+    synonym_prefix_terms: &[String],
     scorer: &Bm25Scorer,
     lengths: Option<&[u32]>,
     rejected: &dyn Fn(u32) -> bool,
@@ -3540,16 +4546,27 @@ fn score_one_phrase_prefix(
         let expanded =
             expand_prefix_key(reader, key_prefix, token, &expand_params, exact_edge_ngram)?;
         let truncated = expanded.truncated;
-        if expanded.expansions.is_empty() {
-            return Ok((DocScores::default(), truncated));
-        }
-        let keys: Vec<String> = expanded.expansions.iter().map(|e| e.key.clone()).collect();
-        let _tier_holds = reader.fetch_tier_tails(keys.iter().map(String::as_str), span_fetch);
-        let exact_of: HashMap<&str, bool> = expanded
+        let mut keys: Vec<String> = expanded.expansions.iter().map(|e| e.key.clone()).collect();
+        let mut exact_of: HashMap<String, bool> = expanded
             .expansions
             .iter()
-            .map(|e| (e.key.as_str(), e.exact))
+            .map(|e| (e.key.clone(), e.exact))
             .collect();
+        for syn_term in synonym_prefix_terms {
+            let key = prefixed_term_key(key_prefix, syn_term);
+            let is_exact = syn_term == token;
+            match exact_of.get_mut(&key) {
+                Some(exact) => *exact |= is_exact,
+                None => {
+                    exact_of.insert(key.clone(), is_exact);
+                    keys.push(key);
+                }
+            }
+        }
+        if keys.is_empty() {
+            return Ok((DocScores::default(), truncated));
+        }
+        let _tier_holds = reader.fetch_tier_tails(keys.iter().map(String::as_str), span_fetch);
         let postings = reader.read_scoring_postings_for_terms(&keys)?;
         if !reader.is_tiered() && reader.take_blob_read_failure() {
             return Err(KoshaError::CorruptSegment(format!(
@@ -3560,7 +4577,7 @@ fn score_one_phrase_prefix(
         let mut block = Vec::with_capacity(SCORING_BLOCK_LEN);
         let mut acc = ScoreAcc::new(0, reader.doc_count() as usize);
         for (key, list) in &postings {
-            let exact = exact_of.get(key).copied().unwrap_or(false);
+            let exact = exact_of.get(*key).copied().unwrap_or(false);
             let tier = if exact { 1.0 } else { 0.0 };
             for_each_scoring_posting(list, &mut block, segment, |doc_seq, tf| {
                 if rejected(doc_seq) {
@@ -3646,16 +4663,27 @@ fn score_one_phrase_prefix(
         exact_edge_ngram,
     )?;
     let truncated = expanded.truncated;
-    if expanded.expansions.is_empty() {
-        return Ok((DocScores::default(), truncated));
-    }
-    let keys: Vec<String> = expanded.expansions.iter().map(|e| e.key.clone()).collect();
-    let _exp_holds = reader.fetch_tier_tails(keys.iter().map(String::as_str), span_fetch);
-    let exact_of: HashMap<&str, bool> = expanded
+    let mut keys: Vec<String> = expanded.expansions.iter().map(|e| e.key.clone()).collect();
+    let mut exact_of: HashMap<String, bool> = expanded
         .expansions
         .iter()
-        .map(|e| (e.key.as_str(), e.exact))
+        .map(|e| (e.key.clone(), e.exact))
         .collect();
+    for syn_term in synonym_prefix_terms {
+        let key = prefixed_term_key(key_prefix, syn_term);
+        let is_exact = syn_term == last_token;
+        match exact_of.get_mut(&key) {
+            Some(exact) => *exact |= is_exact,
+            None => {
+                exact_of.insert(key.clone(), is_exact);
+                keys.push(key);
+            }
+        }
+    }
+    if keys.is_empty() {
+        return Ok((DocScores::default(), truncated));
+    }
+    let _exp_holds = reader.fetch_tier_tails(keys.iter().map(String::as_str), span_fetch);
     let exp_postings = reader.read_postings_for_terms(&keys)?;
     if !reader.is_tiered() && reader.take_blob_read_failure() {
         return Err(KoshaError::CorruptSegment(format!(
@@ -3668,7 +4696,7 @@ fn score_one_phrase_prefix(
     let mut last_positions: HashMap<u32, (Vec<u32>, f64), rustc_hash::FxBuildHasher> =
         HashMap::default();
     for (key, list) in &exp_postings {
-        let exact = exact_of.get(key).copied().unwrap_or(false);
+        let exact = exact_of.get(*key).copied().unwrap_or(false);
         let tier = if exact { 1.0 } else { 0.0 };
         for p in list.iter() {
             if !candidate_set.contains(&p.doc_id) {
@@ -3750,6 +4778,47 @@ fn score_match_phrase_prefix_query(
                 continue;
             };
             let reading = analysis.for_field(segment_analysis, field);
+            let field_scorer = Bm25Scorer::for_field(corpus, stats, field, params.clone());
+            let lengths = reader.field_lengths(field)?.unwrap_or_default();
+            let index_spec = segment_field_chain(segment_analysis, field);
+            let key_prefix = field_term_key(field, "");
+            if reading.has_phrase_synonyms {
+                let Some(ref slots) = reading.phrase_slots else {
+                    continue;
+                };
+                for (terms, positions) in enumerate_synonym_phrase_paths(slots) {
+                    if terms.is_empty() {
+                        continue;
+                    }
+                    let positioned: Vec<(String, u32)> =
+                        terms.into_iter().zip(positions.iter().copied()).collect();
+                    let slop = segment_phrase_slop(reader, &positions, mp.slop);
+                    let exact_edge_ngram =
+                        spec_covers_exact_prefix(&index_spec, &positioned[positioned.len() - 1].0);
+                    let (scored, truncated) = score_one_phrase_prefix(
+                        reader,
+                        segment,
+                        &key_prefix,
+                        &positioned,
+                        slop,
+                        max_expansions,
+                        exact_edge_ngram,
+                        &reading.phrase_prefix_synonym_terms,
+                        &field_scorer,
+                        Some(&lengths),
+                        rejected,
+                        span_fetch,
+                    )?;
+                    any_truncated |= truncated;
+                    for (doc_seq, score) in scored {
+                        let slot = best.entry(doc_seq).or_insert(score);
+                        if score > *slot {
+                            *slot = score;
+                        }
+                    }
+                }
+                continue;
+            }
             let Some(ref positioned) = reading.phrase else {
                 continue;
             };
@@ -3758,19 +4827,17 @@ fn score_match_phrase_prefix_query(
             }
             let positions: Vec<u32> = positioned.iter().map(|&(_, p)| p).collect();
             let slop = segment_phrase_slop(reader, &positions, mp.slop);
-            let field_scorer = Bm25Scorer::for_field(corpus, stats, field, params.clone());
-            let lengths = reader.field_lengths(field)?.unwrap_or_default();
-            let index_spec = segment_field_chain(segment_analysis, field);
             let exact_edge_ngram =
                 spec_covers_exact_prefix(&index_spec, &positioned[positioned.len() - 1].0);
             let (scored, truncated) = score_one_phrase_prefix(
                 reader,
                 segment,
-                &field_term_key(field, ""),
+                &key_prefix,
                 positioned,
                 slop,
                 max_expansions,
                 exact_edge_ngram,
+                &reading.phrase_prefix_synonym_terms,
                 &field_scorer,
                 Some(&lengths),
                 rejected,
@@ -3788,6 +4855,47 @@ fn score_match_phrase_prefix_query(
     }
 
     for reading in analysis.for_segment(segment_analysis) {
+        if reading.has_phrase_synonyms {
+            let Some(ref slots) = reading.phrase_slots else {
+                continue;
+            };
+            for (terms, positions) in enumerate_synonym_phrase_paths(slots) {
+                if terms.is_empty() {
+                    continue;
+                }
+                let positioned: Vec<(String, u32)> =
+                    terms.into_iter().zip(positions.iter().copied()).collect();
+                let slop = segment_phrase_slop(reader, &positions, mp.slop);
+                let last_token = &positioned[positioned.len() - 1].0;
+                let exact_edge_ngram = segment_analysis.is_some_and(|sa| {
+                    sa.chains()
+                        .iter()
+                        .all(|c| spec_covers_exact_prefix(c, last_token))
+                });
+                let (scored, truncated) = score_one_phrase_prefix(
+                    reader,
+                    segment,
+                    "",
+                    &positioned,
+                    slop,
+                    max_expansions,
+                    exact_edge_ngram,
+                    &reading.phrase_prefix_synonym_terms,
+                    combined,
+                    None,
+                    rejected,
+                    span_fetch,
+                )?;
+                any_truncated |= truncated;
+                for (doc_seq, score) in scored {
+                    let slot = best.entry(doc_seq).or_insert(score);
+                    if score > *slot {
+                        *slot = score;
+                    }
+                }
+            }
+            continue;
+        }
         let Some(ref positioned) = reading.phrase else {
             continue;
         };
@@ -3810,6 +4918,7 @@ fn score_match_phrase_prefix_query(
             slop,
             max_expansions,
             exact_edge_ngram,
+            &reading.phrase_prefix_synonym_terms,
             combined,
             None,
             rejected,
@@ -4021,6 +5130,185 @@ fn max_score_union(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn score_field_query_with_synonyms(
+    reader: &SegmentReader,
+    segment: &str,
+    groups: &[(&QueryAnalysis, &[FieldBoost])],
+    operator: kosha_core::QueryOperator,
+    corpus: Option<&Arc<CorpusStats>>,
+    params: Bm25Params,
+    combined: &Bm25Scorer,
+    rejected: &dyn Fn(u32) -> bool,
+    span_fetch: Option<VectorSpanFetch<'_>>,
+) -> Result<DocScores, KoshaError> {
+    let Some(field_index) = reader.field_index() else {
+        return Ok(DocScores::default());
+    };
+    let segment_analysis = reader.footer().analysis.as_ref();
+    let and = operator != kosha_core::QueryOperator::Or;
+
+    let mut scoring: Vec<(FieldScoring, String)> = Vec::new();
+    // (group_idx, field_idx_if_present, slot)
+    let mut entries: Vec<(usize, Option<usize>, SynonymSlot)> = Vec::new();
+    let fields = groups
+        .iter()
+        .enumerate()
+        .flat_map(|(g, (analysis, fields))| fields.iter().map(move |f| (g, *analysis, f)));
+    for (i, (group, analysis, field)) in fields.enumerate() {
+        let reading = analysis.for_field(segment_analysis, &field.field);
+        let present = field.is_all() || field_index.fields.contains_key(&field.field);
+        for slot in &reading.slots {
+            entries.push((group, present.then_some(i), slot.clone()));
+        }
+        let key_prefix = if field.is_all() {
+            String::new()
+        } else {
+            field_term_key(&field.field, "")
+        };
+        let fs = if present && !field.is_all() {
+            let stats = &field_index.fields[&field.field];
+            FieldScoring {
+                boost: field.boost,
+                scorer: Some(Bm25Scorer::for_field(
+                    corpus,
+                    stats,
+                    &field.field,
+                    params.clone(),
+                )),
+                lengths: reader.field_lengths(&field.field)?,
+            }
+        } else {
+            FieldScoring {
+                boost: field.boost,
+                scorer: None,
+                lengths: None,
+            }
+        };
+        scoring.push((fs, key_prefix));
+    }
+
+    if entries.is_empty() {
+        return Ok(DocScores::default());
+    }
+
+    if !and {
+        let mut total = DocScores::default();
+        for (_, field_idx, slot) in &entries {
+            let Some(field_idx) = field_idx else {
+                continue;
+            };
+            let (field, key_prefix) = &scoring[*field_idx];
+            let scorer = field.scorer.as_ref().unwrap_or(combined);
+            let slot_scores = evaluate_synonym_slot(
+                reader,
+                segment,
+                slot,
+                key_prefix,
+                field.boost,
+                scorer,
+                field.lengths.as_deref().map(Vec::as_slice),
+                rejected,
+                None,
+                span_fetch,
+            )?;
+            for (doc_seq, s) in slot_scores {
+                *total.entry(doc_seq).or_insert(0.0) += s;
+            }
+        }
+        return Ok(total);
+    }
+
+    // AND across one or more fields (possibly with multi-word synonym spans
+    // collapsing adjacent query positions in some fields and not others).
+    let mut all_positions: Vec<(usize, u32)> = Vec::new();
+    for (group, _, slot) in &entries {
+        for p in slot.position..slot.position.saturating_add(slot.span_len) {
+            all_positions.push((*group, p));
+        }
+    }
+    all_positions.sort_unstable();
+    all_positions.dedup();
+
+    // Fast skip: every required (group, position) must have at least one
+    // present field slot covering it that is not missing from this segment.
+    let mut covered_possible = vec![false; all_positions.len()];
+    for (group, field_idx, slot) in &entries {
+        let Some(field_idx) = field_idx else {
+            continue;
+        };
+        let (_, key_prefix) = &scoring[*field_idx];
+        if slot_missing_in_segment(slot, reader, key_prefix) {
+            continue;
+        }
+        for p in slot.position..slot.position.saturating_add(slot.span_len) {
+            if let Ok(idx) = all_positions.binary_search(&(*group, p)) {
+                covered_possible[idx] = true;
+            }
+        }
+    }
+    if !reader.is_tiered() && reader.take_blob_read_failure() {
+        return Err(KoshaError::CorruptSegment(format!(
+            "segment {segment}: dictionary block unreadable \
+             (evicted or corrupt) — retry after rehydration"
+        )));
+    }
+    if covered_possible.iter().any(|&ok| !ok) {
+        return Ok(DocScores::default());
+    }
+
+    let num_pos = all_positions.len();
+    let words = num_pos.div_ceil(64).max(1);
+    let mut doc_state: HashMap<u32, (f64, Vec<u64>), rustc_hash::FxBuildHasher> =
+        HashMap::default();
+    for (group, field_idx, slot) in &entries {
+        let Some(field_idx) = field_idx else {
+            continue;
+        };
+        let (field, key_prefix) = &scoring[*field_idx];
+        let scorer = field.scorer.as_ref().unwrap_or(combined);
+        let slot_scores = evaluate_synonym_slot(
+            reader,
+            segment,
+            slot,
+            key_prefix,
+            field.boost,
+            scorer,
+            field.lengths.as_deref().map(Vec::as_slice),
+            rejected,
+            None,
+            span_fetch,
+        )?;
+        if slot_scores.is_empty() {
+            continue;
+        }
+        let mut mask = vec![0u64; words];
+        for p in slot.position..slot.position.saturating_add(slot.span_len) {
+            if let Ok(bit) = all_positions.binary_search(&(*group, p)) {
+                mask[bit / 64] |= 1u64 << (bit % 64);
+            }
+        }
+        for (doc_seq, s) in slot_scores {
+            let st = doc_state
+                .entry(doc_seq)
+                .or_insert_with(|| (0.0, vec![0u64; words]));
+            st.0 += s;
+            for (dst, src) in st.1.iter_mut().zip(&mask) {
+                *dst |= *src;
+            }
+        }
+    }
+    let mut full = vec![0u64; words];
+    for bit in 0..num_pos {
+        full[bit / 64] |= 1u64 << (bit % 64);
+    }
+    Ok(doc_state
+        .into_iter()
+        .filter(|(_, (_, mask))| *mask == full)
+        .map(|(doc, (score, _))| (doc, score))
+        .collect())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn score_field_query(
     reader: &SegmentReader,
     segment: &str,
@@ -4037,6 +5325,20 @@ fn score_field_query(
         return Ok(DocScores::default());
     };
     let segment_analysis = reader.footer().analysis.as_ref();
+
+    let any_synonyms = groups.iter().any(|(analysis, fields)| {
+        analysis.has_active_synonyms()
+            && fields.iter().any(|f| {
+                analysis
+                    .for_field(segment_analysis, &f.field)
+                    .has_query_synonyms
+            })
+    });
+    if any_synonyms {
+        return score_field_query_with_synonyms(
+            reader, segment, groups, operator, corpus, params, combined, rejected, span_fetch,
+        );
+    }
 
     // How each field is scored, and which (slot, key) pairs it reads.
     let mut scoring: Vec<FieldScoring> = Vec::new();
@@ -8966,9 +10268,16 @@ impl Searcher {
             && field_query.is_none()
             && restricted_phrase.is_none()
             && operator == kosha_core::QueryOperator::And
-            && effective_terms
-                .iter()
-                .any(|term| !reader.contains_term(term));
+            && if primary.has_query_synonyms || primary.has_phrase_synonyms {
+                let slots = primary.phrase_slots.as_deref().unwrap_or(&primary.slots);
+                slots
+                    .iter()
+                    .any(|slot| slot_missing_in_segment(slot, &reader, ""))
+            } else {
+                effective_terms
+                    .iter()
+                    .any(|term| !reader.contains_term(term))
+            };
         if !reader.is_tiered() && reader.take_blob_read_failure() {
             return Err(KoshaError::CorruptSegment(format!(
                 "segment {}: dictionary block unreadable \
@@ -8980,6 +10289,8 @@ impl Searcher {
             if self.two_tier_exact
                 && query.composite_rank().is_none()
                 && !multi_reading
+                && !analysis.has_active_synonyms()
+                && !primary.has_query_synonyms
                 && wand_eligible_query(query, analysis.has_text())
                 && (operator == kosha_core::QueryOperator::Or || effective_terms.len() == 1)
             {
@@ -9011,8 +10322,8 @@ impl Searcher {
         } else {
             None
         };
-        let field_top_k =
-            field_wand_eligible(query).then(|| query.from.saturating_add(query.max_results));
+        let field_top_k = (!analysis.has_active_synonyms() && field_wand_eligible(query))
+            .then(|| query.from.saturating_add(query.max_results));
         if let Some(composite) = query.composite_rank() {
             seg_hits = score_composite(
                 &reader,
@@ -9199,6 +10510,7 @@ impl Searcher {
             // this is the path nearly all of them take.
             let can_block_max_wand = !effective_terms.is_empty()
                 && !multi_reading
+                && !primary.has_query_synonyms
                 && !is_wildcard_mode
                 && phrase_tokenized.is_none()
                 && query.knn.is_none()
@@ -10203,22 +11515,41 @@ impl Searcher {
                         continue;
                     };
                     let reading = analysis.for_field(segment_analysis, field);
-                    let (keys, positions): (Vec<String>, Vec<u32>) = reading
-                        .phrase
-                        .clone()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|(term, pos)| (field_term_key(field, &term), pos))
-                        .unzip();
-                    if keys.is_empty() {
-                        continue;
-                    }
-                    let slop = segment_phrase_slop(&reader, &positions, mp.slop);
                     let field_scorer = Bm25Scorer::for_field(corpus, stats, field, params.clone());
                     let lengths = reader.field_lengths(field)?.unwrap_or_default();
-                    let phrase = (keys.clone(), positions, slop);
-                    let scored =
-                        score_reading(&keys, Some(&phrase), &field_scorer, Some(&lengths[..]))?;
+                    let scored = if reading.has_phrase_synonyms {
+                        let Some(ref slots) = reading.phrase_slots else {
+                            continue;
+                        };
+                        if slots.is_empty() {
+                            continue;
+                        }
+                        score_synonym_phrase_reading(
+                            &reader,
+                            &entry.segment_id.0,
+                            slots,
+                            &field_term_key(field, ""),
+                            mp.slop,
+                            &field_scorer,
+                            Some(&lengths[..]),
+                            &rejected,
+                            vector_fetch,
+                        )?
+                    } else {
+                        let (keys, positions): (Vec<String>, Vec<u32>) = reading
+                            .phrase
+                            .clone()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|(term, pos)| (field_term_key(field, &term), pos))
+                            .unzip();
+                        if keys.is_empty() {
+                            continue;
+                        }
+                        let slop = segment_phrase_slop(&reader, &positions, mp.slop);
+                        let phrase = (keys.clone(), positions, slop);
+                        score_reading(&keys, Some(&phrase), &field_scorer, Some(&lengths[..]))?
+                    };
                     for (doc_seq, score) in scored {
                         let slot = best.entry(doc_seq).or_insert(score);
                         if score > *slot {
@@ -10233,36 +11564,70 @@ impl Searcher {
                 // `cross_fields` grouping by analyzer, combined `dis_max`.
                 let mut best = DocScores::default();
                 for reading in &readings {
-                    let phrase: Option<(Vec<String>, Vec<u32>, u32)> =
-                        query.match_phrase.as_ref().map(|mp| {
+                    let reading_scores = if let Some(ref mp) = query.match_phrase {
+                        if reading.has_phrase_synonyms {
+                            let Some(ref slots) = reading.phrase_slots else {
+                                continue;
+                            };
+                            if slots.is_empty() {
+                                continue;
+                            }
+                            score_synonym_phrase_reading(
+                                &reader,
+                                &entry.segment_id.0,
+                                slots,
+                                "",
+                                mp.slop,
+                                &scorer,
+                                None,
+                                &rejected,
+                                vector_fetch,
+                            )?
+                        } else {
                             let (terms, positions): (Vec<String>, Vec<u32>) = reading
                                 .phrase
                                 .clone()
                                 .unwrap_or_default()
                                 .into_iter()
                                 .unzip();
+                            if terms.is_empty() {
+                                continue;
+                            }
                             let slop = segment_phrase_slop(&reader, &positions, mp.slop);
-                            (terms, positions, slop)
-                        });
-                    let bm25_terms = match phrase {
-                        Some((ref terms, _, _)) => terms.clone(),
-                        None => reading.terms.clone(),
+                            let phrase = (terms.clone(), positions, slop);
+                            score_reading(&terms, Some(&phrase), &scorer, None)?
+                        }
+                    } else if reading.has_query_synonyms {
+                        if reading.slots.is_empty() {
+                            continue;
+                        }
+                        score_synonym_slots(
+                            &reader,
+                            &entry.segment_id.0,
+                            &reading.slots,
+                            "",
+                            operator,
+                            &scorer,
+                            None,
+                            &rejected,
+                            vector_fetch,
+                        )?
+                    } else {
+                        let missing = operator == kosha_core::QueryOperator::And
+                            && reading.terms.iter().any(|term| !reader.contains_term(term));
+                        if !reader.is_tiered() && reader.take_blob_read_failure() {
+                            return Err(KoshaError::CorruptSegment(format!(
+                                "segment {}: dictionary block unreadable \
+                                 (evicted or corrupt) — retry after rehydration",
+                                entry.segment_id.0
+                            )));
+                        }
+                        if missing || reading.terms.is_empty() {
+                            continue;
+                        }
+                        score_reading(&reading.terms, None, &scorer, None)?
                     };
-                    let missing = operator == kosha_core::QueryOperator::And
-                        && reading.terms.iter().any(|term| !reader.contains_term(term));
-                    if !reader.is_tiered() && reader.take_blob_read_failure() {
-                        return Err(KoshaError::CorruptSegment(format!(
-                            "segment {}: dictionary block unreadable \
-                             (evicted or corrupt) — retry after rehydration",
-                            entry.segment_id.0
-                        )));
-                    }
-                    if missing || (bm25_terms.is_empty() && phrase.is_none()) {
-                        continue;
-                    }
-                    for (doc_seq, score) in
-                        score_reading(&bm25_terms, phrase.as_ref(), &scorer, None)?
-                    {
+                    for (doc_seq, score) in reading_scores {
                         let slot = best.entry(doc_seq).or_insert(score);
                         if score > *slot {
                             *slot = score;
@@ -10270,6 +11635,38 @@ impl Searcher {
                     }
                 }
                 best
+            } else if let Some(mp) = query
+                .match_phrase
+                .as_ref()
+                .filter(|_| primary.has_phrase_synonyms)
+            {
+                if let Some(ref slots) = primary.phrase_slots {
+                    score_synonym_phrase_reading(
+                        &reader,
+                        &entry.segment_id.0,
+                        slots,
+                        "",
+                        mp.slop,
+                        &scorer,
+                        None,
+                        &rejected,
+                        vector_fetch,
+                    )?
+                } else {
+                    DocScores::default()
+                }
+            } else if !is_wildcard_mode && primary.has_query_synonyms {
+                score_synonym_slots(
+                    &reader,
+                    &entry.segment_id.0,
+                    &primary.slots,
+                    "",
+                    operator,
+                    &scorer,
+                    None,
+                    &rejected,
+                    vector_fetch,
+                )?
             } else {
                 score_reading(terms_for_bm25, phrase_match.as_ref(), &scorer, None)?
             };
@@ -11572,8 +12969,27 @@ impl Searcher {
             &std::collections::HashMap<kosha_core::SegmentId, std::collections::HashSet<u32>>,
         >,
     ) -> Result<SearchResult, KoshaError> {
+        let empty = ResolvedSynonyms::new();
         self.search_inner(
-            namespace, manifest, query, tombstones, None, None, None, None, None,
+            namespace, manifest, query, tombstones, None, None, None, None, None, &empty,
+        )
+        .map(|(result, _stats)| result)
+    }
+
+    /// Like [`Searcher::search`], expanding query-time tenant synonym sets
+    /// referenced by the namespace schema (#947).
+    pub fn search_with_synonyms(
+        &self,
+        namespace: &NamespaceId,
+        manifest: &Manifest,
+        query: &SearchQuery,
+        tombstones: Option<
+            &std::collections::HashMap<kosha_core::SegmentId, std::collections::HashSet<u32>>,
+        >,
+        synonyms: &ResolvedSynonyms,
+    ) -> Result<SearchResult, KoshaError> {
+        self.search_inner(
+            namespace, manifest, query, tombstones, None, None, None, None, None, synonyms,
         )
         .map(|(result, _stats)| result)
     }
@@ -11591,6 +13007,22 @@ impl Searcher {
             &std::collections::HashMap<kosha_core::SegmentId, std::collections::HashSet<u32>>,
         >,
     ) -> Result<(SearchResult, HashMap<String, AggregationState>), KoshaError> {
+        let empty = ResolvedSynonyms::new();
+        self.search_partial_with_synonyms(namespace, manifest, query, tombstones, &empty)
+    }
+
+    /// Like [`Searcher::search_partial`], expanding query-time tenant synonym
+    /// sets referenced by the namespace schema (#947).
+    pub fn search_partial_with_synonyms(
+        &self,
+        namespace: &NamespaceId,
+        manifest: &Manifest,
+        query: &SearchQuery,
+        tombstones: Option<
+            &std::collections::HashMap<kosha_core::SegmentId, std::collections::HashSet<u32>>,
+        >,
+        synonyms: &ResolvedSynonyms,
+    ) -> Result<(SearchResult, HashMap<String, AggregationState>), KoshaError> {
         let mut aggs = HashMap::new();
         let (result, _stats) = self.search_inner(
             namespace,
@@ -11602,6 +13034,7 @@ impl Searcher {
             None,
             None,
             Some(&mut aggs),
+            synonyms,
         )?;
         Ok((result, aggs))
     }
@@ -11618,8 +13051,9 @@ impl Searcher {
             &std::collections::HashMap<kosha_core::SegmentId, std::collections::HashSet<u32>>,
         >,
     ) -> Result<(SearchResult, SearchPhaseStats), KoshaError> {
+        let empty = ResolvedSynonyms::new();
         self.search_inner(
-            namespace, manifest, query, tombstones, None, None, None, None, None,
+            namespace, manifest, query, tombstones, None, None, None, None, None, &empty,
         )
     }
 
@@ -11646,8 +13080,9 @@ impl Searcher {
         >,
         hydrator: DocStoreHydrator<'_>,
     ) -> Result<(SearchResult, SearchPhaseStats), KoshaError> {
+        let empty = ResolvedSynonyms::new();
         self.search_inner(
-            namespace, manifest, query, tombstones, hydrator, None, None, None, None,
+            namespace, manifest, query, tombstones, hydrator, None, None, None, None, &empty,
         )
     }
 
@@ -11728,6 +13163,37 @@ impl Searcher {
         pruned: Option<&KnnPrunedSegments>,
         count_only_segments: Option<&HashSet<kosha_core::SegmentId>>,
     ) -> Result<(SearchResult, SearchPhaseStats), KoshaError> {
+        let empty = ResolvedSynonyms::new();
+        self.search_with_hydrators_plan_and_synonyms(
+            namespace,
+            manifest,
+            query,
+            tombstones,
+            hydrator,
+            vector_fetch,
+            pruned,
+            count_only_segments,
+            &empty,
+        )
+    }
+
+    /// Like [`Searcher::search_with_hydrators_and_plan`], additionally
+    /// passing resolved tenant synonym sets for query-time expansion (#947).
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_with_hydrators_plan_and_synonyms(
+        &self,
+        namespace: &NamespaceId,
+        manifest: &Manifest,
+        query: &SearchQuery,
+        tombstones: Option<
+            &std::collections::HashMap<kosha_core::SegmentId, std::collections::HashSet<u32>>,
+        >,
+        hydrator: DocStoreHydrator<'_>,
+        vector_fetch: Option<VectorSpanFetch<'_>>,
+        pruned: Option<&KnnPrunedSegments>,
+        count_only_segments: Option<&HashSet<kosha_core::SegmentId>>,
+        synonyms: &ResolvedSynonyms,
+    ) -> Result<(SearchResult, SearchPhaseStats), KoshaError> {
         self.search_inner(
             namespace,
             manifest,
@@ -11738,6 +13204,7 @@ impl Searcher {
             pruned,
             count_only_segments,
             None,
+            synonyms,
         )
     }
 
@@ -11946,8 +13413,9 @@ impl Searcher {
         let first = query.first_stage_query().ok_or_else(|| {
             KoshaError::InvalidQuery("search_reranked needs a request with rerank".into())
         })?;
+        let empty = ResolvedSynonyms::new();
         let (result, _) = self.search_inner(
-            namespace, manifest, &first, tombstones, None, None, None, None, None,
+            namespace, manifest, &first, tombstones, None, None, None, None, None, &empty,
         )?;
         Ok(rerank::apply(query, result, provider))
     }
@@ -11966,6 +13434,7 @@ impl Searcher {
         pruned: Option<&KnnPrunedSegments>,
         count_only_segments: Option<&HashSet<kosha_core::SegmentId>>,
         out_aggs: Option<&mut HashMap<String, AggregationState>>,
+        synonyms: &ResolvedSynonyms,
     ) -> Result<(SearchResult, SearchPhaseStats), KoshaError> {
         // Out-of-range BM25 parameters are a client error, not something
         // to clamp: every entry point funnels through here.
@@ -12059,10 +13528,18 @@ impl Searcher {
             pruned,
             count_only_segments,
             out_aggs,
+            synonyms,
         )?;
         stats.admit_wall_ms = admit_wall_ms;
         let started = Instant::now();
-        result.results = Self::materialize_page(&page, query, doc_store_hydrator, &mut stats)?;
+        result.results = Self::materialize_page(
+            &page,
+            manifest,
+            query,
+            synonyms,
+            doc_store_hydrator,
+            &mut stats,
+        )?;
         stats.materialize_wall_ms += started.elapsed().as_secs_f64() * 1e3;
         Ok((result, stats))
     }
@@ -12136,6 +13613,7 @@ impl Searcher {
         pruned: Option<&KnnPrunedSegments>,
         count_only_segments: Option<&HashSet<kosha_core::SegmentId>>,
         out_aggs: Option<&mut HashMap<String, AggregationState>>,
+        synonyms: &ResolvedSynonyms,
     ) -> Result<(Vec<HitCandidate>, SearchResult, SearchPhaseStats), KoshaError> {
         if let Some(subqueries) = query.rrf_subqueries() {
             let rrf = query
@@ -12168,6 +13646,7 @@ impl Searcher {
                     None,
                     None,
                     None,
+                    synonyms,
                 )?;
                 let weight = rrf.weights.as_ref().map_or(1.0, |weights| weights[i]);
                 fuse_ranked_hits(
@@ -12333,7 +13812,9 @@ impl Searcher {
             }
         };
         phase_stats.knn_segments_pruned = pruned.len();
-        let query_analysis = QueryAnalysis::new(query);
+        let analysis_config = manifest.schema.as_ref().and_then(|s| s.resolve().ok());
+        let query_analysis =
+            QueryAnalysis::new_with_analysis(query, analysis_config.as_ref(), synonyms);
         let term_prune = term_bloom_prune_mode(query);
 
         // Score-only candidates (#37): defer `fields.clone()` until after
@@ -12575,6 +14056,7 @@ impl Searcher {
         // prune against it from their first block. See `GlobalWandFloor`.
         let global_wand = self.global_wand.load(Ordering::Relaxed)
             && manifest.segments.len() > 1
+            && !query_analysis.has_active_synonyms()
             && wand_eligible_query(query, query_analysis.has_text());
         phase_stats.wand_global_threshold = global_wand;
         let mut shared_outputs = None;
@@ -12915,7 +14397,9 @@ impl Searcher {
 
     fn materialize_page(
         candidates: &[HitCandidate],
+        manifest: &Manifest,
         query: &SearchQuery,
+        synonyms: &ResolvedSynonyms,
         doc_store_hydrator: DocStoreHydrator<'_>,
         phase_stats: &mut SearchPhaseStats,
     ) -> Result<Vec<ScoredDocument>, KoshaError> {
@@ -12960,7 +14444,20 @@ impl Searcher {
             } else {
                 ""
             };
-            tokenize(text)
+            let mut terms = tokenize(text);
+            if !synonyms.is_empty() {
+                if let Some(cfg) = manifest.schema.as_ref().and_then(|s| s.resolve().ok()) {
+                    let qa = QueryAnalysis::new_with_analysis(query, Some(&cfg), synonyms);
+                    for reading in qa.for_segment(None) {
+                        for t in reading.scoring_terms() {
+                            if !terms.contains(&t) {
+                                terms.push(t);
+                            }
+                        }
+                    }
+                }
+            }
+            terms
         });
         // On-demand page bytes: a cold search hydrated just the offsets
         // sidecar for Lazy segments, so the page's records are not local
@@ -17560,28 +19057,31 @@ pub fn segment_may_match_query_terms(
                 if !field_index.fields.contains_key(f) {
                     return false;
                 }
-                let leading = analysis
-                    .for_field(footer.analysis.as_ref(), f)
-                    .phrase_leading_terms();
-                leading.is_empty()
-                    || segment_may_contain_terms(
-                        &leading,
-                        TermBloomMode::And,
-                        footer.term_bloom.as_ref(),
-                    )
+                let reading = analysis.for_field(footer.analysis.as_ref(), f);
+                let leading_slots = match &reading.phrase_slots {
+                    Some(slots) if slots.len() > 1 => &slots[..slots.len() - 1],
+                    _ => &[],
+                };
+                slots_may_match_bloom(
+                    leading_slots,
+                    TermBloomMode::And,
+                    footer.term_bloom.as_ref(),
+                )
             });
         }
         return analysis
             .for_segment(footer.analysis.as_ref())
             .iter()
             .any(|reading| {
-                let leading = reading.phrase_leading_terms();
-                leading.is_empty()
-                    || segment_may_contain_terms(
-                        &leading,
-                        TermBloomMode::And,
-                        footer.term_bloom.as_ref(),
-                    )
+                let leading_slots = match &reading.phrase_slots {
+                    Some(slots) if slots.len() > 1 => &slots[..slots.len() - 1],
+                    _ => &[],
+                };
+                slots_may_match_bloom(
+                    leading_slots,
+                    TermBloomMode::And,
+                    footer.term_bloom.as_ref(),
+                )
             });
     }
     if !analysis.composite().is_empty() {
@@ -17615,29 +19115,27 @@ pub fn segment_may_match_query_terms(
         // chain, and an AND matches each term in any one field. Every
         // field term is also a combined-index term, so the bloom is a
         // valid test — with AND only when all fields read the query the
-        // same way (term `i` then means the same thing in every field).
+        // same way (slot `i` then means the same thing in every field).
         let readings: Vec<Arc<AnalyzedQuery>> = fields
             .iter()
             .map(|f| analysis.for_field(footer.analysis.as_ref(), &f.field))
             .collect();
-        let same = readings.windows(2).all(|w| w[0].terms == w[1].terms);
-        let (terms, mode) = if same {
-            (readings[0].terms.clone(), mode)
-        } else {
-            let mut union: Vec<String> = readings.iter().flat_map(|r| r.terms.clone()).collect();
-            union.sort();
-            union.dedup();
-            (union, TermBloomMode::Or)
-        };
-        return terms.is_empty()
-            || segment_may_contain_terms(&terms, mode, footer.term_bloom.as_ref());
+        let same = readings.windows(2).all(|w| w[0].slots == w[1].slots);
+        if same {
+            return slots_may_match_bloom(&readings[0].slots, mode, footer.term_bloom.as_ref());
+        }
+        let mut union: Vec<String> = readings.iter().flat_map(|r| r.terms.clone()).collect();
+        union.sort();
+        union.dedup();
+        return union.is_empty()
+            || segment_may_contain_terms(&union, TermBloomMode::Or, footer.term_bloom.as_ref());
     }
     analysis
         .for_segment(footer.analysis.as_ref())
         .iter()
         .any(|reading| {
-            let terms = reading.scoring_terms();
-            terms.is_empty() || segment_may_contain_terms(&terms, mode, footer.term_bloom.as_ref())
+            let slots = reading.phrase_slots.as_deref().unwrap_or(&reading.slots);
+            slots_may_match_bloom(slots, mode, footer.term_bloom.as_ref())
         })
 }
 
@@ -39903,5 +41401,497 @@ mod unseen_bm25_pruning_tests {
         };
         let cs_res = searcher.complete(&ns, &manifest, &cs_req, None).unwrap();
         assert!(cs_res.completions.is_empty());
+    }
+
+    fn make_synonym_set(name: &str, rules: &[&str]) -> Arc<kosha_core::SynonymSet> {
+        let raw: Vec<String> = rules.iter().map(|s| s.to_string()).collect();
+        let (norm, count) = kosha_core::synonyms::validate_and_normalize_rules(&raw).unwrap();
+        let revision = kosha_core::synonyms::synonym_set_revision(&norm);
+        Arc::new(kosha_core::SynonymSet {
+            name: name.to_string(),
+            rules: norm,
+            rule_count: count,
+            revision,
+            updated_at_ms: 1,
+        })
+    }
+
+    fn syn_query(mut v: serde_json::Value) -> SearchQuery {
+        if let Some(obj) = v.as_object_mut() {
+            obj.entry("query_text")
+                .or_insert_with(|| serde_json::json!(""));
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn synonyms_single_word_bidirectional_and_one_way() {
+        use kosha_core::Field;
+        use kosha_segment::SegmentWriter;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ns = NamespaceId("syn-basic".into());
+        let s0 = kosha_core::SegmentId("seg-0".into());
+
+        let schema = kosha_core::NamespaceSchema {
+            default_analyzer: vec!["standard".into(), "synonym:vocab".into()],
+            ..Default::default()
+        };
+        let analysis_cfg = schema.resolve().unwrap();
+        // Index-time spec must strip query-only synonyms.
+        assert!(!analysis_cfg.default.has_query_only_filters());
+
+        let mut w = SegmentWriter::new(s0.clone(), dir.path().join(&ns.0).join(&s0.0))
+            .with_analysis(&analysis_cfg);
+        w.add_document(
+            DocumentId("d-color".into()),
+            vec![Field::text("title", "bright color")],
+        );
+        w.add_document(
+            DocumentId("d-colour".into()),
+            vec![Field::text("title", "bright colour")],
+        );
+        w.add_document(
+            DocumentId("d-tv".into()),
+            vec![Field::text("title", "portable tv")],
+        );
+        w.add_document(
+            DocumentId("d-television".into()),
+            vec![Field::text("title", "portable television")],
+        );
+        let f0 = w.finalize(Bm25Params::default()).unwrap();
+
+        let manifest = Manifest {
+            version: 1,
+            segments: vec![ManifestEntry {
+                segment_id: s0,
+                doc_count: f0.doc_count,
+                time_bounds: None,
+                inverted_prefix_index: false,
+            }],
+            schema: Some(schema),
+            ..Default::default()
+        };
+
+        let mut syns = ResolvedSynonyms::new();
+        syns.insert(
+            "vocab".into(),
+            make_synonym_set("vocab", &["color, colour", "tv => television"]),
+        );
+
+        let searcher = Searcher::new(dir.path().to_path_buf());
+
+        // Bidirectional: querying "color" matches both color and colour.
+        let q_color = syn_query(serde_json::json!({"query_text": "color", "max_results": 10}));
+        let res = searcher
+            .search_with_synonyms(&ns, &manifest, &q_color, None, &syns)
+            .unwrap();
+        let ids: HashSet<&str> = res.results.iter().map(|r| r.doc_id.0.as_str()).collect();
+        assert_eq!(ids, HashSet::from(["d-color", "d-colour"]));
+
+        // One-way: "tv => television" rewrites "tv" to "television" only.
+        let q_tv = syn_query(serde_json::json!({"query_text": "tv", "max_results": 10}));
+        let res = searcher
+            .search_with_synonyms(&ns, &manifest, &q_tv, None, &syns)
+            .unwrap();
+        let ids: Vec<&str> = res.results.iter().map(|r| r.doc_id.0.as_str()).collect();
+        assert_eq!(ids, vec!["d-television"]);
+
+        // One-way does NOT expand backwards: "television" does NOT match "tv".
+        let q_tele = syn_query(serde_json::json!({"query_text": "television", "max_results": 10}));
+        let res = searcher
+            .search_with_synonyms(&ns, &manifest, &q_tele, None, &syns)
+            .unwrap();
+        let ids: Vec<&str> = res.results.iter().map(|r| r.doc_id.0.as_str()).collect();
+        assert_eq!(ids, vec!["d-television"]);
+    }
+
+    #[test]
+    fn synonyms_blended_idf_never_lets_rare_synonym_outrank_direct_match() {
+        use kosha_core::Field;
+        use kosha_segment::SegmentWriter;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ns = NamespaceId("syn-idf".into());
+        let s0 = kosha_core::SegmentId("seg-0".into());
+
+        let schema = kosha_core::NamespaceSchema {
+            default_analyzer: vec!["standard".into(), "synonym:spelling".into()],
+            ..Default::default()
+        };
+        let analysis_cfg = schema.resolve().unwrap();
+
+        let mut w = SegmentWriter::new(s0.clone(), dir.path().join(&ns.0).join(&s0.0))
+            .with_analysis(&analysis_cfg);
+        // 10 docs with common "color", 1 doc with rare "colour" (identical field length = 2).
+        for i in 0..10 {
+            w.add_document(
+                DocumentId(format!("common-{i}")),
+                vec![Field::text("title", "color palette")],
+            );
+        }
+        w.add_document(
+            DocumentId("rare-syn".into()),
+            vec![Field::text("title", "colour palette")],
+        );
+        // 1 doc containing both synonyms once each (same length = 2).
+        w.add_document(
+            DocumentId("both-syns".into()),
+            vec![Field::text("title", "color colour")],
+        );
+        // Filler docs so N > blended_df and IDF is strictly positive.
+        for i in 0..20 {
+            w.add_document(
+                DocumentId(format!("other-{i}")),
+                vec![Field::text("title", "neutral paint")],
+            );
+        }
+        let f0 = w.finalize(Bm25Params::default()).unwrap();
+
+        let manifest = Manifest {
+            version: 1,
+            segments: vec![ManifestEntry {
+                segment_id: s0,
+                doc_count: f0.doc_count,
+                time_bounds: None,
+                inverted_prefix_index: false,
+            }],
+            schema: Some(schema),
+            ..Default::default()
+        };
+
+        let mut syns = ResolvedSynonyms::new();
+        syns.insert(
+            "spelling".into(),
+            make_synonym_set("spelling", &["color, colour"]),
+        );
+
+        let searcher = Searcher::new(dir.path().to_path_buf());
+        let q = syn_query(serde_json::json!({"query_text": "color", "max_results": 20}));
+        let res = searcher
+            .search_with_synonyms(&ns, &manifest, &q, None, &syns)
+            .unwrap();
+        let score_of = |id: &str| {
+            res.results
+                .iter()
+                .find(|r| r.doc_id.0 == id)
+                .map(|r| r.score)
+                .expect(id)
+        };
+        let direct = score_of("common-0");
+        let syn = score_of("rare-syn");
+        let both = score_of("both-syns");
+        // Blended DF makes rare synonym tie direct match instead of outscoring it.
+        assert!(
+            (direct - syn).abs() < 1e-9,
+            "rare synonym ({syn}) must not outrank direct match ({direct})"
+        );
+        // Combined TF saturates sub-linearly (bm25(tf=2) < 2 * bm25(tf=1)).
+        assert!(both > direct, "tf=2 ({both}) should beat tf=1 ({direct})");
+        assert!(
+            both < 2.0 * direct,
+            "combined TF ({both}) must saturate, not double-score IDF ({})",
+            2.0 * direct
+        );
+    }
+
+    #[test]
+    fn synonyms_multi_word_phrase_and_multifield_and() {
+        use kosha_core::Field;
+        use kosha_segment::SegmentWriter;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ns = NamespaceId("syn-multiword".into());
+        let s0 = kosha_core::SegmentId("seg-0".into());
+
+        let mut schema = kosha_core::NamespaceSchema::default();
+        schema.fields.insert(
+            "dish".into(),
+            kosha_core::FieldSchema {
+                field_type: Some(serde_json::json!("FIELD_TYPE_TEXT")),
+                analyzer: vec!["standard".into(), "synonym:dishes".into()],
+                ..Default::default()
+            },
+        );
+        schema.fields.insert(
+            "notes".into(),
+            kosha_core::FieldSchema {
+                field_type: Some(serde_json::json!("FIELD_TYPE_TEXT")),
+                ..Default::default()
+            },
+        );
+        let analysis_cfg = schema.resolve().unwrap();
+
+        let mut w = SegmentWriter::new(s0.clone(), dir.path().join(&ns.0).join(&s0.0))
+            .with_analysis(&analysis_cfg);
+        w.add_document(
+            DocumentId("d-koththu".into()),
+            vec![
+                Field::text("dish", "hot koththu"),
+                Field::text("notes", "street classic"),
+            ],
+        );
+        w.add_document(
+            DocumentId("d-kottu-roti".into()),
+            vec![
+                Field::text("dish", "hot kottu roti"),
+                Field::text("notes", "chopped flatbread"),
+            ],
+        );
+        w.add_document(
+            DocumentId("d-non-adjacent".into()),
+            vec![
+                Field::text("dish", "hot kottu with spiced garlic roti"),
+                Field::text("notes", "separated words"),
+            ],
+        );
+        w.add_document(
+            DocumentId("d-cross-field".into()),
+            vec![
+                Field::text("dish", "koththu"),
+                Field::text("notes", "served piping hot"),
+            ],
+        );
+        let f0 = w.finalize(Bm25Params::default()).unwrap();
+
+        let manifest = Manifest {
+            version: 1,
+            segments: vec![ManifestEntry {
+                segment_id: s0,
+                doc_count: f0.doc_count,
+                time_bounds: None,
+                inverted_prefix_index: false,
+            }],
+            schema: Some(schema),
+            ..Default::default()
+        };
+
+        let mut syns = ResolvedSynonyms::new();
+        syns.insert(
+            "dishes".into(),
+            make_synonym_set("dishes", &["kottu roti, koththu"]),
+        );
+
+        let searcher = Searcher::new(dir.path().to_path_buf());
+
+        // Single-field query on `dish`: "hot kottu roti" matches consecutive
+        // "hot kottu roti" AND "hot koththu", NOT non-adjacent "kottu ... roti".
+        let q_dish = syn_query(serde_json::json!({
+            "query_text": "hot kottu roti",
+            "fields": ["dish"],
+            "operator": "and",
+            "max_results": 10
+        }));
+        let res = searcher
+            .search_with_synonyms(&ns, &manifest, &q_dish, None, &syns)
+            .unwrap();
+        let ids: HashSet<&str> = res.results.iter().map(|r| r.doc_id.0.as_str()).collect();
+        assert_eq!(ids, HashSet::from(["d-koththu", "d-kottu-roti"]));
+
+        // Reverse direction: querying "hot koththu" also matches "hot kottu roti",
+        // NOT non-adjacent "kottu ... roti".
+        let q_rev = syn_query(serde_json::json!({
+            "query_text": "hot koththu",
+            "fields": ["dish"],
+            "operator": "and",
+            "max_results": 10
+        }));
+        let res = searcher
+            .search_with_synonyms(&ns, &manifest, &q_rev, None, &syns)
+            .unwrap();
+        let ids: HashSet<&str> = res.results.iter().map(|r| r.doc_id.0.as_str()).collect();
+        assert_eq!(ids, HashSet::from(["d-koththu", "d-kottu-roti"]));
+
+        // Multi-field AND across a synonym-enabled field (`dish`, span_len=2)
+        // and a plain field (`notes`, span_len=1): `d-cross-field` has
+        // "koththu" in `dish` (covering positions 1..3) and "hot" in `notes`
+        // (covering position 0) -> must match!
+        let q_multi = syn_query(serde_json::json!({
+            "query_text": "hot kottu roti",
+            "fields": ["dish^2", "notes"],
+            "operator": "and",
+            "max_results": 10
+        }));
+        let res = searcher
+            .search_with_synonyms(&ns, &manifest, &q_multi, None, &syns)
+            .unwrap();
+        let ids: HashSet<&str> = res.results.iter().map(|r| r.doc_id.0.as_str()).collect();
+        assert_eq!(
+            ids,
+            HashSet::from(["d-koththu", "d-kottu-roti", "d-cross-field"])
+        );
+    }
+
+    #[test]
+    fn synonyms_match_phrase_fuzzy_and_prefix() {
+        use kosha_core::Field;
+        use kosha_segment::SegmentWriter;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ns = NamespaceId("syn-modes".into());
+        let s0 = kosha_core::SegmentId("seg-0".into());
+
+        let schema = kosha_core::NamespaceSchema {
+            default_analyzer: vec!["standard".into(), "synonym:menu".into()],
+            ..Default::default()
+        };
+        let analysis_cfg = schema.resolve().unwrap();
+
+        let mut w = SegmentWriter::new(s0.clone(), dir.path().join(&ns.0).join(&s0.0))
+            .with_analysis(&analysis_cfg);
+        w.add_document(
+            DocumentId("d-koththu".into()),
+            vec![Field::text("title", "fiery koththu special")],
+        );
+        w.add_document(
+            DocumentId("d-color".into()),
+            vec![Field::text("title", "vivid color glaze")],
+        );
+        let f0 = w.finalize(Bm25Params::default()).unwrap();
+
+        let manifest = Manifest {
+            version: 1,
+            segments: vec![ManifestEntry {
+                segment_id: s0,
+                doc_count: f0.doc_count,
+                time_bounds: None,
+                inverted_prefix_index: false,
+            }],
+            schema: Some(schema),
+            ..Default::default()
+        };
+
+        let mut syns = ResolvedSynonyms::new();
+        syns.insert(
+            "menu".into(),
+            make_synonym_set(
+                "menu",
+                &["kottu roti, koththu", "spicy, fiery", "color, colour"],
+            ),
+        );
+
+        let searcher = Searcher::new(dir.path().to_path_buf());
+
+        // match_phrase: "spicy kottu roti" matches "fiery koththu".
+        let q_phrase = syn_query(serde_json::json!({
+            "match_phrase": { "phrase": "spicy kottu roti", "slop": 0 },
+            "max_results": 10
+        }));
+        let res = searcher
+            .search_with_synonyms(&ns, &manifest, &q_phrase, None, &syns)
+            .unwrap();
+        assert_eq!(res.results.len(), 1);
+        assert_eq!(res.results[0].doc_id.0, "d-koththu");
+
+        // match_phrase with last_as_prefix: "spicy kottu roti spec" matches "fiery koththu special".
+        let q_phrase_pref = syn_query(serde_json::json!({
+            "match_phrase": { "phrase": "spicy kottu roti spec", "slop": 0, "last_as_prefix": true },
+            "max_results": 10
+        }));
+        let res = searcher
+            .search_with_synonyms(&ns, &manifest, &q_phrase_pref, None, &syns)
+            .unwrap();
+        assert_eq!(res.results.len(), 1);
+        assert_eq!(res.results[0].doc_id.0, "d-koththu");
+
+        // fuzzy: typo "colur" (1 edit from "colour") matches "color" via synonym.
+        let q_fuzzy = syn_query(serde_json::json!({
+            "fuzzy": { "value": "colur", "fuzziness": "AUTO" },
+            "max_results": 10
+        }));
+        let res = searcher
+            .search_with_synonyms(&ns, &manifest, &q_fuzzy, None, &syns)
+            .unwrap();
+        assert_eq!(res.results.len(), 1);
+        assert_eq!(res.results[0].doc_id.0, "d-color");
+
+        // match_bool_prefix: "kottu roti spic" matches "fiery koththu special"
+        // (multi-word leading synonym + prefix synonym expansion "spic" -> "spicy" -> "fiery").
+        let q_mbp = syn_query(serde_json::json!({
+            "match_bool_prefix": { "query": "kottu roti spic", "fields": ["title"], "operator": "and" },
+            "max_results": 10
+        }));
+        let res = searcher
+            .search_with_synonyms(&ns, &manifest, &q_mbp, None, &syns)
+            .unwrap();
+        assert_eq!(res.results.len(), 1);
+        assert_eq!(res.results[0].doc_id.0, "d-koththu");
+    }
+
+    #[test]
+    fn synonyms_apply_via_search_analyzer_without_reindexing_and_respect_bloom() {
+        use kosha_core::Field;
+        use kosha_segment::SegmentWriter;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ns = NamespaceId("syn-online".into());
+        let s0 = kosha_core::SegmentId("seg-0".into());
+        let s1 = kosha_core::SegmentId("seg-1".into());
+
+        // Write two legacy segments WITHOUT any synonym configuration in their footers.
+        let mut w0 = SegmentWriter::new(s0.clone(), dir.path().join(&ns.0).join(&s0.0));
+        w0.add_document(
+            DocumentId("d-seg0".into()),
+            vec![Field::text("title", "fresh koththu")],
+        );
+        let f0 = w0.finalize(Bm25Params::default()).unwrap();
+
+        let mut w1 = SegmentWriter::new(s1.clone(), dir.path().join(&ns.0).join(&s1.0));
+        w1.add_document(
+            DocumentId("d-seg1".into()),
+            vec![Field::text("title", "fresh biryani")],
+        );
+        let f1 = w1.finalize(Bm25Params::default()).unwrap();
+
+        // Later, attach a query-time `default_search_analyzer` with synonyms (no reindex).
+        let schema = kosha_core::NamespaceSchema {
+            default_search_analyzer: vec!["standard".into(), "synonym:dishes".into()],
+            ..Default::default()
+        };
+
+        let manifest = Manifest {
+            version: 2,
+            segments: vec![
+                ManifestEntry {
+                    segment_id: s0,
+                    doc_count: f0.doc_count,
+                    time_bounds: None,
+                    inverted_prefix_index: false,
+                },
+                ManifestEntry {
+                    segment_id: s1,
+                    doc_count: f1.doc_count,
+                    time_bounds: None,
+                    inverted_prefix_index: false,
+                },
+            ],
+            schema: Some(schema.clone()),
+            ..Default::default()
+        };
+
+        let mut syns = ResolvedSynonyms::new();
+        syns.insert(
+            "dishes".into(),
+            make_synonym_set("dishes", &["kottu roti, koththu"]),
+        );
+
+        let q = syn_query(serde_json::json!({
+            "query_text": "kottu roti",
+            "operator": "and",
+            "max_results": 10
+        }));
+
+        // Bloom check must NOT prune seg-0 (contains "koththu") and MAY prune seg-1 ("biryani").
+        let cfg = schema.resolve().unwrap();
+        let qa = QueryAnalysis::new_with_analysis(&q, Some(&cfg), &syns);
+        assert!(segment_may_match_query_terms(&qa, TermBloomMode::And, &f0));
+        assert!(!segment_may_match_query_terms(&qa, TermBloomMode::And, &f1));
+
+        let searcher = Searcher::new(dir.path().to_path_buf());
+        let res = searcher
+            .search_with_synonyms(&ns, &manifest, &q, None, &syns)
+            .unwrap();
+        assert_eq!(res.results.len(), 1);
+        assert_eq!(res.results[0].doc_id.0, "d-seg0");
     }
 }

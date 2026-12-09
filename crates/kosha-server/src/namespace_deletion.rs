@@ -639,7 +639,7 @@ impl AppState {
 
     /// Every namespace id under `tenant/` that the control store or this
     /// writer knows.
-    fn tenant_namespaces(&self, tenant: &str) -> Result<Vec<NamespaceId>, KoshaError> {
+    pub(crate) fn tenant_namespaces(&self, tenant: &str) -> Result<Vec<NamespaceId>, KoshaError> {
         let prefix = format!("{tenant}/");
         let mut ids: Vec<NamespaceId> = {
             let controller = self.controller.lock().unwrap();
@@ -779,6 +779,20 @@ impl AppState {
                     self.erase_exports_for(record, || self.delete_tenant_exports(tenant))
                 {
                     errors.push(format!("deleting the tenant's exports failed: {e}"));
+                }
+                // Tenant-scoped synonym sets (#947).
+                if let Err(e) = self
+                    .controller
+                    .lock()
+                    .unwrap()
+                    .delete_tenant_synonym_sets(tenant)
+                {
+                    errors.push(format!("deleting the tenant's synonym sets failed: {e}"));
+                } else {
+                    if self.control_plane_kind == "in-memory" {
+                        crate::synonyms::remove_local_tenant(&self.data_dir, tenant);
+                    }
+                    self.synonym_cache.invalidate_tenant(tenant);
                 }
                 let (deleted, remote_error) = self.reclaim_remote_prefix(tenant);
                 objects = deleted;

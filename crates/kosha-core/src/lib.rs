@@ -11,6 +11,7 @@ pub mod prefix;
 pub mod rank;
 pub mod schema_evolution;
 pub mod stopwords;
+pub mod synonyms;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -45,6 +46,12 @@ pub use prefix::{
     MAX_COMPLETE_SCAN_TERMS, MAX_COMPLETE_SIZE, MAX_PREFIX_MAX_EXPANSIONS,
 };
 pub use rank::{CompiledRankBy, RankBySpec};
+pub use synonyms::{
+    ResolvedSynonyms, SynonymAlt, SynonymLookup, SynonymRule, SynonymSet, SynonymSetSummary,
+    SynonymSlot, DEFAULT_SYNONYM_LIST_LIMIT, MAX_SYNONYM_EXPANSIONS_PER_TOKEN,
+    MAX_SYNONYM_LIST_LIMIT, MAX_SYNONYM_PHRASE_TOKENS, MAX_SYNONYM_RULES_PER_SET,
+    MAX_SYNONYM_RULE_BYTES, MAX_SYNONYM_SETS_PER_TENANT, MAX_SYNONYM_SET_NAME_BYTES,
+};
 
 /// Live writer-lease holder metadata for a namespace or shard (sharding v2 P2-1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -613,6 +620,68 @@ pub trait ControlStore: Send + Sync {
         _namespace: &str,
     ) -> Result<(), KoshaError> {
         Ok(())
+    }
+
+    // ── Tenant-scoped synonym sets (#947) ─────────────────────────────────
+
+    /// Create or replace a named synonym set for `tenant`.
+    fn put_synonym_set(
+        &mut self,
+        _tenant: &str,
+        _name: &str,
+        _rules: Vec<String>,
+    ) -> Result<SynonymSet, KoshaError> {
+        Err(KoshaError::ControlPlane(
+            "this control store holds no synonym sets".into(),
+        ))
+    }
+
+    /// Fetch one synonym set by `(tenant, name)`.
+    fn get_synonym_set(
+        &self,
+        _tenant: &str,
+        _name: &str,
+    ) -> Result<Option<SynonymSet>, KoshaError> {
+        Ok(None)
+    }
+
+    /// Fetch a batch of named synonym sets for `tenant` (used on the query path
+    /// to resolve only the sets referenced by an active namespace schema).
+    fn get_synonym_sets(
+        &self,
+        tenant: &str,
+        names: &[String],
+    ) -> Result<std::collections::BTreeMap<String, SynonymSet>, KoshaError> {
+        let mut out = std::collections::BTreeMap::new();
+        for name in names {
+            if let Some(set) = self.get_synonym_set(tenant, name)? {
+                out.insert(name.clone(), set);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Paginated listing of synonym sets for `tenant`, ordered by `name`.
+    /// Returns `(page, has_more)`.
+    fn list_synonym_sets(
+        &self,
+        _tenant: &str,
+        _prefix: Option<&str>,
+        _after: Option<&str>,
+        _limit: usize,
+    ) -> Result<(Vec<SynonymSetSummary>, bool), KoshaError> {
+        Ok((Vec::new(), false))
+    }
+
+    /// Delete one synonym set by `(tenant, name)`. Returns `true` if removed.
+    fn delete_synonym_set(&mut self, _tenant: &str, _name: &str) -> Result<bool, KoshaError> {
+        Ok(false)
+    }
+
+    /// Delete every synonym set belonging to `tenant` (used by tenant erasure).
+    /// Returns the number of sets removed.
+    fn delete_tenant_synonym_sets(&mut self, _tenant: &str) -> Result<u64, KoshaError> {
+        Ok(0)
     }
 }
 

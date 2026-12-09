@@ -61,6 +61,7 @@ mod opensearch_scroll;
 mod placement;
 mod shard_forward;
 mod shard_split;
+mod synonyms;
 // Self-service console (#345): sign-up, sessions, OAuth/SSO, `/console`.
 #[cfg(all(test, feature = "s3"))]
 mod cache_startup_tests;
@@ -593,6 +594,9 @@ struct AppState {
     knn_self_heals: Mutex<HashMap<(String, String), Instant>>,
     /// Whole-response cache for POST /search — see [`ResultCache`].
     result_cache: Mutex<ResultCache>,
+    /// Lazy bounded cache of tenant synonym sets referenced by active schemas
+    /// (#947) — see [`synonyms::SynonymCache`].
+    synonym_cache: synonyms::SynonymCache,
     /// Rerank providers (`SearchQuery.rerank`) and their metrics; see
     /// [`rerank`].
     rerankers: rerank::RerankRegistry,
@@ -2791,7 +2795,7 @@ impl AppState {
         // ── Control plane: in-memory or Postgres ─────────────────────────
         #[cfg_attr(not(feature = "postgres"), allow(unused_mut))]
         let mut control_plane_kind: &'static str = "in-memory";
-        let control_store: Box<dyn ControlStore> = if let Some(store) = options.control_store {
+        let mut control_store: Box<dyn ControlStore> = if let Some(store) = options.control_store {
             store
         } else if let Ok(db_url) = std::env::var("DATABASE_URL") {
             #[cfg(feature = "postgres")]
@@ -2859,6 +2863,9 @@ impl AppState {
             println!("control plane: in-memory (no DATABASE_URL)");
             Box::new(kosha_control::Controller::new())
         };
+        if control_plane_kind == "in-memory" {
+            synonyms::restore_local_synonyms(&data_dir, control_store.as_mut());
+        }
 
         // ── Restore manifests from the control store ───────────────────────
         // The Indexer starts empty on every boot; without this, previously
@@ -3490,6 +3497,9 @@ impl AppState {
             #[cfg(feature = "s3")]
             knn_self_heals: Mutex::new(HashMap::new()),
             result_cache: Mutex::new(result_cache),
+            synonym_cache: synonyms::SynonymCache::new(
+                manifest_follow::refresh_interval_from_env().unwrap_or(Duration::from_secs(5)),
+            ),
             rerankers: rerank::RerankRegistry::from_env(),
             embedders: embedding::EmbedderRegistry::from_env(),
             posting_blob_presence: Mutex::new(HashMap::new()),
@@ -7609,9 +7619,18 @@ impl AppState {
         exact_quantized_vectors: bool,
     ) -> HydrationOutcome {
         // The query is analyzed per segment with the chains its footer
-        // records (#220), so which terms (and posting-blob shards) a
-        // segment needs depends on its footer.
-        let query_analysis = kosha_query::QueryAnalysis::new(query);
+        // records (#220), layered with any namespace `search_analyzer` /
+        // `synonym:<set>` overrides (#947), so which terms (and posting-blob
+        // shards) a segment needs depends on its footer and current schema.
+        let analysis_cfg = manifest.schema.as_ref().and_then(|s| s.resolve().ok());
+        let resolved_synonyms =
+            synonyms::resolve_for_schema(self, ns, manifest.schema.as_ref(), false)
+                .unwrap_or_default();
+        let query_analysis = kosha_query::QueryAnalysis::new_with_analysis(
+            query,
+            analysis_cfg.as_ref(),
+            &resolved_synonyms,
+        );
         let needs_bloom_check =
             query.has_prunable_filter() || kosha_query::term_bloom_prune_mode(query).is_some();
         // Single-vector kNN reads its column's index; late interaction
@@ -7767,9 +7786,11 @@ impl AppState {
             let stats_terms = if any_manifest_range_pruned && skip_stats_for_range {
                 None
             } else {
-                kosha_query::namespace_stats_terms_for_segments(
+                kosha_query::namespace_stats_terms_for_segments_with_analysis(
                     query,
                     seg_analysis_meta.iter().copied(),
+                    analysis_cfg.as_ref(),
+                    &resolved_synonyms,
                 )
                 .filter(|t| !t.is_empty())
             };
@@ -8859,14 +8880,24 @@ impl AppState {
             .zip(&footers)
             .filter_map(|(path, f)| f.as_deref().map(|footer| (path.clone(), footer)))
             .collect();
-        let query_analysis = kosha_query::QueryAnalysis::new(query);
+        let analysis_cfg = manifest.schema.as_ref().and_then(|s| s.resolve().ok());
+        let resolved_synonyms =
+            synonyms::resolve_for_schema(self, ns, manifest.schema.as_ref(), false)
+                .unwrap_or_default();
+        let query_analysis = kosha_query::QueryAnalysis::new_with_analysis(
+            query,
+            analysis_cfg.as_ref(),
+            &resolved_synonyms,
+        );
         let stats_terms =
             if any_manifest_range_pruned && kosha_query::range_prune_skips_bm25_stats() {
                 None
             } else {
-                kosha_query::namespace_stats_terms_for_segments(
+                kosha_query::namespace_stats_terms_for_segments_with_analysis(
                     query,
                     seg_analysis_meta.iter().copied(),
+                    analysis_cfg.as_ref(),
+                    &resolved_synonyms,
                 )
                 .filter(|t| !t.is_empty())
             };
@@ -12525,7 +12556,11 @@ fn admin_may_act_for_tenant(method: &str, path: &str) -> bool {
             | ("POST", "/v1/billing/checkout")
             | ("POST", "/v1/billing/portal")
             | ("GET", "/v1/usage")
-    )
+            | ("GET", "/v1/synonyms")
+    ) || matches!(method, "GET" | "PUT" | "DELETE")
+        && bare
+            .strip_prefix("/v1/synonyms/")
+            .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
 }
 
 /// For a request made with an admin credential: `Ok(None)` without
@@ -12546,7 +12581,7 @@ fn acting_tenant(
         return Err(api_error(
             ErrorCode::InvalidArgument,
             "x-kosha-tenant is accepted only on GET /v1/billing, POST /v1/billing/checkout, \
-             POST /v1/billing/portal and GET /v1/usage",
+             POST /v1/billing/portal, GET /v1/usage and /v1/synonyms routes",
         ));
     }
     let tenant = named.trim();
@@ -12830,9 +12865,11 @@ fn validate_embedding_schema_field_types(schema: &serde_json::Value) -> Result<(
 /// field's `stopwords`)
 /// and embedding declarations pass through unchanged.
 fn parse_namespace_schema(value: &serde_json::Value) -> Result<serde_json::Value, String> {
-    const EXTENSIONS: [&str; 5] = [
+    const EXTENSIONS: [&str; 7] = [
         "default_analyzer",
         "default_stopwords",
+        "default_search_analyzer",
+        "default_search_stopwords",
         "default_operator",
         "dynamic_mapping",
         "total_fields_limit",
@@ -12885,7 +12922,7 @@ fn parse_namespace_schema(value: &serde_json::Value) -> Result<serde_json::Value
                         .ok_or_else(|| format!("schema field '{name}': '{key}' must be a bool"))?;
                     canonical.insert(key.clone(), serde_json::json!(flag));
                 }
-                "analyzer" => {
+                "analyzer" | "search_analyzer" => {
                     let analyzers: Vec<String> = match v {
                         serde_json::Value::String(a) => vec![a.clone()],
                         serde_json::Value::Array(items) => items
@@ -12893,17 +12930,17 @@ fn parse_namespace_schema(value: &serde_json::Value) -> Result<serde_json::Value
                             .map(|a| a.as_str().map(str::to_owned))
                             .collect::<Option<_>>()
                             .ok_or_else(|| {
-                                format!("schema field '{name}': 'analyzer' must be strings")
+                                format!("schema field '{name}': '{key}' must be strings")
                             })?,
                         _ => {
                             return Err(format!(
-                                "schema field '{name}': 'analyzer' must be a list of strings"
+                                "schema field '{name}': '{key}' must be a list of strings"
                             ))
                         }
                     };
-                    canonical.insert("analyzer".into(), serde_json::json!(analyzers));
+                    canonical.insert(key.clone(), serde_json::json!(analyzers));
                 }
-                "stopwords" | "embedding" => {
+                "stopwords" | "search_stopwords" | "embedding" => {
                     canonical.insert(key.clone(), v.clone());
                 }
                 other => return Err(format!("schema field '{name}' has unknown key '{other}'")),
@@ -12997,6 +13034,9 @@ fn handle_create_namespace(body: &[u8], tenant: &str, state: &AppState) -> Strin
     let typed_schema: kosha_core::NamespaceSchema =
         serde_json::from_value(schema.clone()).unwrap_or_default();
     if let Err(e) = check_embedding_models(state, &typed_schema, None) {
+        return api_error(ErrorCode::InvalidArgument, &e);
+    }
+    if let Err(e) = synonyms::validate_schema_synonym_sets(state, tenant, &typed_schema) {
         return api_error(ErrorCode::InvalidArgument, &e);
     }
     let id = NamespaceId(tenant_namespace(tenant, name));
@@ -15473,6 +15513,19 @@ fn search_post_in(
     };
     let search_query = first_stage.as_ref().unwrap_or(&query);
 
+    let force_fresh_synonyms =
+        consistency == unindexed::Consistency::Strong || max_staleness == Some(Duration::ZERO);
+    let resolved_synonyms = match synonyms::resolve_for_schema(
+        state,
+        &ns,
+        searched.schema.as_ref(),
+        force_fresh_synonyms,
+    ) {
+        Ok(syns) => syns,
+        Err(e) => return server_error("synonym resolution failed", &e),
+    };
+    let synonym_fp = kosha_core::synonyms::synonyms_revision_fingerprint(&resolved_synonyms);
+
     let time_dependent = retention_straddling
         || query
             .score_modifiers()
@@ -15496,6 +15549,9 @@ fn search_post_in(
                 .collect();
             generations.sort_unstable();
             canonical.push_str(&serde_json::to_string(&generations).unwrap());
+            if !synonym_fp.is_empty() {
+                canonical.push_str(&synonym_fp);
+            }
             (ns.0.clone(), manifest.version, canonical)
         })
     } else {
@@ -15767,7 +15823,7 @@ fn search_post_in(
         search_query
     };
 
-    match state.searcher.search_with_hydrators_and_plan(
+    match state.searcher.search_with_hydrators_plan_and_synonyms(
         &ns,
         searched,
         effective_query,
@@ -15776,6 +15832,7 @@ fn search_post_in(
         vector_fetch,
         hydration.knn_pruned.as_ref(),
         (!hydration.count_only_segments.is_empty()).then_some(&hydration.count_only_segments),
+        &resolved_synonyms,
     ) {
         Ok((mut result, phases)) => {
             // Scoring is done; a reranker round trip must not hold a
@@ -16632,7 +16689,12 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
     #[cfg(not(feature = "s3"))]
     let vector_fetch: Option<kosha_query::VectorSpanFetch<'_>> = None;
 
-    match state.searcher.search_with_hydrators_and_plan(
+    let resolved_synonyms =
+        match synonyms::resolve_for_schema(state, &ns, searched.schema.as_ref(), false) {
+            Ok(syns) => syns,
+            Err(e) => return server_error("synonym resolution failed", &e),
+        };
+    match state.searcher.search_with_hydrators_plan_and_synonyms(
         &ns,
         searched,
         &query,
@@ -16641,6 +16703,7 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
         vector_fetch,
         hydration.knn_pruned.as_ref(),
         (!hydration.count_only_segments.is_empty()).then_some(&hydration.count_only_segments),
+        &resolved_synonyms,
     ) {
         Ok((mut result, phases)) => {
             result.exhaustive_search_count = view.exhaustive_search_count();
@@ -17010,6 +17073,9 @@ fn handle_put_schema_with_ns(
         &schema,
         previous.as_ref().and_then(|m| m.schema.as_ref()),
     ) {
+        return api_error(ErrorCode::InvalidArgument, &e);
+    }
+    if let Err(e) = synonyms::validate_schema_synonym_sets(state, tenant, &schema) {
         return api_error(ErrorCode::InvalidArgument, &e);
     }
     // Refused while a delete of it runs here (`delete_gate`); held to the answer.
@@ -21522,6 +21588,50 @@ mod tests {
         ) -> Result<(), KoshaError> {
             ControlStore::compare_and_swap_manifests_batch(&mut *self.inner.lock().unwrap(), ops)
         }
+        fn put_synonym_set(
+            &mut self,
+            tenant: &str,
+            name: &str,
+            rules: Vec<String>,
+        ) -> Result<kosha_core::SynonymSet, KoshaError> {
+            ControlStore::put_synonym_set(&mut *self.inner.lock().unwrap(), tenant, name, rules)
+        }
+        fn get_synonym_set(
+            &self,
+            tenant: &str,
+            name: &str,
+        ) -> Result<Option<kosha_core::SynonymSet>, KoshaError> {
+            ControlStore::get_synonym_set(&*self.inner.lock().unwrap(), tenant, name)
+        }
+        fn get_synonym_sets(
+            &self,
+            tenant: &str,
+            names: &[String],
+        ) -> Result<std::collections::BTreeMap<String, kosha_core::SynonymSet>, KoshaError>
+        {
+            ControlStore::get_synonym_sets(&*self.inner.lock().unwrap(), tenant, names)
+        }
+        fn list_synonym_sets(
+            &self,
+            tenant: &str,
+            prefix: Option<&str>,
+            after: Option<&str>,
+            limit: usize,
+        ) -> Result<(Vec<kosha_core::SynonymSetSummary>, bool), KoshaError> {
+            ControlStore::list_synonym_sets(
+                &*self.inner.lock().unwrap(),
+                tenant,
+                prefix,
+                after,
+                limit,
+            )
+        }
+        fn delete_synonym_set(&mut self, tenant: &str, name: &str) -> Result<bool, KoshaError> {
+            ControlStore::delete_synonym_set(&mut *self.inner.lock().unwrap(), tenant, name)
+        }
+        fn delete_tenant_synonym_sets(&mut self, tenant: &str) -> Result<u64, KoshaError> {
+            ControlStore::delete_tenant_synonym_sets(&mut *self.inner.lock().unwrap(), tenant)
+        }
     }
 
     impl SharedManifestStore {
@@ -26022,6 +26132,10 @@ mod tests {
             "POST /v1/billing/checkout",
             "POST /v1/billing/portal",
             "GET /v1/usage?from=2026-11-01",
+            "GET /v1/synonyms",
+            "GET /v1/synonyms/dishes",
+            "PUT /v1/synonyms/dishes",
+            "DELETE /v1/synonyms/dishes",
         ] {
             let caller = caller_for(&state, "sk-alice", Some("acme"), line);
             assert_eq!(caller.authentication, Ok("acme".into()), "{line}");

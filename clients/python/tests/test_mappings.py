@@ -145,3 +145,58 @@ def test_get_mapping_returns_multi_fields_and_analyzers(monkeypatch):
     assert props["title"] == {"type": "text", "fields": {"keyword": {"type": "keyword"}}}
     assert props["path"]["analyzer"] == "path_hierarchy"
     assert "title.keyword" not in props
+
+
+def test_synonym_graph_and_search_analyzer_translate_to_schema_and_inline_sets():
+    settings = {
+        "analysis": {
+            "filter": {
+                "food_syn": {
+                    "type": "synonym_graph",
+                    "synonyms": ["kottu roti, koththu", "spicy, fiery"],
+                },
+                "shared_syn": {
+                    "type": "synonym",
+                    "synonyms_set": "global_terms",
+                },
+            },
+            "analyzer": {
+                "food_search": {
+                    "type": "custom",
+                    "tokenizer": "standard",
+                    "filter": ["lowercase", "food_syn"],
+                },
+                "default_search": {
+                    "type": "custom",
+                    "tokenizer": "standard",
+                    "filter": ["lowercase", "shared_syn"],
+                },
+            },
+        }
+    }
+    mappings = {
+        "properties": {
+            "name": {
+                "type": "text",
+                "analyzer": "standard",
+                "search_analyzer": "food_search",
+            }
+        }
+    }
+    inline: dict[str, list[str]] = {}
+    schema = IndexOps._schema_from_mappings(
+        mappings, settings, index_name="menu", inline_synonyms=inline
+    )
+    assert schema is not None
+    assert schema["fields"]["name"]["analyzer"] == ["standard"]
+    assert schema["fields"]["name"]["search_analyzer"] == [
+        "standard",
+        "lowercase",
+        "synonym:_es_menu_food_syn",
+    ]
+    assert schema["default_search_analyzer"] == [
+        "standard",
+        "lowercase",
+        "synonym:global_terms",
+    ]
+    assert inline == {"_es_menu_food_syn": ["kottu roti, koththu", "spicy, fiery"]}

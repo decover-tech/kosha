@@ -94,6 +94,9 @@ pub struct Controller {
     /// Tenant-scoped namespace aliases (#707), the in-memory twin of
     /// `kosha.namespace_aliases`: `(tenant, alias) -> {tenant-relative ns}`.
     aliases: HashMap<(String, String), BTreeSet<String>>,
+    /// Tenant-scoped synonym sets (#947), the in-memory twin of
+    /// `kosha.synonym_sets`: `(tenant, set_name) -> SynonymSet`.
+    synonym_sets: BTreeMap<(String, String), kosha_core::SynonymSet>,
 }
 
 /// One namespace's writer lease.
@@ -120,6 +123,7 @@ impl Controller {
             deletions: deletion::DeletionLog::default(),
             exports: export::ExportLog::default(),
             aliases: HashMap::new(),
+            synonym_sets: BTreeMap::new(),
         }
     }
 
@@ -188,6 +192,116 @@ impl Controller {
         for key in empty_keys {
             self.aliases.remove(&key);
         }
+    }
+
+    pub fn put_synonym_set(
+        &mut self,
+        tenant: &str,
+        name: &str,
+        rules: Vec<String>,
+    ) -> Result<kosha_core::SynonymSet, KoshaError> {
+        kosha_core::synonyms::validate_synonym_set_name(name).map_err(KoshaError::InvalidQuery)?;
+        let (normalized, rule_count) = kosha_core::synonyms::validate_and_normalize_rules(&rules)
+            .map_err(KoshaError::InvalidQuery)?;
+        let key = (tenant.to_string(), name.to_string());
+        if !self.synonym_sets.contains_key(&key) {
+            let existing_count = self
+                .synonym_sets
+                .range((tenant.to_string(), String::new())..)
+                .take_while(|((t, _), _)| t == tenant)
+                .count();
+            if existing_count >= kosha_core::MAX_SYNONYM_SETS_PER_TENANT {
+                return Err(KoshaError::InvalidQuery(format!(
+                    "tenant has reached the maximum of {} synonym sets",
+                    kosha_core::MAX_SYNONYM_SETS_PER_TENANT
+                )));
+            }
+        }
+        let revision = kosha_core::synonyms::synonym_set_revision(&normalized);
+        let updated_at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+        let set = kosha_core::SynonymSet {
+            name: name.to_string(),
+            rules: normalized,
+            rule_count,
+            revision,
+            updated_at_ms,
+        };
+        self.synonym_sets.insert(key, set.clone());
+        Ok(set)
+    }
+
+    pub fn get_synonym_set(&self, tenant: &str, name: &str) -> Option<kosha_core::SynonymSet> {
+        self.synonym_sets
+            .get(&(tenant.to_string(), name.to_string()))
+            .cloned()
+    }
+
+    pub fn list_synonym_sets(
+        &self,
+        tenant: &str,
+        prefix: Option<&str>,
+        after: Option<&str>,
+        limit: usize,
+    ) -> (Vec<kosha_core::SynonymSetSummary>, bool) {
+        let cap = limit.clamp(1, kosha_core::MAX_SYNONYM_LIST_LIMIT);
+        let start_name = match (prefix, after) {
+            (Some(p), Some(a)) => {
+                if a > p {
+                    a.to_string()
+                } else {
+                    p.to_string()
+                }
+            }
+            (Some(p), None) => p.to_string(),
+            (None, Some(a)) => a.to_string(),
+            (None, None) => String::new(),
+        };
+        let mut page = Vec::new();
+        let mut has_more = false;
+        for ((t, name), set) in self.synonym_sets.range((tenant.to_string(), start_name)..) {
+            if t != tenant {
+                break;
+            }
+            if let Some(a) = after {
+                if name.as_str() <= a {
+                    continue;
+                }
+            }
+            if let Some(p) = prefix {
+                if !name.starts_with(p) {
+                    break;
+                }
+            }
+            if page.len() == cap {
+                has_more = true;
+                break;
+            }
+            page.push(kosha_core::SynonymSetSummary::from(set));
+        }
+        (page, has_more)
+    }
+
+    pub fn delete_synonym_set(&mut self, tenant: &str, name: &str) -> bool {
+        self.synonym_sets
+            .remove(&(tenant.to_string(), name.to_string()))
+            .is_some()
+    }
+
+    pub fn delete_tenant_synonym_sets(&mut self, tenant: &str) -> u64 {
+        let keys: Vec<(String, String)> = self
+            .synonym_sets
+            .range((tenant.to_string(), String::new())..)
+            .take_while(|((t, _), _)| t == tenant)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let count = keys.len() as u64;
+        for key in keys {
+            self.synonym_sets.remove(&key);
+        }
+        count
     }
 
     /// Delete a namespace, keeping its retired version. See
@@ -751,6 +865,36 @@ impl ControlStore for Controller {
     ) -> Result<(), KoshaError> {
         self.remove_aliases_for_namespace(tenant, namespace);
         Ok(())
+    }
+    fn put_synonym_set(
+        &mut self,
+        tenant: &str,
+        name: &str,
+        rules: Vec<String>,
+    ) -> Result<kosha_core::SynonymSet, KoshaError> {
+        self.put_synonym_set(tenant, name, rules)
+    }
+    fn get_synonym_set(
+        &self,
+        tenant: &str,
+        name: &str,
+    ) -> Result<Option<kosha_core::SynonymSet>, KoshaError> {
+        Ok(self.get_synonym_set(tenant, name))
+    }
+    fn list_synonym_sets(
+        &self,
+        tenant: &str,
+        prefix: Option<&str>,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<kosha_core::SynonymSetSummary>, bool), KoshaError> {
+        Ok(self.list_synonym_sets(tenant, prefix, after, limit))
+    }
+    fn delete_synonym_set(&mut self, tenant: &str, name: &str) -> Result<bool, KoshaError> {
+        Ok(self.delete_synonym_set(tenant, name))
+    }
+    fn delete_tenant_synonym_sets(&mut self, tenant: &str) -> Result<u64, KoshaError> {
+        Ok(self.delete_tenant_synonym_sets(tenant))
     }
     fn acquire_writer_lease(
         &mut self,

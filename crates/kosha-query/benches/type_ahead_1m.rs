@@ -138,6 +138,7 @@ fn build_corpus(root: &Path, docs: usize, blocked_v9: bool) -> Manifest {
         fields: field_analyzers,
         embedding_models: Default::default(),
         unindexed: Default::default(),
+        ..Default::default()
     };
 
     let mut manifest = Manifest {

@@ -9,6 +9,7 @@ compatibility adapter; ``Namespace.native`` is the wire-level escape hatch.
 from __future__ import annotations
 
 import asyncio
+import urllib.parse
 from collections.abc import AsyncIterable, AsyncIterator, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
@@ -699,6 +700,39 @@ class Kosha:
         means the provider takes any model id)."""
         return list(self._t.request("GET", "v1/embedding-models").get("models") or [])
 
+    def put_synonym_set(self, name: str, rules: Sequence[str]) -> dict:
+        """Create or replace a tenant-scoped Solr-format synonym set (#947)."""
+        encoded = urllib.parse.quote(name, safe="")
+        return self._t.request("PUT", f"v1/synonyms/{encoded}", {"rules": list(rules)})
+
+    def get_synonym_set(self, name: str) -> dict:
+        """Fetch one tenant synonym set's rules and metadata (#947)."""
+        encoded = urllib.parse.quote(name, safe="")
+        return self._t.request("GET", f"v1/synonyms/{encoded}")
+
+    def list_synonym_sets(
+        self,
+        *,
+        limit: int | None = None,
+        after: str | None = None,
+        prefix: str | None = None,
+    ) -> dict:
+        """List the tenant's synonym sets with cursor pagination (#947)."""
+        params: dict[str, Any] = {}
+        if limit is not None:
+            params["limit"] = _positive("limit", limit)
+        if after is not None:
+            params["after"] = after
+        if prefix is not None:
+            params["prefix"] = prefix
+        qs = f"?{urllib.parse.urlencode(params)}" if params else ""
+        return self._t.request("GET", f"v1/synonyms{qs}")
+
+    def delete_synonym_set(self, name: str) -> dict:
+        """Delete a tenant synonym set (409 Conflict if referenced by a schema, #947)."""
+        encoded = urllib.parse.quote(name, safe="")
+        return self._t.request("DELETE", f"v1/synonyms/{encoded}")
+
     def ping(self) -> bool:
         try:
             self._t.request("GET", "v1/healthz")
@@ -747,6 +781,39 @@ class AsyncKosha:
 
     async def list_embedding_models(self) -> list[dict]:
         return list((await self._t.request("GET", "v1/embedding-models")).get("models") or [])
+
+    async def put_synonym_set(self, name: str, rules: Sequence[str]) -> dict:
+        """Create or replace a tenant-scoped Solr-format synonym set (#947)."""
+        encoded = urllib.parse.quote(name, safe="")
+        return await self._t.request("PUT", f"v1/synonyms/{encoded}", {"rules": list(rules)})
+
+    async def get_synonym_set(self, name: str) -> dict:
+        """Fetch one tenant synonym set's rules and metadata (#947)."""
+        encoded = urllib.parse.quote(name, safe="")
+        return await self._t.request("GET", f"v1/synonyms/{encoded}")
+
+    async def list_synonym_sets(
+        self,
+        *,
+        limit: int | None = None,
+        after: str | None = None,
+        prefix: str | None = None,
+    ) -> dict:
+        """List the tenant's synonym sets with cursor pagination (#947)."""
+        params: dict[str, Any] = {}
+        if limit is not None:
+            params["limit"] = _positive("limit", limit)
+        if after is not None:
+            params["after"] = after
+        if prefix is not None:
+            params["prefix"] = prefix
+        qs = f"?{urllib.parse.urlencode(params)}" if params else ""
+        return await self._t.request("GET", f"v1/synonyms{qs}")
+
+    async def delete_synonym_set(self, name: str) -> dict:
+        """Delete a tenant synonym set (409 Conflict if referenced by a schema, #947)."""
+        encoded = urllib.parse.quote(name, safe="")
+        return await self._t.request("DELETE", f"v1/synonyms/{encoded}")
 
     async def ping(self) -> bool:
         try:

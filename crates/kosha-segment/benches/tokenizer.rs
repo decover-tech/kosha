@@ -138,6 +138,7 @@ fn main() {
             fields: Default::default(),
             embedding_models: Default::default(),
             unindexed: Default::default(),
+            ..Default::default()
         };
         let mut best = f64::MAX;
         for round in 0..3 {
