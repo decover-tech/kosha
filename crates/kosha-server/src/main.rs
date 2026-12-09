@@ -160,6 +160,8 @@ mod shutdown;
 mod span_writes;
 mod tenant_key_admin;
 mod tenant_limits;
+#[cfg(test)]
+mod type_ahead_tests;
 mod unindexed;
 #[cfg(feature = "s3")]
 mod upload_gate;
@@ -10623,6 +10625,7 @@ fn warmup_probe_query() -> kosha_core::SearchQuery {
         aggs: std::collections::HashMap::new(),
         wildcard: None,
         fuzzy: None,
+        match_bool_prefix: None,
         match_phrase: None,
         knn: None,
         exact_total_hits: None,
@@ -15391,13 +15394,17 @@ fn search_post_in(
         }
     }
     if let Some(default) = namespace_default_operator(state, &ns, max_staleness) {
-        if query.operator.is_none() && !query.query_text.trim().is_empty() {
+        if query.operator.is_none()
+            && (!query.query_text.trim().is_empty() || query.match_bool_prefix.is_some())
+        {
             query.operator = Some(default);
         }
         // RRF legs carry their own text and operator (#682).
         if let Some(kosha_core::RankBy::Fusion(fusion)) = &mut query.rank_by {
             for leg in &mut fusion.rrf.queries {
-                if leg.operator.is_none() && !leg.query_text.trim().is_empty() {
+                if leg.operator.is_none()
+                    && (!leg.query_text.trim().is_empty() || leg.match_bool_prefix.is_some())
+                {
                     leg.operator = Some(default);
                 }
             }
@@ -16082,7 +16089,8 @@ fn search_plan(
     let text = !query.query_text.trim().is_empty()
         || query.match_phrase.is_some()
         || query.wildcard.is_some()
-        || query.fuzzy.is_some();
+        || query.fuzzy.is_some()
+        || query.match_bool_prefix.is_some();
     // `rank`/`rank_by`/multi-retriever RRF run their own lexical and vector
     // retrievers, so report both sections for them.
     let rrf = query.multi_rrf().is_some();
@@ -16110,6 +16118,7 @@ fn search_plan(
                 kosha_query::Bm25StatsUsed::Segment => "segment",
                 kosha_query::Bm25StatsUsed::SegmentFallback => "segment_fallback",
             },
+            "prefix_expansions_truncated": result.prefix_expansions_truncated,
         })),
         "knn": knn.then(|| serde_json::json!({
             "mode": phases.knn_mode.map(|mode| mode.as_str()),
@@ -16419,6 +16428,7 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
         aggs: std::collections::HashMap::new(),
         wildcard: None,
         fuzzy: None,
+        match_bool_prefix: None,
         match_phrase: None,
         knn: None,
         exact_total_hits: None,
@@ -17636,6 +17646,153 @@ fn search_post_with_ns(
         Err(resp) => return resp,
     };
     search_post(&modified_body, state, obs)
+}
+
+/// `POST /v1/namespaces/{namespace}/complete` (#945): return the top-N
+/// distinct values of a filterable string field matching a prefix, ranked by
+/// an optional numeric `weight_field` (or live document count).
+pub(crate) fn handle_complete_with_ns(
+    namespace: &str,
+    tenant: &str,
+    body: &[u8],
+    state: &AppState,
+) -> String {
+    let scoped_ns = tenant_namespace(tenant, namespace);
+    let mut body_val: serde_json::Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(_) => return api_error(ErrorCode::InvalidArgument, "invalid JSON"),
+    };
+    let Some(obj) = body_val.as_object_mut() else {
+        return api_error(
+            ErrorCode::InvalidArgument,
+            "request body must be a JSON object",
+        );
+    };
+    obj.remove("namespace");
+    let consistency_val = obj.remove("consistency");
+    let consistency = match unindexed::Consistency::from_json(consistency_val.as_ref()) {
+        Ok(c) => c.unwrap_or_else(|| state.default_consistency()),
+        Err(e) => return api_error(ErrorCode::InvalidArgument, &e),
+    };
+    let staleness_val = obj.remove("max_staleness_seconds");
+    let max_staleness = match manifest_follow::parse_max_staleness(staleness_val.as_ref()) {
+        Ok(v) => v,
+        Err(e) => return api_error(ErrorCode::InvalidArgument, &e),
+    };
+    let req: kosha_core::CompleteRequest = match serde_json::from_value(body_val) {
+        Ok(r) => r,
+        Err(e) => {
+            return api_error(
+                ErrorCode::InvalidQuery,
+                &format!("invalid complete query: {e}"),
+            )
+        }
+    };
+    if let Err(e) = req.validate() {
+        return api_error(ErrorCode::InvalidQuery, &e);
+    }
+    let ns = NamespaceId(scoped_ns);
+    let view = match state.search_view(&ns, consistency, max_staleness) {
+        Ok(Some(v)) => v,
+        Ok(None) => return namespace_not_found(&ns.0),
+        Err(resp) => return resp,
+    };
+    if let Some(ref schema) = view.base.schema {
+        if schema.store_only(&req.field) {
+            return api_error(
+                ErrorCode::InvalidQuery,
+                &format!("field {:?} is store-only (indexed: false)", req.field),
+            );
+        }
+        if let Some(ref wf) = req.weight_field {
+            if schema.store_only(wf) {
+                return api_error(
+                    ErrorCode::InvalidQuery,
+                    &format!("weight_field {:?} is store-only (indexed: false)", wf),
+                );
+            }
+        }
+    }
+    #[cfg(feature = "s3")]
+    if state.s3_storage.is_some() {
+        // Hydrate only the filter columns needed by `/complete` (`field`,
+        // optional `weight_field`, and any fields in `filter`).
+        let mut sort = vec![kosha_core::SortSpec {
+            fields: HashMap::from([(
+                req.field.clone(),
+                kosha_core::SortOrder {
+                    order: "asc".into(),
+                    missing: None,
+                },
+            )]),
+            geo_distance: None,
+        }];
+        if let Some(ref wf) = req.weight_field {
+            sort.push(kosha_core::SortSpec {
+                fields: HashMap::from([(
+                    wf.clone(),
+                    kosha_core::SortOrder {
+                        order: "desc".into(),
+                        missing: None,
+                    },
+                )]),
+                geo_distance: None,
+            });
+        }
+        let hydration_query = SearchQuery {
+            query_text: String::new(),
+            max_results: 0,
+            from: 0,
+            bm25_params: Default::default(),
+            filter: req.filter.clone(),
+            sort,
+            search_after: None,
+            highlight: None,
+            aggs: HashMap::new(),
+            wildcard: None,
+            fuzzy: None,
+            match_bool_prefix: None,
+            match_phrase: None,
+            knn: None,
+            sparse_knn: None,
+            exact_total_hits: None,
+            total_hits_cap: None,
+            operator: None,
+            no_cache: Some(true),
+            collapse: None,
+            limit_per: None,
+            source_includes: None,
+            source_excludes: None,
+            rank: None,
+            mode: None,
+            fields: Vec::new(),
+            rank_by: None,
+            rerank: None,
+        };
+        let hydration_request = Arc::new(RequestHydration::new(state.hydrate_request_max_bytes));
+        let mut segment_pins = state.pin_search_footers(&ns, &view.base);
+        let outcome = state.hydrate_segments_for_search(
+            &ns,
+            &view.base,
+            &hydration_query,
+            &hydration_request,
+            Some((&mut segment_pins, &view.search)),
+        );
+        if let Some(resp) = hydration_error_response(&outcome) {
+            return resp;
+        }
+    }
+    let mut res =
+        match state
+            .searcher
+            .complete(&ns, &view.search, &req, Some(&view.search.tombstones))
+        {
+            Ok(r) => r,
+            Err(KoshaError::InvalidQuery(msg)) => return api_error(ErrorCode::InvalidQuery, &msg),
+            Err(e) => return api_error(ErrorCode::Internal, &format!("complete error: {e}")),
+        };
+    res.exhaustive_search_count = view.exhaustive_search_count();
+    json_ok(&res)
 }
 
 fn handle_flush_with_ns(namespace: &str, tenant: &str, body: &[u8], state: &AppState) -> String {
@@ -20154,11 +20311,13 @@ fn query_filter_fields(query: &SearchQuery) -> Option<FilterFields> {
 fn query_needs_full_inverted_dict(query: &SearchQuery) -> bool {
     query.wildcard.is_some()
         || query.fuzzy.is_some()
+        || query.has_prefix_expansion()
         || token_filter_terms_for_query(query).is_none()
         || query.rrf_subqueries().is_some_and(|mut subs| {
             subs.any(|sub| {
                 sub.wildcard.is_some()
                     || sub.fuzzy.is_some()
+                    || sub.has_prefix_expansion()
                     || token_filter_terms_for_query(&sub).is_none()
             })
         })
@@ -20200,7 +20359,7 @@ fn posting_terms_for_segments<'a>(
     analysis: &kosha_query::QueryAnalysis,
     segments: impl IntoIterator<Item = (Option<&'a kosha_core::SegmentAnalysis>, bool)>,
 ) -> Vec<String> {
-    if query.wildcard.is_some() || query.fuzzy.is_some() {
+    if query.wildcard.is_some() || query.fuzzy.is_some() || query.has_prefix_expansion() {
         return Vec::new();
     }
     // A token filter's prefix expands per segment, like a wildcard.
@@ -20261,9 +20420,9 @@ fn posting_blob_files_for_segments<'a>(
     analysis: &kosha_query::QueryAnalysis,
     segments: impl IntoIterator<Item = (Option<&'a kosha_core::SegmentAnalysis>, bool)>,
 ) -> Vec<String> {
-    // Wildcard and fuzzy (#201) terms are only known once each segment's
-    // dictionary is expanded: every shard may hold one.
-    if query.wildcard.is_some() || query.fuzzy.is_some() {
+    // Wildcard, fuzzy (#201) and prefix-expanding (#945) terms are only known
+    // once each segment's dictionary is expanded: every shard may hold one.
+    if query.wildcard.is_some() || query.fuzzy.is_some() || query.has_prefix_expansion() {
         return kosha_segment::all_posting_blob_files();
     }
     // So may a token filter's prefix.
@@ -29876,6 +30035,7 @@ mod tests {
             aggs: std::collections::HashMap::new(),
             wildcard: None,
             fuzzy: None,
+            match_bool_prefix: None,
             match_phrase: None,
             knn: None,
             exact_total_hits: None,
@@ -30363,6 +30523,7 @@ mod tests {
             aggs: std::collections::HashMap::new(),
             wildcard: None,
             fuzzy: None,
+            match_bool_prefix: None,
             match_phrase: None,
             knn: None,
             exact_total_hits: None,
@@ -33857,6 +34018,7 @@ mod tests {
             aggs: std::collections::HashMap::new(),
             wildcard: None,
             fuzzy: None,
+            match_bool_prefix: None,
             match_phrase: None,
             knn: None,
             exact_total_hits: None,

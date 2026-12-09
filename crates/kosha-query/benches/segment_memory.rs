@@ -227,6 +227,7 @@ fn mk_query(text: &str) -> SearchQuery {
         aggs: HashMap::new(),
         wildcard: None,
         fuzzy: None,
+        match_bool_prefix: None,
         match_phrase: None,
         knn: None,
         exact_total_hits: None,
@@ -332,6 +333,8 @@ fn measure_format(root: &Path, ns: &NamespaceId, manifest: &Manifest) -> FormatR
         phrase: "breach warranty".into(),
         slop: 0,
         fields: Vec::new(),
+        last_as_prefix: false,
+        max_expansions: None,
     });
     let mut wildcard = mk_query("");
     wildcard.wildcard = Some(WildcardQuery {

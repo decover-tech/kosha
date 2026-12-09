@@ -359,6 +359,10 @@ pub(super) fn route_inner(
         return handle_search_post_with_ns(&ns, tenant, body, state);
     }
 
+    if let Some(ns) = extract_namespace(request_line, "POST /v1/namespaces/", "/complete") {
+        return crate::handle_complete_with_ns(&ns, tenant, body, state);
+    }
+
     if let Some(ns) = extract_namespace(request_line, "POST /v1/namespaces/", "/_debug/recall") {
         return crate::handle_debug_recall(&ns, tenant, body, state);
     }

@@ -7,6 +7,24 @@ independent of the server's crate version; see `docs/api/versioning.md`.
 
 Sections: Added, Changed, Deprecated, Removed.
 
+## [1.12.0]
+
+### Added
+
+- `match_bool_prefix` on `POST /v1/namespaces/{namespace}/search` (#945):
+  scored search-as-you-type query scoring leading tokens with BM25 and
+  expanding the last token as a prefix (with optional `fuzziness`,
+  `prefix_length`, `transpositions`, and `max_expansions`).
+- `match_phrase.last_as_prefix` and `match_phrase.max_expansions` (#945):
+  phrase-prefix matching on the last phrase token.
+- `prefix_expansions_truncated` in `SearchResponse` (#945): reports whether
+  prefix term expansion hit `max_expansions` in any segment.
+- Index-time-only `edge_ngram[:MIN:MAX[:preserve_original]]` token filter
+  in `FieldSchema.analyzer` (#945).
+- `POST /v1/namespaces/{namespace}/complete` (beta, #945): top-N distinct
+  values of a filterable string field matching a prefix, ranked by an
+  optional numeric `weight_field` (or live `doc_count`).
+
 ## [1.11.0]
 
 ### Added

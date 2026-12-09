@@ -1221,3 +1221,115 @@ def test_geo_filters_and_distance_sort_translation():
     ]:
         with pytest.raises(KoshaRequestError):
             KoshaClient._translate_search(bad)
+
+
+# ── Type-ahead (#945) ──────────────────────────────────────────────────────
+
+
+def test_match_bool_prefix_short_long_fuzzy_and_multi_match():
+    short = translate({"query": {"match_bool_prefix": {"title": "spicy ram"}}})
+    assert short["match_bool_prefix"] == {
+        "query": "spicy ram",
+        "field": "title",
+        "operator": "or",
+    }
+
+    detailed = translate(
+        {
+            "query": {
+                "match_bool_prefix": {
+                    "title": {
+                        "query": "spicy ram",
+                        "operator": "and",
+                        "fuzziness": "AUTO",
+                        "prefix_length": 1,
+                        "max_expansions": 25,
+                    }
+                }
+            }
+        }
+    )
+    assert detailed["match_bool_prefix"] == {
+        "query": "spicy ram",
+        "field": "title",
+        "operator": "and",
+        "fuzziness": "AUTO",
+        "prefix_length": 1,
+        "max_expansions": 25,
+    }
+
+    mm = translate(
+        {
+            "query": {
+                "multi_match": {
+                    "query": "spicy ram",
+                    "type": "bool_prefix",
+                    "fields": ["title^3", "description"],
+                    "fuzziness": 1,
+                    "max_expansions": 40,
+                }
+            }
+        }
+    )
+    assert mm["match_bool_prefix"] == {
+        "query": "spicy ram",
+        "fields": ["title^3", "description"],
+        "operator": "or",
+        "fuzziness": 1,
+        "max_expansions": 40,
+    }
+
+
+def test_match_phrase_prefix_and_multi_match_phrase_prefix():
+    short = translate({"query": {"match_phrase_prefix": {"title": "spicy tonk"}}})
+    assert short["match_phrase"] == {
+        "phrase": "spicy tonk",
+        "field": "title",
+        "slop": 0,
+        "last_as_prefix": True,
+    }
+
+    detailed = translate(
+        {
+            "query": {
+                "match_phrase_prefix": {
+                    "title": {"query": "spicy tonk", "slop": 2, "max_expansions": 20}
+                }
+            }
+        }
+    )
+    assert detailed["match_phrase"] == {
+        "phrase": "spicy tonk",
+        "field": "title",
+        "slop": 2,
+        "last_as_prefix": True,
+        "max_expansions": 20,
+    }
+
+    mm = translate(
+        {
+            "query": {
+                "multi_match": {
+                    "query": "spicy tonk",
+                    "type": "phrase_prefix",
+                    "fields": ["title^2", "body"],
+                    "slop": 1,
+                    "max_expansions": 30,
+                }
+            }
+        }
+    )
+    assert mm["match_phrase"] == {
+        "phrase": "spicy tonk",
+        "field": "title",
+        "fields": ["title", "body"],
+        "slop": 1,
+        "last_as_prefix": True,
+        "max_expansions": 30,
+    }
+
+
+def test_type_ahead_validation_errors():
+    refused({"query": {"match_bool_prefix": {"title": {"query": "a", "max_expansions": 0}}}})
+    refused({"query": {"match_phrase_prefix": {"title": {"query": "a", "max_expansions": -1}}}})
+    refused({"query": {"match_bool_prefix": {"title": {"query": "a", "analyzer": "english"}}}})

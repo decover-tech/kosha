@@ -665,6 +665,7 @@ impl DecodedDictBlock {
 pub(crate) struct FullTermArena {
     pool: String,
     spans: Vec<(u32, u32)>,
+    postings_lens: Vec<u32>,
 }
 
 impl FullTermArena {
@@ -675,6 +676,10 @@ impl FullTermArena {
     pub(crate) fn term(&self, i: usize) -> &str {
         let (off, len) = self.spans[i];
         &self.pool[off as usize..(off + len) as usize]
+    }
+
+    pub(crate) fn postings_len(&self, i: usize) -> u32 {
+        self.postings_lens[i]
     }
 
     pub(crate) fn all_terms(&self) -> Vec<&str> {
@@ -804,6 +809,47 @@ impl BlockedToc {
         Ok(Some(keys))
     }
 
+    /// Expand `key_prefix` over only the dictionary blocks overlapping it,
+    /// selecting at most `max_expansions` terms prioritized by exact match and
+    /// then largest `postings_len` (#945). Never materializes `full_term_arena`.
+    pub(crate) fn expand_prefix_ranked(
+        &self,
+        key_prefix: &str,
+        max_expansions: usize,
+    ) -> Result<kosha_core::PrefixExpandResult, KoshaError> {
+        if key_prefix.is_empty() {
+            return Ok(kosha_core::PrefixExpandResult::default());
+        }
+        let mut top = kosha_core::prefix::PrefixTopK::new(max_expansions);
+        let mut scanned = 0usize;
+        for block_idx in self.prefix.blocks_for_prefix(key_prefix) {
+            let Some(block) = self.load_block(block_idx) else {
+                return Err(KoshaError::NotFound(format!(
+                    "{}/inverted.idx: dictionary block {block_idx} is not local",
+                    self.segment_dir.display()
+                )));
+            };
+            let start = block.entries.partition_point(|e| {
+                &block.terms_pool[e.term_off as usize..(e.term_off + e.term_len) as usize]
+                    < key_prefix
+            });
+            for local_i in start..block.entries.len() {
+                let term = block.term_at(local_i);
+                if !term.starts_with(key_prefix) {
+                    return Ok(top.finish());
+                }
+                if scanned >= kosha_core::prefix::PREFIX_RANK_SCAN_LIMIT {
+                    top.mark_truncated();
+                    return Ok(top.finish());
+                }
+                let postings_len = block.entries[local_i].postings_len;
+                top.push(term.to_string(), 0, term == key_prefix, postings_len);
+                scanned += 1;
+            }
+        }
+        Ok(top.finish())
+    }
+
     /// Load every term in sorted order (used only by wildcard / fuzzy / tests).
     /// Returns `None` if whole `inverted.idx` / blocks are not local yet.
     pub(crate) fn full_term_arena(&self) -> Option<&Arc<FullTermArena>> {
@@ -812,6 +858,7 @@ impl BlockedToc {
         }
         let mut pool = String::new();
         let mut spans = Vec::with_capacity(self.prefix.term_count());
+        let mut postings_lens = Vec::with_capacity(self.prefix.term_count());
         let mut file = fs::File::open(self.segment_dir.join("inverted.idx")).ok();
         let span_index = if file.is_none() {
             Some(span_cache::SpanIndex::load(
@@ -848,9 +895,14 @@ impl BlockedToc {
             pool.push_str(&block.terms_pool);
             for e in &block.entries {
                 spans.push((base as u32 + e.term_off, e.term_len));
+                postings_lens.push(e.postings_len);
             }
         }
-        let arena = Arc::new(FullTermArena { pool, spans });
+        let arena = Arc::new(FullTermArena {
+            pool,
+            spans,
+            postings_lens,
+        });
         let _ = self.full_terms.set(arena);
         self.full_terms.get()
     }

@@ -141,11 +141,86 @@
 
 - id: query.multi_match.phrase_type
   category: query
-  construct: multi_match type phrase, phrase_prefix, bool_prefix
+  construct: multi_match type phrase
   kinds: [multi_match]
   outcome: rejected
   es_body: {query: {multi_match: {query: w0000 w0001, type: phrase, fields: [title]}}}
   note: Use `match_phrase` per field instead.
+
+- id: query.multi_match.bool_prefix
+  category: query
+  construct: multi_match type bool_prefix
+  kinds: [multi_match]
+  outcome: supported
+  es_body:
+    query:
+      multi_match:
+        query: w0004 w00
+        type: bool_prefix
+        fields: [title, body]
+        operator: and
+  note: >-
+    Translates to native `match_bool_prefix` across the listed fields.
+  expect:
+    translated: {match_bool_prefix.query: w0004 w00, match_bool_prefix.operator: and}
+    min_hits: 1
+
+- id: query.multi_match.phrase_prefix
+  category: query
+  construct: multi_match type phrase_prefix
+  kinds: [multi_match]
+  outcome: supported
+  es_body:
+    query:
+      multi_match:
+        query: w0000 w00
+        type: phrase_prefix
+        fields: [title, body]
+        max_expansions: 50
+  note: >-
+    Translates to native `match_phrase` with `last_as_prefix: true`.
+  expect:
+    translated: {match_phrase.phrase: w0000 w00, match_phrase.last_as_prefix: true}
+    min_hits: 1
+
+- id: query.match_bool_prefix
+  category: query
+  construct: match_bool_prefix (with optional fuzziness & max_expansions)
+  kinds: [match_bool_prefix]
+  outcome: supported
+  es_body:
+    query:
+      match_bool_prefix:
+        body:
+          query: w0004 w00
+          operator: and
+          max_expansions: 50
+  note: >-
+    Scores leading tokens with BM25 and expands the last token as a prefix
+    (optionally fuzzy), reporting `kosha.prefix_expansions_truncated` when
+    capped at `max_expansions`.
+  expect:
+    translated: {match_bool_prefix.field: body, match_bool_prefix.query: w0004 w00, match_bool_prefix.operator: and, match_bool_prefix.max_expansions: 50}
+    min_hits: 1
+
+- id: query.match_phrase_prefix
+  category: query
+  construct: match_phrase_prefix
+  kinds: [match_phrase_prefix]
+  outcome: supported
+  es_body:
+    query:
+      match_phrase_prefix:
+        body:
+          query: w0000 w00
+          slop: 2
+          max_expansions: 50
+  note: >-
+    Translates to native `match_phrase` with `last_as_prefix: true` and
+    capped prefix expansion on the last phrase token.
+  expect:
+    translated: {match_phrase.field: body, match_phrase.phrase: w0000 w00, match_phrase.slop: 2, match_phrase.last_as_prefix: true, match_phrase.max_expansions: 50}
+    min_hits: 1
 
 - id: query.match_phrase
   category: query
@@ -419,10 +494,10 @@
 
 - id: query.regexp
   category: query
-  construct: regexp, match_phrase_prefix, match_bool_prefix
+  construct: regexp
   outcome: rejected
   es_body: {query: {regexp: {title: "w00.*"}}}
-  note: No regular-expression or prefix-phrase matching.
+  note: No regular-expression scoring query (use `regex` filter instead).
 
 - id: query.ids
   category: query

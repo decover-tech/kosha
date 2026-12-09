@@ -174,6 +174,7 @@ pub(crate) fn search_multi(
     let mut merged_aggs: HashMap<String, AggregationState> = HashMap::new();
     let mut total_hits: usize = 0;
     let mut any_gte = false;
+    let mut any_prefix_truncated = false;
     let mut skipped: usize = 0;
     let mut searched_count: usize = 0;
 
@@ -204,6 +205,9 @@ pub(crate) fn search_multi(
         total_hits = total_hits.saturating_add(partial_result.total_hits);
         if partial_result.total_hits_relation == TotalHitsRelation::Gte {
             any_gte = true;
+        }
+        if partial_result.prefix_expansions_truncated == Some(true) {
+            any_prefix_truncated = true;
         }
         for doc in partial_result.results {
             tagged_hits.push((target.clone(), doc));
@@ -236,6 +240,9 @@ pub(crate) fn search_multi(
         skipped,
     );
     response["took"] = json!(started.elapsed().as_millis() as u64);
+    if orig_query.has_prefix_expansion() {
+        response["kosha"] = json!({"prefix_expansions_truncated": any_prefix_truncated});
+    }
     Ok(response)
 }
 

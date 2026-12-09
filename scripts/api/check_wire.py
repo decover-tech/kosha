@@ -330,6 +330,41 @@ def run(spec: Dict, server: Server, seed: int, docs: int) -> Report:
             "max_results": 3,
         },
     )
+    x(
+        "Search[match_bool_prefix]",
+        "POST",
+        nst + "/search",
+        base + "/search",
+        {
+            "query_text": "",
+            "match_bool_prefix": {"field": "body", "query": "w00", "max_expansions": 2},
+            "max_results": 5,
+        },
+    )
+    x(
+        "Search[match_phrase_prefix]",
+        "POST",
+        nst + "/search",
+        base + "/search",
+        {
+            "query_text": "",
+            "match_phrase": {"field": "body", "phrase": "w0000 w00", "last_as_prefix": True, "max_expansions": 10},
+            "max_results": 5,
+        },
+    )
+    x(
+        "Complete",
+        "POST",
+        nst + "/complete",
+        base + "/complete",
+        {
+            "field": "owner",
+            "prefix": "owner0",
+            "size": 5,
+            "weight_field": "amount",
+            "weight_agg": "max",
+        },
+    )
 
     x("BranchNamespace", "POST", nst + "/branch", base + "/branch", {"name": "wire-branch"})
     x("ListBranches", "GET", nst + "/branches", base + "/branches")

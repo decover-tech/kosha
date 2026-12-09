@@ -133,6 +133,8 @@ fn phrase(text: &str, field: &str) -> SearchQuery {
         phrase: text.into(),
         slop: 0,
         fields: Vec::new(),
+        last_as_prefix: false,
+        max_expansions: None,
     });
     q
 }

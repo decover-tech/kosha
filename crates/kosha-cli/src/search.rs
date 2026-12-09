@@ -298,6 +298,7 @@ pub fn build_search_query(
         mode: None,
         fields: Default::default(),
         fuzzy: Default::default(),
+        match_bool_prefix: Default::default(),
         limit_per: Default::default(),
         rank_by: Default::default(),
         rerank: Default::default(),
@@ -598,6 +599,7 @@ mod tests {
             knn_filtered_candidates: None,
             exhaustive_search_count: 0,
             consistency_fallback: None,
+            prefix_expansions_truncated: None,
         }
     }
 

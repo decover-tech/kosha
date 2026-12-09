@@ -36,6 +36,45 @@ def test_unknown_custom_analyzer_parts_are_refused():
         IndexOps._schema_from_mappings(MAPPINGS, bad)
 
 
+def test_edge_ngram_filter_and_tokenizer_translate_in_mappings():
+    settings = {
+        "analysis": {
+            "filter": {
+                "ac_filter": {"type": "edge_ngram", "min_gram": 2, "max_gram": 15},
+            },
+            "tokenizer": {
+                "ac_tok": {
+                    "type": "edge_ngram",
+                    "min_gram": 1,
+                    "max_gram": 12,
+                    "token_chars": ["letter", "digit"],
+                },
+            },
+            "analyzer": {
+                "autocomplete": {
+                    "type": "custom",
+                    "tokenizer": "standard",
+                    "filter": ["lowercase", "asciifolding", "ac_filter"],
+                },
+                "tok_ac": {
+                    "type": "custom",
+                    "tokenizer": "ac_tok",
+                    "filter": ["lowercase"],
+                },
+            },
+        }
+    }
+    mappings = {
+        "properties": {
+            "name": {"type": "text", "analyzer": "autocomplete", "search_analyzer": "standard"},
+            "tag": {"type": "text", "analyzer": "tok_ac"},
+        }
+    }
+    fields = IndexOps._schema_from_mappings(mappings, settings)["fields"]
+    assert fields["name"]["analyzer"] == ["standard", "lowercase", "asciifolding", "edge_ngram:2:15"]
+    assert fields["tag"]["analyzer"] == ["standard@2", "lowercase", "edge_ngram:1:12"]
+
+
 def test_keyword_sub_field_is_searched_on_its_parent_and_path_terms_match_prefix_tokens():
     schema = IndexOps._schema_from_mappings(MAPPINGS, SETTINGS)
     rules = IndexOps._mapping_rules(schema)
