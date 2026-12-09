@@ -662,7 +662,9 @@ POST /v1/namespaces/shop/search
 
 - **Providers** are configured per pod (`KOSHA_EMBEDDING_PROVIDERS`, see
   [configuration](../configuration.md#native-embedding)): `onnx` runs a local model without
-  making an API call, `http` calls any OpenAI-compatible
+  making an API call (including optional `query_prefix` / `document_prefix` for asymmetric models
+  such as `multilingual-e5-small@1`; the release image and Kosha Cloud ship `all-minilm-l6-v2@1`
+  and `multilingual-e5-small@1`), `http` calls any OpenAI-compatible
   `POST {KOSHA_EMBEDDING_URL}/embeddings` in batches, and `mock` is a deterministic hashed bag of
   words for tests. Query pods need the same settings as ingest pods;
   an `indexer` pod needs none (compaction copies vectors and never embeds). `provider` may be omitted

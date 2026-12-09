@@ -70,6 +70,15 @@ impl std::fmt::Display for EmbedError {
     }
 }
 
+/// Whether the text being embedded is a stored document or a search query.
+/// Models that distinguish the two (such as E5's `"passage: "` / `"query: "`)
+/// prepend the matching prefix when configured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmbedRole {
+    Document,
+    Query,
+}
+
 /// One embedding model.
 pub trait Embedder: Send + Sync {
     /// The model id, as the schema's `embedding.model` names it.
@@ -78,19 +87,30 @@ pub trait Embedder: Send + Sync {
     fn dims(&self) -> usize;
     /// One vector of `dims()` per text, in order.
     fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError>;
+    /// One vector of `dims()` per text for `role`, in order.
+    /// Defaults to [`Self::embed`] for models that do not distinguish queries
+    /// from documents.
+    fn embed_for_role(
+        &self,
+        texts: &[&str],
+        _role: EmbedRole,
+    ) -> Result<Vec<Vec<f32>>, EmbedError> {
+        self.embed(texts)
+    }
 }
 
-/// Embed `texts` with `embedder` and check what came back: one vector per
-/// text, each of the declared dimension and finite.
+/// Embed `texts` with `embedder` for `role` and check what came back: one
+/// vector per text, each of the declared dimension and finite.
 pub fn embed_checked(
     embedder: &dyn Embedder,
     spec: &EmbeddingSpec,
     texts: &[&str],
+    role: EmbedRole,
 ) -> Result<Vec<Vec<f32>>, EmbedError> {
     if texts.is_empty() {
         return Ok(Vec::new());
     }
-    let vectors = embedder.embed(texts)?;
+    let vectors = embedder.embed_for_role(texts, role)?;
     if vectors.len() != texts.len() {
         return Err(EmbedError::Provider(format!(
             "embedding model {} returned {} vectors for {} texts",
@@ -995,7 +1015,7 @@ mod tests {
         });
         let sp = spec("remote", 4, None);
         let e = registry.get(&sp).unwrap();
-        let v = embed_checked(e.as_ref(), &sp, &["hello"]).unwrap();
+        let v = embed_checked(e.as_ref(), &sp, &["hello"], EmbedRole::Document).unwrap();
         assert_eq!(v[0][0], 5.0);
         assert!(Arc::ptr_eq(&e, &registry.get(&sp).unwrap()), "built once");
     }
