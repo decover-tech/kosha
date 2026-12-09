@@ -161,7 +161,54 @@ fn onnx_ignores_saved_pair_only_truncation() {
 }
 
 #[cfg(feature = "onnx")]
+#[test]
+fn onnx_loads_xlmr_style_pad_token_and_explicit_pad_token_override() {
+    // XLM-R-style tokenizer: no `padding` block, no `[PAD]`, `<pad>` at non-zero id 3.
+    let xlmr_tokenizer = serde_json::json!({
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": [
+            {"id": 3, "content": "<pad>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+        ],
+        "pre_tokenizer": {"type": "Whitespace"},
+        "model": {
+            "type": "WordLevel",
+            "unk_token": "<unk>",
+            "vocab": {"<unk>": 0, "red": 1, "blue": 2, "<pad>": 3}
+        }
+    });
+    exercise_onnx_embedding_with(xlmr_tokenizer, None);
+
+    // Custom pad token without `<pad>` or `[PAD]`: requires explicit `pad_token`.
+    let custom_tokenizer = serde_json::json!({
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "pre_tokenizer": {"type": "Whitespace"},
+        "model": {
+            "type": "WordLevel",
+            "unk_token": "<unk>",
+            "vocab": {"<unk>": 0, "red": 1, "blue": 2, "<custom_pad>": 3}
+        }
+    });
+    exercise_onnx_embedding_with(custom_tokenizer, Some("<custom_pad>"));
+}
+
+#[cfg(feature = "onnx")]
 fn exercise_onnx_embedding(truncation: serde_json::Value) {
+    let tokenizer = serde_json::json!({
+        "version": "1.0",
+        "truncation": truncation,
+        "pre_tokenizer": {"type": "Whitespace"},
+        "model": {"type": "WordLevel", "unk_token": "[UNK]",
+            "vocab": {"[PAD]": 0, "red": 1, "blue": 2, "[UNK]": 3}}
+    });
+    exercise_onnx_embedding_with(tokenizer, None);
+}
+
+#[cfg(feature = "onnx")]
+fn exercise_onnx_embedding_with(tokenizer_json: serde_json::Value, pad_token: Option<&str>) {
     use base64::Engine;
 
     // ONNX opset 13: mask IDs, gather two-dimensional word vectors, and sum
@@ -179,21 +226,14 @@ fn exercise_onnx_embedding(truncation: serde_json::Value) {
     let model_path = dir.join("model.onnx");
     let tokenizer_path = dir.join("tokenizer.json");
     std::fs::write(&model_path, graph).unwrap();
-    std::fs::write(
-        &tokenizer_path,
-        serde_json::json!({
-            "version": "1.0",
-            "truncation": truncation,
-            "pre_tokenizer": {"type": "Whitespace"},
-            "model": {"type": "WordLevel", "unk_token": "[UNK]",
-                "vocab": {"[PAD]": 0, "red": 1, "blue": 2, "[UNK]": 3}}
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let model_config = serde_json::json!({"words@1": {
+    std::fs::write(&tokenizer_path, tokenizer_json.to_string()).unwrap();
+    let mut entry = serde_json::json!({
         "model_path": model_path, "tokenizer_path": tokenizer_path, "sequence_length": 4
-    }});
+    });
+    if let Some(tok) = pad_token {
+        entry["pad_token"] = serde_json::Value::String(tok.to_string());
+    }
+    let model_config = serde_json::json!({"words@1": entry});
     let state = state_with(EmbedderRegistry::from_lookup(|key| match key {
         "KOSHA_EMBEDDING_PROVIDERS" => Some("onnx".into()),
         "KOSHA_EMBEDDING_ONNX_MODELS" => Some(model_config.to_string()),

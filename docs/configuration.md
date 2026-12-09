@@ -1271,10 +1271,11 @@ export outputs per-token vectors `[1, sequence_length, dims]`: add `"pooling": "
 average them over the attention mask, and `"normalize": true` to scale each vector to unit
 length (what sentence-transformers does for cosine models). The ONNX graph must take
 `int64` `input_ids` and `attention_mask`, with optional `token_type_ids`, shaped
-`[1, sequence_length]`, and output one pooled `float32` tensor shaped `[1, dims]`. A
-tokenizer export must supply padding settings or contain a `[PAD]` token. Inputs are truncated
-and padded to the configured sequence length (1–512). Graphs that output per-token embeddings
-need to be exported with pooling before they can be used here.
+`[1, sequence_length]`, and output either a pooled `float32` tensor shaped `[1, dims]` or, with
+`"pooling": "mean"`, per-token vectors shaped `[1, sequence_length, dims]`. A tokenizer export must
+declare padding settings, contain a `<pad>` or `[PAD]` token (tried in that order), or specify
+`"pad_token"` in the model map (which overrides any declared padding). Inputs are truncated and
+padded to the configured sequence length (1–512).
 
 The release image is built with `onnx` and carries `all-MiniLM-L6-v2` (384 dims, cosine) at
 `/models/all-minilm-l6-v2`; Kosha Cloud serves it as `all-minilm-l6-v2@1` (`k8s/saas`). The model
