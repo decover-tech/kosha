@@ -1607,6 +1607,8 @@ fn indexer_compaction_evicts_published_output_from_local_disk() {
 struct SlowPutBackend {
     inner: kosha_write::object_wal::MemoryObjectBackend,
     delay_ms: Arc<std::sync::atomic::AtomicU64>,
+    /// PUTs that have started their delay.
+    held: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[cfg(feature = "s3")]
@@ -1614,6 +1616,7 @@ impl kosha_write::object_wal::WalObjectBackend for SlowPutBackend {
     fn put_if_absent(&self, key: &str, bytes: &[u8]) -> Result<(), KoshaError> {
         let delay = self.delay_ms.load(std::sync::atomic::Ordering::SeqCst);
         if delay > 0 {
+            self.held.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             std::thread::sleep(Duration::from_millis(delay));
         }
         self.inner.put_if_absent(key, bytes)
@@ -1639,6 +1642,7 @@ struct SplitFixture {
     shared: Arc<Mutex<kosha_control::Controller>>,
     backend: kosha_write::object_wal::MemoryObjectBackend,
     delay_ms: Arc<std::sync::atomic::AtomicU64>,
+    held: Arc<std::sync::atomic::AtomicUsize>,
     _s3: crate::doc_store_fallback_tests::FakeS3,
     ingest: Arc<AppState>,
     indexer: AppState,
@@ -1652,9 +1656,11 @@ impl SplitFixture {
         let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
         let backend = kosha_write::object_wal::MemoryObjectBackend::new();
         let delay_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let held = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let slow = SlowPutBackend {
             inner: backend.clone(),
             delay_ms: Arc::clone(&delay_ms),
+            held: Arc::clone(&held),
         };
         let wal: Arc<dyn kosha_write::wal::WalStore> = Arc::new(
             kosha_write::object_wal::ObjectWalStore::new(Arc::new(slow), "ingest-0").unwrap(),
@@ -1690,6 +1696,7 @@ impl SplitFixture {
             shared,
             backend,
             delay_ms,
+            held,
             _s3: s3,
             ingest,
             indexer,
@@ -1816,7 +1823,7 @@ fn split_mode_delete_on_ingest_keeps_an_unindexed_acked_write() {
 }
 
 /// The same with the acknowledged write still between its WAL enqueue and
-/// its apply when the delete starts (its S3 WAL PUT held for 400 ms). The
+/// its apply when the delete starts (its S3 WAL PUT held for 1 s). The
 /// delete's checkpoint is its own LSN, above the write's, so the write must
 /// be in what the delete publishes. `lock_writes` (kosha-write lib.rs:831)
 /// waits for in-flight appends to land in the buffer, and the delete's
@@ -1829,23 +1836,23 @@ fn split_mode_delete_racing_an_inflight_write_keeps_the_write() {
     assert_eq!(f.tick().indexed_records, 1);
     f.ingest.run_manifest_refresh_tick();
 
-    f.delay_ms.store(400, std::sync::atomic::Ordering::SeqCst);
+    f.delay_ms.store(1000, std::sync::atomic::Ordering::SeqCst);
     let ingest = Arc::clone(&f.ingest);
     let writer = std::thread::spawn(move || {
-        let started = Instant::now();
-        (write(&ingest, &["a"]), started.elapsed())
+        let response = write(&ingest, &["a"]);
+        (response, Instant::now())
     });
-    std::thread::sleep(Duration::from_millis(150));
+    wait_for("the write's WAL PUT", || {
+        f.held.load(std::sync::atomic::Ordering::SeqCst) > 0
+    });
     f.delay_ms.store(0, std::sync::atomic::Ordering::SeqCst);
-    let started = Instant::now();
+    let delete_started = Instant::now();
     let response = delete_id(&f.ingest, "x");
-    let delete_took = started.elapsed();
-    let (written, write_took) = writer.join().unwrap();
-    eprintln!("write took {write_took:?}; delete took {delete_took:?}");
+    let (written, write_done) = writer.join().unwrap();
     assert_eq!(status(&written), 200, "{written}");
     assert_eq!(status(&response), 200, "{response}");
     assert!(
-        write_took >= Duration::from_millis(400) && delete_took >= Duration::from_millis(150),
+        delete_started < write_done,
         "the delete ran while the write was in flight"
     );
     f.tick();
@@ -3931,7 +3938,20 @@ fn pipelined_wal_rounds_commit_in_lsn_order_and_build_what_the_serial_path_build
         .unwrap()
         .origin()
         .to_owned();
+    // Round k+1 is built only once round k's commit has taken its snapshot.
+    // Otherwise a slow publisher snapshots round k+1 too, and its wait below
+    // can never pass: the builder is blocked handing round k+1 over.
+    let snapshotted = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let (taken, waiting) = (Arc::clone(&snapshotted), Arc::clone(&snapshotted));
+    *state.wal_round_hook.lock().unwrap() = Some(Box::new(move |after| {
+        if after > 0 {
+            wait_for("the previous round's commit", || {
+                waiting.load(std::sync::atomic::Ordering::SeqCst) >= after
+            });
+        }
+    }));
     *store.on_cas.lock().unwrap() = Some(Box::new(move |_, _, manifest| {
+        taken.fetch_max(manifest.wal_checkpoint, std::sync::atomic::Ordering::SeqCst);
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while std::time::Instant::now() < deadline {
             let local = weak
