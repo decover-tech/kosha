@@ -8,6 +8,18 @@ const (
 	BearerAuthScopes = "BearerAuth.Scopes"
 )
 
+// Defines values for KoshaServiceCompleteBodyConsistency.
+const (
+	KoshaServiceCompleteBodyConsistencyEventual KoshaServiceCompleteBodyConsistency = "eventual"
+	KoshaServiceCompleteBodyConsistencyStrong   KoshaServiceCompleteBodyConsistency = "strong"
+)
+
+// Defines values for KoshaServiceCompleteBodyWeightAgg.
+const (
+	KoshaServiceCompleteBodyWeightAggMax KoshaServiceCompleteBodyWeightAgg = "max"
+	KoshaServiceCompleteBodyWeightAggSum KoshaServiceCompleteBodyWeightAgg = "sum"
+)
+
 // Defines values for KoshaServiceMultiSearchBodyConsistency.
 const (
 	KoshaServiceMultiSearchBodyConsistencyEventual KoshaServiceMultiSearchBodyConsistency = "eventual"
@@ -104,6 +116,12 @@ const (
 	V1KnnQueryScoringLateInteraction  V1KnnQueryScoring = "late_interaction"
 )
 
+// Defines values for V1MatchBoolPrefixQueryOperator.
+const (
+	V1MatchBoolPrefixQueryOperatorAnd V1MatchBoolPrefixQueryOperator = "and"
+	V1MatchBoolPrefixQueryOperatorOr  V1MatchBoolPrefixQueryOperator = "or"
+)
+
 // Defines values for V1NamespaceSchemaDefaultOperator.
 const (
 	V1NamespaceSchemaDefaultOperatorAnd V1NamespaceSchemaDefaultOperator = "and"
@@ -168,6 +186,42 @@ type KoshaServiceBranchNamespaceBody struct {
 	// Name The new branch.
 	Name string `json:"name"`
 }
+
+// KoshaServiceCompleteBody defines model for KoshaServiceCompleteBody.
+type KoshaServiceCompleteBody struct {
+	// CaseInsensitive Match `prefix` case-insensitively (default true).
+	CaseInsensitive *bool `json:"case_insensitive,omitempty"`
+
+	// Consistency Read-your-writes consistency: "strong" or "eventual".
+	Consistency *KoshaServiceCompleteBodyConsistency `json:"consistency,omitempty"`
+
+	// Field Keyword or short Text field whose distinct values are completed.
+	Field string `json:"field"`
+
+	// Filter Optional filter restricting which documents contribute completions.
+	Filter *map[string]interface{} `json:"filter,omitempty"`
+
+	// MaxStalenessSeconds Query replicas only: accept a manifest at most this many seconds old.
+	MaxStalenessSeconds *float64 `json:"max_staleness_seconds,omitempty"`
+
+	// Prefix Prefix to match against the field's values ("" matches all values).
+	Prefix string `json:"prefix"`
+
+	// Size Maximum distinct completions to return (default 10, max 100).
+	Size *int64 `json:"size,omitempty"`
+
+	// WeightAgg How weights combine across documents with the same value: "max" (default) or "sum".
+	WeightAgg *KoshaServiceCompleteBodyWeightAgg `json:"weight_agg,omitempty"`
+
+	// WeightField Optional numeric (Integer/Float) field supplying each document's weight.
+	WeightField *string `json:"weight_field,omitempty"`
+}
+
+// KoshaServiceCompleteBodyConsistency Read-your-writes consistency: "strong" or "eventual".
+type KoshaServiceCompleteBodyConsistency string
+
+// KoshaServiceCompleteBodyWeightAgg How weights combine across documents with the same value: "max" (default) or "sum".
+type KoshaServiceCompleteBodyWeightAgg string
 
 // KoshaServiceDebugRecallBody defines model for KoshaServiceDebugRecallBody.
 type KoshaServiceDebugRecallBody struct {
@@ -347,10 +401,11 @@ type KoshaServiceSearchBody struct {
 	// Highlight Highlighting (#195): `{"fields": {"title": {}, "body": {"pre_tags":
 	// ["<em>"]}}, "pre_tags": [..], "post_tags": [..]}`, or the deprecated
 	// single-field `{"field": "title"}`.
-	Highlight   *map[string]interface{} `json:"highlight,omitempty"`
-	Knn         *V1KnnQuery             `json:"knn,omitempty"`
-	LimitPer    *V1LimitPer             `json:"limit_per,omitempty"`
-	MatchPhrase *V1MatchPhraseQuery     `json:"match_phrase,omitempty"`
+	Highlight       *map[string]interface{} `json:"highlight,omitempty"`
+	Knn             *V1KnnQuery             `json:"knn,omitempty"`
+	LimitPer        *V1LimitPer             `json:"limit_per,omitempty"`
+	MatchBoolPrefix *V1MatchBoolPrefixQuery `json:"match_bool_prefix,omitempty"`
+	MatchPhrase     *V1MatchPhraseQuery     `json:"match_phrase,omitempty"`
 
 	// MaxResults Page size (default 10).
 	MaxResults *int64 `json:"max_results,omitempty"`
@@ -494,6 +549,24 @@ type V1ByteRange struct {
 // V1CollapseSpec defines model for v1CollapseSpec.
 type V1CollapseSpec struct {
 	Field string `json:"field"`
+}
+
+// V1CompleteResponse defines model for v1CompleteResponse.
+type V1CompleteResponse struct {
+	Completions *[]V1CompletionItem `json:"completions,omitempty"`
+
+	// ExhaustiveSearchCount Acknowledged-but-unindexed documents scanned under strong consistency.
+	ExhaustiveSearchCount *int64 `json:"exhaustive_search_count,omitempty"`
+
+	// Truncated True when at least one segment reached the per-segment distinct-value scan cap.
+	Truncated *bool `json:"truncated,omitempty"`
+}
+
+// V1CompletionItem defines model for v1CompletionItem.
+type V1CompletionItem struct {
+	DocCount *int64   `json:"doc_count,omitempty"`
+	Value    *string  `json:"value,omitempty"`
+	Weight   *float64 `json:"weight,omitempty"`
 }
 
 // V1CreateBillingPortalSessionResponse defines model for v1CreateBillingPortalSessionResponse.
@@ -736,9 +809,11 @@ type V1FieldFieldType string
 // V1FieldSchema defines model for v1FieldSchema.
 type V1FieldSchema struct {
 	// Analyzer Analyzer, then token filters. Analyzers: "standard" (legacy tokenizer),
-	// "standard@2" (Unicode UAX #29), "keyword", "lowercase", "whitespace", "path_hierarchy".
-	// Filters: "lowercase", "stop", "stem" (English Snowball). Empty =
-	// "standard".
+	// "standard@2" (Unicode UAX #29), "keyword", "lowercase", "whitespace",
+	// "path_hierarchy", "cjk", or a language analyzer.
+	// Filters: "lowercase", "asciifolding", "stop", "stem", "stop_<lang>",
+	// "stem_<lang>", "max_token_length:N", "edge_ngram[:MIN:MAX[:preserve_original]]"
+	// (index-time only, #945). Empty = "standard".
 	Analyzer *[]string `json:"analyzer,omitempty"`
 
 	// Embedding Vector fields only (issue #209): the embedding model the server uses to
@@ -993,6 +1068,36 @@ type V1ListedNamespace struct {
 	Segments        *int64  `json:"segments,omitempty"`
 }
 
+// V1MatchBoolPrefixQuery defines model for v1MatchBoolPrefixQuery.
+type V1MatchBoolPrefixQuery struct {
+	// Field "", "_all" or "*" = every Text field. Optional boost ("name^2").
+	Field *string `json:"field,omitempty"`
+
+	// Fields Multiple Text fields with optional boosts (overrides `field` when non-empty).
+	Fields *[]string `json:"fields,omitempty"`
+
+	// Fuzziness Optional fuzziness on the last (prefix) token: 0, 1, 2, "auto", or "auto:low,high".
+	Fuzziness interface{} `json:"fuzziness,omitempty"`
+
+	// MaxExpansions Maximum dictionary terms the last token expands to per segment (default 50, max 1024).
+	MaxExpansions *int64 `json:"max_expansions,omitempty"`
+
+	// Operator How leading terms and the prefix term combine: "and" or "or".
+	Operator *V1MatchBoolPrefixQueryOperator `json:"operator,omitempty"`
+
+	// PrefixLength Leading exact characters required when `fuzziness` is set (default 0).
+	PrefixLength *int64 `json:"prefix_length,omitempty"`
+
+	// Query Leading terms score with BM25; the last term expands as a prefix.
+	Query string `json:"query"`
+
+	// Transpositions Count adjacent swaps as one edit when `fuzziness` is set (default true).
+	Transpositions *bool `json:"transpositions,omitempty"`
+}
+
+// V1MatchBoolPrefixQueryOperator How leading terms and the prefix term combine: "and" or "or".
+type V1MatchBoolPrefixQueryOperator string
+
 // V1MatchPhraseQuery defines model for v1MatchPhraseQuery.
 type V1MatchPhraseQuery struct {
 	// Field The field the phrase must occur in; "", "_all" or "*" = any one field.
@@ -1000,8 +1105,15 @@ type V1MatchPhraseQuery struct {
 
 	// Fields Several fields, any one of them (overrides field when non-empty).
 	Fields *[]string `json:"fields,omitempty"`
-	Phrase string    `json:"phrase"`
-	Slop   *int64    `json:"slop,omitempty"`
+
+	// LastAsPrefix Expand the last analyzed token of `phrase` as a prefix (#945).
+	LastAsPrefix *bool `json:"last_as_prefix,omitempty"`
+
+	// MaxExpansions Maximum dictionary terms the last phrase token expands to per segment
+	// when `last_as_prefix` is true (default 50, max 1024).
+	MaxExpansions *int64 `json:"max_expansions,omitempty"`
+	Phrase        string `json:"phrase"`
+	Slop          *int64 `json:"slop,omitempty"`
 }
 
 // V1MultiSearchItem One query's answer: `result` when `status` is 200, else `error`.
@@ -1301,10 +1413,11 @@ type V1SearchRequest struct {
 	// Highlight Highlighting (#195): `{"fields": {"title": {}, "body": {"pre_tags":
 	// ["<em>"]}}, "pre_tags": [..], "post_tags": [..]}`, or the deprecated
 	// single-field `{"field": "title"}`.
-	Highlight   *map[string]interface{} `json:"highlight,omitempty"`
-	Knn         *V1KnnQuery             `json:"knn,omitempty"`
-	LimitPer    *V1LimitPer             `json:"limit_per,omitempty"`
-	MatchPhrase *V1MatchPhraseQuery     `json:"match_phrase,omitempty"`
+	Highlight       *map[string]interface{} `json:"highlight,omitempty"`
+	Knn             *V1KnnQuery             `json:"knn,omitempty"`
+	LimitPer        *V1LimitPer             `json:"limit_per,omitempty"`
+	MatchBoolPrefix *V1MatchBoolPrefixQuery `json:"match_bool_prefix,omitempty"`
+	MatchPhrase     *V1MatchPhraseQuery     `json:"match_phrase,omitempty"`
 
 	// MaxResults Page size (default 10).
 	MaxResults *int64 `json:"max_results,omitempty"`
@@ -1399,6 +1512,11 @@ type V1SearchResponse struct {
 
 	// Plan `"explain": true` requests (#821).
 	Plan *map[string]interface{} `json:"plan,omitempty"`
+
+	// PrefixExpansionsTruncated Prefix-expanding queries (`match_bool_prefix`, `match_phrase` with
+	// `last_as_prefix: true`, #945): true when at least one segment capped
+	// prefix term expansion at `max_expansions`.
+	PrefixExpansionsTruncated *bool `json:"prefix_expansions_truncated,omitempty"`
 
 	// RerankDegraded Reranked requests only: true when the provider timed out or failed and
 	// results are in first-stage order.
@@ -1612,6 +1730,9 @@ type KoshaServiceDebugRecallJSONRequestBody = KoshaServiceDebugRecallBody
 
 // KoshaServiceBranchNamespaceJSONRequestBody defines body for KoshaServiceBranchNamespace for application/json ContentType.
 type KoshaServiceBranchNamespaceJSONRequestBody = KoshaServiceBranchNamespaceBody
+
+// KoshaServiceCompleteJSONRequestBody defines body for KoshaServiceComplete for application/json ContentType.
+type KoshaServiceCompleteJSONRequestBody = KoshaServiceCompleteBody
 
 // KoshaServiceDeleteByQueryJSONRequestBody defines body for KoshaServiceDeleteByQuery for application/json ContentType.
 type KoshaServiceDeleteByQueryJSONRequestBody = KoshaServiceDeleteByQueryBody

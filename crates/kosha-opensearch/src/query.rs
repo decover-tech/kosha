@@ -32,7 +32,14 @@ pub const FILTER_KINDS: &[&str] = &[
     "simple_query_string",
 ];
 /// Full-text leaves [`text_leaf`] translates.
-pub const TEXT_QUERY_KINDS: &[&str] = &["match", "multi_match", "match_phrase", "wildcard"];
+pub const TEXT_QUERY_KINDS: &[&str] = &[
+    "match",
+    "multi_match",
+    "match_phrase",
+    "match_phrase_prefix",
+    "match_bool_prefix",
+    "wildcard",
+];
 /// Positional queries [`span_filter`] translates to a `spans` filter (#716).
 pub const SPAN_QUERY_KINDS: &[&str] = &[
     "span_term",
@@ -696,13 +703,54 @@ pub struct Text {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Leaf {
     Text(Text),
-    /// `{field, phrase, slop}`, plus `fields` when OR-ed over several.
+    /// `{field, phrase, slop}`, plus `fields`, `last_as_prefix`, `max_expansions`.
     Phrase(Map<String, Value>),
+    /// `{field | fields, query, operator, fuzziness?, prefix_length?, max_expansions?, transpositions?}`.
+    BoolPrefix(Map<String, Value>),
     /// `{field, pattern, case_insensitive}`.
     Wildcard(Map<String, Value>),
 }
 
-/// A full-text leaf (`match`, `multi_match`, `match_phrase`, `wildcard`).
+fn parse_max_expansions(me: &Value) -> Res<i64> {
+    let n = py_int(me, "max_expansions")?;
+    if n < 1 {
+        return unsupported(format!("max_expansions {n} (must be >= 1)"));
+    }
+    Ok(n)
+}
+
+fn parse_bool_prefix_options(v: &Map<String, Value>, out: &mut Map<String, Value>) -> Res<()> {
+    if let Some(op) = v.get("operator") {
+        out.insert("operator".into(), json!(py_str(op).to_lowercase()));
+    } else {
+        out.insert("operator".into(), json!("or"));
+    }
+    if let Some(fz) = v.get("fuzziness") {
+        let fz = match fz {
+            Value::String(s) if s.chars().all(|c| c.is_ascii_digit()) && !s.is_empty() => {
+                json!(s.parse::<i64>().unwrap_or(0))
+            }
+            other => other.clone(),
+        };
+        out.insert("fuzziness".into(), fz);
+    }
+    if let Some(pl) = v.get("prefix_length") {
+        out.insert("prefix_length".into(), json!(py_int(pl, "prefix_length")?));
+    }
+    if let Some(me) = v.get("max_expansions") {
+        out.insert("max_expansions".into(), json!(parse_max_expansions(me)?));
+    }
+    if let Some(tr) = v
+        .get("fuzzy_transpositions")
+        .or_else(|| v.get("transpositions"))
+    {
+        out.insert("transpositions".into(), json!(truthy(tr)));
+    }
+    Ok(())
+}
+
+/// A full-text leaf (`match`, `multi_match`, `match_phrase`, `match_phrase_prefix`,
+/// `match_bool_prefix`, `wildcard`).
 pub fn text_leaf(clause: &Value) -> Res<Option<Leaf>> {
     let Some((kind, spec)) = one(clause) else {
         return Ok(None);
@@ -734,31 +782,152 @@ pub fn text_leaf(clause: &Value) -> Res<Option<Leaf>> {
             })))
         }
         "multi_match" => {
-            if let Some(extra) = unknown_keys(
-                &spec,
-                &["query", "fields", "type", "operator", "boost", "_name"],
-            ) {
-                return unsupported(format!("multi_match option(s) {extra}"));
-            }
             let kind_of = spec.get("type").cloned().unwrap_or(json!("best_fields"));
-            if !matches!(
-                kind_of.as_str(),
-                Some("best_fields" | "most_fields" | "cross_fields")
-            ) {
-                return unsupported(format!("multi_match type {}", repr(&kind_of)));
-            }
             let fields: Vec<String> = as_list(spec.get("fields")).iter().map(py_str).collect();
             let fields = if fields.iter().any(|f| is_all_fields(f)) {
                 Vec::new()
             } else {
                 fields
             };
-            Ok(Some(Leaf::Text(Text {
-                text: py_str(spec.get("query").unwrap_or(&json!(""))),
-                operator: py_str(spec.get("operator").unwrap_or(&json!("or"))).to_lowercase(),
-                fields,
-                cross_fields: kind_of.as_str() == Some("cross_fields"),
-            })))
+            match kind_of.as_str() {
+                Some("best_fields" | "most_fields" | "cross_fields") => {
+                    if let Some(extra) = unknown_keys(
+                        &spec,
+                        &["query", "fields", "type", "operator", "boost", "_name"],
+                    ) {
+                        return unsupported(format!("multi_match option(s) {extra}"));
+                    }
+                    Ok(Some(Leaf::Text(Text {
+                        text: py_str(spec.get("query").unwrap_or(&json!(""))),
+                        operator: py_str(spec.get("operator").unwrap_or(&json!("or")))
+                            .to_lowercase(),
+                        fields,
+                        cross_fields: kind_of.as_str() == Some("cross_fields"),
+                    })))
+                }
+                Some("bool_prefix") => {
+                    if let Some(extra) = unknown_keys(
+                        &spec,
+                        &[
+                            "query",
+                            "fields",
+                            "type",
+                            "operator",
+                            "fuzziness",
+                            "prefix_length",
+                            "max_expansions",
+                            "fuzzy_transpositions",
+                            "transpositions",
+                            "boost",
+                            "_name",
+                        ],
+                    ) {
+                        return unsupported(format!("multi_match option(s) {extra}"));
+                    }
+                    let mut out = Map::new();
+                    if fields.len() == 1 {
+                        out.insert("field".into(), json!(fields[0]));
+                    } else if !fields.is_empty() {
+                        out.insert("fields".into(), json!(fields));
+                    } else {
+                        out.insert("field".into(), json!(""));
+                    }
+                    out.insert(
+                        "query".into(),
+                        json!(py_str(spec.get("query").unwrap_or(&json!("")))),
+                    );
+                    parse_bool_prefix_options(&spec, &mut out)?;
+                    Ok(Some(Leaf::BoolPrefix(out)))
+                }
+                Some("phrase_prefix") => {
+                    if let Some(extra) = unknown_keys(
+                        &spec,
+                        &[
+                            "query",
+                            "fields",
+                            "type",
+                            "slop",
+                            "max_expansions",
+                            "boost",
+                            "_name",
+                        ],
+                    ) {
+                        return unsupported(format!("multi_match option(s) {extra}"));
+                    }
+                    let slop = match spec.get("slop") {
+                        Some(s) if truthy(s) => py_int(s, "slop")?,
+                        _ => 0,
+                    };
+                    let plain_fields = dedup(
+                        fields
+                            .iter()
+                            .map(|f| f.split('^').next().unwrap_or("").to_string())
+                            .collect(),
+                    );
+                    let mut out = Map::new();
+                    if plain_fields.len() > 1 {
+                        out.insert("field".into(), json!(plain_fields[0]));
+                        out.insert("fields".into(), json!(plain_fields));
+                    } else if plain_fields.len() == 1 {
+                        out.insert("field".into(), json!(plain_fields[0]));
+                    } else {
+                        out.insert("field".into(), json!(""));
+                    }
+                    out.insert(
+                        "phrase".into(),
+                        json!(py_str(spec.get("query").unwrap_or(&json!("")))),
+                    );
+                    out.insert("slop".into(), json!(slop));
+                    out.insert("last_as_prefix".into(), json!(true));
+                    if let Some(me) = spec.get("max_expansions") {
+                        out.insert("max_expansions".into(), json!(parse_max_expansions(me)?));
+                    }
+                    Ok(Some(Leaf::Phrase(out)))
+                }
+                _ => unsupported(format!("multi_match type {}", repr(&kind_of))),
+            }
+        }
+        "match_bool_prefix" => {
+            let Some((field, value)) = spec.iter().next() else {
+                return Ok(None);
+            };
+            let mut out = Map::new();
+            match value {
+                Value::Object(v) => {
+                    if let Some(extra) = unknown_keys(
+                        v,
+                        &[
+                            "query",
+                            "operator",
+                            "fuzziness",
+                            "prefix_length",
+                            "max_expansions",
+                            "fuzzy_transpositions",
+                            "transpositions",
+                            "boost",
+                            "_name",
+                        ],
+                    ) {
+                        return unsupported(format!("match_bool_prefix option(s) {extra}"));
+                    }
+                    let boost = v.get("boost").cloned().unwrap_or(json!(1));
+                    out.insert("field".into(), json!(field_spec(field, &boost)?));
+                    out.insert(
+                        "query".into(),
+                        json!(py_str(v.get("query").unwrap_or(&json!("")))),
+                    );
+                    parse_bool_prefix_options(v, &mut out)?;
+                }
+                v => {
+                    out.insert(
+                        "field".into(),
+                        json!(if is_all_fields(field) { "" } else { field }),
+                    );
+                    out.insert("query".into(), json!(py_str(v)));
+                    out.insert("operator".into(), json!("or"));
+                }
+            }
+            Ok(Some(Leaf::BoolPrefix(out)))
         }
         "match_phrase" => {
             let Some((field, value)) = spec.iter().next() else {
@@ -776,6 +945,41 @@ pub fn text_leaf(clause: &Value) -> Res<Option<Leaf>> {
             };
             let m = json!({"field": field, "phrase": phrase, "slop": slop});
             Ok(Some(Leaf::Phrase(obj(&m))))
+        }
+        "match_phrase_prefix" => {
+            let Some((field, value)) = spec.iter().next() else {
+                return Ok(None);
+            };
+            let mut out = Map::new();
+            out.insert("field".into(), json!(field));
+            match value {
+                Value::Object(v) => {
+                    if let Some(extra) =
+                        unknown_keys(v, &["query", "slop", "max_expansions", "boost", "_name"])
+                    {
+                        return unsupported(format!("match_phrase_prefix option(s) {extra}"));
+                    }
+                    out.insert(
+                        "phrase".into(),
+                        json!(py_str(v.get("query").unwrap_or(&json!("")))),
+                    );
+                    let slop = match v.get("slop") {
+                        Some(s) if truthy(s) => py_int(s, "slop")?,
+                        _ => 0,
+                    };
+                    out.insert("slop".into(), json!(slop));
+                    out.insert("last_as_prefix".into(), json!(true));
+                    if let Some(me) = v.get("max_expansions") {
+                        out.insert("max_expansions".into(), json!(parse_max_expansions(me)?));
+                    }
+                }
+                v => {
+                    out.insert("phrase".into(), json!(py_str(v)));
+                    out.insert("slop".into(), json!(0));
+                    out.insert("last_as_prefix".into(), json!(true));
+                }
+            }
+            Ok(Some(Leaf::Phrase(out)))
         }
         "wildcard" => {
             let Some((field, value)) = spec.iter().next() else {
@@ -869,6 +1073,7 @@ pub struct Plan {
     pub required_text: Vec<Text>,
     pub any_text: Vec<Text>,
     pub phrase: Option<Map<String, Value>>,
+    pub match_bool_prefix: Option<Map<String, Value>>,
     pub wildcard: Option<Map<String, Value>>,
     pub knn: Option<Value>,
     pub fuzzy: Option<(Value, String)>,
@@ -1024,18 +1229,50 @@ fn leaf_filter(leaf: &Leaf) -> Res<Value> {
                 .map(|name| json!({"contains_tokens": {"field": name, "text": t.text, "mode": mode}}))
                 .collect()
         }
-        Leaf::Phrase(p) => phrase_fields(p)
-            .into_iter()
-            .map(|name| token_field(&name))
-            .map(|name| {
-                let mut body = json!({"field": name, "text": p["phrase"]});
-                let slop = p.get("slop").and_then(Value::as_i64).unwrap_or(0);
-                if slop != 0 {
-                    body["slop"] = json!(slop);
+        Leaf::Phrase(p) => {
+            if p.get("last_as_prefix").and_then(Value::as_bool) == Some(true) {
+                return unsupported("a match_phrase_prefix clause inside a boolean text query");
+            }
+            phrase_fields(p)
+                .into_iter()
+                .map(|name| token_field(&name))
+                .map(|name| {
+                    let mut body = json!({"field": name, "text": p["phrase"]});
+                    let slop = p.get("slop").and_then(Value::as_i64).unwrap_or(0);
+                    if slop != 0 {
+                        body["slop"] = json!(slop);
+                    }
+                    json!({"contains_token_sequence": body})
+                })
+                .collect()
+        }
+        Leaf::BoolPrefix(bp) => {
+            if bp.contains_key("fuzziness") {
+                return unsupported("a fuzzy match_bool_prefix clause inside a boolean text query");
+            }
+            let mode = if bp.get("operator").and_then(Value::as_str) == Some("and") {
+                "all"
+            } else {
+                "any"
+            };
+            let names: Vec<String> = match bp.get("fields") {
+                Some(Value::Array(fs)) if !fs.is_empty() => {
+                    dedup(fs.iter().map(|f| token_field(&py_str(f))).collect())
                 }
-                json!({"contains_token_sequence": body})
-            })
-            .collect(),
+                _ => vec![token_field(&py_str(bp.get("field").unwrap_or(&json!(""))))],
+            };
+            names
+                .into_iter()
+                .map(|name| {
+                    json!({"contains_tokens": {
+                        "field": name,
+                        "text": bp["query"],
+                        "mode": mode,
+                        "last_as_prefix": true,
+                    }})
+                })
+                .collect()
+        }
         Leaf::Wildcard(_) => return unsupported("a wildcard clause inside a boolean text query"),
     };
     if clauses.len() == 1 {
@@ -1146,6 +1383,26 @@ pub fn rank_clauses(clause: &Value, weight: f64, out: &mut Vec<Value>) -> Res<()
                     }
                 }
             }
+            Leaf::BoolPrefix(bp) => {
+                let w = weight * clause_boost(clause)?;
+                let qtext = py_str(&bp["query"]);
+                let fields: Vec<String> = match bp.get("fields") {
+                    Some(Value::Array(fs)) if !fs.is_empty() => fs.iter().map(py_str).collect(),
+                    _ => vec![py_str(bp.get("field").unwrap_or(&json!("")))],
+                };
+                for spec in fields {
+                    let (name, boost) = spec.split_once('^').unwrap_or((&spec, ""));
+                    let fw = w * if boost.is_empty() {
+                        1.0
+                    } else {
+                        boost.parse::<f64>().unwrap_or(1.0)
+                    };
+                    let name = if name.is_empty() { "_all" } else { name };
+                    if fw > 0.0 && !qtext.trim().is_empty() {
+                        out.push(json!({"bm25": {"field": name, "query": qtext}, "weight": fw}));
+                    }
+                }
+            }
             Leaf::Wildcard(_) => {}
         }
         return Ok(());
@@ -1229,6 +1486,21 @@ fn absorb(clause: &Value, plan: &mut Plan, required: bool) -> Res<()> {
                 }
             }
             Leaf::Phrase(p) => set_once(&mut plan.phrase, p, "phrase")?,
+            Leaf::BoolPrefix(bp) => {
+                if bp
+                    .get("query")
+                    .map(py_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .is_empty()
+                {
+                    if required {
+                        plan.match_none = true;
+                    }
+                } else {
+                    set_once(&mut plan.match_bool_prefix, bp, "match_bool_prefix")?;
+                }
+            }
             Leaf::Wildcard(w) => set_once(&mut plan.wildcard, w, "wildcard")?,
         }
         return Ok(());
@@ -1290,9 +1562,10 @@ fn absorb_bool(spec: &Map<String, Value>, plan: &mut Plan) -> Res<()> {
         Leaf::Text(_) => 0,
         Leaf::Phrase(_) => 1,
         Leaf::Wildcard(_) => 2,
+        Leaf::BoolPrefix(_) => 3,
     };
     if leaves.iter().any(|l| kind_of(l) != kind_of(&leaves[0])) {
-        return unsupported("a should group mixing text, phrase and wildcard");
+        return unsupported("a should group mixing text, phrase, match_bool_prefix and wildcard");
     }
     match &leaves[0] {
         Leaf::Text(_) => {
@@ -1307,18 +1580,63 @@ fn absorb_bool(spec: &Map<String, Value>, plan: &mut Plan) -> Res<()> {
                 plan.any_text.extend(distinct);
             }
         }
+        Leaf::BoolPrefix(_) => {
+            let maps: Vec<&Map<String, Value>> = leaves
+                .iter()
+                .map(|l| match l {
+                    Leaf::BoolPrefix(p) => p,
+                    _ => unreachable!(),
+                })
+                .collect();
+            let key = |p: &Map<String, Value>| {
+                (
+                    p.get("query").cloned(),
+                    p.get("operator").cloned(),
+                    p.get("fuzziness").cloned(),
+                    p.get("prefix_length").cloned(),
+                    p.get("max_expansions").cloned(),
+                    p.get("transpositions").cloned(),
+                )
+            };
+            if maps.iter().any(|p| key(p) != key(maps[0])) {
+                return unsupported("a should group of different match_bool_prefix clauses");
+            }
+            let mut chosen = maps[0].clone();
+            let mut fields: Vec<String> = Vec::new();
+            for p in &maps {
+                match p.get("fields") {
+                    Some(Value::Array(fs)) if !fs.is_empty() => {
+                        fields.extend(fs.iter().map(py_str));
+                    }
+                    _ => {
+                        let f = py_str(p.get("field").unwrap_or(&json!("")));
+                        if !f.is_empty() {
+                            fields.push(f);
+                        }
+                    }
+                }
+            }
+            let fields = dedup(fields);
+            if fields.len() > 1 {
+                chosen.remove("field");
+                chosen.insert("fields".into(), json!(fields));
+            }
+            set_once(&mut plan.match_bool_prefix, chosen, "match_bool_prefix")?;
+        }
         first => {
             let maps: Vec<&Map<String, Value>> = leaves
                 .iter()
                 .map(|l| match l {
                     Leaf::Phrase(p) | Leaf::Wildcard(p) => p,
-                    Leaf::Text(_) => unreachable!(),
+                    Leaf::Text(_) | Leaf::BoolPrefix(_) => unreachable!(),
                 })
                 .collect();
             let key = |p: &Map<String, Value>| {
                 (
                     p.get("phrase").or_else(|| p.get("pattern")).cloned(),
                     p.get("slop").cloned().unwrap_or(json!(0)),
+                    p.get("last_as_prefix").cloned().unwrap_or(json!(false)),
+                    p.get("max_expansions").cloned(),
                 )
             };
             let what = if matches!(first, Leaf::Phrase(_)) {
@@ -1499,5 +1817,112 @@ mod tests {
             "minimum_should_match": 2,
         }});
         assert!(text_leaf(&clause).is_err());
+    }
+
+    #[test]
+    fn type_ahead_match_bool_prefix_and_phrase_prefix_translate() {
+        let xlat = |v: Value| crate::search::translate_search(v.as_object().unwrap(), &Map::new());
+        let (req, _) = xlat(json!({
+            "query": {
+                "match_bool_prefix": {
+                    "title": {
+                        "query": "spicy ram",
+                        "operator": "and",
+                        "fuzziness": "AUTO",
+                        "prefix_length": 1,
+                        "max_expansions": 25,
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            req["match_bool_prefix"],
+            json!({
+                "query": "spicy ram",
+                "field": "title",
+                "operator": "and",
+                "fuzziness": "AUTO",
+                "prefix_length": 1,
+                "max_expansions": 25,
+            })
+        );
+
+        let (req, _) = xlat(json!({
+            "query": {
+                "match_phrase_prefix": {
+                    "title": {
+                        "query": "spicy tonk",
+                        "slop": 2,
+                        "max_expansions": 20,
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            req["match_phrase"],
+            json!({
+                "phrase": "spicy tonk",
+                "field": "title",
+                "slop": 2,
+                "last_as_prefix": true,
+                "max_expansions": 20,
+            })
+        );
+
+        let (req, _) = xlat(json!({
+            "query": {
+                "multi_match": {
+                    "query": "spicy ram",
+                    "type": "bool_prefix",
+                    "fields": ["title^3", "description"],
+                    "max_expansions": 40,
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            req["match_bool_prefix"],
+            json!({
+                "query": "spicy ram",
+                "fields": ["title^3", "description"],
+                "operator": "or",
+                "max_expansions": 40,
+            })
+        );
+
+        let (req, _) = xlat(json!({
+            "query": {
+                "multi_match": {
+                    "query": "spicy tonk",
+                    "type": "phrase_prefix",
+                    "fields": ["title^2", "body"],
+                    "slop": 1,
+                    "max_expansions": 30,
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            req["match_phrase"],
+            json!({
+                "phrase": "spicy tonk",
+                "field": "title",
+                "fields": ["title", "body"],
+                "slop": 1,
+                "last_as_prefix": true,
+                "max_expansions": 30,
+            })
+        );
+
+        assert!(xlat(json!({
+            "query": {"match_bool_prefix": {"title": {"query": "a", "max_expansions": 0}}}
+        }))
+        .is_err());
+        assert!(xlat(json!({
+            "query": {"match_phrase_prefix": {"title": {"query": "a", "max_expansions": -1}}}
+        }))
+        .is_err());
     }
 }

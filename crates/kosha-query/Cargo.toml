@@ -87,6 +87,10 @@ name = "fuzzy_expansion"
 harness = false
 
 [[bench]]
+name = "type_ahead_1m"
+harness = false
+
+[[bench]]
 name = "filtered_knn"
 harness = false
 

@@ -7,6 +7,7 @@ pub mod fields;
 pub mod fuzzy;
 pub mod gc;
 pub mod geo;
+pub mod prefix;
 pub mod rank;
 pub mod schema_evolution;
 pub mod stopwords;
@@ -38,6 +39,11 @@ pub use docset::{check_filter, evaluate_filter, DocSet};
 pub use fields::{FieldBoost, FieldIndex, FieldStats, ALL_FIELD};
 pub use fuzzy::{Fuzziness, FuzzyQuery};
 pub use geo::{GeoBoundingBoxFilter, GeoDistanceSort, GeoPolygonFilter, GeoSortMode};
+pub use prefix::{
+    CompleteRequest, CompleteResponse, CompleteWeightAgg, CompletionItem, MatchBoolPrefixQuery,
+    PrefixExpandResult, PrefixExpansion, DEFAULT_COMPLETE_SIZE, DEFAULT_PREFIX_MAX_EXPANSIONS,
+    MAX_COMPLETE_SCAN_TERMS, MAX_COMPLETE_SIZE, MAX_PREFIX_MAX_EXPANSIONS,
+};
 pub use rank::{CompiledRankBy, RankBySpec};
 
 /// Live writer-lease holder metadata for a namespace or shard (sharding v2 P2-1).
@@ -2704,9 +2710,22 @@ pub struct MatchPhraseQuery {
     /// with the best). Overrides `field` when non-empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fields: Vec<String>,
+    /// Expand the last analyzed token of `phrase` as a prefix
+    /// (`match_phrase_prefix`, #945).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub last_as_prefix: bool,
+    /// Most dictionary terms the last phrase token expands to per segment
+    /// when `last_as_prefix` is true (default 50, max 1024).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_expansions: Option<usize>,
 }
 
 impl MatchPhraseQuery {
+    /// Effective `max_expansions` when `last_as_prefix` is true.
+    pub fn effective_max_expansions(&self) -> usize {
+        self.max_expansions.unwrap_or(DEFAULT_PREFIX_MAX_EXPANSIONS)
+    }
+
     /// The specific fields the phrase is restricted to, or `None` when it
     /// may occur in any field (`_all`, `*`, or no field named).
     pub fn restricted_fields(&self) -> Option<Vec<String>> {
@@ -6069,10 +6088,16 @@ pub struct SearchQuery {
     /// Typo-tolerant term matching (issue #201): each token of
     /// `fuzzy.value` matches the terms within `fuzziness` edits of it. A
     /// lexical retriever of its own, so it cannot be combined with
-    /// `query_text`, `wildcard` or `match_phrase`; it can be the lexical
-    /// leg of a hybrid request. See [`fuzzy`].
+    /// `query_text`, `wildcard`, `match_phrase` or `match_bool_prefix`; it
+    /// can be the lexical leg of a hybrid request. See [`fuzzy`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fuzzy: Option<FuzzyQuery>,
+    /// Scored search-as-you-type prefix query (issue #945): leading tokens
+    /// score with BM25 and the last token expands as a prefix (with optional
+    /// fuzziness). A lexical retriever of its own; can be the lexical leg of
+    /// a hybrid request. See [`prefix`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_bool_prefix: Option<MatchBoolPrefixQuery>,
     #[serde(default)]
     pub match_phrase: Option<MatchPhraseQuery>,
     #[serde(default)]
@@ -6368,6 +6393,8 @@ pub struct RrfSubquery {
     #[serde(default)]
     pub fuzzy: Option<FuzzyQuery>,
     #[serde(default)]
+    pub match_bool_prefix: Option<MatchBoolPrefixQuery>,
+    #[serde(default)]
     pub knn: Option<KnnQuery>,
     #[serde(default)]
     pub filter: Option<FilterClause>,
@@ -6548,6 +6575,8 @@ impl SearchQuery {
             leg.wildcard.clone_from(&subquery.wildcard);
             leg.match_phrase.clone_from(&subquery.match_phrase);
             leg.fuzzy.clone_from(&subquery.fuzzy);
+            leg.match_bool_prefix
+                .clone_from(&subquery.match_bool_prefix);
             leg.knn.clone_from(&subquery.knn);
             leg.filter = intersect_filters(self.filter.clone(), subquery.filter.clone());
             if let Some(knn) = &mut leg.knn {
@@ -6613,7 +6642,8 @@ impl SearchQuery {
             let lexical_retrievers = usize::from(!leg.query_text.trim().is_empty())
                 + usize::from(leg.wildcard.is_some())
                 + usize::from(leg.match_phrase.is_some())
-                + usize::from(leg.fuzzy.is_some());
+                + usize::from(leg.fuzzy.is_some())
+                + usize::from(leg.match_bool_prefix.is_some());
             if lexical_retrievers > 1
                 || leg.has_lexical_query() == leg.knn.is_some()
                 || (!leg.has_lexical_query() && (!leg.fields.is_empty() || leg.operator.is_some()))
@@ -6670,12 +6700,28 @@ impl SearchQuery {
             if !self.query_text.trim().is_empty()
                 || self.wildcard.is_some()
                 || self.match_phrase.is_some()
+                || self.match_bool_prefix.is_some()
                 || !self.fields.is_empty()
             {
                 return Err(KoshaError::InvalidQuery(
                     "fuzzy is a lexical query of its own; it cannot be combined with \
-                     query_text, fields, wildcard or match_phrase (restrict it with \
-                     fuzzy.field)"
+                     query_text, fields, wildcard, match_phrase or match_bool_prefix \
+                     (restrict it with fuzzy.field)"
+                        .into(),
+                ));
+            }
+        }
+        if let Some(ref mbp) = self.match_bool_prefix {
+            mbp.validate().map_err(KoshaError::InvalidQuery)?;
+            if !self.query_text.trim().is_empty()
+                || self.wildcard.is_some()
+                || self.match_phrase.is_some()
+                || !self.fields.is_empty()
+            {
+                return Err(KoshaError::InvalidQuery(
+                    "match_bool_prefix is a lexical query of its own; it cannot be combined with \
+                     query_text, fields, wildcard, match_phrase or fuzzy (restrict it with \
+                     match_bool_prefix.field / fields)"
                         .into(),
                 ));
             }
@@ -6695,6 +6741,18 @@ impl SearchQuery {
                 if name.contains('^') || (name.contains('*') && name.trim() != "*") {
                     return Err(KoshaError::InvalidQuery(format!(
                         "match_phrase field {name:?}: boosts and field patterns are not supported"
+                    )));
+                }
+            }
+            if let Some(max) = phrase.max_expansions {
+                if !phrase.last_as_prefix {
+                    return Err(KoshaError::InvalidQuery(
+                        "match_phrase.max_expansions requires last_as_prefix: true".into(),
+                    ));
+                }
+                if max == 0 || max > MAX_PREFIX_MAX_EXPANSIONS {
+                    return Err(KoshaError::InvalidQuery(format!(
+                        "match_phrase.max_expansions must be between 1 and {MAX_PREFIX_MAX_EXPANSIONS}, got {max}"
                     )));
                 }
             }
@@ -6935,6 +6993,7 @@ impl SearchQuery {
             Some(self.query_text.as_str()),
             self.match_phrase.as_ref().map(|p| p.phrase.as_str()),
             self.fuzzy.as_ref().map(|f| f.value.as_str()),
+            self.match_bool_prefix.as_ref().map(|p| p.query.as_str()),
         ]
         .into_iter()
         .flatten()
@@ -6967,12 +7026,13 @@ impl SearchQuery {
     }
 
     /// True when the request has a lexical retriever: query text, a
-    /// wildcard or a phrase. A filter alone is not one.
+    /// wildcard, a phrase, fuzzy or match_bool_prefix. A filter alone is not one.
     pub fn has_lexical_query(&self) -> bool {
         !self.query_text.trim().is_empty()
             || self.wildcard.is_some()
             || self.match_phrase.is_some()
             || self.fuzzy.is_some()
+            || self.match_bool_prefix.is_some()
             || self.composite_rank().is_some()
     }
 
@@ -6981,6 +7041,18 @@ impl SearchQuery {
             || self.wildcard.is_some()
             || self.match_phrase.is_some()
             || self.fuzzy.is_some()
+            || self.match_bool_prefix.is_some()
+    }
+
+    /// True when the request expands a last-token prefix against segment
+    /// dictionaries (`match_bool_prefix`, or `match_phrase` with
+    /// `last_as_prefix: true`) (#945).
+    pub fn has_prefix_expansion(&self) -> bool {
+        self.match_bool_prefix.is_some()
+            || self
+                .match_phrase
+                .as_ref()
+                .is_some_and(|mp| mp.last_as_prefix)
     }
 
     /// The parsed `fields` list, or `None` when `query_text` searches the
@@ -7468,6 +7540,12 @@ pub struct SearchResult {
     /// Says why. Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consistency_fallback: Option<String>,
+    /// Set on prefix-expanding queries (`match_bool_prefix`, or `match_phrase`
+    /// with `last_as_prefix: true`) (#945): `Some(true)` when at least one
+    /// segment capped prefix term expansion at `max_expansions`, `Some(false)`
+    /// when every matching dictionary term was scored. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_expansions_truncated: Option<bool>,
 }
 
 // ─── Indexing types ────────────────────────────────────────────────────────

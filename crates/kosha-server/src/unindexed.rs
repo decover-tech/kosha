@@ -248,6 +248,7 @@ pub fn query_can_inline_tail(query: &kosha_core::SearchQuery) -> bool {
         && query.query_text.trim().is_empty()
         && query.wildcard.is_none()
         && query.fuzzy.is_none()
+        && query.match_bool_prefix.is_none()
         && query.match_phrase.is_none()
         && query.knn.is_none()
         && query.sparse_knn.is_none()
@@ -1744,6 +1745,7 @@ mod tests {
             knn_filtered_candidates: None,
             exhaustive_search_count: 0,
             consistency_fallback: None,
+            prefix_expansions_truncated: None,
         };
 
         let tail = Arc::new(vec![
@@ -1813,6 +1815,7 @@ mod tests {
             knn_filtered_candidates: None,
             exhaustive_search_count: 0,
             consistency_fallback: None,
+            prefix_expansions_truncated: None,
         };
         merge_inline_tail(&mut empty, &[tail], &q, 0, 10).unwrap();
         assert_eq!(empty.total_hits, 2);
@@ -1872,6 +1875,7 @@ mod tests {
                 knn_filtered_candidates: None,
                 exhaustive_search_count: 0,
                 consistency_fallback: None,
+                prefix_expansions_truncated: None,
             };
             merge_inline_tail(&mut res, &[Arc::clone(&tail)], &q, 0, 10).unwrap();
             res.results

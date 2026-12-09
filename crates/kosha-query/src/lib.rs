@@ -14,6 +14,7 @@ pub mod two_tier;
 
 use kosha_core::fields::{field_norms_key, field_term_key, segment_field_chain};
 use kosha_core::fuzzy::{ExpandStats, FuzzyQuery, MAX_FUZZY_EDITS};
+use kosha_core::prefix::MatchBoolPrefixQuery;
 use kosha_core::tenancy::{tenant_of_namespace, TenantCacheStats, TenantLedger, TenantShares};
 use kosha_core::{
     segment_may_contain_terms, AggBucket, AggBucketResult, AggCompositeBucket, AggCompositeResult,
@@ -1659,9 +1660,32 @@ pub struct AnalyzedQuery {
     pub phrase: Option<Vec<(String, u32)>>,
     /// `fuzzy.value`'s tokens (#201), each expanded on its own.
     pub fuzzy: Vec<String>,
+    /// `match_bool_prefix.query`'s tokens and positions (#945): leading
+    /// tokens score as exact BM25 terms, the last token expands as a prefix.
+    pub prefix_positioned: Vec<(String, u32)>,
 }
 
 impl AnalyzedQuery {
+    /// Leading exact tokens of `match_bool_prefix` (everything before the last
+    /// token, which expands as a prefix).
+    pub fn prefix_leading_terms(&self) -> impl Iterator<Item = &str> {
+        let end = self.prefix_positioned.len().saturating_sub(1);
+        self.prefix_positioned[..end]
+            .iter()
+            .map(|(t, _)| t.as_str())
+    }
+
+    /// Leading exact tokens of `match_phrase` when `last_as_prefix` is true.
+    pub fn phrase_leading_terms(&self) -> Vec<String> {
+        match &self.phrase {
+            Some(phrase) if phrase.len() > 1 => phrase[..phrase.len() - 1]
+                .iter()
+                .map(|(t, _)| t.clone())
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
     /// The terms the lexical leg scores with: the phrase's when there is
     /// one (as before #220), else `query_text`'s.
     pub fn scoring_terms(&self) -> Vec<String> {
@@ -1698,6 +1722,8 @@ pub struct QueryAnalysis {
     fields: Option<Vec<FieldBoost>>,
     /// The fields `match_phrase` is restricted to (#249), `None` = any.
     phrase_fields: Option<Vec<String>>,
+    /// Whether `match_phrase` expands its last token as a prefix (#945).
+    phrase_last_as_prefix: bool,
     /// Whether the text has any lexical content at all (by the legacy
     /// reading or any chain's). Decides whether the request is a lexical
     /// query, the same way in every segment, so a query whose words a
@@ -1706,6 +1732,10 @@ pub struct QueryAnalysis {
     has_text: bool,
     /// The request's `fuzzy` clause (#201).
     fuzzy: Option<FuzzyQuery>,
+    /// The request's `match_bool_prefix` clause (#945).
+    match_bool_prefix: Option<MatchBoolPrefixQuery>,
+    /// Parsed `match_bool_prefix` field boosts, `None` = combined index.
+    prefix_fields: Option<Vec<FieldBoost>>,
     /// Fuzzy-bloom probes per token: the hashes of its deletion
     /// neighbourhood, computed once and shared by every segment.
     fuzzy_probes: Mutex<HashMap<String, Arc<BloomProbes>>>,
@@ -1724,12 +1754,21 @@ impl QueryAnalysis {
     pub fn new(query: &SearchQuery) -> Self {
         let text = query.query_text.clone();
         let phrase = query.match_phrase.as_ref().map(|mp| mp.phrase.clone());
+        let phrase_last_as_prefix = query
+            .match_phrase
+            .as_ref()
+            .is_some_and(|mp| mp.last_as_prefix);
         let fuzzy = query.fuzzy.clone();
+        let match_bool_prefix = query.match_bool_prefix.clone();
+        let prefix_fields = match_bool_prefix
+            .as_ref()
+            .and_then(|mbp| mbp.field_boosts());
         let legacy = Arc::new(Self::analyze(
             &Analyzer::new(&AnalyzerSpec::legacy()),
             &text,
             phrase.as_deref(),
             fuzzy.as_ref().map(|fuzzy| fuzzy.value.as_str()),
+            match_bool_prefix.as_ref().map(|mbp| mbp.query.as_str()),
         ));
         let composite: Vec<(QueryAnalysis, Vec<FieldBoost>)> = query
             .composite_rank()
@@ -1746,6 +1785,7 @@ impl QueryAnalysis {
                         child.rank_by = None;
                         child.match_phrase = None;
                         child.fuzzy = None;
+                        child.match_bool_prefix = None;
                         child.wildcard = None;
                         (
                             QueryAnalysis::new(&child),
@@ -1768,7 +1808,10 @@ impl QueryAnalysis {
                 .match_phrase
                 .as_ref()
                 .and_then(|mp| mp.restricted_fields()),
+            phrase_last_as_prefix,
             fuzzy,
+            match_bool_prefix,
+            prefix_fields,
             fuzzy_probes: Mutex::new(HashMap::new()),
             legacy,
             by_chain: Mutex::new(HashMap::new()),
@@ -1778,6 +1821,102 @@ impl QueryAnalysis {
     /// The request's `fuzzy` clause, if any.
     pub fn fuzzy(&self) -> Option<&FuzzyQuery> {
         self.fuzzy.as_ref()
+    }
+
+    /// The request's `match_bool_prefix` clause, if any (#945).
+    pub fn match_bool_prefix(&self) -> Option<&MatchBoolPrefixQuery> {
+        self.match_bool_prefix.as_ref()
+    }
+
+    /// Whether `match_phrase` expands its last token as a prefix (#945).
+    pub fn phrase_last_as_prefix(&self) -> bool {
+        self.phrase_last_as_prefix
+    }
+
+    /// `match_bool_prefix` field boosts, when restricted to named fields.
+    pub fn prefix_fields(&self) -> Option<&[FieldBoost]> {
+        self.prefix_fields.as_deref()
+    }
+
+    /// Readings of `match_bool_prefix.query` on a segment without per-field
+    /// indexes or on the combined index.
+    pub fn prefix_readings(&self, analysis: Option<&SegmentAnalysis>) -> Vec<Arc<AnalyzedQuery>> {
+        let mut readings: Vec<Arc<AnalyzedQuery>> = Vec::new();
+        for chain in kosha_core::analysis::segment_query_chains(analysis) {
+            let reading = self.for_chain(&chain);
+            if !readings
+                .iter()
+                .any(|r| r.prefix_positioned == reading.prefix_positioned)
+            {
+                readings.push(reading);
+            }
+        }
+        readings
+    }
+
+    /// Whether a segment with `footer` may match a `match_bool_prefix` query
+    /// (#945). Checks field existence (when restricted) and — under AND —
+    /// tests ONLY the leading exact tokens against `term_bloom`, never the
+    /// final prefix token.
+    fn prefix_segment_may_match(&self, mode: TermBloomMode, footer: &Footer) -> bool {
+        if self.match_bool_prefix.is_none() {
+            return true;
+        }
+        if let (Some(fields), Some(field_index)) =
+            (self.prefix_fields.as_deref(), &footer.field_index)
+        {
+            if !fields
+                .iter()
+                .any(|f| f.is_all() || field_index.fields.contains_key(&f.field))
+            {
+                return false;
+            }
+            if mode == TermBloomMode::And {
+                let readings: Vec<Arc<AnalyzedQuery>> = fields
+                    .iter()
+                    .map(|f| self.for_field(footer.analysis.as_ref(), &f.field))
+                    .collect();
+                let leading: Vec<Vec<String>> = readings
+                    .iter()
+                    .map(|r| r.prefix_leading_terms().map(str::to_string).collect())
+                    .collect();
+                if leading.iter().all(|l| l.is_empty()) {
+                    return true;
+                }
+                let same = leading.windows(2).all(|w| w[0] == w[1]);
+                if same {
+                    return segment_may_contain_terms(
+                        &leading[0],
+                        TermBloomMode::And,
+                        footer.term_bloom.as_ref(),
+                    );
+                }
+                let mut union: Vec<String> = leading.into_iter().flatten().collect();
+                union.sort();
+                union.dedup();
+                return segment_may_contain_terms(
+                    &union,
+                    TermBloomMode::Or,
+                    footer.term_bloom.as_ref(),
+                );
+            }
+            return true;
+        }
+        if mode != TermBloomMode::And {
+            return true;
+        }
+        self.prefix_readings(footer.analysis.as_ref())
+            .iter()
+            .any(|reading| {
+                let leading: Vec<String> =
+                    reading.prefix_leading_terms().map(str::to_string).collect();
+                leading.is_empty()
+                    || segment_may_contain_terms(
+                        &leading,
+                        TermBloomMode::And,
+                        footer.term_bloom.as_ref(),
+                    )
+            })
     }
 
     /// The readings of `fuzzy.value` a segment with `analysis` is
@@ -1916,9 +2055,33 @@ impl QueryAnalysis {
             for field in fields {
                 let reading = self.for_field(analysis, field);
                 if let Some(ref phrase) = reading.phrase {
-                    keys.extend(phrase.iter().map(|(term, _)| field_term_key(field, term)));
+                    let end = if self.phrase_last_as_prefix {
+                        phrase.len().saturating_sub(1)
+                    } else {
+                        phrase.len()
+                    };
+                    keys.extend(
+                        phrase[..end]
+                            .iter()
+                            .map(|(term, _)| field_term_key(field, term)),
+                    );
                 }
                 keys.push(field_norms_key(field));
+            }
+        }
+        if let Some(ref fields) = self.prefix_fields {
+            for boost in fields {
+                let reading = self.for_field(analysis, &boost.field);
+                if boost.is_all() {
+                    keys.extend(reading.prefix_leading_terms().map(str::to_string));
+                } else {
+                    keys.extend(
+                        reading
+                            .prefix_leading_terms()
+                            .map(|term| field_term_key(&boost.field, term)),
+                    );
+                    keys.push(field_norms_key(&boost.field));
+                }
             }
         }
         for (child, fields) in &self.composite {
@@ -1945,6 +2108,7 @@ impl QueryAnalysis {
         text: &str,
         phrase: Option<&str>,
         fuzzy: Option<&str>,
+        match_bool_prefix: Option<&str>,
     ) -> AnalyzedQuery {
         AnalyzedQuery {
             terms: analyzer.analyze(text),
@@ -1953,27 +2117,34 @@ impl QueryAnalysis {
             fuzzy: fuzzy
                 .map(|value| analyzer.analyze(value))
                 .unwrap_or_default(),
+            prefix_positioned: match_bool_prefix
+                .map(|value| analyzer.analyze_with_positions(value))
+                .unwrap_or_default(),
         }
     }
 
     pub fn for_chain(&self, spec: &AnalyzerSpec) -> Arc<AnalyzedQuery> {
-        if spec.is_legacy() {
+        let query_spec = spec.for_query();
+        if query_spec.is_legacy() {
             return Arc::clone(&self.legacy);
         }
-        if let Some(found) = self.by_chain.lock().unwrap().get(spec) {
+        if let Some(found) = self.by_chain.lock().unwrap().get(&query_spec) {
             return Arc::clone(found);
         }
         let analyzed = Arc::new(Self::analyze(
-            &Analyzer::new(spec),
+            &Analyzer::new(&query_spec),
             &self.text,
             self.phrase.as_deref(),
             self.fuzzy.as_ref().map(|fuzzy| fuzzy.value.as_str()),
+            self.match_bool_prefix
+                .as_ref()
+                .map(|mbp| mbp.query.as_str()),
         ));
         Arc::clone(
             self.by_chain
                 .lock()
                 .unwrap()
-                .entry(spec.clone())
+                .entry(query_spec)
                 .or_insert(analyzed),
         )
     }
@@ -2036,15 +2207,25 @@ impl QueryAnalysis {
             }
             let include_combined_terms = self.fields.is_none() || !has_field_index;
             let include_combined_phrase = self.phrase_fields.is_none() || !has_field_index;
-            if include_combined_terms || include_combined_phrase {
+            let include_combined_prefix = self.match_bool_prefix.is_some()
+                && (self.prefix_fields.is_none() || !has_field_index);
+            if include_combined_terms || include_combined_phrase || include_combined_prefix {
                 for reading in self.for_segment(analysis) {
                     if include_combined_terms {
                         terms.extend(reading.terms.iter().cloned());
                     }
                     if include_combined_phrase {
                         if let Some(ref phrase) = reading.phrase {
-                            terms.extend(phrase.iter().map(|(t, _)| t.clone()));
+                            let end = if self.phrase_last_as_prefix {
+                                phrase.len().saturating_sub(1)
+                            } else {
+                                phrase.len()
+                            };
+                            terms.extend(phrase[..end].iter().map(|(t, _)| t.clone()));
                         }
+                    }
+                    if include_combined_prefix {
+                        terms.extend(reading.prefix_leading_terms().map(str::to_string));
                     }
                 }
             }
@@ -2055,7 +2236,15 @@ impl QueryAnalysis {
             let reading = self.for_segment(None);
             terms.extend(reading[0].terms.iter().cloned());
             if let Some(ref phrase) = reading[0].phrase {
-                terms.extend(phrase.iter().map(|(t, _)| t.clone()));
+                let end = if self.phrase_last_as_prefix {
+                    phrase.len().saturating_sub(1)
+                } else {
+                    phrase.len()
+                };
+                terms.extend(phrase[..end].iter().map(|(t, _)| t.clone()));
+            }
+            if self.match_bool_prefix.is_some() {
+                terms.extend(reading[0].prefix_leading_terms().map(str::to_string));
             }
             terms.extend(self.field_keys(None));
         }
@@ -2594,6 +2783,1047 @@ fn score_fuzzy_query(
         }
     }
     Ok(best)
+}
+
+// ─── Scored search-as-you-type: match_bool_prefix & match_phrase_prefix (#945)
+
+/// True when `spec`'s terminal filter is an index-time `edge_ngram` whose
+/// `[min_gram, max_gram]` covers `token`'s character length. When true (and no
+/// fuzziness is requested), every word starting with `token` was already
+/// indexed under the exact term `token`, so a single exact lookup matches the
+/// exact same documents as a full prefix scan with zero expansion cap.
+fn spec_covers_exact_prefix(spec: &kosha_core::AnalyzerSpec, token: &str) -> bool {
+    match spec.filters.last() {
+        Some(kosha_core::TokenFilterSpec::EdgeNgram {
+            min_gram, max_gram, ..
+        }) => {
+            let len = token.chars().count() as u32;
+            len >= *min_gram && len <= *max_gram
+        }
+        _ => false,
+    }
+}
+
+fn expand_prefix_key(
+    reader: &SegmentReader,
+    key_prefix: &str,
+    token: &str,
+    params: &kosha_core::fuzzy::ExpandParams,
+    exact_edge_ngram: bool,
+) -> Result<kosha_core::PrefixExpandResult, KoshaError> {
+    if params.max_edits == 0 && exact_edge_ngram {
+        let mut exact_key = String::with_capacity(key_prefix.len() + token.len());
+        exact_key.push_str(key_prefix);
+        exact_key.push_str(token);
+        let expansions = if reader.contains_term(&exact_key) {
+            vec![kosha_core::PrefixExpansion {
+                key: exact_key,
+                edits: 0,
+                exact: true,
+            }]
+        } else {
+            Vec::new()
+        };
+        return Ok(kosha_core::PrefixExpandResult {
+            expansions,
+            truncated: false,
+        });
+    }
+    reader.expand_fuzzy_prefix(key_prefix, token, params)
+}
+
+fn prefix_expansion_tier(edits: u8, exact: bool, fuzzy_mode: bool) -> f64 {
+    if fuzzy_mode {
+        if edits == 0 {
+            if exact {
+                f64::from(MAX_FUZZY_EDITS) + 1.0
+            } else {
+                f64::from(MAX_FUZZY_EDITS)
+            }
+        } else {
+            f64::from(MAX_FUZZY_EDITS.saturating_sub(edits))
+        }
+    } else if exact {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+/// Fast top-k block-max path for single-slot, single-field (or combined `_all`)
+/// `match_bool_prefix` queries (#945).
+///
+/// Within one field, prefix expansions combine by `Max`, so any posting block's
+/// `boost * (tier + tf_norm(max_tf, min_len))` is an exact upper bound on the
+/// final score of every document in that block. Avoiding the dense/HashMap
+/// `DocScores` accumulator and skipping blocks below the running top-k floor
+/// keeps 1–3 char prefix queries well under 30 ms at 1M scale.
+#[allow(clippy::too_many_arguments)]
+fn try_score_single_slot_prefix_topk(
+    reader: &Arc<TrackedSegment>,
+    segment: &str,
+    analysis: &QueryAnalysis,
+    mbp: &MatchBoolPrefixQuery,
+    query: &SearchQuery,
+    corpus: Option<&Arc<CorpusStats>>,
+    params: Bm25Params,
+    combined: &Bm25Scorer,
+    restricted: bool,
+    sparse_filter: Option<&kosha_core::DocSet>,
+    count_budget: Option<usize>,
+    rejected: &dyn Fn(u32) -> bool,
+    span_fetch: Option<VectorSpanFetch<'_>>,
+) -> Result<Option<SegmentOutput>, KoshaError> {
+    if query.knn.is_some()
+        || query.search_after.as_ref().is_some_and(|a| !a.is_empty())
+        || !sort_is_default_ranking(&query.sort)
+        || query.collapse.is_some()
+        || query.limit_per.is_some()
+        || !query.aggs.is_empty()
+        || query.score_modifiers().is_some()
+        || !reader.has_ordered_postings()
+    {
+        return Ok(None);
+    }
+
+    let segment_analysis = reader.footer().analysis.as_ref();
+    let field_index = reader.field_index();
+    let fuzzy_mode = mbp.fuzziness.is_some();
+
+    let (field_boost, field_scorer, field_lengths, key_prefix, token, exact_edge_ngram) =
+        match (analysis.prefix_fields(), field_index) {
+            (Some([field]), Some(field_index)) if !field.is_all() => {
+                let reading = analysis.for_field(segment_analysis, &field.field);
+                let tokens = &reading.prefix_positioned;
+                if tokens.len() > 1 {
+                    return Ok(None);
+                }
+                if tokens.is_empty() || !field_index.fields.contains_key(&field.field) {
+                    return Ok(Some(SegmentOutput {
+                        candidates: Vec::new(),
+                        vector_candidates: Vec::new(),
+                        aggs: HashMap::new(),
+                        total_hits: 0,
+                        hits_capped: false,
+                        prefix_expansions_truncated: false,
+                        knn_segment_degraded: None,
+                        knn_failed_segment: None,
+                    }));
+                }
+                let index_spec = segment_field_chain(segment_analysis, &field.field);
+                let token = tokens[0].0.clone();
+                let exact_edge_ngram = spec_covers_exact_prefix(&index_spec, &token);
+                let stats = &field_index.fields[&field.field];
+                let scorer = Bm25Scorer::for_field(corpus, stats, &field.field, params);
+                let lengths = reader.field_lengths(&field.field)?;
+                (
+                    field.boost,
+                    Some(scorer),
+                    lengths,
+                    field_term_key(&field.field, ""),
+                    token,
+                    exact_edge_ngram,
+                )
+            }
+            (Some(fields), Some(_)) if fields.len() > 1 => return Ok(None),
+            (fields, _) => {
+                let boost = fields.and_then(|fs| fs.first()).map_or(1.0, |f| f.boost);
+                let readings = analysis.prefix_readings(segment_analysis);
+                if readings.len() != 1 {
+                    return Ok(None);
+                }
+                let tokens = &readings[0].prefix_positioned;
+                if tokens.len() > 1 {
+                    return Ok(None);
+                }
+                if tokens.is_empty() {
+                    return Ok(Some(SegmentOutput {
+                        candidates: Vec::new(),
+                        vector_candidates: Vec::new(),
+                        aggs: HashMap::new(),
+                        total_hits: 0,
+                        hits_capped: false,
+                        prefix_expansions_truncated: false,
+                        knn_segment_degraded: None,
+                        knn_failed_segment: None,
+                    }));
+                }
+                let token = tokens[0].0.clone();
+                let exact_edge_ngram = segment_analysis.is_some_and(|sa| {
+                    sa.chains()
+                        .iter()
+                        .all(|c| spec_covers_exact_prefix(c, &token))
+                });
+                (boost, None, None, String::new(), token, exact_edge_ngram)
+            }
+        };
+
+    let expand_params = mbp.params_for(&token);
+    let expanded = expand_prefix_key(
+        reader,
+        &key_prefix,
+        &token,
+        &expand_params,
+        exact_edge_ngram,
+    )?;
+    let truncated = expanded.truncated;
+    if expanded.expansions.is_empty() {
+        return Ok(Some(SegmentOutput {
+            candidates: Vec::new(),
+            vector_candidates: Vec::new(),
+            aggs: HashMap::new(),
+            total_hits: 0,
+            hits_capped: false,
+            prefix_expansions_truncated: truncated,
+            knn_segment_degraded: None,
+            knn_failed_segment: None,
+        }));
+    }
+
+    let keys: Vec<String> = expanded.expansions.iter().map(|e| e.key.clone()).collect();
+    let _tier_holds = reader.fetch_tier_tails(keys.iter().map(String::as_str), span_fetch);
+    let meta_of: HashMap<&str, (u8, bool)> = expanded
+        .expansions
+        .iter()
+        .map(|e| (e.key.as_str(), (e.edits, e.exact)))
+        .collect();
+    let postings = reader.read_scoring_postings_for_terms(&keys)?;
+    if !reader.is_tiered() && reader.take_blob_read_failure() {
+        return Err(KoshaError::CorruptSegment(format!(
+            "segment {segment}: posting blob unreadable for a prefix expansion \
+             (evicted or corrupt) — retry after rehydration"
+        )));
+    }
+    if postings.is_empty() {
+        return Ok(Some(SegmentOutput {
+            candidates: Vec::new(),
+            vector_candidates: Vec::new(),
+            aggs: HashMap::new(),
+            total_hits: 0,
+            hits_capped: false,
+            prefix_expansions_truncated: truncated,
+            knn_segment_degraded: None,
+            knn_failed_segment: None,
+        }));
+    }
+
+    let mut sources: Vec<(f64, ScoringBlocks<'_>)> = postings
+        .into_iter()
+        .map(|(key, list)| {
+            let (edits, exact) = meta_of.get(key).copied().unwrap_or((0, false));
+            let tier = prefix_expansion_tier(edits, exact, fuzzy_mode);
+            (tier, ScoringBlocks::new(list))
+        })
+        .collect();
+    // Highest tier first (exact > prefix > fuzzy), then largest df first so
+    // `count_budget` and `topk` floors tighten as early as possible.
+    sources.sort_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then_with(|| b.1.doc_count().cmp(&a.1.doc_count()))
+    });
+
+    let scorer = field_scorer.as_ref().unwrap_or(combined);
+    let effective_k = query.collect_depth();
+    let single_source = sources.len() == 1;
+
+    let mut total_hits: usize = 0;
+    let mut hits_capped = false;
+    let mut count_settled = false;
+    if single_source && !restricted {
+        total_hits = sources[0].1.doc_count();
+        count_settled = true;
+    } else if let Some(budget) = count_budget {
+        if !restricted && sources.iter().any(|(_, s)| s.doc_count() >= budget) {
+            total_hits = budget;
+            hits_capped = true;
+            count_settled = true;
+        }
+    }
+
+    if effective_k == 0 && count_settled {
+        return Ok(Some(SegmentOutput {
+            candidates: Vec::new(),
+            vector_candidates: Vec::new(),
+            aggs: HashMap::new(),
+            total_hits,
+            hits_capped,
+            prefix_expansions_truncated: truncated,
+            knn_segment_degraded: None,
+            knn_failed_segment: None,
+        }));
+    }
+
+    let mut seen: Vec<u64> = if !count_settled && !single_source {
+        vec![0u64; (reader.doc_count() as usize).div_ceil(64)]
+    } else {
+        Vec::new()
+    };
+    let mut topk = BoundedTopK::new(effective_k);
+    let mut buf: Vec<ScoringPosting> = Vec::with_capacity(SCORING_BLOCK_LEN);
+
+    for (tier, source) in &sources {
+        let block_count = source.block_count();
+        for block in 0..block_count {
+            if let Some(set) = sparse_filter {
+                let first = match block {
+                    0 => 0,
+                    _ => source.last_doc(block - 1).saturating_add(1),
+                };
+                if !set.any_in_range(first, source.last_doc(block)) {
+                    continue;
+                }
+            }
+            let block_ub = match source.stored_summary(block) {
+                Some((max_tf, min_fl)) => {
+                    field_boost * (*tier + scorer.tf_norm(max_tf, min_fl.max(1)))
+                }
+                None => f64::INFINITY,
+            };
+            let skip_scoring = effective_k == 0 || (topk.is_full() && block_ub < topk.floor());
+            if skip_scoring && count_settled {
+                continue;
+            }
+            if !source.read_block(block, &mut buf) {
+                // Corrupt block: fall back to the general path (fails closed).
+                return Ok(None);
+            }
+            if skip_scoring {
+                // Only updating the distinct hit count.
+                if single_source {
+                    for sp in &buf {
+                        if !rejected(sp.doc_id) {
+                            total_hits += 1;
+                            if count_budget.is_some_and(|b| total_hits >= b) {
+                                hits_capped = true;
+                                count_settled = true;
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    for sp in &buf {
+                        if rejected(sp.doc_id) {
+                            continue;
+                        }
+                        let idx = (sp.doc_id as usize) >> 6;
+                        let bit = 1u64 << (sp.doc_id & 63);
+                        if let Some(word) = seen.get_mut(idx) {
+                            if (*word & bit) == 0 {
+                                *word |= bit;
+                                total_hits += 1;
+                                if count_budget.is_some_and(|b| total_hits >= b) {
+                                    hits_capped = true;
+                                    count_settled = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            for sp in &buf {
+                if rejected(sp.doc_id) {
+                    continue;
+                }
+                if !count_settled {
+                    if single_source {
+                        total_hits += 1;
+                        if count_budget.is_some_and(|b| total_hits >= b) {
+                            hits_capped = true;
+                            count_settled = true;
+                        }
+                    } else {
+                        let idx = (sp.doc_id as usize) >> 6;
+                        let bit = 1u64 << (sp.doc_id & 63);
+                        if let Some(word) = seen.get_mut(idx) {
+                            if (*word & bit) == 0 {
+                                *word |= bit;
+                                total_hits += 1;
+                                if count_budget.is_some_and(|b| total_hits >= b) {
+                                    hits_capped = true;
+                                    count_settled = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(ref lengths) = field_lengths {
+                    let length = lengths.get(sp.doc_id as usize).copied().unwrap_or(0);
+                    let score = field_boost * (*tier + scorer.tf_norm(sp.term_frequency, length));
+                    if !topk.is_full() || score >= topk.floor() {
+                        if let Some(meta) = reader.doc_meta(sp.doc_id) {
+                            topk.insert_max(score, sp.doc_id, meta.doc_id);
+                        }
+                    }
+                } else if let Some(meta) = reader.doc_meta(sp.doc_id) {
+                    let score = field_boost
+                        * (*tier + scorer.tf_norm(sp.term_frequency, meta.field_length));
+                    if !topk.is_full() || score >= topk.floor() {
+                        topk.insert_max(score, sp.doc_id, meta.doc_id);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(Some(SegmentOutput {
+        candidates: topk.into_candidates(reader),
+        vector_candidates: Vec::new(),
+        aggs: HashMap::new(),
+        total_hits,
+        hits_capped,
+        prefix_expansions_truncated: truncated,
+        knn_segment_degraded: None,
+        knn_failed_segment: None,
+    }))
+}
+
+/// Score a `match_bool_prefix` query on one segment (#945).
+///
+/// Leading tokens score with BM25 (namespace `df` and `avgdl`), while the last
+/// token expands against the segment's term dictionary (optionally allowing
+/// fuzziness) up to `max_expansions`. Within a field, prefix expansions combine
+/// by `Max` with a segment-invariant score (`tier + tf_norm`) so scores stay
+/// stable across segment boundaries and rare extensions never outrank exact
+/// matches. Returns `(scores, prefix_expansions_truncated)`.
+#[allow(clippy::too_many_arguments)]
+fn score_match_bool_prefix_query(
+    reader: &SegmentReader,
+    segment: &str,
+    analysis: &QueryAnalysis,
+    mbp: &MatchBoolPrefixQuery,
+    request_operator: kosha_core::QueryOperator,
+    corpus: Option<&Arc<CorpusStats>>,
+    params: Bm25Params,
+    combined: &Bm25Scorer,
+    rejected: &dyn Fn(u32) -> bool,
+    span_fetch: Option<VectorSpanFetch<'_>>,
+) -> Result<(DocScores, bool), KoshaError> {
+    let operator = mbp.operator.unwrap_or(request_operator);
+    let and = operator == kosha_core::QueryOperator::And;
+    let fuzzy_mode = mbp.fuzziness.is_some();
+    let field_index = reader.field_index();
+    let segment_analysis = reader.footer().analysis.as_ref();
+    let mut block: Vec<ScoringPosting> = Vec::with_capacity(SCORING_BLOCK_LEN);
+    let mut any_truncated = false;
+
+    if let (Some(fields), Some(field_index)) = (analysis.prefix_fields(), field_index) {
+        enum SlotEntry {
+            Exact {
+                field_idx: usize,
+                key: String,
+            },
+            Prefix {
+                field_idx: usize,
+                key_prefix: String,
+                token: String,
+                exact_edge_ngram: bool,
+            },
+        }
+        let mut scoring: Vec<FieldScoring> = Vec::with_capacity(fields.len());
+        let mut slots: std::collections::BTreeMap<u32, Vec<SlotEntry>> =
+            std::collections::BTreeMap::new();
+        for (i, field) in fields.iter().enumerate() {
+            let reading = analysis.for_field(segment_analysis, &field.field);
+            let present = field.is_all() || field_index.fields.contains_key(&field.field);
+            let index_spec = segment_field_chain(segment_analysis, &field.field);
+            let tokens = &reading.prefix_positioned;
+            for (idx, (term, slot)) in tokens.iter().enumerate() {
+                let entry = slots.entry(*slot).or_default();
+                if !present {
+                    continue;
+                }
+                let is_last = idx + 1 == tokens.len();
+                if is_last {
+                    let key_prefix = if field.is_all() {
+                        String::new()
+                    } else {
+                        field_term_key(&field.field, "")
+                    };
+                    let exact_edge_ngram = if field.is_all() {
+                        segment_analysis.is_some_and(|sa| {
+                            sa.chains()
+                                .iter()
+                                .all(|c| spec_covers_exact_prefix(c, term))
+                        })
+                    } else {
+                        spec_covers_exact_prefix(&index_spec, term)
+                    };
+                    entry.push(SlotEntry::Prefix {
+                        field_idx: i,
+                        key_prefix,
+                        token: term.clone(),
+                        exact_edge_ngram,
+                    });
+                } else {
+                    let key = if field.is_all() {
+                        term.clone()
+                    } else {
+                        field_term_key(&field.field, term)
+                    };
+                    entry.push(SlotEntry::Exact { field_idx: i, key });
+                }
+            }
+            scoring.push(if present && !field.is_all() {
+                let stats = &field_index.fields[&field.field];
+                FieldScoring {
+                    boost: field.boost,
+                    scorer: Some(Bm25Scorer::for_field(
+                        corpus,
+                        stats,
+                        &field.field,
+                        params.clone(),
+                    )),
+                    lengths: reader.field_lengths(&field.field)?,
+                }
+            } else {
+                FieldScoring {
+                    boost: field.boost,
+                    scorer: None,
+                    lengths: None,
+                }
+            });
+        }
+
+        if slots.is_empty() {
+            return Ok((DocScores::default(), false));
+        }
+
+        let length_of = |field: &FieldScoring, doc_seq: u32| -> Option<u32> {
+            match field.lengths {
+                Some(ref lengths) => Some(lengths.get(doc_seq as usize).copied().unwrap_or(0)),
+                None => reader.doc_meta(doc_seq).map(|meta| meta.field_length),
+            }
+        };
+
+        let mut union = SlotUnion::new(reader.doc_count() as usize, and, SlotCombine::Sum);
+        let mut field_prefix_acc = ScoreAcc::new(0, reader.doc_count() as usize);
+        for entries in slots.values() {
+            let has_prefix = entries
+                .iter()
+                .any(|e| matches!(e, SlotEntry::Prefix { .. }));
+            union.begin_slot(if has_prefix { 2 } else { entries.len() });
+            for entry in entries {
+                match entry {
+                    SlotEntry::Exact { field_idx, key } => {
+                        let _tier_holds =
+                            reader.fetch_tier_tails(std::iter::once(key.as_str()), span_fetch);
+                        let mut postings =
+                            reader.read_scoring_postings_for_terms(std::slice::from_ref(key))?;
+                        if !reader.is_tiered() && reader.take_blob_read_failure() {
+                            return Err(KoshaError::CorruptSegment(format!(
+                                "segment {segment}: posting blob unreadable for match_bool_prefix \
+                                 term (evicted or corrupt) — retry after rehydration"
+                            )));
+                        }
+                        if let Some((_, list)) = postings.pop() {
+                            let field = &scoring[*field_idx];
+                            let scorer = field.scorer.as_ref().unwrap_or(combined);
+                            let segment_df = u32::try_from(list.doc_count()).unwrap_or(u32::MAX);
+                            let df = scorer.doc_frequency(key, segment_df);
+                            for_each_scoring_posting(&list, &mut block, segment, |doc_seq, tf| {
+                                if !union.wanted(doc_seq) || rejected(doc_seq) {
+                                    return;
+                                }
+                                let Some(length) = length_of(field, doc_seq) else {
+                                    return;
+                                };
+                                union.add(doc_seq, field.boost * scorer.score_term(tf, df, length));
+                            })?;
+                        }
+                    }
+                    SlotEntry::Prefix {
+                        field_idx,
+                        key_prefix,
+                        token,
+                        exact_edge_ngram,
+                    } => {
+                        let expand_params = mbp.params_for(token);
+                        let expanded = expand_prefix_key(
+                            reader,
+                            key_prefix,
+                            token,
+                            &expand_params,
+                            *exact_edge_ngram,
+                        )?;
+                        any_truncated |= expanded.truncated;
+                        if expanded.expansions.is_empty() {
+                            continue;
+                        }
+                        let keys: Vec<String> =
+                            expanded.expansions.iter().map(|e| e.key.clone()).collect();
+                        let _tier_holds =
+                            reader.fetch_tier_tails(keys.iter().map(String::as_str), span_fetch);
+                        let meta_of: HashMap<&str, (u8, bool)> = expanded
+                            .expansions
+                            .iter()
+                            .map(|e| (e.key.as_str(), (e.edits, e.exact)))
+                            .collect();
+                        let postings = reader.read_scoring_postings_for_terms(&keys)?;
+                        if !reader.is_tiered() && reader.take_blob_read_failure() {
+                            return Err(KoshaError::CorruptSegment(format!(
+                                "segment {segment}: posting blob unreadable for a prefix expansion \
+                                 (evicted or corrupt) — retry after rehydration"
+                            )));
+                        }
+                        let field = &scoring[*field_idx];
+                        let scorer = field.scorer.as_ref().unwrap_or(combined);
+                        field_prefix_acc.clear();
+                        for (key, list) in &postings {
+                            let (edits, exact) = meta_of.get(key).copied().unwrap_or((0, false));
+                            let tier = prefix_expansion_tier(edits, exact, fuzzy_mode);
+                            for_each_scoring_posting(list, &mut block, segment, |doc_seq, tf| {
+                                if !union.wanted(doc_seq) || rejected(doc_seq) {
+                                    return;
+                                }
+                                let Some(length) = length_of(field, doc_seq) else {
+                                    return;
+                                };
+                                let s = field.boost * (tier + scorer.tf_norm(tf, length));
+                                field_prefix_acc.max(doc_seq, s);
+                            })?;
+                        }
+                        field_prefix_acc.for_each(|doc_seq, s| union.add(doc_seq, s));
+                    }
+                }
+            }
+            if !union.end_slot() {
+                break;
+            }
+        }
+        return Ok((union.into_scores(), any_truncated));
+    }
+
+    // Combined `_all` index (or pre-#249 segment without per-field indexes).
+    let readings = analysis.prefix_readings(segment_analysis);
+    let mut best = DocScores::default();
+    let mut field_prefix_acc = ScoreAcc::new(0, reader.doc_count() as usize);
+    let all_edge_ngram = |token: &str| {
+        segment_analysis.is_some_and(|sa| {
+            sa.chains()
+                .iter()
+                .all(|c| spec_covers_exact_prefix(c, token))
+        })
+    };
+    for reading in &readings {
+        let tokens = &reading.prefix_positioned;
+        if tokens.is_empty() {
+            continue;
+        }
+        let mut union = SlotUnion::new(reader.doc_count() as usize, and, SlotCombine::Sum);
+        let leading = &tokens[..tokens.len() - 1];
+        let mut alive = true;
+        for (term, _) in leading {
+            let _tier_holds = reader.fetch_tier_tails(std::iter::once(term.as_str()), span_fetch);
+            let mut postings =
+                reader.read_scoring_postings_for_terms(std::slice::from_ref(term))?;
+            if !reader.is_tiered() && reader.take_blob_read_failure() {
+                return Err(KoshaError::CorruptSegment(format!(
+                    "segment {segment}: posting blob unreadable for match_bool_prefix \
+                     term (evicted or corrupt) — retry after rehydration"
+                )));
+            }
+            union.begin_slot(postings.len());
+            if let Some((_, list)) = postings.pop() {
+                let segment_df = u32::try_from(list.doc_count()).unwrap_or(u32::MAX);
+                let df = combined.doc_frequency(term, segment_df);
+                for_each_scoring_posting(&list, &mut block, segment, |doc_seq, tf| {
+                    if !union.wanted(doc_seq) || rejected(doc_seq) {
+                        return;
+                    }
+                    let Some(meta) = reader.doc_meta(doc_seq) else {
+                        return;
+                    };
+                    union.add(doc_seq, combined.score_term(tf, df, meta.field_length));
+                })?;
+            }
+            if !union.end_slot() {
+                alive = false;
+                break;
+            }
+        }
+        if alive {
+            let last_token = &tokens[tokens.len() - 1].0;
+            let expand_params = mbp.params_for(last_token);
+            let expanded = expand_prefix_key(
+                reader,
+                "",
+                last_token,
+                &expand_params,
+                all_edge_ngram(last_token),
+            )?;
+            any_truncated |= expanded.truncated;
+            let keys: Vec<String> = expanded.expansions.iter().map(|e| e.key.clone()).collect();
+            let _tier_holds = reader.fetch_tier_tails(keys.iter().map(String::as_str), span_fetch);
+            let meta_of: HashMap<&str, (u8, bool)> = expanded
+                .expansions
+                .iter()
+                .map(|e| (e.key.as_str(), (e.edits, e.exact)))
+                .collect();
+            let postings = reader.read_scoring_postings_for_terms(&keys)?;
+            if !reader.is_tiered() && reader.take_blob_read_failure() {
+                return Err(KoshaError::CorruptSegment(format!(
+                    "segment {segment}: posting blob unreadable for a prefix expansion \
+                     (evicted or corrupt) — retry after rehydration"
+                )));
+            }
+            union.begin_slot(postings.len().max(2));
+            field_prefix_acc.clear();
+            for (key, list) in &postings {
+                let (edits, exact) = meta_of.get(key).copied().unwrap_or((0, false));
+                let tier = prefix_expansion_tier(edits, exact, fuzzy_mode);
+                for_each_scoring_posting(list, &mut block, segment, |doc_seq, tf| {
+                    if !union.wanted(doc_seq) || rejected(doc_seq) {
+                        return;
+                    }
+                    let Some(meta) = reader.doc_meta(doc_seq) else {
+                        return;
+                    };
+                    field_prefix_acc.max(doc_seq, tier + combined.tf_norm(tf, meta.field_length));
+                })?;
+            }
+            field_prefix_acc.for_each(|doc_seq, s| union.add(doc_seq, s));
+            let _ = union.end_slot();
+        }
+        let matched = union.into_scores();
+        if best.is_empty() {
+            best = matched;
+            continue;
+        }
+        for (doc, score) in matched {
+            let slot = best.entry(doc).or_insert(score);
+            if score > *slot {
+                *slot = score;
+            }
+        }
+    }
+    Ok((best, any_truncated))
+}
+
+/// Score one `match_phrase` with `last_as_prefix: true` reading (either one
+/// named field or the combined index) (#945).
+#[allow(clippy::too_many_arguments)]
+fn score_one_phrase_prefix(
+    reader: &SegmentReader,
+    segment: &str,
+    key_prefix: &str,
+    positioned: &[(String, u32)],
+    slop: u32,
+    max_expansions: usize,
+    exact_edge_ngram: bool,
+    scorer: &Bm25Scorer,
+    lengths: Option<&[u32]>,
+    rejected: &dyn Fn(u32) -> bool,
+    span_fetch: Option<VectorSpanFetch<'_>>,
+) -> Result<(DocScores, bool), KoshaError> {
+    if positioned.is_empty() {
+        return Ok((DocScores::default(), false));
+    }
+    let length_of = |doc_seq: u32| -> Option<u32> {
+        match lengths {
+            Some(lens) => Some(lens.get(doc_seq as usize).copied().unwrap_or(0)),
+            None => reader.doc_meta(doc_seq).map(|m| m.field_length),
+        }
+    };
+    let expand_params = kosha_core::fuzzy::ExpandParams {
+        max_edits: 0,
+        prefix_length: 0,
+        transpositions: true,
+        max_expansions,
+    };
+
+    // Single-token phrase prefix: every doc matching an expansion satisfies
+    // the phrase; no positions need to be decoded.
+    if positioned.len() == 1 {
+        let token = &positioned[0].0;
+        let expanded =
+            expand_prefix_key(reader, key_prefix, token, &expand_params, exact_edge_ngram)?;
+        let truncated = expanded.truncated;
+        if expanded.expansions.is_empty() {
+            return Ok((DocScores::default(), truncated));
+        }
+        let keys: Vec<String> = expanded.expansions.iter().map(|e| e.key.clone()).collect();
+        let _tier_holds = reader.fetch_tier_tails(keys.iter().map(String::as_str), span_fetch);
+        let exact_of: HashMap<&str, bool> = expanded
+            .expansions
+            .iter()
+            .map(|e| (e.key.as_str(), e.exact))
+            .collect();
+        let postings = reader.read_scoring_postings_for_terms(&keys)?;
+        if !reader.is_tiered() && reader.take_blob_read_failure() {
+            return Err(KoshaError::CorruptSegment(format!(
+                "segment {segment}: posting blob unreadable for match_phrase_prefix \
+                 (evicted or corrupt) — retry after rehydration"
+            )));
+        }
+        let mut block = Vec::with_capacity(SCORING_BLOCK_LEN);
+        let mut acc = ScoreAcc::new(0, reader.doc_count() as usize);
+        for (key, list) in &postings {
+            let exact = exact_of.get(key).copied().unwrap_or(false);
+            let tier = if exact { 1.0 } else { 0.0 };
+            for_each_scoring_posting(list, &mut block, segment, |doc_seq, tf| {
+                if rejected(doc_seq) {
+                    return;
+                }
+                let Some(length) = length_of(doc_seq) else {
+                    return;
+                };
+                acc.max(doc_seq, (tier + scorer.tf_norm(tf, length)) * 1.5);
+            })?;
+        }
+        return Ok((acc.into_scores(), truncated));
+    }
+
+    // Multi-token phrase prefix: intersect exact leading terms first so we
+    // only check phrase positions on documents holding every leading token.
+    let leading_len = positioned.len() - 1;
+    let leading_keys: Vec<String> = positioned[..leading_len]
+        .iter()
+        .map(|(t, _)| {
+            if key_prefix.is_empty() {
+                t.clone()
+            } else {
+                format!("{key_prefix}{t}")
+            }
+        })
+        .collect();
+    let _lead_holds = reader.fetch_tier_tails(leading_keys.iter().map(String::as_str), span_fetch);
+    let mut leading_postings = Vec::with_capacity(leading_len);
+    for key in &leading_keys {
+        match reader.read_postings(key)? {
+            Some(list) if !list.is_empty() => leading_postings.push(list),
+            _ => {
+                if !reader.is_tiered() && reader.take_blob_read_failure() {
+                    return Err(KoshaError::CorruptSegment(format!(
+                        "segment {segment}: posting blob unreadable for a phrase term \
+                         (evicted or corrupt) — retry after rehydration"
+                    )));
+                }
+                return Ok((DocScores::default(), false));
+            }
+        }
+    }
+    if !reader.is_tiered() && reader.take_blob_read_failure() {
+        return Err(KoshaError::CorruptSegment(format!(
+            "segment {segment}: posting blob unreadable for a phrase term \
+             (evicted or corrupt) — retry after rehydration"
+        )));
+    }
+
+    let leading_maps: Vec<HashMap<u32, &kosha_core::Posting, rustc_hash::FxBuildHasher>> =
+        leading_postings
+            .iter()
+            .map(|list| list.iter().map(|p| (p.doc_id, p)).collect())
+            .collect();
+    let shortest = (0..leading_postings.len())
+        .min_by_key(|&i| leading_postings[i].len())
+        .expect("leading_len >= 1");
+    let mut candidates: Vec<u32> = leading_postings[shortest]
+        .iter()
+        .map(|p| p.doc_id)
+        .filter(|&d| !rejected(d))
+        .collect();
+    for (idx, map) in leading_maps.iter().enumerate() {
+        if idx == shortest {
+            continue;
+        }
+        candidates.retain(|d| map.contains_key(d));
+        if candidates.is_empty() {
+            return Ok((DocScores::default(), false));
+        }
+    }
+    let candidate_set: HashSet<u32, rustc_hash::FxBuildHasher> =
+        candidates.iter().copied().collect();
+
+    // Expand the last token as a prefix and read positional postings.
+    let last_token = &positioned[leading_len].0;
+    let expanded = expand_prefix_key(
+        reader,
+        key_prefix,
+        last_token,
+        &expand_params,
+        exact_edge_ngram,
+    )?;
+    let truncated = expanded.truncated;
+    if expanded.expansions.is_empty() {
+        return Ok((DocScores::default(), truncated));
+    }
+    let keys: Vec<String> = expanded.expansions.iter().map(|e| e.key.clone()).collect();
+    let _exp_holds = reader.fetch_tier_tails(keys.iter().map(String::as_str), span_fetch);
+    let exact_of: HashMap<&str, bool> = expanded
+        .expansions
+        .iter()
+        .map(|e| (e.key.as_str(), e.exact))
+        .collect();
+    let exp_postings = reader.read_postings_for_terms(&keys)?;
+    if !reader.is_tiered() && reader.take_blob_read_failure() {
+        return Err(KoshaError::CorruptSegment(format!(
+            "segment {segment}: posting blob unreadable for match_phrase_prefix \
+             (evicted or corrupt) — retry after rehydration"
+        )));
+    }
+
+    // Merge last-slot positions and best prefix score per candidate doc.
+    let mut last_positions: HashMap<u32, (Vec<u32>, f64), rustc_hash::FxBuildHasher> =
+        HashMap::default();
+    for (key, list) in &exp_postings {
+        let exact = exact_of.get(key).copied().unwrap_or(false);
+        let tier = if exact { 1.0 } else { 0.0 };
+        for p in list.iter() {
+            if !candidate_set.contains(&p.doc_id) {
+                continue;
+            }
+            let Some(length) = length_of(p.doc_id) else {
+                continue;
+            };
+            let s = tier + scorer.tf_norm(p.term_frequency, length);
+            let entry = last_positions
+                .entry(p.doc_id)
+                .or_insert_with(|| (Vec::new(), 0.0));
+            entry.0.extend_from_slice(&p.positions);
+            if s > entry.1 {
+                entry.1 = s;
+            }
+        }
+    }
+
+    let leading_dfs: Vec<u32> = leading_keys
+        .iter()
+        .zip(&leading_postings)
+        .map(|(k, list)| {
+            let seg_df = u32::try_from(list.len()).unwrap_or(u32::MAX);
+            scorer.doc_frequency(k, seg_df)
+        })
+        .collect();
+    let phrase_positions: Vec<u32> = positioned.iter().map(|&(_, pos)| pos).collect();
+
+    let mut scores = DocScores::default();
+    for (doc_id, (mut last_pos, best_prefix_score)) in last_positions {
+        last_pos.sort_unstable();
+        last_pos.dedup();
+        let mut term_positions: Vec<&[u32]> = Vec::with_capacity(positioned.len());
+        let mut leading_score = 0.0;
+        let Some(length) = length_of(doc_id) else {
+            continue;
+        };
+        for (idx, map) in leading_maps.iter().enumerate() {
+            let p = map[&doc_id];
+            term_positions.push(p.positions.as_slice());
+            leading_score += scorer.score_term(p.term_frequency, leading_dfs[idx], length);
+        }
+        term_positions.push(&last_pos);
+        let phrase_score = match_phrase_score_at(&term_positions, &phrase_positions, slop);
+        if phrase_score > 0.0 {
+            scores.insert(
+                doc_id,
+                (leading_score + best_prefix_score) * (1.0 + phrase_score * 0.5),
+            );
+        }
+    }
+    Ok((scores, truncated))
+}
+
+/// Score a `match_phrase` query with `last_as_prefix: true` on one segment (#945).
+#[allow(clippy::too_many_arguments)]
+fn score_match_phrase_prefix_query(
+    reader: &SegmentReader,
+    segment: &str,
+    analysis: &QueryAnalysis,
+    mp: &kosha_core::MatchPhraseQuery,
+    corpus: Option<&Arc<CorpusStats>>,
+    params: Bm25Params,
+    combined: &Bm25Scorer,
+    rejected: &dyn Fn(u32) -> bool,
+    span_fetch: Option<VectorSpanFetch<'_>>,
+) -> Result<(DocScores, bool), KoshaError> {
+    let segment_analysis = reader.footer().analysis.as_ref();
+    let max_expansions = mp.effective_max_expansions();
+    let mut best = DocScores::default();
+    let mut any_truncated = false;
+
+    if let (Some(phrase_fields), Some(field_index)) =
+        (analysis.phrase_fields(), reader.field_index())
+    {
+        for field in phrase_fields {
+            let Some(stats) = field_index.fields.get(field) else {
+                continue;
+            };
+            let reading = analysis.for_field(segment_analysis, field);
+            let Some(ref positioned) = reading.phrase else {
+                continue;
+            };
+            if positioned.is_empty() {
+                continue;
+            }
+            let positions: Vec<u32> = positioned.iter().map(|&(_, p)| p).collect();
+            let slop = segment_phrase_slop(reader, &positions, mp.slop);
+            let field_scorer = Bm25Scorer::for_field(corpus, stats, field, params.clone());
+            let lengths = reader.field_lengths(field)?.unwrap_or_default();
+            let index_spec = segment_field_chain(segment_analysis, field);
+            let exact_edge_ngram =
+                spec_covers_exact_prefix(&index_spec, &positioned[positioned.len() - 1].0);
+            let (scored, truncated) = score_one_phrase_prefix(
+                reader,
+                segment,
+                &field_term_key(field, ""),
+                positioned,
+                slop,
+                max_expansions,
+                exact_edge_ngram,
+                &field_scorer,
+                Some(&lengths),
+                rejected,
+                span_fetch,
+            )?;
+            any_truncated |= truncated;
+            for (doc_seq, score) in scored {
+                let slot = best.entry(doc_seq).or_insert(score);
+                if score > *slot {
+                    *slot = score;
+                }
+            }
+        }
+        return Ok((best, any_truncated));
+    }
+
+    for reading in analysis.for_segment(segment_analysis) {
+        let Some(ref positioned) = reading.phrase else {
+            continue;
+        };
+        if positioned.is_empty() {
+            continue;
+        }
+        let positions: Vec<u32> = positioned.iter().map(|&(_, p)| p).collect();
+        let slop = segment_phrase_slop(reader, &positions, mp.slop);
+        let last_token = &positioned[positioned.len() - 1].0;
+        let exact_edge_ngram = segment_analysis.is_some_and(|sa| {
+            sa.chains()
+                .iter()
+                .all(|c| spec_covers_exact_prefix(c, last_token))
+        });
+        let (scored, truncated) = score_one_phrase_prefix(
+            reader,
+            segment,
+            "",
+            positioned,
+            slop,
+            max_expansions,
+            exact_edge_ngram,
+            combined,
+            None,
+            rejected,
+            span_fetch,
+        )?;
+        any_truncated |= truncated;
+        for (doc_seq, score) in scored {
+            let slot = best.entry(doc_seq).or_insert(score);
+            if score > *slot {
+                *slot = score;
+            }
+        }
+    }
+    Ok((best, any_truncated))
 }
 
 // ─── Multi-field BM25 (issue #249) ──────────────────────────────────────────
@@ -3256,6 +4486,7 @@ fn is_filter_only_query(query: &SearchQuery) -> bool {
         && query.query_text.trim().is_empty()
         && query.wildcard.is_none()
         && query.fuzzy.is_none()
+        && query.match_bool_prefix.is_none()
         && query.match_phrase.is_none()
         && query.rank_by.is_none()
         && query.knn.is_none()
@@ -4894,6 +6125,10 @@ pub struct SearchPhaseStats {
     /// segment is opened, so the cached reader stays corrupt until the
     /// server evicts it and its local vector index files (self-heal).
     pub knn_corrupt_segments: Vec<kosha_core::SegmentId>,
+    /// True when at least one segment capped prefix term expansion at
+    /// `max_expansions` (`match_bool_prefix` or `match_phrase` with
+    /// `last_as_prefix: true`, #945).
+    pub prefix_expansions_truncated: bool,
 }
 
 /// Which BM25 collection statistics a search actually scored with.
@@ -7638,7 +8873,8 @@ impl Searcher {
             || !query_terms.is_empty()
             || query.wildcard.is_some()
             || query.match_phrase.is_some()
-            || query.fuzzy.is_some();
+            || query.fuzzy.is_some()
+            || query.match_bool_prefix.is_some();
         // A hybrid request whose text tokenizes to nothing has an empty
         // lexical list, not a "match every filtered document" one. Next to
         // `knn` with no lexical query, the filter only scopes the vector
@@ -7663,6 +8899,7 @@ impl Searcher {
         // `BoundedTopK` already uses on the WAND paths: don't materialize
         // a candidate until it's known to have a shot at the final page.
         let mut seg_hits = DocScores::default();
+        let mut prefix_expansions_truncated = false;
 
         let operator = query.operator.unwrap_or(kosha_core::QueryOperator::And);
 
@@ -7724,6 +8961,8 @@ impl Searcher {
         let missing_required_term = !is_wildcard_mode
             && query.composite_rank().is_none()
             && query.fuzzy.is_none()
+            && query.match_bool_prefix.is_none()
+            && !query.has_prefix_expansion()
             && field_query.is_none()
             && restricted_phrase.is_none()
             && operator == kosha_core::QueryOperator::And
@@ -7757,6 +8996,8 @@ impl Searcher {
                 }
             }
             if query.fuzzy.is_none()
+                && query.match_bool_prefix.is_none()
+                && !query.has_prefix_expansion()
                 && field_query.is_none()
                 && restricted_phrase.is_none()
                 && !multi_reading
@@ -7801,6 +9042,54 @@ impl Searcher {
                 vector_fetch,
             )?;
             // Taken whole, not re-hashed into another map (same below).
+            seg_hits = scored;
+            seg_hits.retain(|&doc_seq, _| reader.doc_meta(doc_seq).is_some());
+        } else if let Some(ref mbp) = query.match_bool_prefix {
+            if let Some(output) = try_score_single_slot_prefix_topk(
+                &reader,
+                &entry.segment_id.0,
+                analysis,
+                mbp,
+                query,
+                corpus,
+                params.clone(),
+                &scorer,
+                restricted,
+                sparse_filter,
+                count_budget,
+                &rejected,
+                vector_fetch,
+            )? {
+                return Ok(Some(output));
+            }
+            let (scored, truncated) = score_match_bool_prefix_query(
+                &reader,
+                &entry.segment_id.0,
+                analysis,
+                mbp,
+                operator,
+                corpus,
+                params.clone(),
+                &scorer,
+                &rejected,
+                vector_fetch,
+            )?;
+            prefix_expansions_truncated |= truncated;
+            seg_hits = scored;
+            seg_hits.retain(|&doc_seq, _| reader.doc_meta(doc_seq).is_some());
+        } else if let Some(mp) = query.match_phrase.as_ref().filter(|mp| mp.last_as_prefix) {
+            let (scored, truncated) = score_match_phrase_prefix_query(
+                &reader,
+                &entry.segment_id.0,
+                analysis,
+                mp,
+                corpus,
+                params.clone(),
+                &scorer,
+                &rejected,
+                vector_fetch,
+            )?;
+            prefix_expansions_truncated |= truncated;
             seg_hits = scored;
             seg_hits.retain(|&doc_seq, _| reader.doc_meta(doc_seq).is_some());
         } else if let Some(fields) = field_query {
@@ -7987,6 +9276,7 @@ impl Searcher {
                             aggs: HashMap::new(),
                             total_hits: 0,
                             hits_capped: false,
+                            prefix_expansions_truncated: false,
                             knn_segment_degraded: None,
                             knn_failed_segment: None,
                         });
@@ -8040,6 +9330,7 @@ impl Searcher {
                                 aggs: HashMap::new(),
                                 total_hits,
                                 hits_capped: false,
+                                prefix_expansions_truncated: false,
                                 knn_segment_degraded: None,
                                 knn_failed_segment: None,
                             });
@@ -8059,6 +9350,7 @@ impl Searcher {
                                 aggs: HashMap::new(),
                                 total_hits,
                                 hits_capped: false,
+                                prefix_expansions_truncated: false,
                                 knn_segment_degraded: None,
                                 knn_failed_segment: None,
                             });
@@ -8146,6 +9438,7 @@ impl Searcher {
                             aggs: HashMap::new(),
                             total_hits,
                             hits_capped: false,
+                            prefix_expansions_truncated: false,
                             knn_segment_degraded: None,
                             knn_failed_segment: None,
                         });
@@ -8414,6 +9707,7 @@ impl Searcher {
                             aggs: HashMap::new(),
                             total_hits,
                             hits_capped,
+                            prefix_expansions_truncated: false,
                             knn_segment_degraded: None,
                             knn_failed_segment: None,
                         });
@@ -8606,6 +9900,7 @@ impl Searcher {
                         aggs: HashMap::new(),
                         total_hits,
                         hits_capped,
+                        prefix_expansions_truncated: false,
                         knn_segment_degraded: None,
                         knn_failed_segment: None,
                     })
@@ -9777,6 +11072,7 @@ impl Searcher {
             aggs,
             total_hits,
             hits_capped: false,
+            prefix_expansions_truncated,
             knn_segment_degraded: knn_segment_degraded.then(|| entry.segment_id.clone()),
             knn_failed_segment: knn_segment_failed.then(|| KnnSegmentFailure {
                 segment: entry.segment_id.clone(),
@@ -9920,6 +11216,7 @@ impl Searcher {
             knn_filtered_candidates: Some(total_hits as u64),
             exhaustive_search_count: 0,
             consistency_fallback: None,
+            prefix_expansions_truncated: None,
         })
     }
 
@@ -9973,6 +11270,297 @@ impl Searcher {
             }
         }
         out
+    }
+
+    /// Completion endpoint (#945): return the top-`size` distinct values of
+    /// `req.field` starting with `req.prefix`, ranked by an optional numeric
+    /// `weight_field` (combined with `max` or `sum`) or by live matching
+    /// `doc_count`. Reads only the segment filter columns (`StringColumn` +
+    /// optional `NumericColumn`), never `doc_store.bin`.
+    pub fn complete(
+        &self,
+        namespace: &NamespaceId,
+        manifest: &Manifest,
+        req: &kosha_core::CompleteRequest,
+        tombstones: Option<
+            &std::collections::HashMap<kosha_core::SegmentId, std::collections::HashSet<u32>>,
+        >,
+    ) -> Result<kosha_core::CompleteResponse, KoshaError> {
+        use kosha_core::{
+            CompleteResponse, CompleteWeightAgg, CompletionItem, FilterColumnKind,
+            MAX_COMPLETE_SCAN_TERMS,
+        };
+        use kosha_segment::filter_columns::FilterColumn;
+
+        req.validate().map_err(KoshaError::InvalidQuery)?;
+        let mut hydrated;
+        let manifest = if manifest
+            .deletion_vectors
+            .keys()
+            .any(|segment| !manifest.tombstones.contains_key(segment))
+        {
+            hydrated = manifest.clone();
+            kosha_core::deletes::hydrate(&mut hydrated, |segment, vector| {
+                Ok(std::fs::read(
+                    self.data_dir.join(vector.path(namespace, segment)?),
+                )?)
+            })?;
+            &hydrated
+        } else {
+            manifest
+        };
+        if manifest.segments.is_empty() {
+            return Ok(CompleteResponse {
+                completions: Vec::new(),
+                truncated: false,
+                exhaustive_search_count: 0,
+            });
+        }
+        let effective_tombstones = tombstones.unwrap_or(&manifest.tombstones);
+        let prefix_lower = req.case_insensitive.then(|| req.prefix.to_lowercase());
+        let first_ascii_pair: Option<(String, Option<String>)> = if req.case_insensitive {
+            req.prefix.chars().next().and_then(|c| {
+                if c.is_ascii_alphabetic() {
+                    let lo = c.to_ascii_lowercase().to_string();
+                    let hi = c.to_ascii_uppercase().to_string();
+                    Some((lo, Some(hi)))
+                } else if c.is_ascii() {
+                    Some((c.to_string(), None))
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+
+        type SegmentCompletions = (HashMap<String, (f64, u64)>, bool);
+
+        let eval_segment = |entry: &ManifestEntry| -> Result<SegmentCompletions, KoshaError> {
+            let seg_dir = manifest.segment_dir(&self.data_dir, namespace, &entry.segment_id);
+            let reader = self.open_segment(
+                &namespace.0,
+                &entry.segment_id.0,
+                seg_dir,
+                false,
+                None,
+                None,
+                None,
+            )?;
+            if let Some(ref filter) = req.filter {
+                if !kosha_core::footer_may_match(filter, reader.footer()) {
+                    return Ok((HashMap::new(), false));
+                }
+            }
+            let Some(col) = reader.filter_column(&req.field, FilterColumnKind::String)? else {
+                return Ok((HashMap::new(), false));
+            };
+            let FilterColumn::String(ref str_col) = *col else {
+                return Ok((HashMap::new(), false));
+            };
+            let filter_set = match &req.filter {
+                Some(clause) => {
+                    let set = reader.evaluate_filter(clause)?;
+                    if set.is_empty() {
+                        return Ok((HashMap::new(), false));
+                    }
+                    Some(set)
+                }
+                None => None,
+            };
+            let seg_tombs = effective_tombstones.get(&entry.segment_id);
+            let weight_float = match &req.weight_field {
+                Some(wf) => reader.filter_column(wf, FilterColumnKind::Float)?,
+                None => None,
+            };
+            let weight_int = match &req.weight_field {
+                Some(wf) => reader.filter_column(wf, FilterColumnKind::Integer)?,
+                None => None,
+            };
+            let doc_weight = |doc_seq: u32| -> f64 {
+                if let Some(ref fc) = weight_float {
+                    if let FilterColumn::Float(ref nc) = **fc {
+                        if let Some(v) = nc.value_for_doc(doc_seq) {
+                            if v.is_finite() {
+                                return v;
+                            }
+                        }
+                    }
+                }
+                if let Some(ref ic) = weight_int {
+                    if let FilterColumn::Integer(ref nc) = **ic {
+                        if let Some(v) = nc.value_for_doc(doc_seq) {
+                            return v as f64;
+                        }
+                    }
+                }
+                0.0
+            };
+
+            let mut out: HashMap<String, (f64, u64)> = HashMap::new();
+            let mut scanned_matches = 0usize;
+            let mut truncated = false;
+
+            let mut visit_ord = |ord: u32| -> bool {
+                let term = str_col.term(ord);
+                let matches = if req.prefix.is_empty() {
+                    true
+                } else if let Some(ref pl) = prefix_lower {
+                    if term.is_ascii() && pl.is_ascii() {
+                        term.len() >= pl.len()
+                            && term.as_bytes()[..pl.len()].eq_ignore_ascii_case(pl.as_bytes())
+                    } else {
+                        term.to_lowercase().starts_with(pl.as_str())
+                    }
+                } else {
+                    term.starts_with(&req.prefix)
+                };
+                if !matches {
+                    return true;
+                }
+                if scanned_matches >= MAX_COMPLETE_SCAN_TERMS {
+                    truncated = true;
+                    return false;
+                }
+                let mut count = 0u64;
+                let mut agg_weight = 0.0f64;
+                let mut has_any = false;
+                str_col.for_each_doc(ord, |doc_seq| {
+                    if seg_tombs.is_some_and(|t| t.contains(&doc_seq)) {
+                        return;
+                    }
+                    if filter_set.as_ref().is_some_and(|s| !s.contains(doc_seq)) {
+                        return;
+                    }
+                    count += 1;
+                    if req.weight_field.is_some() {
+                        let w = doc_weight(doc_seq);
+                        if !has_any {
+                            agg_weight = w;
+                            has_any = true;
+                        } else {
+                            match req.weight_agg {
+                                CompleteWeightAgg::Max => {
+                                    if w > agg_weight {
+                                        agg_weight = w;
+                                    }
+                                }
+                                CompleteWeightAgg::Sum => agg_weight += w,
+                            }
+                        }
+                    }
+                });
+                if count > 0 {
+                    scanned_matches += 1;
+                    let w = if req.weight_field.is_some() {
+                        agg_weight
+                    } else {
+                        count as f64
+                    };
+                    out.insert(term.to_string(), (w, count));
+                }
+                true
+            };
+
+            if req.prefix.is_empty() {
+                for ord in 0..str_col.term_count() as u32 {
+                    if !visit_ord(ord) {
+                        break;
+                    }
+                }
+            } else if !req.case_insensitive {
+                for ord in str_col.ordinal_range(Some((&req.prefix, true)), None) {
+                    if !str_col.term(ord).starts_with(&req.prefix) {
+                        break;
+                    }
+                    if !visit_ord(ord) {
+                        break;
+                    }
+                }
+            } else if let Some((ref lo_c, ref hi_c)) = first_ascii_pair {
+                'ascii_ranges: for first in std::iter::once(lo_c).chain(hi_c.iter()) {
+                    for ord in str_col.ordinal_range(Some((first.as_str(), true)), None) {
+                        if !str_col.term(ord).starts_with(first.as_str()) {
+                            break;
+                        }
+                        if !visit_ord(ord) {
+                            break 'ascii_ranges;
+                        }
+                    }
+                }
+            } else {
+                for ord in 0..str_col.term_count() as u32 {
+                    if !visit_ord(ord) {
+                        break;
+                    }
+                }
+            }
+
+            Ok((out, truncated))
+        };
+
+        let per_seg: Vec<SegmentCompletions> = if manifest.segments.len() > 1 {
+            use rayon::prelude::*;
+            manifest
+                .segments
+                .par_iter()
+                .map(eval_segment)
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            manifest
+                .segments
+                .iter()
+                .map(eval_segment)
+                .collect::<Result<Vec<_>, _>>()?
+        };
+
+        let mut merged: HashMap<String, (f64, u64)> = HashMap::new();
+        let mut any_truncated = false;
+        for (seg_map, seg_trunc) in per_seg {
+            any_truncated |= seg_trunc;
+            for (value, (seg_weight, seg_count)) in seg_map {
+                merged
+                    .entry(value)
+                    .and_modify(|(w, c)| {
+                        *c += seg_count;
+                        if req.weight_field.is_some() {
+                            match req.weight_agg {
+                                CompleteWeightAgg::Max => {
+                                    if seg_weight > *w {
+                                        *w = seg_weight;
+                                    }
+                                }
+                                CompleteWeightAgg::Sum => *w += seg_weight,
+                            }
+                        } else {
+                            *w = *c as f64;
+                        }
+                    })
+                    .or_insert((seg_weight, seg_count));
+            }
+        }
+
+        let mut items: Vec<CompletionItem> = merged
+            .into_iter()
+            .map(|(value, (weight, doc_count))| CompletionItem {
+                value,
+                weight,
+                doc_count,
+            })
+            .collect();
+        items.sort_unstable_by(|a, b| {
+            b.weight
+                .total_cmp(&a.weight)
+                .then_with(|| b.doc_count.cmp(&a.doc_count))
+                .then_with(|| a.value.cmp(&b.value))
+        });
+        items.truncate(req.size);
+
+        Ok(CompleteResponse {
+            completions: items,
+            truncated: any_truncated,
+            exhaustive_search_count: 0,
+        })
     }
 
     pub fn search(
@@ -10589,6 +12177,8 @@ impl Searcher {
                     weight,
                 );
                 vector_searched |= result.knn_degraded_segments.is_some();
+                stats.prefix_expansions_truncated |=
+                    result.prefix_expansions_truncated.unwrap_or(false);
                 stats
                     .knn_degraded_segments
                     .extend(phase.knn_degraded_segments);
@@ -10669,6 +12259,14 @@ impl Searcher {
                     knn_filtered_candidates: None,
                     exhaustive_search_count: 0,
                     consistency_fallback: None,
+                    prefix_expansions_truncated: rrf
+                        .queries
+                        .iter()
+                        .any(|q| {
+                            q.match_bool_prefix.is_some()
+                                || q.match_phrase.as_ref().is_some_and(|mp| mp.last_as_prefix)
+                        })
+                        .then_some(stats.prefix_expansions_truncated),
                 },
                 stats,
             ));
@@ -10709,6 +12307,7 @@ impl Searcher {
                     knn_filtered_candidates: None,
                     exhaustive_search_count: 0,
                     consistency_fallback: None,
+                    prefix_expansions_truncated: query.has_prefix_expansion().then_some(false),
                 },
                 phase_stats,
             ));
@@ -11105,6 +12704,7 @@ impl Searcher {
             vector_candidates.extend(output.vector_candidates);
             total_hits += output.total_hits;
             any_capped |= output.hits_capped;
+            phase_stats.prefix_expansions_truncated |= output.prefix_expansions_truncated;
             if let Some(segment) = output.knn_segment_degraded {
                 phase_stats.knn_degraded_segments.insert(segment);
             }
@@ -11305,6 +12905,9 @@ impl Searcher {
                 knn_filtered_candidates: phase_stats.knn_filtered_candidates,
                 exhaustive_search_count: 0,
                 consistency_fallback: None,
+                prefix_expansions_truncated: query
+                    .has_prefix_expansion()
+                    .then_some(phase_stats.prefix_expansions_truncated),
             },
             phase_stats,
         ))
@@ -11345,10 +12948,20 @@ impl Searcher {
                 })
                 .collect());
         }
-        let query_terms = query
-            .highlight
-            .as_ref()
-            .map(|_| tokenize(&query.query_text));
+        let query_terms = query.highlight.as_ref().map(|_| {
+            let text = if !query.query_text.trim().is_empty() {
+                query.query_text.as_str()
+            } else if let Some(ref mbp) = query.match_bool_prefix {
+                mbp.query.as_str()
+            } else if let Some(ref mp) = query.match_phrase {
+                mp.phrase.as_str()
+            } else if let Some(ref fuzzy) = query.fuzzy {
+                fuzzy.value.as_str()
+            } else {
+                ""
+            };
+            tokenize(text)
+        });
         // On-demand page bytes: a cold search hydrated just the offsets
         // sidecar for Lazy segments, so the page's records are not local
         // yet. Group the page's non-local documents by segment and ask the
@@ -12457,6 +14070,31 @@ impl BoundedTopK {
         }
     }
 
+    /// Like [`Self::insert`], but when `doc_seq` is already present it updates
+    /// the score in place with `max(old, score)` instead of adding a duplicate.
+    fn insert_max(&mut self, score: f64, doc_seq: u32, doc_id: &str) {
+        if self.k == 0 {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|e| e.1 == doc_seq) {
+            if score > self.entries[pos].0 {
+                self.entries[pos].0 = score;
+                if self.entries.len() == self.k {
+                    let mut i = pos;
+                    while i > 0
+                        && Self::rank(&self.entries[i], &self.entries[i - 1])
+                            == std::cmp::Ordering::Less
+                    {
+                        self.entries.swap(i, i - 1);
+                        i -= 1;
+                    }
+                }
+            }
+            return;
+        }
+        self.insert(score, doc_seq, doc_id);
+    }
+
     /// Build the segment's `HitCandidate`s straight from the top-k vec — no
     /// intermediate `seg_hits` HashMap, no clone of every scored doc's
     /// doc_id (only the ≤ k survivors ever got a `DocumentId` allocation).
@@ -12524,6 +14162,9 @@ struct SegmentOutput {
     /// (>= the budget), and the response relation must be `gte` even if
     /// the summed total happens to equal the cap exactly.
     hits_capped: bool,
+    /// True when this segment capped prefix term expansion at `max_expansions`
+    /// (`match_bool_prefix` or `match_phrase` with `last_as_prefix: true`, #945).
+    prefix_expansions_truncated: bool,
     /// True when this segment's kNN search failed and contributed zero
     /// vector candidates (see `SearchResult::knn_degraded_segments`).
     /// Always `false` on every fast path below except the general path,
@@ -13236,6 +14877,7 @@ fn shape_scorer(
 /// modifiers rescoring past the page.
 fn field_wand_eligible(query: &SearchQuery) -> bool {
     query.fuzzy.is_none()
+        && query.match_bool_prefix.is_none()
         && query.limit_per.is_none()
         && query.wildcard.is_none()
         && query.match_phrase.is_none()
@@ -13251,11 +14893,13 @@ fn field_wand_eligible(query: &SearchQuery) -> bool {
 
 fn wand_eligible_query(query: &SearchQuery, has_text: bool) -> bool {
     has_text
-        // `fields` (#249) and `fuzzy` (#201) score on exhaustive paths whose
-        // scores are not the combined-index BM25 the ceilings bound, and
-        // `limit_per` (#211) looks past the first `k` for new groups.
+        // `fields` (#249), `fuzzy` (#201) and `match_bool_prefix` (#945) score
+        // on exhaustive paths whose scores are not the combined-index BM25 the
+        // ceilings bound, and `limit_per` (#211) looks past the first `k` for
+        // new groups.
         && query.fields.is_empty()
         && query.fuzzy.is_none()
+        && query.match_bool_prefix.is_none()
         && query.limit_per.is_none()
         && query.wildcard.is_none()
         && query.match_phrase.is_none()
@@ -15853,6 +17497,15 @@ pub fn term_bloom_prune_mode(query: &SearchQuery) -> Option<TermBloomMode> {
             _ => TermBloomMode::And,
         });
     }
+    if let Some(ref mbp) = query.match_bool_prefix {
+        if tokenize(&mbp.query).is_empty() {
+            return None;
+        }
+        return Some(match mbp.operator.or(query.operator) {
+            Some(kosha_core::QueryOperator::Or) => TermBloomMode::Or,
+            _ => TermBloomMode::And,
+        });
+    }
     if let Some(composite) = query.composite_rank() {
         // Composite rank_by (#728) with any constant-score filter clause can
         // match documents regardless of BM25 terms, so never term-prune it.
@@ -15894,6 +17547,42 @@ pub fn segment_may_match_query_terms(
 ) -> bool {
     if analysis.fuzzy().is_some() {
         return analysis.fuzzy_segment_may_match(mode, footer);
+    }
+    if analysis.match_bool_prefix().is_some() {
+        return analysis.prefix_segment_may_match(mode, footer);
+    }
+    if analysis.phrase_last_as_prefix() {
+        if let (Some(fields), Some(field_index)) = (analysis.phrase_fields(), &footer.field_index) {
+            if !fields.iter().any(|f| field_index.fields.contains_key(f)) {
+                return false;
+            }
+            return fields.iter().any(|f| {
+                if !field_index.fields.contains_key(f) {
+                    return false;
+                }
+                let leading = analysis
+                    .for_field(footer.analysis.as_ref(), f)
+                    .phrase_leading_terms();
+                leading.is_empty()
+                    || segment_may_contain_terms(
+                        &leading,
+                        TermBloomMode::And,
+                        footer.term_bloom.as_ref(),
+                    )
+            });
+        }
+        return analysis
+            .for_segment(footer.analysis.as_ref())
+            .iter()
+            .any(|reading| {
+                let leading = reading.phrase_leading_terms();
+                leading.is_empty()
+                    || segment_may_contain_terms(
+                        &leading,
+                        TermBloomMode::And,
+                        footer.term_bloom.as_ref(),
+                    )
+            });
     }
     if !analysis.composite().is_empty() {
         // Composite BM25 rank_by (#728): a segment can match only if at least
@@ -16255,6 +17944,7 @@ mod tests {
             aggs: HashMap::new(),
             wildcard: None,
             fuzzy: None,
+            match_bool_prefix: None,
             match_phrase: None,
             knn: None,
             exact_total_hits: None,
@@ -19294,6 +20984,8 @@ mod tests {
             phrase: "contract breach".into(),
             slop: 0,
             fields: Vec::new(),
+            last_as_prefix: false,
+            max_expansions: None,
         });
         query.filter = Some(matter_filter("m1"));
         let r = searcher.search(&ns, &manifest, &query, None).unwrap();
@@ -19683,6 +21375,8 @@ mod tests {
             phrase: "quick brown".into(),
             slop: 0,
             fields: Vec::new(),
+            last_as_prefix: false,
+            max_expansions: None,
         });
         let r = searcher.search(&ns, &manifest, &query, None).unwrap();
         assert_eq!(
@@ -20328,6 +22022,7 @@ mod tests {
                 case_insensitive: true,
             }),
             fuzzy: None,
+            match_bool_prefix: None,
             match_phrase: None,
             knn: None,
             exact_total_hits: None,
@@ -24412,6 +26107,7 @@ mod tests {
                     aggs: HashMap::new(),
                     wildcard: None,
                     fuzzy: None,
+                    match_bool_prefix: None,
                     match_phrase: None,
                     knn: None,
                     exact_total_hits: None,
@@ -24535,6 +26231,7 @@ mod tests {
                     aggs: HashMap::new(),
                     wildcard: None,
                     fuzzy: None,
+                    match_bool_prefix: None,
                     match_phrase: None,
                     knn: None,
                     exact_total_hits: None,
@@ -24633,6 +26330,7 @@ mod tests {
                     aggs: HashMap::new(),
                     wildcard: None,
                     fuzzy: None,
+                    match_bool_prefix: None,
                     match_phrase: None,
                     knn: None,
                     exact_total_hits: None,
@@ -24676,6 +26374,7 @@ mod tests {
                     aggs: HashMap::new(),
                     wildcard: None,
                     fuzzy: None,
+                    match_bool_prefix: None,
                     match_phrase: None,
                     knn: None,
                     exact_total_hits: None,
@@ -25000,6 +26699,7 @@ mod tests {
             aggs: HashMap::new(),
             wildcard: None,
             fuzzy: None,
+            match_bool_prefix: None,
             match_phrase: None,
             knn: None,
             exact_total_hits: None,
@@ -25105,6 +26805,7 @@ mod tests {
             aggs: HashMap::new(),
             wildcard: None,
             fuzzy: None,
+            match_bool_prefix: None,
             match_phrase: None,
             knn: None,
             exact_total_hits: None,
@@ -25201,6 +26902,7 @@ mod tests {
             aggs: HashMap::new(),
             wildcard: None,
             fuzzy: None,
+            match_bool_prefix: None,
             match_phrase: None,
             knn: None,
             exact_total_hits: None,
@@ -26415,6 +28117,8 @@ mod corpus_stats_tests {
                 phrase: "alpha beta".into(),
                 slop: 0,
                 fields: Vec::new(),
+                last_as_prefix: false,
+                max_expansions: None,
             });
             cases.push(("phrase".into(), phrase));
             let mut filter_only = query("", 1000);
@@ -27790,6 +29494,8 @@ mod corpus_stats_tests {
             phrase: "alpha beta".into(),
             slop: 0,
             fields: Vec::new(),
+            last_as_prefix: false,
+            max_expansions: None,
         });
         assert!(!used(&many, &phrase), "phrase");
         // The stacked features (#249, #201, #211) score off the WAND paths
@@ -28839,6 +30545,8 @@ mod analyzer_tests {
             phrase: text.into(),
             slop: 0,
             fields: Vec::new(),
+            last_as_prefix: false,
+            max_expansions: None,
         });
         q
     }
@@ -29285,6 +30993,8 @@ mod field_tests {
             phrase: text.into(),
             slop,
             fields: Vec::new(),
+            last_as_prefix: false,
+            max_expansions: None,
         });
         q
     }
@@ -32683,6 +34393,7 @@ mod prefix_filter_tests {
             source_excludes: None,
             fields: Default::default(),
             fuzzy: Default::default(),
+            match_bool_prefix: Default::default(),
             limit_per: Default::default(),
             mode: Default::default(),
             rank: Default::default(),
@@ -37839,5 +39550,358 @@ mod unseen_bm25_pruning_tests {
         }))
         .unwrap();
         assert_eq!(term_bloom_prune_mode(&with_filter), None);
+    }
+
+    #[test]
+    fn type_ahead_match_bool_prefix_phrase_prefix_and_edge_ngram() {
+        use kosha_core::{Field, SegmentId};
+        use kosha_segment::SegmentWriter;
+        let dir = tempfile::tempdir().unwrap();
+        let ns = NamespaceId("dinetap".into());
+
+        // Build two segments (one monolithic v6, one v9 blocked) to verify
+        // both segment formats and cross-segment score invariance.
+        let build_manifest =
+            |root: &Path,
+             split_two: bool,
+             blocked: bool,
+             schema: Option<kosha_core::NamespaceSchema>| {
+                let analysis = schema
+                    .as_ref()
+                    .map(|s| s.resolve().unwrap())
+                    .unwrap_or_default();
+                let docs: Vec<(&str, &str, &str)> = vec![
+                    ("d1", "Chicken Kottu", "Sri Lankan chopped flatbread dish"),
+                    ("d2", "Chicken Korma", "Rich creamy chicken curry"),
+                    ("d3", "Chicken Ko", "Short exact match dish"),
+                    ("d4", "Beef Kottu", "Spicy beef kottu roti"),
+                    ("d5", "Kottu with Chicken", "Reversed word order"),
+                    ("d6", "Chicken Kebab", "Grilled skewer"),
+                    ("d7", "Chicken Kong", "Another k word"),
+                    ("d8", "Fish Curry", "Coastal curry"),
+                ];
+                let chunks: Vec<&[(&str, &str, &str)]> = if split_two {
+                    vec![&docs[..4], &docs[4..]]
+                } else {
+                    vec![&docs[..]]
+                };
+                let mut entries = Vec::new();
+                for (idx, chunk) in chunks.into_iter().enumerate() {
+                    let seg_id = SegmentId(format!("seg-{idx}"));
+                    let seg_dir = root.join(&ns.0).join(&seg_id.0);
+                    let mut writer = SegmentWriter::new(seg_id.clone(), seg_dir)
+                        .with_analysis(&analysis)
+                        .with_inverted_prefix_index(blocked);
+                    for &(id, name, desc) in chunk {
+                        writer.add_document(
+                            DocumentId(id.into()),
+                            vec![Field::text("name", name), Field::text("description", desc)],
+                        );
+                    }
+                    let footer = writer.finalize(Bm25Params::default()).unwrap();
+                    entries.push(ManifestEntry {
+                        segment_id: seg_id,
+                        doc_count: footer.doc_count,
+                        time_bounds: None,
+                        inverted_prefix_index: footer.inverted_prefix_index,
+                    });
+                }
+                Manifest {
+                    version: 1,
+                    segments: entries,
+                    schema,
+                    ..Default::default()
+                }
+            };
+
+        // 1. match_bool_prefix without reindex (standard@2, both monolithic & blocked).
+        for (split_two, blocked) in [(false, false), (true, false), (true, true)] {
+            let sub = dir.path().join(format!("mbp-{split_two}-{blocked}"));
+            let manifest = build_manifest(&sub, split_two, blocked, None);
+            let searcher = Searcher::new(sub);
+
+            let q: SearchQuery = serde_json::from_value(serde_json::json!({
+                "query_text": "",
+                "match_bool_prefix": {
+                    "field": "name",
+                    "query": "chicken ko",
+                    "operator": "and",
+                    "max_expansions": 50
+                },
+                "max_results": 10
+            }))
+            .unwrap();
+            let res = searcher.search(&ns, &manifest, &q, None).unwrap();
+            let ids: Vec<&str> = res.results.iter().map(|h| h.doc_id.0.as_str()).collect();
+            assert_eq!(res.prefix_expansions_truncated, Some(false));
+            // Exact "Chicken Ko" (d3) must rank #1 ahead of "Chicken Kottu", "Chicken Korma", etc.
+            assert_eq!(
+                ids[0], "d3",
+                "split={split_two} blocked={blocked} ids={ids:?}"
+            );
+            assert!(ids.contains(&"d1"));
+            assert!(ids.contains(&"d2"));
+            assert!(ids.contains(&"d5"));
+            assert!(ids.contains(&"d7"));
+            assert!(!ids.contains(&"d4"), "missing leading term 'chicken'");
+            assert!(!ids.contains(&"d6"), "'kebab' does not start with 'ko'");
+
+            // Truncation cap: max_expansions=2 over 4 "ko*" terms sets truncated=true
+            // while keeping the exact match "ko" (d3).
+            let capped_q: SearchQuery = serde_json::from_value(serde_json::json!({
+                "query_text": "",
+                "match_bool_prefix": {
+                    "field": "name",
+                    "query": "chicken ko",
+                    "operator": "and",
+                    "max_expansions": 2
+                },
+                "max_results": 10
+            }))
+            .unwrap();
+            let capped = searcher.search(&ns, &manifest, &capped_q, None).unwrap();
+            assert_eq!(
+                capped.prefix_expansions_truncated,
+                Some(true),
+                "split={split_two} blocked={blocked}"
+            );
+            assert!(capped.results.iter().any(|h| h.doc_id.0 == "d3"));
+
+            // Optional fuzziness on the last term: "chicken kotu" finds "Chicken Kottu".
+            let fuzzy_q: SearchQuery = serde_json::from_value(serde_json::json!({
+                "query_text": "",
+                "match_bool_prefix": {
+                    "field": "name",
+                    "query": "chicken kotu",
+                    "operator": "and",
+                    "fuzziness": 1
+                },
+                "max_results": 10
+            }))
+            .unwrap();
+            let fuzzy_res = searcher.search(&ns, &manifest, &fuzzy_q, None).unwrap();
+            assert!(
+                fuzzy_res.results.iter().any(|h| h.doc_id.0 == "d1"),
+                "fuzzy prefix must match Chicken Kottu: {:?}",
+                fuzzy_res.results
+            );
+
+            // match_phrase with last_as_prefix: "chicken ko" keeps order (excludes d5 "Kottu with Chicken").
+            let phrase_q: SearchQuery = serde_json::from_value(serde_json::json!({
+                "query_text": "",
+                "match_phrase": {
+                    "field": "name",
+                    "phrase": "chicken ko",
+                    "slop": 0,
+                    "last_as_prefix": true
+                },
+                "max_results": 10
+            }))
+            .unwrap();
+            let phrase_res = searcher.search(&ns, &manifest, &phrase_q, None).unwrap();
+            let pids: Vec<&str> = phrase_res
+                .results
+                .iter()
+                .map(|h| h.doc_id.0.as_str())
+                .collect();
+            assert_eq!(phrase_res.prefix_expansions_truncated, Some(false));
+            assert!(pids.contains(&"d1"));
+            assert!(pids.contains(&"d2"));
+            assert!(pids.contains(&"d3"));
+            assert!(
+                !pids.contains(&"d5"),
+                "phrase order must exclude d5: {pids:?}"
+            );
+        }
+
+        // 2. Index-time edge_ngram: query-time keeps normal analyzer, exact lookups match prefixes.
+        let schema: kosha_core::NamespaceSchema = serde_json::from_value(serde_json::json!({
+            "fields": {
+                "name": {"type": "text", "analyzer": ["standard@2", "lowercase", "edge_ngram:1:15"]},
+                "description": {"type": "text", "analyzer": ["standard@2"]}
+            }
+        }))
+        .unwrap();
+        let ng_dir = dir.path().join("edge-ngram");
+        let ng_manifest = build_manifest(&ng_dir, false, true, Some(schema));
+        let ng_searcher = Searcher::new(ng_dir.clone());
+
+        // Plain query_text "chicken ko" hits exact indexed edge n-gram "ko" (no prefix scan!).
+        let ng_q: SearchQuery = serde_json::from_value(serde_json::json!({
+            "query_text": "chicken ko",
+            "fields": ["name"],
+            "operator": "and",
+            "max_results": 10
+        }))
+        .unwrap();
+        let ng_res = ng_searcher.search(&ns, &ng_manifest, &ng_q, None).unwrap();
+        assert_eq!(ng_res.prefix_expansions_truncated, None);
+        let ng_ids: Vec<&str> = ng_res.results.iter().map(|h| h.doc_id.0.as_str()).collect();
+        assert!(ng_ids.contains(&"d1"));
+        assert!(ng_ids.contains(&"d2"));
+        assert!(ng_ids.contains(&"d3"));
+        assert!(!ng_ids.contains(&"d6"));
+
+        // 1-char prefix "c" works on edge_ngram:1:15.
+        let one_char_q: SearchQuery = serde_json::from_value(serde_json::json!({
+            "query_text": "c",
+            "fields": ["name"],
+            "max_results": 10
+        }))
+        .unwrap();
+        let one_char = ng_searcher
+            .search(&ns, &ng_manifest, &one_char_q, None)
+            .unwrap();
+        assert!(one_char.total_hits >= 5);
+
+        // BM25 field length of "Chicken Kottu" (2 words) is 2, NOT inflated by edge n-grams.
+        let reader = SegmentReader::open(ng_dir.join(&ns.0).join("seg-0")).unwrap();
+        let name_lengths = reader.field_lengths("name").unwrap().unwrap();
+        assert_eq!(name_lengths[0], 2, "dl must count words, not grams");
+
+        // match_bool_prefix on an edge_ngram field takes the exact fast path (truncated=false).
+        let mbp_ng_q: SearchQuery = serde_json::from_value(serde_json::json!({
+            "query_text": "",
+            "match_bool_prefix": {"field": "name", "query": "chicken ko", "max_expansions": 1},
+            "max_results": 10
+        }))
+        .unwrap();
+        let mbp_ng = ng_searcher
+            .search(&ns, &ng_manifest, &mbp_ng_q, None)
+            .unwrap();
+        assert_eq!(mbp_ng.prefix_expansions_truncated, Some(false));
+        assert!(mbp_ng.results.iter().any(|h| h.doc_id.0 == "d1"));
+    }
+
+    #[test]
+    fn complete_endpoint_returns_top_distinct_weighted_values() {
+        use kosha_core::{CompleteRequest, CompleteWeightAgg, Field, SegmentId};
+        use kosha_segment::SegmentWriter;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ns = NamespaceId("dinetap".into());
+
+        // Write two segments (one v1 filters.bin, one v2 columnar) to verify
+        // both formats, cross-segment merge, weights, filters, and tombstones.
+        let s0 = SegmentId("s0".into());
+        let mut w0 = SegmentWriter::new(s0.clone(), dir.path().join(&ns.0).join(&s0.0))
+            .with_filters_write_version(1);
+        w0.add_document(
+            DocumentId("d1".into()),
+            vec![
+                Field::text("name", "Chicken Kottu"),
+                Field::integer("popularity", 150),
+                Field::keyword("city", "colombo"),
+            ],
+        );
+        w0.add_document(
+            DocumentId("d2".into()),
+            vec![
+                Field::text("name", "Chicken Biryani"),
+                Field::integer("popularity", 400),
+                Field::keyword("city", "colombo"),
+            ],
+        );
+        w0.add_document(
+            DocumentId("d3".into()),
+            vec![
+                Field::text("name", "Chicken Curry"),
+                Field::integer("popularity", 250),
+                Field::keyword("city", "kandy"),
+            ],
+        );
+        let f0 = w0.finalize(Bm25Params::default()).unwrap();
+
+        let s1 = SegmentId("s1".into());
+        let mut w1 = SegmentWriter::new(s1.clone(), dir.path().join(&ns.0).join(&s1.0))
+            .with_filters_write_version(2);
+        w1.add_document(
+            DocumentId("d4".into()),
+            vec![
+                Field::text("name", "Chicken Kottu"),
+                Field::integer("popularity", 500),
+                Field::keyword("city", "colombo"),
+            ],
+        );
+        w1.add_document(
+            DocumentId("d5".into()),
+            vec![
+                Field::text("name", "Cheese Kottu"),
+                Field::integer("popularity", 900),
+                Field::keyword("city", "colombo"),
+            ],
+        );
+        let f1 = w1.finalize(Bm25Params::default()).unwrap();
+
+        let mut tombstones = HashMap::new();
+        tombstones.insert(s1.clone(), HashSet::from([1u32])); // tombstone d5 ("Cheese Kottu")
+
+        let manifest = Manifest {
+            version: 1,
+            segments: vec![
+                ManifestEntry {
+                    segment_id: s0,
+                    doc_count: f0.doc_count,
+                    time_bounds: None,
+                    inverted_prefix_index: false,
+                },
+                ManifestEntry {
+                    segment_id: s1,
+                    doc_count: f1.doc_count,
+                    time_bounds: None,
+                    inverted_prefix_index: false,
+                },
+            ],
+            tombstones,
+            ..Default::default()
+        };
+        let searcher = Searcher::new(dir.path().to_path_buf());
+
+        // Case-insensitive prefix "chic" ranked by max popularity across segments.
+        let req = CompleteRequest {
+            field: "name".into(),
+            prefix: "chic".into(),
+            weight_field: Some("popularity".into()),
+            weight_agg: CompleteWeightAgg::Max,
+            size: 2,
+            case_insensitive: true,
+            filter: Some(
+                serde_json::from_value(serde_json::json!({"term": {"city": "colombo"}})).unwrap(),
+            ),
+        };
+        let res = searcher.complete(&ns, &manifest, &req, None).unwrap();
+        assert!(!res.truncated);
+        assert_eq!(res.completions.len(), 2);
+        assert_eq!(res.completions[0].value, "Chicken Kottu");
+        assert_eq!(res.completions[0].weight, 500.0);
+        assert_eq!(res.completions[0].doc_count, 2);
+        assert_eq!(res.completions[1].value, "Chicken Biryani");
+        assert_eq!(res.completions[1].weight, 400.0);
+
+        // Sum aggregation across segments: 150 + 500 = 650.
+        let sum_req = CompleteRequest {
+            weight_agg: CompleteWeightAgg::Sum,
+            ..req.clone()
+        };
+        let sum_res = searcher.complete(&ns, &manifest, &sum_req, None).unwrap();
+        assert_eq!(sum_res.completions[0].weight, 650.0);
+
+        // Tombstoned "Cheese Kottu" must NOT appear on prefix "ch".
+        let ch_req = CompleteRequest {
+            prefix: "ch".into(),
+            size: 10,
+            filter: None,
+            ..req.clone()
+        };
+        let ch_res = searcher.complete(&ns, &manifest, &ch_req, None).unwrap();
+        assert!(!ch_res.completions.iter().any(|c| c.value == "Cheese Kottu"));
+
+        // Case-sensitive "chic" returns empty (values are capitalized "Chicken ...").
+        let cs_req = CompleteRequest {
+            case_insensitive: false,
+            ..req
+        };
+        let cs_res = searcher.complete(&ns, &manifest, &cs_req, None).unwrap();
+        assert!(cs_res.completions.is_empty());
     }
 }

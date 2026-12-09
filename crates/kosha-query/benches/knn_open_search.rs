@@ -193,6 +193,7 @@ fn mk_query(text: &str, knn: Option<KnnQuery>) -> SearchQuery {
         aggs: HashMap::new(),
         wildcard: None,
         fuzzy: None,
+        match_bool_prefix: None,
         match_phrase: None,
         knn,
         exact_total_hits: None,

@@ -109,6 +109,7 @@ fn mk_query(text: &str) -> SearchQuery {
         aggs: HashMap::new(),
         wildcard: None,
         fuzzy: None,
+        match_bool_prefix: None,
         match_phrase: None,
         knn: None,
         // This bench validates total_hits correctness itself (HIT_COUNT,

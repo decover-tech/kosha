@@ -133,6 +133,13 @@ pub enum TokenizerKind {
     Cjk,
 }
 
+/// Default minimum gram length for bare `edge_ngram` (#945).
+pub const DEFAULT_EDGE_NGRAM_MIN: u32 = 1;
+/// Default maximum gram length for bare `edge_ngram` (#945).
+pub const DEFAULT_EDGE_NGRAM_MAX: u32 = 20;
+/// Largest `max_gram` accepted for `edge_ngram` (#945).
+pub const MAX_EDGE_NGRAM_MAX: u32 = 64;
+
 /// One token filter, applied in order after the tokenizer.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
@@ -152,6 +159,17 @@ pub enum TokenFilterSpec {
     /// Drop tokens longer than `max` characters (#820), like Lucene's
     /// `max_token_length`. A dropped token still consumes a position.
     Length { max: u32 },
+    /// Emit prefix edge n-grams of `min_gram..=max_gram` characters at the
+    /// same token position, **at index time only** (#945). Query-time
+    /// analysis drops this filter ([`AnalyzerSpec::for_query`]) so the
+    /// query keeps its normal analyzer.
+    #[serde(rename = "edge_ngram")]
+    EdgeNgram {
+        min_gram: u32,
+        max_gram: u32,
+        #[serde(default, skip_serializing_if = "is_false")]
+        preserve_original: bool,
+    },
 }
 
 /// A fully resolved analysis chain: everything needed to reproduce a
@@ -187,6 +205,33 @@ impl AnalyzerSpec {
         self.tokenizer == TokenizerKind::Standard
             && self.version == STANDARD_TOKENIZER_V1
             && self.filters == [TokenFilterSpec::Lowercase]
+    }
+
+    /// Whether this chain contains any index-time-only filter (such as
+    /// `edge_ngram`, #945) that must be omitted when analyzing queries.
+    pub fn has_index_only_filters(&self) -> bool {
+        self.filters
+            .iter()
+            .any(|f| matches!(f, TokenFilterSpec::EdgeNgram { .. }))
+    }
+
+    /// The query-time form of this chain: strips index-time-only filters
+    /// (`edge_ngram`, #945) while keeping the tokenizer and all other filters
+    /// intact.
+    pub fn for_query(&self) -> Self {
+        if !self.has_index_only_filters() {
+            return self.clone();
+        }
+        Self {
+            tokenizer: self.tokenizer,
+            version: self.version,
+            filters: self
+                .filters
+                .iter()
+                .filter(|f| !matches!(f, TokenFilterSpec::EdgeNgram { .. }))
+                .cloned()
+                .collect(),
+        }
     }
 
     /// Resolve a schema `analyzer` list: the first name picks the analyzer
@@ -281,14 +326,18 @@ impl AnalyzerSpec {
                                 ))
                             }
                         },
-                        None => {
-                            return Err(format!(
-                            "unknown token filter {other:?}; expected lowercase, asciifolding, stop, stem, \
-                             stem_<language>, stop_<language> or max_token_length:N (languages: {}; no built-in \
-                             stopword list for tamil)",
-                            STEM_LANGUAGES.join(", ")
-                        ))
-                        }
+                        None => match parse_edge_ngram_filter(other) {
+                            Some(Ok(spec)) => spec,
+                            Some(Err(err)) => return Err(err),
+                            None => {
+                                return Err(format!(
+                                    "unknown token filter {other:?}; expected lowercase, asciifolding, stop, stem, \
+                                     stem_<language>, stop_<language>, max_token_length:N or edge_ngram[:MIN:MAX[:preserve_original]] \
+                                     (languages: {}; no built-in stopword list for tamil)",
+                                    STEM_LANGUAGES.join(", ")
+                                ))
+                            }
+                        },
                     },
                 },
             };
@@ -304,6 +353,57 @@ impl AnalyzerSpec {
         }
         Ok(spec)
     }
+}
+
+/// Parse `"edge_ngram"`, `"edge_ngram:MIN:MAX"`, or
+/// `"edge_ngram:MIN:MAX:preserve_original"` (#945). Returns `None` if `raw`
+/// does not name an edge n-gram filter.
+fn parse_edge_ngram_filter(raw: &str) -> Option<Result<TokenFilterSpec, String>> {
+    if raw == "edge_ngram" {
+        return Some(Ok(TokenFilterSpec::EdgeNgram {
+            min_gram: DEFAULT_EDGE_NGRAM_MIN,
+            max_gram: DEFAULT_EDGE_NGRAM_MAX,
+            preserve_original: false,
+        }));
+    }
+    let rest = raw.strip_prefix("edge_ngram:")?;
+    let parts: Vec<&str> = rest.split(':').map(str::trim).collect();
+    if !(2..=3).contains(&parts.len()) {
+        return Some(Err(format!(
+            "{raw:?}: expected edge_ngram:MIN:MAX or edge_ngram:MIN:MAX:preserve_original"
+        )));
+    }
+    let min_gram = match parts[0].parse::<u32>() {
+        Ok(v) if v >= 1 => v,
+        _ => {
+            return Some(Err(format!(
+                "{raw:?}: edge_ngram min_gram must be an integer >= 1"
+            )))
+        }
+    };
+    let max_gram = match parts[1].parse::<u32>() {
+        Ok(v) if v >= min_gram && v <= MAX_EDGE_NGRAM_MAX => v,
+        _ => {
+            return Some(Err(format!(
+                "{raw:?}: edge_ngram max_gram must be an integer from {min_gram} to {MAX_EDGE_NGRAM_MAX}"
+            )))
+        }
+    };
+    let preserve_original = match parts.get(2).copied() {
+        None => false,
+        Some("preserve_original" | "true") => true,
+        Some("false") => false,
+        Some(other) => {
+            return Some(Err(format!(
+                "{raw:?}: unknown edge_ngram option {other:?}; expected preserve_original"
+            )))
+        }
+    };
+    Some(Ok(TokenFilterSpec::EdgeNgram {
+        min_gram,
+        max_gram,
+        preserve_original,
+    }))
 }
 
 /// Dynamic field typing mode for schemaless JSON ingestion (#704),
@@ -839,11 +939,21 @@ impl SegmentAnalysis {
 }
 
 /// The chains to analyze a query with for a segment whose footer holds
-/// `analysis` (`None` = legacy).
+/// `analysis` (`None` = legacy). Index-time-only filters (`edge_ngram`) are
+/// stripped and the resulting query-time chains are deduplicated.
 pub fn segment_query_chains(analysis: Option<&SegmentAnalysis>) -> Vec<AnalyzerSpec> {
     match analysis {
         None => vec![AnalyzerSpec::legacy()],
-        Some(analysis) => analysis.chains().into_iter().cloned().collect(),
+        Some(analysis) => {
+            let mut out = Vec::new();
+            for spec in analysis.chains() {
+                let query_spec = spec.for_query();
+                if !out.contains(&query_spec) {
+                    out.push(query_spec);
+                }
+            }
+            out
+        }
     }
 }
 
@@ -975,5 +1085,73 @@ mod tests {
         };
         assert_eq!(empty.chains(), vec![&stem]);
         assert_eq!(segment_query_chains(None), vec![AnalyzerSpec::legacy()]);
+    }
+
+    #[test]
+    fn edge_ngram_resolves_round_trips_and_strips_for_query() {
+        let bare = AnalyzerSpec::resolve(&names(&["standard@2", "edge_ngram"]), None).unwrap();
+        assert_eq!(
+            bare.filters.last(),
+            Some(&TokenFilterSpec::EdgeNgram {
+                min_gram: DEFAULT_EDGE_NGRAM_MIN,
+                max_gram: DEFAULT_EDGE_NGRAM_MAX,
+                preserve_original: false,
+            })
+        );
+        assert!(bare.has_index_only_filters());
+        let query_form = bare.for_query();
+        assert!(!query_form.has_index_only_filters());
+        assert_eq!(
+            query_form,
+            AnalyzerSpec::resolve(&names(&["standard@2"]), None).unwrap()
+        );
+
+        let custom = AnalyzerSpec::resolve(
+            &names(&["standard@2", "asciifolding", "edge_ngram:2:12"]),
+            None,
+        )
+        .unwrap();
+        let json = serde_json::to_string(&custom).unwrap();
+        assert!(json.contains(r#""type":"edge_ngram""#), "{json}");
+        assert!(json.contains(r#""min_gram":2"#), "{json}");
+        assert!(json.contains(r#""max_gram":12"#), "{json}");
+        assert!(!json.contains("preserve_original"), "{json}");
+        assert_eq!(serde_json::from_str::<AnalyzerSpec>(&json).unwrap(), custom);
+
+        let preserved = AnalyzerSpec::resolve(
+            &names(&["standard@2", "edge_ngram:2:8:preserve_original"]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            preserved.filters.last(),
+            Some(&TokenFilterSpec::EdgeNgram {
+                min_gram: 2,
+                max_gram: 8,
+                preserve_original: true,
+            })
+        );
+
+        for bad in [
+            "edge_ngram:0:5",
+            "edge_ngram:5:2",
+            "edge_ngram:1:65",
+            "edge_ngram:2",
+            "edge_ngram:2:5:wat",
+        ] {
+            assert!(
+                AnalyzerSpec::resolve(&names(&["standard@2", bad]), None).is_err(),
+                "{bad} should be rejected"
+            );
+        }
+
+        // segment_query_chains deduplicates chains that differ only by edge_ngram.
+        let base = AnalyzerSpec::resolve(&names(&["standard@2"]), None).unwrap();
+        let analysis = SegmentAnalysis {
+            default: base.clone(),
+            fields: BTreeMap::from([("name".into(), bare)]),
+            default_used: true,
+        };
+        assert_eq!(segment_query_chains(Some(&analysis)), vec![base]);
     }
 }

@@ -201,6 +201,7 @@ export interface SearchDiagnostics {
   knnDegradedSegments?: number;
   knnFilteredCandidates?: number;
   knnMode?: string;
+  prefixExpansionsTruncated?: boolean;
   rerankDegraded?: boolean;
   rerankDegradedReason?: string;
   timings?: Record<string, unknown>;
@@ -221,6 +222,7 @@ const DIAGNOSTICS: [string, keyof SearchDiagnostics][] = [
   ["knn_degraded_segments", "knnDegradedSegments"],
   ["knn_filtered_candidates", "knnFilteredCandidates"],
   ["knn_mode", "knnMode"],
+  ["prefix_expansions_truncated", "prefixExpansionsTruncated"],
   ["rerank_degraded", "rerankDegraded"],
   ["rerank_degraded_reason", "rerankDegradedReason"],
   ["timings", "timings"],

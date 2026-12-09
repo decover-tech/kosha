@@ -4,7 +4,7 @@
   "generated_by": "scripts/conformance/dsl/run.py",
   "summary": {
     "query": {
-      "supported": 21,
+      "supported": 25,
       "partial": 6,
       "rejected": 8
     },
@@ -194,7 +194,7 @@
     {
       "id": "query.multi_match.phrase_type",
       "category": "query",
-      "construct": "multi_match type phrase, phrase_prefix, bool_prefix",
+      "construct": "multi_match type phrase",
       "outcome": "rejected",
       "note": "Use `match_phrase` per field instead.",
       "rejected_by": "client",
@@ -207,6 +207,86 @@
             "fields": [
               "title"
             ]
+          }
+        }
+      }
+    },
+    {
+      "id": "query.multi_match.bool_prefix",
+      "category": "query",
+      "construct": "multi_match type bool_prefix",
+      "outcome": "supported",
+      "note": "Translates to native `match_bool_prefix` across the listed fields.",
+      "verified": "live",
+      "es_body": {
+        "query": {
+          "multi_match": {
+            "query": "w0004 w00",
+            "type": "bool_prefix",
+            "fields": [
+              "title",
+              "body"
+            ],
+            "operator": "and"
+          }
+        }
+      }
+    },
+    {
+      "id": "query.multi_match.phrase_prefix",
+      "category": "query",
+      "construct": "multi_match type phrase_prefix",
+      "outcome": "supported",
+      "note": "Translates to native `match_phrase` with `last_as_prefix: true`.",
+      "verified": "live",
+      "es_body": {
+        "query": {
+          "multi_match": {
+            "query": "w0000 w00",
+            "type": "phrase_prefix",
+            "fields": [
+              "title",
+              "body"
+            ],
+            "max_expansions": 50
+          }
+        }
+      }
+    },
+    {
+      "id": "query.match_bool_prefix",
+      "category": "query",
+      "construct": "match_bool_prefix (with optional fuzziness & max_expansions)",
+      "outcome": "supported",
+      "note": "Scores leading tokens with BM25 and expands the last token as a prefix (optionally fuzzy), reporting `kosha.prefix_expansions_truncated` when capped at `max_expansions`.",
+      "verified": "live",
+      "es_body": {
+        "query": {
+          "match_bool_prefix": {
+            "body": {
+              "query": "w0004 w00",
+              "operator": "and",
+              "max_expansions": 50
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "query.match_phrase_prefix",
+      "category": "query",
+      "construct": "match_phrase_prefix",
+      "outcome": "supported",
+      "note": "Translates to native `match_phrase` with `last_as_prefix: true` and capped prefix expansion on the last phrase token.",
+      "verified": "live",
+      "es_body": {
+        "query": {
+          "match_phrase_prefix": {
+            "body": {
+              "query": "w0000 w00",
+              "slop": 2,
+              "max_expansions": 50
+            }
           }
         }
       }
@@ -835,9 +915,9 @@
     {
       "id": "query.regexp",
       "category": "query",
-      "construct": "regexp, match_phrase_prefix, match_bool_prefix",
+      "construct": "regexp",
       "outcome": "rejected",
-      "note": "No regular-expression or prefix-phrase matching.",
+      "note": "No regular-expression scoring query (use `regex` filter instead).",
       "rejected_by": "client",
       "verified": "client",
       "es_body": {

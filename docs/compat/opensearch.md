@@ -34,7 +34,7 @@ Migrating from Elasticsearch or OpenSearch: see [the migration guide](../migrati
 
 | Area | Supported | Partial | Rejected |
 | --- | ---: | ---: | ---: |
-| [Query DSL](#query-dsl) | 21 | 6 | 8 |
+| [Query DSL](#query-dsl) | 25 | 6 | 8 |
 | [Filters (bool filter context)](#filters-bool-filter-context) | 17 | 1 | 2 |
 | [Aggregations](#aggregations) | 11 | 1 | 3 |
 | [Sort](#sort) | 3 | 2 | 0 |
@@ -54,7 +54,11 @@ Migrating from Elasticsearch or OpenSearch: see [the migration guide](../migrati
 | match with minimum_should_match, analyzer, ... | rejected (client) | Only `query`, `operator`, `boost` and the fuzzy options (see `fuzzy`) are understood. Any other option is refused rather than ignored. | client | `query.match.unsupported_options` |
 | multi_match (best_fields, most_fields, cross_fields) | partial | Field boosts are kept. **Divergence:** Every type is scored as `most_fields`: the sum of each field's boosted BM25. The matching documents are the same; the ranking differs from `best_fields` (the default) and `cross_fields`. | live | `query.multi_match` |
 | multi_match over every field (`*`, `_all`) | supported | Searches every Text field. | exact | `query.multi_match.all_fields` |
-| multi_match type phrase, phrase_prefix, bool_prefix | rejected (client) | Use `match_phrase` per field instead. | client | `query.multi_match.phrase_type` |
+| multi_match type phrase | rejected (client) | Use `match_phrase` per field instead. | client | `query.multi_match.phrase_type` |
+| multi_match type bool_prefix | supported | Translates to native `match_bool_prefix` across the listed fields. | live | `query.multi_match.bool_prefix` |
+| multi_match type phrase_prefix | supported | Translates to native `match_phrase` with `last_as_prefix: true`. | live | `query.multi_match.phrase_prefix` |
+| match_bool_prefix (with optional fuzziness & max_expansions) | supported | Scores leading tokens with BM25 and expands the last token as a prefix (optionally fuzzy), reporting `kosha.prefix_expansions_truncated` when capped at `max_expansions`. | live | `query.match_bool_prefix` |
+| match_phrase_prefix | supported | Translates to native `match_phrase` with `last_as_prefix: true` and capped prefix expansion on the last phrase token. | live | `query.match_phrase_prefix` |
 | match_phrase (with slop) | supported | The same phrase in several fields (a bool should) searches any of them. | live | `query.match_phrase` |
 | two different phrases in one query | partial | Each phrase is a `contains_token_sequence` filter (with `slop`) analyzed by the field's analyzer. **Divergence:** A phrase inside a boolean tree scores as the BM25 of its terms, not of the phrase's frequency. | live | `query.match_phrase.two_phrases` |
 | span_near over span_term / span_multi (prefix, wildcard), nested | supported | A `spans` filter evaluated on positions, Lucene's ordered / unordered span near. Prefix and wildcard expand to at most 1024 terms per segment. | live | `query.span_near` |
@@ -75,7 +79,7 @@ Migrating from Elasticsearch or OpenSearch: see [the migration guide](../migrati
 | has_child, has_parent, nested with a text query inside | rejected (client) | Kosha has no parent/child joins. A `nested` query holds filters only (filter.nested); text inside an object array is not indexed per element. | client | `query.has_child` |
 | query_string, simple_query_string | rejected (client) | Refused by kosha-client (rewrite as match / bool clauses); supported directly on the server's /opensearch routes. | client | `query.query_string` |
 | fuzzy, and match with fuzziness | supported | Kosha's native `fuzzy` query: `fuzziness` (an edit count or `AUTO`), `prefix_length`, `max_expansions` and `transpositions`. A `match` with `fuzziness` keeps its `operator` (OR by default). | live | `query.fuzzy` |
-| regexp, match_phrase_prefix, match_bool_prefix | rejected (client) | No regular-expression or prefix-phrase matching. | client | `query.regexp` |
+| regexp | rejected (client) | No regular-expression scoring query (use `regex` filter instead). | client | `query.regexp` |
 | ids, and term / terms on _id | supported | An `ids` filter on the document id, usable anywhere in a bool next to other clauses. | live | `query.ids` |
 | constant_score, dis_max, boosting | rejected (client) | Put the clause in a bool `filter` instead. | client | `query.constant_score` |
 | script_score with cosineSimilarity | partial | A kNN search on the field, filtered by the inner query. **Divergence:** Scores are Kosha's vector similarity, not the script's value, and the nearest `size + from` (at least 10) are returned rather than every hit. Any other script is refused. | live | `query.script_score.cosine` |

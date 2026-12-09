@@ -224,6 +224,7 @@ fn bench_query() -> SearchQuery {
         aggs: Default::default(),
         wildcard: None,
         fuzzy: None,
+        match_bool_prefix: None,
         match_phrase: None,
         knn: None,
         exact_total_hits: None,

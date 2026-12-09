@@ -42,7 +42,9 @@ FILTER_KINDS = frozenset({
     "geo_distance", "geo_bounding_box", "geo_polygon",
 })
 # Full-text leaves ``_text_leaf`` translates.
-TEXT_QUERY_KINDS = frozenset({"match", "multi_match", "match_phrase", "wildcard"})
+TEXT_QUERY_KINDS = frozenset({
+    "match", "multi_match", "match_phrase", "match_phrase_prefix", "match_bool_prefix", "wildcard",
+})
 # Positional queries ``_span_filter`` translates to a ``spans`` filter (#716).
 SPAN_QUERY_KINDS = frozenset({
     "span_term", "span_near", "span_or", "span_multi", "span_not", "span_first", "intervals",
@@ -988,8 +990,40 @@ class KoshaClient:
         return out, operator
 
     @classmethod
+    def _parse_max_expansions(cls, raw: Any) -> int:
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            try:
+                if isinstance(raw, bool):
+                    raise ValueError
+                val = int(raw)
+            except (TypeError, ValueError):
+                raise cls._unsupported(f"max_expansions {raw!r}") from None
+        else:
+            val = raw
+        if val < 1:
+            raise cls._unsupported(f"max_expansions {raw!r} (must be >= 1)")
+        return val
+
+    @classmethod
+    def _parse_bool_prefix_options(cls, value: dict, out: dict) -> None:
+        out["operator"] = str(value.get("operator", "or")).lower()
+        if "fuzziness" in value and value["fuzziness"] is not None:
+            fz = value["fuzziness"]
+            if isinstance(fz, str) and fz.isdigit():
+                fz = int(fz)
+            out["fuzziness"] = fz
+        if "prefix_length" in value and value["prefix_length"] is not None:
+            out["prefix_length"] = int(value["prefix_length"])
+        if "max_expansions" in value and value["max_expansions"] is not None:
+            out["max_expansions"] = cls._parse_max_expansions(value["max_expansions"])
+        if "fuzzy_transpositions" in value and value["fuzzy_transpositions"] is not None:
+            out["transpositions"] = bool(value["fuzzy_transpositions"])
+        elif "transpositions" in value and value["transpositions"] is not None:
+            out["transpositions"] = bool(value["transpositions"])
+
+    @classmethod
     def _text_leaf(cls, clause: dict) -> tuple[str, Any] | None:
-        """``("text"|"phrase"|"wildcard", payload)`` for a full-text leaf.
+        """``("text"|"phrase"|"match_bool_prefix"|"wildcard", payload)`` for a full-text leaf.
 
         A text payload is ``(text, operator, fields)``: ``fields`` are the
         Kosha field specs (``"title^2"``) the clause searches, ``()`` for
@@ -1019,14 +1053,70 @@ class KoshaClient:
         if kind == "multi_match":
             spec = spec or {}
             kind_of = spec.get("type", "best_fields")
-            if kind_of not in ("best_fields", "most_fields", "cross_fields"):
-                raise cls._unsupported(f"multi_match type {kind_of!r}")
             fields = tuple(str(f) for f in cls._as_list(spec.get("fields")))
-            return "text", (
-                str(spec.get("query", "")),
-                str(spec.get("operator", "or")).lower(),
-                () if any(cls._is_all_fields(f) for f in fields) else fields,
-            )
+            fields = () if any(cls._is_all_fields(f) for f in fields) else fields
+            if kind_of in ("best_fields", "most_fields", "cross_fields"):
+                return "text", (
+                    str(spec.get("query", "")),
+                    str(spec.get("operator", "or")).lower(),
+                    fields,
+                )
+            if kind_of == "bool_prefix":
+                extra = set(spec) - {
+                    "query", "fields", "type", "operator", "fuzziness",
+                    "prefix_length", "max_expansions", "fuzzy_transpositions",
+                    "transpositions", "boost", "_name",
+                }
+                if extra:
+                    raise cls._unsupported(f"multi_match option(s) {sorted(extra)}")
+                out: dict = {"query": str(spec.get("query", ""))}
+                if len(fields) == 1:
+                    out["field"] = fields[0]
+                elif fields:
+                    out["fields"] = list(fields)
+                else:
+                    out["field"] = ""
+                cls._parse_bool_prefix_options(spec, out)
+                return "match_bool_prefix", out
+            if kind_of == "phrase_prefix":
+                extra = set(spec) - {
+                    "query", "fields", "type", "slop", "max_expansions", "boost", "_name",
+                }
+                if extra:
+                    raise cls._unsupported(f"multi_match option(s) {sorted(extra)}")
+                plain_fields = list(dict.fromkeys(f.split("^", 1)[0] for f in fields))
+                out = {
+                    "field": plain_fields[0] if plain_fields else "",
+                    "phrase": str(spec.get("query", "")),
+                    "slop": int(spec.get("slop", 0) or 0),
+                    "last_as_prefix": True,
+                }
+                if len(plain_fields) > 1:
+                    out["fields"] = plain_fields
+                if spec.get("max_expansions") is not None:
+                    out["max_expansions"] = cls._parse_max_expansions(spec["max_expansions"])
+                return "phrase", out
+            raise cls._unsupported(f"multi_match type {kind_of!r}")
+        if kind == "match_bool_prefix":
+            for field, value in (spec or {}).items():
+                out = {}
+                if isinstance(value, dict):
+                    extra = set(value) - {
+                        "query", "operator", "fuzziness", "prefix_length",
+                        "max_expansions", "fuzzy_transpositions", "transpositions",
+                        "boost", "_name",
+                    }
+                    if extra:
+                        raise cls._unsupported(f"match_bool_prefix option(s) {sorted(extra)}")
+                    out["field"] = cls._field_spec(field, value.get("boost", 1))
+                    out["query"] = str(value.get("query", ""))
+                    cls._parse_bool_prefix_options(value, out)
+                else:
+                    out["field"] = "" if cls._is_all_fields(field) else field
+                    out["query"] = str(value)
+                    out["operator"] = "or"
+                return "match_bool_prefix", out
+            return None
         if kind == "match_phrase":
             for field, value in (spec or {}).items():
                 if isinstance(value, dict):
@@ -1036,6 +1126,28 @@ class KoshaClient:
                         "slop": int(value.get("slop", 0) or 0),
                     }
                 return "phrase", {"field": field, "phrase": str(value), "slop": 0}
+            return None
+        if kind == "match_phrase_prefix":
+            for field, value in (spec or {}).items():
+                if isinstance(value, dict):
+                    extra = set(value) - {"query", "slop", "max_expansions", "boost", "_name"}
+                    if extra:
+                        raise cls._unsupported(f"match_phrase_prefix option(s) {sorted(extra)}")
+                    out = {
+                        "field": field,
+                        "phrase": str(value.get("query", "")),
+                        "slop": int(value.get("slop", 0) or 0),
+                        "last_as_prefix": True,
+                    }
+                    if value.get("max_expansions") is not None:
+                        out["max_expansions"] = cls._parse_max_expansions(value["max_expansions"])
+                    return "phrase", out
+                return "phrase", {
+                    "field": field,
+                    "phrase": str(value),
+                    "slop": 0,
+                    "last_as_prefix": True,
+                }
             return None
         if kind == "wildcard":
             for field, value in (spec or {}).items():
@@ -1109,6 +1221,7 @@ class KoshaClient:
             "required_text": [],   # [(text, operator, fields)] every one must match
             "any_text": [],        # [(text, operator, fields)] at least one must match
             "phrase": None,
+            "match_bool_prefix": None,
             "wildcard": None,
             "knn": None,
             "fuzzy": None,         # ({FuzzyQuery}, operator)
@@ -1200,6 +1313,8 @@ class KoshaClient:
                 for name in dict.fromkeys(names)
             ]
         elif what == "phrase":
+            if payload.get("last_as_prefix"):
+                raise cls._unsupported("a match_phrase_prefix clause inside a boolean text query")
             names = payload.get("fields") or [payload["field"]]
             clauses = []
             for name in names:
@@ -1207,6 +1322,26 @@ class KoshaClient:
                 if payload.get("slop"):
                     body["slop"] = int(payload["slop"])
                 clauses.append({"contains_token_sequence": body})
+        elif what == "match_bool_prefix":
+            if "fuzziness" in payload:
+                raise cls._unsupported("a fuzzy match_bool_prefix clause inside a boolean text query")
+            mode = "all" if payload.get("operator") == "and" else "any"
+            raw_fields = payload.get("fields") or [payload.get("field", "")]
+            names = [
+                "_all" if cls._is_all_fields(f) else f.split("^", 1)[0]
+                for f in raw_fields
+            ]
+            clauses = [
+                {
+                    "contains_tokens": {
+                        "field": name,
+                        "text": payload["query"],
+                        "mode": mode,
+                        "last_as_prefix": True,
+                    }
+                }
+                for name in dict.fromkeys(names)
+            ]
         else:
             raise cls._unsupported(f"a {what} clause inside a boolean text query")
         if len(clauses) == 1:
@@ -1263,6 +1398,15 @@ class KoshaClient:
                 for name in payload.get("fields") or [payload["field"]]:
                     if w > 0 and payload["phrase"].strip():
                         out.append({"bm25": {"field": name, "query": payload["phrase"]}, "weight": w})
+            elif what == "match_bool_prefix":
+                w = weight * cls._clause_boost(clause)
+                qtext = payload.get("query", "")
+                raw_fields = payload.get("fields") or [payload.get("field", "")]
+                for spec_ in raw_fields:
+                    name, _, boost = spec_.partition("^")
+                    fw = w * float(boost or 1)
+                    if fw > 0 and qtext.strip():
+                        out.append({"bm25": {"field": name or "_all", "query": qtext}, "weight": fw})
             return
         if kind != "bool":
             return
@@ -1327,6 +1471,12 @@ class KoshaClient:
                     # No terms: matches nothing (OpenSearch's default
                     # `zero_terms_query: none`), not everything.
                     plan["match_none"] = True
+            elif what == "match_bool_prefix":
+                if not payload.get("query", "").strip():
+                    if required:
+                        plan["match_none"] = True
+                else:
+                    cls._set_once(plan, "match_bool_prefix", payload)
             else:
                 cls._set_once(plan, what, payload)
             return
@@ -1406,9 +1556,41 @@ class KoshaClient:
                 plan["required_text"].append(distinct[0])
             else:
                 plan["any_text"].extend(distinct)
+        elif what == "match_bool_prefix":
+            same = {
+                (
+                    p.get("query"),
+                    p.get("operator"),
+                    p.get("fuzziness"),
+                    p.get("prefix_length"),
+                    p.get("max_expansions"),
+                    p.get("transpositions"),
+                )
+                for _, p in leaves
+            }
+            if len(same) > 1:
+                raise cls._unsupported("a should group of different match_bool_prefix clauses")
+            chosen = dict(leaves[0][1])
+            fields_list: list[str] = []
+            for _, p in leaves:
+                if p.get("fields"):
+                    fields_list.extend(p["fields"])
+                elif p.get("field"):
+                    fields_list.append(p["field"])
+            fields_list = list(dict.fromkeys(fields_list))
+            if len(fields_list) > 1:
+                chosen.pop("field", None)
+                chosen["fields"] = fields_list
+            cls._set_once(plan, "match_bool_prefix", chosen)
         else:
             same = {
-                (p.get("phrase", p.get("pattern")), p.get("slop", 0)) for _, p in leaves
+                (
+                    p.get("phrase", p.get("pattern")),
+                    p.get("slop", 0),
+                    bool(p.get("last_as_prefix", False)),
+                    p.get("max_expansions"),
+                )
+                for _, p in leaves
             }
             if len(same) > 1:
                 raise cls._unsupported(f"a should group of different {what} clauses")
@@ -1606,6 +1788,10 @@ class KoshaClient:
         text, operator, fields = cls._resolve_text(plan)
         if plan["phrase"] and text:
             raise cls._unsupported("a phrase and separate query text in one query")
+        if plan["match_bool_prefix"] and (
+            text or plan["phrase"] or plan["wildcard"] or plan["fuzzy"]
+        ):
+            raise cls._unsupported("match_bool_prefix combined with another lexical query")
 
         search_after = body.get("search_after")
         kosha: dict = {
@@ -1639,6 +1825,8 @@ class KoshaClient:
             kosha["knn"] = plan["knn"]
         if plan.get("fuzzy"):
             kosha["fuzzy"], kosha["operator"] = plan["fuzzy"]
+        if plan.get("match_bool_prefix"):
+            kosha["match_bool_prefix"] = plan["match_bool_prefix"]
         if plan.get("script_score"):
             # Every hit of the inner query is scored by similarity in
             # OpenSearch; Kosha returns the nearest ones, so ask for at
@@ -1648,7 +1836,13 @@ class KoshaClient:
             kosha["knn"]["num_candidates"] = max(kosha["knn"]["num_candidates"], depth)
         if plan.get("match_none"):
             kosha["filter"] = {"bool": {"must_not": [{"match_all": {}}]}}
-        if not any(kosha.get(k) for k in ("query_text", "filter", "match_phrase", "wildcard", "knn", "fuzzy")):
+        if not any(
+            kosha.get(k)
+            for k in (
+                "query_text", "filter", "match_phrase", "match_bool_prefix",
+                "wildcard", "knn", "fuzzy",
+            )
+        ):
             # `match_all` or no query: every document, as in OpenSearch. A
             # Kosha search with neither text nor a filter matches nothing.
             kosha["filter"] = {"match_all": {}}
@@ -3452,17 +3646,38 @@ class IndexOps:
         if unknown:
             raise KoshaClient._unsupported(f"analyzer {name!r} option(s) {sorted(unknown)}")
         tokenizer = custom.get("tokenizer", "standard")
+        trailing_edge_ngram: str | None = None
         spec = (analysis.get("tokenizer") or {}).get(tokenizer)
         if isinstance(spec, dict):
-            options = set(spec) - {"type"}
-            if spec.get("type") == "path_hierarchy" and spec.get("delimiter", "/") == "/":
-                options -= {"delimiter"}
-            if options:
-                raise KoshaClient._unsupported(
-                    f"tokenizer {tokenizer!r} option(s) {sorted(options)}"
-                )
-            tokenizer = spec.get("type")
-        if tokenizer not in cls._TOKENIZERS:
+            tok_type = spec.get("type")
+            if tok_type in ("edge_ngram", "edgeNGram"):
+                options = set(spec) - {"type", "min_gram", "max_gram", "token_chars"}
+                if options:
+                    raise KoshaClient._unsupported(
+                        f"tokenizer {tokenizer!r} option(s) {sorted(options)}"
+                    )
+                min_g = int(spec.get("min_gram", 1))
+                max_g = int(spec.get("max_gram", 2))
+                if min_g < 1 or max_g < min_g or max_g > 64:
+                    raise KoshaClient._unsupported(
+                        f"tokenizer {tokenizer!r} invalid min_gram={min_g} max_gram={max_g}"
+                    )
+                token_chars = spec.get("token_chars")
+                tokenizer = "standard@2" if token_chars else "keyword"
+                trailing_edge_ngram = f"edge_ngram:{min_g}:{max_g}"
+            else:
+                options = set(spec) - {"type"}
+                if tok_type == "path_hierarchy" and spec.get("delimiter", "/") == "/":
+                    options -= {"delimiter"}
+                if options:
+                    raise KoshaClient._unsupported(
+                        f"tokenizer {tokenizer!r} option(s) {sorted(options)}"
+                    )
+                tokenizer = tok_type
+        if tokenizer in ("edge_ngram", "edgeNGram"):
+            tokenizer = "keyword"
+            trailing_edge_ngram = "edge_ngram:1:2"
+        if tokenizer not in cls._TOKENIZERS and tokenizer != "standard@2":
             raise KoshaClient._unsupported(f"tokenizer {tokenizer!r}")
         chain, out = [tokenizer], {}
         filters = custom.get("filter", [])
@@ -3471,6 +3686,8 @@ class IndexOps:
             kind = spec.get("type") if isinstance(spec, dict) else f
             if kind == "lowercase":
                 chain.append("lowercase")
+            elif kind == "asciifolding":
+                chain.append("asciifolding")
             elif kind == "stop":
                 chain.append("stop")
                 words = spec.get("stopwords") if isinstance(spec, dict) else None
@@ -3482,8 +3699,28 @@ class IndexOps:
                 in cls._STEMMER_LANGUAGES
             ):
                 chain.append("stem")
+            elif kind in ("edge_ngram", "edgeNGram"):
+                if isinstance(spec, dict):
+                    extra = set(spec) - {"type", "min_gram", "max_gram", "preserve_original"}
+                    if extra:
+                        raise KoshaClient._unsupported(
+                            f"token filter {f!r} option(s) {sorted(extra)}"
+                        )
+                    min_g = int(spec.get("min_gram", 1))
+                    max_g = int(spec.get("max_gram", 2))
+                    po = bool(spec.get("preserve_original", False))
+                else:
+                    min_g, max_g, po = 1, 2, False
+                if min_g < 1 or max_g < min_g or max_g > 64:
+                    raise KoshaClient._unsupported(
+                        f"token filter {f!r} invalid min_gram={min_g} max_gram={max_g}"
+                    )
+                encoded = f"edge_ngram:{min_g}:{max_g}:preserve_original" if po else f"edge_ngram:{min_g}:{max_g}"
+                chain.append(encoded)
             else:
                 raise KoshaClient._unsupported(f"token filter {f!r}")
+        if trailing_edge_ngram is not None:
+            chain.append(trailing_edge_ngram)
         return {"analyzer": chain, **out}
 
     @classmethod
@@ -3575,7 +3812,8 @@ class IndexOps:
 
     _FIELD_NAME_KEYS = ("field", "fields", "default_field", "sort")
     _FIELD_KEYED_KINDS = (
-        "term", "terms", "range", "prefix", "wildcard", "fuzzy", "regexp", "match", "match_phrase",
+        "term", "terms", "range", "prefix", "wildcard", "fuzzy", "regexp",
+        "match", "match_phrase", "match_phrase_prefix", "match_bool_prefix",
     )
 
     @classmethod

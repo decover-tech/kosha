@@ -130,30 +130,62 @@ fn analyzer_chain(name: &str, analysis: &Value) -> Result<Map<String, Value>, Un
         .and_then(Value::as_str)
         .unwrap_or("standard")
         .to_string();
+    let mut trailing_edge_ngram: Option<String> = None;
     if let Some(spec) = analysis
         .get("tokenizer")
         .and_then(|t| t.get(&tokenizer))
         .and_then(Value::as_object)
     {
-        let path = spec.get("type") == Some(&json!("path_hierarchy"))
-            && spec.get("delimiter").is_none_or(|d| d == "/");
-        let mut options: Vec<&String> = spec
-            .keys()
-            .filter(|k| *k != "type" && !(path && *k == "delimiter"))
-            .collect();
-        if !options.is_empty() {
-            options.sort();
-            return Err(Unsupported::new(format!(
-                "tokenizer '{tokenizer}' option(s) {options:?}"
-            )));
+        let tok_type = spec.get("type").and_then(Value::as_str).unwrap_or("");
+        if matches!(tok_type, "edge_ngram" | "edgeNGram") {
+            let mut options: Vec<&String> = spec
+                .keys()
+                .filter(|k| !matches!(k.as_str(), "type" | "min_gram" | "max_gram" | "token_chars"))
+                .collect();
+            if !options.is_empty() {
+                options.sort();
+                return Err(Unsupported::new(format!(
+                    "tokenizer '{tokenizer}' option(s) {options:?}"
+                )));
+            }
+            let min_gram = parse_gram_bound(spec.get("min_gram"), 1, "min_gram", &tokenizer)?;
+            let max_gram = parse_gram_bound(spec.get("max_gram"), 2, "max_gram", &tokenizer)?;
+            if min_gram == 0 || max_gram < min_gram || max_gram > 64 {
+                return Err(Unsupported::new(format!(
+                    "tokenizer '{tokenizer}' invalid min_gram={min_gram} max_gram={max_gram}"
+                )));
+            }
+            let has_token_chars = spec
+                .get("token_chars")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty());
+            tokenizer = if has_token_chars {
+                "standard@2".into()
+            } else {
+                "keyword".into()
+            };
+            trailing_edge_ngram = Some(format!("edge_ngram:{min_gram}:{max_gram}"));
+        } else {
+            let path =
+                tok_type == "path_hierarchy" && spec.get("delimiter").is_none_or(|d| d == "/");
+            let mut options: Vec<&String> = spec
+                .keys()
+                .filter(|k| *k != "type" && !(path && *k == "delimiter"))
+                .collect();
+            if !options.is_empty() {
+                options.sort();
+                return Err(Unsupported::new(format!(
+                    "tokenizer '{tokenizer}' option(s) {options:?}"
+                )));
+            }
+            tokenizer = tok_type.to_string();
         }
-        tokenizer = spec
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
     }
-    if !TOKENIZERS.contains(&tokenizer.as_str()) {
+    if tokenizer == "edge_ngram" || tokenizer == "edgeNGram" {
+        tokenizer = "keyword".into();
+        trailing_edge_ngram = Some("edge_ngram:1:2".into());
+    }
+    if !TOKENIZERS.contains(&tokenizer.as_str()) && tokenizer != "standard@2" {
         return Err(Unsupported::new(format!("tokenizer '{tokenizer}'")));
     }
     let mut chain = vec![json!(tokenizer)];
@@ -180,6 +212,7 @@ fn analyzer_chain(name: &str, analysis: &Value) -> Result<Map<String, Value>, Un
             .to_lowercase();
         match kind.as_str() {
             "lowercase" => chain.push(json!("lowercase")),
+            "asciifolding" => chain.push(json!("asciifolding")),
             "stop" => {
                 chain.push(json!("stop"));
                 if let Some(setting) = spec.and_then(|s| s.get("stopwords")) {
@@ -192,11 +225,74 @@ fn analyzer_chain(name: &str, analysis: &Value) -> Result<Map<String, Value>, Un
             "stemmer" | "snowball" if STEMMER_LANGUAGES.contains(&language.as_str()) => {
                 chain.push(json!("stem"))
             }
+            "edge_ngram" | "edgeNGram" => {
+                let (min_gram, max_gram, preserve_original) =
+                    if let Some(s) = spec.and_then(Value::as_object) {
+                        let mut extra: Vec<&String> = s
+                            .keys()
+                            .filter(|k| {
+                                !matches!(
+                                    k.as_str(),
+                                    "type" | "min_gram" | "max_gram" | "preserve_original"
+                                )
+                            })
+                            .collect();
+                        if !extra.is_empty() {
+                            extra.sort();
+                            return Err(Unsupported::new(format!(
+                                "token filter '{f}' option(s) {extra:?}"
+                            )));
+                        }
+                        let min_g = parse_gram_bound(s.get("min_gram"), 1, "min_gram", &f)?;
+                        let max_g = parse_gram_bound(s.get("max_gram"), 2, "max_gram", &f)?;
+                        let po = s
+                            .get("preserve_original")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        (min_g, max_g, po)
+                    } else {
+                        (1, 2, false)
+                    };
+                if min_gram == 0 || max_gram < min_gram || max_gram > 64 {
+                    return Err(Unsupported::new(format!(
+                        "token filter '{f}' invalid min_gram={min_gram} max_gram={max_gram}"
+                    )));
+                }
+                let encoded = if preserve_original {
+                    format!("edge_ngram:{min_gram}:{max_gram}:preserve_original")
+                } else {
+                    format!("edge_ngram:{min_gram}:{max_gram}")
+                };
+                chain.push(json!(encoded));
+            }
             _ => return Err(Unsupported::new(format!("token filter '{f}'"))),
         }
     }
+    if let Some(ng) = trailing_edge_ngram {
+        chain.push(json!(ng));
+    }
     out.insert("analyzer".into(), Value::Array(chain));
     Ok(out)
+}
+
+fn parse_gram_bound(
+    val: Option<&Value>,
+    default: u32,
+    field: &str,
+    name: &str,
+) -> Result<u32, Unsupported> {
+    match val {
+        None => Ok(default),
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| Unsupported::new(format!("{field} in '{name}'"))),
+        Some(Value::String(s)) => s
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| Unsupported::new(format!("{field} in '{name}'"))),
+        Some(_) => Err(Unsupported::new(format!("{field} in '{name}'"))),
+    }
 }
 
 /// A `stopwords` setting as a word list; `None` for the English default.
@@ -1341,5 +1437,36 @@ mod tests {
         assert_eq!(none["fields"]["t"]["stopwords"], json!([]));
         let english = stop(json!("_english_")).unwrap().unwrap();
         assert!(english["fields"]["t"].get("stopwords").is_none());
+    }
+
+    #[test]
+    fn edge_ngram_filter_and_tokenizer_translate_in_mappings() {
+        let mappings = json!({"properties": {
+            "name": {"type": "text", "analyzer": "autocomplete", "search_analyzer": "standard"},
+            "tag": {"type": "text", "analyzer": "tok_ac"}
+        }});
+        let settings = json!({"analysis": {
+            "filter": {
+                "ac_filter": {"type": "edge_ngram", "min_gram": 2, "max_gram": 15}
+            },
+            "tokenizer": {
+                "ac_tok": {"type": "edge_ngram", "min_gram": 1, "max_gram": 12, "token_chars": ["letter", "digit"]}
+            },
+            "analyzer": {
+                "autocomplete": {"type": "custom", "tokenizer": "standard", "filter": ["lowercase", "asciifolding", "ac_filter"]},
+                "tok_ac": {"type": "custom", "tokenizer": "ac_tok", "filter": ["lowercase"]}
+            }
+        }});
+        let schema = schema_from_mappings(Some(&mappings), Some(&settings))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            schema["fields"]["name"]["analyzer"],
+            json!(["standard", "lowercase", "asciifolding", "edge_ngram:2:15"])
+        );
+        assert_eq!(
+            schema["fields"]["tag"]["analyzer"],
+            json!(["standard@2", "lowercase", "edge_ngram:1:12"])
+        );
     }
 }

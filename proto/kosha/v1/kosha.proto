@@ -17,7 +17,7 @@ option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_swagger) = {
     // The contract revision (ADR-350 §a): 1.MINOR.PATCH now that v1 is GA
     // (0.9.x and 0.10.x were pre-GA). Independent of the crate version; kept
     // equal to `api_error::API_VERSION` by a test.
-    version: "1.11.0"
+    version: "1.12.0"
     description:
       "The public Kosha HTTP/JSON API. The OpenAPI document is the wire contract; "
       "proto3 canonical JSON is not (see docs/api/versioning.md). Every request carries "
@@ -914,6 +914,95 @@ service KoshaService {
       extensions: {
         key: "x-stability-level"
         value: {string_value: "stable"}
+      }
+    };
+  }
+
+  // Top-N distinct field value completions for a prefix, ranked by an optional
+  // numeric weight field (#945).
+  rpc Complete(CompleteRequest) returns (CompleteResponse) {
+    option (google.api.http) = {
+      post: "/v1/namespaces/{namespace}/complete"
+      body: "*"
+    };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      responses: {
+        key: "429"
+        value: {
+          description: "overloaded and tenant rate limits; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "503"
+        value: {
+          description: "unavailable; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "408"
+        value: {
+          description: "request_timeout: the request body did not arrive in time; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "409"
+        value: {
+          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying; sent with write_conflict only."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "502"
+        value: {
+          description: "upstream_error: a provider the server called (embedding) failed; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      extensions: {
+        key: "x-kosha-error-codes"
+        value: {list_value: {values: [{string_value: "internal"}, {string_value: "invalid_argument"}, {string_value: "invalid_query"}, {string_value: "method_not_allowed"}, {string_value: "namespace_not_found"}, {string_value: "overloaded"}, {string_value: "payload_too_large"}, {string_value: "permission_denied"}, {string_value: "request_timeout"}, {string_value: "tenant_concurrency_exceeded"}, {string_value: "tenant_qps_exceeded"}, {string_value: "tenant_queue_full"}, {string_value: "unauthenticated"}, {string_value: "unavailable"}]}}
+      }
+      extensions: {
+        key: "x-stability-level"
+        value: {string_value: "beta"}
       }
     };
   }
@@ -3803,9 +3892,11 @@ message FieldSchema {
   // Whether the field value is stored and returned.
   bool stored = 3;
   // Analyzer, then token filters. Analyzers: "standard" (legacy tokenizer),
-  // "standard@2" (Unicode UAX #29), "keyword", "lowercase", "whitespace", "path_hierarchy".
-  // Filters: "lowercase", "stop", "stem" (English Snowball). Empty =
-  // "standard".
+  // "standard@2" (Unicode UAX #29), "keyword", "lowercase", "whitespace",
+  // "path_hierarchy", "cjk", or a language analyzer.
+  // Filters: "lowercase", "asciifolding", "stop", "stem", "stop_<lang>",
+  // "stem_<lang>", "max_token_length:N", "edge_ngram[:MIN:MAX[:preserve_original]]"
+  // (index-time only, #945). Empty = "standard".
   repeated string analyzer = 4;
   // Stopword list for this field's "stop" filter (built-in English list if
   // empty).
@@ -4495,6 +4586,10 @@ message SearchRequest {
   // `field` has the highest dot product with the query vector. Cannot be
   // combined with `knn` or `query_text`.
   optional SparseKnnQuery sparse_knn = 33;
+  // Scored search-as-you-type prefix query (#945): leading terms score with
+  // BM25 and the last term expands as a prefix (optionally fuzzy). Cannot be
+  // combined with query_text, fields, wildcard, match_phrase or fuzzy.
+  optional MatchBoolPrefixQuery match_bool_prefix = 34;
 }
 
 message Bm25Params {
@@ -4576,6 +4671,87 @@ message MatchPhraseQuery {
   uint32 slop = 3;
   // Several fields, any one of them (overrides field when non-empty).
   repeated string fields = 4;
+  // Expand the last analyzed token of `phrase` as a prefix (#945).
+  optional bool last_as_prefix = 5;
+  // Maximum dictionary terms the last phrase token expands to per segment
+  // when `last_as_prefix` is true (default 50, max 1024).
+  optional uint32 max_expansions = 6;
+}
+
+message MatchBoolPrefixQuery {
+  // "", "_all" or "*" = every Text field. Optional boost ("name^2").
+  string field = 1;
+  // Multiple Text fields with optional boosts (overrides `field` when non-empty).
+  repeated string fields = 2;
+  // Leading terms score with BM25; the last term expands as a prefix.
+  string query = 3 [(google.api.field_behavior) = REQUIRED];
+  // How leading terms and the prefix term combine: "and" or "or".
+  optional string operator = 4 [(grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+    enum: [
+      "and",
+      "or"
+    ]
+  }];
+  // Optional fuzziness on the last (prefix) token: 0, 1, 2, "auto", or "auto:low,high".
+  google.protobuf.Value fuzziness = 5;
+  // Leading exact characters required when `fuzziness` is set (default 0).
+  optional uint32 prefix_length = 6;
+  // Count adjacent swaps as one edit when `fuzziness` is set (default true).
+  optional bool transpositions = 7;
+  // Maximum dictionary terms the last token expands to per segment (default 50, max 1024).
+  optional uint32 max_expansions = 8;
+}
+
+message CompleteRequest {
+  string namespace = 1;
+  // Keyword or short Text field whose distinct values are completed.
+  string field = 2 [(google.api.field_behavior) = REQUIRED];
+  // Prefix to match against the field's values ("" matches all values).
+  string prefix = 3 [(google.api.field_behavior) = REQUIRED];
+  // Optional numeric (Integer/Float) field supplying each document's weight.
+  optional string weight_field = 4;
+  // How weights combine across documents with the same value: "max" (default) or "sum".
+  optional string weight_agg = 5 [(grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+    enum: [
+      "max",
+      "sum"
+    ]
+  }];
+  // Maximum distinct completions to return (default 10, max 100).
+  optional uint32 size = 6;
+  // Match `prefix` case-insensitively (default true).
+  optional bool case_insensitive = 7;
+  // Optional filter restricting which documents contribute completions.
+  google.protobuf.Struct filter = 8;
+  // Read-your-writes consistency: "strong" or "eventual".
+  optional string consistency = 9 [(grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+    enum: [
+      "strong",
+      "eventual"
+    ]
+  }];
+  // Query replicas only: accept a manifest at most this many seconds old.
+  optional double max_staleness_seconds = 10;
+}
+
+message CompletionItem {
+  string value = 1;
+  double weight = 2;
+  uint64 doc_count = 3 [(grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+    type: INTEGER
+    format: "int64"
+  }];
+}
+
+message CompleteResponse {
+  repeated CompletionItem completions = 1;
+  // True when at least one segment reached the per-segment distinct-value scan cap.
+  bool truncated = 2;
+  // Acknowledged-but-unindexed documents scanned under strong consistency.
+  uint64 exhaustive_search_count = 3 [(grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+    type: INTEGER
+    format: "int64"
+  }];
 }
 
 message SparseKnnQuery {
@@ -4664,6 +4840,10 @@ message SearchResponse {
   google.protobuf.Struct timings = 12;
   // `"explain": true` requests (#821).
   google.protobuf.Struct plan = 13;
+  // Prefix-expanding queries (`match_bool_prefix`, `match_phrase` with
+  // `last_as_prefix: true`, #945): true when at least one segment capped
+  // prefix term expansion at `max_expansions`.
+  optional bool prefix_expansions_truncated = 14;
 }
 
 message MultiSearchRequest {
