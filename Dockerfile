@@ -28,8 +28,13 @@ ARG KOSHA_RUSTFLAGS=""
 
 COPY --from=planner /app/recipe.json recipe.json
 RUN if [ -n "$KOSHA_RUSTFLAGS" ]; then export RUSTFLAGS="$KOSHA_RUSTFLAGS"; fi \
-    && cargo chef cook --release --locked --recipe-path recipe.json \
-    --package kosha-server --features migrate,onnx,cjk
+    && for attempt in 1 2 3; do \
+        cargo chef cook --release --locked --recipe-path recipe.json \
+            --package kosha-server --features migrate,onnx,cjk && break; \
+        [ "$attempt" -lt 3 ] || exit 1; \
+        echo "cargo chef cook failed (attempt $attempt); retrying in $((attempt * 10))s..." >&2; \
+        sleep $((attempt * 10)); \
+    done
 
 COPY . .
 RUN if [ -n "$KOSHA_RUSTFLAGS" ]; then export RUSTFLAGS="$KOSHA_RUSTFLAGS"; fi \
