@@ -315,6 +315,14 @@ type KoshaServicePutShardsBody struct {
 	Shards int64 `json:"shards"`
 }
 
+// KoshaServicePutSynonymSetBody defines model for KoshaServicePutSynonymSetBody.
+type KoshaServicePutSynonymSetBody struct {
+	// Rules Solr-format synonym rules: equivalent groups (`"a, b, c"`) or explicit
+	// one-way mappings (`"a, b => c"`), supporting multi-word phrases (up to 6
+	// tokens per phrase, up to 5,000 rules per set).
+	Rules []string `json:"rules"`
+}
+
 // KoshaServiceReadDocumentBody defines model for KoshaServiceReadDocumentBody.
 type KoshaServiceReadDocumentBody struct {
 	// Bytes 0-based, end-exclusive bytes of the UTF-8 value, widened to whole
@@ -662,6 +670,12 @@ type V1DeleteNamespaceResponse struct {
 	StorageReclaimed *bool `json:"storage_reclaimed,omitempty"`
 }
 
+// V1DeleteSynonymSetResponse defines model for v1DeleteSynonymSetResponse.
+type V1DeleteSynonymSetResponse struct {
+	Deleted *bool   `json:"deleted,omitempty"`
+	Name    *string `json:"name,omitempty"`
+}
+
 // V1DeletionRecord One hard delete of a namespace or a tenant, as the control store keeps it
 // (kosha.deletion_records). Holds identifiers and counters only.
 type V1DeletionRecord struct {
@@ -813,7 +827,8 @@ type V1FieldSchema struct {
 	// "path_hierarchy", "cjk", or a language analyzer.
 	// Filters: "lowercase", "asciifolding", "stop", "stem", "stop_<lang>",
 	// "stem_<lang>", "max_token_length:N", "edge_ngram[:MIN:MAX[:preserve_original]]"
-	// (index-time only, #945). Empty = "standard".
+	// (index-time only, #945), "synonym:<set>" (query-time only, #947).
+	// Empty = "standard".
 	Analyzer *[]string `json:"analyzer,omitempty"`
 
 	// Embedding Vector fields only (issue #209): the embedding model the server uses to
@@ -827,6 +842,13 @@ type V1FieldSchema struct {
 	// value is stored and returned but cannot be searched, filtered or
 	// sorted on. Omitted = true.
 	Indexed *bool `json:"indexed,omitempty"`
+
+	// SearchAnalyzer Optional query-time analyzer override (issue #947). Applies immediately
+	// without reindexing existing segments (commonly used with `"synonym:<set>"`).
+	SearchAnalyzer *[]string `json:"search_analyzer,omitempty"`
+
+	// SearchStopwords Stopword list for `search_analyzer`'s "stop" filter.
+	SearchStopwords *[]string `json:"search_stopwords,omitempty"`
 
 	// Stopwords Stopword list for this field's "stop" filter (built-in English list if
 	// empty).
@@ -941,6 +963,15 @@ type V1GetStatsResponse struct {
 	Version            *int64 `json:"version,omitempty"`
 }
 
+// V1GetSynonymSetResponse defines model for v1GetSynonymSetResponse.
+type V1GetSynonymSetResponse struct {
+	Name        *string   `json:"name,omitempty"`
+	Revision    *string   `json:"revision,omitempty"`
+	RuleCount   *int64    `json:"rule_count,omitempty"`
+	Rules       *[]string `json:"rules,omitempty"`
+	UpdatedAtMs *int64    `json:"updated_at_ms,omitempty"`
+}
+
 // V1GetUsageResponse defines model for v1GetUsageResponse.
 type V1GetUsageResponse struct {
 	From *int64 `json:"from,omitempty"`
@@ -1051,6 +1082,15 @@ type V1ListExportsResponse struct {
 // V1ListNamespacesResponse defines model for v1ListNamespacesResponse.
 type V1ListNamespacesResponse struct {
 	Namespaces *[]V1ListedNamespace `json:"namespaces,omitempty"`
+}
+
+// V1ListSynonymSetsResponse defines model for v1ListSynonymSetsResponse.
+type V1ListSynonymSetsResponse struct {
+	HasMore *bool `json:"has_more,omitempty"`
+
+	// NextAfter Cursor for the next page, omitted when `has_more` is false.
+	NextAfter *string                `json:"next_after,omitempty"`
+	Synonyms  *[]V1SynonymSetSummary `json:"synonyms,omitempty"`
 }
 
 // V1ListTenantApiKeysResponse defines model for v1ListTenantApiKeysResponse.
@@ -1185,6 +1225,13 @@ type V1NamespaceSchema struct {
 	// higher).
 	DefaultOperator *V1NamespaceSchemaDefaultOperator `json:"default_operator,omitempty"`
 
+	// DefaultSearchAnalyzer Query-time default analyzer override for Text fields not declaring a
+	// custom analyzer (issue #947). Applies immediately without reindexing.
+	DefaultSearchAnalyzer *[]string `json:"default_search_analyzer,omitempty"`
+
+	// DefaultSearchStopwords Stopword list for `default_search_analyzer`'s "stop" filter.
+	DefaultSearchStopwords *[]string `json:"default_search_stopwords,omitempty"`
+
 	// DefaultStopwords Stopword list for `default_analyzer`'s "stop" filter (built-in English
 	// list if empty).
 	DefaultStopwords *[]string                 `json:"default_stopwords,omitempty"`
@@ -1229,6 +1276,14 @@ type V1PutShardsResponse struct {
 	Changed   *bool   `json:"changed,omitempty"`
 	Namespace *string `json:"namespace,omitempty"`
 	Shards    *int64  `json:"shards,omitempty"`
+}
+
+// V1PutSynonymSetResponse defines model for v1PutSynonymSetResponse.
+type V1PutSynonymSetResponse struct {
+	Name        *string `json:"name,omitempty"`
+	Revision    *string `json:"revision,omitempty"`
+	RuleCount   *int64  `json:"rule_count,omitempty"`
+	UpdatedAtMs *int64  `json:"updated_at_ms,omitempty"`
 }
 
 // V1Rank defines model for v1Rank.
@@ -1562,6 +1617,14 @@ type V1SparseKnnQuery struct {
 	Values *[]float32 `json:"values,omitempty"`
 }
 
+// V1SynonymSetSummary defines model for v1SynonymSetSummary.
+type V1SynonymSetSummary struct {
+	Name        *string `json:"name,omitempty"`
+	Revision    *string `json:"revision,omitempty"`
+	RuleCount   *int64  `json:"rule_count,omitempty"`
+	UpdatedAtMs *int64  `json:"updated_at_ms,omitempty"`
+}
+
 // V1UpdateDocumentsResponse defines model for v1UpdateDocumentsResponse.
 type V1UpdateDocumentsResponse struct {
 	Created   *int64  `json:"created,omitempty"`
@@ -1695,6 +1758,19 @@ type KoshaServiceDownloadExportParams struct {
 	Part *int64 `form:"part,omitempty" json:"part,omitempty"`
 }
 
+// KoshaServiceListSynonymSetsParams defines parameters for KoshaServiceListSynonymSets.
+type KoshaServiceListSynonymSetsParams struct {
+	// Limit Page size (default 100, max 1000).
+	Limit *int64 `form:"limit,omitempty" json:"limit,omitempty"`
+
+	// After Cursor: list sets lexicographically after this set name (`next_after` of
+	// the previous page).
+	After *string `form:"after,omitempty" json:"after,omitempty"`
+
+	// Prefix Optional set-name prefix filter.
+	Prefix *string `form:"prefix,omitempty" json:"prefix,omitempty"`
+}
+
 // KoshaServiceGetUsageParams defines parameters for KoshaServiceGetUsage.
 type KoshaServiceGetUsageParams struct {
 	// From Window start, Unix seconds (default: 30 days before `to`).
@@ -1775,3 +1851,6 @@ type KoshaServicePutShardsJSONRequestBody = KoshaServicePutShardsBody
 
 // KoshaServiceUpdateDocumentsJSONRequestBody defines body for KoshaServiceUpdateDocuments for application/json ContentType.
 type KoshaServiceUpdateDocumentsJSONRequestBody = KoshaServiceUpdateDocumentsBody
+
+// KoshaServicePutSynonymSetJSONRequestBody defines body for KoshaServicePutSynonymSet for application/json ContentType.
+type KoshaServicePutSynonymSetJSONRequestBody = KoshaServicePutSynonymSetBody
