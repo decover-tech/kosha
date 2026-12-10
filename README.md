@@ -123,7 +123,7 @@ Which image name is the one CI publishes, and why an older `ravidecoverai/kosha`
 | Feature reference (query, indexing, analyzers, vectors) | [docs/reference/features.md](docs/reference/features.md) |
 | HTTP API, including delete | [docs/reference/http-api.md](docs/reference/http-api.md) |
 | Elasticsearch / OpenSearch compatibility | [docs/compat/opensearch.md](docs/compat/opensearch.md) |
-| Moving an index | [docs/migration/from-elasticsearch.md](docs/migration/from-elasticsearch.md) |
+| Migrating from Elasticsearch, OpenSearch, Turbopuffer, LanceDB, Qdrant, Pinecone, Weaviate, Meilisearch, Typesense or Parquet/JSONL | [docs/migration/README.md](docs/migration/README.md) |
 | Configuration | [docs/configuration.md](docs/configuration.md) |
 | Guarantees and limits | [docs/guarantees.md](docs/guarantees.md) |
 | Authorization, WAL, upgrade order | [docs/reference/auth.md](docs/reference/auth.md) |
