@@ -1,6 +1,7 @@
 //! Target Kosha sink trait and adaptive HTTP writer with retry/backoff and
 //! S3-WAL segment-sprawl guardrails (#785).
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -42,6 +43,22 @@ pub trait KoshaSink: Send + Sync {
 
     /// Read namespace stats (document count + segment count).
     fn namespace_stats(&self, namespace: &str) -> Result<NamespaceStats, MigrateError>;
+
+    /// Enumerate all document IDs currently present in `namespace` (used by
+    /// optional ID-diff delete reconciliation).
+    fn list_doc_ids(&self, _namespace: &str) -> Result<BTreeSet<String>, MigrateError> {
+        Err(MigrateError::Sink(
+            "this sink does not support listing document IDs for delete reconciliation".into(),
+        ))
+    }
+
+    /// Delete documents with the given IDs from `namespace`. Returns the number
+    /// of deleted documents reported by Kosha.
+    fn delete_doc_ids(&self, _namespace: &str, _ids: &[String]) -> Result<u64, MigrateError> {
+        Err(MigrateError::Sink(
+            "this sink does not support deleting document IDs for delete reconciliation".into(),
+        ))
+    }
 }
 
 /// Configuration for `HttpKoshaSink`.
@@ -251,6 +268,76 @@ impl KoshaSink for HttpKoshaSink {
             document_count: doc_count,
             segment_count,
         })
+    }
+
+    fn list_doc_ids(&self, namespace: &str) -> Result<BTreeSet<String>, MigrateError> {
+        let path = format!("/v1/namespaces/{}/search", encode_ns(namespace));
+        let page_size = 1000usize;
+        let mut ids = BTreeSet::new();
+        let mut search_after: Option<Vec<String>> = None;
+
+        loop {
+            let mut body = json!({
+                "namespace": namespace,
+                "query_text": "",
+                "filter": { "match_all": {} },
+                "max_results": page_size,
+                "sort": [{ "_id": { "order": "asc" } }],
+                "include_fields": [],
+            });
+            if let Some(sa) = &search_after {
+                body["search_after"] = json!(sa);
+            }
+            let (val, _) = self.send_with_retry(Method::POST, &path, Some(&body), false)?;
+            let Some(results) = val.get("results").and_then(Value::as_array) else {
+                break;
+            };
+            if results.is_empty() {
+                break;
+            }
+            let mut last_id: Option<String> = None;
+            for hit in results {
+                let id_str = hit.get("doc_id").and_then(|v| {
+                    v.as_str().map(str::to_string).or_else(|| {
+                        v.as_array()
+                            .and_then(|a| a.first()?.as_str())
+                            .map(str::to_string)
+                    })
+                });
+                if let Some(id) = id_str {
+                    last_id = Some(id.clone());
+                    ids.insert(id);
+                }
+            }
+            if results.len() < page_size {
+                break;
+            }
+            match last_id {
+                Some(id) => search_after = Some(vec![id]),
+                None => break,
+            }
+        }
+        Ok(ids)
+    }
+
+    fn delete_doc_ids(&self, namespace: &str, ids: &[String]) -> Result<u64, MigrateError> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let path = format!("/v1/namespaces/{}/delete", encode_ns(namespace));
+        let mut total_deleted = 0u64;
+        for chunk in ids.chunks(500) {
+            let body = json!({
+                "filter": { "ids": { "values": chunk } }
+            });
+            let (val, _) = self.send_with_retry(Method::POST, &path, Some(&body), false)?;
+            let deleted = val
+                .get("deleted")
+                .and_then(Value::as_u64)
+                .unwrap_or(chunk.len() as u64);
+            total_deleted += deleted;
+        }
+        Ok(total_deleted)
     }
 }
 

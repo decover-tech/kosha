@@ -4,6 +4,7 @@ pub mod checkpoint;
 pub mod connector;
 pub mod dlq;
 pub mod engine;
+pub mod query_analyzer;
 pub mod schema;
 pub mod sources;
 pub mod writer;
@@ -15,13 +16,19 @@ pub use connector::{
 };
 pub use dlq::{DlqRecord, DlqWriter};
 pub use engine::{MigrationConfig, MigrationEngine, MigrationReport};
+pub use query_analyzer::{
+    analyze_query_log_file, analyze_query_log_reader, canonical_query_shape, evaluate_search_body,
+    format_human_report as format_query_analysis_report, CompatMatrixNotes, CompatibilityFinding,
+    QueryAnalysisReport, QueryCompatibility, QueryShapeSummary,
+};
 pub use schema::{
     arrow_type_to_kosha, field_schema_for, field_type_to_proto_str, infer_from_arrow_schema,
     infer_json_value_type, json_value_to_fields, looks_like_iso8601, parse_schema_field_type,
     FieldMappingConfig, DEFAULT_MIN_VECTOR_DIM,
 };
 pub use sources::{
-    build_file_connector, ArrowIpcConnector, CsvConnector, FileSourceKind, JsonlConnector,
-    ParquetConnector,
+    build_file_connector, sign_aws_sigv4, ArrowIpcConnector, CsvConnector, DeleteReconcileReport,
+    ElasticsearchConnector, EsAuth, EsConnectorConfig, EsFlavor, EsObjectMode, EsReadMode,
+    FileSourceKind, JsonlConnector, ParquetConnector,
 };
 pub use writer::{HttpKoshaSink, HttpSinkConfig, KoshaSink, NamespaceStats};
