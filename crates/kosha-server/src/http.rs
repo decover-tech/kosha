@@ -69,9 +69,34 @@ pub(crate) const INTERNAL_CLIENT_POOL_IDLE: Duration = Duration::from_secs(10);
 
 // ─── Request / response ─────────────────────────────────────────────────────
 
-/// The pseudo-header carrying the TCP peer's IP address to the handler.
-/// Set by the server on every request; a client cannot supply it.
+/// The pseudo-header carrying the TCP peer's IP address (or the PROXY protocol
+/// v2 source IP when present) to the handler. Set by the server on every
+/// request; a client cannot supply it.
 pub(crate) const PEER_IP_HEADER: &str = "x-kosha-peer-ip";
+
+/// The pseudo-header carrying the raw TCP socket peer IP address (the NLB ENI
+/// address when PROXY protocol v2 is in use). Set by the server; a client
+/// cannot supply it.
+pub(crate) const PROXY_PEER_IP_HEADER: &str = "x-kosha-proxy-peer-ip";
+
+/// The pseudo-header carrying the AWS VPC endpoint ID extracted from a PROXY
+/// protocol v2 AWS TLV (`0xEA` / subtype `0x01`), when present (#807).
+/// Always stripped/overwritten by the server so external clients cannot spoof it.
+pub(crate) const VPCE_ID_HEADER: &str = "x-kosha-vpce-id";
+
+/// Set to `"1"` when the connection arrived over a verified PROXY protocol v2
+/// proxied connection (#807). Always stripped/overwritten by the server.
+pub(crate) const PRIVATE_INGRESS_HEADER: &str = "x-kosha-private-ingress";
+
+/// Set to `"1"` when the connection presented a verified internal TLS client
+/// certificate (`KOSHA_TLS_CLIENT_CA_PATH`). Always stripped/overwritten by
+/// the server.
+pub(crate) const INTERNAL_CLIENT_CERT_HEADER: &str = "x-kosha-internal-client-cert";
+
+/// Forwarded PrivateLink metadata sent by a query pod to an internal ingest or
+/// pinned-pool pod. Ignored on public-facing query pods.
+pub(crate) const FORWARDED_VPCE_ID_HEADER: &str = "x-kosha-forwarded-vpce-id";
+pub(crate) const FORWARDED_PRIVATE_INGRESS_HEADER: &str = "x-kosha-forwarded-private-ingress";
 
 /// One parsed request, handed to the synchronous [`Handler`].
 #[derive(Debug, Clone)]
@@ -404,6 +429,14 @@ pub(crate) struct Config {
     /// (`KOSHA_TLS_CLIENT_CA_PATH`). Requires `tls`. Set, `/internal/*`
     /// needs a verified client certificate.
     pub client_ca: Option<PathBuf>,
+    /// PROXY protocol v2 requirement on the main HTTP listener
+    /// (`KOSHA_PROXY_PROTOCOL`: `off` | `v2` | `required`).
+    pub proxy_protocol: crate::proxy_protocol::ProxyProtocolMode,
+    /// Optional dedicated PrivateLink listen address (`KOSHA_PRIVATE_LISTEN_ADDR`,
+    /// e.g. `0.0.0.0:8443`). Connections accepted on this listener ALWAYS
+    /// require a valid PROXY protocol v2 header, leaving the main `:8080`
+    /// listener free for kubelet probes, metrics, and public ingress.
+    pub private_listen_addr: Option<String>,
     /// Async worker threads; they only do socket I/O.
     pub worker_threads: usize,
 }
@@ -426,6 +459,8 @@ impl Config {
             max_body_bytes,
             tls: None,
             client_ca: None,
+            proxy_protocol: crate::proxy_protocol::ProxyProtocolMode::Off,
+            private_listen_addr: None,
             worker_threads: cpus.clamp(2, 4),
         }
     }
@@ -471,6 +506,17 @@ impl Config {
             );
             std::process::exit(1);
         }
+        config.proxy_protocol = crate::proxy_protocol::ProxyProtocolMode::parse(
+            std::env::var("KOSHA_PROXY_PROTOCOL").ok().as_deref(),
+        )
+        .unwrap_or_else(|e| {
+            eprintln!("FATAL: {e}");
+            std::process::exit(2);
+        });
+        config.private_listen_addr = std::env::var("KOSHA_PRIVATE_LISTEN_ADDR")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
         config
     }
 }
@@ -553,10 +599,37 @@ struct Shared {
     client_auth: bool,
 }
 
+/// Connection-scoped metadata derived from the TCP socket, PROXY protocol v2
+/// header, and TLS client certificate.
+#[derive(Debug, Clone)]
+struct ConnectionMeta {
+    /// Effective client IP (PROXY v2 source IP when present, else TCP peer).
+    peer: std::net::IpAddr,
+    /// Raw TCP socket peer IP (the NLB/proxy IP when PROXY v2 is used).
+    tcp_peer: std::net::IpAddr,
+    client_cert: bool,
+    via_proxy_v2: bool,
+    vpce_id: Option<String>,
+}
+
 /// Serve `listener` until `shutdown` resolves, then drain. Blocks the
 /// calling thread; builds and owns its runtime.
+#[cfg(test)]
 pub(crate) fn run(
     listener: std::net::TcpListener,
+    config: Config,
+    handler: Handler,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> io::Result<()> {
+    run_with_private_listener(listener, None, config, handler, shutdown)
+}
+
+/// Serve `listener` (using `config.proxy_protocol`) and an optional dedicated
+/// PrivateLink `private_listener` (which always enforces PROXY protocol v2)
+/// until `shutdown` resolves, then drain both.
+pub(crate) fn run_with_private_listener(
+    listener: std::net::TcpListener,
+    private_listener: Option<std::net::TcpListener>,
     config: Config,
     handler: Handler,
     shutdown: impl Future<Output = ()> + Send + 'static,
@@ -581,20 +654,37 @@ pub(crate) fn run(
         tls,
         client_auth,
     });
-    let result = runtime.block_on(accept_loop(listener, shared, shutdown));
+    let result = runtime.block_on(accept_loop(listener, private_listener, shared, shutdown));
     // Handlers still running past the grace period are abandoned, not
     // waited for: the process is on its way out.
     runtime.shutdown_background();
     result
 }
 
+async fn accept_one(
+    listener: Option<&tokio::net::TcpListener>,
+) -> io::Result<(tokio::net::TcpStream, std::net::SocketAddr)> {
+    match listener {
+        Some(l) => l.accept().await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn accept_loop(
     listener: std::net::TcpListener,
+    private_listener: Option<std::net::TcpListener>,
     shared: Arc<Shared>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> io::Result<()> {
     listener.set_nonblocking(true)?;
     let listener = tokio::net::TcpListener::from_std(listener)?;
+    let private_listener = match private_listener {
+        Some(l) => {
+            l.set_nonblocking(true)?;
+            Some(tokio::net::TcpListener::from_std(l)?)
+        }
+        None => None,
+    };
     let max_connections = shared
         .config
         .max_connections
@@ -604,39 +694,49 @@ async fn accept_loop(
     let (stop_tx, stop_rx) = watch::channel(false);
     tokio::pin!(shutdown);
 
+    let main_proxy_mode = shared.config.proxy_protocol;
     loop {
-        tokio::select! {
+        let accepted = tokio::select! {
             () = &mut shutdown => break,
-            accepted = listener.accept() => match accepted {
-                Ok((tcp, peer)) => {
-                    tcp.set_nodelay(true).ok();
-                    let shared = Arc::clone(&shared);
-                    match Arc::clone(&connections).try_acquire_owned() {
-                        Ok(permit) => {
-                            let stop = stop_rx.clone();
-                            tokio::spawn(async move {
-                                accept_connection(tcp, peer.ip(), shared, Some(stop)).await;
-                                drop(permit);
-                            });
-                        }
-                        // Over the connection cap: one 503, then close.
-                        // A task, not a thread, and short-lived.
-                        Err(_) => {
-                            tokio::spawn(accept_connection(tcp, peer.ip(), shared, None));
-                        }
+            res = listener.accept() => res.map(|(tcp, peer)| (tcp, peer, main_proxy_mode)),
+            res = accept_one(private_listener.as_ref()) => {
+                res.map(|(tcp, peer)| (
+                    tcp,
+                    peer,
+                    crate::proxy_protocol::ProxyProtocolMode::Required,
+                ))
+            }
+        };
+        match accepted {
+            Ok((tcp, peer, proxy_mode)) => {
+                tcp.set_nodelay(true).ok();
+                let shared = Arc::clone(&shared);
+                match Arc::clone(&connections).try_acquire_owned() {
+                    Ok(permit) => {
+                        let stop = stop_rx.clone();
+                        tokio::spawn(async move {
+                            accept_connection(tcp, peer.ip(), proxy_mode, shared, Some(stop)).await;
+                            drop(permit);
+                        });
+                    }
+                    // Over the connection cap: one 503, then close.
+                    // A task, not a thread, and short-lived.
+                    Err(_) => {
+                        tokio::spawn(accept_connection(tcp, peer.ip(), proxy_mode, shared, None));
                     }
                 }
-                Err(e) => {
-                    // Typically EMFILE under a connection flood; back off
-                    // instead of spinning on the error.
-                    eprintln!("accept error: {e}");
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            },
+            }
+            Err(e) => {
+                // Typically EMFILE under a connection flood; back off
+                // instead of spinning on the error.
+                eprintln!("accept error: {e}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
         }
     }
 
     drop(listener);
+    drop(private_listener);
     let grace = shared.config.shutdown_grace;
     println!(
         "http: shutting down; draining connections for up to {}s",
@@ -654,14 +754,42 @@ async fn accept_loop(
     Ok(())
 }
 
-/// TLS handshake (if configured), then serve the connection. `stop` is
-/// `None` for an over-capacity connection, which only gets a 503.
+/// Optional PROXY protocol v2 preamble, optional TLS handshake, then serve the
+/// connection. `stop` is `None` for an over-capacity connection, which only
+/// gets a 503.
 async fn accept_connection(
-    tcp: tokio::net::TcpStream,
-    peer: std::net::IpAddr,
+    mut tcp: tokio::net::TcpStream,
+    socket_peer: std::net::IpAddr,
+    proxy_mode: crate::proxy_protocol::ProxyProtocolMode,
     shared: Arc<Shared>,
     stop: Option<watch::Receiver<bool>>,
 ) {
+    let (peer, via_proxy_v2, vpce_id) = match proxy_mode {
+        crate::proxy_protocol::ProxyProtocolMode::Off => (socket_peer, false, None),
+        crate::proxy_protocol::ProxyProtocolMode::Required => {
+            let parsed = tokio::time::timeout(
+                shared.config.header_timeout,
+                crate::proxy_protocol::read_v2_header(&mut tcp),
+            )
+            .await;
+            match parsed {
+                Ok(Ok(hdr)) => {
+                    let is_proxied = hdr.command == crate::proxy_protocol::ProxyCommand::Proxy;
+                    let effective_peer = if is_proxied {
+                        hdr.src_ip.unwrap_or(socket_peer)
+                    } else {
+                        socket_peer
+                    };
+                    let vpce = if is_proxied { hdr.vpce_id } else { None };
+                    (effective_peer, is_proxied, vpce)
+                }
+                // Missing, truncated, malformed, or timed-out PROXY v2 header:
+                // drop the connection immediately before TLS/HTTP.
+                Ok(Err(_)) | Err(_) => return,
+            }
+        }
+    };
+
     match shared.tls.clone() {
         Some(acceptor) => {
             // A failed or stalled handshake just drops the socket.
@@ -675,10 +803,26 @@ async fn accept_connection(
                     .1
                     .peer_certificates()
                     .is_some_and(|certs| !certs.is_empty());
-                serve_connection(tls, shared, stop, client_cert, peer).await;
+                let meta = ConnectionMeta {
+                    peer,
+                    tcp_peer: socket_peer,
+                    client_cert,
+                    via_proxy_v2,
+                    vpce_id,
+                };
+                serve_connection(tls, shared, stop, meta).await;
             }
         }
-        None => serve_connection(tcp, shared, stop, false, peer).await,
+        None => {
+            let meta = ConnectionMeta {
+                peer,
+                tcp_peer: socket_peer,
+                client_cert: false,
+                via_proxy_v2,
+                vpce_id,
+            };
+            serve_connection(tcp, shared, stop, meta).await;
+        }
     }
 }
 
@@ -686,16 +830,18 @@ async fn serve_connection<I>(
     io: I,
     shared: Arc<Shared>,
     stop: Option<watch::Receiver<bool>>,
-    client_cert: bool,
-    peer: std::net::IpAddr,
+    meta: ConnectionMeta,
 ) where
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let over_capacity = stop.is_none();
+    let meta = Arc::new(meta);
     let service = {
         let shared = Arc::clone(&shared);
+        let meta = Arc::clone(&meta);
         service_fn(move |request| {
             let shared = Arc::clone(&shared);
+            let meta = Arc::clone(&meta);
             async move {
                 let response = if over_capacity {
                     busy(
@@ -705,7 +851,7 @@ async fn serve_connection<I>(
                     )
                     .with_header("connection", "close")
                 } else {
-                    handle_request(request, &shared, client_cert, peer).await
+                    handle_request(request, &shared, &meta).await
                 };
                 Ok::<_, Infallible>(response.into_hyper())
             }
@@ -768,11 +914,10 @@ fn request_id_of<B>(request: &hyper::Request<B>) -> String {
 async fn handle_request(
     request: hyper::Request<Incoming>,
     shared: &Shared,
-    client_cert: bool,
-    peer: std::net::IpAddr,
+    meta: &ConnectionMeta,
 ) -> Response {
     let request_id = request_id_of(&request);
-    let response = answer(request, shared, client_cert, peer, &request_id).await;
+    let response = answer(request, shared, meta, &request_id).await;
     stamp_api_headers(response, &request_id)
 }
 
@@ -789,8 +934,7 @@ fn stamp_api_headers(mut response: Response, request_id: &str) -> Response {
 async fn answer(
     request: hyper::Request<Incoming>,
     shared: &Shared,
-    client_cert: bool,
-    peer: std::net::IpAddr,
+    meta: &ConnectionMeta,
     request_id: &str,
 ) -> Response {
     let config = &shared.config;
@@ -803,7 +947,7 @@ async fn answer(
             .with_header("x-request-id", request_id)
             .with_header("kosha-api-version", crate::api_error::API_VERSION);
     }
-    if shared.client_auth && !client_cert && path.starts_with("/internal/") {
+    if shared.client_auth && !meta.client_cert && path.starts_with("/internal/") {
         return Response::error_code_with_id(
             ErrorCode::PermissionDenied,
             "/internal/* requires a client certificate (KOSHA_TLS_CLIENT_CA_PATH)",
@@ -917,10 +1061,24 @@ async fn answer(
             String::from_utf8_lossy(value.as_bytes()).trim().to_string(),
         );
     }
-    // The connection's peer address, for the console's per-IP attempt
-    // limits (#345). Always the server's own value: one a client sent
-    // under this name is replaced.
-    headers.insert(PEER_IP_HEADER.to_string(), peer.to_string());
+    // Strip server-owned pseudo-headers so an external client can never spoof
+    // peer IP, PrivateLink VPCE ID, or internal TLS client cert state.
+    headers.remove(PEER_IP_HEADER);
+    headers.remove(PROXY_PEER_IP_HEADER);
+    headers.remove(VPCE_ID_HEADER);
+    headers.remove(PRIVATE_INGRESS_HEADER);
+    headers.remove(INTERNAL_CLIENT_CERT_HEADER);
+    headers.insert(PEER_IP_HEADER.to_string(), meta.peer.to_string());
+    headers.insert(PROXY_PEER_IP_HEADER.to_string(), meta.tcp_peer.to_string());
+    if meta.via_proxy_v2 {
+        headers.insert(PRIVATE_INGRESS_HEADER.to_string(), "1".to_string());
+    }
+    if let Some(vpce) = &meta.vpce_id {
+        headers.insert(VPCE_ID_HEADER.to_string(), vpce.clone());
+    }
+    if meta.client_cert {
+        headers.insert(INTERNAL_CLIENT_CERT_HEADER.to_string(), "1".to_string());
+    }
     // The handler (`dispatch`) takes its id from this header, so a request
     // that came without one keeps the id chosen here.
     headers.insert("x-request-id".to_string(), request_id.to_string());

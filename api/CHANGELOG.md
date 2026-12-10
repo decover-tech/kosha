@@ -7,6 +7,23 @@ independent of the server's crate version; see `docs/api/versioning.md`.
 
 Sections: Added, Changed, Deprecated, Removed.
 
+## [1.15.0]
+
+### Added
+
+- `PATCH /v1/namespaces/{namespace}/metadata` (#808): pins or unpins a
+  namespace to `replicas` dedicated warm query replicas (alongside the existing
+  `POST` alias), enforces per-plan `max_pinned_replicas`, and rejects pod disk
+  over-commit with `409 conflict`.
+- `NamespacePinning` status fields on `GET`/`POST`/`PATCH
+  /v1/namespaces/{namespace}/metadata` and `GET /v1/namespaces/{namespace}/stats`
+  (#808): `status` (`ready` | `warming` | `degraded` | `unconfigured`),
+  `ready_replicas`, `utilization` (queries/s per replica), and per-replica
+  `replica_states`.
+- Error code `private_network_required` (HTTP `403`, #807) for private-only
+  organization network policies enforced via AWS PrivateLink PROXY protocol v2
+  VPCE ID TLVs (`GET`/`POST /v1/admin/orgs/{org}/network-policy`).
+
 ## [1.14.0]
 
 ### Added

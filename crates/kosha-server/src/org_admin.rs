@@ -239,6 +239,62 @@ fn role_field(body: &Value) -> Result<Role, OrgError> {
     })
 }
 
+fn parse_network_policy(body: &Value) -> Result<orgs::OrgNetworkPolicy, OrgError> {
+    // Accept either `{"network_policy": {"private_only": ..., "allowed_vpce_ids": [...]}}`
+    // or the flat object `{"private_only": ..., "allowed_vpce_ids": [...]}`.
+    let inner = match body.get("network_policy") {
+        Some(v) if v.is_object() => v,
+        Some(_) => {
+            return Err(OrgError::Invalid(
+                "'network_policy' must be a JSON object".into(),
+            ))
+        }
+        None => body,
+    };
+    let Some(obj) = inner.as_object() else {
+        return Err(OrgError::Invalid(
+            "network policy must be a JSON object".into(),
+        ));
+    };
+    if let Some(unknown) = obj
+        .keys()
+        .find(|k| !matches!(k.as_str(), "private_only" | "allowed_vpce_ids"))
+    {
+        return Err(OrgError::Invalid(format!(
+            "unknown field {unknown:?}; expected 'private_only' and/or 'allowed_vpce_ids'"
+        )));
+    }
+    let private_only = match obj.get("private_only") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(OrgError::Invalid("'private_only' must be a boolean".into())),
+    };
+    let allowed_vpce_ids = match obj.get("allowed_vpce_ids") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(s) = item.as_str() else {
+                    return Err(OrgError::Invalid(
+                        "'allowed_vpce_ids' must be an array of strings".into(),
+                    ));
+                };
+                out.push(s.to_string());
+            }
+            out
+        }
+        Some(_) => {
+            return Err(OrgError::Invalid(
+                "'allowed_vpce_ids' must be an array of strings".into(),
+            ))
+        }
+    };
+    Ok(orgs::OrgNetworkPolicy {
+        private_only,
+        allowed_vpce_ids,
+    })
+}
+
 fn query_number<T: std::str::FromStr>(query: &str, name: &str) -> Result<Option<T>, OrgError> {
     for pair in query.split('&') {
         if let Some((key, value)) = pair.split_once('=') {
@@ -414,6 +470,21 @@ fn dispatch(
                         created_at: crate::auth::unix_now(),
                     });
                     json!(key)
+                },
+            )
+        }
+        ("GET", ["orgs", org, "network-policy"]) => respond(
+            orgs::get_network_policy(store, actor, org),
+            |policy| json!({ "org_id": org, "network_policy": policy }),
+        ),
+        ("POST", ["orgs", org, "network-policy"]) => {
+            let body = parse_body(body)?;
+            let policy = parse_network_policy(&body)?;
+            respond(
+                orgs::set_network_policy(store, actor, org, &policy),
+                |saved| {
+                    crate::private_network::forget_org(org);
+                    json!({ "org_id": org, "network_policy": saved })
                 },
             )
         }

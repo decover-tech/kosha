@@ -71,6 +71,35 @@ pub struct IngestMember {
     pub wal_writer_id: Option<String>,
 }
 
+/// One live pinned query pod registered in `kosha.pinned_members` (#808).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedMember {
+    pub member_id: String,
+    pub address: String,
+    /// Usable disk cache capacity in bytes (`0` means unconstrained).
+    #[serde(default)]
+    pub capacity_bytes: u64,
+    /// Advisory pinned bytes currently held locally on this pod.
+    #[serde(default)]
+    pub used_bytes: u64,
+}
+
+/// Per-replica readiness and utilization state of a pinned namespace on one
+/// pinned query pod (`kosha.pinned_replica_state`, #808).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PinnedReplicaState {
+    pub namespace: String,
+    pub member_id: String,
+    pub ready: bool,
+    pub manifest_version: u64,
+    /// Observed queries per second handled by this replica for `namespace`.
+    #[serde(default)]
+    pub qps: f64,
+    /// Unix epoch milliseconds when this row was last updated.
+    #[serde(default)]
+    pub updated_at_ms: u64,
+}
+
 /// One namespace entry in an atomic multi-row manifest CAS batch
 /// ([`ControlStore::compare_and_swap_manifests_batch`], sharding v2 P3-3).
 #[derive(Debug, Clone)]
@@ -243,6 +272,59 @@ pub trait ControlStore: Send + Sync {
     fn remove_ingest_member(&mut self, member_id: &str) -> Result<(), KoshaError> {
         let _ = member_id;
         Ok(())
+    }
+
+    // ── Pinned query pool membership and readiness (#808) ─────────────────
+
+    /// Record or refresh a pinned query pod's membership heartbeat
+    /// (`kosha.pinned_members`, #808).
+    fn heartbeat_pinned_member(
+        &mut self,
+        member: &PinnedMember,
+        ttl: std::time::Duration,
+    ) -> Result<(), KoshaError> {
+        let _ = (member, ttl);
+        Ok(())
+    }
+
+    /// All pinned query pods with unexpired heartbeats, ordered by `member_id`.
+    fn list_live_pinned_members(&self) -> Result<Vec<PinnedMember>, KoshaError> {
+        Ok(Vec::new())
+    }
+
+    /// Remove a pinned query pod (and its replica states) on graceful shutdown.
+    fn remove_pinned_member(&mut self, member_id: &str) -> Result<(), KoshaError> {
+        let _ = member_id;
+        Ok(())
+    }
+
+    /// Record a pinned replica's readiness and QPS for `state.namespace`.
+    fn upsert_pinned_replica_state(
+        &mut self,
+        state: &PinnedReplicaState,
+    ) -> Result<(), KoshaError> {
+        let _ = state;
+        Ok(())
+    }
+
+    /// Remove a pinned replica's readiness state for `namespace` (on unpin or
+    /// rendezvous reassignment).
+    fn remove_pinned_replica_state(
+        &mut self,
+        namespace: &str,
+        member_id: &str,
+    ) -> Result<(), KoshaError> {
+        let _ = (namespace, member_id);
+        Ok(())
+    }
+
+    /// Per-replica readiness states for `namespace`, ordered by `member_id`.
+    fn list_pinned_replica_states(
+        &self,
+        namespace: &str,
+    ) -> Result<Vec<PinnedReplicaState>, KoshaError> {
+        let _ = namespace;
+        Ok(Vec::new())
     }
 
     /// Extend `holder`'s lease on `id` to `ttl` from now. `Ok(false)` when

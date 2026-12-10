@@ -137,6 +137,19 @@ pub(crate) trait WarmStorage {
         class: FileClass,
         segments: &[String],
     ) -> BatchOutcome;
+    /// Make additional segment files that ordinary usage warming skips
+    /// (`filters.bin`, `filters.toc`, `filters-*.col`, `sort_keys.bin`,
+    /// `doc_vectors.bin`) local for pinned namespaces (#808), so the first
+    /// filtered/sorted/vector query incurs zero cold fetches.
+    fn warm_pinned_extras(
+        &self,
+        ns: &NamespaceId,
+        manifest: &kosha_core::Manifest,
+        segments: &[String],
+    ) -> BatchOutcome {
+        let _ = (ns, manifest, segments);
+        BatchOutcome::default()
+    }
     /// The role's persisted warm set; `Ok(None)` when there is none yet.
     #[cfg_attr(not(feature = "s3"), allow(dead_code))]
     fn load_warm_set(&self, role: &str) -> Result<Option<WarmSet>, String>;
@@ -375,6 +388,20 @@ impl WarmStorage for AppState {
         // Local-only mode: the data directory is the only copy, so there is
         // nothing to fetch.
         let _ = (ns, manifest, class, segments);
+        BatchOutcome::default()
+    }
+
+    fn warm_pinned_extras(
+        &self,
+        ns: &NamespaceId,
+        manifest: &kosha_core::Manifest,
+        segments: &[String],
+    ) -> BatchOutcome {
+        #[cfg(feature = "s3")]
+        if self.s3_storage.is_some() {
+            return self.warm_pinned_extras_s3(ns, manifest, segments);
+        }
+        let _ = (ns, manifest, segments);
         BatchOutcome::default()
     }
 
@@ -661,6 +688,226 @@ impl AppState {
         }
     }
 
+    /// Download filter files (`filters.bin`, `filters.toc`, `filters-*.col`),
+    /// `sort_keys.bin`, and ranged `doc_vectors.bin` for pinned namespaces (#808)
+    /// so every first query on a ready pinned replica has zero cold fetches.
+    #[cfg(feature = "s3")]
+    fn warm_pinned_extras_s3(
+        &self,
+        ns: &NamespaceId,
+        manifest: &kosha_core::Manifest,
+        segments: &[String],
+    ) -> BatchOutcome {
+        let Some(ref s3) = self.s3_storage else {
+            return BatchOutcome::default();
+        };
+        let mut by_file: std::collections::BTreeMap<String, Vec<PathBuf>> =
+            std::collections::BTreeMap::new();
+        for seg in segments {
+            let seg_id = kosha_core::SegmentId(seg.clone());
+            let seg_path = manifest.segment_dir(&self.data_dir, ns, &seg_id);
+            let home = manifest.segment_home(ns, &seg_id);
+            let prefix = format!("{}/{}/", home.0, seg);
+            let Ok(listed) = s3.list_remote_with_sizes(&prefix) else {
+                continue;
+            };
+            for (name, _) in listed {
+                if name.contains('/') || name == "_COMMIT" {
+                    continue;
+                }
+                let is_extra = name == kosha_core::FILTERS_BIN_FILE
+                    || kosha_core::is_filter_column_file(&name)
+                    || name == kosha_segment::DOC_VECTORS_FILE
+                    || name == "sort_keys.bin";
+                if is_extra && !file_present_nonempty(&seg_path.join(&name)) {
+                    by_file.entry(name).or_default().push(seg_path.clone());
+                }
+            }
+        }
+        if by_file.is_empty() {
+            return BatchOutcome::default();
+        }
+        let request = RequestHydration::unlimited();
+        let mut files = 0u64;
+        let mut bytes = 0u64;
+        let mut missing = 0usize;
+        {
+            let _permit = self.hydration_semaphore.acquire("warm_pinned_extras");
+            for (file, segs) in &by_file {
+                let (f, b) = self.ensure_files_local(segs, file, &request);
+                files += f as u64;
+                bytes += b;
+                for seg in segs {
+                    if !file_present_nonempty(&seg.join(file)) {
+                        missing += 1;
+                    }
+                }
+            }
+        }
+        BatchOutcome {
+            files,
+            bytes,
+            missing,
+        }
+    }
+
+    /// Warm every live segment of `root_ns` (and all shards if sharded) using
+    /// `storage` BEFORE installing `manifest` into `self.indexer`, so a pinned
+    /// replica has no cold window on initial pin, flush, or compaction (#808).
+    /// Returns `true` when every segment warmed with zero missing files.
+    pub(crate) fn warm_and_install_pinned_namespace(
+        &self,
+        storage: &dyn WarmStorage,
+        root_ns: &NamespaceId,
+        mut manifest: kosha_core::Manifest,
+    ) -> bool {
+        let mut all_ok = true;
+        let mut shard_manifests: Vec<(NamespaceId, kosha_core::Manifest)> = Vec::new();
+        if let Some(shards) = manifest.shards {
+            for shard in kosha_core::sharding::shard_namespaces(root_ns, shards) {
+                let Some(mut sm) = self
+                    .controller
+                    .lock()
+                    .unwrap()
+                    .try_manifest_cloned(&shard)
+                    .ok()
+                    .flatten()
+                else {
+                    continue;
+                };
+                if let Err(e) = self.hydrate_deletes(&shard, &mut sm) {
+                    eprintln!("warn: pinning: hydrate_deletes '{}' failed: {e}", shard.0);
+                    all_ok = false;
+                }
+                if !self.warm_pinned_manifest_segments(storage, &shard, &mut sm) {
+                    all_ok = false;
+                }
+                shard_manifests.push((shard, sm));
+            }
+        } else {
+            if let Err(e) = self.hydrate_deletes(root_ns, &mut manifest) {
+                eprintln!("warn: pinning: hydrate_deletes '{}' failed: {e}", root_ns.0);
+                all_ok = false;
+            }
+            if !self.warm_pinned_manifest_segments(storage, root_ns, &mut manifest) {
+                all_ok = false;
+            }
+        }
+
+        if !all_ok {
+            return false;
+        }
+        // Install warmed manifests only AFTER every segment file is local.
+        for (shard, sm) in shard_manifests {
+            self.record_pinned_hydration_verdict(&shard, &sm);
+            self.indexer.restore_manifest(shard, sm);
+        }
+        self.record_pinned_hydration_verdict(root_ns, &manifest);
+        self.indexer.restore_manifest(root_ns.clone(), manifest);
+        if let Some(installed) = self.indexer.manifest_shared(root_ns) {
+            self.warming
+                .observed
+                .lock()
+                .unwrap()
+                .insert(root_ns.0.clone(), installed);
+        }
+        true
+    }
+
+    /// Download every class + extra filter/doc_vector files for all segments
+    /// in `manifest` before `manifest` becomes active on this pinned pod.
+    pub(crate) fn warm_pinned_manifest_segments(
+        &self,
+        storage: &dyn WarmStorage,
+        ns: &NamespaceId,
+        manifest: &mut kosha_core::Manifest,
+    ) -> bool {
+        if manifest.segments.is_empty() {
+            return true;
+        }
+        let _ = storage.fetch_footers(ns, manifest);
+        for entry in &manifest.segments {
+            if manifest.segment_footer(&entry.segment_id).is_none() {
+                let dir = manifest.segment_dir(&self.data_dir, ns, &entry.segment_id);
+                if let Ok(footer) = kosha_segment::SegmentReader::read_footer(&dir) {
+                    manifest
+                        .segment_footers
+                        .insert(entry.segment_id.clone(), Arc::new(footer));
+                }
+            }
+        }
+        let segments: Vec<String> = manifest
+            .segments
+            .iter()
+            .map(|e| e.segment_id.0.clone())
+            .collect();
+        let mut missing = 0usize;
+        for class in crate::warm::CLASSES {
+            for chunk in segments.chunks(class.batch_len()) {
+                let o = storage.warm_batch(ns, manifest, class, chunk);
+                missing += o.missing;
+            }
+        }
+        for chunk in segments.chunks(8) {
+            let o = storage.warm_pinned_extras(ns, manifest, chunk);
+            missing += o.missing;
+        }
+        if missing == 0 && self.warmup_hydrate_segment_cache {
+            let has_vectors = manifest
+                .segment_footers
+                .values()
+                .any(|f| f.vector_fields.as_ref().is_some_and(|v| !v.is_empty()));
+            let _ = self.searcher.warm_segments(ns, manifest, has_vectors);
+        }
+        missing == 0
+    }
+
+    pub(crate) fn record_pinned_hydration_verdict(
+        &self,
+        ns: &NamespaceId,
+        manifest: &kosha_core::Manifest,
+    ) {
+        let mut filter_fields = std::collections::BTreeSet::new();
+        let mut vector_fields = std::collections::BTreeSet::new();
+        if let Some(ref schema) = manifest.schema {
+            for (name, field) in &schema.fields {
+                let is_vector = field
+                    .field_type
+                    .as_ref()
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case("vector"));
+                if is_vector {
+                    vector_fields.insert(name.clone());
+                } else {
+                    filter_fields.insert(name.clone());
+                }
+            }
+        }
+        for footer in manifest.segment_footers.values() {
+            if let Some(ref vfs) = footer.vector_fields {
+                for vf in vfs {
+                    vector_fields.insert(vf.name.clone());
+                }
+            }
+            if let Some(ref fcs) = footer.filter_columns {
+                for fc in fcs {
+                    filter_fields.insert(fc.name.clone());
+                }
+            }
+            if let Some(ref blooms) = footer.filter_blooms {
+                for field in blooms.keys() {
+                    filter_fields.insert(field.clone());
+                }
+            }
+        }
+        let mut map = self.completed_hydrations.lock().unwrap();
+        let verdict = map.entry((ns.0.clone(), manifest.version)).or_default();
+        verdict.merge(Some(&filter_fields), None);
+        for vf in &vector_fields {
+            verdict.merge(None, Some(vf));
+        }
+    }
+
     /// Count one successful search's reads (#213): the scoring scaffolding
     /// and — when the query has terms / a vector — the postings / vectors
     /// of every manifest segment, the doc store of every segment holding a
@@ -737,6 +984,9 @@ impl AppState {
     fn warm_classes(&self, source: Source, rates: Option<&NamespaceRates>) -> [bool; 4] {
         let deep = self.warmup_posting_blobs;
         match source {
+            // Pinned namespaces (#808) always warm every class (Scoring,
+            // Postings, DocStore, Vectors) regardless of KOSHA_WARMUP_POSTING_BLOBS.
+            Source::Pinned => [true, true, true, true],
             Source::Explicit => [true, deep, deep, deep],
             Source::Usage => {
                 let h = rates.map(|r| r.hits).unwrap_or_default();
@@ -751,26 +1001,51 @@ impl AppState {
     }
 
     /// `KOSHA_WARMUP_NAMESPACES` first (always included), then hot
-    /// namespaces from the tracker, deduplicated.
+    /// namespaces from the tracker, deduplicated. On a pinned-pool pod
+    /// (`KOSHA_QUERY_POOL=pinned`), only namespaces pinned and assigned to
+    /// this pod via rendezvous are returned (never unpinned usage namespaces).
     fn hot_specs(&self) -> Vec<(NamespaceId, Source)> {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
+        if self.pinned_pool {
+            let live_members = self
+                .controller
+                .lock()
+                .unwrap()
+                .list_live_pinned_members()
+                .unwrap_or_default();
+            let member_id = &self.pinning.config.member_id;
+            let all_namespaces = self.controller.lock().unwrap().list_namespaces();
+            for ns in all_namespaces {
+                if kosha_core::sharding::shard_index_of(&ns).is_some() {
+                    continue;
+                }
+                let pinning = self
+                    .controller
+                    .lock()
+                    .unwrap()
+                    .try_manifest_cloned(&ns)
+                    .ok()
+                    .flatten()
+                    .and_then(|m| m.schema.and_then(|s| s.pinning))
+                    .or_else(|| {
+                        self.indexer
+                            .manifest_shared(&ns)
+                            .and_then(|m| m.schema.as_ref().and_then(|s| s.pinning))
+                    });
+                if let Some(p) = pinning {
+                    if crate::pinning::is_assigned_to(&ns.0, p.replicas, member_id, &live_members)
+                        && seen.insert(ns.0.clone())
+                    {
+                        out.push((ns, Source::Pinned));
+                    }
+                }
+            }
+            return out;
+        }
         for ns in &self.warmup_namespaces {
             if seen.insert(ns.clone()) {
                 out.push((NamespaceId(ns.clone()), Source::Explicit));
-            }
-        }
-        // A pinned-pool pod (G31, #808) keeps every pinned namespace warm,
-        // ahead of the usage-ranked ones.
-        if self.pinned_pool {
-            for ns in self.indexer.namespaces() {
-                let pinned = self
-                    .indexer
-                    .manifest_shared(&ns)
-                    .is_some_and(|m| m.schema.as_ref().is_some_and(|s| s.pinning.is_some()));
-                if pinned && seen.insert(ns.0.clone()) {
-                    out.push((ns, Source::Explicit));
-                }
             }
         }
         if self.warming.cfg.usage {
@@ -966,7 +1241,37 @@ impl AppState {
             }
             i = j;
         }
-        self.warming.ledger.charge(&plan.warm);
+        let non_pinned_warm: Vec<PlanItem> = plan
+            .warm
+            .iter()
+            .filter(|item| item.source != Source::Pinned)
+            .cloned()
+            .collect();
+        self.warming.ledger.charge(&non_pinned_warm);
+
+        // For pinned namespaces (#808), also fetch filter/doc_vector/sort_key
+        // extras, hold cache pins so disk LRU never evicts them, and record
+        // full hydration verdicts.
+        for c in &candidates {
+            if c.source != Source::Pinned {
+                continue;
+            }
+            let ns = NamespaceId(c.namespace.clone());
+            let Some(manifest) = manifests.get(&c.namespace) else {
+                continue;
+            };
+            let extra = storage.warm_pinned_extras(&ns, manifest, &c.segments);
+            report.fetched_files += extra.files;
+            report.fetched_bytes += extra.bytes;
+            let s = report.summary_mut(&c.namespace);
+            s.fetched_files += extra.files;
+            s.fetched_bytes += extra.bytes;
+            s.missing += extra.missing;
+            crate::pinning::hold_cache_pins(self, &ns);
+            if s.missing == 0 {
+                self.record_pinned_hydration_verdict(&ns, manifest);
+            }
+        }
 
         // Mirror the search path's verdict caching for a namespace whose
         // whole scaffolding is now local. The probe query is unfiltered and
@@ -1156,15 +1461,27 @@ impl AppState {
             return None;
         }
         let mut specs = Vec::new();
-        for (ns, source) in self.hot_specs() {
-            let Some(local) = self.indexer.manifest_shared(&ns) else {
-                // Never loaded here: the first search (or boot) loads it.
-                continue;
-            };
+        let mut newly_ready_pinned: Vec<(NamespaceId, u64)> = Vec::new();
+        let hot = self.hot_specs();
+        if self.pinned_pool {
+            // Release any previously pinned namespace that was unpinned,
+            // deleted, or reassigned to another pod under rendezvous.
+            let assigned_roots: HashSet<&str> = hot.iter().map(|(ns, _)| ns.0.as_str()).collect();
+            for held in self.pinning.locally_pinned_namespaces() {
+                if !assigned_roots.contains(held.as_str()) {
+                    crate::pinning::release_pinned_namespace(self, &NamespaceId(held));
+                }
+            }
+        }
+        for (ns, source) in hot {
             // Baseline: what this poller last saw, else the local manifest
             // (see `Warming::observed`).
             let observed_before = self.warming.observed.lock().unwrap().get(&ns.0).cloned();
-            let before = observed_before.clone().unwrap_or_else(|| local.clone());
+            let local = self.indexer.manifest_shared(&ns);
+            if local.is_none() && source != Source::Pinned {
+                // Non-pinned namespace never loaded here: first search loads it.
+                continue;
+            }
             let stored = match self.controller.lock().unwrap().manifest_version(&ns) {
                 Ok(Some(stored)) => stored,
                 Ok(None) => continue,
@@ -1173,6 +1490,76 @@ impl AppState {
                     continue;
                 }
             };
+            if source == Source::Pinned {
+                let already_ready = self.pinning.local_ready_version(&ns.0) == Some(stored)
+                    && observed_before.as_ref().is_some_and(|m| {
+                        m.version >= stored
+                            && m.schema.as_ref().is_some_and(|s| s.pinning.is_some())
+                    });
+                if already_ready {
+                    crate::pinning::hold_cache_pins(self, &ns);
+                    let _ = self.controller.lock().unwrap().upsert_pinned_replica_state(
+                        &kosha_core::PinnedReplicaState {
+                            namespace: ns.0.clone(),
+                            member_id: self.pinning.config.member_id.clone(),
+                            ready: true,
+                            manifest_version: stored,
+                            qps: self.pinning.qps.qps(&ns.0),
+                            updated_at_ms: crate::pinning::unix_now_ms(),
+                        },
+                    );
+                    continue;
+                }
+                if local.as_ref().is_none_or(|m| m.version < stored) {
+                    if let Err(e) = self.refresh_query_namespace(&ns, false) {
+                        eprintln!(
+                            "warn: warmup[rewarm]: '{}' manifest refresh failed: {e}",
+                            ns.0
+                        );
+                        continue;
+                    }
+                }
+                let Some(after) = self.indexer.manifest_shared(&ns) else {
+                    continue;
+                };
+                self.warming
+                    .observed
+                    .lock()
+                    .unwrap()
+                    .insert(ns.0.clone(), after.clone());
+                let only = observed_before.as_ref().and_then(|before| {
+                    let was_pinned = before.schema.as_ref().is_some_and(|s| s.pinning.is_some());
+                    if !was_pinned || self.pinning.local_ready_version(&ns.0).is_none() {
+                        return None;
+                    }
+                    let old: HashSet<&str> = before
+                        .segments
+                        .iter()
+                        .map(|e| e.segment_id.0.as_str())
+                        .collect();
+                    let added: HashSet<String> = after
+                        .segments
+                        .iter()
+                        .map(|e| e.segment_id.0.clone())
+                        .filter(|s| !old.contains(s.as_str()))
+                        .collect();
+                    Some(added)
+                });
+                crate::pinning::hold_cache_pins(self, &ns);
+                newly_ready_pinned.push((ns.clone(), after.version));
+                if only.as_ref().is_none_or(|set| !set.is_empty()) {
+                    specs.push(WarmSpec {
+                        ns,
+                        source: Source::Pinned,
+                        only,
+                    });
+                }
+                continue;
+            }
+            let Some(local) = local else {
+                continue;
+            };
+            let before = observed_before.clone().unwrap_or_else(|| local.clone());
             if local.version < stored {
                 if let Err(e) = self.refresh_query_namespace(&ns, false) {
                     eprintln!(
@@ -1190,26 +1577,6 @@ impl AppState {
                 .lock()
                 .unwrap()
                 .insert(ns.0.clone(), after.clone());
-            let is_pinned = after.schema.as_ref().is_some_and(|s| s.pinning.is_some());
-            let was_pinned = observed_before
-                .as_ref()
-                .is_some_and(|m| m.schema.as_ref().is_some_and(|s| s.pinning.is_some()));
-            // When a namespace is pinned after boot (while this pinned-pool pod
-            // is already running), deep-warm all of its active segments without
-            // requiring a pod restart.
-            if self.pinned_pool && is_pinned && !was_pinned {
-                println!(
-                    "warmup[rewarm]: '{}' newly pinned on pinned pool; warming all {} segment(s)",
-                    ns.0,
-                    after.segments.len()
-                );
-                specs.push(WarmSpec {
-                    ns,
-                    source: Source::Explicit,
-                    only: None,
-                });
-                continue;
-            }
             if after.version <= before.version {
                 continue;
             }
@@ -1246,6 +1613,19 @@ impl AppState {
             }
         }
         if specs.is_empty() {
+            for (ns, version) in newly_ready_pinned {
+                self.pinning.mark_local_ready(&ns.0, version);
+                let _ = self.controller.lock().unwrap().upsert_pinned_replica_state(
+                    &kosha_core::PinnedReplicaState {
+                        namespace: ns.0.clone(),
+                        member_id: self.pinning.config.member_id.clone(),
+                        ready: true,
+                        manifest_version: version,
+                        qps: self.pinning.qps.qps(&ns.0),
+                        updated_at_ms: crate::pinning::unix_now_ms(),
+                    },
+                );
+            }
             return None;
         }
         let available = self
@@ -1254,6 +1634,26 @@ impl AppState {
             .budget_bytes
             .map(|b| b.saturating_sub(self.warming.ledger.total()));
         let report = self.run_warm_pass(storage, "rewarm", specs, available);
+        for (ns, version) in newly_ready_pinned {
+            let missing = report
+                .namespaces
+                .iter()
+                .find(|s| s.namespace == ns.0)
+                .map_or(0, |summary| summary.missing);
+            if missing == 0 {
+                self.pinning.mark_local_ready(&ns.0, version);
+                let _ = self.controller.lock().unwrap().upsert_pinned_replica_state(
+                    &kosha_core::PinnedReplicaState {
+                        namespace: ns.0.clone(),
+                        member_id: self.pinning.config.member_id.clone(),
+                        ready: true,
+                        manifest_version: version,
+                        qps: self.pinning.qps.qps(&ns.0),
+                        updated_at_ms: crate::pinning::unix_now_ms(),
+                    },
+                );
+            }
+        }
         let mut kept = self.warming.rewarms.lock().unwrap();
         kept.push_back(report.clone());
         while kept.len() > REWARM_REPORTS_KEPT {

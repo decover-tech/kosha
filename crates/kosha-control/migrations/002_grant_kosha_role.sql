@@ -80,6 +80,11 @@ ALTER TABLE IF EXISTS kosha.ingest_members OWNER TO kosha;
 ALTER TABLE IF EXISTS kosha.namespace_aliases OWNER TO kosha;
 -- 017_synonym_sets.sql (#947)
 ALTER TABLE IF EXISTS kosha.synonym_sets OWNER TO kosha;
+-- 018_org_network_policies.sql (#807)
+ALTER TABLE IF EXISTS kosha.org_network_policies OWNER TO kosha;
+-- 019_pinned_pool.sql (#808)
+ALTER TABLE IF EXISTS kosha.pinned_members OWNER TO kosha;
+ALTER TABLE IF EXISTS kosha.pinned_replica_state OWNER TO kosha;
 -- The server's record of the migrations it applied (SCHEMA_MIGRATIONS_TABLE
 -- in kosha-control/src/postgres.rs). The server creates it itself, so it is
 -- normally its own already; IF EXISTS for an instance it never booted on.

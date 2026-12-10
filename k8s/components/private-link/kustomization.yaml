@@ -1,14 +1,16 @@
-# Private networking (#807): an internal load balancer that AWS PrivateLink
-# (VPC endpoint service) or GCP Private Service Connect (service attachment)
-# fronts. Opt in from an overlay:
+# Private networking (#807): an internal NLB with PROXY protocol v2 that AWS
+# PrivateLink (VPC endpoint service) fronts, plus GCP Private Service Connect
+# resources. Opt in from an overlay:
 #
 #   components:
 #     - ../components/private-link
 #
-# then set KOSHA_PRIVATE_NETWORK_CIDRS to the load balancer subnets (AWS) or
-# the PSC NAT subnet (GCP) and list private-only tenants in
-# KOSHA_PRIVATE_ONLY_TENANTS (see k8s/README.md). The cloud side (endpoint
-# service, allowed principals, consumer endpoints) is provisioned manually.
+# `kosha-query` binds `KOSHA_PRIVATE_LISTEN_ADDR=0.0.0.0:8443` (PROXY protocol
+# v2 required, extracting AWS VPCE ID TLV 0xEA/0x01) while `:8080` continues to
+# serve kubelet probes, metrics, and public ingress. Manage per-org enforcement
+# dynamically via `POST /v1/admin/orgs/{org}/network-policy` (and optionally
+# set `KOSHA_PRIVATE_NETWORK_CIDRS` / `KOSHA_PRIVATE_ONLY_TENANTS`). See
+# `docs/operations/privatelink.md` and `deploy/terraform/privatelink/`.
 apiVersion: kustomize.config.k8s.io/v1alpha1
 kind: Component
 resources:
@@ -17,3 +19,8 @@ resources:
   - service-attachment-gcp.yaml
 patches:
   - path: private-network-env-patch.yaml
+    target:
+      group: apps
+      version: v1
+      kind: Deployment
+      name: kosha-query

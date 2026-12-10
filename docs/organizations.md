@@ -73,6 +73,7 @@ authenticates users itself and does not use the admin credential.
 | Read the audit log | | | yes | yes |
 | Revoke any of its API keys (anyone but read-only may revoke the keys they created) | | | yes | yes |
 | Configure single sign-on | | | yes | yes |
+| Configure private network policy (PrivateLink allowlist) | | | yes | yes |
 | Require single sign-on, or remove a required one | | | | yes |
 | Grant, change or revoke the owner role | | | | yes |
 
@@ -104,6 +105,8 @@ Bodies and responses are JSON. Errors are `{"error": "..."}` with 400 (malformed
 | `GET /v1/admin/orgs/{org}/tenants` | | any member |
 | `POST /v1/admin/orgs/{org}/tenants` | `{project_id?}`; operator only: `{tenant_id}` to link an existing tenant | admin, owner |
 | `POST /v1/admin/orgs/{org}/tenants/{tenant}/api-keys` | `{description?}` | member, admin, owner |
+| `GET /v1/admin/orgs/{org}/network-policy` | | any member |
+| `POST /v1/admin/orgs/{org}/network-policy` | `{network_policy: {private_only, allowed_vpce_ids}}` | admin, owner |
 | `GET /v1/admin/orgs/{org}/audit-log?limit=&before=` | | admin, owner |
 
 Slugs are 1-63 characters of `a-z`, `0-9` and `-`. Organization slugs and user
@@ -161,6 +164,7 @@ Refused requests are not recorded.
 | `sso.configured` | organization | `issuer`, `client_id`, `allowed_domains`, `sso_required`, `client_secret_changed` (never the secret), `identities_unlinked` |
 | `sso.connected` | user | `issuer`, `sso_email`: a member connected their account to the organization's SSO |
 | `sso.removed` | organization | |
+| `org.network_policy_updated` | organization | `private_only`, `allowed_vpce_ids` |
 | `namespace.deleted` | namespace | `deletion_id`. Actor `tenant:<tenant id>`: a tenant API key made the request |
 | `tenant.deleted` | tenant | `deletion_id`, `completed`. Actor `operator` (`DELETE /v1/admin/tenants/{tenant}`) |
 | `user.signed_up` | user | `email`, `method` (`password`, `google`, `github`, `sso:<org id>`); no organization |

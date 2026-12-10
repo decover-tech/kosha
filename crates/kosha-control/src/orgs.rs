@@ -67,6 +67,8 @@ pub enum Permission {
     ManageApiKeys,
     /// Configure the organization's single sign-on.
     ManageSso,
+    /// Configure the organization's private networking policy (#807).
+    ManageNetworkPolicy,
     /// Start a self-service checkout or open the billing portal for one of
     /// the organization's tenants (#349).
     ManageBilling,
@@ -99,6 +101,7 @@ impl Role {
             | Permission::ViewAuditLog
             | Permission::ManageApiKeys
             | Permission::ManageSso
+            | Permission::ManageNetworkPolicy
             | Permission::ManageBilling => matches!(self, Role::Owner | Role::Admin),
         }
     }
@@ -311,6 +314,20 @@ pub trait OrgTx {
     /// Replace an allowlist; an empty list removes it.
     fn put_ip_allowlist(&mut self, scope: &str, id: &str, cidrs: &[String])
         -> Result<(), OrgError>;
+    /// Private networking policy (#807) for an organization; default when unset.
+    fn org_network_policy(&mut self, org_id: &str) -> Result<OrgNetworkPolicy, OrgError>;
+    /// Persist an organization's private networking policy (#807).
+    fn put_org_network_policy(
+        &mut self,
+        org_id: &str,
+        policy: &OrgNetworkPolicy,
+    ) -> Result<(), OrgError>;
+    /// Resolve `tenant_id` to `(org_id, policy)` in one lookup (#807).
+    /// Returns `Ok(None)` when `tenant_id` is not linked to an organization.
+    fn tenant_network_policy(
+        &mut self,
+        tenant_id: &str,
+    ) -> Result<Option<(String, OrgNetworkPolicy)>, OrgError>;
     fn insert_audit(&mut self, event: &NewAuditEvent) -> Result<(), OrgError>;
     /// Newest first, at most `limit`, only ids below `before` when given.
     fn audit(
@@ -1169,6 +1186,110 @@ pub fn list_audit(
     })
 }
 
+// ── Organization private networking policy (#807) ───────────────────────────
+
+/// Maximum number of allowlisted AWS VPC endpoint IDs per organization.
+pub const MAX_ALLOWED_VPCE_IDS: usize = 128;
+
+/// Per-organization private networking policy (#807).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrgNetworkPolicy {
+    /// Reject tenant-key requests over public ingress (`403 private_network_required`).
+    #[serde(default)]
+    pub private_only: bool,
+    /// Allowlisted AWS VPC endpoint IDs (`vpce-...`) matched against the
+    /// PROXY protocol v2 AWS VPCE TLV (`0xEA` / subtype `0x01`).
+    #[serde(default)]
+    pub allowed_vpce_ids: Vec<String>,
+}
+
+/// Validate and normalize one AWS VPC endpoint ID (`vpce-<id>`).
+pub fn validate_vpce_id(raw: &str) -> Result<String, OrgError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(OrgError::Invalid(
+            "VPC endpoint id must not be empty".into(),
+        ));
+    }
+    if trimmed.len() > 64 {
+        return Err(OrgError::Invalid(format!(
+            "VPC endpoint id {trimmed:?} is too long (max 64 characters)"
+        )));
+    }
+    let Some(suffix) = trimmed.strip_prefix("vpce-") else {
+        return Err(OrgError::Invalid(format!(
+            "VPC endpoint id {trimmed:?} must start with 'vpce-'"
+        )));
+    };
+    if suffix.is_empty()
+        || !suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(OrgError::Invalid(format!(
+            "VPC endpoint id {trimmed:?} contains invalid characters"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Read an organization's private networking policy (#807).
+pub fn get_network_policy(
+    store: &dyn OrgStore,
+    actor: &Actor,
+    org_id: &str,
+) -> Result<OrgNetworkPolicy, OrgError> {
+    run(store, |tx| {
+        require_org(tx, org_id, false)?;
+        authorize(tx, actor, org_id, Permission::View)?;
+        tx.org_network_policy(org_id)
+    })
+}
+
+/// Replace an organization's private networking policy (#807) and write a
+/// transactional audit log entry.
+pub fn set_network_policy(
+    store: &dyn OrgStore,
+    actor: &Actor,
+    org_id: &str,
+    policy: &OrgNetworkPolicy,
+) -> Result<OrgNetworkPolicy, OrgError> {
+    if policy.allowed_vpce_ids.len() > MAX_ALLOWED_VPCE_IDS {
+        return Err(OrgError::Invalid(format!(
+            "allowed_vpce_ids may contain at most {MAX_ALLOWED_VPCE_IDS} entries"
+        )));
+    }
+    let mut normalized = Vec::with_capacity(policy.allowed_vpce_ids.len());
+    for raw in &policy.allowed_vpce_ids {
+        let id = validate_vpce_id(raw)?;
+        if !normalized.contains(&id) {
+            normalized.push(id);
+        }
+    }
+    let clean = OrgNetworkPolicy {
+        private_only: policy.private_only,
+        allowed_vpce_ids: normalized,
+    };
+    run(store, |tx| {
+        require_org(tx, org_id, true)?;
+        authorize(tx, actor, org_id, Permission::ManageNetworkPolicy)?;
+        tx.put_org_network_policy(org_id, &clean)?;
+        audit(
+            tx,
+            actor,
+            Some(org_id),
+            "org.network_policy_updated",
+            "organization",
+            org_id,
+            serde_json::json!({
+                "private_only": clean.private_only,
+                "allowed_vpce_ids": clean.allowed_vpce_ids,
+            }),
+        )?;
+        Ok(clean.clone())
+    })
+}
+
 // ── In-memory store ─────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone)]
@@ -1182,6 +1303,7 @@ struct MemberRow {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct MemoryState {
     ip_allowlists: std::collections::HashMap<(String, String), Vec<String>>,
+    network_policies: std::collections::HashMap<String, OrgNetworkPolicy>,
     pub(crate) users: Vec<User>,
     pub(crate) orgs: Vec<Organization>,
     members: Vec<MemberRow>,
@@ -1438,6 +1560,43 @@ impl OrgTx for MemoryState {
             self.ip_allowlists.insert(key, cidrs.to_vec());
         }
         Ok(())
+    }
+
+    fn org_network_policy(&mut self, org_id: &str) -> Result<OrgNetworkPolicy, OrgError> {
+        Ok(self
+            .network_policies
+            .get(org_id)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    fn put_org_network_policy(
+        &mut self,
+        org_id: &str,
+        policy: &OrgNetworkPolicy,
+    ) -> Result<(), OrgError> {
+        if !policy.private_only && policy.allowed_vpce_ids.is_empty() {
+            self.network_policies.remove(org_id);
+        } else {
+            self.network_policies
+                .insert(org_id.to_string(), policy.clone());
+        }
+        Ok(())
+    }
+
+    fn tenant_network_policy(
+        &mut self,
+        tenant_id: &str,
+    ) -> Result<Option<(String, OrgNetworkPolicy)>, OrgError> {
+        let Some(link) = self.tenants.iter().find(|t| t.tenant_id == tenant_id) else {
+            return Ok(None);
+        };
+        let policy = self
+            .network_policies
+            .get(&link.org_id)
+            .cloned()
+            .unwrap_or_default();
+        Ok(Some((link.org_id.clone(), policy)))
     }
 
     fn insert_api_key(&mut self, key: &ApiKey) -> Result<(), OrgError> {
