@@ -1,0 +1,98 @@
+name: Publish to MCP Registry
+
+# Publishes server.json (the hosted MCP server at https://mcp.getkosha.dev/mcp)
+# to the official MCP Registry, registry.modelcontextprotocol.io, as
+# io.github.decover-tech/kosha. The registry feeds the GitHub and VS Code MCP
+# galleries and the third-party catalogs that mirror it, so this is what makes
+# Kosha findable by agents and the tools that install MCP servers.
+#
+# Runs on final release tags (v0.8.0, not v0.9.0-rc.1) and on manual dispatch.
+# It is its own workflow, not a job in release.yml, so a registry outage can
+# never hold up an image build or a deploy, and a failed publish can be re-run
+# alone.
+#
+# Version: the registry requires a new, never-reused version per publish and
+# records it as immutable. On a tag, server.json's version is set from the tag
+# (v0.8.0 -> 0.8.0), so the file's own value only matters for manual runs,
+# which must pass one. To republish metadata without a release, dispatch with
+# a prerelease of the current version, e.g. 0.8.0-1 (the registry's advice).
+#
+# Auth: GitHub OIDC. The token proves the run belongs to a decover-tech repo,
+# which is what lets it publish under io.github.decover-tech/*. No secrets.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Registry version to publish (unique; e.g. 0.8.0 or 0.8.0-1)"
+        required: true
+
+concurrency:
+  group: mcp-registry
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish server.json
+    if: github.event_name == 'workflow_dispatch' || !contains(github.ref_name, '-')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # GitHub OIDC login to the registry
+    env:
+      # Pinned on purpose: bump deliberately, never use releases/latest.
+      MCP_PUBLISHER_VERSION: v1.8.23
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            version="$INPUT_VERSION"
+          else
+            version="${GITHUB_REF_NAME#v}"
+          fi
+          jq --arg v "$version" '.version = $v' server.json > server.tmp && mv server.tmp server.json
+          echo "Publishing io.github.decover-tech/kosha $version"
+          cat server.json
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+
+      - name: Download and verify mcp-publisher
+        run: |
+          set -euo pipefail
+          archive="mcp-publisher_linux_amd64.tar.gz"
+          base_url="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}"
+          curl --fail --location --silent --show-error --output "$archive" "$base_url/$archive"
+          curl --fail --location --silent --show-error --output "$archive.sigstore.json" "$base_url/$archive.sigstore.json"
+          cosign verify-blob \
+            --bundle "$archive.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/${MCP_PUBLISHER_VERSION}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "$archive"
+          tar xzf "$archive" mcp-publisher
+          rm -f "$archive" "$archive.sigstore.json"
+
+      - name: Validate server.json
+        run: ./mcp-publisher validate
+
+      - name: Log in to the MCP Registry
+        run: ./mcp-publisher login github-oidc
+
+      - name: Publish
+        run: ./mcp-publisher publish
+
+      - name: Confirm the listing
+        run: |
+          set -euo pipefail
+          version=$(jq -r .version server.json)
+          curl --fail --silent --show-error \
+            "https://registry.modelcontextprotocol.io/v0/servers?search=io.github.decover-tech/kosha" \
+            | jq -e --arg v "$version" '[.servers[] | (.server // .) | select(.name == "io.github.decover-tech/kosha" and .version == $v)] | length > 0' \
+            || { echo "published, but $version is not visible in the registry search yet"; exit 1; }
