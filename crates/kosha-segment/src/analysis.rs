@@ -28,7 +28,7 @@ pub struct Analyzer {
 enum Filter {
     Lowercase,
     Stop(HashSet<String>),
-    Stem(rust_stemmers::Stemmer),
+    Stem(Stemmer),
     AsciiFolding,
     MaxLength(usize),
     EdgeNgram {
@@ -36,6 +36,28 @@ enum Filter {
         max_gram: usize,
         preserve_original: bool,
     },
+}
+
+enum Stemmer {
+    Snowball(rust_stemmers::Stemmer),
+    Sinhala,
+}
+
+impl Stemmer {
+    fn for_language(language: &str) -> Self {
+        if language == "sinhala" {
+            Self::Sinhala
+        } else {
+            Self::Snowball(rust_stemmers::Stemmer::create(stem_algorithm(language)))
+        }
+    }
+
+    fn stem<'a>(&self, token: &'a str) -> Cow<'a, str> {
+        match self {
+            Self::Snowball(stemmer) => stemmer.stem(token),
+            Self::Sinhala => stem_sinhala(token),
+        }
+    }
 }
 
 impl std::fmt::Debug for Analyzer {
@@ -84,9 +106,9 @@ impl Analyzer {
                 TokenFilterSpec::Stop { words } => {
                     Some(Filter::Stop(words.iter().cloned().collect()))
                 }
-                TokenFilterSpec::Stem { language } => Some(Filter::Stem(
-                    rust_stemmers::Stemmer::create(stem_algorithm(language)),
-                )),
+                TokenFilterSpec::Stem { language } => {
+                    Some(Filter::Stem(Stemmer::for_language(language)))
+                }
                 TokenFilterSpec::Length { max } => Some(Filter::MaxLength(*max as usize)),
                 TokenFilterSpec::EdgeNgram {
                     min_gram,
@@ -613,6 +635,132 @@ fn compile_chain_synonyms(
         cache.insert(key, Arc::clone(&lookup));
     }
     Some((pre_analyzer, post_analyzer, lookup))
+}
+
+#[inline]
+fn is_sinhala_char(c: char) -> bool {
+    matches!(c, '\u{0D80}'..='\u{0DFF}')
+}
+
+/// Count Sinhala base letters (independent vowels + consonants, excluding
+/// dependent vowel signs, halant/al-lakuna, anusvara/visarga, and ZWJ).
+fn sinhala_base_letters(s: &str) -> usize {
+    s.chars()
+        .filter(|c| matches!(c, '\u{0D85}'..='\u{0DC6}'))
+        .count()
+}
+
+/// Productive Sinhala nominal and verbal suffixes ordered longest-first (#946).
+///
+/// Every suffix starts on a Sinhala consonant boundary, and stripping requires
+/// at least 2 remaining Sinhala base letters and never splits a conjunct
+/// cluster (trailing halant `්` or ZWJ `U+200D`).
+const SINHALA_SUFFIXES: &[&str] = &[
+    // Honorific plural + cases
+    "වරුන්ගෙන්",
+    "වරුන්ගේ",
+    "වරුන්ට",
+    "වරුන්",
+    "වරු",
+    // Animate indefinite + cases
+    "යෙකුගෙන්",
+    "යෙකුගේ",
+    "යෙකුට",
+    "යෙකු",
+    "යෙක්",
+    // Animate plural + cases
+    "යන්ගෙන්",
+    "යන්ගේ",
+    "යන්ට",
+    "යින්ගෙන්",
+    "යින්ගේ",
+    "යින්ට",
+    "යන්",
+    "යින්",
+    "යෝ",
+    // Animate singular definite + cases
+    "යාගෙන්",
+    "යාගේ",
+    "යාට",
+    "යා",
+    // Inanimate plural + cases
+    "වලින්",
+    "වලදී",
+    "වලට",
+    "වල",
+    "වල්",
+    // Inanimate y-glide singular/indefinite + cases
+    "යේදී",
+    "යකින්",
+    "යකට",
+    "යෙන්",
+    "යක්",
+    "යක",
+    "යට",
+    "යේ",
+    // Inanimate v-glide (after vowel) + cases
+    "වකින්",
+    "වකට",
+    "වෙන්",
+    "වක්",
+    "වක",
+    "වට",
+    "වේ",
+    "වන්",
+    // General animate case endings
+    "න්ගෙන්",
+    "න්ගේ",
+    "න්ට",
+    "ගෙන්",
+    "ගේ",
+    // Productive verbal endings
+    "න්නේ",
+    "න්නට",
+    "න්න",
+    "නවා",
+    "මින්",
+    // Short productive nominal endings
+    "කින්",
+    "කට",
+    "ක්",
+    "ය",
+    "ට",
+];
+
+/// Light, conservative Sinhala suffix stemmer (#946).
+///
+/// Non-Sinhala tokens pass through untouched. Sinhala tokens are normalized to
+/// NFC before suffix matching so precomposed and decomposed vowel signs stem
+/// identically.
+pub(crate) fn stem_sinhala<'a>(token: &'a str) -> Cow<'a, str> {
+    if !token.chars().any(is_sinhala_char) {
+        return Cow::Borrowed(token);
+    }
+    use unicode_normalization::UnicodeNormalization;
+    let normalized: Cow<'a, str> = if unicode_normalization::is_nfc(token) {
+        Cow::Borrowed(token)
+    } else {
+        Cow::Owned(token.nfc().collect())
+    };
+    let s = normalized.as_ref();
+    for suffix in SINHALA_SUFFIXES {
+        if let Some(stem) = s.strip_suffix(suffix) {
+            if !stem.ends_with('\u{0DCA}')
+                && !stem.ends_with('\u{200D}')
+                && sinhala_base_letters(stem) >= 2
+            {
+                return Cow::Owned(stem.to_owned());
+            }
+        }
+    }
+    // Definite `-ව` after long `-ා` (e.g. `ලංකාව` → `ලංකා`, `සේවාව` → `සේවා`,
+    // `භාෂාව` → `භාෂා`), leaving short/non-`ා` stems like `මව` and `නව` intact.
+    if let Some(stem) = s.strip_suffix('ව') {
+        if stem.ends_with('\u{0DCF}') && sinhala_base_letters(stem) >= 2 {
+            return Cow::Owned(stem.to_owned());
+        }
+    }
+    normalized
 }
 
 /// `asciifolding`: letters that don't decompose to ASCII get an explicit
@@ -1154,12 +1302,16 @@ mod tests {
         assert_eq!(spanish.len(), 2, "{spanish:?}");
         assert_eq!(spanish[0], spanish[1]);
         assert_eq!(tokens(&["standard@2", "stop_french"], "le chat"), ["chat"]);
-        // Every stemmer language resolves and builds; tamil has no list.
+        // Every supported language resolves and builds with both stopwords and stemmer.
         for language in kosha_core::analysis::STEM_LANGUAGES {
             Analyzer::new(&spec(&[language]));
             Analyzer::new(&spec(&["standard@2", &format!("stem_{language}")]));
+            Analyzer::new(&spec(&["standard@2", &format!("stop_{language}")]));
+            let sw = kosha_core::analysis::stopwords_for(language)
+                .unwrap_or_else(|| panic!("missing built-in stopwords for {language}"));
+            assert!(!sw.is_empty(), "empty built-in stopwords for {language}");
         }
-        assert!(AnalyzerSpec::resolve(&["standard".into(), "stop_tamil".into()], None).is_err());
+        assert!(AnalyzerSpec::resolve(&["standard".into(), "stop_klingon".into()], None).is_err());
         assert!(AnalyzerSpec::resolve(&["standard".into(), "stem_klingon".into()], None).is_err());
         assert!(AnalyzerSpec::resolve(&["klingon".into()], None).is_err());
         // `str::to_lowercase` turns a word-final `Σ` into `ς`; the list holds both.
@@ -1167,13 +1319,161 @@ mod tests {
         // A footer naming a language this build lacks stems as English.
         let fallback = rust_stemmers::Stemmer::create(stem_algorithm("klingon"));
         assert_eq!(fallback.stem("running"), "run");
-        // A custom list makes `stop_<language>` valid for any stemmer language.
-        let custom = ["ன".to_string()];
-        assert!(AnalyzerSpec::resolve(&["tamil".into()], Some(&custom)).is_ok());
-        // ...and replaces a built-in one.
+        // A custom list replaces any built-in stopword list.
+        let custom = ["உணவு".to_string()];
+        let tamil_custom =
+            Analyzer::new(&AnalyzerSpec::resolve(&["tamil".into()], Some(&custom)).unwrap());
+        assert!(tamil_custom.analyze("மற்றும்").len() == 1);
         let own = ["chat".to_string()];
         let french = Analyzer::new(&AnalyzerSpec::resolve(&["french".into()], Some(&own)).unwrap());
         assert_eq!(french.analyze("le chat"), ["le"]);
+    }
+
+    #[test]
+    fn sinhala_analyzer_stopwords_and_light_stemmer() {
+        // `standard@2` keeps Sinhala combining vowel signs and ZWJ conjuncts whole.
+        assert_eq!(
+            tokens(&["standard@2"], "ශ්‍රී ලංකාවේ ආහාර සහ කොත්තු"),
+            ["ශ්‍රී", "ලංකාවේ", "ආහාර", "සහ", "කොත්තු"]
+        );
+
+        // `stop_sinhala` drops common Sinhala function words while leaving content words.
+        assert_eq!(
+            tokens(
+                &["standard@2", "lowercase", "stop_sinhala"],
+                "මෙම ආපනශාලාව තුළ හොඳ කොත්තු සහ බිරියානි ඇත"
+            ),
+            ["ආපනශාලාව", "හොඳ", "කොත්තු", "බිරියානි"]
+        );
+
+        // Light suffix stemmer collapses inflected nominal & verbal forms to shared stems.
+        let city_forms = [
+            "නගර",
+            "නගරය",
+            "නගරයේ",
+            "නගරයේදී",
+            "නගරයට",
+            "නගරයෙන්",
+            "නගරයක්",
+            "නගරවල",
+            "නගරවලට",
+            "නගරවලින්",
+        ];
+        for form in city_forms {
+            assert_eq!(
+                tokens(&["standard@2", "stem_sinhala"], form),
+                ["නගර"],
+                "unexpected stem for {form}"
+            );
+        }
+        for form in ["සේවා", "සේවාව", "සේවාවේ", "සේවාවට", "සේවාවෙන්", "සේවාවක්", "සේවාවන්"]
+        {
+            assert_eq!(
+                tokens(&["standard@2", "stem_sinhala"], form),
+                ["සේවා"],
+                "unexpected stem for {form}"
+            );
+        }
+        for form in ["වෛද්‍ය", "වෛද්‍යවරු", "වෛද්‍යවරුන්", "වෛද්‍යවරුන්ට", "වෛද්‍යවරුන්ගේ"]
+        {
+            assert_eq!(
+                tokens(&["standard@2", "stem_sinhala"], form),
+                ["වෛද්‍ය"],
+                "conjunct must not be split for {form}"
+            );
+        }
+        for form in ["පාරිභෝගික", "පාරිභෝගිකයා", "පාරිභෝගිකයන්", "පාරිභෝගිකයින්", "පාරිභෝගිකයෙක්"]
+        {
+            assert_eq!(
+                tokens(&["standard@2", "stem_sinhala"], form),
+                ["පාරිභෝගික"],
+                "unexpected stem for {form}"
+            );
+        }
+        for form in ["පිසිනවා", "පිසින්නේ", "පිසින්න"] {
+            assert_eq!(
+                tokens(&["standard@2", "stem_sinhala"], form),
+                ["පිසි"],
+                "unexpected verb stem for {form}"
+            );
+        }
+
+        // Short roots, common food words, and loanwords are not over-stemmed.
+        for intact in [
+            "රට",
+            "කෑම",
+            "බීම",
+            "බත්",
+            "පාන්",
+            "චිකන්",
+            "කොත්තු",
+            "බිරියානි",
+            "රොටී",
+            "හොඳ",
+            "අලුත්",
+        ] {
+            assert_eq!(
+                tokens(&["standard@2", "stem_sinhala"], intact),
+                [intact],
+                "must not over-stem {intact}"
+            );
+        }
+
+        // Decomposed (NFD-style) Sinhala vowel signs normalize and stem identically to NFC.
+        let decomposed = "නගරය\u{0DD9}\u{0DCA}"; // නගරයේ with decomposed ෙ + ්
+        assert_eq!(tokens(&["standard@2", "stem_sinhala"], decomposed), ["නගර"]);
+
+        // Full `sinhala` analyzer combines `standard@2`, `lowercase`, `stop_sinhala`, `stem_sinhala`,
+        // and leaves embedded English/numeric tokens intact.
+        assert_eq!(
+            tokens(&["sinhala"], "කොළඹ නගරයේ ආහාරය සහ Chicken 2026"),
+            ["කොළඹ", "නගර", "ආහාර", "chicken", "2026"]
+        );
+    }
+
+    #[test]
+    fn tamil_analyzer_stopwords_and_stemmer() {
+        // `stop_tamil` removes high-frequency Tamil function words.
+        assert_eq!(
+            tokens(
+                &["standard@2", "lowercase", "stop_tamil"],
+                "இந்த உணவகம் மற்றும் சுவையான உணவு உள்ளது"
+            ),
+            ["உணவகம்", "சுவையான", "உணவு"]
+        );
+
+        // Full `tamil` analyzer drops stopwords and stems inflected Tamil nouns.
+        let a = tokens(&["tamil"], "உணவுகள் மற்றும் கடைகள்");
+        let b = tokens(&["tamil"], "உணவு கடை");
+        assert_eq!(a.len(), 2, "{a:?}");
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn mixed_script_recommended_analyzer_preserves_indic_and_folds_latin() {
+        // Recommended setup for mixed-script / romanized fields (#946):
+        // `standard@2`, `lowercase`, `asciifolding` without a language stemmer.
+        assert_eq!(
+            tokens(
+                &["standard@2", "lowercase", "asciifolding"],
+                "Café Kōttu කොත්තු கொத்து 100%"
+            ),
+            ["cafe", "kottu", "කොත්තු", "கொத்து", "100"]
+        );
+    }
+
+    #[test]
+    fn builtin_stopword_lists_are_clean_and_deduplicated() {
+        use std::collections::HashSet;
+        for lang in kosha_core::analysis::STEM_LANGUAGES {
+            let list = kosha_core::analysis::stopwords_for(lang).unwrap();
+            let mut seen = HashSet::with_capacity(list.len());
+            for &word in list {
+                assert!(!word.is_empty(), "{lang}: empty stopword");
+                assert_eq!(word, word.trim(), "{lang}: untrimmed stopword {word:?}");
+                assert!(seen.insert(word), "{lang}: duplicate stopword {word:?}");
+            }
+        }
     }
 
     #[test]

@@ -5150,6 +5150,10 @@ fn score_field_query_with_synonyms(
     let mut scoring: Vec<(FieldScoring, String)> = Vec::new();
     // (group_idx, field_idx_if_present, slot)
     let mut entries: Vec<(usize, Option<usize>, SynonymSlot)> = Vec::new();
+    // Distinct non-empty position sets per group (one per field's analyzer
+    // reading) so heterogeneous multi-language `AND` queries match when a
+    // document satisfies any queried language's non-stopword positions (#946).
+    let mut group_pos_sets: Vec<Vec<Vec<u32>>> = vec![Vec::new(); groups.len()];
     let fields = groups
         .iter()
         .enumerate()
@@ -5157,8 +5161,17 @@ fn score_field_query_with_synonyms(
     for (i, (group, analysis, field)) in fields.enumerate() {
         let reading = analysis.for_field(segment_analysis, &field.field);
         let present = field.is_all() || field_index.fields.contains_key(&field.field);
+        let mut field_positions: Vec<u32> = Vec::new();
         for slot in &reading.slots {
+            for p in slot.position..slot.position.saturating_add(slot.span_len) {
+                field_positions.push(p);
+            }
             entries.push((group, present.then_some(i), slot.clone()));
+        }
+        field_positions.sort_unstable();
+        field_positions.dedup();
+        if !field_positions.is_empty() && !group_pos_sets[group].contains(&field_positions) {
+            group_pos_sets[group].push(field_positions);
         }
         let key_prefix = if field.is_all() {
             String::new()
@@ -5229,9 +5242,34 @@ fn score_field_query_with_synonyms(
     all_positions.sort_unstable();
     all_positions.dedup();
 
-    // Fast skip: every required (group, position) must have at least one
-    // present field slot covering it that is not missing from this segment.
-    let mut covered_possible = vec![false; all_positions.len()];
+    // Fast skip: in every group with active positions, at least one field's
+    // non-empty position set must be coverable in this segment.
+    let num_pos = all_positions.len();
+    let words = num_pos.div_ceil(64).max(1);
+    let mut group_req_masks: Vec<Vec<Vec<u64>>> = Vec::with_capacity(groups.len());
+    for (group, sets) in group_pos_sets.iter().enumerate() {
+        let mut masks = Vec::with_capacity(sets.len());
+        for positions in sets {
+            let mut m = vec![0u64; words];
+            for &p in positions {
+                if let Ok(bit) = all_positions.binary_search(&(group, p)) {
+                    m[bit / 64] |= 1u64 << (bit % 64);
+                }
+            }
+            masks.push(m);
+        }
+        group_req_masks.push(masks);
+    }
+    let masks_satisfy = |have: &[u64]| -> bool {
+        group_req_masks.iter().all(|req_list| {
+            req_list.is_empty()
+                || req_list
+                    .iter()
+                    .any(|req| have.iter().zip(req).all(|(h, r)| (h & r) == *r))
+        })
+    };
+
+    let mut covered_possible = vec![0u64; words];
     for (group, field_idx, slot) in &entries {
         let Some(field_idx) = field_idx else {
             continue;
@@ -5242,7 +5280,7 @@ fn score_field_query_with_synonyms(
         }
         for p in slot.position..slot.position.saturating_add(slot.span_len) {
             if let Ok(idx) = all_positions.binary_search(&(*group, p)) {
-                covered_possible[idx] = true;
+                covered_possible[idx / 64] |= 1u64 << (idx % 64);
             }
         }
     }
@@ -5252,12 +5290,10 @@ fn score_field_query_with_synonyms(
              (evicted or corrupt) — retry after rehydration"
         )));
     }
-    if covered_possible.iter().any(|&ok| !ok) {
+    if !masks_satisfy(&covered_possible) {
         return Ok(DocScores::default());
     }
 
-    let num_pos = all_positions.len();
-    let words = num_pos.div_ceil(64).max(1);
     let mut doc_state: HashMap<u32, (f64, Vec<u64>), rustc_hash::FxBuildHasher> =
         HashMap::default();
     for (group, field_idx, slot) in &entries {
@@ -5297,13 +5333,9 @@ fn score_field_query_with_synonyms(
             }
         }
     }
-    let mut full = vec![0u64; words];
-    for bit in 0..num_pos {
-        full[bit / 64] |= 1u64 << (bit % 64);
-    }
     Ok(doc_state
         .into_iter()
-        .filter(|(_, (_, mask))| *mask == full)
+        .filter(|(_, (_, mask))| masks_satisfy(mask))
         .map(|(doc, (score, _))| (doc, score))
         .collect())
 }
@@ -5346,6 +5378,11 @@ fn score_field_query(
     // query needs each of its own slots matched.
     let mut slots: std::collections::BTreeMap<(usize, u32), Vec<(usize, String)>> =
         std::collections::BTreeMap::new();
+    // Distinct non-empty slot sets per group across queried fields (#946):
+    // when language-specific fields use different stopword lists (e.g.
+    // `title_en` drops "the" while `title_si` keeps it), an AND query matches
+    // a document that covers any queried field's non-empty slot set.
+    let mut group_slot_sets: Vec<Vec<Vec<u32>>> = vec![Vec::new(); groups.len()];
     let fields = groups
         .iter()
         .enumerate()
@@ -5353,7 +5390,9 @@ fn score_field_query(
     for (i, (group, analysis, field)) in fields.enumerate() {
         let reading = analysis.for_field(segment_analysis, &field.field);
         let present = field.is_all() || field_index.fields.contains_key(&field.field);
+        let mut field_slots: Vec<u32> = Vec::new();
         for (term, slot) in &reading.positioned {
+            field_slots.push(*slot);
             let entry = slots.entry((group, *slot)).or_default();
             if present {
                 let key = if field.is_all() {
@@ -5363,6 +5402,11 @@ fn score_field_query(
                 };
                 entry.push((i, key));
             }
+        }
+        field_slots.sort_unstable();
+        field_slots.dedup();
+        if !field_slots.is_empty() && !group_slot_sets[group].contains(&field_slots) {
+            group_slot_sets[group].push(field_slots);
         }
         scoring.push(if present && !field.is_all() {
             let stats = &field_index.fields[&field.field];
@@ -5419,6 +5463,82 @@ fn score_field_query(
         }
         return max_score_union(lists, k, segment, rejected, &length_of);
     }
+    // Heterogeneous multi-language `AND` (#946): when fields in a group have
+    // different stopword lists and therefore produce different non-empty slot
+    // sets, accumulate BM25 across all slots and accept documents whose
+    // matched slots cover at least one field's slot set in every group.
+    let heterogeneous_and = operator != kosha_core::QueryOperator::Or
+        && group_slot_sets.iter().any(|sets| sets.len() > 1);
+    if heterogeneous_and {
+        let all_slots: Vec<(usize, u32)> = slots.keys().copied().collect();
+        let num_slots = all_slots.len();
+        let words = num_slots.div_ceil(64).max(1);
+        let mut group_req_masks: Vec<Vec<Vec<u64>>> = Vec::with_capacity(groups.len());
+        for (group, sets) in group_slot_sets.iter().enumerate() {
+            let mut masks = Vec::with_capacity(sets.len());
+            for s_list in sets {
+                let mut m = vec![0u64; words];
+                for &s in s_list {
+                    if let Ok(bit) = all_slots.binary_search(&(group, s)) {
+                        m[bit / 64] |= 1u64 << (bit % 64);
+                    }
+                }
+                masks.push(m);
+            }
+            group_req_masks.push(masks);
+        }
+        let mut block: Vec<ScoringPosting> = Vec::with_capacity(SCORING_BLOCK_LEN);
+        let mut doc_state: HashMap<u32, (f64, Vec<u64>), rustc_hash::FxBuildHasher> =
+            HashMap::default();
+        for (bit, keys) in slots.values().enumerate() {
+            let word = bit / 64;
+            let mask_bit = 1u64 << (bit % 64);
+            for (i, key) in keys {
+                let Some((_, postings)) = reader
+                    .read_scoring_postings_for_terms(std::slice::from_ref(key))?
+                    .pop()
+                else {
+                    continue;
+                };
+                let field = &scoring[*i];
+                let scorer = field.scorer.as_ref().unwrap_or(combined);
+                let segment_df = u32::try_from(postings.doc_count()).unwrap_or(u32::MAX);
+                let df = scorer.doc_frequency(key, segment_df);
+                for_each_scoring_posting(&postings, &mut block, segment, |doc_seq, tf| {
+                    if rejected(doc_seq) {
+                        return;
+                    }
+                    let Some(length) = length_of(field, doc_seq) else {
+                        return;
+                    };
+                    let st = doc_state
+                        .entry(doc_seq)
+                        .or_insert_with(|| (0.0, vec![0u64; words]));
+                    st.0 += field.boost * scorer.score_term(tf, df, length);
+                    st.1[word] |= mask_bit;
+                })?;
+            }
+            if !reader.is_tiered() && reader.take_blob_read_failure() {
+                return Err(KoshaError::CorruptSegment(format!(
+                    "segment {segment}: posting blob unreadable for a present field term \
+                     (evicted or corrupt) — retry after rehydration"
+                )));
+            }
+        }
+        return Ok(doc_state
+            .into_iter()
+            .filter(|(_, (_, have))| {
+                group_req_masks.iter().all(|req_list| {
+                    req_list.is_empty()
+                        || req_list
+                            .iter()
+                            .any(|req| have.iter().zip(req).all(|(h, r)| (h & r) == *r))
+                })
+            })
+            .map(|(doc, (score, _))| (doc, score))
+            .collect());
+    }
+
     // `(doc_seq, tf)` only: this scorer never reads positions (a phrase
     // restricted to fields is matched on the general path).
     let mut union = SlotUnion::new(
@@ -41893,5 +42013,177 @@ mod unseen_bm25_pruning_tests {
             .unwrap();
         assert_eq!(res.results.len(), 1);
         assert_eq!(res.results[0].doc_id.0, "d-seg0");
+    }
+
+    #[test]
+    fn multilingual_multifield_and_and_ranking() {
+        use kosha_core::{Field, SegmentId};
+        use kosha_segment::SegmentWriter;
+        let dir = tempfile::tempdir().unwrap();
+        let ns = NamespaceId("multi-lang".into());
+        let s0 = SegmentId("seg-0".into());
+
+        let schema = kosha_core::NamespaceSchema {
+            fields: std::collections::BTreeMap::from([
+                (
+                    "title_en".into(),
+                    kosha_core::FieldSchema {
+                        analyzer: vec!["english".into()],
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "title_si".into(),
+                    kosha_core::FieldSchema {
+                        analyzer: vec!["sinhala".into()],
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "title_ta".into(),
+                    kosha_core::FieldSchema {
+                        analyzer: vec!["tamil".into()],
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "body".into(),
+                    kosha_core::FieldSchema {
+                        analyzer: vec![
+                            "standard@2".into(),
+                            "lowercase".into(),
+                            "asciifolding".into(),
+                        ],
+                        ..Default::default()
+                    },
+                ),
+            ]),
+            ..Default::default()
+        };
+        let analysis_cfg = schema.resolve().unwrap();
+
+        let mut w = SegmentWriter::new(s0.clone(), dir.path().join(&ns.0).join(&s0.0))
+            .with_analysis(&analysis_cfg);
+        // English docs
+        w.add_document(
+            DocumentId("en-exact".into()),
+            vec![Field::text("title_en", "running recipes")],
+        );
+        w.add_document(
+            DocumentId("en-long".into()),
+            vec![Field::text(
+                "title_en",
+                "guide for running outdoor trail snacks and homemade kitchen recipes daily",
+            )],
+        );
+        w.add_document(
+            DocumentId("en-partial".into()),
+            vec![Field::text("title_en", "running shoes")],
+        );
+        // Sinhala docs
+        w.add_document(
+            DocumentId("si-exact".into()),
+            vec![Field::text("title_si", "නගර ආහාර")],
+        );
+        w.add_document(
+            DocumentId("si-long".into()),
+            vec![Field::text(
+                "title_si",
+                "කොළඹ නගරයේ සාම්ප්‍රදායික කොත්තු බිරියානි රොටී ආහාර විස්තර",
+            )],
+        );
+        w.add_document(
+            DocumentId("si-partial".into()),
+            vec![Field::text("title_si", "නගරය පමණක්")],
+        );
+        // Tamil docs
+        w.add_document(
+            DocumentId("ta-exact".into()),
+            vec![Field::text("title_ta", "உணவு கடை")],
+        );
+        w.add_document(
+            DocumentId("ta-long".into()),
+            vec![Field::text(
+                "title_ta",
+                "சென்னை நகரத்தில் சுவையான பாரம்பரிய உணவு வகைகள் கிடைக்கும் கடை",
+            )],
+        );
+        w.add_document(
+            DocumentId("ta-partial".into()),
+            vec![Field::text("title_ta", "உணவு மட்டுமே")],
+        );
+        // Mixed-script / romanized doc in `body`
+        w.add_document(
+            DocumentId("mixed-1".into()),
+            vec![Field::text("body", "Café Kōttu කොත්තු கொத்து Colombo")],
+        );
+        let footer = w.finalize(Bm25Params::default()).unwrap();
+
+        let manifest = Manifest {
+            version: 1,
+            segments: vec![ManifestEntry {
+                segment_id: s0,
+                doc_count: footer.doc_count,
+                time_bounds: None,
+                inverted_prefix_index: false,
+            }],
+            schema: Some(schema),
+            ..Default::default()
+        };
+
+        let searcher = Searcher::new(dir.path().to_path_buf());
+        let search_fields = ["title_en^2", "title_si^2", "title_ta^2", "body"];
+
+        // 1. English query with English stopword ("the"): `title_en` drops "the" while
+        //    `title_si`/`title_ta`/`body` keep it — AND must still match English docs and
+        //    rank the concise title above the long one.
+        let q_en = syn_query(serde_json::json!({
+            "query_text": "the running recipe",
+            "fields": search_fields,
+            "operator": "and",
+            "max_results": 10
+        }));
+        let res_en = searcher.search(&ns, &manifest, &q_en, None).unwrap();
+        let ids_en: Vec<&str> = res_en.results.iter().map(|r| r.doc_id.0.as_str()).collect();
+        assert_eq!(ids_en, vec!["en-exact", "en-long"]);
+
+        // 2. Sinhala query with Sinhala stopword ("සහ") and inflected forms ("නගරයේ", "ආහාරය"):
+        //    `title_si` drops "සහ" and stems both nouns; concise title ranks #1; partial excluded.
+        let q_si = syn_query(serde_json::json!({
+            "query_text": "නගරයේ සහ ආහාරය",
+            "fields": search_fields,
+            "operator": "and",
+            "max_results": 10
+        }));
+        let res_si = searcher.search(&ns, &manifest, &q_si, None).unwrap();
+        let ids_si: Vec<&str> = res_si.results.iter().map(|r| r.doc_id.0.as_str()).collect();
+        assert_eq!(ids_si, vec!["si-exact", "si-long"]);
+
+        // 3. Tamil query with Tamil stopword ("மற்றும்") and inflected forms ("உணவுகள்", "கடைகள்"):
+        //    `title_ta` drops "மற்றும்" and stems both nouns; concise title ranks #1; partial excluded.
+        let q_ta = syn_query(serde_json::json!({
+            "query_text": "உணவுகள் மற்றும் கடைகள்",
+            "fields": search_fields,
+            "operator": "and",
+            "max_results": 10
+        }));
+        let res_ta = searcher.search(&ns, &manifest, &q_ta, None).unwrap();
+        let ids_ta: Vec<&str> = res_ta.results.iter().map(|r| r.doc_id.0.as_str()).collect();
+        assert_eq!(ids_ta, vec!["ta-exact", "ta-long"]);
+
+        // 4. Mixed-script + romanized query matches `body` (`standard@2` + `lowercase` + `asciifolding`).
+        let q_mixed = syn_query(serde_json::json!({
+            "query_text": "cafe kottu කොත්තු",
+            "fields": search_fields,
+            "operator": "and",
+            "max_results": 10
+        }));
+        let res_mixed = searcher.search(&ns, &manifest, &q_mixed, None).unwrap();
+        let ids_mixed: Vec<&str> = res_mixed
+            .results
+            .iter()
+            .map(|r| r.doc_id.0.as_str())
+            .collect();
+        assert_eq!(ids_mixed, vec!["mixed-1"]);
     }
 }

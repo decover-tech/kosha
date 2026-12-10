@@ -26,7 +26,7 @@ HTTP routes, exports, schema changes, and authorization are linked below.
 | Sparse vectors | `SparseVector` fields hold `{"indices": [..], "values": [..]}` (indices unique, values finite). `sparse_knn: {"field", "indices", "values", "k", "filter"}` returns the `k` (default 10, at most 10,000) documents with the highest exact dot product; only documents sharing a dimension with the query are scored, and it cannot be combined with `knn` or `query_text` (#806) |
 | Namespace pinning | `POST /v1/namespaces/{ns}/metadata {"pinning": {"replicas": N}}` (admin key, 1 to 16; `0`/`null` unpins; `GET` reads it) pins a namespace to the dedicated query pool (`k8s/components/pinned-pool`). Shared pods forward its searches there, falling back to serving locally; pinned-pool pods keep it warm; usage bills `pinned_bytes` (stored bytes x replicas) hourly; namespace stats show `pinning` |
 | Private networking | AWS PrivateLink / GCP PSC through `k8s/components/private-link`. Tenants on `KOSHA_PRIVATE_ONLY_TENANTS` are refused (403) unless the client address is in `KOSHA_PRIVATE_NETWORK_CIDRS`. The cloud endpoint service / service attachment is provisioned by hand |
-| Configurable analyzers | Per-field `analyzer` and optional query-time `search_analyzer` in the namespace schema: `standard`, `standard@2` (Unicode), `keyword`, `lowercase`, `whitespace`, `cjk`, 18 language analyzers, plus `lowercase` / `asciifolding` / `stop` / `stem` / `stop_<language>` / `stem_<language>` / `edge_ngram` / `synonym:<set>` filters. See [Analyzers](#analyzers) |
+| Configurable analyzers | Per-field `analyzer` and optional query-time `search_analyzer` in the namespace schema: `standard`, `standard@2` (Unicode), `keyword`, `lowercase`, `whitespace`, `cjk`, 19 language analyzers (`arabic` … `sinhala` … `tamil` … `turkish`), plus `lowercase` / `asciifolding` / `stop` / `stem` / `stop_<language>` / `stem_<language>` / `edge_ngram` / `synonym:<set>` filters. See [Analyzers](#analyzers) |
 | User-defined synonyms | Tenant-scoped Solr-format synonym sets (`/v1/synonyms/{name}`, #947) attached at query time via `"synonym:<set>"` in `analyzer` or `search_analyzer` (and OpenSearch inline `synonym` / `synonym_graph` filters). Supports equivalent (`a, b, c`) and explicit one-way (`a => b`) rules, multi-word phrases (up to 6 tokens), blended-IDF scoring so synonyms never outscore direct matches, and live updates without reindexing. Works with BM25, multi-field queries, `match_phrase`, `fuzzy`, `match_bool_prefix`, and `match_phrase` `last_as_prefix`. |
 | `wildcard` | Per-field pattern match, case-insensitive by default |
 | `fuzzy` | Typo-tolerant term matching: `"fuzzy": {"field": "content", "value": "recieve", "fuzziness": 1}` finds `receive`. `fuzziness` is `0`, `1`, `2` or `"auto"` (default; Elasticsearch `AUTO:3,6`: exact below 3 characters, one edit up to 5, two from 6; `"auto:low,high"` moves the thresholds). An edit is an insertion, deletion, substitution or — with `transpositions` (default `true`) — a swap of adjacent characters. `prefix_length` (default 0) leading characters must match exactly and make expansion cheaper; `max_expansions` (default 50, at most 1024) caps the terms each token expands to per segment, nearest first, the exact term always kept. A non-exact match must leave a character of the shorter string untouched (`ox` never matches `o`). The value is analyzed with each segment's own analyzer and every token is expanded against that segment's sorted term dictionary (a Levenshtein-automaton walk that skips whole prefix ranges); several tokens combine with `operator` (AND by default). Scoring is tiered so **an exact match always outranks a one-edit match, which always outranks a two-edit one**: per token, `score = (2 − edits) + tf_norm` with `tf_norm ∈ (0, 1]` BM25's length-normalized tf saturation (namespace `avgdl`); no IDF, since expansions differ per segment. `field` (`""` / `_all` / `*` = every `Text` field) restricts it to one field's postings; segments written before per-field indexes answer from their combined index. Its own lexical query: not combinable with `query_text` / `fields` / `wildcard` / `match_phrase`, but can be the lexical leg of a hybrid request and takes `rank_by`. Segments are bloom-pruned for 0- and 1-edit tokens (see [Fuzzy bloom](#fuzzy-bloom)). Runs on an exhaustive path (no block-max WAND). On 1M docs x 30 words in 8 segments (1.08M distinct terms), warm: ~0.5–1 ms at 1 edit and ~3.5–4.5 ms at 2 edits for mid-frequency and rare words, ~10–14 ms when an expansion is a very frequent word (every posting is scored; the exact `query_text` WAND query takes 0.5 ms). The dictionary walk itself is ~0.2 ms per segment at 1 edit and ~2 ms at 2 edits (~0.3 ms with `prefix_length: 2`). Non-fuzzy queries are unchanged (`cargo bench -p kosha-query --bench fuzzy_expansion`) |
@@ -513,7 +513,7 @@ The first name picks the analyzer, every later name appends a filter:
 | `keyword` | The whole value, untouched — one token, case-sensitive |
 | `lowercase` | The whole value, lowercased — one token |
 | `whitespace` | Split on whitespace; case and punctuation kept |
-| `arabic`, `danish`, `dutch`, `english`, `finnish`, `french`, `german`, `greek`, `hungarian`, `italian`, `norwegian`, `portuguese`, `romanian`, `russian`, `spanish`, `swedish`, `tamil`, `turkish` | Language analyzer: `standard@2`, `lowercase`, `stop_<language>` (none for `tamil`) and `stem_<language>`, like Elasticsearch's language analyzers. The field's `stopwords` replace the built-in list |
+| `arabic`, `danish`, `dutch`, `english`, `finnish`, `french`, `german`, `greek`, `hungarian`, `italian`, `norwegian`, `portuguese`, `romanian`, `russian`, `sinhala`, `spanish`, `swedish`, `tamil`, `turkish` | Language analyzer (19 languages, #804, #946): `standard@2`, `lowercase`, `stop_<language>`, and `stem_<language>`, like Elasticsearch's language analyzers. The field's `stopwords` replace the built-in list |
 | `path_hierarchy` | Every `/`-prefix of the value, case kept: `/a/b/c` → `/a` `/a/b` `/a/b/c`. For folder filters: `contains_tokens` on `/a/b` matches everything under it |
 | `cjk` | Chinese, Japanese and Korean (#814): each run of Han, Hiragana, Katakana or Hangul becomes overlapping bigrams (`東京都` to `東京`, `京都`; a lone character stays a unigram), like Lucene's `CJKBigramFilter`; other text is split like `standard@2`; lowercased. Dictionary-free, so a single shared character no longer matches, and a phrase query matches the bigrams in order. A server older than #814 cannot open a segment written with it |
 
@@ -522,9 +522,9 @@ The first name picks the analyzer, every later name appends a filter:
 | `lowercase` | Unicode lowercase |
 | `stop` | Drop stopwords: Lucene's 33-word English list, or the field's `stopwords` (`default_stopwords` for `default_analyzer`). Applied to the query too; a query of only stopwords matches nothing |
 | `stem` | English Snowball stemmer (`rust-stemmers`): `running`, `runs` and `run` all match each other |
-| `stem_<language>` | That language's Snowball stemmer, for any language in the analyzer list above (`stem_french`: `chanteuses` and `chanteuse` match) |
-| `stop_<language>` | That language's built-in stopword list (Snowball or Lucene lists; none for `tamil`), or the field's `stopwords` |
-| `asciifolding` | Folds diacritics and ligatures to ASCII, like Lucene's `ASCIIFoldingFilter`: `café`, `Müller`, `straße` and `ﬁle` index as `cafe`, `muller`, `strasse` and `file`. Greek, Cyrillic and CJK letters are kept. Put it after `lowercase` and before `stop` / `stem` |
+| `stem_<language>` | Language stemmer for any of the 19 supported languages above: Snowball (`rust-stemmers`) for 18 languages (`arabic` … `tamil`, `turkish`) and a conservative Unicode NFC light suffix stemmer for `sinhala` (#946) |
+| `stop_<language>` | Built-in stopword list for any of the 19 supported languages above (Snowball/Lucene lists plus curated Unicode NFC function-word lists for `sinhala` and `tamil`, #946), or the field's `stopwords` |
+| `asciifolding` | Folds Latin diacritics and ligatures to ASCII, like Lucene's `ASCIIFoldingFilter`: `café`, `Müller`, `straße`, `kōttu` and `ﬁle` index as `cafe`, `muller`, `strasse`, `kottu` and `file`. Non-Latin scripts (Sinhala, Tamil, Greek, Cyrillic, Arabic, CJK) are preserved untouched. Put it after `lowercase` and before `stop` / `stem` |
 | `edge_ngram` | Index-time-only prefix n-grams (#945): `edge_ngram` (defaults `1..=20`), `edge_ngram:MIN:MAX`, or `edge_ngram:MIN:MAX:preserve_original` (`1 <= MIN <= MAX <= 64`). Emits every leading character prefix in `MIN..=MAX` at the same token position (counting once toward BM25 field length so `dl`/`avgdl` are not inflated). Stripped automatically on the query side so normal queries like `"ram"` match `"ramen"` directly without expanding into unrelated prefixes |
 | `synonym:<set>` | Query-time-only tenant synonym expansion (#947): references a synonym set created via `PUT /v1/synonyms/<set>` (up to 10,000 sets per tenant, 5,000 Solr rules per set, 6 tokens per phrase, 32 expansions per slot). Stripped automatically at index time so segment footers stay immutable; attach in `analyzer` or `search_analyzer` / `default_search_analyzer` and update rules live without reindexing |
 
@@ -533,6 +533,47 @@ string as `Text`). The combined index (a query without `fields`) holds every tex
 so a query matches a document if it matches one analysis of the query across its fields — e.g. a
 stemmed `title` term and an unstemmed `body` term together. A `fields` query reads each listed
 field with that field's own chain.
+
+### Multilingual and mixed-script text
+
+Choose the analyzer strategy based on whether a field's language is known ahead of time (#946):
+
+- **Mixed-script, romanized, or unknown-language fields** (for example, a single field holding
+  English, Sinhala, Tamil, and romanized dish names together): use
+  `["standard@2", "lowercase", "asciifolding"]` with **no language stemmer**. `standard@2` splits
+  at Unicode UAX #29 boundaries while keeping Indic vowel signs and ZWJ conjuncts (such as `ශ්‍රී`)
+  intact, and `asciifolding` normalizes romanized accents (`kōttu` → `kottu`, `café` → `cafe`)
+  without altering Sinhala, Tamil, Arabic, Greek, Cyrillic, or CJK characters.
+- **One field per language** when the language is known: give each language its own field and
+  language analyzer (`english`, `sinhala`, `tamil`, `cjk`, etc.), and query across them with
+  `fields`. Each field scores with its own postings, document lengths, and `avgdl`, and multi-field
+  `AND` queries respect per-language stopwords so a stopword dropped by one language's analyzer
+  (e.g. English `the` or Sinhala `සහ`) does not block matches in that language's field.
+- **Cross-lingual / cross-script retrieval** (for example, an English query matching a Sinhala or
+  Tamil document): pair the lexical fields below with a `Vector` field using
+  `multilingual-e5-small@1` (`docs/configuration.md`) in a hybrid search.
+
+```json
+POST /v1/namespaces/catalog/schema
+{
+  "fields": {
+    "title_en": {"analyzer": ["english"]},
+    "title_si": {"analyzer": ["sinhala"]},
+    "title_ta": {"analyzer": ["tamil"]},
+    "body":     {"analyzer": ["standard@2", "lowercase", "asciifolding"]}
+  },
+  "default_analyzer": ["standard@2", "lowercase", "asciifolding"]
+}
+```
+
+```json
+POST /v1/namespaces/catalog/search
+{
+  "query_text": "නගරයේ සහ ආහාරය",
+  "fields": ["title_en^2", "title_si^2", "title_ta^2", "body"],
+  "max_results": 10
+}
+```
 
 **Compatibility.** Each segment records the chains it was written with in its footer, and every
 query is analyzed per segment with those chains, so changing the schema (or the tokenizer version)
