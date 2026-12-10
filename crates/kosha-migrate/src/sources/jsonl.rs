@@ -165,6 +165,7 @@ impl SourceConnector for JsonlConnector {
             estimated_bytes: Some(estimated_bytes),
             fields: fields_info,
             schema,
+            synonym_sets: std::collections::BTreeMap::new(),
             warnings,
         })
     }

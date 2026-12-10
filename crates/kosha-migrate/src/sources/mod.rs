@@ -1,13 +1,26 @@
-//! Built-in file and object-store source connectors (Parquet, Arrow IPC, JSONL, CSV).
+//! Built-in file, object-store, and remote vector/search database source
+//! connectors (Parquet, Arrow IPC, JSONL, CSV, Qdrant, Pinecone, Weaviate,
+//! Meilisearch, Typesense).
 
 pub mod csv;
+pub(crate) mod http_util;
 pub mod jsonl;
+pub mod meilisearch;
 pub mod parquet;
+pub mod pinecone;
+pub mod qdrant;
 pub mod storage;
+pub mod typesense;
+pub mod weaviate;
 
 pub use self::csv::CsvConnector;
 pub use self::jsonl::JsonlConnector;
+pub use self::meilisearch::{MeilisearchConfig, MeilisearchConnector};
 pub use self::parquet::{ArrowIpcConnector, ParquetConnector};
+pub use self::pinecone::{PineconeConfig, PineconeConnector};
+pub use self::qdrant::{QdrantConfig, QdrantConnector};
+pub use self::typesense::{TypesenseConfig, TypesenseConnector};
+pub use self::weaviate::{WeaviateConfig, WeaviateConnector};
 
 use crate::connector::{MigrateError, SourceConnector};
 use crate::schema::FieldMappingConfig;

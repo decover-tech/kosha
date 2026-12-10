@@ -22,6 +22,8 @@ pub use schema::{
 };
 pub use sources::{
     build_file_connector, ArrowIpcConnector, CsvConnector, FileSourceKind, JsonlConnector,
-    ParquetConnector,
+    MeilisearchConfig, MeilisearchConnector, ParquetConnector, PineconeConfig, PineconeConnector,
+    QdrantConfig, QdrantConnector, TypesenseConfig, TypesenseConnector, WeaviateConfig,
+    WeaviateConnector,
 };
 pub use writer::{HttpKoshaSink, HttpSinkConfig, KoshaSink, NamespaceStats};
