@@ -27,8 +27,10 @@ use crate::posting::{Posting, PostingEntry, PostingId};
 use crate::rng::DeterministicRng;
 use crate::{validate_config, ClusterIndex, ClusterIndexConfig};
 
+/// Takes the vectors by value: each one moves into the leaf posting that
+/// ends up holding it, so the built index is the only copy.
 pub(crate) fn build(
-    vectors: &[(u32, Vec<f32>)],
+    vectors: Vec<(u32, Vec<f32>)>,
     config: ClusterIndexConfig,
 ) -> Result<ClusterIndex, VectorIndexError> {
     validate_config(&config)?;
@@ -37,7 +39,7 @@ pub(crate) fn build(
         return Ok(ClusterIndex::empty(config));
     }
 
-    for (_, v) in vectors {
+    for (_, v) in &vectors {
         if v.len() != config.dim {
             return Err(VectorIndexError::DimensionMismatch {
                 expected: config.dim,
@@ -46,20 +48,22 @@ pub(crate) fn build(
         }
     }
     let mut seen = HashSet::with_capacity(vectors.len());
-    for (id, _) in vectors {
+    for (id, _) in &vectors {
         if !seen.insert(*id) {
             return Err(VectorIndexError::DuplicateId(*id));
         }
     }
 
     let mut rng = DeterministicRng::new(config.seed);
-    let by_id: HashMap<u32, &Vec<f32>> = vectors.iter().map(|(id, v)| (*id, v)).collect();
+    let mut stack: Vec<Vec<u32>> = vec![vectors.iter().map(|(id, _)| *id).collect()];
+    // Groups on the stack are disjoint, so a vector is read by bisection
+    // only until its leaf is emitted, and then moved into it.
+    let mut by_id: HashMap<u32, Vec<f32>> = vectors.into_iter().collect();
     let mut postings: Vec<Posting> = Vec::new();
 
-    let mut stack: Vec<Vec<u32>> = vec![vectors.iter().map(|(id, _)| *id).collect()];
     while let Some(group) = stack.pop() {
         if group.len() <= config.max_posting_size {
-            postings.push(leaf_posting(&group, &by_id, config.dim));
+            postings.push(leaf_posting(&group, &mut by_id, config.dim));
             continue;
         }
 
@@ -70,7 +74,7 @@ pub(crate) fn build(
             // Degenerate group (e.g. every member numerically identical) —
             // emit as one oversized leaf rather than looping forever trying
             // to bisect something that won't separate.
-            postings.push(leaf_posting(&group, &by_id, config.dim));
+            postings.push(leaf_posting(&group, &mut by_id, config.dim));
             continue;
         }
         stack.push(result.left_ids);
@@ -345,13 +349,14 @@ fn angle(cos: f32) -> f32 {
     cos.clamp(-1.0, 1.0).acos()
 }
 
-fn leaf_posting(group: &[u32], by_id: &HashMap<u32, &Vec<f32>>, dim: usize) -> Posting {
+/// Moves `group`'s vectors out of `by_id` into one posting.
+fn leaf_posting(group: &[u32], by_id: &mut HashMap<u32, Vec<f32>>, dim: usize) -> Posting {
     let centroid = mean_vector(group.iter().map(|id| by_id[id].as_slice()), dim);
     let entries = group
         .iter()
         .map(|id| PostingEntry {
             id: *id,
-            vector: by_id[id].clone(),
+            vector: by_id.remove(id).expect("each id is in exactly one leaf"),
             deleted: false,
             version: 0,
         })

@@ -250,6 +250,21 @@ pub struct PostingSnapshot {
     pub radius: f32,
 }
 
+impl PostingSnapshot {
+    /// `radius` computed from `entries`.
+    fn new(centroid: Vec<f32>, entries: Vec<(u32, Vec<f32>)>) -> Self {
+        let radius = entries
+            .iter()
+            .map(|(_, v)| cosine_distance(&centroid, v))
+            .fold(0.0f32, f32::max);
+        Self {
+            centroid,
+            entries,
+            radius,
+        }
+    }
+}
+
 /// A SPANN-style cluster/posting ANN index, kept balanced by LIRE.
 ///
 /// Rebalancing (`Split`/`Merge`/`Reassign`) runs **synchronously inline** at
@@ -283,6 +298,15 @@ impl ClusterIndex {
     /// dimensionality matching `config.dim`.
     pub fn build(
         vectors: &[(u32, Vec<f32>)],
+        config: ClusterIndexConfig,
+    ) -> Result<Self, VectorIndexError> {
+        build::build(vectors.to_vec(), config)
+    }
+
+    /// [`Self::build`] that takes the vectors by value and moves them into
+    /// the index instead of copying them.
+    pub fn build_owned(
+        vectors: Vec<(u32, Vec<f32>)>,
         config: ClusterIndexConfig,
     ) -> Result<Self, VectorIndexError> {
         build::build(vectors, config)
@@ -636,19 +660,26 @@ impl ClusterIndex {
                 let p = self.postings[pid]
                     .as_ref()
                     .expect("active_posting_ids only yields Some slots");
-                let entries: Vec<(u32, Vec<f32>)> =
-                    p.live_entries().map(|e| (e.id, e.vector.clone())).collect();
-                // Free byproduct of the pass that already visits every
-                // live entry to clone it — no second scan.
-                let radius = entries
-                    .iter()
-                    .map(|(_, v)| cosine_distance(&p.centroid, v))
-                    .fold(0.0f32, f32::max);
-                PostingSnapshot {
-                    centroid: p.centroid.clone(),
-                    entries,
-                    radius,
-                }
+                let entries = p.live_entries().map(|e| (e.id, e.vector.clone())).collect();
+                PostingSnapshot::new(p.centroid.clone(), entries)
+            })
+            .collect()
+    }
+
+    /// [`Self::snapshot`] that consumes the index and moves its vectors
+    /// into the snapshot instead of copying them.
+    pub fn into_snapshot(self) -> Vec<PostingSnapshot> {
+        self.postings
+            .into_iter()
+            .flatten()
+            .map(|p| {
+                let entries = p
+                    .entries
+                    .into_iter()
+                    .filter(|e| !e.deleted)
+                    .map(|e| (e.id, e.vector))
+                    .collect();
+                PostingSnapshot::new(p.centroid, entries)
             })
             .collect()
     }

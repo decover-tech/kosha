@@ -726,12 +726,14 @@ impl SegmentWriter {
         if vectors.is_empty() {
             return None;
         }
+        let len = vectors.len();
         let index =
-            kosha_vector_spfresh::ClusterIndex::build(&vectors, vector_cluster_config(dim)).ok()?;
+            kosha_vector_spfresh::ClusterIndex::build_owned(vectors, vector_cluster_config(dim))
+                .ok()?;
         let base = self.field_lengths.len() as u32;
-        let mut order = Vec::with_capacity(vectors.len() + rest.len());
+        let mut order = Vec::with_capacity(len + rest.len());
         let mut seeds = Vec::new();
-        for posting in index.snapshot() {
+        for posting in index.into_snapshot() {
             let mut members: Vec<u32> = posting.entries.iter().map(|(id, _)| *id).collect();
             members.sort_unstable();
             let first = base + order.len() as u32;
@@ -1173,6 +1175,26 @@ impl SegmentWriter {
         self.output_dir.join(BUILD_DIR)
     }
 
+    /// Writes the segment file `name` by streaming `fill` into a file in
+    /// the build dir and renaming it into place, as `write_doc_store` does
+    /// with `doc_store.bin`: the bytes are the same, but the file is never
+    /// held in memory whole.
+    fn write_streamed<T>(
+        &self,
+        name: &str,
+        fill: impl FnOnce(&mut std::io::BufWriter<fs::File>) -> Result<T, KoshaError>,
+    ) -> Result<T, KoshaError> {
+        let dir = self.build_dir();
+        fs::create_dir_all(&dir)?;
+        let path = dir.join(name);
+        let mut out = std::io::BufWriter::new(fs::File::create(&path)?);
+        let value = fill(&mut out)?;
+        out.into_inner()
+            .map_err(|e| KoshaError::Io(e.into_error()))?;
+        fs::rename(&path, self.output_dir.join(name))?;
+        Ok(value)
+    }
+
     fn doc_store_sink(&mut self) -> Result<&mut DocStoreSink, KoshaError> {
         if self.doc_store.is_none() {
             let dir = self.build_dir();
@@ -1271,30 +1293,27 @@ impl SegmentWriter {
         if self.doc_vector_entries.is_empty() {
             return Ok(());
         }
-        let data_len: usize = self
-            .doc_vector_entries
-            .iter()
-            .map(|&(_, _, v)| self.buffered_vector(v).len() * 4)
-            .sum();
-        let mut buf = Vec::with_capacity(16 + self.doc_vector_entries.len() * 12 + data_len);
-        buf.extend_from_slice(&DOC_VECTORS_MAGIC.to_le_bytes());
-        buf.extend_from_slice(&(self.doc_vector_fields.len() as u32).to_le_bytes());
-        for name in &self.doc_vector_fields {
-            buf.extend_from_slice(&(name.len() as u32).to_le_bytes());
-            buf.extend_from_slice(name.as_bytes());
-        }
-        buf.extend_from_slice(&(self.doc_vector_entries.len() as u32).to_le_bytes());
-        for &(doc_seq, field_idx, v) in &self.doc_vector_entries {
-            buf.extend_from_slice(&doc_seq.to_le_bytes());
-            buf.extend_from_slice(&field_idx.to_le_bytes());
-            buf.extend_from_slice(&(self.buffered_vector(v).len() as u32).to_le_bytes());
-        }
-        for &(_, _, v) in &self.doc_vector_entries {
-            for x in self.buffered_vector(v) {
-                buf.extend_from_slice(&x.to_le_bytes());
+        // Streamed: the file is one more copy of every buffered vector.
+        self.write_streamed(DOC_VECTORS_FILE, |out| {
+            out.write_all(&DOC_VECTORS_MAGIC.to_le_bytes())?;
+            out.write_all(&(self.doc_vector_fields.len() as u32).to_le_bytes())?;
+            for name in &self.doc_vector_fields {
+                out.write_all(&(name.len() as u32).to_le_bytes())?;
+                out.write_all(name.as_bytes())?;
             }
-        }
-        self.backend.write(DOC_VECTORS_FILE, &buf)
+            out.write_all(&(self.doc_vector_entries.len() as u32).to_le_bytes())?;
+            for &(doc_seq, field_idx, v) in &self.doc_vector_entries {
+                out.write_all(&doc_seq.to_le_bytes())?;
+                out.write_all(&field_idx.to_le_bytes())?;
+                out.write_all(&(self.buffered_vector(v).len() as u32).to_le_bytes())?;
+            }
+            for &(_, _, v) in &self.doc_vector_entries {
+                for x in self.buffered_vector(v) {
+                    out.write_all(&x.to_le_bytes())?;
+                }
+            }
+            Ok(())
+        })
     }
 
     /// Write `inverted.idx` in the v3 table-of-contents layout (see
@@ -1734,16 +1753,7 @@ impl SegmentWriter {
             if column.vectors.is_empty() {
                 continue;
             }
-            let mut buf = Vec::new();
             let dim = column.dim as u32;
-            buf.extend_from_slice(&dim.to_le_bytes());
-            buf.extend_from_slice(&(column.vectors.len() as u32).to_le_bytes());
-            for &(doc_seq, ref v) in &column.vectors {
-                buf.extend_from_slice(&doc_seq.to_le_bytes());
-                for &val in v {
-                    buf.extend_from_slice(&val.to_le_bytes());
-                }
-            }
             // The flat format has no version field to tag quantization
             // with: it is always f32 (see `write_vectors_v2`).
             let meta = VectorFieldMeta {
@@ -1757,7 +1767,17 @@ impl SegmentWriter {
                 knn_segment_centroid: None,
                 radius_reference: None,
             };
-            self.backend.write(&meta.idx_file(), &buf)?;
+            self.write_streamed(&meta.idx_file(), |out| {
+                out.write_all(&dim.to_le_bytes())?;
+                out.write_all(&(column.vectors.len() as u32).to_le_bytes())?;
+                for &(doc_seq, ref v) in &column.vectors {
+                    out.write_all(&doc_seq.to_le_bytes())?;
+                    for &val in v {
+                        out.write_all(&val.to_le_bytes())?;
+                    }
+                }
+                Ok(())
+            })?;
             metas.push(meta);
         }
         Ok(metas)
@@ -1774,10 +1794,15 @@ impl SegmentWriter {
     /// single-column segment gets exactly the `vector.idx` +
     /// `vector.offsets` it always did, and further columns get
     /// `vector.<slot>.idx` + `vector.<slot>.offsets`.
-    fn write_vectors_v2(&self) -> Result<Vec<VectorFieldMeta>, KoshaError> {
+    ///
+    /// Takes the buffered columns: each is normalized and moved into its
+    /// index rather than copied, so a column is held once (`finalize` has
+    /// already written `doc_vectors.bin`, the only other reader).
+    fn write_vectors_v2(&mut self) -> Result<Vec<VectorFieldMeta>, KoshaError> {
         let write_version = vector_write_version();
-        let mut metas = Vec::with_capacity(self.vector_columns.len());
-        for (slot, column) in self.vector_columns.iter().enumerate() {
+        let columns = std::mem::take(&mut self.vector_columns);
+        let mut metas = Vec::with_capacity(columns.len());
+        for (slot, column) in columns.into_iter().enumerate() {
             if column.vectors.is_empty() {
                 continue;
             }
@@ -1804,15 +1829,7 @@ impl SegmentWriter {
                 requested
             };
             let seeds = self.vector_seeds.get(&column.name);
-            let (idx_bytes, offsets_bytes, build) = Self::encode_vector_column(
-                &column.vectors,
-                seeds,
-                quantization,
-                write_version,
-                self.vector_rebuild_trigger,
-                self.profile_vector_compaction,
-            )?;
-            let meta = VectorFieldMeta {
+            let mut meta = VectorFieldMeta {
                 name: column.name.clone(),
                 dim: column.dim as u32,
                 count: column.vectors.len() as u32,
@@ -1820,92 +1837,102 @@ impl SegmentWriter {
                 offsets: true,
                 quantization,
                 embedding_model: self.embedding_models.get(&column.name).cloned(),
+                // From the raw vectors, before they are normalized below.
                 knn_segment_centroid: self
                     .knn_segment_summaries
-                    .then(|| coarse_vector_centroid(column))
+                    .then(|| coarse_vector_centroid(&column))
                     .flatten(),
-                // Compaction outputs only: a flush segment's footer stays
-                // as it was before #464.
-                radius_reference: (self.record_radius_reference || seeds.is_some())
-                    .then_some(build.radius_reference)
-                    .flatten(),
+                radius_reference: None,
             };
+            let (offsets_bytes, build) = self.write_streamed(&meta.idx_file(), |out| {
+                Self::encode_vector_column(
+                    column.vectors,
+                    seeds,
+                    quantization,
+                    write_version,
+                    self.vector_rebuild_trigger,
+                    self.profile_vector_compaction,
+                    out,
+                )
+            })?;
+            // Compaction outputs only: a flush segment's footer stays as it
+            // was before #464.
+            meta.radius_reference = (self.record_radius_reference || seeds.is_some())
+                .then_some(build.radius_reference)
+                .flatten();
             self.vector_index_builds
                 .lock()
                 .unwrap()
                 .push(VectorIndexBuild {
-                    field: column.name.clone(),
+                    field: column.name,
                     ..build
                 });
-            self.backend.write(&meta.idx_file(), &idx_bytes)?;
             self.backend.write(&meta.offsets_file(), &offsets_bytes)?;
             metas.push(meta);
         }
         Ok(metas)
     }
 
-    /// Cluster one column's vectors and encode `(vector.idx bytes,
-    /// vector.offsets bytes)` for it. Every vector must share one
+    /// Cluster one column's vectors, write its `vector.idx` to `idx_out`
+    /// and return its `vector.offsets` bytes. Every vector must share one
     /// dimension (`buffer_vector` guarantees it). With `seeds`, the index
     /// is seeded from them and repaired by LIRE when they cover enough of
     /// the column (see [`Self::seed_vector_postings`]); otherwise it is
     /// clustered from scratch. A seeded column whose staleness signals
     /// cross `trigger` is clustered from scratch after all (#464).
+    ///
+    /// The column is taken by value and its vectors are moved, never
+    /// copied: normalized in place, into the index, and out into the
+    /// postings that are encoded, so one copy of the column is resident.
     fn encode_vector_column(
-        column: &[(u32, Vec<f32>)],
+        mut column: Vec<(u32, Vec<f32>)>,
         seeds: Option<&Vec<SeedGroup>>,
         quantization: VectorQuantization,
         write_version: u32,
         trigger: VectorRebuildTrigger,
         profile_compaction: bool,
-    ) -> Result<(Vec<u8>, Vec<u8>, VectorIndexBuild), KoshaError> {
+        idx_out: &mut impl Write,
+    ) -> Result<(Vec<u8>, VectorIndexBuild), KoshaError> {
         let dim = column[0].1.len();
+        let len = column.len();
         // Unit-norm (write version 3, on-disk header version 2): normalize
         // once here so the read path can score with a bare dot product.
-        // Clustering runs on the normalized copies too (spherical k-means —
+        // Clustering runs on the normalized vectors too (spherical k-means —
         // the geometry cosine actually ranks by), and snapshot centroids are
         // re-normalized afterwards because a mean of unit vectors is not
         // itself unit-length.
         let unit_norm = write_version >= 3;
-        let normalized: Vec<(u32, Vec<f32>)>;
-        let vectors: &[(u32, Vec<f32>)] = if unit_norm {
-            normalized = column
-                .iter()
-                .map(|(id, v)| {
-                    let mut v = v.clone();
-                    kosha_vector_spfresh::normalize_in_place(&mut v);
-                    (*id, v)
-                })
-                .collect();
-            &normalized
-        } else {
-            column
-        };
+        if unit_norm {
+            for (_, v) in &mut column {
+                kosha_vector_spfresh::normalize_in_place(v);
+            }
+        }
         let config = vector_cluster_config(dim);
         let seeded = match seeds {
-            Some(seeds) if !seeds.is_empty() => seed_cluster_index(vectors, seeds, config.clone()),
+            Some(seeds) if !seeds.is_empty() => {
+                seed_cluster_index(&mut column, seeds, config.clone())?
+            }
             _ => None,
         };
-        let build_from_scratch = |config| {
-            kosha_vector_spfresh::ClusterIndex::build(vectors, config).map_err(|e| {
-                // A real ClusterIndex::build failure here (practically
-                // always DimensionMismatch — inconsistent vector
-                // dimensionality across documents in the same
-                // segment) means the legacy writer above would have
-                // silently written ragged, unparseable bytes instead.
-                // Fail loud rather than emit a corrupt vector.idx.
-                KoshaError::CorruptSegment(format!("failed to build vector index: {e}"))
-            })
+        let build_from_scratch = |vectors, config| {
+            kosha_vector_spfresh::ClusterIndex::build_owned(vectors, config)
+                .map_err(vector_index_build_error)
         };
         let (mut postings, mut build) = match seeded {
             Some((index, mut build)) => {
-                let postings = index.snapshot();
-                build.measure_staleness(&postings, vectors.len());
+                let postings = index.into_snapshot();
+                build.measure_staleness(&postings, len);
                 match trigger.evaluate(&build) {
                     None => (postings, build),
                     Some(reason) => {
-                        let postings = build_from_scratch(config)?.snapshot();
-                        let fresh = radius_profile(&postings, vectors.len());
+                        // The seeded index held every vector of the column
+                        // (`column` is empty now): take them back, in the
+                        // column's doc_seq order.
+                        let mut vectors: Vec<(u32, Vec<f32>)> =
+                            postings.into_iter().flat_map(|p| p.entries).collect();
+                        vectors.sort_unstable_by_key(|&(doc_seq, _)| doc_seq);
+                        let postings = build_from_scratch(vectors, config)?.into_snapshot();
+                        let fresh = radius_profile(&postings, len);
                         build.lire = false;
                         build.rebuild = Some(reason);
                         build.radius_p50 = fresh.p50;
@@ -1916,8 +1943,8 @@ impl SegmentWriter {
                 }
             }
             None => {
-                let postings = build_from_scratch(config)?.snapshot();
-                let fresh = radius_profile(&postings, vectors.len());
+                let postings = build_from_scratch(column, config)?.into_snapshot();
+                let fresh = radius_profile(&postings, len);
                 let build = VectorIndexBuild {
                     radius_p50: fresh.p50,
                     radius_p90: fresh.p90,
@@ -1963,16 +1990,17 @@ impl SegmentWriter {
             (3, _) => UNIT_NORM_VECTOR_INDEX_VERSION,
             _ => VECTOR_INDEX_VERSION,
         };
-        let (idx, offsets) = encode_vector_index_v2(dim as u32, &postings, format_version);
+        let (idx_len, offsets) =
+            write_vector_index_v2(dim as u32, &postings, format_version, idx_out)?;
         if profile_compaction {
             build.rewrite_profile = Some(VectorPostingRewriteProfile::measure(
                 seeds.map_or(&[], Vec::as_slice),
                 &postings,
                 vector_entry_size(dim as u32, format_version),
-                idx.len() + offsets.len(),
+                idx_len + offsets.len(),
             ));
         }
-        Ok((idx, offsets, build))
+        Ok((offsets, build))
     }
 
     fn write_footer(
@@ -2523,17 +2551,23 @@ const LIRE_ABSORB_CANDIDATES: usize = 8;
 /// the column's vectors covered (absorbing the rest one by one would then
 /// cost about as much as clustering, for worse postings) — and the caller
 /// clusters from scratch.
+///
+/// `column` is left as it was when this returns `Ok(None)`. Otherwise its
+/// vectors have been moved into the index and it is left empty: an error
+/// after that point (an id twice in the column, which a from-scratch build
+/// rejects too) is returned rather than falling back.
 fn seed_cluster_index(
-    vectors: &[(u32, Vec<f32>)],
+    column: &mut Vec<(u32, Vec<f32>)>,
     groups: &[SeedGroup],
     config: kosha_vector_spfresh::ClusterIndexConfig,
-) -> Option<(kosha_vector_spfresh::ClusterIndex, VectorIndexBuild)> {
+) -> Result<Option<(kosha_vector_spfresh::ClusterIndex, VectorIndexBuild)>, KoshaError> {
     use kosha_vector_spfresh::PostingSnapshot;
     let dim = config.dim;
     let seeds = || groups.iter().flat_map(|g| &g.postings);
     if seeds().any(|s| s.centroid.len() != dim) {
-        return None;
+        return Ok(None);
     }
+    let vectors: &[(u32, Vec<f32>)] = column;
     let dropped: usize = seeds().map(|s| s.dropped).sum();
     let seeded_members: usize = seeds().map(|s| s.doc_seqs.len()).sum::<usize>() + dropped;
     let position = |doc_seq: u32| vectors.binary_search_by_key(&doc_seq, |(id, _)| *id).ok();
@@ -2541,50 +2575,71 @@ fn seed_cluster_index(
     let mut recentred = vec![0usize; groups.len()];
     // Per input: members in postings kept exactly as they were.
     let mut intact = vec![0usize; groups.len()];
-    // Per input: its non-empty postings, members resolved to vectors.
-    let mut snapshots: Vec<Vec<PostingSnapshot>> = Vec::with_capacity(groups.len());
+    // Per input: its non-empty postings as (centroid, member positions in
+    // the column). Vectors are only read here; they move once the seeds
+    // are known to be usable.
+    let mut planned: Vec<Vec<(Vec<f32>, Vec<usize>)>> = Vec::with_capacity(groups.len());
     for (g, seeds) in groups.iter().enumerate() {
         let seeds = &seeds.postings;
         let mut group = Vec::with_capacity(seeds.len());
         for seed in seeds {
-            let mut entries = Vec::with_capacity(seed.doc_seqs.len());
+            let mut members = Vec::with_capacity(seed.doc_seqs.len());
             for &doc_seq in &seed.doc_seqs {
                 // A doc_seq the column does not hold (its vector was not
                 // indexed) or one an earlier seed already claimed is
                 // dropped.
                 if let Some(i) = position(doc_seq) {
                     if !std::mem::replace(&mut covered[i], true) {
-                        entries.push((doc_seq, vectors[i].1.clone()));
+                        members.push(i);
                     }
                 }
             }
-            if entries.is_empty() {
+            if members.is_empty() {
                 continue;
             }
-            let centroid = if seed.dropped > 0 || entries.len() != seed.doc_seqs.len() {
+            let centroid = if seed.dropped > 0 || members.len() != seed.doc_seqs.len() {
                 recentred[g] += 1;
-                kosha_vector_spfresh::mean_vector(entries.iter().map(|(_, v)| v.as_slice()), dim)
+                kosha_vector_spfresh::mean_vector(
+                    members.iter().map(|&i| vectors[i].1.as_slice()),
+                    dim,
+                )
             } else {
-                intact[g] += entries.len();
+                intact[g] += members.len();
                 seed.centroid.clone()
             };
-            group.push(PostingSnapshot {
-                centroid,
-                entries,
-                radius: 0.0,
-            });
+            group.push((centroid, members));
         }
-        snapshots.push(group);
+        planned.push(group);
     }
-    let uncovered: Vec<usize> = (0..vectors.len()).filter(|&i| !covered[i]).collect();
-    if uncovered.len() * 2 > vectors.len() {
-        return None;
+    let len = vectors.len();
+    let uncovered: Vec<usize> = (0..len).filter(|&i| !covered[i]).collect();
+    if uncovered.len() * 2 > len {
+        return Ok(None);
     }
     // The largest input's postings are adopted as they are; the others'
     // overlap them (each input partitioned the same space on its own), so
     // they are absorbed rather than kept side by side.
+    let members = |g: &Vec<(Vec<f32>, Vec<usize>)>| g.iter().map(|p| p.1.len()).sum::<usize>();
+    let Some(base) = (0..planned.len()).max_by_key(|&g| members(&planned[g])) else {
+        return Ok(None);
+    };
+    // From here on the vectors move out of the column into the index.
+    let mut vectors = std::mem::take(column);
+    let mut take = |i: usize| (vectors[i].0, std::mem::take(&mut vectors[i].1));
+    let mut snapshots: Vec<Vec<PostingSnapshot>> = planned
+        .into_iter()
+        .map(|group| {
+            group
+                .into_iter()
+                .map(|(centroid, members)| PostingSnapshot {
+                    centroid,
+                    entries: members.into_iter().map(&mut take).collect(),
+                    radius: 0.0,
+                })
+                .collect()
+        })
+        .collect();
     let members = |g: &Vec<PostingSnapshot>| g.iter().map(|p| p.entries.len()).sum::<usize>();
-    let base = (0..snapshots.len()).max_by_key(|&g| members(&snapshots[g]))?;
     let reference = groups[base]
         .reference
         .unwrap_or_else(|| radius_profile(&snapshots[base], members(&snapshots[base])));
@@ -2598,34 +2653,48 @@ fn seed_cluster_index(
         } else {
             dropped as f32 / seeded_members as f32
         },
-        changed_ratio: 1.0 - intact[base] as f32 / vectors.len() as f32,
+        changed_ratio: 1.0 - intact[base] as f32 / len as f32,
         radius_reference: Some(reference),
         ..VectorIndexBuild::default()
     };
     let adopted = snapshots.swap_remove(base);
-    let mut index = kosha_vector_spfresh::ClusterIndex::from_postings(adopted, config).ok()?;
+    let mut index = kosha_vector_spfresh::ClusterIndex::from_postings(adopted, config)
+        .map_err(vector_index_build_error)?;
     for group in snapshots {
         build.absorbed_postings += group.len();
-        index.absorb_postings(group, LIRE_ABSORB_CANDIDATES).ok()?;
+        index
+            .absorb_postings(group, LIRE_ABSORB_CANDIDATES)
+            .map_err(vector_index_build_error)?;
     }
     // A loose vector is a one-posting partition centred on itself: it goes
     // to its exact nearest posting.
     let loose = uncovered
         .into_iter()
         .map(|i| {
-            let (doc_seq, v) = &vectors[i];
+            let (doc_seq, v) = take(i);
             PostingSnapshot {
                 centroid: v.clone(),
-                entries: vec![(*doc_seq, v.clone())],
+                entries: vec![(doc_seq, v)],
                 radius: 0.0,
             }
         })
         .collect();
-    index.absorb_postings(loose, LIRE_ABSORB_CANDIDATES).ok()?;
+    index
+        .absorb_postings(loose, LIRE_ABSORB_CANDIDATES)
+        .map_err(vector_index_build_error)?;
     let stats = index.rebalance();
     build.postings_split = stats.postings_split;
     build.postings_merged = stats.postings_merged;
-    Some((index, build))
+    Ok(Some((index, build)))
+}
+
+/// A `ClusterIndex` build failure (practically always DimensionMismatch —
+/// inconsistent vector dimensionality across documents in the same
+/// segment, or an id twice). The legacy writer would have silently written
+/// ragged, unparseable bytes instead; fail loud rather than emit a corrupt
+/// vector.idx.
+fn vector_index_build_error(e: kosha_vector_spfresh::VectorIndexError) -> KoshaError {
+    KoshaError::CorruptSegment(format!("failed to build vector index: {e}"))
 }
 
 /// One vector column's posting structure as stored: each posting's
@@ -2993,23 +3062,44 @@ impl PostingRadii {
 }
 
 /// Serializes posting snapshots (as produced by `ClusterIndex::snapshot`) to
-/// the v2 `vector.idx` + `vector.offsets` byte layout. A pure function — no
-/// I/O — so the format is testable as a byte-level round trip on its own,
-/// independent of `StorageBackend`/`SegmentWriter`.
+/// the v2 `vector.idx` + `vector.offsets` byte layout: `vector.idx` is
+/// streamed to `idx_out` one posting at a time (as
+/// [`SegmentReader::rewrite_vector_column_rabitq`] does), and its length is
+/// returned with the `vector.offsets` bytes.
+fn write_vector_index_v2(
+    dim: u32,
+    postings: &[kosha_vector_spfresh::PostingSnapshot],
+    version: u32,
+    idx_out: &mut impl Write,
+) -> std::io::Result<(usize, Vec<u8>)> {
+    let total_count: u32 = postings.iter().map(|p| p.entries.len() as u32).sum();
+    let header = vector_file_header(VECTOR_MAGIC, version, dim, total_count);
+    idx_out.write_all(&header)?;
+    let mut written = header.len();
+    let mut offsets_buf =
+        vector_file_header(VECTOR_OFFSETS_MAGIC, version, dim, postings.len() as u32);
+    let mut encoder = VectorPostingEncoder::new(dim, version);
+    let mut body = Vec::new();
+    for p in postings {
+        body.clear();
+        encoder.encode(p, written as u64, &mut body, &mut offsets_buf);
+        idx_out.write_all(&body)?;
+        written += body.len();
+    }
+    Ok((written, offsets_buf))
+}
+
+/// [`write_vector_index_v2`] into memory: `(vector.idx, vector.offsets)`.
+#[cfg(test)]
 fn encode_vector_index_v2(
     dim: u32,
     postings: &[kosha_vector_spfresh::PostingSnapshot],
     version: u32,
 ) -> (Vec<u8>, Vec<u8>) {
-    let total_count: u32 = postings.iter().map(|p| p.entries.len() as u32).sum();
-    let mut idx_buf = vector_file_header(VECTOR_MAGIC, version, dim, total_count);
-    let mut offsets_buf =
-        vector_file_header(VECTOR_OFFSETS_MAGIC, version, dim, postings.len() as u32);
-    let mut encoder = VectorPostingEncoder::new(dim, version);
-    for p in postings {
-        encoder.encode(p, 0, &mut idx_buf, &mut offsets_buf);
-    }
-    (idx_buf, offsets_buf)
+    let mut idx = Vec::new();
+    let (_, offsets) = write_vector_index_v2(dim, postings, version, &mut idx)
+        .expect("writing to a Vec cannot fail");
+    (idx, offsets)
 }
 
 /// `[magic][version][dim][count]`: the 16-byte header both `vector.idx`
@@ -4004,6 +4094,9 @@ impl VectorPosting {
 mod posting_scan_tests;
 
 #[cfg(test)]
+mod vector_build_golden_tests;
+
+#[cfg(test)]
 mod bound_stop_tests;
 
 #[cfg(test)]
@@ -4254,22 +4347,25 @@ mod vector_index_v2_tests {
                 RABITQ_QUANTILE_VECTOR_INDEX_VERSION,
             ),
         ] {
-            let (_, old_offsets, _) = SegmentWriter::encode_vector_column(
-                &column,
+            let (old_offsets, _) = SegmentWriter::encode_vector_column(
+                column.clone(),
                 None,
                 quantization,
                 4,
                 VectorRebuildTrigger::default(),
                 false,
+                &mut std::io::sink(),
             )
             .unwrap();
-            let (idx, new_offsets, _) = SegmentWriter::encode_vector_column(
-                &column,
+            let mut idx = Vec::new();
+            let (new_offsets, _) = SegmentWriter::encode_vector_column(
+                column.clone(),
                 None,
                 quantization,
                 5,
                 VectorRebuildTrigger::default(),
                 false,
+                &mut idx,
             )
             .unwrap();
             assert_eq!(parse_vector_idx_header(&idx), Some((2, 2, newer)));
