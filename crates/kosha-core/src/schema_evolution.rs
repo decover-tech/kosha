@@ -219,8 +219,13 @@ pub fn check(
         let after = new.fields.get(name);
         // The embedding rules first, on every path: they are judged against
         // the stored vectors, whatever the previous schema said.
-        if let Some(to) = after.and_then(|f| f.embedding.as_ref()) {
-            let from = before.and_then(|f| f.embedding.as_ref());
+        if let Some(to) = after
+            .and_then(|f| f.embedding.as_ref())
+            .filter(|s| s.has_model())
+        {
+            let from = before
+                .and_then(|f| f.embedding.as_ref())
+                .filter(|s| s.has_model());
             if from.is_none_or(|from| !from.same_space(to)) {
                 check_embedding(name, from, to, data)?;
             }

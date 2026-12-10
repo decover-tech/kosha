@@ -126,6 +126,7 @@ fn encode(
         seeds,
         quantization,
         write_version,
+        DistanceMetric::Cosine,
         trigger,
         true,
         &mut idx,

@@ -24,6 +24,7 @@ fail = "0.5"
 [features]
 default = []
 failpoints = ["fail/failpoints"]
+cjk = ["kosha-core/cjk", "kosha-segment/cjk"]
 
 [dev-dependencies]
 criterion = { version = "0.5", features = ["html_reports"] }

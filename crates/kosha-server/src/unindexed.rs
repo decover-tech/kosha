@@ -696,6 +696,7 @@ pub fn merge_inline_tail(
                 fused_score: None,
                 rerank_score: None,
                 sort: None,
+                distance: None,
             };
             hit.sort = inline_hit_sort_values(&hit, &query.sort);
             tail_hits.push(hit);
@@ -1734,6 +1735,7 @@ mod tests {
                 fused_score: None,
                 rerank_score: None,
                 sort: None,
+                distance: None,
             }],
             total_hits: 1,
             total_hits_relation: TotalHitsRelation::Eq,

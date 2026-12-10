@@ -247,6 +247,13 @@ public sealed class KoshaServiceMultiSearchBody
     public List<V1SearchRequest> Queries { get; set; } = new();
 }
 
+public sealed class KoshaServicePatchNamespaceMetadataBody
+{
+    [JsonPropertyName("pinning")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public V1NamespacePinning? Pinning { get; set; }
+}
+
 public sealed class KoshaServicePutNamespaceMetadataBody
 {
     [JsonPropertyName("pinning")]
@@ -1226,7 +1233,9 @@ public sealed class V1FieldSchema
     /// <summary>
     /// Analyzer, then token filters. Analyzers: "standard" (legacy tokenizer),
     /// "standard@2" (Unicode UAX #29), "keyword", "lowercase", "whitespace",
-    /// "path_hierarchy", "cjk", or a language analyzer.
+    /// "path_hierarchy", "cjk", "chinese", "japanese", "korean" (dictionary-backed
+    /// CJK tokenizers, #814; require server built with `cjk` feature), or a
+    /// language analyzer.
     /// Filters: "lowercase", "asciifolding", "stop", "stem", "stop_&lt;lang&gt;",
     /// "stem_&lt;lang&gt;", "max_token_length:N", "edge_ngram[:MIN:MAX[:preserve_original]]"
     /// (index-time only, #945), "synonym:&lt;set&gt;" (query-time only, #947).
@@ -1237,8 +1246,9 @@ public sealed class V1FieldSchema
     public List<string>? Analyzer { get; set; }
 
     /// <summary>
-    /// Vector fields only (issue #209): the embedding model the server uses to
-    /// embed `knn.query_text` and text-valued documents for this field.
+    /// Vector fields only (#209, #815): optional server-side embedding model
+    /// (`provider`, `model`, `dims`) and/or per-field `distance_metric`
+    /// (`cosine`, `euclidean_squared`, `dot_product`; immutable once created).
     /// </summary>
     [JsonPropertyName("embedding")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -1662,7 +1672,7 @@ public sealed class V1KnnQuery
     public string? QueryText { get; set; }
 
     /// <summary>
-    /// "cosine" (default), "late_interaction" or "euclidean_squared".
+    /// "cosine" (default), "late_interaction", "euclidean_squared" or "dot_product".
     /// </summary>
     [JsonPropertyName("scoring")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -2014,11 +2024,28 @@ public sealed class V1NamespacePinning
 {
     /// <summary>
     /// "pinned" when this deployment runs a pinned query pool
-    /// (`KOSHA_PINNED_POOL_URL`), "unconfigured" otherwise. Output only.
+    /// (`KOSHA_PINNED_POOL_URL` or live pinned members), "unconfigured" otherwise.
+    /// Output only.
     /// </summary>
     [JsonPropertyName("pool")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Pool { get; set; }
+
+    /// <summary>
+    /// Number of assigned pinned replicas currently ready at the latest manifest.
+    /// Output only.
+    /// </summary>
+    [JsonPropertyName("ready_replicas")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? ReadyReplicas { get; set; }
+
+    /// <summary>
+    /// Per-replica readiness and QPS state for each assigned pinned pod.
+    /// Output only.
+    /// </summary>
+    [JsonPropertyName("replica_states")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<V1PinnedReplicaStatus>? ReplicaStates { get; set; }
 
     /// <summary>
     /// Dedicated query replicas, 1 to 16. 0 unpins.
@@ -2026,6 +2053,21 @@ public sealed class V1NamespacePinning
     [JsonPropertyName("replicas")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public long? Replicas { get; set; }
+
+    /// <summary>
+    /// Overall pinning readiness: "ready", "warming", "degraded", or
+    /// "unconfigured". Output only.
+    /// </summary>
+    [JsonPropertyName("status")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Status { get; set; }
+
+    /// <summary>
+    /// Observed average queries per second per reserved replica. Output only.
+    /// </summary>
+    [JsonPropertyName("utilization")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? Utilization { get; set; }
 }
 
 public sealed class V1NamespaceSchema
@@ -2070,6 +2112,16 @@ public sealed class V1NamespaceSchema
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public List<string>? DefaultStopwords { get; set; }
 
+    /// <summary>
+    /// Namespace-wide default vector embedding settings (#815), e.g.
+    /// `{"distance_metric": "euclidean_squared"}`. Distance metrics are
+    /// immutable once set on a namespace (`cosine`, `euclidean_squared`,
+    /// `dot_product`).
+    /// </summary>
+    [JsonPropertyName("embedding")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public JsonElement? Embedding { get; set; }
+
     [JsonPropertyName("fields")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public Dictionary<string, V1FieldSchema>? Fields { get; set; }
@@ -2090,6 +2142,48 @@ public sealed class V1NamespaceSchema
     [JsonPropertyName("read_only")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public bool? ReadOnly { get; set; }
+}
+
+public sealed class V1PatchNamespaceMetadataResponse
+{
+    [JsonPropertyName("namespace")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Namespace { get; set; }
+
+    [JsonPropertyName("pinning")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public V1NamespacePinning? Pinning { get; set; }
+}
+
+public sealed class V1PinnedReplicaStatus
+{
+    /// <summary>
+    /// Manifest version currently local on this pod.
+    /// </summary>
+    [JsonPropertyName("manifest_version")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ManifestVersion { get; set; }
+
+    /// <summary>
+    /// Pinned query pod identifier.
+    /// </summary>
+    [JsonPropertyName("member_id")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? MemberId { get; set; }
+
+    /// <summary>
+    /// Observed queries per second handled by this replica.
+    /// </summary>
+    [JsonPropertyName("qps")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? Qps { get; set; }
+
+    /// <summary>
+    /// True once every live segment of the namespace is fully local on this pod.
+    /// </summary>
+    [JsonPropertyName("ready")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? Ready { get; set; }
 }
 
 public sealed class V1PutNamespaceMetadataResponse
@@ -2402,6 +2496,15 @@ public sealed class V1ScoredDocument
     [JsonPropertyName("computed")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public JsonElement? Computed { get; set; }
+
+    /// <summary>
+    /// Raw vector distance for native non-cosine kNN queries (#815), e.g.
+    /// squared L2 distance `||q - v||^2` when the vector field uses
+    /// `euclidean_squared` (mapped to `_distance` on OpenSearch routes).
+    /// </summary>
+    [JsonPropertyName("distance")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? Distance { get; set; }
 
     [JsonPropertyName("doc_id")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -3075,6 +3178,7 @@ public static class WireEnums
     public const string V1ErrorResponseCodeUnauthenticated = "unauthenticated";
     public const string V1ErrorResponseCodePaymentRequired = "payment_required";
     public const string V1ErrorResponseCodePermissionDenied = "permission_denied";
+    public const string V1ErrorResponseCodePrivateNetworkRequired = "private_network_required";
     public const string V1ErrorResponseCodeIpNotAllowed = "ip_not_allowed";
     public const string V1ErrorResponseCodeNamespaceQuotaExceeded = "namespace_quota_exceeded";
     public const string V1ErrorResponseCodeDocQuotaExceeded = "doc_quota_exceeded";
@@ -3109,6 +3213,7 @@ public static class WireEnums
     public const string V1KnnQueryScoringCosine = "cosine";
     public const string V1KnnQueryScoringLateInteraction = "late_interaction";
     public const string V1KnnQueryScoringEuclideanSquared = "euclidean_squared";
+    public const string V1KnnQueryScoringDotProduct = "dot_product";
     public const string V1MatchBoolPrefixQueryOperatorAnd = "and";
     public const string V1MatchBoolPrefixQueryOperatorOr = "or";
     public const string V1NamespaceSchemaDefaultOperatorAnd = "and";

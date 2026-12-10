@@ -336,6 +336,7 @@ pub(crate) mod tests {
                     rerank_score: None,
                     highlight: Default::default(),
                     sort: None,
+                    distance: None,
                 })
                 .collect(),
             total_hits: 42,

@@ -2446,6 +2446,9 @@ class KoshaClient:
                 "_score": score,
                 "_source": source,
             }
+            # Raw vector distance for kNN hits (#815).
+            if k_hit.get("distance") is not None:
+                hit["_distance"] = k_hit["distance"]
             # Reranked requests: the search-stage score (RRF for hybrid)
             # and the reranker's score; ``_score`` is the latter unless
             # the rerank degraded.

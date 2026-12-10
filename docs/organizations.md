@@ -196,7 +196,9 @@ credential by its full `key_id`.
 A console-made `api_key.created` entry also has `key_id_prefix` and `scopes`;
 `member.removed` from the console has `revoked_keys` (how many). A
 `member.added` from an accepted invite has `invited_by`, and a just-in-time SSO
-membership has `"via": "sso"`.
+membership has `"via": "sso"`. IP allowlist changes (#812) write transactional
+audit entries (`org.ip_allowlist.updated`, `tenant.ip_allowlist.updated`, and
+`api_key.ip_allowlist.updated` with only the 12-character `key_id_prefix`).
 
 `namespace.deleted` and `tenant.deleted` are written after the deletion,
 outside its transaction, for tenants an organization owns; a failed write is

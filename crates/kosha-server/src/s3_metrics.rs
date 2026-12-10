@@ -302,6 +302,41 @@ impl S3RequestCounts {
             self.bytes[slot][labels.component as usize].fetch_add(bytes, Ordering::Relaxed);
         }
     }
+
+    /// Record one wire attempt (e.g. from native GCS HTTP client).
+    pub(crate) fn record_request(&self, op: Op, component: Component, outcome: Outcome) {
+        Self::add(&self.requests, Labels { op, component }, outcome);
+    }
+
+    /// Record one logical operation outcome after retries.
+    pub(crate) fn record_operation(&self, op: Op, component: Component, outcome: Outcome) {
+        Self::add(&self.operations, Labels { op, component }, outcome);
+    }
+
+    /// Record transferred payload bytes for `Op::Put` / `Op::MultipartUploadPart` / `Op::Get`.
+    pub(crate) fn record_bytes(&self, op: Op, component: Component, bytes: u64) {
+        self.add_bytes(Labels { op, component }, bytes);
+    }
+}
+
+impl Component {
+    /// Classify a full object key (including the configured prefix) the same
+    /// way [`RequestCounter`] does for S3 URIs.
+    pub(crate) fn of_full_key(prefix: &str, key: &str) -> Self {
+        let prefix = prefix.trim_matches('/');
+        let key = key.trim_start_matches('/');
+        let relative = if prefix.is_empty() {
+            key
+        } else {
+            key.strip_prefix(prefix)
+                .and_then(|rest| {
+                    rest.strip_prefix('/')
+                        .or_else(|| rest.is_empty().then_some(""))
+                })
+                .unwrap_or(key)
+        };
+        Self::of_key(relative)
+    }
 }
 
 /// What `/metrics` reports.

@@ -330,11 +330,13 @@ fn nested_paths<'a>(clause: &'a FilterClause, out: &mut Vec<&'a str>) {
     }
 }
 
-/// Whether `clause` holds a `prefix` or `glob`, which `check_filter`
+/// Whether `clause` holds a `prefix`, `glob`, or `regex`, which `check_filter`
 /// refuses on a numeric field.
 pub fn has_pattern_clause(clause: &FilterClause) -> bool {
     match clause {
-        FilterClause::Prefix { .. } | FilterClause::Glob { .. } => true,
+        FilterClause::Prefix { .. } | FilterClause::Glob { .. } | FilterClause::Regex { .. } => {
+            true
+        }
         FilterClause::Bool { bool: b } => b
             .must
             .iter()

@@ -155,6 +155,14 @@ module Kosha
       const_set(:WIRE_KEYS, {:consistency => "consistency", :max_staleness_seconds => "max_staleness_seconds", :queries => "queries"}.freeze)
     end
 
+    KoshaServicePatchNamespaceMetadataBody = Struct.new(:pinning, keyword_init: true) do
+      include ModelMethods
+      const_set(:SCHEMA_NAME, "KoshaServicePatchNamespaceMetadataBody")
+      const_set(:FIELDS, ["pinning"].freeze)
+      const_set(:REQUIRED, [].freeze)
+      const_set(:WIRE_KEYS, {:pinning => "pinning"}.freeze)
+    end
+
     KoshaServicePutNamespaceMetadataBody = Struct.new(:pinning, keyword_init: true) do
       include ModelMethods
       const_set(:SCHEMA_NAME, "KoshaServicePutNamespaceMetadataBody")
@@ -692,20 +700,36 @@ module Kosha
       const_set(:WIRE_KEYS, {:flushed_documents => "flushed_documents", :flushed_segments => "flushed_segments", :flushes => "flushes", :last_flush_ms => "last_flush_ms", :last_publish_ms => "last_publish_ms", :last_publish_segments => "last_publish_segments", :max_publish_ms => "max_publish_ms", :publishes => "publishes"}.freeze)
     end
 
-    V1NamespacePinning = Struct.new(:pool, :replicas, keyword_init: true) do
+    V1NamespacePinning = Struct.new(:pool, :ready_replicas, :replica_states, :replicas, :status, :utilization, keyword_init: true) do
       include ModelMethods
       const_set(:SCHEMA_NAME, "v1NamespacePinning")
-      const_set(:FIELDS, ["pool", "replicas"].freeze)
+      const_set(:FIELDS, ["pool", "ready_replicas", "replica_states", "replicas", "status", "utilization"].freeze)
       const_set(:REQUIRED, [].freeze)
-      const_set(:WIRE_KEYS, {:pool => "pool", :replicas => "replicas"}.freeze)
+      const_set(:WIRE_KEYS, {:pool => "pool", :ready_replicas => "ready_replicas", :replica_states => "replica_states", :replicas => "replicas", :status => "status", :utilization => "utilization"}.freeze)
     end
 
-    V1NamespaceSchema = Struct.new(:default_analyzer, :default_operator, :default_search_analyzer, :default_search_stopwords, :default_stopwords, :fields, :honours_indexed, :read_only, keyword_init: true) do
+    V1NamespaceSchema = Struct.new(:default_analyzer, :default_operator, :default_search_analyzer, :default_search_stopwords, :default_stopwords, :embedding, :fields, :honours_indexed, :read_only, keyword_init: true) do
       include ModelMethods
       const_set(:SCHEMA_NAME, "v1NamespaceSchema")
-      const_set(:FIELDS, ["default_analyzer", "default_operator", "default_search_analyzer", "default_search_stopwords", "default_stopwords", "fields", "honours_indexed", "read_only"].freeze)
+      const_set(:FIELDS, ["default_analyzer", "default_operator", "default_search_analyzer", "default_search_stopwords", "default_stopwords", "embedding", "fields", "honours_indexed", "read_only"].freeze)
       const_set(:REQUIRED, [].freeze)
-      const_set(:WIRE_KEYS, {:default_analyzer => "default_analyzer", :default_operator => "default_operator", :default_search_analyzer => "default_search_analyzer", :default_search_stopwords => "default_search_stopwords", :default_stopwords => "default_stopwords", :fields => "fields", :honours_indexed => "honours_indexed", :read_only => "read_only"}.freeze)
+      const_set(:WIRE_KEYS, {:default_analyzer => "default_analyzer", :default_operator => "default_operator", :default_search_analyzer => "default_search_analyzer", :default_search_stopwords => "default_search_stopwords", :default_stopwords => "default_stopwords", :embedding => "embedding", :fields => "fields", :honours_indexed => "honours_indexed", :read_only => "read_only"}.freeze)
+    end
+
+    V1PatchNamespaceMetadataResponse = Struct.new(:namespace, :pinning, keyword_init: true) do
+      include ModelMethods
+      const_set(:SCHEMA_NAME, "v1PatchNamespaceMetadataResponse")
+      const_set(:FIELDS, ["namespace", "pinning"].freeze)
+      const_set(:REQUIRED, [].freeze)
+      const_set(:WIRE_KEYS, {:namespace => "namespace", :pinning => "pinning"}.freeze)
+    end
+
+    V1PinnedReplicaStatus = Struct.new(:manifest_version, :member_id, :qps, :ready, keyword_init: true) do
+      include ModelMethods
+      const_set(:SCHEMA_NAME, "v1PinnedReplicaStatus")
+      const_set(:FIELDS, ["manifest_version", "member_id", "qps", "ready"].freeze)
+      const_set(:REQUIRED, [].freeze)
+      const_set(:WIRE_KEYS, {:manifest_version => "manifest_version", :member_id => "member_id", :qps => "qps", :ready => "ready"}.freeze)
     end
 
     V1PutNamespaceMetadataResponse = Struct.new(:namespace, :pinning, keyword_init: true) do
@@ -816,12 +840,12 @@ module Kosha
       const_set(:WIRE_KEYS, {:change => "change", :effect => "effect", :field => "field"}.freeze)
     end
 
-    V1ScoredDocument = Struct.new(:computed, :doc_id, :fields, :fused_score, :highlight, :highlights, :rank_details, :rerank_score, :score, :sort, keyword_init: true) do
+    V1ScoredDocument = Struct.new(:computed, :distance, :doc_id, :fields, :fused_score, :highlight, :highlights, :rank_details, :rerank_score, :score, :sort, keyword_init: true) do
       include ModelMethods
       const_set(:SCHEMA_NAME, "v1ScoredDocument")
-      const_set(:FIELDS, ["computed", "doc_id", "fields", "fused_score", "highlight", "highlights", "rank_details", "rerank_score", "score", "sort"].freeze)
+      const_set(:FIELDS, ["computed", "distance", "doc_id", "fields", "fused_score", "highlight", "highlights", "rank_details", "rerank_score", "score", "sort"].freeze)
       const_set(:REQUIRED, [].freeze)
-      const_set(:WIRE_KEYS, {:computed => "computed", :doc_id => "doc_id", :fields => "fields", :fused_score => "fused_score", :highlight => "highlight", :highlights => "highlights", :rank_details => "rank_details", :rerank_score => "rerank_score", :score => "score", :sort => "sort"}.freeze)
+      const_set(:WIRE_KEYS, {:computed => "computed", :distance => "distance", :doc_id => "doc_id", :fields => "fields", :fused_score => "fused_score", :highlight => "highlight", :highlights => "highlights", :rank_details => "rank_details", :rerank_score => "rerank_score", :score => "score", :sort => "sort"}.freeze)
     end
 
     V1SearchRequest = Struct.new(:aggs, :bm25_params, :collapse, :compute, :consistency, :exact_total_hits, :explain, :fields, :filter, :from, :fuzzy, :highlight, :knn, :limit_per, :match_bool_prefix, :match_phrase, :max_results, :max_staleness_seconds, :mode, :namespace, :no_cache, :operator, :query_text, :rank, :rank_by, :rerank, :search_after, :sort, :source_excludes, :source_includes, :sparse_knn, :timings, :total_hits_cap, :wildcard, keyword_init: true) do
@@ -960,6 +984,7 @@ module Kosha
     V1_ERROR_RESPONSE_CODE_UNAUTHENTICATED = "unauthenticated"
     V1_ERROR_RESPONSE_CODE_PAYMENT_REQUIRED = "payment_required"
     V1_ERROR_RESPONSE_CODE_PERMISSION_DENIED = "permission_denied"
+    V1_ERROR_RESPONSE_CODE_PRIVATE_NETWORK_REQUIRED = "private_network_required"
     V1_ERROR_RESPONSE_CODE_IP_NOT_ALLOWED = "ip_not_allowed"
     V1_ERROR_RESPONSE_CODE_NAMESPACE_QUOTA_EXCEEDED = "namespace_quota_exceeded"
     V1_ERROR_RESPONSE_CODE_DOC_QUOTA_EXCEEDED = "doc_quota_exceeded"
@@ -994,6 +1019,7 @@ module Kosha
     V1_KNN_QUERY_SCORING_COSINE = "cosine"
     V1_KNN_QUERY_SCORING_LATE_INTERACTION = "late_interaction"
     V1_KNN_QUERY_SCORING_EUCLIDEAN_SQUARED = "euclidean_squared"
+    V1_KNN_QUERY_SCORING_DOT_PRODUCT = "dot_product"
     V1_MATCH_BOOL_PREFIX_QUERY_OPERATOR_AND = "and"
     V1_MATCH_BOOL_PREFIX_QUERY_OPERATOR_OR = "or"
     V1_NAMESPACE_SCHEMA_DEFAULT_OPERATOR_AND = "and"
@@ -1032,9 +1058,9 @@ module Kosha
       "v1Bm25Params.stats" => ["namespace", "segment"].freeze,
       "v1DeletionRecord.scope" => ["namespace", "tenant", "branch", "migrated"].freeze,
       "v1DeletionRecord.state" => ["pending", "completed"].freeze,
-      "v1ErrorResponse.code" => ["invalid_argument", "invalid_query", "unauthenticated", "payment_required", "permission_denied", "ip_not_allowed", "namespace_quota_exceeded", "doc_quota_exceeded", "vector_dims_exceeded", "not_found", "namespace_not_found", "method_not_allowed", "request_timeout", "already_exists", "conflict", "write_conflict", "legacy_route_disabled", "payload_too_large", "tenant_qps_exceeded", "tenant_concurrency_exceeded", "tenant_write_rate_exceeded", "tenant_queue_full", "overloaded", "internal", "not_implemented", "upstream_error", "unavailable"].freeze,
+      "v1ErrorResponse.code" => ["invalid_argument", "invalid_query", "unauthenticated", "payment_required", "permission_denied", "private_network_required", "ip_not_allowed", "namespace_quota_exceeded", "doc_quota_exceeded", "vector_dims_exceeded", "not_found", "namespace_not_found", "method_not_allowed", "request_timeout", "already_exists", "conflict", "write_conflict", "legacy_route_disabled", "payload_too_large", "tenant_qps_exceeded", "tenant_concurrency_exceeded", "tenant_write_rate_exceeded", "tenant_queue_full", "overloaded", "internal", "not_implemented", "upstream_error", "unavailable"].freeze,
       "v1Field.field_type" => ["Text", "Keyword", "Integer", "Float", "Date", "Boolean", "Vector", "GeoPoint", "Uuid"].freeze,
-      "v1KnnQuery.scoring" => ["cosine", "late_interaction", "euclidean_squared"].freeze,
+      "v1KnnQuery.scoring" => ["cosine", "late_interaction", "euclidean_squared", "dot_product"].freeze,
       "v1MatchBoolPrefixQuery.operator" => ["and", "or"].freeze,
       "v1NamespaceSchema.default_operator" => ["and", "or"].freeze,
       "v1SearchRequest.consistency" => ["strong", "eventual"].freeze,
@@ -1058,6 +1084,7 @@ module Kosha
       "KoshaServiceHintCacheWarmBody" => { class_name: "KoshaServiceHintCacheWarmBody", type: "object", properties: [].freeze, required: [].freeze }.freeze,
       "KoshaServiceIndexDocumentsBody" => { class_name: "KoshaServiceIndexDocumentsBody", type: "object", properties: ["columns", "condition", "disable_backpressure", "documents", "types"].freeze, required: [].freeze }.freeze,
       "KoshaServiceMultiSearchBody" => { class_name: "KoshaServiceMultiSearchBody", type: "object", properties: ["consistency", "max_staleness_seconds", "queries"].freeze, required: ["queries"].freeze }.freeze,
+      "KoshaServicePatchNamespaceMetadataBody" => { class_name: "KoshaServicePatchNamespaceMetadataBody", type: "object", properties: ["pinning"].freeze, required: [].freeze }.freeze,
       "KoshaServicePutNamespaceMetadataBody" => { class_name: "KoshaServicePutNamespaceMetadataBody", type: "object", properties: ["pinning"].freeze, required: [].freeze }.freeze,
       "KoshaServicePutShardsBody" => { class_name: "KoshaServicePutShardsBody", type: "object", properties: ["shards"].freeze, required: ["shards"].freeze }.freeze,
       "KoshaServicePutSynonymSetBody" => { class_name: "KoshaServicePutSynonymSetBody", type: "object", properties: ["rules"].freeze, required: ["rules"].freeze }.freeze,
@@ -1124,8 +1151,10 @@ module Kosha
       "v1MultiSearchResponse" => { class_name: "V1MultiSearchResponse", type: "object", properties: ["responses"].freeze, required: [].freeze }.freeze,
       "v1NamespaceBranch" => { class_name: "V1NamespaceBranch", type: "object", properties: ["documents", "name", "parent", "parent_version", "segments", "shared_segments", "version"].freeze, required: [].freeze }.freeze,
       "v1NamespaceIngestStats" => { class_name: "V1NamespaceIngestStats", type: "object", properties: ["flushed_documents", "flushed_segments", "flushes", "last_flush_ms", "last_publish_ms", "last_publish_segments", "max_publish_ms", "publishes"].freeze, required: [].freeze }.freeze,
-      "v1NamespacePinning" => { class_name: "V1NamespacePinning", type: "object", properties: ["pool", "replicas"].freeze, required: [].freeze }.freeze,
-      "v1NamespaceSchema" => { class_name: "V1NamespaceSchema", type: "object", properties: ["default_analyzer", "default_operator", "default_search_analyzer", "default_search_stopwords", "default_stopwords", "fields", "honours_indexed", "read_only"].freeze, required: [].freeze }.freeze,
+      "v1NamespacePinning" => { class_name: "V1NamespacePinning", type: "object", properties: ["pool", "ready_replicas", "replica_states", "replicas", "status", "utilization"].freeze, required: [].freeze }.freeze,
+      "v1NamespaceSchema" => { class_name: "V1NamespaceSchema", type: "object", properties: ["default_analyzer", "default_operator", "default_search_analyzer", "default_search_stopwords", "default_stopwords", "embedding", "fields", "honours_indexed", "read_only"].freeze, required: [].freeze }.freeze,
+      "v1PatchNamespaceMetadataResponse" => { class_name: "V1PatchNamespaceMetadataResponse", type: "object", properties: ["namespace", "pinning"].freeze, required: [].freeze }.freeze,
+      "v1PinnedReplicaStatus" => { class_name: "V1PinnedReplicaStatus", type: "object", properties: ["manifest_version", "member_id", "qps", "ready"].freeze, required: [].freeze }.freeze,
       "v1PutNamespaceMetadataResponse" => { class_name: "V1PutNamespaceMetadataResponse", type: "object", properties: ["namespace", "pinning"].freeze, required: [].freeze }.freeze,
       "v1PutNamespaceSchemaResponse" => { class_name: "V1PutNamespaceSchemaResponse", type: "object", properties: ["changed", "changes", "namespace", "schema"].freeze, required: [].freeze }.freeze,
       "v1PutShardsResponse" => { class_name: "V1PutShardsResponse", type: "object", properties: ["changed", "namespace", "shards"].freeze, required: [].freeze }.freeze,
@@ -1139,7 +1168,7 @@ module Kosha
       "v1RotateTenantApiKeyResponse" => { class_name: "V1RotateTenantApiKeyResponse", type: "object", properties: ["body"].freeze, required: [].freeze }.freeze,
       "v1RrfRank" => { class_name: "V1RrfRank", type: "object", properties: ["rank_constant", "rank_window_size"].freeze, required: [].freeze }.freeze,
       "v1SchemaChange" => { class_name: "V1SchemaChange", type: "object", properties: ["change", "effect", "field"].freeze, required: [].freeze }.freeze,
-      "v1ScoredDocument" => { class_name: "V1ScoredDocument", type: "object", properties: ["computed", "doc_id", "fields", "fused_score", "highlight", "highlights", "rank_details", "rerank_score", "score", "sort"].freeze, required: [].freeze }.freeze,
+      "v1ScoredDocument" => { class_name: "V1ScoredDocument", type: "object", properties: ["computed", "distance", "doc_id", "fields", "fused_score", "highlight", "highlights", "rank_details", "rerank_score", "score", "sort"].freeze, required: [].freeze }.freeze,
       "v1SearchRequest" => { class_name: "V1SearchRequest", type: "object", properties: ["aggs", "bm25_params", "collapse", "compute", "consistency", "exact_total_hits", "explain", "fields", "filter", "from", "fuzzy", "highlight", "knn", "limit_per", "match_bool_prefix", "match_phrase", "max_results", "max_staleness_seconds", "mode", "namespace", "no_cache", "operator", "query_text", "rank", "rank_by", "rerank", "search_after", "sort", "source_excludes", "source_includes", "sparse_knn", "timings", "total_hits_cap", "wildcard"].freeze, required: ["query_text"].freeze }.freeze,
       "v1SearchResponse" => { class_name: "V1SearchResponse", type: "object", properties: ["aggregations", "consistency_fallback", "exhaustive_search_count", "knn_degraded_segments", "knn_filtered_candidates", "knn_mode", "plan", "prefix_expansions_truncated", "rerank_degraded", "rerank_degraded_reason", "results", "timings", "total_hits", "total_hits_relation"].freeze, required: [].freeze }.freeze,
       "v1ShardStats" => { class_name: "V1ShardStats", type: "object", properties: ["documents", "manifest_version", "segments", "shard"].freeze, required: [].freeze }.freeze,

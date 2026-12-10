@@ -51,6 +51,10 @@ path = "src/bin/reencode_rabitq.rs"
 [lints]
 workspace = true
 
+[features]
+default = []
+cjk = ["kosha-core/cjk", "kosha-segment/cjk"]
+
 [dependencies]
 kosha-core = { path = "../kosha-core" }
 kosha-migrate = { path = "../kosha-migrate" }

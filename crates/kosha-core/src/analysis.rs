@@ -134,6 +134,67 @@ pub enum TokenizerKind {
     /// Lucene's `CJKBigramFilter` (#814). Dictionary-free, so it needs no
     /// per-language data.
     Cjk,
+    /// Chinese dictionary morphological tokenizer (Lindera `cc-cedict`, #814).
+    /// Requires the `cjk` Cargo feature at runtime; deserializes unconditionally
+    /// so footers stay readable by non-CJK operations and fail loudly on queries
+    /// that need it.
+    Chinese,
+    /// Japanese dictionary morphological tokenizer (Lindera `ipadic`, #814).
+    Japanese,
+    /// Korean dictionary morphological tokenizer (Lindera `ko-dic`, #814).
+    Korean,
+}
+
+impl TokenizerKind {
+    /// Canonical lowercase name as recorded in segment footers and schemas.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Whitespace => "whitespace",
+            Self::Keyword => "keyword",
+            Self::PathHierarchy => "path_hierarchy",
+            Self::Cjk => "cjk",
+            Self::Chinese => "chinese",
+            Self::Japanese => "japanese",
+            Self::Korean => "korean",
+        }
+    }
+
+    /// Embedded Lindera dictionary backing this tokenizer, if any (#814).
+    pub fn dictionary_name(self) -> Option<&'static str> {
+        match self {
+            Self::Chinese => Some("cc-cedict"),
+            Self::Japanese => Some("ipadic"),
+            Self::Korean => Some("ko-dic"),
+            _ => None,
+        }
+    }
+
+    /// True when this tokenizer requires the `cjk` Cargo feature.
+    pub fn requires_cjk_feature(self) -> bool {
+        matches!(self, Self::Chinese | Self::Japanese | Self::Korean)
+    }
+
+    /// True when this binary has the implementation compiled in.
+    pub fn is_compiled_in(self) -> bool {
+        !self.requires_cjk_feature() || cfg!(feature = "cjk")
+    }
+
+    /// Fails loudly with [`crate::KoshaError::UnsupportedFeature`] when this
+    /// binary was built without the Cargo feature needed by `self`.
+    pub fn check_supported(self) -> Result<(), crate::KoshaError> {
+        if self.is_compiled_in() {
+            Ok(())
+        } else {
+            let dict = self.dictionary_name().unwrap_or("unknown");
+            Err(crate::KoshaError::UnsupportedFeature(format!(
+                "tokenizer {:?} (dictionary {:?}) requires the `cjk` cargo feature, \
+                 which is not enabled in this build",
+                self.as_str(),
+                dict
+            )))
+        }
+    }
 }
 
 /// Default minimum gram length for bare `edge_ngram` (#945).
@@ -214,6 +275,12 @@ impl AnalyzerSpec {
         self.tokenizer == TokenizerKind::Standard
             && self.version == STANDARD_TOKENIZER_V1
             && self.filters == [TokenFilterSpec::Lowercase]
+    }
+
+    /// Fails loudly if this chain's tokenizer requires a Cargo feature (such as
+    /// `cjk`) that is not compiled into this binary.
+    pub fn check_supported(&self) -> Result<(), crate::KoshaError> {
+        self.tokenizer.check_supported()
     }
 
     /// Whether this chain contains any index-time-only filter (such as
@@ -318,6 +385,58 @@ impl AnalyzerSpec {
                 version: 0,
                 filters: vec![TokenFilterSpec::Lowercase],
             },
+            // Lindera dictionary tokenizers (#814): `chinese` (cc-cedict),
+            // `japanese` (ipadic), `korean` (ko-dic). Also accepts explicit
+            // `<lang>:<dict>` for validation, rejecting unknown dictionaries
+            // with a clear 400.
+            Some(name)
+                if matches!(name, "chinese" | "japanese" | "korean")
+                    || name.starts_with("chinese:")
+                    || name.starts_with("japanese:")
+                    || name.starts_with("korean:")
+                    || name.starts_with("cjk:") =>
+            {
+                let (kind, expected_dict) = match name.split_once(':') {
+                    None => match name {
+                        "chinese" => (TokenizerKind::Chinese, "cc-cedict"),
+                        "japanese" => (TokenizerKind::Japanese, "ipadic"),
+                        "korean" => (TokenizerKind::Korean, "ko-dic"),
+                        _ => unreachable!(),
+                    },
+                    Some((lang, dict)) => {
+                        let (kind, expected) = match lang {
+                            "chinese" => (TokenizerKind::Chinese, "cc-cedict"),
+                            "japanese" => (TokenizerKind::Japanese, "ipadic"),
+                            "korean" => (TokenizerKind::Korean, "ko-dic"),
+                            _ => {
+                                return Err(format!(
+                                    "unknown CJK dictionary {name:?}; expected chinese (cc-cedict), \
+                                     japanese (ipadic), or korean (ko-dic)"
+                                ));
+                            }
+                        };
+                        if dict != expected {
+                            return Err(format!(
+                                "unknown dictionary {dict:?} for analyzer {lang:?}; expected {expected:?}"
+                            ));
+                        }
+                        (kind, expected)
+                    }
+                };
+                if !kind.is_compiled_in() {
+                    return Err(format!(
+                        "analyzer {:?} (dictionary {:?}) requires the `cjk` cargo feature, \
+                         which is not enabled in this build",
+                        kind.as_str(),
+                        expected_dict
+                    ));
+                }
+                Self {
+                    tokenizer: kind,
+                    version: 0,
+                    filters: vec![TokenFilterSpec::Lowercase],
+                }
+            }
             // Whitespace split, case and punctuation preserved.
             Some("whitespace") => Self {
                 tokenizer: TokenizerKind::Whitespace,
@@ -339,7 +458,8 @@ impl AnalyzerSpec {
             Some(other) => {
                 return Err(format!(
                     "unknown analyzer {other:?}; expected one of standard, standard@1, \
-                     standard@2, keyword, lowercase, whitespace, path_hierarchy, cjk, or a language ({})",
+                     standard@2, keyword, lowercase, whitespace, path_hierarchy, cjk, \
+                     chinese, japanese, korean, or a language ({})",
                     STEM_LANGUAGES.join(", ")
                 ))
             }
@@ -733,6 +853,73 @@ pub struct NamespaceSchema {
     /// Whole-segment retention policy (ILM equivalent, #708).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retention: Option<RetentionPolicy>,
+    /// Namespace-wide vector embedding defaults (e.g. `distance_metric`, #815).
+    /// Fixed at namespace creation; changing it on an existing namespace is a 400.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding: Option<NamespaceEmbeddingSpec>,
+}
+
+/// Vector distance metric configured per namespace or per vector field (#815).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DistanceMetric {
+    #[default]
+    Cosine,
+    EuclideanSquared,
+    DotProduct,
+}
+
+impl DistanceMetric {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "cosine" => Some(Self::Cosine),
+            "euclidean_squared" => Some(Self::EuclideanSquared),
+            "dot_product" => Some(Self::DotProduct),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cosine => "cosine",
+            Self::EuclideanSquared => "euclidean_squared",
+            Self::DotProduct => "dot_product",
+        }
+    }
+
+    pub fn is_cosine(&self) -> bool {
+        *self == Self::Cosine
+    }
+}
+
+/// Namespace-level vector embedding configuration (`schema.embedding`, #815).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct NamespaceEmbeddingSpec {
+    /// Vector distance metric (`cosine`, `euclidean_squared`, or `dot_product`).
+    /// Omission defaults to `cosine`. Fixed at namespace creation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distance_metric: Option<String>,
+}
+
+impl NamespaceEmbeddingSpec {
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(metric) = self.distance_metric.as_deref() {
+            if DistanceMetric::parse(metric).is_none() {
+                return Err(
+                    "embedding.distance_metric must be cosine, euclidean_squared, or dot_product"
+                        .into(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn distance_metric(&self) -> DistanceMetric {
+        self.distance_metric
+            .as_deref()
+            .and_then(DistanceMetric::parse)
+            .unwrap_or(DistanceMetric::Cosine)
+    }
 }
 
 /// Most pinned replicas one namespace may reserve.
@@ -779,16 +966,19 @@ pub struct FieldSchema {
 /// Largest `embedding.dims` a schema may declare.
 pub const MAX_EMBEDDING_DIMS: u32 = 4096;
 
-/// A vector field's server-side embedding model (#209).
+/// A vector field's server-side embedding model (#209) and/or distance metric (#815).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct EmbeddingSpec {
     /// Model id, as the embedding provider names it. Recorded in each
     /// segment's footer so vectors of two models are never compared.
+    /// May be omitted when only specifying `distance_metric` for client-supplied vectors.
+    #[serde(default)]
     pub model: String,
-    /// Dimension of the model's vectors.
+    /// Dimension of the model's vectors (0 when `model` is omitted).
+    #[serde(default)]
     pub dims: u32,
-    /// The vector distance metric. Only cosine is supported; omission
-    /// preserves the cosine behavior of earlier schemas.
+    /// The vector distance metric (`cosine`, `euclidean_squared`, or `dot_product`).
+    /// Omission inherits the namespace default (`cosine` unless set on `schema.embedding`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub distance_metric: Option<String>,
     /// Which configured provider serves the model (`mock`, `http`, `onnx`).
@@ -798,8 +988,38 @@ pub struct EmbeddingSpec {
 }
 
 impl EmbeddingSpec {
-    /// Shape checks: a non-empty model and `dims` in `1..=4096`.
+    /// Whether this spec configures server-side embedding (as opposed to a
+    /// client-supplied vector field declaring only `distance_metric`).
+    pub fn has_model(&self) -> bool {
+        !self.model.trim().is_empty()
+    }
+
+    /// Parsed distance metric override, if declared on this field.
+    pub fn parsed_distance_metric(&self) -> Option<DistanceMetric> {
+        self.distance_metric
+            .as_deref()
+            .and_then(DistanceMetric::parse)
+    }
+
+    /// Shape checks: valid `distance_metric` if set; if a server embedding
+    /// model is declared (or neither model nor metric is given), non-empty
+    /// `model` and `dims` in `1..=4096`.
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(metric) = self.distance_metric.as_deref() {
+            if DistanceMetric::parse(metric).is_none() {
+                return Err(
+                    "embedding.distance_metric must be cosine, euclidean_squared, or dot_product"
+                        .into(),
+                );
+            }
+        }
+        let metric_only = self.model.trim().is_empty()
+            && self.dims == 0
+            && self.provider.is_none()
+            && self.distance_metric.is_some();
+        if metric_only {
+            return Ok(());
+        }
         if self.model.trim().is_empty() {
             return Err("embedding.model must not be empty".into());
         }
@@ -808,13 +1028,6 @@ impl EmbeddingSpec {
                 "embedding.dims must be in 1..={MAX_EMBEDDING_DIMS}, got {}",
                 self.dims
             ));
-        }
-        if self
-            .distance_metric
-            .as_deref()
-            .is_some_and(|metric| metric != "cosine")
-        {
-            return Err("embedding.distance_metric must be cosine".into());
         }
         Ok(())
     }
@@ -843,17 +1056,74 @@ impl NamespaceSchema {
             .unwrap_or(DEFAULT_TIME_FIELD)
     }
 
-    /// The fields that declare an embedding model. Empty for every schema
-    /// that does not opt in.
+    /// The fields that declare a server-side embedding model. Empty for every
+    /// schema that does not opt in.
     pub fn embedded_fields(&self) -> impl Iterator<Item = (&String, &EmbeddingSpec)> {
-        self.fields
-            .iter()
-            .filter_map(|(name, field)| field.embedding.as_ref().map(|spec| (name, spec)))
+        self.fields.iter().filter_map(|(name, field)| {
+            field
+                .embedding
+                .as_ref()
+                .filter(|spec| spec.has_model())
+                .map(|spec| (name, spec))
+        })
     }
 
-    /// The embedding model declared for `field`, if any.
+    /// The server-side embedding model declared for `field`, if any.
     pub fn embedding_for(&self, field: &str) -> Option<&EmbeddingSpec> {
-        self.fields.get(field)?.embedding.as_ref()
+        self.fields
+            .get(field)?
+            .embedding
+            .as_ref()
+            .filter(|spec| spec.has_model())
+    }
+
+    /// Namespace-wide default distance metric (`cosine` unless set on
+    /// `schema.embedding.distance_metric`, #815).
+    pub fn default_distance_metric(&self) -> DistanceMetric {
+        self.embedding.as_ref().map_or(
+            DistanceMetric::Cosine,
+            NamespaceEmbeddingSpec::distance_metric,
+        )
+    }
+
+    /// Effective distance metric for `field`: per-field override if declared,
+    /// otherwise [`Self::default_distance_metric`].
+    pub fn distance_metric_for(&self, field: &str) -> DistanceMetric {
+        self.fields
+            .get(field)
+            .and_then(|f| f.embedding.as_ref())
+            .and_then(EmbeddingSpec::parsed_distance_metric)
+            .unwrap_or_else(|| self.default_distance_metric())
+    }
+
+    /// Why moving an existing namespace from `self` to `next` would change a
+    /// fixed `distance_metric` (#815), if it would. Distance metric is fixed at
+    /// namespace creation; any change is rejected as a 400 (never online and
+    /// never a 409 reindex refusal).
+    pub fn distance_metric_conflict(&self, next: &NamespaceSchema) -> Option<String> {
+        let old_default = self.default_distance_metric();
+        let new_default = next.default_distance_metric();
+        if old_default != new_default {
+            return Some(format!(
+                "embedding.distance_metric is fixed at namespace creation and cannot be changed from {} to {}",
+                old_default.as_str(),
+                new_default.as_str()
+            ));
+        }
+        let field_names: std::collections::BTreeSet<&String> =
+            self.fields.keys().chain(next.fields.keys()).collect();
+        for name in field_names {
+            let old_metric = self.distance_metric_for(name);
+            let new_metric = next.distance_metric_for(name);
+            if old_metric != new_metric {
+                return Some(format!(
+                    "field {name:?}: embedding.distance_metric is fixed at namespace creation and cannot be changed from {} to {}",
+                    old_metric.as_str(),
+                    new_metric.as_str()
+                ));
+            }
+        }
+        None
     }
 
     /// Locked vector dimension for `field`, from `vector_dims` or `embedding.dims`.
@@ -864,11 +1134,16 @@ impl NamespaceSchema {
             .or_else(|| self.embedding_for(field).map(|spec| spec.dims))
     }
 
-    /// Check every field's `embedding` (#209).
+    /// Check namespace-level `embedding` and every field's `embedding` (#209, #815).
     pub fn validate_embeddings(&self) -> Result<(), String> {
-        for (name, spec) in self.embedded_fields() {
-            spec.validate()
-                .map_err(|e| format!("field {name:?}: {e}"))?;
+        if let Some(ref embedding) = self.embedding {
+            embedding.validate()?;
+        }
+        for (name, field) in &self.fields {
+            if let Some(ref spec) = field.embedding {
+                spec.validate()
+                    .map_err(|e| format!("field {name:?}: {e}"))?;
+            }
         }
         Ok(())
     }
@@ -945,6 +1220,18 @@ impl NamespaceSchema {
             .embedded_fields()
             .map(|(name, spec)| (name.clone(), spec.model.clone()))
             .collect();
+        let default_distance_metric = self.default_distance_metric();
+        let distance_metrics = self
+            .fields
+            .iter()
+            .filter_map(|(name, field)| {
+                field
+                    .embedding
+                    .as_ref()
+                    .and_then(EmbeddingSpec::parsed_distance_metric)
+                    .map(|m| (name.clone(), m))
+            })
+            .collect();
         let unindexed = self
             .fields
             .iter()
@@ -957,6 +1244,8 @@ impl NamespaceSchema {
             search_default,
             search_fields,
             embedding_models,
+            default_distance_metric,
+            distance_metrics,
             unindexed,
         })
     }
@@ -1006,6 +1295,10 @@ pub struct AnalysisConfig {
     /// (#209). The segment writer records the model in each such column's
     /// [`crate::VectorFieldMeta::embedding_model`].
     pub embedding_models: BTreeMap<String, String>,
+    /// Namespace-wide default vector distance metric (#815).
+    pub default_distance_metric: DistanceMetric,
+    /// Per-field vector distance metric overrides (#815).
+    pub distance_metrics: BTreeMap<String, DistanceMetric>,
     /// Store-only fields (`indexed: false`, #727): kept in the doc store,
     /// with no postings, filter column, bloom entry or vector index.
     pub unindexed: std::collections::BTreeSet<String>,
@@ -1034,12 +1327,22 @@ impl Default for AnalysisConfig {
             search_default: None,
             search_fields: BTreeMap::new(),
             embedding_models: BTreeMap::new(),
+            default_distance_metric: DistanceMetric::Cosine,
+            distance_metrics: BTreeMap::new(),
             unindexed: Default::default(),
         }
     }
 }
 
 impl AnalysisConfig {
+    /// Effective vector distance metric for `field` (#815).
+    pub fn distance_metric_for(&self, field: &str) -> DistanceMetric {
+        self.distance_metrics
+            .get(field)
+            .copied()
+            .unwrap_or(self.default_distance_metric)
+    }
+
     /// Whether values of `name` are indexed. A `x.keyword` / `x.raw` view
     /// of a store-only `x` is store-only too.
     pub fn is_indexed(&self, name: &str) -> bool {
@@ -1099,6 +1402,35 @@ impl SegmentAnalysis {
             }
         }
         chains
+    }
+
+    /// Look up the chain recorded for `field` (falling back to `default`).
+    pub fn spec_for(&self, field: &str) -> &AnalyzerSpec {
+        self.fields.get(field).unwrap_or(&self.default)
+    }
+
+    /// Verify that every analyzer needed for `fields` (`None` = every active
+    /// chain recorded in this segment) is compiled into this binary (#814).
+    pub fn check_supported(&self, fields: Option<&[&str]>) -> Result<(), crate::KoshaError> {
+        match fields {
+            None => {
+                for chain in self.chains() {
+                    chain.check_supported()?;
+                }
+            }
+            Some(field_list) => {
+                for field in field_list {
+                    if *field == "_all" || *field == "*" {
+                        for chain in self.chains() {
+                            chain.check_supported()?;
+                        }
+                    } else {
+                        self.spec_for(field).check_supported()?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1317,5 +1649,56 @@ mod tests {
             default_used: true,
         };
         assert_eq!(segment_query_chains(Some(&analysis)), vec![base]);
+    }
+
+    #[test]
+    fn cjk_dictionary_tokenizers_round_trip_footer_and_gate_on_feature() {
+        for (name, kind, dict) in [
+            ("chinese", TokenizerKind::Chinese, "cc-cedict"),
+            ("japanese", TokenizerKind::Japanese, "ipadic"),
+            ("korean", TokenizerKind::Korean, "ko-dic"),
+        ] {
+            let spec = AnalyzerSpec {
+                tokenizer: kind,
+                version: 0,
+                filters: vec![TokenFilterSpec::Lowercase],
+            };
+            let json = serde_json::to_string(&spec).unwrap();
+            assert!(
+                json.contains(&format!("\"tokenizer\":\"{name}\"")),
+                "{json}"
+            );
+            let back: AnalyzerSpec = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, spec);
+            assert_eq!(kind.dictionary_name(), Some(dict));
+            assert!(kind.requires_cjk_feature());
+
+            if cfg!(feature = "cjk") {
+                assert_eq!(AnalyzerSpec::resolve(&names(&[name]), None).unwrap(), spec);
+                assert_eq!(
+                    AnalyzerSpec::resolve(&names(&[&format!("{name}:{dict}")]), None).unwrap(),
+                    spec
+                );
+                assert!(spec.check_supported().is_ok());
+            } else {
+                let err = AnalyzerSpec::resolve(&names(&[name]), None).unwrap_err();
+                assert!(err.contains("cjk") && err.contains(dict), "{err}");
+                let err = spec.check_supported().unwrap_err();
+                assert!(
+                    matches!(err, crate::KoshaError::UnsupportedFeature(ref m) if m.contains("cjk") && m.contains(name)),
+                    "{err:?}"
+                );
+            }
+        }
+        // Unknown dictionaries always fail clearly regardless of feature flags.
+        for bad in [
+            "japanese:unidic",
+            "chinese:jieba",
+            "korean:unknown",
+            "cjk:foo",
+        ] {
+            let err = AnalyzerSpec::resolve(&names(&[bad]), None).unwrap_err();
+            assert!(err.contains("unknown"), "{bad}: {err}");
+        }
     }
 }

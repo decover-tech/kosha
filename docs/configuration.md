@@ -34,11 +34,10 @@ it, segments stay on local disk under `KOSHA_DATA_DIR`. Read in `S3Config::from_
 
 | Variable | Purpose | Default | Units |
 | --- | --- | --- | --- |
-| `KOSHA_S3_BUCKET` | Bucket holding segments. Setting it enables S3. `kosha-server migrate` requires it | unset (S3 disabled, local-only) | bucket name |
-| `KOSHA_OBJECT_STORE` | `s3`, or `gcs` for Google Cloud Storage through its S3-interoperable XML API (#816): endpoint `https://storage.googleapis.com`, path-style, flexible checksums off, per-object deletes, and `x-goog-if-generation-match: 0` for the WAL's create-unless-exists. Credentials are a GCS HMAC key (workload identity is not supported on this path). Namespace erasure deletes live objects only; with Object Versioning on, noncurrent generations follow the bucket's lifecycle rules | `s3` | `s3` / `gcs` |
+| `KOSHA_S3_BUCKET` | Bucket holding segments. Setting it enables S3 (or serves as fallback bucket under GCS). `kosha-server migrate` requires it | unset (object store disabled, local-only) | bucket name |
+| `KOSHA_OBJECT_STORE` | `s3` (AWS S3 / S3-compatible) or `gcs` (Google Cloud Storage native JSON API v1, #816): media & resumable uploads, ranged reads, `ifGenerationMatch` conditional writes, `/rewriteTo/` server-side copy, `versions=true` erasure, CMEK (`kmsKeyName`), and GCP ADC / GKE Workload Identity (`GOOGLE_APPLICATION_CREDENTIALS`, gcloud ADC, or GCE/GKE Metadata Server) | `s3` | `s3` / `gcs` |
 | `KOSHA_GCS_BUCKET` | Bucket under `KOSHA_OBJECT_STORE=gcs`; falls back to `KOSHA_S3_BUCKET` | unset | bucket name |
-| `KOSHA_GCS_HMAC_ACCESS_ID` / `KOSHA_GCS_HMAC_SECRET` | GCS HMAC key under `KOSHA_OBJECT_STORE=gcs`; fall back to `KOSHA_S3_ACCESS_KEY` / `KOSHA_S3_SECRET_KEY` | unset | string |
-| `KOSHA_GCS_REGION` | SigV4 signing region under `KOSHA_OBJECT_STORE=gcs` | `auto` | string |
+| `KOSHA_GCS_ENDPOINT` | Custom GCS JSON API endpoint (e.g. `http://fake-gcs:4443` for `fake-gcs-server`). Falls back to `STORAGE_EMULATOR_HOST`, else `https://storage.googleapis.com`. Under `KOSHA_INTERNAL_TLS=required`, a custom endpoint must use `https://` | unset (`https://storage.googleapis.com`) | URL |
 | `KOSHA_S3_PREFIX` | Key prefix inside the bucket, e.g. `kosha/` | empty | string |
 | `KOSHA_S3_ENDPOINT` | Custom S3-compatible endpoint (MinIO: `http://localhost:9000`). Falls back to `AWS_ENDPOINT_URL` | unset (real AWS) | URL |
 | `KOSHA_S3_FORCE_PATH_STYLE` | Path-style URLs (`endpoint/bucket/key`), needed by MinIO. `1`, `true` or `yes` turn it on; any other value turns it off | on when an endpoint is set, otherwise off | flag |
@@ -299,6 +298,7 @@ Read once in `crates/kosha-query/src/lib.rs`.
 | `KOSHA_RANGE_PRUNE_SKIPS_BM25_STATS` | Skip hydrating and opening range-pruned segments solely for namespace-wide BM25 `df` statistics (#702); set to `0`/`off` to force cross-history `df` | `on` | flag |
 | `KOSHA_EXACT_TOTAL_HITS` | Default for `exact_total_hits` when a request omits it | off | flag |
 | `KOSHA_TOTAL_HITS_CAP` | Default `total_hits` cap (`relation: gte` above it). `0` is treated as `1` | `10000` | hits |
+| `KOSHA_REGEX_MAX_LEN` | Maximum byte length accepted for a `regex` filter pattern (#813); patterns longer than this return HTTP 400 | `1024` | bytes |
 | `KOSHA_TWO_TIER_QUERY` | Set to `exact` to try head-only certification on eligible v8 BM25 queries (#387); when off or uncertified, read full postings | off | enum |
 
 ## kNN / vector search
@@ -1365,6 +1365,8 @@ Read by `kosha` (`crates/kosha-cli`). The Python client (`clients/python`) reads
 | `KOSHA_API_KEY` | API key (same as `--api-key`) | profile key | string |
 | `KOSHA_PROFILE` | Profile from the config file (same as `--profile`) | the file's `default_profile` | name |
 | `KOSHA_CONFIG` | Config file path (same as `--config`) | `~/.kosha/config.toml` | path |
+| `KOSHA_MIGRATE_SOURCE_API_KEY` | API key for remote database migration sources (`kosha migrate --source-api-key`) | unset | string |
+| `KOSHA_VERIFY_SOURCE_AUTH` | `Authorization` header value for migration verification sources (`kosha verify --source-auth`) | unset | string |
 | `KOSHA_STAGING_API_KEY` | Not read directly. A profile can name any variable to read its key from (`api_key_env`); this is the name used in the CLI README example and tests | n/a | string |
 
 ## Tests only
@@ -1372,9 +1374,12 @@ Read by `kosha` (`crates/kosha-cli`). The Python client (`clients/python`) reads
 | Variable | Purpose | Default | Units |
 | --- | --- | --- | --- |
 | `KOSHA_TEST_DATABASE_URL` | Disposable Postgres for the ignored `postgres_cas` test in `kosha-control` | unset (test ignored) | URL |
+| `KOSHA_TEST_GCS_ENDPOINT` / `KOSHA_TEST_GCS_BUCKET` | Live `fake-gcs-server` endpoint and bucket for the ignored GCS conformance, fencing, and cold-read parity test in `kosha-server` (#816) | unset (`kosha-test`) | URL / bucket |
+| `KOSHA_TEST_MINIO_ENDPOINT` / `KOSHA_TEST_MINIO_BUCKET` / `KOSHA_TEST_MINIO_ACCESS_KEY` / `KOSHA_TEST_MINIO_SECRET_KEY` | Live MinIO endpoint, bucket, and credentials for the ignored S3 conformance test in `kosha-server` (#816) | unset (`dsearch-dev`) | URL / string |
 | `KOSHA_STATS_BENCH_SEGMENTS` | Segment count for an `#[ignore]`d stats timing test in `kosha-query` | test default | segments |
 | `KOSHA_RRF_BENCH_BACKGROUND` | Background document count for an `#[ignore]`d RRF timing test in `kosha-query` | test default | documents |
 | `KOSHA_INTERLEAVING_SCHEDULES` | Randomized schedules per scenario in `kosha-write`'s `interleavings` test (needs `--features failpoints`; see `docs/testing.md`). The nightly fuzz workflow runs 2500 | `250` | schedules |
+| `KOSHA_PRINT_GOLDEN` | Print computed vector build golden hashes in `kosha-segment`'s `vector_build_golden_tests` | unset | flag |
 
 ## Benchmark harness (`KOSHA_BENCH_*`)
 
@@ -1418,3 +1423,4 @@ These do not start with `KOSHA_` (or are read only by `kosha migrate` / `kosha v
 | `PGSSLMODE`, `PGSSLROOTCERT` | Fallbacks for `sslmode` and `sslrootcert` when `DATABASE_URL` does not name them |
 | `POD_IP` | This pod's IP, used as its peer-hydration address (**s3** + **postgres**) |
 | `AWS_ENDPOINT_URL`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_DEFAULT_REGION`, `AWS_REGION` | Fallbacks for the `KOSHA_S3_*` settings above |
+| `GOOGLE_APPLICATION_CREDENTIALS`, `GCE_METADATA_HOST`, `STORAGE_EMULATOR_HOST` | GCP ADC credentials file (`service_account`, `authorized_user`, `external_account`), GCE/GKE Workload Identity metadata host, and GCS emulator endpoint fallback under `KOSHA_OBJECT_STORE=gcs` (#816) |

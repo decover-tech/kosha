@@ -332,6 +332,16 @@ pub(crate) fn handle(
     }
     let result = backend.store().map_err(OrgError::Store).and_then(|store| {
         let actor = actor(headers, operator)?;
+        // Enforce the organization's IP allowlist (#812) for user-scoped org
+        // admin requests before any handler runs. Direct operator calls (no
+        // X-Kosha-Actor) remain exempt so operators can recover locked-out orgs.
+        if actor.user_id().is_some() {
+            if let ["orgs", org, ..] = segments.as_slice() {
+                if let Err(response) = crate::ip_allowlist::check_org(backend, org, headers) {
+                    return Ok(response);
+                }
+            }
+        }
         let idempotency_key = idempotency_key_header(headers)?;
         dispatch(
             method,
@@ -339,6 +349,7 @@ pub(crate) fn handle(
             query,
             &actor,
             idempotency_key,
+            headers,
             body,
             &*store,
             keys,
@@ -354,6 +365,7 @@ fn dispatch(
     query: &str,
     actor: &Actor,
     idempotency_key: Option<&str>,
+    headers: &HashMap<String, String>,
     body: &[u8],
     store: &dyn OrgStore,
     keys: Option<&KeyStore>,
@@ -506,6 +518,21 @@ fn dispatch(
                     json!({ "events": events, "next_before": next })
                 },
             )
+        }
+        ("GET", ["orgs", org, "ip-allowlist"]) => respond(
+            orgs::get_org_ip_allowlist(store, actor, org),
+            |cidrs| json!({ "cidrs": cidrs }),
+        ),
+        ("POST", ["orgs", org, "ip-allowlist"]) => {
+            let (cidrs, force) = crate::ip_allowlist::parse_put(body).map_err(OrgError::Invalid)?;
+            crate::ip_allowlist::check_self_lockout(&cidrs, force, headers)
+                .map_err(OrgError::Invalid)?;
+            let canonical: Vec<String> = cidrs.iter().map(ToString::to_string).collect();
+            let res = orgs::set_org_ip_allowlist(store, actor, org, &canonical, force);
+            if res.is_ok() {
+                crate::ip_allowlist::forget(crate::ip_allowlist::ORG, org);
+            }
+            respond(res, |()| json!({ "cidrs": canonical }))
         }
         _ => api_error(ErrorCode::NotFound, "not found"),
     })

@@ -11,9 +11,20 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use kosha_core::{
-    AnalyzerSpec, ResolvedSynonyms, SynonymLookup, SynonymSlot, TokenFilterSpec, TokenizerKind,
+    AnalyzerSpec, KoshaError, ResolvedSynonyms, SynonymLookup, SynonymSlot, TokenFilterSpec,
+    TokenizerKind,
 };
 use unicode_segmentation::UnicodeSegmentation;
+
+/// One analyzed token with its token position and byte span in the source text
+/// (`offset_from..offset_to` are valid UTF-8 char boundaries).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnalyzedToken {
+    pub text: String,
+    pub position: u32,
+    pub offset_from: usize,
+    pub offset_to: usize,
+}
 
 /// A built analysis chain.
 pub struct Analyzer {
@@ -96,6 +107,13 @@ fn stem_algorithm(language: &str) -> rust_stemmers::Algorithm {
 }
 
 impl Analyzer {
+    /// Build an analyzer from `spec`, failing loudly if its tokenizer requires
+    /// a compile-time Cargo feature (such as `cjk`) not enabled in this binary.
+    pub fn try_new(spec: &AnalyzerSpec) -> Result<Self, KoshaError> {
+        spec.check_supported()?;
+        Ok(Self::new(spec))
+    }
+
     pub fn new(spec: &AnalyzerSpec) -> Self {
         let filters: Vec<Filter> = spec
             .filters
@@ -147,6 +165,9 @@ impl Analyzer {
     /// a token a `stop` filter drops leaves a gap — a phrase query
     /// analyzed by the same chain carries the same gap and still matches.
     pub fn analyze_with_positions(&self, text: &str) -> Vec<(String, u32)> {
+        if text.is_empty() {
+            return Vec::new();
+        }
         if self.spec.is_legacy() {
             // Byte-for-byte the pre-#220 tokenizer.
             return legacy_tokenize_with_positions(text);
@@ -191,6 +212,97 @@ impl Analyzer {
             TokenizerKind::Cjk => {
                 for (position, token) in cjk_tokens(text).iter().enumerate() {
                     emit(token, position as u32);
+                }
+            }
+            TokenizerKind::Chinese | TokenizerKind::Japanese | TokenizerKind::Korean => {
+                for (position, (token, _, _)) in
+                    lindera_tokens_with_offsets(self.spec.tokenizer, text)
+                        .into_iter()
+                        .enumerate()
+                {
+                    emit(&token, position as u32);
+                }
+            }
+        }
+        out
+    }
+
+    /// Tokens with both token positions and monotonic byte offsets
+    /// (`offset_from..offset_to`) into `text` (#814).
+    pub fn analyze_with_offsets(&self, text: &str) -> Vec<AnalyzedToken> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let base = text.as_ptr() as usize;
+        let mut expanded: Vec<(String, u32)> = Vec::new();
+        let mut emit = |token: &str, position: u32, offset_from: usize, offset_to: usize| {
+            if self.has_expanding {
+                expanded.clear();
+                self.filter_into(token, position, &mut expanded);
+                for (t, pos) in expanded.drain(..) {
+                    out.push(AnalyzedToken {
+                        text: t,
+                        position: pos,
+                        offset_from,
+                        offset_to,
+                    });
+                }
+            } else if let Some(t) = self.filter(token) {
+                out.push(AnalyzedToken {
+                    text: t,
+                    position,
+                    offset_from,
+                    offset_to,
+                });
+            }
+        };
+        match self.spec.tokenizer {
+            TokenizerKind::Standard if self.spec.version >= 2 => {
+                for (position, word) in unicode_words(text).enumerate() {
+                    let start = word.as_ptr() as usize - base;
+                    emit(word, position as u32, start, start + word.len());
+                }
+            }
+            TokenizerKind::Standard => {
+                for (word, position) in legacy_words(text) {
+                    let start = word.as_ptr() as usize - base;
+                    emit(word, position, start, start + word.len());
+                }
+            }
+            TokenizerKind::Whitespace => {
+                for (position, word) in text.split_whitespace().enumerate() {
+                    let start = word.as_ptr() as usize - base;
+                    emit(word, position as u32, start, start + word.len());
+                }
+            }
+            TokenizerKind::Keyword => {
+                if !text.is_empty() {
+                    emit(text, 0, 0, text.len());
+                }
+            }
+            TokenizerKind::PathHierarchy => {
+                for (i, _) in text.match_indices('/').filter(|&(i, _)| i > 0) {
+                    emit(&text[..i], 0, 0, i);
+                }
+                if !text.is_empty() {
+                    emit(text, 0, 0, text.len());
+                }
+            }
+            TokenizerKind::Cjk => {
+                for (position, (token, start, end)) in
+                    cjk_tokens_with_offsets(text).into_iter().enumerate()
+                {
+                    emit(&token, position as u32, start, end);
+                }
+            }
+            TokenizerKind::Chinese | TokenizerKind::Japanese | TokenizerKind::Korean => {
+                for (position, (token, start, end)) in
+                    lindera_tokens_with_offsets(self.spec.tokenizer, text)
+                        .into_iter()
+                        .enumerate()
+                {
+                    emit(&token, position as u32, start, end);
                 }
             }
         }
@@ -919,16 +1031,30 @@ fn is_cjk(c: char) -> bool {
 /// CJK words becomes overlapping character bigrams (a one-character run
 /// stays a unigram).
 fn cjk_tokens(text: &str) -> Vec<String> {
-    fn flush(run: &mut Vec<char>, out: &mut Vec<String>) {
+    cjk_tokens_with_offsets(text)
+        .into_iter()
+        .map(|(t, _, _)| t)
+        .collect()
+}
+
+fn cjk_tokens_with_offsets(text: &str) -> Vec<(String, usize, usize)> {
+    fn flush(run: &mut Vec<(char, usize, usize)>, out: &mut Vec<(String, usize, usize)>) {
         match run.len() {
             0 => {}
-            1 => out.push(run[0].to_string()),
-            _ => out.extend(run.windows(2).map(|w| w.iter().collect())),
+            1 => out.push((run[0].0.to_string(), run[0].1, run[0].2)),
+            _ => {
+                for w in run.windows(2) {
+                    let mut s = String::with_capacity(w[0].0.len_utf8() + w[1].0.len_utf8());
+                    s.push(w[0].0);
+                    s.push(w[1].0);
+                    out.push((s, w[0].1, w[1].2));
+                }
+            }
         }
         run.clear();
     }
     let mut out = Vec::new();
-    let mut run: Vec<char> = Vec::new();
+    let mut run: Vec<(char, usize, usize)> = Vec::new();
     let mut run_end = 0;
     let base = text.as_ptr() as usize;
     // `standard@2` words, each cut further where it switches between CJK
@@ -948,7 +1074,9 @@ fn cjk_tokens(text: &str) -> Vec<String> {
                 if at != run_end {
                     flush(&mut run, &mut out);
                 }
-                run.extend(piece.chars());
+                for (ci, ch) in piece.char_indices() {
+                    run.push((ch, at + ci, at + ci + ch.len_utf8()));
+                }
                 run_end = at + len;
             } else {
                 flush(&mut run, &mut out);
@@ -963,7 +1091,8 @@ fn cjk_tokens(text: &str) -> Vec<String> {
                     piece = piece.trim_end_matches(mark);
                 }
                 if !piece.is_empty() {
-                    out.push(piece.to_string());
+                    let p_start = piece.as_ptr() as usize - base;
+                    out.push((piece.to_string(), p_start, p_start + piece.len()));
                 }
             }
             at += len;
@@ -972,6 +1101,96 @@ fn cjk_tokens(text: &str) -> Vec<String> {
     }
     flush(&mut run, &mut out);
     out
+}
+
+#[cfg(feature = "cjk")]
+fn lindera_segmenter(kind: TokenizerKind) -> &'static lindera::segmenter::Segmenter {
+    use lindera::dictionary::load_dictionary;
+    use lindera::mode::Mode;
+    use lindera::segmenter::Segmenter;
+
+    fn load(uri: &str) -> Segmenter {
+        let dict = load_dictionary(uri)
+            .unwrap_or_else(|e| panic!("failed to load embedded Lindera dictionary {uri}: {e}"));
+        Segmenter::new(Mode::Normal, dict, None)
+    }
+
+    match kind {
+        TokenizerKind::Chinese => {
+            static ZH: OnceLock<Segmenter> = OnceLock::new();
+            ZH.get_or_init(|| load("embedded://cc-cedict"))
+        }
+        TokenizerKind::Japanese => {
+            static JA: OnceLock<Segmenter> = OnceLock::new();
+            JA.get_or_init(|| load("embedded://ipadic"))
+        }
+        TokenizerKind::Korean => {
+            static KO: OnceLock<Segmenter> = OnceLock::new();
+            KO.get_or_init(|| load("embedded://ko-dic"))
+        }
+        other => unreachable!("non-Lindera tokenizer {other:?}"),
+    }
+}
+
+/// Dictionary-backed CJK tokenization via Lindera (`cc-cedict` / `ipadic` /
+/// `ko-dic`, #814). Contiguous CJK spans go through Lindera; non-CJK spans
+/// (Latin, Cyrillic, numbers, etc.) go through `standard@2` so mixed CJK +
+/// Latin text keeps Latin tokens unchanged and preserves monotonic offsets.
+#[cfg(feature = "cjk")]
+fn lindera_tokens_with_offsets(kind: TokenizerKind, text: &str) -> Vec<(String, usize, usize)> {
+    let segmenter = lindera_segmenter(kind);
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    let mut rest = text;
+    while let Some(first) = rest.chars().next() {
+        let cjk = is_cjk(first);
+        let len = rest
+            .char_indices()
+            .find(|&(_, c)| is_cjk(c) != cjk)
+            .map_or(rest.len(), |(i, _)| i);
+        let (span, tail) = rest.split_at(len);
+        if cjk {
+            match segmenter.segment(Cow::Borrowed(span)) {
+                Ok(tokens) => {
+                    for tok in tokens {
+                        let surface = tok.surface.as_ref();
+                        if surface.trim().is_empty()
+                            || !surface.chars().any(|c| c.is_alphanumeric() || is_cjk(c))
+                        {
+                            continue;
+                        }
+                        let start = at + tok.byte_start;
+                        let end = at + tok.byte_end;
+                        debug_assert!(end <= text.len() && start < end);
+                        out.push((surface.to_string(), start, end));
+                    }
+                }
+                Err(e) => {
+                    // Embedded dictionaries never fail on valid UTF-8; fall back
+                    // defensively by emitting the whole span rather than dropping data.
+                    eprintln!("WARN: lindera segment failed for {:?}: {e}", kind.as_str());
+                    out.push((span.to_string(), at, at + span.len()));
+                }
+            }
+        } else {
+            let span_base = span.as_ptr() as usize;
+            for word in unicode_words(span) {
+                let start = at + (word.as_ptr() as usize - span_base);
+                out.push((word.to_string(), start, start + word.len()));
+            }
+        }
+        at += len;
+        rest = tail;
+    }
+    out
+}
+
+#[cfg(not(feature = "cjk"))]
+fn lindera_tokens_with_offsets(kind: TokenizerKind, _text: &str) -> Vec<(String, usize, usize)> {
+    panic!(
+        "tokenizer {:?} requires the `cjk` cargo feature, which is not enabled in this build",
+        kind.as_str()
+    );
 }
 
 #[cfg(test)]
@@ -1704,5 +1923,101 @@ mod edge_ngram_tests {
                 kosha_core::SynonymAlt::Single("run".into()),
             ]
         );
+    }
+
+    #[cfg(feature = "cjk")]
+    #[test]
+    fn lindera_cjk_golden_tokenization_mixed_latin_and_monotonic_offsets() {
+        let resolve = |n: &str| AnalyzerSpec::resolve(&[n.to_string()], None).unwrap();
+        // Golden Japanese sentence from #814:
+        // 東京都に住んでいる → 東京 / 都 / に / 住ん / で / いる
+        let ja = Analyzer::try_new(&resolve("japanese")).unwrap();
+        let ja_toks = ja.analyze("東京都に住んでいる");
+        assert_eq!(ja_toks, ["東京", "都", "に", "住ん", "で", "いる"]);
+
+        // Golden Chinese sentence (cc-cedict): multi-char words segmented.
+        let zh = Analyzer::try_new(&resolve("chinese")).unwrap();
+        let zh_text = "北京市是中国首都";
+        let zh_toks = zh.analyze(zh_text);
+        assert!(
+            zh_toks.iter().any(|t| t.chars().count() >= 2),
+            "expected multi-char Chinese tokens from cc-cedict, got {zh_toks:?}"
+        );
+        assert!(
+            zh_toks.contains(&"中国".to_string()) || zh_toks.contains(&"北京".to_string()),
+            "expected dictionary words in {zh_toks:?}"
+        );
+
+        // Golden Korean sentence (ko-dic): multi-char words segmented from particles.
+        let ko = Analyzer::try_new(&resolve("korean")).unwrap();
+        let ko_text = "서울특별시에 살고 있습니다";
+        let ko_toks = ko.analyze(ko_text);
+        assert!(
+            ko_toks.iter().any(|t| t == "서울" || t == "서울특별시"),
+            "expected Korean morphological tokens from ko-dic, got {ko_toks:?}"
+        );
+
+        // Mixed CJK + Latin text: Latin tokens match `standard@2` verbatim.
+        let std2 = Analyzer::new(&resolve("standard@2"));
+        let latin_only = "Hello Rust_2026 Tokyo-City 3.14";
+        let want_latin = std2.analyze(latin_only);
+        for lang in ["chinese", "japanese", "korean"] {
+            let a = Analyzer::try_new(&resolve(lang)).unwrap();
+            assert_eq!(a.analyze(latin_only), want_latin, "{lang} altered Latin");
+            let mixed = "東京都に住んでいる Hello Rust_2026 東京都!";
+            let mixed_toks = a.analyze_with_offsets(mixed);
+            assert!(
+                mixed_toks.iter().any(|t| t.text == "hello")
+                    && mixed_toks.iter().any(|t| t.text == "rust_2026"),
+                "{lang} mixed tokens: {mixed_toks:?}"
+            );
+            // Offsets and positions are strictly monotonic and slice valid UTF-8.
+            let mut prev_pos = None;
+            let mut prev_start = 0usize;
+            for tok in &mixed_toks {
+                assert!(tok.offset_from < tok.offset_to && tok.offset_to <= mixed.len());
+                assert!(mixed.is_char_boundary(tok.offset_from));
+                assert!(mixed.is_char_boundary(tok.offset_to));
+                assert!(
+                    tok.offset_from >= prev_start,
+                    "{lang}: non-monotonic offset_from in {mixed_toks:?}"
+                );
+                if let Some(p) = prev_pos {
+                    assert!(
+                        tok.position > p,
+                        "{lang}: non-monotonic position in {mixed_toks:?}"
+                    );
+                }
+                prev_start = tok.offset_from;
+                prev_pos = Some(tok.position);
+            }
+            // analyze_with_positions agrees 1:1 with analyze_with_offsets.
+            let pos_only: Vec<(String, u32)> = mixed_toks
+                .iter()
+                .map(|t| (t.text.clone(), t.position))
+                .collect();
+            assert_eq!(a.analyze_with_positions(mixed), pos_only);
+        }
+    }
+
+    #[cfg(not(feature = "cjk"))]
+    #[test]
+    fn lindera_cjk_try_new_fails_loudly_without_feature() {
+        for kind in [
+            TokenizerKind::Chinese,
+            TokenizerKind::Japanese,
+            TokenizerKind::Korean,
+        ] {
+            let spec = AnalyzerSpec {
+                tokenizer: kind,
+                version: 0,
+                filters: vec![TokenFilterSpec::Lowercase],
+            };
+            let err = Analyzer::try_new(&spec).unwrap_err();
+            assert!(
+                matches!(err, KoshaError::UnsupportedFeature(ref m) if m.contains("cjk") && m.contains(kind.as_str())),
+                "{err:?}"
+            );
+        }
     }
 }

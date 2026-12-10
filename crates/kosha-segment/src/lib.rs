@@ -27,16 +27,26 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use instant_distance::{Builder, HnswMap, Point, Search};
 use kosha_core::{
     build_filter_blooms, build_term_bloom, AggBucket, AggBucketResult, AggMetricResult,
-    AggregationResults, Bm25Params, DocRecord, DocSet, DocumentId, Field, FieldType, FilterClause,
-    FilterStore, Footer, KoshaError, LocalStorage, Posting, SegmentId, StorageBackend,
-    VectorFieldMeta, VectorQuantization, VectorRadiusReference, VectorStore,
+    AggregationResults, Bm25Params, DistanceMetric, DocRecord, DocSet, DocumentId, Field,
+    FieldType, FilterClause, FilterStore, Footer, KoshaError, LocalStorage, Posting, SegmentId,
+    StorageBackend, VectorFieldMeta, VectorQuantization, VectorRadiusReference, VectorStore,
 };
 use kosha_core::{AnalysisConfig, AnalyzerSpec, SegmentAnalysis};
 
-pub use analysis::Analyzer;
+fn spfresh_metric(metric: DistanceMetric) -> kosha_vector_spfresh::DistanceMetric {
+    match metric {
+        DistanceMetric::Cosine => kosha_vector_spfresh::DistanceMetric::Cosine,
+        DistanceMetric::EuclideanSquared => kosha_vector_spfresh::DistanceMetric::EuclideanSquared,
+        DistanceMetric::DotProduct => kosha_vector_spfresh::DistanceMetric::DotProduct,
+    }
+}
+
+pub use analysis::{AnalyzedToken, Analyzer};
 use doc_store_zstd::{compress_doc_store, parse_dict_trailer, rebuild_offsets, DocStoreDecoder};
 pub use doc_store_zstd::{DocStoreCompressionMode, DocStoreZstdConfig, DOC_STORE_DICT_MAGIC};
-pub use kosha_vector_spfresh::namespace_centroids;
+pub use kosha_vector_spfresh::{
+    dot as vector_dot, l2_squared as vector_l2_squared, namespace_centroids,
+};
 pub use multivec::{LateInteractionHits, LateInteractionParams};
 pub use reorder::{BpConfig, DocReorder};
 
@@ -200,6 +210,10 @@ pub struct SegmentWriter {
     /// Vector fields the namespace schema embeds server-side, with their
     /// model id (#209), recorded in the columns' footer entries.
     embedding_models: BTreeMap<String, String>,
+    /// Namespace-wide default vector distance metric (#815).
+    default_distance_metric: DistanceMetric,
+    /// Per-field vector distance metric overrides (#815).
+    distance_metrics: BTreeMap<String, DistanceMetric>,
     /// Per-record zstd for `doc_store.bin` (research #388); `None` writes
     /// the raw layout. See [`DocStoreCompressionMode`].
     doc_store_zstd: Option<DocStoreZstdConfig>,
@@ -336,6 +350,8 @@ impl SegmentWriter {
             field_stats: BTreeMap::new(),
             multi_vectors: multivec::MultiVectorBuilder::default(),
             embedding_models: BTreeMap::new(),
+            default_distance_metric: DistanceMetric::Cosine,
+            distance_metrics: BTreeMap::new(),
             doc_store_zstd: match DocStoreCompressionMode::from_env() {
                 DocStoreCompressionMode::Zstd => Some(DocStoreZstdConfig::from_env()),
                 DocStoreCompressionMode::Auto | DocStoreCompressionMode::Off => None,
@@ -448,8 +464,34 @@ impl SegmentWriter {
             .map(|(name, spec)| (name.clone(), Analyzer::new(spec)))
             .collect();
         self.embedding_models = config.embedding_models.clone();
+        self.default_distance_metric = config.default_distance_metric;
+        self.distance_metrics = config.distance_metrics.clone();
         self.unindexed_fields = config.unindexed.clone();
         self
+    }
+
+    /// Set the default vector distance metric for columns without a per-field
+    /// override (#815).
+    pub fn with_default_distance_metric(mut self, metric: DistanceMetric) -> Self {
+        self.default_distance_metric = metric;
+        self
+    }
+
+    /// Set the vector distance metric for `field` (#815).
+    pub fn with_distance_metric(
+        mut self,
+        field: impl Into<String>,
+        metric: DistanceMetric,
+    ) -> Self {
+        self.distance_metrics.insert(field.into(), metric);
+        self
+    }
+
+    fn distance_metric_for(&self, field: &str) -> DistanceMetric {
+        self.distance_metrics
+            .get(field)
+            .copied()
+            .unwrap_or(self.default_distance_metric)
     }
 
     /// Whether `name` is a store-only field (#727), directly or as the
@@ -1770,6 +1812,7 @@ impl SegmentWriter {
             let dim = column.dim as u32;
             // The flat format has no version field to tag quantization
             // with: it is always f32 (see `write_vectors_v2`).
+            let metric = self.distance_metric_for(&column.name);
             let meta = VectorFieldMeta {
                 name: column.name.clone(),
                 dim,
@@ -1780,6 +1823,7 @@ impl SegmentWriter {
                 embedding_model: self.embedding_models.get(&column.name).cloned(),
                 knn_segment_centroid: None,
                 radius_reference: None,
+                distance_metric: metric,
             };
             self.write_streamed(&meta.idx_file(), |out| {
                 out.write_all(&dim.to_le_bytes())?;
@@ -1842,6 +1886,7 @@ impl SegmentWriter {
             } else {
                 requested
             };
+            let metric = self.distance_metric_for(&column.name);
             let seeds = self.vector_seeds.get(&column.name);
             let mut meta = VectorFieldMeta {
                 name: column.name.clone(),
@@ -1852,11 +1897,12 @@ impl SegmentWriter {
                 quantization,
                 embedding_model: self.embedding_models.get(&column.name).cloned(),
                 // From the raw vectors, before they are normalized below.
-                knn_segment_centroid: self
-                    .knn_segment_summaries
+                knn_segment_centroid: (self.knn_segment_summaries
+                    && metric == DistanceMetric::Cosine)
                     .then(|| coarse_vector_centroid(&column))
                     .flatten(),
                 radius_reference: None,
+                distance_metric: metric,
             };
             let (offsets_bytes, build) = self.write_streamed(&meta.idx_file(), |out| {
                 Self::encode_vector_column(
@@ -1864,6 +1910,7 @@ impl SegmentWriter {
                     seeds,
                     quantization,
                     write_version,
+                    metric,
                     self.vector_rebuild_trigger,
                     self.profile_vector_compaction,
                     out,
@@ -1898,30 +1945,34 @@ impl SegmentWriter {
     /// The column is taken by value and its vectors are moved, never
     /// copied: normalized in place, into the index, and out into the
     /// postings that are encoded, so one copy of the column is resident.
+    #[allow(clippy::too_many_arguments)]
     fn encode_vector_column(
         mut column: Vec<(u32, Vec<f32>)>,
         seeds: Option<&Vec<SeedGroup>>,
         quantization: VectorQuantization,
         write_version: u32,
+        metric: DistanceMetric,
         trigger: VectorRebuildTrigger,
         profile_compaction: bool,
         idx_out: &mut impl Write,
     ) -> Result<(Vec<u8>, VectorIndexBuild), KoshaError> {
         let dim = column[0].1.len();
         let len = column.len();
-        // Unit-norm (write version 3, on-disk header version 2): normalize
-        // once here so the read path can score with a bare dot product.
-        // Clustering runs on the normalized vectors too (spherical k-means —
-        // the geometry cosine actually ranks by), and snapshot centroids are
-        // re-normalized afterwards because a mean of unit vectors is not
-        // itself unit-length.
-        let unit_norm = write_version >= 3;
+        // Unit-norm (cosine write version >= 3): normalize once here so the
+        // read path can score with a bare dot product. Clustering runs on the
+        // normalized vectors too (spherical k-means — the geometry cosine
+        // actually ranks by), and snapshot centroids are re-normalized
+        // afterwards because a mean of unit vectors is not itself unit-length.
+        // Non-cosine metrics (`euclidean_squared`, `dot_product`, #815) MUST
+        // keep raw vectors and raw centroids with no unit normalization.
+        let unit_norm = metric == DistanceMetric::Cosine && write_version >= 3;
         if unit_norm {
             for (_, v) in &mut column {
                 kosha_vector_spfresh::normalize_in_place(v);
             }
         }
-        let config = vector_cluster_config(dim);
+        let mut config = vector_cluster_config(dim);
+        config.metric = spfresh_metric(metric);
         let seeded = match seeds {
             Some(seeds) if !seeds.is_empty() => {
                 seed_cluster_index(&mut column, seeds, config.clone())?
@@ -1992,20 +2043,29 @@ impl SegmentWriter {
                 }
             }
         }
-        let format_version = match (write_version, quantization) {
-            (5, VectorQuantization::F32) => QUANTILE_VECTOR_INDEX_VERSION,
-            (5, VectorQuantization::I8) => I8_QUANTILE_VECTOR_INDEX_VERSION,
-            (5, VectorQuantization::RaBitQ) => RABITQ_QUANTILE_VECTOR_INDEX_VERSION,
-            (5, VectorQuantization::F16) => F16_QUANTILE_VECTOR_INDEX_VERSION,
-            (4, VectorQuantization::F32) => RADIUS_AWARE_VECTOR_INDEX_VERSION,
-            (4, VectorQuantization::I8) => I8_VECTOR_INDEX_VERSION,
-            (4, VectorQuantization::RaBitQ) => RABITQ_VECTOR_INDEX_VERSION,
-            (4, VectorQuantization::F16) => F16_VECTOR_INDEX_VERSION,
-            (3, _) => UNIT_NORM_VECTOR_INDEX_VERSION,
-            _ => VECTOR_INDEX_VERSION,
+        let format_version = if metric != DistanceMetric::Cosine {
+            match quantization {
+                VectorQuantization::F32 => RAW_F32_QUANTILE_VECTOR_INDEX_VERSION,
+                VectorQuantization::I8 => RAW_I8_QUANTILE_VECTOR_INDEX_VERSION,
+                VectorQuantization::RaBitQ => RAW_RABITQ_QUANTILE_VECTOR_INDEX_VERSION,
+                VectorQuantization::F16 => RAW_F16_QUANTILE_VECTOR_INDEX_VERSION,
+            }
+        } else {
+            match (write_version, quantization) {
+                (5, VectorQuantization::F32) => QUANTILE_VECTOR_INDEX_VERSION,
+                (5, VectorQuantization::I8) => I8_QUANTILE_VECTOR_INDEX_VERSION,
+                (5, VectorQuantization::RaBitQ) => RABITQ_QUANTILE_VECTOR_INDEX_VERSION,
+                (5, VectorQuantization::F16) => F16_QUANTILE_VECTOR_INDEX_VERSION,
+                (4, VectorQuantization::F32) => RADIUS_AWARE_VECTOR_INDEX_VERSION,
+                (4, VectorQuantization::I8) => I8_VECTOR_INDEX_VERSION,
+                (4, VectorQuantization::RaBitQ) => RABITQ_VECTOR_INDEX_VERSION,
+                (4, VectorQuantization::F16) => F16_VECTOR_INDEX_VERSION,
+                (3, _) => UNIT_NORM_VECTOR_INDEX_VERSION,
+                _ => VECTOR_INDEX_VERSION,
+            }
         };
         let (idx_len, offsets) =
-            write_vector_index_v2(dim as u32, &postings, format_version, idx_out)?;
+            write_vector_index_v2(dim as u32, &postings, format_version, metric, idx_out)?;
         if profile_compaction {
             build.rewrite_profile = Some(VectorPostingRewriteProfile::measure(
                 seeds.map_or(&[], Vec::as_slice),
@@ -2946,6 +3006,20 @@ pub const RABITQ_QUANTILE_VECTOR_INDEX_VERSION: u32 = 8;
 pub const F16_VECTOR_INDEX_VERSION: u32 = 9;
 /// Posting radius quantiles, with the same f16 entry layout as version 9.
 pub const F16_QUANTILE_VECTOR_INDEX_VERSION: u32 = 10;
+/// Version 11 (#815): raw (unnormalized) f32 vectors & centroids for non-cosine
+/// metrics (`euclidean_squared`, `dot_product`), with L2 posting radius quantiles.
+pub const RAW_F32_QUANTILE_VECTOR_INDEX_VERSION: u32 = 11;
+/// Version 12 (#815): raw (unnormalized) i8 vectors with stored squared L2 norm
+/// `[id:u32][scale:f32][norm_sq:f32][i8×dim]` and raw f32 centroids, with L2
+/// posting radius quantiles.
+pub const RAW_I8_QUANTILE_VECTOR_INDEX_VERSION: u32 = 12;
+/// Version 13 (#815): raw (unnormalized) RaBitQ codes with stored centroid
+/// projection `[id:u32][residual_norm:f32][ip:f32][centroid_proj:f32][bits]`
+/// and raw f32 centroids, with L2 posting radius quantiles.
+pub const RAW_RABITQ_QUANTILE_VECTOR_INDEX_VERSION: u32 = 13;
+/// Version 14 (#815): raw (unnormalized) binary16 vectors and raw f32 centroids,
+/// with L2 posting radius quantiles.
+pub const RAW_F16_QUANTILE_VECTOR_INDEX_VERSION: u32 = 14;
 
 pub fn is_known_vector_index_version(version: u32) -> bool {
     version == VECTOR_INDEX_VERSION
@@ -2964,6 +3038,22 @@ fn has_radius_quantiles(version: u32) -> bool {
             | I8_QUANTILE_VECTOR_INDEX_VERSION
             | RABITQ_QUANTILE_VECTOR_INDEX_VERSION
             | F16_QUANTILE_VECTOR_INDEX_VERSION
+            | RAW_F32_QUANTILE_VECTOR_INDEX_VERSION
+            | RAW_I8_QUANTILE_VECTOR_INDEX_VERSION
+            | RAW_RABITQ_QUANTILE_VECTOR_INDEX_VERSION
+            | RAW_F16_QUANTILE_VECTOR_INDEX_VERSION
+    )
+}
+
+/// Whether `version` stores raw (unnormalized) vectors & centroids for a
+/// non-cosine distance metric (#815).
+pub fn is_raw_metric_vector_index_version(version: u32) -> bool {
+    matches!(
+        version,
+        RAW_F32_QUANTILE_VECTOR_INDEX_VERSION
+            | RAW_I8_QUANTILE_VECTOR_INDEX_VERSION
+            | RAW_RABITQ_QUANTILE_VECTOR_INDEX_VERSION
+            | RAW_F16_QUANTILE_VECTOR_INDEX_VERSION
     )
 }
 
@@ -2971,7 +3061,9 @@ fn has_radius_quantiles(version: u32) -> bool {
 pub fn is_i8_vector_index_version(version: u32) -> bool {
     matches!(
         version,
-        I8_VECTOR_INDEX_VERSION | I8_QUANTILE_VECTOR_INDEX_VERSION
+        I8_VECTOR_INDEX_VERSION
+            | I8_QUANTILE_VECTOR_INDEX_VERSION
+            | RAW_I8_QUANTILE_VECTOR_INDEX_VERSION
     )
 }
 
@@ -2979,15 +3071,19 @@ pub fn is_i8_vector_index_version(version: u32) -> bool {
 pub fn is_rabitq_vector_index_version(version: u32) -> bool {
     matches!(
         version,
-        RABITQ_VECTOR_INDEX_VERSION | RABITQ_QUANTILE_VECTOR_INDEX_VERSION
+        RABITQ_VECTOR_INDEX_VERSION
+            | RABITQ_QUANTILE_VECTOR_INDEX_VERSION
+            | RAW_RABITQ_QUANTILE_VECTOR_INDEX_VERSION
     )
 }
 
-/// Whether `version`'s `vector.idx` entries are binary16 unit vectors.
+/// Whether `version`'s `vector.idx` entries are binary16 vectors.
 pub fn is_f16_vector_index_version(version: u32) -> bool {
     matches!(
         version,
-        F16_VECTOR_INDEX_VERSION | F16_QUANTILE_VECTOR_INDEX_VERSION
+        F16_VECTOR_INDEX_VERSION
+            | F16_QUANTILE_VECTOR_INDEX_VERSION
+            | RAW_F16_QUANTILE_VECTOR_INDEX_VERSION
     )
 }
 
@@ -2999,8 +3095,12 @@ fn is_quantized_vector_index_version(version: u32) -> bool {
 
 /// Bytes of one `vector.idx` entry (id included) for `version`.
 fn vector_entry_size(dim: u32, version: u32) -> usize {
-    if is_i8_vector_index_version(version) {
+    if version == RAW_I8_QUANTILE_VECTOR_INDEX_VERSION {
+        4 + 4 + 4 + dim as usize
+    } else if is_i8_vector_index_version(version) {
         4 + 4 + dim as usize
+    } else if version == RAW_RABITQ_QUANTILE_VECTOR_INDEX_VERSION {
+        4 + 4 + 4 + 4 + kosha_vector_spfresh::rabitq_code_bytes(dim as usize)
     } else if is_rabitq_vector_index_version(version) {
         4 + 4 + 4 + kosha_vector_spfresh::rabitq_code_bytes(dim as usize)
     } else if is_f16_vector_index_version(version) {
@@ -3010,13 +3110,22 @@ fn vector_entry_size(dim: u32, version: u32) -> usize {
     }
 }
 
-/// `>=` rather than `==`: every version from [`UNIT_NORM_VECTOR_INDEX_VERSION`]
-/// onward stores unit-L2-normalized vectors/centroids — treating this as a
-/// threshold (matching `vector_write_version()`'s own `>= 3` gate) means a
-/// future version bump that adds more fields doesn't silently break the
-/// dot-only scoring fast path the way an exact `==` check would.
+/// Whether `version` stores unit-L2-normalized vectors/centroids (cosine
+/// versions 2..=10). Raw non-cosine versions (11..=14) keep original vector
+/// norms and MUST NOT take the unit-norm dot-only cosine fast path (#815).
 pub fn is_unit_norm_vector_index_version(version: u32) -> bool {
-    version >= UNIT_NORM_VECTOR_INDEX_VERSION
+    matches!(
+        version,
+        UNIT_NORM_VECTOR_INDEX_VERSION
+            | RADIUS_AWARE_VECTOR_INDEX_VERSION
+            | I8_VECTOR_INDEX_VERSION
+            | RABITQ_VECTOR_INDEX_VERSION
+            | QUANTILE_VECTOR_INDEX_VERSION
+            | I8_QUANTILE_VECTOR_INDEX_VERSION
+            | RABITQ_QUANTILE_VECTOR_INDEX_VERSION
+            | F16_VECTOR_INDEX_VERSION
+            | F16_QUANTILE_VECTOR_INDEX_VERSION
+    )
 }
 
 /// `magic(4) + version(4) + dim(4) + total_count(4)`.
@@ -3074,6 +3183,7 @@ fn write_vector_index_v2(
     dim: u32,
     postings: &[kosha_vector_spfresh::PostingSnapshot],
     version: u32,
+    metric: DistanceMetric,
     idx_out: &mut impl Write,
 ) -> std::io::Result<(usize, Vec<u8>)> {
     let total_count: u32 = postings.iter().map(|p| p.entries.len() as u32).sum();
@@ -3082,7 +3192,7 @@ fn write_vector_index_v2(
     let mut written = header.len();
     let mut offsets_buf =
         vector_file_header(VECTOR_OFFSETS_MAGIC, version, dim, postings.len() as u32);
-    let mut encoder = VectorPostingEncoder::new(dim, version);
+    let mut encoder = VectorPostingEncoder::new(dim, version, metric);
     let mut body = Vec::new();
     for p in postings {
         body.clear();
@@ -3101,8 +3211,9 @@ fn encode_vector_index_v2(
     version: u32,
 ) -> (Vec<u8>, Vec<u8>) {
     let mut idx = Vec::new();
-    let (_, offsets) = write_vector_index_v2(dim, postings, version, &mut idx)
-        .expect("writing to a Vec cannot fail");
+    let (_, offsets) =
+        write_vector_index_v2(dim, postings, version, DistanceMetric::Cosine, &mut idx)
+            .expect("writing to a Vec cannot fail");
     (idx, offsets)
 }
 
@@ -3121,9 +3232,12 @@ fn vector_file_header(magic: u32, version: u32, dim: u32, count: u32) -> Vec<u8>
 /// [`SegmentReader::rewrite_vector_column_rabitq`], which streams a column
 /// posting by posting instead of holding all of it.
 struct VectorPostingEncoder {
+    metric: DistanceMetric,
     radius_aware: bool,
     quantile_aware: bool,
     quantized: bool,
+    raw_i8: bool,
+    raw_rabitq: bool,
     half: bool,
     rabitq: Option<kosha_vector_spfresh::RaBitQRotation>,
     codes: Vec<i8>,
@@ -3132,11 +3246,14 @@ struct VectorPostingEncoder {
 }
 
 impl VectorPostingEncoder {
-    fn new(dim: u32, version: u32) -> Self {
+    fn new(dim: u32, version: u32, metric: DistanceMetric) -> Self {
         Self {
+            metric,
             radius_aware: version >= RADIUS_AWARE_VECTOR_INDEX_VERSION,
             quantile_aware: has_radius_quantiles(version),
             quantized: is_i8_vector_index_version(version),
+            raw_i8: version == RAW_I8_QUANTILE_VECTOR_INDEX_VERSION,
+            raw_rabitq: version == RAW_RABITQ_QUANTILE_VECTOR_INDEX_VERSION,
             half: is_f16_vector_index_version(version),
             rabitq: is_rabitq_vector_index_version(version)
                 .then(|| kosha_vector_spfresh::RaBitQRotation::new(dim as usize)),
@@ -3158,6 +3275,11 @@ impl VectorPostingEncoder {
         offsets_buf: &mut Vec<u8>,
     ) {
         let start = idx_buf.len();
+        let rotated_centroid = self
+            .rabitq
+            .as_ref()
+            .filter(|_| self.raw_rabitq)
+            .map(|rot| rot.apply(&p.centroid));
         for (id, v) in &p.entries {
             idx_buf.extend_from_slice(&id.to_le_bytes());
             if let Some(rotation) = &self.rabitq {
@@ -3165,10 +3287,18 @@ impl VectorPostingEncoder {
                     kosha_vector_spfresh::encode_rabitq(rotation, v, &p.centroid, &mut self.bits);
                 idx_buf.extend_from_slice(&code.residual_norm.to_le_bytes());
                 idx_buf.extend_from_slice(&code.ip.to_le_bytes());
+                if let Some(rc) = &rotated_centroid {
+                    let cproj = kosha_vector_spfresh::rabitq_code_dot_rotated(&self.bits, rc);
+                    idx_buf.extend_from_slice(&cproj.to_le_bytes());
+                }
                 idx_buf.extend_from_slice(&self.bits);
             } else if self.quantized {
                 let scale = kosha_vector_spfresh::quantize_i8(v, &mut self.codes);
                 idx_buf.extend_from_slice(&scale.to_le_bytes());
+                if self.raw_i8 {
+                    let norm_sq = kosha_vector_spfresh::dot(v, v);
+                    idx_buf.extend_from_slice(&norm_sq.to_le_bytes());
+                }
                 idx_buf.extend(self.codes.iter().map(|&c| c as u8));
             } else if self.half {
                 for &x in v {
@@ -3189,12 +3319,11 @@ impl VectorPostingEncoder {
         offsets_buf.extend_from_slice(&offset.to_le_bytes());
         offsets_buf.extend_from_slice(&length.to_le_bytes());
         if self.quantile_aware {
+            let metric = spfresh_metric(self.metric);
             self.distances.clear();
-            self.distances.extend(
-                p.entries
-                    .iter()
-                    .map(|(_, v)| kosha_vector_spfresh::cosine_distance(&p.centroid, v)),
-            );
+            self.distances.extend(p.entries.iter().map(|(_, v)| {
+                kosha_vector_spfresh::metric_radius_distance(metric, &p.centroid, v)
+            }));
             let radii = PostingRadii::from_distances(&mut self.distances);
             offsets_buf.extend_from_slice(&radii.max.to_le_bytes());
             offsets_buf.extend_from_slice(&radii.p50.to_le_bytes());
@@ -3511,7 +3640,17 @@ fn parse_vector_offsets(
         let radius_quantiles = if quantile_aware {
             let p50 = read_f32_le(&mut cursor);
             let p90 = read_f32_le(&mut cursor);
-            if !(0.0 <= p50 && p50 <= p90 && p90 <= radius && radius <= 2.0) {
+            let valid = if is_raw_metric_vector_index_version(version) {
+                p50.is_finite()
+                    && p90.is_finite()
+                    && radius.is_finite()
+                    && 0.0 <= p50
+                    && p50 <= p90
+                    && p90 <= radius
+            } else {
+                0.0 <= p50 && p50 <= p90 && p90 <= radius && radius <= 2.0
+            };
+            if !valid {
                 return None;
             }
             Some([p50, p90])
@@ -3563,12 +3702,17 @@ fn decode_posting_entries(mut cursor: &[u8], dim: u32, version: u32) -> VectorPo
     let count = cursor.len() / record_size;
     if is_i8_vector_index_version(version) {
         let dim = dim as usize;
+        let has_norms = version == RAW_I8_QUANTILE_VECTOR_INDEX_VERSION;
         let mut ids = Vec::with_capacity(count);
         let mut scales = Vec::with_capacity(count);
+        let mut norm_sqs = has_norms.then(|| Vec::with_capacity(count));
         let mut codes = Vec::with_capacity(count * dim);
         for _ in 0..count {
             ids.push(read_u32_le(&mut cursor));
             scales.push(read_f32_le(&mut cursor));
+            if let Some(norms) = norm_sqs.as_mut() {
+                norms.push(read_f32_le(&mut cursor));
+            }
             codes.extend(cursor[..dim].iter().map(|&b| b as i8));
             cursor = &cursor[dim..];
         }
@@ -3576,18 +3720,24 @@ fn decode_posting_entries(mut cursor: &[u8], dim: u32, version: u32) -> VectorPo
             dim,
             ids,
             scales,
+            norm_sqs,
             codes,
         };
     }
     if is_rabitq_vector_index_version(version) {
         let code_bytes = kosha_vector_spfresh::rabitq_code_bytes(dim as usize);
+        let has_cproj = version == RAW_RABITQ_QUANTILE_VECTOR_INDEX_VERSION;
         let mut ids = Vec::with_capacity(count);
         let mut codes = Vec::with_capacity(count);
+        let mut centroid_projs = has_cproj.then(|| Vec::with_capacity(count));
         let mut bits = Vec::with_capacity(count * code_bytes);
         for _ in 0..count {
             ids.push(read_u32_le(&mut cursor));
             let residual_norm = read_f32_le(&mut cursor);
             let ip = read_f32_le(&mut cursor);
+            if let Some(projs) = centroid_projs.as_mut() {
+                projs.push(read_f32_le(&mut cursor));
+            }
             codes.push(kosha_vector_spfresh::RaBitQCode { residual_norm, ip });
             bits.extend_from_slice(&cursor[..code_bytes]);
             cursor = &cursor[code_bytes..];
@@ -3596,6 +3746,7 @@ fn decode_posting_entries(mut cursor: &[u8], dim: u32, version: u32) -> VectorPo
             code_bytes,
             ids,
             codes,
+            centroid_projs,
             bits,
         };
     }
@@ -3739,21 +3890,24 @@ enum VectorPosting {
         ids: Vec<u32>,
         vectors: Vec<f32>,
     },
-    /// Entry `i` is `ids[i]`, scale `scales[i]`, codes
-    /// `codes[i * dim..(i + 1) * dim]`.
+    /// Entry `i` is `ids[i]`, scale `scales[i]`, optional exact squared norm
+    /// `norm_sqs[i]` (version 12 raw i8), codes `codes[i * dim..(i + 1) * dim]`.
     I8 {
         dim: usize,
         ids: Vec<u32>,
         scales: Vec<f32>,
+        norm_sqs: Option<Vec<f32>>,
         codes: Vec<i8>,
     },
-    /// RaBitQ codes (version 5). Entry `i` is `ids[i]`, `codes[i]`, bits
-    /// `bits[i * code_bytes..(i + 1) * code_bytes]`. Only scorable with the
-    /// posting's centroid (see [`ProbeQuery`]).
+    /// RaBitQ codes (versions 5, 8, 13). Entry `i` is `ids[i]`, `codes[i]`,
+    /// optional centroid projection `centroid_projs[i]` (version 13 raw RaBitQ),
+    /// bits `bits[i * code_bytes..(i + 1) * code_bytes]`. Only scorable with
+    /// the posting's centroid (see [`ProbeQuery`]).
     RaBitQ {
         code_bytes: usize,
         ids: Vec<u32>,
         codes: Vec<kosha_vector_spfresh::RaBitQCode>,
+        centroid_projs: Option<Vec<f32>>,
         bits: Vec<u8>,
     },
 }
@@ -3761,17 +3915,15 @@ enum VectorPosting {
 /// A kNN query prepared once per vector column, for scoring that column's
 /// postings with [`VectorPosting::for_each_similarity`].
 struct ProbeQuery<'q> {
-    /// The query unit-normalized for quantized columns (whose entries
-    /// score against a unit query); the raw query otherwise, unused there.
+    metric: DistanceMetric,
+    /// The query unit-normalized for cosine quantized columns, or the raw query
+    /// for non-cosine quantized columns (`euclidean_squared`, `dot_product`).
     unit: std::borrow::Cow<'q, [f32]>,
+    /// `‖query‖²` for raw i8 Euclidean distance estimation.
+    query_norm_sq: f32,
     /// The rotated query lookup table, for a RaBitQ column.
     rabitq: Option<std::sync::Arc<kosha_vector_spfresh::RaBitQQuery>>,
-    /// An i8 entry's error bound per unit of its `scale` (#381): the
-    /// estimate `scale * <q, code>` is off from the exact `<q, x>` by at
-    /// most `scale * i8_error_per_scale`. See [`i8_error_per_scale`].
-    /// `0.0` for every other column, and never read by the default
-    /// per-segment probe (which rescores a fixed `k * factor` of an i8
-    /// column regardless of bounds).
+    /// An i8 entry's error bound per unit of its `scale` (#381).
     i8_error_per_scale: f32,
 }
 
@@ -3848,6 +4000,15 @@ impl DotLanes {
             Self::Sixteen => kosha_vector_spfresh::dot_lanes::<16>(a, b),
             Self::ThirtyTwo => kosha_vector_spfresh::dot_lanes::<32>(a, b),
             Self::SixtyFour => kosha_vector_spfresh::dot_lanes::<64>(a, b),
+        }
+    }
+
+    fn l2_squared(self, a: &[f32], b: &[f32]) -> f32 {
+        match self {
+            Self::Eight => kosha_vector_spfresh::l2_squared(a, b),
+            Self::Sixteen => kosha_vector_spfresh::l2_squared_lanes::<16>(a, b),
+            Self::ThirtyTwo => kosha_vector_spfresh::l2_squared_lanes::<32>(a, b),
+            Self::SixtyFour => kosha_vector_spfresh::l2_squared_lanes::<64>(a, b),
         }
     }
 
@@ -3958,30 +4119,39 @@ fn format_vector_kernels_summary(
     )
 }
 
-/// The [`kosha_vector_spfresh::RaBitQQuery`] for `unit_query`. It depends
-/// only on the query and its dimension (every RaBitQ code is written with
-/// the same rotation), so each thread keeps the last one it built: a query
-/// probing many segments builds its lookup table once per scoring thread,
-/// not once per segment.
-fn rabitq_query_for(unit_query: &[f32]) -> std::sync::Arc<kosha_vector_spfresh::RaBitQQuery> {
-    type Last = Option<(Vec<f32>, std::sync::Arc<kosha_vector_spfresh::RaBitQQuery>)>;
+/// The [`kosha_vector_spfresh::RaBitQQuery`] for `query` (unit-normalized when
+/// `unit_norm` is true, raw when false). Cached per thread so a query probing
+/// many segments builds its lookup table once per scoring thread.
+fn rabitq_query_for(
+    query: &[f32],
+    unit_norm: bool,
+) -> std::sync::Arc<kosha_vector_spfresh::RaBitQQuery> {
+    type Last = Option<(
+        bool,
+        Vec<f32>,
+        std::sync::Arc<kosha_vector_spfresh::RaBitQQuery>,
+    )>;
     thread_local! {
         static LAST: std::cell::RefCell<Last> = const { std::cell::RefCell::new(None) };
     }
     LAST.with(|last| {
         let mut last = last.borrow_mut();
-        if let Some((query, built)) = last.as_ref() {
-            if query.as_slice() == unit_query {
+        if let Some((was_unit, prev, built)) = last.as_ref() {
+            if *was_unit == unit_norm && prev.as_slice() == query {
                 return std::sync::Arc::clone(built);
             }
         }
-        let rotation = kosha_vector_spfresh::RaBitQRotation::new(unit_query.len());
-        let built = std::sync::Arc::new(kosha_vector_spfresh::RaBitQQuery::with_estimator(
-            &rotation,
-            unit_query,
-            rabitq_estimator(),
-        ));
-        *last = Some((unit_query.to_vec(), std::sync::Arc::clone(&built)));
+        let rotation = kosha_vector_spfresh::RaBitQRotation::new(query.len());
+        let built = std::sync::Arc::new(if unit_norm {
+            kosha_vector_spfresh::RaBitQQuery::with_estimator(&rotation, query, rabitq_estimator())
+        } else {
+            kosha_vector_spfresh::RaBitQQuery::with_estimator_raw(
+                &rotation,
+                query,
+                rabitq_estimator(),
+            )
+        });
+        *last = Some((unit_norm, query.to_vec(), std::sync::Arc::clone(&built)));
         built
     })
 }
@@ -3993,27 +4163,36 @@ impl VectorPosting {
             + match self {
                 VectorPosting::F32 { ids, vectors, .. } => ids.len() * 4 + vectors.len() * 4,
                 VectorPosting::I8 {
-                    ids, scales, codes, ..
-                } => ids.len() * 4 + scales.len() * 4 + codes.len(),
+                    ids,
+                    scales,
+                    norm_sqs,
+                    codes,
+                    ..
+                } => {
+                    ids.len() * 4
+                        + scales.len() * 4
+                        + norm_sqs.as_ref().map_or(0, |n| n.len() * 4)
+                        + codes.len()
+                }
                 VectorPosting::RaBitQ {
-                    ids, codes, bits, ..
+                    ids,
+                    codes,
+                    centroid_projs,
+                    bits,
+                    ..
                 } => {
                     ids.len() * 4
                         + codes.len() * std::mem::size_of::<kosha_vector_spfresh::RaBitQCode>()
+                        + centroid_projs.as_ref().map_or(0, |p| p.len() * 4)
                         + bits.len()
                 }
             }
     }
 
-    /// Calls `emit(id, similarity, error_bound)` for every entry `accept`
-    /// lets through (all of them when `None`). `f32_similarity` scores an
-    /// f32 entry — each caller keeps the formula it has always used. An i8
-    /// entry is scored against `probe.unit` (the query, unit-normalized) as
-    /// `scale * Σ q_i·code_i`, clamped like the f32 dot path: the stored
-    /// vector is unit-norm, so that is its cosine. A RaBitQ entry is
-    /// estimated from `probe.rabitq` and `centroid` (this posting's
-    /// centroid, unit-norm), with RaBitQ's error bound; f32 and i8 entries
-    /// report a bound of `0`.
+    /// Calls `emit(id, rank_score, error_bound)` for every entry `accept`
+    /// lets through (all of them when `None`). Rank scores are higher-is-better
+    /// in the column's metric (`cos` for `Cosine`, `-d²` for `EuclideanSquared`,
+    /// `dot` for `DotProduct`) with additive error bounds.
     fn for_each_similarity(
         &self,
         accept: Option<KnnAccept<'_>>,
@@ -4030,6 +4209,7 @@ impl VectorPosting {
                 dim,
                 ids,
                 scales,
+                norm_sqs,
                 codes,
             } => {
                 for (i, (&id, &scale)) in ids.iter().zip(scales).enumerate() {
@@ -4037,27 +4217,76 @@ impl VectorPosting {
                         continue;
                     }
                     let entry = &codes[i * dim..(i + 1) * dim];
-                    let sim = kosha_vector_spfresh::dot_i8(&probe.unit, entry, scale);
-                    emit(id, sim.clamp(-1.0, 1.0), scale * probe.i8_error_per_scale);
+                    match probe.metric {
+                        DistanceMetric::Cosine => {
+                            let sim = kosha_vector_spfresh::dot_i8(&probe.unit, entry, scale);
+                            emit(id, sim.clamp(-1.0, 1.0), scale * probe.i8_error_per_scale);
+                        }
+                        DistanceMetric::EuclideanSquared => {
+                            let v_norm_sq = norm_sqs.as_ref().map_or(1.0, |n| n[i]);
+                            let d2 = kosha_vector_spfresh::l2_squared_i8(
+                                &probe.unit,
+                                probe.query_norm_sq,
+                                entry,
+                                scale,
+                                v_norm_sq,
+                            );
+                            emit(id, -d2, 2.0 * scale * probe.i8_error_per_scale);
+                        }
+                        DistanceMetric::DotProduct => {
+                            let sim = kosha_vector_spfresh::dot_i8(&probe.unit, entry, scale);
+                            emit(id, sim, scale * probe.i8_error_per_scale);
+                        }
+                    }
                 }
             }
             VectorPosting::RaBitQ {
                 code_bytes,
                 ids,
                 codes,
+                centroid_projs,
                 bits,
             } => {
                 let Some(query) = probe.rabitq.as_ref() else {
                     return;
                 };
-                let centroid_dot = kosha_vector_spfresh::dot(&probe.unit, centroid);
-                for (i, (&id, code)) in ids.iter().zip(codes).enumerate() {
-                    if accept.is_some_and(|accept| !accept(id)) {
-                        continue;
+                match probe.metric {
+                    DistanceMetric::Cosine => {
+                        let centroid_dot = kosha_vector_spfresh::dot(&probe.unit, centroid);
+                        for (i, (&id, code)) in ids.iter().zip(codes).enumerate() {
+                            if accept.is_some_and(|accept| !accept(id)) {
+                                continue;
+                            }
+                            let entry = &bits[i * code_bytes..(i + 1) * code_bytes];
+                            let (sim, err) = query.estimate(code, entry, centroid_dot);
+                            emit(id, sim.clamp(-1.0, 1.0), err);
+                        }
                     }
-                    let entry = &bits[i * code_bytes..(i + 1) * code_bytes];
-                    let (sim, err) = query.estimate(code, entry, centroid_dot);
-                    emit(id, sim.clamp(-1.0, 1.0), err);
+                    DistanceMetric::EuclideanSquared => {
+                        let centroid_l2_sq =
+                            kosha_vector_spfresh::l2_squared(&probe.unit, centroid);
+                        for (i, (&id, code)) in ids.iter().zip(codes).enumerate() {
+                            if accept.is_some_and(|accept| !accept(id)) {
+                                continue;
+                            }
+                            let entry = &bits[i * code_bytes..(i + 1) * code_bytes];
+                            let cproj = centroid_projs.as_ref().map_or(0.0, |p| p[i]);
+                            let (d2, err) =
+                                query.estimate_l2_squared(code, entry, cproj, centroid_l2_sq);
+                            emit(id, -d2, err);
+                        }
+                    }
+                    DistanceMetric::DotProduct => {
+                        let centroid_dot = kosha_vector_spfresh::dot(&probe.unit, centroid);
+                        for (i, (&id, code)) in ids.iter().zip(codes).enumerate() {
+                            if accept.is_some_and(|accept| !accept(id)) {
+                                continue;
+                            }
+                            let entry = &bits[i * code_bytes..(i + 1) * code_bytes];
+                            let (sim, err) = query.estimate(code, entry, centroid_dot);
+                            emit(id, sim, err);
+                        }
+                    }
                 }
             }
         }
@@ -4081,6 +4310,7 @@ impl VectorPosting {
                 ids,
                 scales,
                 codes,
+                ..
             } => ids
                 .into_iter()
                 .zip(scales)
@@ -4356,6 +4586,7 @@ mod vector_index_v2_tests {
                 None,
                 quantization,
                 4,
+                DistanceMetric::Cosine,
                 VectorRebuildTrigger::default(),
                 false,
                 &mut std::io::sink(),
@@ -4367,6 +4598,7 @@ mod vector_index_v2_tests {
                 None,
                 quantization,
                 5,
+                DistanceMetric::Cosine,
                 VectorRebuildTrigger::default(),
                 false,
                 &mut idx,
@@ -4846,6 +5078,44 @@ fn bound_stop(theta: f64, distance: f32, radius: f32, alpha: f32) -> bool {
         .max(0.0)
         .cos();
     theta >= alpha as f64 * ceiling
+}
+
+/// Metric-aware posting early-stop check for [`SegmentReader::probe_within_lazy`]:
+/// returns `true` when no member of the posting can beat the running `k`-th
+/// best lower bound `theta` (in internal rank-score units).
+fn bound_stop_for(
+    metric: DistanceMetric,
+    theta: f64,
+    centroid: &[f32],
+    unit: Option<&[f32]>,
+    query: &[f32],
+    radius: f32,
+    alpha: f32,
+) -> bool {
+    match metric {
+        DistanceMetric::Cosine => {
+            let distance = match unit {
+                Some(unit) => 1.0 - kosha_vector_spfresh::dot(unit, centroid).clamp(-1.0, 1.0),
+                None => kosha_vector_spfresh::cosine_distance(query, centroid),
+            };
+            bound_stop(theta, distance, radius, alpha)
+        }
+        DistanceMetric::EuclideanSquared => {
+            let d_c = f64::from(kosha_vector_spfresh::l2_distance(query, centroid));
+            let r = f64::from(radius);
+            let slack = BOUND_STOP_DISTANCE_SLACK * (1.0 + d_c + r);
+            let d_min = (d_c - f64::from(alpha) * (r + slack) - slack).max(0.0);
+            theta >= -(d_min * d_min)
+        }
+        DistanceMetric::DotProduct => {
+            let q_dot_c = f64::from(kosha_vector_spfresh::dot(query, centroid));
+            let q_norm = f64::from(kosha_vector_spfresh::dot(query, query).sqrt());
+            let r = f64::from(radius);
+            let slack = BOUND_STOP_DISTANCE_SLACK * (1.0 + q_dot_c.abs() + q_norm * r);
+            let ceiling = q_dot_c + f64::from(alpha) * q_norm * r + slack;
+            theta >= ceiling
+        }
+    }
 }
 
 /// Whether `SegmentWriter` leaves `postings-*.bin` shards raw —
@@ -9536,6 +9806,8 @@ struct LazyVectorIndex {
     /// The column's field name, from the footer (`None` for a legacy
     /// segment's unnamed index) — what `doc_vectors.bin` is keyed by.
     field: Option<String>,
+    /// Distance metric this column was clustered and encoded under (#815).
+    metric: DistanceMetric,
 }
 
 impl LazyVectorIndex {
@@ -9546,6 +9818,26 @@ impl LazyVectorIndex {
         version: u32,
         parsed: Vec<VectorPostingIndex>,
         field: Option<String>,
+    ) -> Self {
+        Self::from_parsed_with_metric(
+            idx_path,
+            slot,
+            dim,
+            version,
+            parsed,
+            field,
+            DistanceMetric::Cosine,
+        )
+    }
+
+    fn from_parsed_with_metric(
+        idx_path: &Path,
+        slot: u32,
+        dim: u32,
+        version: u32,
+        parsed: Vec<VectorPostingIndex>,
+        field: Option<String>,
+        metric: DistanceMetric,
     ) -> Self {
         let dim = dim as usize;
         let mut centroids = Vec::with_capacity(parsed.len() * dim);
@@ -9571,7 +9863,8 @@ impl LazyVectorIndex {
                 p90s.push(p90);
             }
         }
-        let unit_norm = is_unit_norm_vector_index_version(version);
+        let unit_norm =
+            metric == DistanceMetric::Cosine && is_unit_norm_vector_index_version(version);
         let centroid_codes = (unit_norm && knn_plan_i8_from_env())
             .then(|| CentroidCodes::build(&centroids, dim))
             .flatten();
@@ -9599,6 +9892,7 @@ impl LazyVectorIndex {
             quantized: is_quantized_vector_index_version(version),
             rabitq: is_rabitq_vector_index_version(version),
             field,
+            metric,
         }
     }
 
@@ -10069,12 +10363,18 @@ pub struct VectorFieldIndex {
     /// legitimately, while a degraded one is silently missing real results
     /// and must be counted in `SearchResult::knn_degraded_segments`.
     degraded: bool,
+    /// Distance metric this column was indexed under (#815).
+    metric: DistanceMetric,
 }
 
 impl VectorFieldIndex {
     /// Served by the lazy v2 posting index (rather than [`Self::flat`]).
     pub fn has_lazy_index(&self) -> bool {
         self.lazy.is_some()
+    }
+    /// Distance metric recorded for this column (#815).
+    pub fn distance_metric(&self) -> DistanceMetric {
+        self.metric
     }
     /// The lazy index holds quantized codes (i8 or RaBitQ), whose probe
     /// scores are estimates until rescored from `doc_vectors.bin`.
@@ -11301,6 +11601,9 @@ impl SegmentReader {
             LazyLoaded::empty()
         };
         let inverted = if load_inverted {
+            if let Some(analysis) = &footer.analysis {
+                analysis.check_supported(None)?;
+            }
             LazyLoaded::new(Self::read_inverted(
                 &segment_dir,
                 postings_account.clone(),
@@ -11367,6 +11670,9 @@ impl SegmentReader {
 
     /// Ensure `inverted.idx` (or `inverted.prefix`) has been opened on this reader.
     pub fn ensure_inverted_loaded(&self) -> Result<(), KoshaError> {
+        if let Some(analysis) = &self.footer.analysis {
+            analysis.check_supported(None)?;
+        }
         self.inverted_loaded().map(|_| ())
     }
 
@@ -11766,6 +12072,18 @@ impl SegmentReader {
         }
     }
 
+    /// Distance metric recorded in this segment's footer for `field` (#815).
+    /// `None` when the segment has no slot for `field`; legacy segments without
+    /// `vector_fields` return `Some(DistanceMetric::Cosine)`.
+    pub fn vector_field_metric(&self, field: &str) -> Option<DistanceMetric> {
+        let slot = self.vector_slot(field)?;
+        Some(
+            slot.meta
+                .as_ref()
+                .map_or(DistanceMetric::Cosine, |m| m.distance_metric),
+        )
+    }
+
     /// The segment's first vector column — what the field-less kNN methods
     /// below search. Single-column segments (and every legacy segment)
     /// have only that one.
@@ -11793,6 +12111,9 @@ impl SegmentReader {
             &slot.offsets_path,
             slot.meta.as_ref().map_or(0, |m| m.slot),
             slot.meta.as_ref().map(|m| m.name.clone()),
+            slot.meta
+                .as_ref()
+                .map_or(DistanceMetric::Cosine, |m| m.distance_metric),
         )?);
         // A declared column that is neither local nor servable from its
         // offsets sidecar alone (S3 hydration fetches only the queried
@@ -11826,11 +12147,13 @@ impl SegmentReader {
         offsets_path: &Path,
         slot: u32,
         field: Option<String>,
+        metric: DistanceMetric,
     ) -> Result<VectorFieldIndex, KoshaError> {
         let empty = |degraded| VectorFieldIndex {
             lazy: None,
             flat: VectorStore::default(),
             degraded,
+            metric,
         };
         // Read only the header first — `vector.idx` is hundreds of MB to
         // GBs per segment at embedding scale, and the common case below
@@ -11848,11 +12171,18 @@ impl SegmentReader {
             // repeats the index's dim and version, plus whichever postings
             // it fetched into the span cache.
             return Ok(
-                match Self::load_vector_index_from_offsets(idx_path, offsets_path, slot, field) {
+                match Self::load_vector_index_from_offsets(
+                    idx_path,
+                    offsets_path,
+                    slot,
+                    field,
+                    metric,
+                ) {
                     Some(vi) => VectorFieldIndex {
                         lazy: Some(vi),
                         flat: VectorStore::default(),
                         degraded: false,
+                        metric,
                     },
                     None => empty(false),
                 },
@@ -11885,6 +12215,7 @@ impl SegmentReader {
                 lazy: None,
                 flat: Self::read_vectors(idx_path)?,
                 degraded: false,
+                metric,
             });
         };
 
@@ -11898,11 +12229,12 @@ impl SegmentReader {
         if let Ok(offsets_data) = fs::read(offsets_path) {
             if let Some(parsed) = parse_vector_offsets(&offsets_data, dim, version) {
                 return Ok(VectorFieldIndex {
-                    lazy: Some(LazyVectorIndex::from_parsed(
-                        idx_path, slot, dim, version, parsed, field,
+                    lazy: Some(LazyVectorIndex::from_parsed_with_metric(
+                        idx_path, slot, dim, version, parsed, field, metric,
                     )),
                     flat: VectorStore::default(),
                     degraded: false,
+                    metric,
                 });
             }
             eprintln!(
@@ -11933,6 +12265,7 @@ impl SegmentReader {
                 lazy: None,
                 flat: vs,
                 degraded: false,
+                metric,
             }),
             None => {
                 // Valid header but the body itself is truncated/corrupt —
@@ -11959,6 +12292,7 @@ impl SegmentReader {
         offsets_path: &Path,
         slot: u32,
         field: Option<String>,
+        metric: DistanceMetric,
     ) -> Option<LazyVectorIndex> {
         let data = fs::read(offsets_path).ok()?;
         if data.len() < VECTOR_OFFSETS_HEADER_LEN {
@@ -11967,8 +12301,8 @@ impl SegmentReader {
         let version = u32::from_le_bytes(data[4..8].try_into().ok()?);
         let dim = u32::from_le_bytes(data[8..12].try_into().ok()?);
         let parsed = parse_vector_offsets(&data, dim, version)?;
-        Some(LazyVectorIndex::from_parsed(
-            idx_path, slot, dim, version, parsed, field,
+        Some(LazyVectorIndex::from_parsed_with_metric(
+            idx_path, slot, dim, version, parsed, field, metric,
         ))
     }
 
@@ -12050,7 +12384,7 @@ impl SegmentReader {
         };
         fields
             .into_iter()
-            .filter(|meta| meta.offsets)
+            .filter(|meta| meta.offsets && meta.distance_metric == DistanceMetric::Cosine)
             .map(|meta| {
                 let file = meta.offsets_file();
                 let data = read(&file)?;
@@ -12511,7 +12845,14 @@ impl SegmentReader {
             .iter()
             .enumerate()
             .map(|(i, &radius)| {
-                Self::centroid_score(vi.centroid(i), unit.as_deref(), query, radius, alpha)
+                Self::centroid_score(
+                    vi.metric,
+                    vi.centroid(i),
+                    unit.as_deref(),
+                    query,
+                    radius,
+                    alpha,
+                )
             })
             .collect()
     }
@@ -12520,17 +12861,36 @@ impl SegmentReader {
     /// score comes from, whether the whole column is scored or a few of
     /// its postings, so the two are the same f32 bit for bit.
     fn centroid_score(
+        metric: DistanceMetric,
         centroid: &[f32],
         unit: Option<&[f32]>,
         query: &[f32],
         radius: f32,
         alpha: f32,
     ) -> f32 {
-        let distance = match unit {
-            Some(unit) => 1.0 - kosha_vector_spfresh::dot(unit, centroid).clamp(-1.0, 1.0),
-            None => kosha_vector_spfresh::cosine_distance(query, centroid),
-        };
-        centroid_probe_score(distance, radius, alpha)
+        match metric {
+            DistanceMetric::Cosine => {
+                let distance = match unit {
+                    Some(unit) => 1.0 - kosha_vector_spfresh::dot(unit, centroid).clamp(-1.0, 1.0),
+                    None => kosha_vector_spfresh::cosine_distance(query, centroid),
+                };
+                centroid_probe_score(distance, radius, alpha)
+            }
+            DistanceMetric::EuclideanSquared => {
+                let distance = kosha_vector_spfresh::l2_distance(query, centroid);
+                centroid_probe_score(distance, radius, alpha)
+            }
+            DistanceMetric::DotProduct => {
+                // Lower is nearer: `-dot(q, c) - alpha * ||q|| * radius`. Do NOT
+                // clamp at 0 because inner products can be arbitrarily positive.
+                let q_norm = if alpha > 0.0 && radius > 0.0 {
+                    kosha_vector_spfresh::dot(query, query).sqrt()
+                } else {
+                    0.0
+                };
+                -kosha_vector_spfresh::dot(query, centroid) - alpha * q_norm * radius
+            }
+        }
     }
 
     /// [`Self::centroid_score`] of each of `postings` (all in range), in
@@ -12547,7 +12907,14 @@ impl SegmentReader {
             .iter()
             .map(|&i| {
                 let i = i as usize;
-                Self::centroid_score(vi.centroid(i), unit.as_deref(), query, radii[i], alpha)
+                Self::centroid_score(
+                    vi.metric,
+                    vi.centroid(i),
+                    unit.as_deref(),
+                    query,
+                    radii[i],
+                    alpha,
+                )
             })
             .collect()
     }
@@ -12664,13 +13031,23 @@ impl SegmentReader {
         })
     }
 
-    /// Cosine similarity of the query to one stored f32 vector of `vi`:
-    /// a dot product against `unit` (see [`Self::unit_query`]) when the
-    /// column is unit-norm, the full cosine otherwise.
-    fn f32_similarity(lanes: DotLanes, unit: Option<&[f32]>, query: &[f32], v: &[f32]) -> f32 {
-        match unit {
-            Some(unit) => lanes.dot(unit, v).clamp(-1.0, 1.0),
-            None => lanes.cosine_similarity(query, v),
+    /// Higher-is-better rank score of `query` against one stored f32 vector of
+    /// `vi` under `metric`: cosine similarity for `Cosine`, `-‖q - v‖²` for
+    /// `EuclideanSquared`, and `dot(q, v)` for `DotProduct`.
+    fn f32_similarity(
+        metric: DistanceMetric,
+        lanes: DotLanes,
+        unit: Option<&[f32]>,
+        query: &[f32],
+        v: &[f32],
+    ) -> f32 {
+        match metric {
+            DistanceMetric::Cosine => match unit {
+                Some(unit) => lanes.dot(unit, v).clamp(-1.0, 1.0),
+                None => lanes.cosine_similarity(query, v),
+            },
+            DistanceMetric::EuclideanSquared => -lanes.l2_squared(query, v),
+            DistanceMetric::DotProduct => lanes.dot(query, v),
         }
     }
 
@@ -13324,7 +13701,28 @@ impl SegmentReader {
         doc_seqs: &[u32],
         fetch: Option<VectorSpanFetch<'_>>,
     ) -> ExactRescore {
-        self.knn_exact_scores_fetching_with(field, query, doc_seqs, fetch, false)
+        let metric = self
+            .vector_field_metric(field)
+            .unwrap_or(DistanceMetric::Cosine);
+        self.knn_exact_scores_fetching_for_metric(field, query, doc_seqs, fetch, metric)
+    }
+
+    /// [`Self::knn_exact_scores_fetching`] scoring under `metric` (higher is
+    /// better: cosine similarity for `Cosine`, `-‖q - v‖²` for
+    /// `EuclideanSquared`, and `dot(q, v)` for `DotProduct`, #815).
+    pub fn knn_exact_scores_fetching_for_metric(
+        &self,
+        field: &str,
+        query: &[f32],
+        doc_seqs: &[u32],
+        fetch: Option<VectorSpanFetch<'_>>,
+        metric: DistanceMetric,
+    ) -> ExactRescore {
+        self.knn_exact_scores_fetching_by(field, query, doc_seqs, fetch, |q, v| match metric {
+            DistanceMetric::Cosine => kosha_vector_spfresh::cosine_similarity(q, v) as f64,
+            DistanceMetric::EuclideanSquared => -(kosha_vector_spfresh::l2_squared(q, v) as f64),
+            DistanceMetric::DotProduct => kosha_vector_spfresh::dot(q, v) as f64,
+        })
     }
 
     /// [`Self::knn_exact_scores_fetching`] scoring by squared Euclidean
@@ -13338,13 +13736,23 @@ impl SegmentReader {
         fetch: Option<VectorSpanFetch<'_>>,
         euclidean: bool,
     ) -> ExactRescore {
-        let score = |q: &[f32], v: &[f32]| {
+        self.knn_exact_scores_fetching_by(field, query, doc_seqs, fetch, |q, v| {
             if euclidean {
                 euclidean_score(q, v)
             } else {
                 kosha_vector_spfresh::cosine_similarity(q, v) as f64
             }
-        };
+        })
+    }
+
+    fn knn_exact_scores_fetching_by(
+        &self,
+        field: &str,
+        query: &[f32],
+        doc_seqs: &[u32],
+        fetch: Option<VectorSpanFetch<'_>>,
+        score: impl Fn(&[f32], &[f32]) -> f64,
+    ) -> ExactRescore {
         let mut wanted: Vec<u32> = doc_seqs.to_vec();
         wanted.sort_unstable();
         wanted.dedup();
@@ -13539,7 +13947,7 @@ impl SegmentReader {
                 &mut scan,
                 &held,
                 range_idx,
-                |v| Self::f32_similarity(lanes, unit.as_deref(), query, v),
+                |v| Self::f32_similarity(vi.metric, lanes, unit.as_deref(), query, v),
                 |id, sim, err| sink.push(id, sim, err),
             );
             if let Err(e) = scanned {
@@ -13619,16 +14027,25 @@ impl SegmentReader {
         if !dv.has_field(field) {
             return None;
         }
+        let metric = self
+            .vector_field_metric(field)
+            .unwrap_or(DistanceMetric::Cosine);
         let mut scored: Vec<(u32, f64)> = Vec::with_capacity(candidates.len());
         // A stray vector of another dimension was never indexed (see
         // `SegmentWriter::unindexed_vectors`), so it is not a candidate on
         // the probe path either.
         let score = |doc_seq: u32, v: &[f32]| {
             if v.len() == query.len() {
-                scored.push((
-                    doc_seq,
-                    kosha_vector_spfresh::cosine_similarity(query, v) as f64,
-                ));
+                let s = match metric {
+                    DistanceMetric::Cosine => {
+                        kosha_vector_spfresh::cosine_similarity(query, v) as f64
+                    }
+                    DistanceMetric::EuclideanSquared => {
+                        -(kosha_vector_spfresh::l2_squared(query, v) as f64)
+                    }
+                    DistanceMetric::DotProduct => kosha_vector_spfresh::dot(query, v) as f64,
+                };
+                scored.push((doc_seq, s));
             }
         };
         let visited = if whole {
@@ -13769,7 +14186,8 @@ impl SegmentReader {
         }
         let lanes = DotLanes::from_env();
         let unit = Self::unit_query(vi, query);
-        let similarity = |v: &[f32]| Self::f32_similarity(lanes, unit.as_deref(), query, v);
+        let similarity =
+            |v: &[f32]| Self::f32_similarity(vi.metric, lanes, unit.as_deref(), query, v);
         let probe = Self::probe_query(vi, query);
         let mut scan = PostingScan::new(&self.segment_dir, vi, &probe, accept);
         scan.stats.rank_nanos += rank_nanos;
@@ -13780,9 +14198,15 @@ impl SegmentReader {
             for &range_idx in &ranking.budgeted {
                 if let Some(theta) = sink.kth_lower() {
                     let i = range_idx as usize;
-                    let distance =
-                        Self::centroid_score(vi.centroid(i), unit.as_deref(), query, 0.0, 0.0);
-                    if bound_stop(theta, distance, vi.radii[i], alpha) {
+                    if bound_stop_for(
+                        vi.metric,
+                        theta,
+                        vi.centroid(i),
+                        unit.as_deref(),
+                        query,
+                        vi.radii[i],
+                        alpha,
+                    ) {
                         scan.stats.bound_skips += 1;
                         continue;
                     }
@@ -13917,7 +14341,7 @@ impl SegmentReader {
                 .iter()
                 .enumerate()
                 .map(|(i, &radius)| {
-                    Self::centroid_score(vi.centroid(i), unit, query, radius, alpha)
+                    Self::centroid_score(vi.metric, vi.centroid(i), unit, query, radius, alpha)
                 })
                 .collect();
             KnnSegmentRanking::new(scores, f32::INFINITY, rank)
@@ -13930,26 +14354,60 @@ impl SegmentReader {
             // parsers accept it) has a centroid per posting and nothing in
             // the matrix to tell them apart by: rank the empty rows.
             let rows = vec![Vec::new(); vi.ranges.len()];
-            if vi.unit_norm {
-                kosha_vector_spfresh::nearest_centroids_dot(&rows, query, rank)
-            } else {
-                kosha_vector_spfresh::nearest_centroids(&rows, query, rank)
+            match vi.metric {
+                DistanceMetric::EuclideanSquared => {
+                    kosha_vector_spfresh::nearest_centroids_l2(&rows, query, rank)
+                }
+                DistanceMetric::DotProduct => {
+                    kosha_vector_spfresh::nearest_centroids_dot(&rows, query, rank)
+                }
+                DistanceMetric::Cosine if vi.unit_norm => {
+                    kosha_vector_spfresh::nearest_centroids_dot(&rows, query, rank)
+                }
+                DistanceMetric::Cosine => {
+                    kosha_vector_spfresh::nearest_centroids(&rows, query, rank)
+                }
             }
-        } else if vi.unit_norm {
-            kosha_vector_spfresh::nearest_centroids_dot_rows(&vi.centroids, vi.dim, query, rank)
         } else {
-            kosha_vector_spfresh::nearest_centroids_rows(&vi.centroids, vi.dim, query, rank)
+            match vi.metric {
+                DistanceMetric::EuclideanSquared => {
+                    kosha_vector_spfresh::nearest_centroids_l2_rows(
+                        &vi.centroids,
+                        vi.dim,
+                        query,
+                        rank,
+                    )
+                }
+                DistanceMetric::DotProduct => kosha_vector_spfresh::nearest_centroids_dot_rows(
+                    &vi.centroids,
+                    vi.dim,
+                    query,
+                    rank,
+                ),
+                DistanceMetric::Cosine if vi.unit_norm => {
+                    kosha_vector_spfresh::nearest_centroids_dot_rows(
+                        &vi.centroids,
+                        vi.dim,
+                        query,
+                        rank,
+                    )
+                }
+                DistanceMetric::Cosine => {
+                    kosha_vector_spfresh::nearest_centroids_rows(&vi.centroids, vi.dim, query, rank)
+                }
+            }
         };
         let budgeted = nprobe.min(candidates.len());
         let mut held =
             self.prefetch_vector_postings(vi, candidates[..budgeted].iter().copied(), fetch);
         let mut sink = CandidateSink::new(vi, k);
-        // `query` is already unit-normalized for every unit-norm column,
-        // which includes every quantized one.
+        // `query` is already unit-normalized for every unit-norm cosine column
+        // and raw for non-cosine columns.
         let probe = Self::probe_query(vi, query);
         let mut scan = PostingScan::new(&self.segment_dir, vi, &probe, accept);
         let mut postings = 0usize;
         let lanes = DotLanes::from_env();
+        let unit = vi.unit_norm.then_some(query);
         for (position, &range_idx) in candidates.iter().enumerate() {
             if position >= nprobe && sink.len() >= k {
                 break;
@@ -13965,13 +14423,7 @@ impl SegmentReader {
                 &mut scan,
                 &held,
                 range_idx,
-                |v| {
-                    if vi.unit_norm {
-                        lanes.dot(query, v).clamp(-1.0, 1.0)
-                    } else {
-                        lanes.cosine_similarity(query, v)
-                    }
-                },
+                |v| Self::f32_similarity(vi.metric, lanes, unit, query, v),
                 |id, sim, err| sink.push(id, sim, err),
             )?;
         }
@@ -13985,27 +14437,35 @@ impl SegmentReader {
     }
 
     /// `query` prepared for scoring `vi`'s postings: unit-normalized when
-    /// `vi` is quantized (whose entries score against a unit query;
-    /// otherwise unused, so not computed), plus the rotated lookup table
-    /// for a RaBitQ column (see [`rabitq_query_for`]).
+    /// `vi` is a unit-norm cosine quantized column, raw for non-cosine
+    /// quantized columns (`euclidean_squared`, `dot_product`), plus the
+    /// rotated lookup table for a RaBitQ column (see [`rabitq_query_for`]).
     fn probe_query<'q>(vi: &LazyVectorIndex, query: &'q [f32]) -> ProbeQuery<'q> {
-        let unit = if vi.quantized {
+        let unit = if vi.quantized && vi.unit_norm {
             let mut q = query.to_vec();
             kosha_vector_spfresh::normalize_in_place(&mut q);
             std::borrow::Cow::Owned(q)
         } else {
             std::borrow::Cow::Borrowed(query)
         };
+        let query_norm_sq = if vi.quantized && vi.metric == DistanceMetric::EuclideanSquared {
+            kosha_vector_spfresh::dot(&unit, &unit)
+        } else {
+            0.0
+        };
         // A query of another dimension scores nothing here, as the f32
         // paths' dimension checks would have it.
-        let rabitq = (vi.rabitq && unit.len() == vi.dim).then(|| rabitq_query_for(&unit));
+        let rabitq =
+            (vi.rabitq && unit.len() == vi.dim).then(|| rabitq_query_for(&unit, vi.unit_norm));
         let i8_error_per_scale = if vi.quantized && !vi.rabitq {
             i8_error_per_scale(&unit)
         } else {
             0.0
         };
         ProbeQuery {
+            metric: vi.metric,
             unit,
+            query_norm_sq,
             rabitq,
             i8_error_per_scale,
         }
@@ -15202,8 +15662,10 @@ impl SegmentReader {
         let target = match version {
             RADIUS_AWARE_VECTOR_INDEX_VERSION => RABITQ_VECTOR_INDEX_VERSION,
             QUANTILE_VECTOR_INDEX_VERSION => RABITQ_QUANTILE_VECTOR_INDEX_VERSION,
-            _ => return refuse(&format!("idx version {version} is not 3 or 6")),
+            RAW_F32_QUANTILE_VECTOR_INDEX_VERSION => RAW_RABITQ_QUANTILE_VECTOR_INDEX_VERSION,
+            _ => return refuse(&format!("idx version {version} is not 3, 6, or 11")),
         };
+        let metric = meta.distance_metric;
         let postings =
             parse_vector_offsets(&fs::read(&offsets_path)?, dim, version).ok_or_else(corrupt)?;
 
@@ -15215,7 +15677,7 @@ impl SegmentReader {
             let mut out = std::io::BufWriter::new(fs::File::create(tmp)?);
             let idx_header = vector_file_header(VECTOR_MAGIC, target, dim, total_count);
             out.write_all(&idx_header)?;
-            let mut encoder = VectorPostingEncoder::new(dim, target);
+            let mut encoder = VectorPostingEncoder::new(dim, target, metric);
             let mut written = idx_header.len() as u64;
             let (mut raw, mut body) = (Vec::new(), Vec::new());
             for p in &postings {
@@ -21984,7 +22446,7 @@ mod rabitq_duplicate_cluster_tests {
             let postings =
                 parse_vector_offsets(&fs::read(dir.join("vector.offsets")).unwrap(), dim, version)
                     .unwrap();
-            let query = rabitq_query_for(&unit_q);
+            let query = rabitq_query_for(&unit_q, true);
             let mut estimates = Vec::new();
             for p in &postings {
                 let bytes = &idx[p.offset as usize..p.offset as usize + p.length as usize];
@@ -21993,6 +22455,7 @@ mod rabitq_duplicate_cluster_tests {
                     ids,
                     codes,
                     bits,
+                    ..
                 } = decode_posting_entries(bytes, dim, version)
                 else {
                     panic!("RaBitQ column");

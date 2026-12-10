@@ -16,13 +16,26 @@ use crate::AppState;
 type Done = Result<(u16, Value), OsError>;
 type InlineSynonymSets = BTreeMap<String, Vec<String>>;
 
-const BUILTIN_ANALYZERS: [(&str, &[&str]); 4] = [
+const BUILTIN_ANALYZERS: [(&str, &[&str]); 8] = [
     ("standard", &["standard"]),
     ("whitespace", &["whitespace"]),
     ("keyword", &["keyword"]),
     ("english", &["standard", "stop", "stem"]),
+    ("cjk", &["cjk"]),
+    ("chinese", &["chinese"]),
+    ("japanese", &["japanese"]),
+    ("korean", &["korean"]),
 ];
-const TOKENIZERS: [&str; 4] = ["standard", "whitespace", "keyword", "path_hierarchy"];
+const TOKENIZERS: [&str; 8] = [
+    "standard",
+    "whitespace",
+    "keyword",
+    "path_hierarchy",
+    "cjk",
+    "chinese",
+    "japanese",
+    "korean",
+];
 const STEMMER_LANGUAGES: [&str; 4] = ["english", "porter", "light_english", "minimal_english"];
 
 fn builtin(name: &str) -> Option<Vec<Value>> {

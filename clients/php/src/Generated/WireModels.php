@@ -11,7 +11,7 @@ namespace Decover\Kosha\Generated;
  */
 final class WireModels
 {
-    public const OPENAPI_VERSION = '1.14.0';
+    public const OPENAPI_VERSION = '1.16.0';
 
     // Wire enum string constants from the OpenAPI specification.
     public const KOSHA_SERVICE_COMPLETE_BODY_CONSISTENCY_STRONG = 'strong';
@@ -40,6 +40,7 @@ final class WireModels
     public const V1_ERROR_RESPONSE_CODE_UNAUTHENTICATED = 'unauthenticated';
     public const V1_ERROR_RESPONSE_CODE_PAYMENT_REQUIRED = 'payment_required';
     public const V1_ERROR_RESPONSE_CODE_PERMISSION_DENIED = 'permission_denied';
+    public const V1_ERROR_RESPONSE_CODE_PRIVATE_NETWORK_REQUIRED = 'private_network_required';
     public const V1_ERROR_RESPONSE_CODE_IP_NOT_ALLOWED = 'ip_not_allowed';
     public const V1_ERROR_RESPONSE_CODE_NAMESPACE_QUOTA_EXCEEDED = 'namespace_quota_exceeded';
     public const V1_ERROR_RESPONSE_CODE_DOC_QUOTA_EXCEEDED = 'doc_quota_exceeded';
@@ -74,6 +75,7 @@ final class WireModels
     public const V1_KNN_QUERY_SCORING_COSINE = 'cosine';
     public const V1_KNN_QUERY_SCORING_LATE_INTERACTION = 'late_interaction';
     public const V1_KNN_QUERY_SCORING_EUCLIDEAN_SQUARED = 'euclidean_squared';
+    public const V1_KNN_QUERY_SCORING_DOT_PRODUCT = 'dot_product';
     public const V1_MATCH_BOOL_PREFIX_QUERY_OPERATOR_AND = 'and';
     public const V1_MATCH_BOOL_PREFIX_QUERY_OPERATOR_OR = 'or';
     public const V1_NAMESPACE_SCHEMA_DEFAULT_OPERATOR_AND = 'and';
@@ -153,6 +155,9 @@ final class WireModels
             'consistency' => ['type' => 'string', 'required' => false],
             'max_staleness_seconds' => ['type' => 'number', 'required' => false],
             'queries' => ['type' => 'list<v1SearchRequest>', 'required' => true],
+        ],
+        'KoshaServicePatchNamespaceMetadataBody' => [
+            'pinning' => ['type' => 'v1NamespacePinning', 'required' => false],
         ],
         'KoshaServicePutNamespaceMetadataBody' => [
             'pinning' => ['type' => 'v1NamespacePinning', 'required' => false],
@@ -557,7 +562,11 @@ final class WireModels
         ],
         'v1NamespacePinning' => [
             'pool' => ['type' => 'string', 'required' => false],
+            'ready_replicas' => ['type' => 'integer', 'required' => false],
+            'replica_states' => ['type' => 'list<v1PinnedReplicaStatus>', 'required' => false],
             'replicas' => ['type' => 'integer', 'required' => false],
+            'status' => ['type' => 'string', 'required' => false],
+            'utilization' => ['type' => 'number', 'required' => false],
         ],
         'v1NamespaceSchema' => [
             'default_analyzer' => ['type' => 'list<string>', 'required' => false],
@@ -565,9 +574,20 @@ final class WireModels
             'default_search_analyzer' => ['type' => 'list<string>', 'required' => false],
             'default_search_stopwords' => ['type' => 'list<string>', 'required' => false],
             'default_stopwords' => ['type' => 'list<string>', 'required' => false],
+            'embedding' => ['type' => 'object', 'required' => false],
             'fields' => ['type' => 'map<string, v1FieldSchema>', 'required' => false],
             'honours_indexed' => ['type' => 'boolean', 'required' => false],
             'read_only' => ['type' => 'boolean', 'required' => false],
+        ],
+        'v1PatchNamespaceMetadataResponse' => [
+            'namespace' => ['type' => 'string', 'required' => false],
+            'pinning' => ['type' => 'v1NamespacePinning', 'required' => false],
+        ],
+        'v1PinnedReplicaStatus' => [
+            'manifest_version' => ['type' => 'string', 'required' => false],
+            'member_id' => ['type' => 'string', 'required' => false],
+            'qps' => ['type' => 'number', 'required' => false],
+            'ready' => ['type' => 'boolean', 'required' => false],
         ],
         'v1PutNamespaceMetadataResponse' => [
             'namespace' => ['type' => 'string', 'required' => false],
@@ -644,6 +664,7 @@ final class WireModels
         ],
         'v1ScoredDocument' => [
             'computed' => ['type' => 'object', 'required' => false],
+            'distance' => ['type' => 'number', 'required' => false],
             'doc_id' => ['type' => 'string', 'required' => false],
             'fields' => ['type' => 'list<v1Field>', 'required' => false],
             'fused_score' => ['type' => 'number', 'required' => false],
@@ -788,9 +809,9 @@ final class WireModels
         'v1Bm25Params.stats' => ['namespace', 'segment'],
         'v1DeletionRecord.scope' => ['namespace', 'tenant', 'branch', 'migrated'],
         'v1DeletionRecord.state' => ['pending', 'completed'],
-        'v1ErrorResponse.code' => ['invalid_argument', 'invalid_query', 'unauthenticated', 'payment_required', 'permission_denied', 'ip_not_allowed', 'namespace_quota_exceeded', 'doc_quota_exceeded', 'vector_dims_exceeded', 'not_found', 'namespace_not_found', 'method_not_allowed', 'request_timeout', 'already_exists', 'conflict', 'write_conflict', 'legacy_route_disabled', 'payload_too_large', 'tenant_qps_exceeded', 'tenant_concurrency_exceeded', 'tenant_write_rate_exceeded', 'tenant_queue_full', 'overloaded', 'internal', 'not_implemented', 'upstream_error', 'unavailable'],
+        'v1ErrorResponse.code' => ['invalid_argument', 'invalid_query', 'unauthenticated', 'payment_required', 'permission_denied', 'private_network_required', 'ip_not_allowed', 'namespace_quota_exceeded', 'doc_quota_exceeded', 'vector_dims_exceeded', 'not_found', 'namespace_not_found', 'method_not_allowed', 'request_timeout', 'already_exists', 'conflict', 'write_conflict', 'legacy_route_disabled', 'payload_too_large', 'tenant_qps_exceeded', 'tenant_concurrency_exceeded', 'tenant_write_rate_exceeded', 'tenant_queue_full', 'overloaded', 'internal', 'not_implemented', 'upstream_error', 'unavailable'],
         'v1Field.field_type' => ['Text', 'Keyword', 'Integer', 'Float', 'Date', 'Boolean', 'Vector', 'GeoPoint', 'Uuid'],
-        'v1KnnQuery.scoring' => ['cosine', 'late_interaction', 'euclidean_squared'],
+        'v1KnnQuery.scoring' => ['cosine', 'late_interaction', 'euclidean_squared', 'dot_product'],
         'v1MatchBoolPrefixQuery.operator' => ['and', 'or'],
         'v1NamespaceSchema.default_operator' => ['and', 'or'],
         'v1SearchRequest.consistency' => ['strong', 'eventual'],

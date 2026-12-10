@@ -90,6 +90,7 @@ pub fn build_search_response(
         );
         let mut hit = json!({"_index": index, "_id": doc_id, "_score": score});
         for (native, key) in [
+            ("distance", "_distance"),
             ("fused_score", "_fused_score"),
             ("rerank_score", "_rerank_score"),
             ("rank_details", "_rank_details"),

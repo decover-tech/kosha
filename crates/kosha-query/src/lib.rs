@@ -18,11 +18,11 @@ use kosha_core::prefix::MatchBoolPrefixQuery;
 use kosha_core::tenancy::{tenant_of_namespace, TenantCacheStats, TenantLedger, TenantShares};
 use kosha_core::{
     segment_may_contain_terms, AggBucket, AggBucketResult, AggCompositeBucket, AggCompositeResult,
-    Aggregation, AggregationResults, AnalysisConfig, Bm25Params, Bm25StatsScope, DocSet,
-    DocumentId, FieldType, FilterClause, FilterStore, HighlightConfig, KoshaError, Manifest,
-    ManifestEntry, MetricKind, NamespaceId, RankDetails, ResolvedSynonyms, RrfParams,
-    ScoredDocument, SearchQuery, SearchResult, SortSpec, SynonymAlt, SynonymSlot, TermBloomMode,
-    TotalHitsRelation, MAX_SYNONYM_EXPANSIONS_PER_TOKEN,
+    Aggregation, AggregationResults, AnalysisConfig, Bm25Params, Bm25StatsScope, DistanceMetric,
+    DocSet, DocumentId, FieldType, FilterClause, FilterStore, HighlightConfig, KnnScoring,
+    KoshaError, Manifest, ManifestEntry, MetricKind, NamespaceId, RankDetails, ResolvedSynonyms,
+    RrfParams, ScoredDocument, SearchQuery, SearchResult, SortSpec, SynonymAlt, SynonymSlot,
+    TermBloomMode, TotalHitsRelation, MAX_SYNONYM_EXPANSIONS_PER_TOKEN,
 };
 use kosha_core::{AnalyzerSpec, FieldBoost, Footer, SegmentAnalysis};
 use kosha_segment::namespace_centroids::{Snapshot as NamespaceCentroidSnapshot, FILE_NAME};
@@ -5701,6 +5701,131 @@ pub fn apply_highlight(
     result
 }
 
+/// Highlight `text` by analyzing both `query_text` and `text` with `analyzer`
+/// and wrapping matched token byte spans (`offset_from..offset_to`).
+/// Adjacent matched spans (`prev_end == start`) are merged so multi-morpheme
+/// CJK matches such as `住ん`+`で`+`いる` render cleanly as `<em>住んでいる</em>`.
+pub fn apply_highlight_analyzed(
+    text: &str,
+    query_text: &str,
+    analyzer: &kosha_segment::Analyzer,
+    extra_terms: &[String],
+    pre_tag: &str,
+    post_tag: &str,
+) -> Option<String> {
+    let mut wanted: std::collections::HashSet<String> =
+        analyzer.analyze(query_text).into_iter().collect();
+    for term in extra_terms {
+        if !term.is_empty() {
+            wanted.insert(term.clone());
+        }
+    }
+    if wanted.is_empty() {
+        return None;
+    }
+    let mut raw_spans: Vec<(usize, usize)> = Vec::new();
+    for tok in analyzer.analyze_with_offsets(text) {
+        if wanted.contains(&tok.text)
+            && tok.offset_from < tok.offset_to
+            && tok.offset_to <= text.len()
+            && text.is_char_boundary(tok.offset_from)
+            && text.is_char_boundary(tok.offset_to)
+        {
+            raw_spans.push((tok.offset_from, tok.offset_to));
+        }
+    }
+    if raw_spans.is_empty() {
+        return None;
+    }
+    raw_spans.sort_unstable();
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(raw_spans.len());
+    for (start, end) in raw_spans {
+        if let Some(last) = spans.last_mut() {
+            if start <= last.1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        spans.push((start, end));
+    }
+    let mut result =
+        String::with_capacity(text.len() + spans.len() * (pre_tag.len() + post_tag.len()));
+    let mut cursor = 0;
+    for (start, end) in spans {
+        result.push_str(&text[cursor..start]);
+        result.push_str(pre_tag);
+        result.push_str(&text[start..end]);
+        result.push_str(post_tag);
+        cursor = end;
+    }
+    result.push_str(&text[cursor..]);
+    Some(result)
+}
+
+/// Fills `doc`'s highlight output for `config`, using each field's segment
+/// analyzer when it is non-legacy (so CJK morphological/bigram tokenizers and
+/// `asciifolding` highlight accurately by token offsets, #814), falling back
+/// to [`apply_highlight`] for legacy analyzers and wildcard/prefix queries.
+fn apply_highlights_for_segment(
+    doc: &mut ScoredDocument,
+    config: &HighlightConfig,
+    query_text: &str,
+    query_terms: &[String],
+    segment_analysis: Option<&kosha_core::SegmentAnalysis>,
+    schema_analysis: Option<&kosha_core::AnalysisConfig>,
+) {
+    let analyzer_for = |field_name: &str| -> Option<kosha_segment::Analyzer> {
+        let spec = segment_analysis
+            .map(|a| a.spec_for(field_name))
+            .or_else(|| schema_analysis.map(|c| c.spec_for(field_name)))?;
+        let query_spec = spec.for_query();
+        if query_spec.is_legacy() || !query_spec.tokenizer.is_compiled_in() {
+            return None;
+        }
+        Some(kosha_segment::Analyzer::new(&query_spec))
+    };
+    let highlight_one = |text: &str, field_name: &str, pre: &str, post: &str| -> String {
+        if let Some(analyzer) = analyzer_for(field_name) {
+            if let Some(marked) =
+                apply_highlight_analyzed(text, query_text, &analyzer, &[], pre, post)
+            {
+                return marked;
+            }
+        }
+        apply_highlight(text, query_terms, pre, post)
+    };
+
+    let mut by_field: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for requested in &config.fields {
+        let pre = config.pre_tag(requested);
+        let post = config.post_tag(requested);
+        let mut fragments: Vec<String> = doc
+            .fields
+            .iter()
+            .filter(|f| f.name == requested.name && f.field_type == FieldType::Text)
+            .map(|f| highlight_one(&f.value, &requested.name, pre, post))
+            .collect();
+        if fragments.is_empty() {
+            fragments = nested_highlight_sources(&doc.fields, &requested.name)
+                .iter()
+                .map(|text| highlight_one(text, &requested.name, pre, post))
+                .collect();
+        }
+        if !fragments.is_empty() {
+            by_field.insert(requested.name.clone(), fragments);
+        }
+    }
+    if by_field.is_empty() {
+        return;
+    }
+    if config.legacy_single_field {
+        doc.highlights = by_field.into_values().next();
+    } else {
+        doc.highlight = Some(by_field);
+    }
+}
+
 /// Fills `doc`'s highlight output for `config`, marking up `query_terms`
 /// (the query's analyzed terms, shared by every field) in each requested
 /// field. A requested field the document lacks, or that is not a text
@@ -7350,11 +7475,32 @@ impl<S: KnnPlanSource> KnnPlanSource for PrescoredSource<'_, S> {
 /// Flat kNN search: compute cosine similarity against all stored vectors,
 /// return top-K (doc_seq, score) pairs.
 pub fn flat_knn(query_vector: &[f32], vectors: &[(u32, Vec<f32>)], k: usize) -> Vec<(u32, f64)> {
+    flat_knn_with_metric(query_vector, vectors, k, DistanceMetric::Cosine)
+}
+
+/// Flat kNN search under `metric` (#815), returning top-K `(doc_seq, rank_score)`
+/// pairs where higher `rank_score` is nearer (`cos` for `Cosine`, `-d²` for
+/// `EuclideanSquared`, `dot` for `DotProduct`).
+pub fn flat_knn_with_metric(
+    query_vector: &[f32],
+    vectors: &[(u32, Vec<f32>)],
+    k: usize,
+    metric: DistanceMetric,
+) -> Vec<(u32, f64)> {
     let mut scores: Vec<(u32, f64)> = vectors
         .iter()
-        .map(|(doc_seq, vec)| (*doc_seq, cosine_similarity(query_vector, vec)))
+        .map(|(doc_seq, vec)| {
+            let s = match metric {
+                DistanceMetric::Cosine => cosine_similarity(query_vector, vec),
+                DistanceMetric::EuclideanSquared => {
+                    -(kosha_segment::vector_l2_squared(query_vector, vec) as f64)
+                }
+                DistanceMetric::DotProduct => kosha_segment::vector_dot(query_vector, vec) as f64,
+            };
+            (*doc_seq, s)
+        })
         .collect();
-    scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    scores.sort_by(|a, b| b.1.total_cmp(&a.1));
     scores.truncate(k);
     scores
 }
@@ -8166,9 +8312,14 @@ impl Searcher {
         if knn.exact {
             return HashSet::new();
         }
-        // Centroid routing picks segments by distance alone; a filter can put
-        // its only passing documents anywhere.
-        if knn.is_late_interaction() || knn.filter.is_some() || query.filter.is_some() {
+        // Centroid routing picks segments by cosine distance alone; a filter or
+        // non-cosine metric cannot be pruned with cosine segment centroids.
+        if knn.is_late_interaction()
+            || knn.is_euclidean()
+            || knn.scoring == Some(KnnScoring::DotProduct)
+            || knn.filter.is_some()
+            || query.filter.is_some()
+        {
             return HashSet::new();
         }
         let footers: Vec<_> = manifest.segments.iter().map(&mut footer).collect();
@@ -8187,7 +8338,10 @@ impl Searcher {
                 return None;
             }
             let field = footer.vector_fields.as_ref()?.iter().find(|field| {
-                field.name == knn.field && field.offsets && field.dim as usize == knn.vector.len()
+                field.name == knn.field
+                    && field.offsets
+                    && field.dim as usize == knn.vector.len()
+                    && field.distance_metric == DistanceMetric::Cosine
             })?;
             Some((i, field.knn_segment_centroid.as_deref()?))
         });
@@ -9239,6 +9393,18 @@ impl Searcher {
             .filter(|info| info.centroids.is_some())
             .filter(|info| !plan.exact_segments.contains(info.segment_id))
             .collect();
+        // Global centroid cutoffs compare scores across segments, which only
+        // makes sense when every probed column shares one distance metric (#815).
+        let mut probed_metrics = probed.iter().filter_map(|info| {
+            info.reader
+                .as_ref()
+                .and_then(|r| r.vector_field_metric(&knn.field))
+        });
+        let first_metric = probed_metrics.next();
+        if first_metric.is_some_and(|m| probed_metrics.any(|other| other != m)) {
+            return Ok(plan);
+        }
+        let all_cosine = first_metric.is_none_or(|m| m == DistanceMetric::Cosine);
         let selectivity = restricted.then(|| {
             let (passing, docs) = probed
                 .iter()
@@ -9271,6 +9437,7 @@ impl Searcher {
         // The directory ranks by maximum radius, so a quantile probe radius
         // (#458) keeps the per-segment planner too.
         if self.knn_namespace_centroids
+            && all_cosine
             && !kosha_segment::knn_probe_radius_uses_quantiles()
             && !restricted
             && !prunable
@@ -11877,7 +12044,10 @@ impl Searcher {
         let mut knn_segment_corrupt = false;
         // Hybrid only: this segment's vector hits, nearest first, kept out
         // of `seg_hits` so the two retrievers can be ranked separately.
-        let mut knn_hits: Vec<(u32, f64)> = Vec::new();
+        // Carries `(doc_seq, score, raw_distance)`.
+        let mut knn_hits: Vec<(u32, f64, Option<f64>)> = Vec::new();
+        // Pure kNN only: raw vector distance per doc_seq (#815), parallel to `seg_hits`.
+        let mut seg_distances: HashMap<u32, f64> = HashMap::new();
         if let Some(ref knn) = query.knn {
             // The kNN-scoped filter, the top-level filter and tombstones
             // all decide which documents may be a vector hit, and they are
@@ -11923,18 +12093,10 @@ impl Searcher {
             // groups from those. Diversity is found within the probed
             // candidates: a corpus where one group crowds out the rest
             // needs a larger `num_candidates`, as filtered kNN does.
-            let fetch_k = if query.limit_per.is_some() {
+            let keep_k = if query.limit_per.is_some() {
                 knn.k.max(knn.num_candidates)
             } else {
                 knn.k
-            };
-            // Euclidean (#815): a wider cosine shortlist, rescored exactly
-            // below and cut back to `keep_k`.
-            let keep_k = fetch_k;
-            let fetch_k = if knn.is_euclidean() {
-                fetch_k.max(knn.num_candidates).max(knn.k.saturating_mul(4))
-            } else {
-                fetch_k
             };
             // `knn.num_candidates` is a WHOLE-QUERY probe budget, not a
             // per-segment one. When the query layer managed to compute a
@@ -11957,7 +12119,7 @@ impl Searcher {
                 match reader.late_interaction_search(
                     &knn.field,
                     &knn.query_tokens(),
-                    fetch_k,
+                    keep_k,
                     late_interaction_params(knn),
                     knn_accept_dyn,
                 ) {
@@ -11994,6 +12156,41 @@ impl Searcher {
                 Ok(None)
             } else {
                 reader.vector_field(&knn.field)
+            };
+            // Determine the column's indexed metric vs any explicit query-time
+            // `knn.scoring` override (#815). When the column was indexed under
+            // the target metric natively, probe/exact/rescore run directly in
+            // that metric with no cosine-shortlist shim.
+            let col_metric = field_index
+                .as_ref()
+                .ok()
+                .and_then(|o| o.as_ref())
+                .map(|i| i.distance_metric())
+                .unwrap_or(DistanceMetric::Cosine);
+            let effective_metric = if col_metric != DistanceMetric::Cosine {
+                col_metric
+            } else if knn.is_euclidean() {
+                DistanceMetric::EuclideanSquared
+            } else if knn.scoring == Some(KnnScoring::DotProduct) {
+                DistanceMetric::DotProduct
+            } else {
+                DistanceMetric::Cosine
+            };
+            let used_flat_scan = field_index
+                .as_ref()
+                .ok()
+                .and_then(|o| o.as_ref())
+                .is_some_and(|i| !i.has_lazy_index() && !i.flat().vectors.is_empty());
+            let needs_override_rescore =
+                !late_interaction && !used_flat_scan && col_metric != effective_metric;
+            let fetch_k = if needs_override_rescore {
+                if knn_exact {
+                    reader.doc_count() as usize
+                } else {
+                    keep_k.max(knn.num_candidates).max(knn.k.saturating_mul(4))
+                }
+            } else {
+                keep_k
             };
             let knn_results: Vec<(u32, f64)> = match field_index {
                 Err(e) => {
@@ -12258,9 +12455,9 @@ impl Searcher {
                             .filter(|(doc_seq, _)| knn_accept(*doc_seq))
                             .cloned()
                             .collect();
-                        flat_knn(&knn.vector, &allowed, fetch_k)
+                        flat_knn_with_metric(&knn.vector, &allowed, fetch_k, effective_metric)
                     } else {
-                        flat_knn(&knn.vector, vectors, fetch_k)
+                        flat_knn_with_metric(&knn.vector, vectors, fetch_k, effective_metric)
                     }
                 }
                 Ok(Some(index)) => {
@@ -12282,14 +12479,14 @@ impl Searcher {
                     Vec::new()
                 }
             };
-            let knn_results = if knn.is_euclidean() && !knn_results.is_empty() {
+            let knn_results = if needs_override_rescore && !knn_results.is_empty() {
                 let seqs: Vec<u32> = knn_results.iter().map(|&(doc_seq, _)| doc_seq).collect();
-                let exact = reader.knn_exact_scores_fetching_with(
+                let exact = reader.knn_exact_scores_fetching_for_metric(
                     &knn.field,
                     &knn.vector,
                     &seqs,
                     vector_fetch,
-                    true,
+                    effective_metric,
                 );
                 if exact.unavailable > 0 {
                     knn_segment_degraded = true;
@@ -12312,14 +12509,45 @@ impl Searcher {
                 // segment's own top neighbour got rank 1 however far it
                 // was from the namespace's, and vector-only hits were
                 // dropped from segments that had lexical matches.
-                knn_hits.extend(knn_results);
+                for (doc_seq, raw) in knn_results {
+                    let (score, dist) = if late_interaction {
+                        (raw, None)
+                    } else {
+                        match effective_metric {
+                            DistanceMetric::Cosine => (raw, Some((1.0 - raw).max(0.0))),
+                            DistanceMetric::EuclideanSquared => {
+                                let d2 = (-raw).max(0.0);
+                                (1.0 / (1.0 + d2), Some(d2))
+                            }
+                            DistanceMetric::DotProduct => (raw, Some(-raw)),
+                        }
+                    };
+                    knn_hits.push((doc_seq, score, dist));
+                }
             } else {
                 // kNN with no lexical query, so no other arm filled
                 // `seg_hits`: a top-level filter was applied inside the
                 // probe, as `knn.filter` is.
                 debug_assert!(seg_hits.is_empty());
-                for (doc_seq, score) in knn_results {
-                    seg_hits.insert(doc_seq, (score + 1.0) * 10.0);
+                for (doc_seq, raw) in knn_results {
+                    let (score, dist) = if late_interaction {
+                        ((raw + 1.0) * 10.0, None)
+                    } else {
+                        match effective_metric {
+                            DistanceMetric::Cosine => {
+                                ((raw + 1.0) * 10.0, Some((1.0 - raw).max(0.0)))
+                            }
+                            DistanceMetric::EuclideanSquared => {
+                                let d2 = (-raw).max(0.0);
+                                (1.0 / (1.0 + d2), Some(d2))
+                            }
+                            DistanceMetric::DotProduct => (raw, Some(-raw)),
+                        }
+                    };
+                    seg_hits.insert(doc_seq, score);
+                    if let Some(d) = dist {
+                        seg_distances.insert(doc_seq, d);
+                    }
                 }
             }
         }
@@ -12396,9 +12624,9 @@ impl Searcher {
 
         // Hybrid: which vector hits also matched lexically (and so are
         // already counted in `total_hits` and the aggregations).
-        let knn_hits: Vec<(u32, f64, bool)> = knn_hits
+        let knn_hits: Vec<(u32, f64, Option<f64>, bool)> = knn_hits
             .into_iter()
-            .map(|(doc_seq, score)| (doc_seq, score, seg_hits.contains_key(&doc_seq)))
+            .map(|(doc_seq, score, dist)| (doc_seq, score, dist, seg_hits.contains_key(&doc_seq)))
             .collect();
         let mut ranked: Vec<(f64, u32)> = seg_hits.into_iter().map(|(d, s)| (s, d)).collect();
         // Pure kNN needs its namespace-wide top k before sorting or paging.
@@ -12449,7 +12677,7 @@ impl Searcher {
             let mut wanted: Vec<u32> = ranked
                 .iter()
                 .map(|(_, doc_seq)| *doc_seq)
-                .chain(knn_hits.iter().map(|(doc_seq, _, _)| *doc_seq))
+                .chain(knn_hits.iter().map(|(doc_seq, _, _, _)| *doc_seq))
                 .collect();
             wanted.sort_unstable();
             wanted.dedup();
@@ -12481,12 +12709,13 @@ impl Searcher {
                 doc_seq,
                 doc_id: DocumentId(meta.doc_id.to_owned()),
                 score,
+                distance: seg_distances.get(&doc_seq).copied(),
                 sort_values,
                 rank_details: None,
             });
         }
         let mut vector_candidates = Vec::with_capacity(knn_hits.len());
-        for (doc_seq, score, lexical_match) in knn_hits {
+        for (doc_seq, score, distance, lexical_match) in knn_hits {
             let Some(meta) = reader.doc_meta(doc_seq) else {
                 continue;
             };
@@ -12501,6 +12730,7 @@ impl Searcher {
                     doc_seq,
                     doc_id: DocumentId(meta.doc_id.to_owned()),
                     score,
+                    distance,
                     sort_values,
                     rank_details: None,
                 },
@@ -12706,6 +12936,7 @@ impl Searcher {
                     fused_score: None,
                     rerank_score: None,
                     sort: None,
+                    distance: None,
                 });
                 total_hits += 1;
                 if scored.len() >= keep.max(1) * 2 {
@@ -13932,6 +14163,61 @@ impl Searcher {
             }
         };
         phase_stats.knn_segments_pruned = pruned.len();
+        // Fail loudly when this binary was built without the `cjk` feature and
+        // this query needs inverted postings/analysis from a segment written
+        // with a CJK dictionary tokenizer (#814). Non-inverted queries (pure
+        // kNN or filter-only without token clauses) stay allowed.
+        if query_reads_inverted(query) || query.highlight.is_some() {
+            let touched_fields: Option<Vec<&str>> = if query.fields.is_empty()
+                && query.match_phrase.is_none()
+                && query.fuzzy.is_none()
+                && query.match_bool_prefix.is_none()
+            {
+                None
+            } else {
+                let mut f: Vec<&str> = query.fields.iter().map(String::as_str).collect();
+                if let Some(mp) = &query.match_phrase {
+                    if !mp.fields.is_empty() {
+                        f.extend(mp.fields.iter().map(String::as_str));
+                    } else if !mp.field.is_empty() {
+                        f.push(mp.field.as_str());
+                    } else {
+                        f.push("_all");
+                    }
+                }
+                if let Some(fz) = &query.fuzzy {
+                    if !fz.field.is_empty() {
+                        f.push(fz.field.as_str());
+                    } else {
+                        f.push("_all");
+                    }
+                }
+                if let Some(mbp) = &query.match_bool_prefix {
+                    if !mbp.field.is_empty() {
+                        f.push(mbp.field.as_str());
+                    } else {
+                        f.push("_all");
+                    }
+                }
+                if let Some(hl) = &query.highlight {
+                    for hf in &hl.fields {
+                        f.push(hf.name.as_str());
+                    }
+                }
+                Some(f)
+            };
+            let touched_slice = touched_fields.as_deref();
+            for entry in &manifest.segments {
+                let seg_dir = self.data_dir.join(&namespace.0).join(&entry.segment_id.0);
+                if let Some(footer) = manifest.footer_or_read(&entry.segment_id, || {
+                    SegmentReader::read_footer(&seg_dir).ok()
+                }) {
+                    if let Some(analysis) = &footer.analysis {
+                        analysis.check_supported(touched_slice)?;
+                    }
+                }
+            }
+        }
         let analysis_config = manifest.schema.as_ref().and_then(|s| s.resolve().ok());
         let query_analysis =
             QueryAnalysis::new_with_analysis(query, analysis_config.as_ref(), synonyms);
@@ -14042,6 +14328,10 @@ impl Searcher {
                 if fused_shortlist.is_none()
                     && self.knn_global_rescore
                     && !knn.is_late_interaction()
+                    && !matches!(
+                        knn.scoring,
+                        Some(KnnScoring::EuclideanSquared | KnnScoring::DotProduct)
+                    )
                     && knn.filter.is_none()
                     && query.filter.is_none()
                     && query.limit_per.is_none()
@@ -14549,25 +14839,31 @@ impl Searcher {
                     fused_score: None,
                     rerank_score: None,
                     sort: hit_sort_values(cand, &query.sort, &sort_value_fields),
+                    distance: cand.distance,
                 })
                 .collect());
         }
+        let highlight_query_text = if !query.query_text.trim().is_empty() {
+            query.query_text.as_str()
+        } else if let Some(ref mbp) = query.match_bool_prefix {
+            mbp.query.as_str()
+        } else if let Some(ref mp) = query.match_phrase {
+            mp.phrase.as_str()
+        } else if let Some(ref fuzzy) = query.fuzzy {
+            fuzzy.value.as_str()
+        } else {
+            ""
+        };
+        let highlight_schema_cfg = query
+            .highlight
+            .as_ref()
+            .and_then(|_| manifest.schema.as_ref().and_then(|s| s.resolve().ok()));
         let query_terms = query.highlight.as_ref().map(|_| {
-            let text = if !query.query_text.trim().is_empty() {
-                query.query_text.as_str()
-            } else if let Some(ref mbp) = query.match_bool_prefix {
-                mbp.query.as_str()
-            } else if let Some(ref mp) = query.match_phrase {
-                mp.phrase.as_str()
-            } else if let Some(ref fuzzy) = query.fuzzy {
-                fuzzy.value.as_str()
-            } else {
-                ""
-            };
+            let text = highlight_query_text;
             let mut terms = tokenize(text);
             if !synonyms.is_empty() {
-                if let Some(cfg) = manifest.schema.as_ref().and_then(|s| s.resolve().ok()) {
-                    let qa = QueryAnalysis::new_with_analysis(query, Some(&cfg), synonyms);
+                if let Some(cfg) = highlight_schema_cfg.as_ref() {
+                    let qa = QueryAnalysis::new_with_analysis(query, Some(cfg), synonyms);
                     for reading in qa.for_segment(None) {
                         for t in reading.scoring_terms() {
                             if !terms.contains(&t) {
@@ -14683,10 +14979,18 @@ impl Searcher {
                 fused_score: None,
                 rerank_score: None,
                 sort: hit_sort_values(cand, &query.sort, &sort_value_fields),
+                distance: cand.distance,
             };
             if let (Some(highlight), Some(query_terms)) = (&query.highlight, &query_terms) {
-                if !query_terms.is_empty() {
-                    apply_highlights(&mut doc, highlight, query_terms);
+                if !query_terms.is_empty() || !highlight_query_text.trim().is_empty() {
+                    apply_highlights_for_segment(
+                        &mut doc,
+                        highlight,
+                        highlight_query_text,
+                        query_terms,
+                        reader.footer().analysis.as_ref(),
+                        highlight_schema_cfg.as_ref(),
+                    );
                 }
             }
             // After highlighting, which reads the field it marks up even
@@ -15725,6 +16029,7 @@ impl BoundedTopK {
                 doc_seq,
                 doc_id,
                 score,
+                distance: None,
                 sort_values: Vec::new(),
                 rank_details: None,
             })
@@ -15743,6 +16048,8 @@ struct HitCandidate {
     doc_seq: u32,
     doc_id: DocumentId,
     score: f64,
+    /// Raw vector distance for kNN hits (#815).
+    distance: Option<f64>,
     /// Values for the request's stored-field keys (sort keys, then the
     /// collapse field), parallel to `search_inner`'s `sort_value_fields`.
     sort_values: Vec<SortValue>,
@@ -15875,6 +16182,9 @@ fn rrf_fuse(
             Some(&at) => {
                 let hit = &mut fused[at];
                 hit.score += contribution(rank);
+                if hit.distance.is_none() {
+                    hit.distance = cand.distance;
+                }
                 let details = hit.rank_details.get_or_insert_with(RankDetails::default);
                 details.knn_rank = Some(rank as u32);
                 details.knn_score = Some(cand.score);
@@ -19468,6 +19778,7 @@ mod tests {
             fused_score: Default::default(),
             rerank_score: Default::default(),
             sort: None,
+            distance: None,
         };
         let terms = vec!["contract".to_string(), "breach".to_string()];
         let config: HighlightConfig = serde_json::from_value(serde_json::json!({
@@ -33078,6 +33389,168 @@ mod field_tests {
         );
     }
 
+    #[cfg(feature = "cjk")]
+    #[test]
+    fn lindera_cjk_search_phrases_precision_and_highlighting() {
+        let root = temp_root("lindera-cjk");
+        let schema: NamespaceSchema = serde_json::from_value(serde_json::json!({
+            "fields": {
+                "ja": {"type": "Text", "analyzer": ["japanese"]},
+                "ja_std2": {"type": "Text", "analyzer": ["standard@2"]},
+                "zh": {"type": "Text", "analyzer": ["chinese"]},
+                "ko": {"type": "Text", "analyzer": ["korean"]}
+            }
+        }))
+        .unwrap();
+        let config = schema.resolve().unwrap();
+        let mut manifest = empty_manifest();
+        manifest.schema = Some(schema);
+        add_segment(
+            &root,
+            &mut manifest,
+            Seg {
+                name: "s1",
+                field_index: true,
+                config: Some(&config),
+            },
+            vec![
+                (
+                    "d_tokyo",
+                    vec![
+                        Field::text("ja", "東京都に住んでいるエンジニア Rust"),
+                        Field::text("ja_std2", "東京都に住んでいるエンジニア Rust"),
+                        Field::text("zh", "北京是中国首都的科技中心"),
+                        Field::text("ko", "서울특별시에 살고 있습니다"),
+                    ],
+                ),
+                (
+                    "d_kyoto",
+                    vec![
+                        // Shares the character 京 with 東京 and 東 in 関東 — standard@2
+                        // splits every Han char into 1-char tokens so "東京" false-matches!
+                        Field::text("ja", "関東の京都にある寺院"),
+                        Field::text("ja_std2", "関東の京都にある寺院"),
+                        Field::text("zh", "南京是中国的历史名城"),
+                        Field::text("ko", "부산에서 여행을 갔습니다"),
+                    ],
+                ),
+            ],
+        );
+
+        // Multi-character word precision vs standard@2:
+        // On `ja` (ipadic), "東京" matches ONLY d_tokyo (no single-char false hit on d_kyoto).
+        assert_eq!(hits(&root, &manifest, &query("東京", &["ja"])), ["d_tokyo"]);
+        // On `ja_std2`, "東京" splits into ["東", "京"] and false-matches d_kyoto too!
+        let mut std2_hits = hits(&root, &manifest, &query("東京", &["ja_std2"]));
+        std2_hits.sort();
+        assert_eq!(std2_hits, ["d_kyoto", "d_tokyo"]);
+
+        // Chinese & Korean multi-char word retrieval:
+        assert_eq!(hits(&root, &manifest, &query("北京", &["zh"])), ["d_tokyo"]);
+        assert_eq!(hits(&root, &manifest, &query("南京", &["zh"])), ["d_kyoto"]);
+        assert_eq!(hits(&root, &manifest, &query("서울", &["ko"])), ["d_tokyo"]);
+        assert_eq!(hits(&root, &manifest, &query("부산", &["ko"])), ["d_kyoto"]);
+
+        // Phrase queries preserve morphological order.
+        assert_eq!(
+            hits(&root, &manifest, &phrase("東京都に住んでいる", "ja", 0)),
+            ["d_tokyo"]
+        );
+        assert!(hits(&root, &manifest, &phrase("住んでいる東京都", "ja", 0)).is_empty());
+
+        // Highlighting on CJK text uses the field's morphological analyzer + offsets.
+        let mut hl_q = query("東京 住んでいる", &["ja"]);
+        hl_q.highlight = Some(
+            serde_json::from_value(serde_json::json!({
+                "pre_tags": ["<em>"],
+                "post_tags": ["</em>"],
+                "fields": {"ja": {}}
+            }))
+            .unwrap(),
+        );
+        let res = Searcher::new(root.clone())
+            .search(&NamespaceId("ns".into()), &manifest, &hl_q, None)
+            .unwrap();
+        assert_eq!(res.results.len(), 1);
+        let hl = &res.results[0].highlight.as_ref().unwrap()["ja"][0];
+        assert!(
+            hl.contains("<em>東京</em>") && hl.contains("<em>住んでいる</em>"),
+            "unexpected CJK highlight: {hl}"
+        );
+    }
+
+    #[cfg(not(feature = "cjk"))]
+    #[test]
+    fn cjk_segment_fails_loudly_on_lexical_query_without_feature_but_allows_filter_only() {
+        let root = temp_root("cjk-no-feature");
+        let seg_dir = root.join("ns").join("s1");
+        let mut w = SegmentWriter::new(SegmentId("s1".into()), seg_dir.clone());
+        w.add_document(
+            DocumentId("d1".into()),
+            vec![Field::text("title", "hello"), Field::keyword("tag", "jp")],
+        );
+        w.finalize(Bm25Params::default()).unwrap();
+
+        // Simulate a segment written by a CJK-enabled server by recording
+        // `tokenizer: "japanese"` in footer.json.
+        let footer_path = seg_dir.join("footer.json");
+        let mut footer: kosha_core::Footer =
+            serde_json::from_slice(&std::fs::read(&footer_path).unwrap()).unwrap();
+        footer.analysis = Some(kosha_core::SegmentAnalysis {
+            default: AnalyzerSpec {
+                tokenizer: kosha_core::TokenizerKind::Japanese,
+                version: 0,
+                filters: vec![kosha_core::TokenFilterSpec::Lowercase],
+            },
+            fields: Default::default(),
+            default_used: true,
+        });
+        std::fs::write(&footer_path, serde_json::to_vec(&footer).unwrap()).unwrap();
+
+        let mut manifest = empty_manifest();
+        manifest.segments.push(ManifestEntry {
+            segment_id: SegmentId("s1".into()),
+            doc_count: 1,
+            time_bounds: None,
+            inverted_prefix_index: false,
+        });
+
+        // Direct inverted open fails loudly.
+        let open_err = SegmentReader::open(seg_dir.clone())
+            .err()
+            .expect("open must fail without cjk");
+        assert!(
+            matches!(open_err, KoshaError::UnsupportedFeature(ref m) if m.contains("japanese") && m.contains("cjk")),
+            "{open_err:?}"
+        );
+
+        // Lexical query fails loudly with UnsupportedFeature.
+        let searcher = Searcher::new(root.clone());
+        let lex_err = searcher
+            .search(
+                &NamespaceId("ns".into()),
+                &manifest,
+                &query("東京", &[]),
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(lex_err, KoshaError::UnsupportedFeature(ref m) if m.contains("japanese") && m.contains("cjk")),
+            "{lex_err:?}"
+        );
+
+        // Filter-only query that does not need the CJK tokenizer still succeeds.
+        let filter_q: SearchQuery = serde_json::from_value(serde_json::json!({
+            "query_text": "",
+            "filter": {"term": {"tag": "jp"}}
+        }))
+        .unwrap();
+        let res = searcher
+            .search(&NamespaceId("ns".into()), &manifest, &filter_q, None)
+            .unwrap();
+        assert_eq!(res.results.len(), 1);
+    }
+
     #[test]
     fn field_query_keeps_restrictions_for_punctuation_only_keywords() {
         let root = temp_root("keyword-punctuation");
@@ -36214,8 +36687,182 @@ mod prefix_filter_tests {
             )
             .expect_err("regex on a numeric field");
         assert!(
-            matches!(&err, KoshaError::InvalidQuery(msg) if msg.contains("numeric field")),
+            matches!(&err, KoshaError::InvalidQuery(msg) if msg.contains("regex filter on `page`") && msg.contains("numeric field")),
             "{err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn regex_filter_bool_should_aggs_columnar_v2_and_nested() {
+        let dir = std::env::temp_dir().join(format!(
+            "kosha-query-regex-full-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ns = NamespaceId("ns".into());
+        let mut entries = Vec::new();
+        for (seg_idx, docs) in [
+            vec![
+                (
+                    "d1",
+                    "/src/api/auth.rs",
+                    "core",
+                    10i64,
+                    1.5f64,
+                    r#"[{"name":"alice","rank":1}]"#,
+                ),
+                (
+                    "d2",
+                    "/src/query/plan.rs",
+                    "core",
+                    20i64,
+                    2.5f64,
+                    r#"[{"name":"bob","rank":2}]"#,
+                ),
+            ],
+            vec![
+                (
+                    "d3",
+                    "/src/api/routes.rs",
+                    "web",
+                    30i64,
+                    3.5f64,
+                    r#"[{"name":"alicia","rank":3}]"#,
+                ),
+                (
+                    "d4",
+                    "/docs/guide.md",
+                    "docs",
+                    40i64,
+                    4.5f64,
+                    r#"[{"name":"charlie","rank":4}]"#,
+                ),
+            ],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let sid = SegmentId(format!("seg-{seg_idx}"));
+            let mut w = SegmentWriter::new(sid.clone(), dir.join(&ns.0).join(&sid.0))
+                .with_filters_write_version(2);
+            for (id, path, team, page, score_f, members) in docs {
+                w.add_document(
+                    DocumentId(id.into()),
+                    vec![
+                        Field::text("body", "rust search engine"),
+                        Field::keyword("path", path),
+                        Field::keyword("team", team),
+                        Field::integer("page", page),
+                        Field::float_val("rating", score_f),
+                        Field::keyword("members", members),
+                    ],
+                );
+            }
+            let footer = w.finalize(Bm25Params::default()).unwrap();
+            entries.push(ManifestEntry {
+                segment_id: sid,
+                doc_count: footer.doc_count,
+                time_bounds: None,
+                inverted_prefix_index: false,
+            });
+        }
+        let manifest = Manifest {
+            version: 1,
+            segments: entries,
+            ..Default::default()
+        };
+        let searcher = Searcher::new(dir.clone());
+
+        // `bool.should` with `minimum_should_match` + explicit `{"field","value","case_insensitive"}` form.
+        let q: SearchQuery = serde_json::from_value(serde_json::json!({
+            "query_text": "",
+            "filter": {
+                "bool": {
+                    "should": [
+                        {"regex": {"field": "path", "value": "^/src/api/.*\\.rs$", "case_insensitive": false}},
+                        {"regex": {"field": "path", "value": "\\.MD$", "case_insensitive": true}}
+                    ],
+                    "minimum_should_match": 1
+                }
+            },
+            "aggs": {
+                "by_team": {"terms": {"field": "team", "size": 10}},
+                "by_kind": {
+                    "filters": {
+                        "filters": {
+                            "api_rs": {"regex": {"field": "path", "value": "^/src/api/"}},
+                            "markdown": {"regex": {"field": "path", "value": "\\.md$"}}
+                        }
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let res = searcher.search(&ns, &manifest, &q, None).unwrap();
+        let mut hit_ids: Vec<&str> = res.results.iter().map(|h| h.doc_id.0.as_str()).collect();
+        hit_ids.sort();
+        assert_eq!(hit_ids, vec!["d1", "d3", "d4"]);
+        let aggs = serde_json::to_value(res.aggregations.unwrap()).unwrap();
+        assert_eq!(aggs["by_team"]["buckets"].as_array().unwrap().len(), 3);
+        assert_eq!(aggs["by_kind"]["buckets"]["api_rs"]["doc_count"], 2);
+        assert_eq!(aggs["by_kind"]["buckets"]["markdown"]["doc_count"], 1);
+
+        // `nested` string leaf matches; `nested` numeric leaf returns InvalidQuery.
+        let nested_ok: SearchQuery = serde_json::from_value(serde_json::json!({
+            "query_text": "",
+            "filter": {
+                "nested": {
+                    "path": "members",
+                    "query": {"regex": {"field": "members.name", "value": "^alic"}}
+                }
+            }
+        }))
+        .unwrap();
+        let mut nested_ids: Vec<String> = searcher
+            .search(&ns, &manifest, &nested_ok, None)
+            .unwrap()
+            .results
+            .into_iter()
+            .map(|h| h.doc_id.0)
+            .collect();
+        nested_ids.sort();
+        assert_eq!(nested_ids, vec!["d1", "d3"]);
+
+        let nested_num: SearchQuery = serde_json::from_value(serde_json::json!({
+            "query_text": "",
+            "filter": {
+                "nested": {
+                    "path": "members",
+                    "query": {"regex": {"field": "members.rank", "value": "^1"}}
+                }
+            }
+        }))
+        .unwrap();
+        let err = searcher
+            .search(&ns, &manifest, &nested_num, None)
+            .unwrap_err();
+        assert!(
+            matches!(&err, KoshaError::InvalidQuery(m) if m.contains("regex filter on `members.rank`")),
+            "{err}"
+        );
+
+        // Float numeric field also rejected naming `regex filter`.
+        let float_err = searcher
+            .search(
+                &ns,
+                &manifest,
+                &query("", r#"{"regex": {"field": "rating", "value": "^1"}}"#),
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&float_err, KoshaError::InvalidQuery(m) if m.contains("regex filter on `rating`")),
+            "{float_err}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -38350,14 +38997,312 @@ mod vector_column_tests {
             let r = searcher.search(&ns, &manifest, &q, None).unwrap();
             let ids: Vec<&str> = r.results.iter().map(|h| h.doc_id.0.as_str()).collect();
             assert_eq!(ids, ["near", "tilted", "far"][..k]);
-            // A kNN-only hit's score is `(similarity + 1) * 10`, with
-            // similarity `1 / (1 + d²)` here.
-            assert!((r.results[0].score as f64 - 20.0).abs() < 1e-4);
+            // #815: `_score = 1 / (1 + d²)`, raw squared distance in `distance`.
+            assert!(
+                (r.results[0].score - 1.0).abs() < 1e-4,
+                "{:?}",
+                r.results[0]
+            );
+            assert!((r.results[0].distance.unwrap() - 0.0).abs() < 1e-4);
             if k == 3 {
-                let far = (1.0 / 82.0 + 1.0) * 10.0;
-                assert!((r.results[2].score as f64 - far).abs() < 1e-4);
+                let far = 1.0 / 82.0;
+                assert!(
+                    (r.results[2].score - far).abs() < 1e-4,
+                    "got {} expected {far}",
+                    r.results[2].score
+                );
+                assert!((r.results[2].distance.unwrap() - 81.0).abs() < 1e-3);
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #815: native `euclidean_squared` index keeps raw vectors (no unit
+    /// normalization), matches brute-force L2 under `knn.exact`, achieves
+    /// at least 0.95 recall across f32/i8/rabitq/f16 (and global rescore), and
+    /// returns `_score = 1 / (1 + d²)` + raw `distance = d²`.
+    #[test]
+    fn euclidean_native_index_exact_and_quantized_recall() {
+        use kosha_core::VectorQuantization;
+
+        let dim = 32usize;
+        let n_docs = 360usize;
+        let n_segs = 3usize;
+        let mut seed: u64 = 0x5EED_8150;
+        let mut next_f32 = || -> f32 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 40) as f32 / (1u64 << 23) as f32) * 2.0 - 1.0
+        };
+        // 12 clusters with deliberately varying norms and offsets from origin.
+        let centers: Vec<Vec<f32>> = (0..12)
+            .map(|c| {
+                let scale = 0.5 + (c as f32) * 0.8;
+                (0..dim).map(|_| next_f32() * scale).collect()
+            })
+            .collect();
+        let corpus: Vec<(String, Vec<f32>)> = (0..n_docs)
+            .map(|i| {
+                let center = &centers[i % centers.len()];
+                let v: Vec<f32> = center.iter().map(|x| x + next_f32() * 0.25).collect();
+                (format!("d{i}"), v)
+            })
+            .collect();
+        let queries: Vec<Vec<f32>> = (0..15)
+            .map(|i| {
+                let center = &centers[i % centers.len()];
+                center.iter().map(|x| x + next_f32() * 0.35).collect()
+            })
+            .collect();
+
+        let brute_l2 = |q: &[f32], k: usize| -> Vec<(String, f64)> {
+            let mut scored: Vec<(String, f64)> = corpus
+                .iter()
+                .map(|(id, v)| {
+                    let d2: f64 = q
+                        .iter()
+                        .zip(v)
+                        .map(|(&a, &b)| {
+                            let d = f64::from(a) - f64::from(b);
+                            d * d
+                        })
+                        .sum();
+                    (id.clone(), d2)
+                })
+                .collect();
+            scored.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            scored.truncate(k);
+            scored
+        };
+
+        for quant in [
+            VectorQuantization::F32,
+            VectorQuantization::I8,
+            VectorQuantization::RaBitQ,
+            VectorQuantization::F16,
+        ] {
+            let dir = temp_dir(&format!("euclidean-native-{}", quant.as_str()));
+            let ns = NamespaceId("ns".into());
+            let per_seg = n_docs / n_segs;
+            let mut seg_entries = Vec::new();
+            for s in 0..n_segs {
+                let seg_id = SegmentId(format!("s{s}"));
+                let mut w = SegmentWriter::new(seg_id.clone(), dir.join("ns").join(&seg_id.0))
+                    .with_default_distance_metric(DistanceMetric::EuclideanSquared)
+                    .with_vector_quantization(kosha_segment::VectorQuantizationConfig::all(quant));
+                for (id, v) in &corpus[s * per_seg..(s + 1) * per_seg] {
+                    w.add_document(
+                        DocumentId(id.clone()),
+                        vec![
+                            Field::text("body", format!("doc {id}")),
+                            Field::vector("emb", v.clone()),
+                        ],
+                    );
+                }
+                let footer = w.finalize(Bm25Params::default()).unwrap();
+                assert_eq!(
+                    footer.vector_fields.as_ref().unwrap()[0].distance_metric,
+                    DistanceMetric::EuclideanSquared
+                );
+                seg_entries.push((seg_id.0, per_seg as u32));
+            }
+            let seg_refs: Vec<(&str, u32)> = seg_entries
+                .iter()
+                .map(|(id, c)| (id.as_str(), *c))
+                .collect();
+            let manifest = manifest(&seg_refs);
+
+            for global_rescore in [false, true] {
+                if global_rescore
+                    && matches!(quant, VectorQuantization::F32 | VectorQuantization::F16)
+                {
+                    continue;
+                }
+                let searcher = Searcher::new(dir.clone()).with_knn_global_rescore(global_rescore);
+                let mut hits_overlap = 0usize;
+                let mut hits_total = 0usize;
+                for qvec in &queries {
+                    let truth = brute_l2(qvec, 10);
+                    // 1. Exact L2 matches brute force bit-for-bit on ids, score, and distance.
+                    if !global_rescore {
+                        let mut eq = knn_query("emb", qvec.clone(), 10);
+                        eq.knn.as_mut().unwrap().exact = true;
+                        let er = searcher.search(&ns, &manifest, &eq, None).unwrap();
+                        assert_eq!(er.knn_degraded_segments, Some(0));
+                        let exact_ids: Vec<&str> =
+                            er.results.iter().map(|h| h.doc_id.0.as_str()).collect();
+                        let truth_ids: Vec<&str> =
+                            truth.iter().map(|(id, _)| id.as_str()).collect();
+                        assert_eq!(
+                            exact_ids,
+                            truth_ids,
+                            "exact L2 mismatch for {}",
+                            quant.as_str()
+                        );
+                        for (hit, (_, d2)) in er.results.iter().zip(&truth) {
+                            let expected_score = 1.0 / (1.0 + d2);
+                            assert!(
+                                (hit.score - expected_score).abs() < 1e-4,
+                                "score {} vs {expected_score}",
+                                hit.score
+                            );
+                            assert!(
+                                (hit.distance.unwrap() - d2).abs() < 1e-3 * (1.0 + d2),
+                                "distance {:?} vs {d2}",
+                                hit.distance
+                            );
+                        }
+                    }
+                    // 2. Indexed ANN recall >= 0.95 (no `knn.scoring` needed — inferred from column!).
+                    let mut aq = knn_query("emb", qvec.clone(), 10);
+                    aq.knn.as_mut().unwrap().num_candidates = 64;
+                    let ar = searcher.search(&ns, &manifest, &aq, None).unwrap();
+                    assert_eq!(ar.knn_degraded_segments, Some(0));
+                    let truth_set: std::collections::HashSet<&str> =
+                        truth.iter().map(|(id, _)| id.as_str()).collect();
+                    hits_overlap += ar
+                        .results
+                        .iter()
+                        .filter(|h| truth_set.contains(h.doc_id.0.as_str()))
+                        .count();
+                    hits_total += truth.len();
+                    for hit in &ar.results {
+                        let d2 = hit.distance.unwrap();
+                        assert!((hit.score - 1.0 / (1.0 + d2)).abs() < 1e-4);
+                    }
+                }
+                let recall = hits_overlap as f64 / hits_total as f64;
+                assert!(
+                    recall >= 0.95,
+                    "euclidean recall {recall:.3} < 0.95 for quant={} global_rescore={global_rescore}",
+                    quant.as_str()
+                );
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// #815: vectors with different norms rank differently under cosine vs
+    /// euclidean_squared (proves raw vectors are preserved without normalization).
+    #[test]
+    fn varying_norms_rank_differently_under_cosine_vs_euclidean() {
+        let docs = vec![
+            ("collinear-1", vec![1.0f32, 0.0, 0.0, 0.0]),
+            ("collinear-10", vec![10.0, 0.0, 0.0, 0.0]),
+            ("collinear-100", vec![100.0, 0.0, 0.0, 0.0]),
+            ("tilted-near", vec![1.05, 0.1, 0.0, 0.0]),
+        ];
+        let run = |metric: DistanceMetric| -> Vec<(String, f64, f64)> {
+            let dir = temp_dir(&format!("norms-{}", metric.as_str()));
+            let ns = NamespaceId("ns".into());
+            let mut w = SegmentWriter::new(SegmentId("s1".into()), dir.join("ns").join("s1"))
+                .with_default_distance_metric(metric);
+            for (id, v) in &docs {
+                w.add_document(
+                    DocumentId((*id).into()),
+                    vec![Field::vector("emb", v.clone())],
+                );
+            }
+            w.finalize(Bm25Params::default()).unwrap();
+            let manifest = manifest(&[("s1", docs.len() as u32)]);
+            let searcher = Searcher::new(dir.clone());
+            let r = searcher
+                .search(
+                    &ns,
+                    &manifest,
+                    &knn_query("emb", vec![1.0, 0.0, 0.0, 0.0], 4),
+                    None,
+                )
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            r.results
+                .into_iter()
+                .map(|h| (h.doc_id.0, h.score, h.distance.unwrap()))
+                .collect()
+        };
+
+        let cos = run(DistanceMetric::Cosine);
+        let l2 = run(DistanceMetric::EuclideanSquared);
+        // Under cosine, all three collinear vectors have cosine distance ~0, ahead of tilted-near.
+        assert_eq!(cos[3].0, "tilted-near", "cosine ranking: {cos:?}");
+        // Under Euclidean, tilted-near (d² = 0.0125) ranks #2 right behind collinear-1 (d² = 0),
+        // far ahead of collinear-10 (d² = 81) and collinear-100 (d² = 9801).
+        let l2_ids: Vec<&str> = l2.iter().map(|(id, _, _)| id.as_str()).collect();
+        assert_eq!(
+            l2_ids,
+            vec![
+                "collinear-1",
+                "tilted-near",
+                "collinear-10",
+                "collinear-100"
+            ]
+        );
+        assert!((l2[1].2 - 0.0125).abs() < 1e-4, "tilted d²: {:?}", l2[1]);
+        assert!(
+            (l2[2].2 - 81.0).abs() < 1e-3,
+            "collinear-10 d²: {:?}",
+            l2[2]
+        );
+    }
+
+    /// #815: filters and hybrid/RRF preserve euclidean_squared, and dot_product
+    /// ranks natively by raw inner product.
+    #[test]
+    fn euclidean_filters_hybrid_rrf_and_dot_product() {
+        let dir = temp_dir("euclidean-hybrid-dot");
+        let ns = NamespaceId("ns".into());
+        let mut w = SegmentWriter::new(SegmentId("s1".into()), dir.join("ns").join("s1"))
+            .with_distance_metric("l2_emb", DistanceMetric::EuclideanSquared)
+            .with_distance_metric("dot_emb", DistanceMetric::DotProduct);
+        for (id, tag, body, v) in [
+            ("d1", "keep", "contract breach", vec![1.0, 0.0, 0.0, 0.0]),
+            ("d2", "drop", "contract breach", vec![1.01, 0.0, 0.0, 0.0]),
+            ("d3", "keep", "unrelated text", vec![1.2, 0.0, 0.0, 0.0]),
+            ("d4", "keep", "contract notice", vec![10.0, 0.0, 0.0, 0.0]),
+        ] {
+            w.add_document(
+                DocumentId(id.into()),
+                vec![
+                    Field::keyword("tag", tag),
+                    Field::text("body", body),
+                    Field::vector("l2_emb", v.clone()),
+                    Field::vector("dot_emb", v),
+                ],
+            );
+        }
+        w.finalize(Bm25Params::default()).unwrap();
+        let manifest = manifest(&[("s1", 4)]);
+        let searcher = Searcher::new(dir.clone());
+
+        let ordered_ids = |r: &SearchResult| -> Vec<String> {
+            r.results.iter().map(|h| h.doc_id.0.clone()).collect()
+        };
+        let keep_filter: FilterClause =
+            serde_json::from_value(serde_json::json!({"term": {"tag": "keep"}})).unwrap();
+
+        // Filtered Euclidean kNN excludes d2 and ranks d1, d3, d4 by L2².
+        let mut fq = knn_query("l2_emb", vec![1.0, 0.0, 0.0, 0.0], 3);
+        fq.filter = Some(keep_filter.clone());
+        let fr = searcher.search(&ns, &manifest, &fq, None).unwrap();
+        assert_eq!(ordered_ids(&fr), vec!["d1", "d3", "d4"]);
+        assert!((fr.results[2].distance.unwrap() - 81.0).abs() < 1e-3);
+
+        // Hybrid RRF over Euclidean column fuses BM25 + L2 rank and keeps raw distance.
+        let mut hq = knn_query("l2_emb", vec![1.0, 0.0, 0.0, 0.0], 4);
+        hq.query_text = "contract".into();
+        hq.filter = Some(keep_filter);
+        let hr = searcher.search(&ns, &manifest, &hq, None).unwrap();
+        assert_eq!(hr.results[0].doc_id.0, "d1");
+        assert!(hr.results[0].rank_details.is_some());
+        assert!((hr.results[0].distance.unwrap() - 0.0).abs() < 1e-4);
+
+        // DotProduct column ranks largest dot product first (d4 = 10.0 > d3 = 1.2 > d2 = 1.01 > d1 = 1.0).
+        let dq = knn_query("dot_emb", vec![1.0, 0.0, 0.0, 0.0], 4);
+        let dr = searcher.search(&ns, &manifest, &dq, None).unwrap();
+        assert_eq!(ordered_ids(&dr), vec!["d4", "d3", "d2", "d1"]);
+        assert!((dr.results[0].score - 10.0).abs() < 1e-4);
+        assert!((dr.results[0].distance.unwrap() - (-10.0)).abs() < 1e-4);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
