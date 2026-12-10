@@ -332,7 +332,7 @@ the Checkout link in a `payment_required` or `quota_exceeded` error). `create_ap
 both `kosha:write` and `kosha:billing`, since the key outlives the grant. A call outside them
 returns `permission_denied`. `GET /healthz` answers
 `ok`. Install with the `hosted` extra (`pip install 'kosha-client[hosted]'`), which adds
-`pyjwt[crypto]`.
+`pyjwt[crypto]`. Both the `mcp` and `hosted` extras add `google-re2` for `grep(regex=True)`.
 
 | Tool | API call | Notes |
 |------|----------|-------|
@@ -342,6 +342,7 @@ returns `permission_denied`. `GET /healthz` answers
 | `glob` | `POST /search` with a `glob` filter on `path`, sorted by `path` | `/contracts/**/*.pdf`; `case_insensitive`; hits are `id` and `path` unless `include_fields` names more; pages with `next_search_after`. |
 | `ls` | `POST /search` with a `prefix` filter on `path`, sorted by `path` | Lists immediate subdirectories (with document counts) and direct files under `prefix` (default `/`); composes with an optional `filter`. |
 | `read` | `POST /read` | By `id` or `path`: whole, `start_line`/`end_line`, `page` or `byte_start`/`byte_end`. `field` defaults to `body` (`AgentTools(text_field=...)`), where `kosha-ingest` stores text. Over `max_bytes` (64 KiB) it is `truncated`: read on from `byte_end`. |
+| `grep` | `POST /search` for the documents, then `POST /read` (256 KiB byte cuts) per document | Lines matching `pattern` with `context` lines (≤10), as `grep -n -C` prints them; fixed string unless `regex` (RE2, via `google-re2`). Scope with `path_glob` and `filter`: scans `max_docs` documents in path order and pages with `next_search_after`. With `query`, scans only the top BM25 hits. At most `max_matches` (≤200) lines shown and 4 MiB searched per document. |
 | `count` | `POST /search`, `max_results: 0`, `exact_total_hits` | Returns `{"count", "relation"}`. |
 | `aggregate` | `POST /search` with `aggs` | No hits returned. |
 | `list_branches` | `GET /branches` | |

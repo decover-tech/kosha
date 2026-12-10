@@ -86,6 +86,10 @@ or hybrid queries, PDFs/DOCX, and large corpora:
   size and summarize result sets before paging.
 - `filter(filter, index, sort, search_after)` / `glob(pattern, index)` —
   exact metadata filters and gitignore-style path matching (`**/*.pdf`).
+- `grep(pattern, index, path_glob, filter, query, regex, case_insensitive, context)` —
+  matching lines with context, `grep -n -C` style, over indexed text (PDFs and
+  DOCX included); pass `query` to grep only the top BM25 hits of a big index,
+  and `next_search_after` to scan the next `max_docs` documents.
 - `read(id=..., path=..., index=..., start_line=..., end_line=..., page=..., byte_start=..., byte_end=...)` —
   fetch full text or a targeted line/page/byte range when hits are truncated
   (`truncated_fields`).
