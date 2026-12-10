@@ -41,6 +41,11 @@ function numberText(name: string, v: number): string {
   return String(v);
 }
 
+function dateText(name: string, d: Date): string {
+  if (Number.isNaN(d.getTime())) throw new KoshaConfigError(`field "${name}": invalid Date`);
+  return d.toISOString();
+}
+
 function vectorText(name: string, values: unknown[]): string {
   return `[${values.map((x) => numberText(name, x as number)).join(",")}]`;
 }
@@ -74,7 +79,7 @@ export function encodeValue(name: string, value: unknown, declared?: FieldType):
   if (typeof value === "boolean") [kind, text] = ["Boolean", value ? "true" : "false"];
   else if (isNumber(value)) [kind, text] = ["Float", numberText(name, value)];
   else if (typeof value === "string") [kind, text] = ["Text", value];
-  else if (value instanceof Date) [kind, text] = ["Date", value.toISOString()];
+  else if (value instanceof Date) [kind, text] = ["Date", dateText(name, value)];
   else if (Array.isArray(value)) {
     if (value.length >= MIN_VECTOR_DIM && value.every(isNumber)) [kind, text] = ["Vector", vectorText(name, value)];
     else [kind, text] = ["Keyword", json(name, value)];
@@ -106,7 +111,7 @@ function encodeDeclared(name: string, v: unknown, kind: FieldType): string {
       if (typeof v === "boolean") return v ? "true" : "false";
       break;
     case "Date":
-      if (v instanceof Date) return v.toISOString();
+      if (v instanceof Date) return dateText(name, v);
       if (typeof v === "string" && v) return v;
       break;
     case "Vector":

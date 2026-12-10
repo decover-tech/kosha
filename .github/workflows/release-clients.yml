@@ -48,12 +48,16 @@ on:
       - "clients/go/v*"
       - "clients/python/v*"
       - "clients/rust/v*"
+      - "clients/java/v*"
+      - "clients/ruby/v*"
+      - "clients/dotnet/v*"
+      - "clients/php/v*"
   workflow_dispatch:
     inputs:
       sdk:
         description: SDK to rehearse (dry run; nothing is published)
         type: choice
-        options: [typescript, go, python, rust]
+        options: [typescript, go, python, rust, java, ruby, dotnet, php]
 
 permissions:
   contents: read
@@ -414,3 +418,196 @@ jobs:
         run: |
           gh release create "$TAG" --title "Rust SDK v$VERSION" \
             --notes "Published \`kosha-client\` v$VERSION to crates.io. See \`clients/rust/CHANGELOG.md\`."
+
+  maven:
+    name: Maven Central com.decoverai:kosha-client
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/clients/java/v')) ||
+      (github.event_name == 'workflow_dispatch' && inputs.sdk == 'java')
+    runs-on: ubuntu-latest
+    environment: maven
+    permissions:
+      contents: write
+    defaults:
+      run:
+        working-directory: clients/java
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          server-id: central
+          server-username: MAVEN_USERNAME
+          server-password: MAVEN_PASSWORD
+          cache: maven
+
+      - name: The version agrees with the tag
+        env:
+          EVENT: ${{ github.event_name }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(sed -n 's|^  <version>\(.*\)</version>$|\1|p' pom.xml | head -n 1)
+          [ -n "$version" ] || { echo "::error::no version in pom.xml"; exit 1; }
+          if [ "$EVENT" = push ] && [ "${TAG#clients/java/v}" != "$version" ]; then
+            echo "::error::tag $TAG does not match pom.xml version $version"; exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - run: mvn -B verify
+
+      - name: Publish to Maven Central
+        if: github.event_name == 'push'
+        env:
+          MAVEN_USERNAME: ${{ secrets.MAVEN_USERNAME }}
+          MAVEN_PASSWORD: ${{ secrets.MAVEN_PASSWORD }}
+        run: mvn -B deploy -DskipTests
+
+      - name: GitHub release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" --title "Java SDK v$VERSION" \
+            --notes "Published \`com.decoverai:kosha-client\` v$VERSION to Maven Central. See \`clients/java/CHANGELOG.md\`."
+
+  rubygems:
+    name: RubyGems kosha-client
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/clients/ruby/v')) ||
+      (github.event_name == 'workflow_dispatch' && inputs.sdk == 'ruby')
+    runs-on: ubuntu-latest
+    environment: rubygems
+    permissions:
+      contents: write
+      id-token: write
+    defaults:
+      run:
+        working-directory: clients/ruby
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+
+      - name: The version agrees with the tag
+        env:
+          EVENT: ${{ github.event_name }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(ruby -Ilib -rkosha/version -e 'puts Kosha::VERSION')
+          if [ "$EVENT" = push ] && [ "${TAG#clients/ruby/v}" != "$version" ]; then
+            echo "::error::tag $TAG does not match Kosha::VERSION $version"; exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - run: ruby -w -Ilib:test -e 'Dir["test/*_test.rb"].sort.each { |f| require File.expand_path(f) }'
+      - run: gem build kosha-client.gemspec
+
+      - name: Publish to RubyGems
+        if: github.event_name == 'push'
+        env:
+          GEM_HOST_API_KEY: ${{ secrets.RUBYGEMS_API_KEY }}
+        run: gem push "kosha-client-$VERSION.gem"
+
+      - name: GitHub release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" --title "Ruby SDK v$VERSION" \
+            --notes "Published \`kosha-client\` v$VERSION to RubyGems. See \`clients/ruby/CHANGELOG.md\`."
+
+  nuget:
+    name: NuGet Decover.Kosha
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/clients/dotnet/v')) ||
+      (github.event_name == 'workflow_dispatch' && inputs.sdk == 'dotnet')
+    runs-on: ubuntu-latest
+    environment: nuget
+    permissions:
+      contents: write
+    defaults:
+      run:
+        working-directory: clients/dotnet
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: The version agrees with the tag
+        env:
+          EVENT: ${{ github.event_name }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(sed -n 's|.*<Version>\(.*\)</Version>.*|\1|p' src/Decover.Kosha/Decover.Kosha.csproj | head -n 1)
+          [ -n "$version" ] || { echo "::error::no Version in Decover.Kosha.csproj"; exit 1; }
+          if [ "$EVENT" = push ] && [ "${TAG#clients/dotnet/v}" != "$version" ]; then
+            echo "::error::tag $TAG does not match Decover.Kosha.csproj version $version"; exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - run: dotnet test -c Release
+      - run: dotnet pack src/Decover.Kosha/Decover.Kosha.csproj -c Release -o dist
+
+      - name: Publish to NuGet
+        if: github.event_name == 'push'
+        env:
+          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+        run: dotnet nuget push "dist/Decover.Kosha.$VERSION.nupkg" --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate
+
+      - name: GitHub release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" --title ".NET SDK v$VERSION" \
+            --notes "Published \`Decover.Kosha\` v$VERSION to NuGet. See \`clients/dotnet/CHANGELOG.md\`."
+
+  packagist:
+    name: Packagist decover/kosha
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/clients/php/v')) ||
+      (github.event_name == 'workflow_dispatch' && inputs.sdk == 'php')
+    runs-on: ubuntu-latest
+    environment: packagist
+    permissions:
+      contents: write
+    defaults:
+      run:
+        working-directory: clients/php
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.3"
+          extensions: curl, json
+          tools: composer
+
+      - name: The version agrees with the tag
+        env:
+          EVENT: ${{ github.event_name }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(php -r "require 'src/Kosha.php'; echo Decover\\Kosha\\Kosha::VERSION;")
+          if [ "$EVENT" = push ] && [ "${TAG#clients/php/v}" != "$version" ]; then
+            echo "::error::tag $TAG does not match Kosha::VERSION $version"; exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - run: composer validate --strict
+      - run: composer install --no-interaction --no-progress
+      - run: vendor/bin/phpunit
+
+      - name: GitHub release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" --title "PHP SDK v$VERSION" \
+            --notes "Tagged \`decover/kosha\` v$VERSION for Packagist. See \`clients/php/CHANGELOG.md\`."

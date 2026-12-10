@@ -62,6 +62,22 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: clients/rust -> target
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.3"
+          extensions: curl, json
+          tools: composer
 
       - name: Which SDKs, from where
         env:
@@ -69,9 +85,9 @@ jobs:
           TAG: ${{ github.event.workflow_run.head_branch }}
         run: |
           case "$EVENT" in
-            pull_request) echo "MODE=checkout" >> "$GITHUB_ENV"; echo "SDKS=python typescript go rust" >> "$GITHUB_ENV" ;;
+            pull_request) echo "MODE=checkout" >> "$GITHUB_ENV"; echo "SDKS=python typescript go rust java ruby dotnet php" >> "$GITHUB_ENV" ;;
             workflow_run) sdk="${TAG#clients/}"; echo "MODE=published" >> "$GITHUB_ENV"; echo "SDKS=${sdk%%/*}" >> "$GITHUB_ENV" ;;
-            # Add `rust` to the daily published matrix after the first clients/rust/vX.Y.Z crates.io publish.
+            # Add rust/java/ruby/dotnet/php to the daily published matrix once each has its first registry release.
             *) echo "MODE=published" >> "$GITHUB_ENV"; echo "SDKS=python typescript go" >> "$GITHUB_ENV" ;;
           esac
 
@@ -90,6 +106,10 @@ jobs:
             typescript) url="https://registry.npmjs.org/@decover/kosha/$v" ;;
             go) url="https://proxy.golang.org/github.com/decover-tech/kosha/clients/go/@v/v$v.info" ;;
             rust) url="https://crates.io/api/v1/crates/kosha-client/$v" ;;
+            java) url="https://repo1.maven.org/maven2/com/decoverai/kosha-client/$v/kosha-client-$v.pom" ;;
+            ruby) url="https://rubygems.org/api/v1/versions/kosha-client.json" ;;
+            dotnet) url="https://api.nuget.org/v3-flatcontainer/decover.kosha/$v/decover.kosha.nuspec" ;;
+            php) url="https://repo.packagist.org/p2/decover/kosha.json" ;;
           esac
           for _ in $(seq 1 30); do curl -fsS -o /dev/null "$url" && exit 0; sleep 10; done
           echo "::error::$url never resolved"; exit 1
@@ -100,6 +120,7 @@ jobs:
       - name: Quickstarts in clean projects
         run: |
           set -a; . deploy/selfhost/kosha.env; set +a
+          # shellcheck disable=SC2086
           clients/examples/quickstart/run.sh "$MODE" $SDKS
 
       - name: Server logs

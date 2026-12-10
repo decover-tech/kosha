@@ -3,6 +3,7 @@ package kosha
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"iter"
 	"slices"
 	"strconv"
@@ -191,6 +192,21 @@ func sortValueOf(value string, descending bool) string {
 // (its stored value for that field, or for a list the element sortValueOf
 // picks), "" when it has none.
 func cursorFor(hit Hit, keys []string, descending []bool) []string {
+	if hit.Sort != nil && len(*hit.Sort) == len(keys) {
+		out := make([]string, len(keys))
+		for i, v := range *hit.Sort {
+			if v == nil {
+				out[i] = ""
+			} else if s, ok := v.(string); ok {
+				out[i] = s
+			} else if f, ok := v.(float64); ok {
+				out[i] = strconv.FormatFloat(f, 'f', -1, 64)
+			} else {
+				out[i] = fmt.Sprint(v)
+			}
+		}
+		return out
+	}
 	out := make([]string, len(keys))
 	for i, k := range keys {
 		switch k {

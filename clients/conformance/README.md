@@ -1,9 +1,9 @@
 # SDK conformance suite
 
-One set of language-neutral cases that the Python (`kosha-client`),
-TypeScript (`@decover/kosha`) and Go SDKs all run against a live Kosha
-server (ADR-351 §d). A behaviour the cases pin cannot drift between the
-three SDKs without a red check.
+One set of language-neutral cases that all official Kosha SDKs (Python,
+TypeScript, Go, Rust, Java, Ruby, C#/.NET, and PHP) run against a live Kosha
+server (ADR-351 §d, ADR-762). A behaviour the cases pin cannot drift between
+SDKs without a red check.
 
 | file | |
 |---|---|
@@ -15,12 +15,18 @@ three SDKs without a red check.
 | `check_coverage.py` | fails when a public operationId has no case and is not excluded with a reason |
 | `run.sh` | starts faultproxy, then runs the three runners |
 
-Runners: `clients/python/tests/conformance/test_conformance.py` (pytest),
-`clients/typescript/test/conformance.test.ts` (vitest),
-`clients/go/conformance_test.go` (`go test -tags conformance`),
-`clients/rust/tests/conformance.rs` (`cargo test --test conformance`). Each skips
-unless `KOSHA_CONFORMANCE_URL` is set, and checks that it implements exactly
-the schema's ops and matchers: an unknown op or matcher fails.
+Runners:
+- `clients/python/tests/conformance/test_conformance.py` (`pytest`)
+- `clients/typescript/test/conformance.test.ts` (`vitest`)
+- `clients/go/conformance_test.go` (`go test -tags conformance`)
+- `clients/rust/tests/conformance.rs` (`cargo test --test conformance`)
+- `clients/java/src/test/java/com/decoverai/kosha/ConformanceTest.java` (`mvn -B test -Dtest=ConformanceTest`)
+- `clients/ruby/test/conformance_test.rb` (`ruby -Ilib:test test/conformance_test.rb`)
+- `clients/dotnet/tests/Decover.Kosha.Tests/ConformanceTests.cs` (`dotnet test --filter ConformanceTests`)
+- `clients/php/tests/ConformanceTest.php` (`vendor/bin/phpunit tests/ConformanceTest.php`)
+
+Each skips unless `KOSHA_CONFORMANCE_URL` is set, and checks that it implements
+exactly the schema's ops and matchers: an unknown op or matcher fails.
 
 ## Run it
 

@@ -3,6 +3,7 @@ package kosha
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,6 +27,7 @@ type Client struct {
 	timeout    time.Duration
 	header     http.Header
 	userAgent  string
+	initErr    error
 }
 
 // Option configures a Client.
@@ -39,11 +41,23 @@ func WithBaseURL(u string) Option { return func(c *Client) { c.baseURL = u } }
 
 // WithHTTPClient sets the http.Client (proxies, TLS, tracing transports).
 // Its Timeout should be zero or longer than the per-attempt timeout.
-func WithHTTPClient(h *http.Client) Option { return func(c *Client) { c.httpClient = h } }
+func WithHTTPClient(h *http.Client) Option {
+	return func(c *Client) {
+		if h == nil {
+			c.initErr = configErrorf("HTTP client must not be nil")
+			return
+		}
+		c.httpClient = h
+	}
+}
 
 // WithRetryPolicy replaces DefaultRetryPolicy; zero fields keep the default.
 func WithRetryPolicy(p RetryPolicy) Option {
 	return func(c *Client) {
+		if p.MaxAttempts < 0 || p.BaseDelay < 0 || p.MaxDelay < 0 || p.MaxRetryAfter < 0 || p.TotalBudget < 0 {
+			c.initErr = configErrorf("retry policy durations and MaxAttempts must be >= 0")
+			return
+		}
 		d := DefaultRetryPolicy
 		if p.MaxAttempts > 0 {
 			d.MaxAttempts = p.MaxAttempts
@@ -65,7 +79,15 @@ func WithRetryPolicy(p RetryPolicy) Option {
 }
 
 // WithTimeout sets the per-attempt timeout (default 30s).
-func WithTimeout(d time.Duration) Option { return func(c *Client) { c.timeout = d } }
+func WithTimeout(d time.Duration) Option {
+	return func(c *Client) {
+		if d <= 0 {
+			c.initErr = configErrorf("timeout must be positive, got %v", d)
+			return
+		}
+		c.timeout = d
+	}
+}
 
 // WithHeader adds a header to every request.
 func WithHeader(key, value string) Option { return func(c *Client) { c.header.Add(key, value) } }
@@ -86,14 +108,18 @@ func NewClient(opts ...Option) (*Client, error) {
 	for _, o := range opts {
 		o(c)
 	}
+	if c.initErr != nil {
+		return nil, c.initErr
+	}
 	if c.apiKey == "" {
 		return nil, configErrorf("no API key: use WithAPIKey or set KOSHA_API_KEY")
 	}
 	if c.baseURL == "" {
 		return nil, configErrorf("no server URL: use WithBaseURL or set KOSHA_HOST")
 	}
-	if _, err := url.Parse(c.baseURL); err != nil {
-		return nil, configErrorf("bad server URL: %v", err)
+	u, err := url.Parse(c.baseURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return nil, configErrorf("server URL must be an http:// or https:// URL, got %q", c.baseURL)
 	}
 	c.baseURL = strings.TrimRight(c.baseURL, "/")
 	return c, nil
@@ -137,6 +163,9 @@ func (c *Client) Do(ctx context.Context, method, path string, body, out any, opt
 	for _, o := range opts {
 		o(&cfg)
 	}
+	if cfg.timeout <= 0 {
+		return configErrorf("call timeout must be positive, got %v", cfg.timeout)
+	}
 	if cfg.maxAttempts < 1 {
 		cfg.maxAttempts = 1
 	}
@@ -169,9 +198,11 @@ func (c *Client) Do(ctx context.Context, method, path string, body, out any, opt
 			if ctx.Err() != nil {
 				return &TransportError{Method: method, Path: path, Attempts: attempt, Err: ctx.Err()}
 			}
-			te := &TransportError{Method: method, Path: path, Attempts: attempt, Err: err, Timeout: errors.Is(err, context.DeadlineExceeded)}
+			var ne net.Error
+			isTimeout := errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout())
+			te := &TransportError{Method: method, Path: path, Attempts: attempt, Err: err, Timeout: isTimeout}
 			failure = te
-			retry = (!te.Timeout && beforeWrite(err)) || idempotent || cfg.retryNonIdempotent
+			retry = ((!te.Timeout || isTLSHandshakeError(err)) && beforeWrite(err)) || idempotent || cfg.retryNonIdempotent
 		case status >= 200 && status < 300:
 			if out == nil || len(bytes.TrimSpace(respBody)) == 0 {
 				return nil
@@ -244,10 +275,27 @@ func (c *Client) attempt(ctx context.Context, method, path string, payload []byt
 	return resp.StatusCode, resp.Header, body, nil
 }
 
+// isTLSHandshakeError reports whether err occurred during TLS negotiation before
+// any HTTP request bytes were sent.
+func isTLSHandshakeError(err error) bool {
+	var rec tls.RecordHeaderError
+	if errors.As(err, &rec) {
+		return true
+	}
+	var alert tls.AlertError
+	if errors.As(err, &alert) {
+		return true
+	}
+	return strings.Contains(err.Error(), "TLS handshake timeout")
+}
+
 // beforeWrite reports whether the request failed before any byte of it was
 // sent (DNS, refused connection, TLS handshake): safe to replay for every
 // operation (RETRY.md rule 3).
 func beforeWrite(err error) bool {
+	if isTLSHandshakeError(err) {
+		return true
+	}
 	var dns *net.DNSError
 	if errors.As(err, &dns) {
 		return true
@@ -263,6 +311,9 @@ func (c *Client) NativeNamespace(name string) *NativeNamespace {
 
 // CreateNamespace creates a namespace, with an optional schema.
 func (c *Client) CreateNamespace(ctx context.Context, name string, schema *NamespaceSchema, opts ...CallOption) (*CreateNamespaceResponse, error) {
+	if strings.TrimSpace(name) == "" {
+		return nil, configErrorf("namespace name is empty")
+	}
 	var out CreateNamespaceResponse
 	err := c.Do(ctx, http.MethodPost, "/v1/namespaces", CreateNamespaceRequest{Namespace: name, Schema: schema}, &out, opts...)
 	return result(&out, err)
@@ -295,6 +346,9 @@ func (c *Client) ListEmbeddingModels(ctx context.Context, opts ...CallOption) (*
 
 // DeleteNamespace deletes a namespace and its documents.
 func (c *Client) DeleteNamespace(ctx context.Context, name string, opts ...CallOption) (*DeleteNamespaceResponse, error) {
+	if strings.TrimSpace(name) == "" {
+		return nil, configErrorf("namespace name is empty")
+	}
 	var out DeleteNamespaceResponse
 	return result(&out, c.Do(ctx, http.MethodDelete, "/v1/namespaces/"+url.PathEscape(name), nil, &out, opts...))
 }

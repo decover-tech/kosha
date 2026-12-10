@@ -1,16 +1,17 @@
 name: clients
 
-# The TypeScript and Go SDKs (#351, ADR-351 §d).
+# The Kosha language SDKs (#351, #757, #758–#764, ADR-351, ADR-762).
 #
-#   gen-check    generated types match api/openapi (make clients-gen-check),
+#   gen-check    generated wire types match api/openapi (make clients-gen-check),
 #                every public operation has a conformance case, and the Go
 #                module has no dependencies outside the standard library
-#   ts / go      unit tests on the supported runtimes (Node 22 and 24; Go
-#                1.25 and stable), plus the npm package checks
-#   conformance  the shared suite in clients/conformance run by the Python,
-#                TypeScript and Go runners against a live read/write split
-#                stack built from this commit, through faultproxy.py; only
-#                when the server, the API or a client changed
+#   ts / go / rust / java / ruby / dotnet / php
+#                unit & offline SDK fixture tests on the supported runtimes,
+#                plus package checks
+#   conformance  the shared suite in clients/conformance run by all eight
+#                runners against a live read/write split stack built from
+#                this commit through faultproxy.py, plus AI adapter smoke
+#                tests; only when the server, the API or a client changed
 #   clients-ok   the one check to mark required: fails if any job above
 #                failed, passes when path filtering skipped conformance
 
@@ -138,8 +139,72 @@ jobs:
       - run: cargo test
       - run: cargo package --list --allow-dirty
 
+  java:
+    name: java (jdk ${{ matrix.java }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        java: ["17", "21"]
+    defaults:
+      run:
+        working-directory: clients/java
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+          cache: maven
+      - run: mvn -B test
+
+  ruby:
+    name: ruby (3.3)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: clients/ruby
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+      - run: ruby -w -Ilib:test -e 'Dir["test/*_test.rb"].sort.each { |f| require File.expand_path(f) }'
+      - run: gem build kosha-client.gemspec
+
+  dotnet:
+    name: dotnet (8.0)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: clients/dotnet
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - run: dotnet test -c Release
+      - run: dotnet pack src/Decover.Kosha/Decover.Kosha.csproj -c Release --no-build
+
+  php:
+    name: php (8.3)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: clients/php
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.3"
+          extensions: curl, json
+          tools: composer
+      - run: composer validate --strict
+      - run: composer install --no-interaction --no-progress
+      - run: vendor/bin/phpunit
+
   conformance:
-    name: SDK conformance (python + ts + go + rust, live)
+    name: SDK conformance (all 8 SDKs + AI adapters, live)
     needs: changes
     if: needs.changes.outputs.live == 'true'
     runs-on: ${{ vars.KOSHA_RUNNER || 'tachyon-ubuntu-24.04-4x' }}
@@ -176,11 +241,28 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: clients/rust -> target
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.3"
+          extensions: curl, json
+          tools: composer
 
       - name: Install the runners' dependencies
         run: |
           python -m pip install --quiet -e clients/python pytest
           (cd clients/typescript && npm ci --no-audit --no-fund)
+          (cd clients/php && composer install --no-interaction --no-progress --quiet)
 
       - name: Wait for both pods
         run: scripts/integration/wait_ready.sh 8080 8081
@@ -190,6 +272,13 @@ jobs:
           PYTHON: python
           KOSHA_CONFORMANCE_UPSTREAM: http://localhost:8081
         run: clients/conformance/run.sh
+
+      - name: Run AI framework adapters & examples smoke tests (live)
+        env:
+          PYTHON: python
+          KOSHA_HOST: http://localhost:8081
+          KOSHA_API_KEY: sk-kosha-dev
+        run: clients/examples/ai-adapters/run_smoke.sh
 
       - name: Server logs
         if: failure()
@@ -205,7 +294,7 @@ jobs:
   clients-ok:
     name: clients-ok
     if: always()
-    needs: [changes, gen-check, ts, go, rust, conformance]
+    needs: [changes, gen-check, ts, go, rust, java, ruby, dotnet, php, conformance]
     runs-on: ubuntu-latest
     steps:
       - name: Every needed job passed or was skipped by the path filter

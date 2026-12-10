@@ -77,27 +77,25 @@ func (e *Error) Is(target error) bool {
 
 func newError(status int, header http.Header, body []byte, retryAfter time.Duration) *Error {
 	e := &Error{StatusCode: status, Code: "unknown", Message: fmt.Sprintf("HTTP %d", status), RetryAfter: retryAfter, Body: body}
-	var parsed struct {
-		Error     string         `json:"error"`
-		Code      string         `json:"code"`
-		Reason    string         `json:"reason"`
-		Retryable *bool          `json:"retryable"`
-		RequestID string         `json:"request_id"`
-		Details   map[string]any `json:"details"`
-	}
-	if json.Unmarshal(body, &parsed) == nil {
-		switch {
-		case parsed.Code != "":
-			e.Code = ErrorCode(parsed.Code)
-		case parsed.Reason != "":
-			e.Code = ErrorCode(parsed.Reason)
+	var parsed map[string]any
+	if json.Unmarshal(body, &parsed) == nil && parsed != nil {
+		if code, ok := parsed["code"].(string); ok && code != "" {
+			e.Code = ErrorCode(code)
+		} else if reason, ok := parsed["reason"].(string); ok && reason != "" {
+			e.Code = ErrorCode(reason)
 		}
-		if parsed.Error != "" {
-			e.Message = parsed.Error
+		if msg, ok := parsed["error"].(string); ok && msg != "" {
+			e.Message = msg
 		}
-		e.Retryable = parsed.Retryable != nil && *parsed.Retryable
-		e.RequestID = parsed.RequestID
-		e.Details = parsed.Details
+		if r, ok := parsed["retryable"].(bool); ok {
+			e.Retryable = r
+		}
+		if reqID, ok := parsed["request_id"].(string); ok {
+			e.RequestID = reqID
+		}
+		if details, ok := parsed["details"].(map[string]any); ok {
+			e.Details = details
+		}
 	}
 	if e.RequestID == "" {
 		e.RequestID = header.Get("X-Request-Id")

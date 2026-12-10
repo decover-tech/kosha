@@ -1,26 +1,29 @@
 # The Kosha SDK contract
 
-One contract for the Python (`kosha-client`), TypeScript (`@decover/kosha`),
-Go (`github.com/decover-tech/kosha/clients/go`) and Rust (`kosha-client`)
-SDKs (Phase M #590, Phase W #757). The same application code works against
-managed and self-hosted Kosha: only `KOSHA_HOST` and `KOSHA_API_KEY` change.
+One contract across the Python (`kosha-client`), TypeScript (`@decover/kosha`),
+Go (`github.com/decover-tech/kosha/clients/go`), Rust (`kosha-client`), Java 17+
+(`com.decoverai:kosha-client`), Ruby (`kosha-client`), C# / .NET (`Decover.Kosha`),
+and PHP (`decover/kosha`) SDKs (Phase M #590, Phase W #757–#765; build strategy
+in [ADR-762](../docs/adr/ADR-762-multi-language-sdk-generation.md)). The same
+application code works against managed and self-hosted Kosha: only `KOSHA_HOST`
+and `KOSHA_API_KEY` change.
 
 Shared fixtures in [`conformance/sdk/`](conformance/sdk) pin the document
 mapping and result normalization; each SDK's tests load them.
 
 ## Client
 
-| | Python | TypeScript | Go | Rust |
-| --- | --- | --- | --- | --- |
-| Create | `Kosha()` / `AsyncKosha()` | `new Kosha()` | `kosha.NewClient()` | `Kosha::from_env()` / `Kosha::builder()` |
-| Endpoint | `host` arg, then `KOSHA_HOST` | `baseUrl`, then `KOSHA_HOST` | `WithBaseURL`, then `KOSHA_HOST` | `.base_url(...)`, then `KOSHA_HOST` |
-| API key | `api_key` arg, then `KOSHA_API_KEY` | `apiKey`, then `KOSHA_API_KEY` | `WithAPIKey`, then `KOSHA_API_KEY` | `.api_key(...)`, then `KOSHA_API_KEY` |
-| Unknown option | `TypeError` | `KoshaConfigError` | compile error | compile error |
-| Close | `close()` / `with`; `aclose()` / `async with` | nothing to close | nothing to close | nothing to close |
-| Raw request | `kosha.request(method, path, body)` | `kosha.request(method, path, body)` | `client.Do(ctx, method, path, body, &out)` | `client.request(method, path, body, opts)` |
-| Who am I | `kosha.whoami()` | `kosha.whoami()` | `client.WhoAmI(ctx)` | `client.whoami(None)` |
-| Embedding models | `kosha.list_embedding_models()` | `kosha.listEmbeddingModels()` | `client.ListEmbeddingModels(ctx)` | `client.list_embedding_models(None)` |
-| Namespaces | `list_namespaces(details=True)` | `listNamespaces()` | `client.ListNamespaces(ctx)` | `client.list_namespaces(None)` |
+| | Python | TypeScript | Go | Rust | Java | Ruby | C# / .NET | PHP |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Create | `Kosha()` / `AsyncKosha()` | `new Kosha()` | `kosha.NewClient()` | `Kosha::from_env()` / `Kosha::builder()` | `Kosha.fromEnv()` / `Kosha.builder()` | `Kosha.new` / `Kosha::Client.new` | `KoshaClient.FromEnv()` / `new KoshaClient()` | `Kosha::fromEnv()` / `new Kosha()` |
+| Endpoint | `host` arg, then `KOSHA_HOST` | `baseUrl`, then `KOSHA_HOST` | `WithBaseURL`, then `KOSHA_HOST` | `.base_url(...)`, then `KOSHA_HOST` | `.baseUrl(...)`, then `KOSHA_HOST` | `base_url:`, then `KOSHA_HOST` | `BaseUrl`, then `KOSHA_HOST` | `baseUrl:`, then `KOSHA_HOST` |
+| API key | `api_key` arg, then `KOSHA_API_KEY` | `apiKey`, then `KOSHA_API_KEY` | `WithAPIKey`, then `KOSHA_API_KEY` | `.api_key(...)`, then `KOSHA_API_KEY` | `.apiKey(...)`, then `KOSHA_API_KEY` | `api_key:`, then `KOSHA_API_KEY` | `ApiKey`, then `KOSHA_API_KEY` | `apiKey:`, then `KOSHA_API_KEY` |
+| Unknown option | `TypeError` | `KoshaConfigError` | compile error | compile error | compile error | `ArgumentError` / `ConfigError` | compile error | `KoshaConfigException` / `Error` |
+| Close | `close()` / `with`; `aclose()` / `async with` | nothing to close | nothing to close | nothing to close | `close()` / try-with-resources | nothing to close | `Dispose()` / `using` | nothing to close |
+| Raw request | `kosha.request(method, path, body)` | `kosha.request(method, path, body)` | `client.Do(ctx, method, path, body, &out)` | `client.request(method, path, body, opts)` | `kosha.request(method, path, body)` | `kosha.request(method, path, body)` | `client.RequestAsync(method, path, body)` | `$kosha->request($method, $path, $body)` |
+| Who am I | `kosha.whoami()` | `kosha.whoami()` | `client.WhoAmI(ctx)` | `client.whoami(None)` | `kosha.whoami()` | `kosha.whoami` | `client.WhoAmIAsync()` | `$kosha->whoami()` |
+| Embedding models | `kosha.list_embedding_models()` | `kosha.listEmbeddingModels()` | `client.ListEmbeddingModels(ctx)` | `client.list_embedding_models(None)` | `kosha.listEmbeddingModels()` | `kosha.list_embedding_models` | `client.ListEmbeddingModelsAsync()` | `$kosha->listEmbeddingModels()` |
+| Namespaces | `list_namespaces(details=True)` | `listNamespaces()` | `client.ListNamespaces(ctx)` | `client.list_namespaces(None)` | `kosha.listNamespaces()` | `kosha.list_namespaces` | `client.ListNamespacesAsync()` | `$kosha->listNamespaces()` |
 
 An explicit argument always beats the environment. A missing key is a
 configuration error before any request (Python falls back to
@@ -222,14 +225,24 @@ for migration. It no longer fails silently:
 becomes the default in the next major release. New code should use
 `Kosha` / `Namespace`.
 
-## Compatibility matrix
+## Compatibility matrix & SemVer guarantees
 
-| SDK | Version | Install | Server |
-| --- | --- | --- | --- |
-| Python | 0.5.0 | `pip install kosha-client` | 0.2.0+ |
-| TypeScript | 0.2.0 | `npm install @decover/kosha` | 0.2.0+ |
-| Go | 0.2.0 | `go get github.com/decover-tech/kosha/clients/go@v0.2.0` | 0.2.0+ |
-| Rust (preview) | 0.1.0 | `cargo add kosha-client` | 0.2.0+ |
+| SDK | Status | Version | Install | Server |
+| --- | --- | --- | --- | --- |
+| Python | GA | 0.5.0 | `pip install kosha-client` | 0.2.0+ |
+| TypeScript | GA | 0.2.0 | `npm install @decover/kosha` | 0.2.0+ |
+| Go | GA | 0.2.0 | `go get github.com/decover-tech/kosha/clients/go@v0.2.0` | 0.2.0+ |
+| Rust | Preview | 0.1.0 | `cargo add kosha-client` | 0.2.0+ |
+| Java (JVM 17+) | Preview | 0.1.0 | `com.decoverai:kosha-client:0.1.0` | 0.2.0+ |
+| Ruby (3.1+) | Preview | 0.1.0 | `gem install kosha-client` | 0.2.0+ |
+| C# / .NET (8.0+) | Preview | 0.1.0 | `dotnet add package Decover.Kosha` | 0.2.0+ |
+| PHP (8.1+) | Preview | 0.1.0 | `composer require decover/kosha` | 0.2.0+ |
+
+### SemVer & stability policy
+
+- **GA SDKs (Python, TypeScript, Go):** follow Semantic Versioning — patch releases carry bug fixes only, minor releases are strictly additive across the documented contract above, and any breaking change requires a major release with at least 90 days' deprecation notice in the SDK's `CHANGELOG.md`.
+- **Forward compatibility:** every SDK ignores unknown response fields, unknown headers, and unknown server error codes so newer `/v1` servers never break older SDK clients (verified by `clients/conformance/cases/compat.json`).
+- **AI framework adapters:** TypeScript (`@decover/kosha/rag`, `@decover/kosha/ai`) and Python (`kosha_client.adapters.{langchain,llamaindex,tools}`) layer exclusively on top of the public `Namespace` contract above; see [`clients/examples/ai-adapters/`](examples/ai-adapters).
 
 Releases are tagged `clients/<sdk>/vX.Y.Z`; `release-clients.yml` checks the
 package version against the tag, publishes, and `sdk-onboarding.yml` then

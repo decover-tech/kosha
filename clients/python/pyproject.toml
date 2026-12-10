@@ -26,6 +26,10 @@ hosted = ["mcp>=1.20,<2", "google-re2>=1.1", "pyjwt[crypto]>=2.8", "boto3>=1.28"
 ingest = ["pypdf>=4", "python-docx>=1.1"]
 # Sandboxed ingest worker (`kosha-ingest-worker`, kosha_client.ingest_worker).
 ingest-worker = ["pypdf>=4", "python-docx>=1.1", "boto3>=1.28"]
+# AI framework integrations (kosha_client.adapters.*).
+langchain = ["langchain-core>=0.2"]
+llamaindex = ["llama-index-core>=0.11"]
+ai = ["langchain-core>=0.2", "llama-index-core>=0.11"]
 
 [project.scripts]
 kosha-mcp = "kosha_client.mcp_server:main"
