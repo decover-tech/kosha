@@ -194,9 +194,11 @@ use http_routes::{
 #[cfg(feature = "s3")]
 use hydration_budget::{HydrationBudget, RequestHydration};
 use kosha_cache::Cache;
+#[cfg(test)]
+use kosha_core::IndexRequest;
 #[cfg(feature = "s3")]
 use kosha_core::{segment_may_contain_terms, TermBloomMode};
-use kosha_core::{ControlStore, IndexRequest, IndexResponse, KoshaError, NamespaceId, SearchQuery};
+use kosha_core::{ControlStore, IndexResponse, KoshaError, NamespaceId, SearchQuery};
 use kosha_core::{LocalStorage, StorageBackend};
 use kosha_query::DocStoreHydrator;
 #[cfg(feature = "s3")]
@@ -14963,25 +14965,324 @@ fn lookup_existing_ids(
 
 // ─── POST /replace ──────────────────────────────────────────────────────────
 
-fn handle_replace(body: &[u8], state: &AppState) -> String {
-    let request: IndexRequest = match serde_json::from_slice(body) {
-        Ok(request) => request,
-        Err(error) => {
-            return api_error(
-                ErrorCode::InvalidArgument,
-                &format!("invalid JSON: {error}"),
-            )
+#[derive(Debug, serde::Deserialize)]
+struct WireReplaceField {
+    name: String,
+    #[serde(default)]
+    field_type: Option<kosha_core::FieldType>,
+    #[serde(default)]
+    value: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct WireReplaceDoc {
+    id: kosha_core::DocumentId,
+    #[serde(default)]
+    fields: Vec<WireReplaceField>,
+    #[serde(default)]
+    remove_fields: Vec<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct WireReplaceRequest {
+    namespace: NamespaceId,
+    documents: Vec<WireReplaceDoc>,
+    #[serde(default)]
+    condition: Option<kosha_core::WriteCondition>,
+    #[serde(default)]
+    disable_backpressure: bool,
+    /// When `true`, skip documents whose `id` does not currently exist rather
+    /// than creating a new document (#983).
+    #[serde(default)]
+    if_exists: bool,
+    /// Request-level field names to remove from every document in the batch (#983).
+    #[serde(default)]
+    remove_fields: Vec<String>,
+}
+
+struct ParsedReplaceRequest {
+    namespace: NamespaceId,
+    items: Vec<(kosha_core::Document, Vec<String>)>,
+    condition: Option<kosha_core::WriteCondition>,
+    disable_backpressure: bool,
+    if_exists: bool,
+    has_removals: bool,
+}
+
+fn parse_replace_request(body: &[u8]) -> Result<ParsedReplaceRequest, String> {
+    let raw: WireReplaceRequest = serde_json::from_slice(body).map_err(|error| {
+        api_error(
+            ErrorCode::InvalidArgument,
+            &format!("invalid JSON: {error}"),
+        )
+    })?;
+    if raw.if_exists && raw.condition.as_ref().is_some_and(|c| c.not_exists) {
+        return Err(api_error(
+            ErrorCode::InvalidArgument,
+            "if_exists cannot be combined with condition.not_exists",
+        ));
+    }
+    let mut items = Vec::with_capacity(raw.documents.len());
+    let mut has_removals = !raw.remove_fields.is_empty();
+    for doc in raw.documents {
+        let mut fields = Vec::with_capacity(doc.fields.len());
+        let mut removals = raw.remove_fields.clone();
+        removals.extend(doc.remove_fields);
+        for field in doc.fields {
+            match field.value {
+                None => {
+                    if field.name.is_empty() {
+                        return Err(api_error(
+                            ErrorCode::InvalidArgument,
+                            "field name cannot be empty",
+                        ));
+                    }
+                    removals.push(field.name);
+                }
+                Some(value) => {
+                    let Some(field_type) = field.field_type else {
+                        return Err(api_error(
+                            ErrorCode::InvalidArgument,
+                            &format!(
+                                "document '{}' field '{}' requires field_type when value is non-null",
+                                doc.id.0, field.name
+                            ),
+                        ));
+                    };
+                    fields.push(kosha_core::Field {
+                        name: field.name,
+                        field_type,
+                        value,
+                    });
+                }
+            }
         }
+        if !removals.is_empty() {
+            has_removals = true;
+        }
+        items.push((kosha_core::Document { id: doc.id, fields }, removals));
+    }
+    Ok(ParsedReplaceRequest {
+        namespace: raw.namespace,
+        items,
+        condition: raw.condition,
+        disable_backpressure: raw.disable_backpressure,
+        if_exists: raw.if_exists,
+        has_removals,
+    })
+}
+
+fn reconcile_replace_results(
+    base: &mut [kosha_core::WriteItemResult],
+    kept_indices: &[usize],
+    atomic_results: &[kosha_core::WriteItemResult],
+) {
+    for (&orig_idx, atomic) in kept_indices.iter().zip(atomic_results.iter()) {
+        if atomic.status != kosha_core::WriteDecision::Applied.as_str() {
+            if let Some(slot) = base.get_mut(orig_idx) {
+                slot.status = atomic.status.clone();
+            }
+        }
+    }
+}
+
+/// Execute `/replace` with `if_exists` and/or per-doc `remove_fields` on a
+/// single target (unsharded namespace or one shard) (#983).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_replace_in_target(
+    state: &AppState,
+    root: &NamespaceId,
+    target: &NamespaceId,
+    is_shard: bool,
+    mut items: Vec<(kosha_core::Document, Vec<String>)>,
+    if_exists: bool,
+    condition: Option<&kosha_core::WriteCondition>,
+    mode: WriteMode,
+) -> Result<(usize, Vec<kosha_core::WriteItemResult>), String> {
+    if let Some(response) = read_only_rejection(state, root) {
+        return Err(response);
+    }
+    let cond_mu = condition.map(|_| conditional_write_mutex(target));
+    let _cond_guard = cond_mu
+        .as_ref()
+        .map(|m| m.lock().unwrap_or_else(|p| p.into_inner()));
+
+    let mut cond_results: Option<Vec<kosha_core::WriteItemResult>> = None;
+    let mut kept_indices: Vec<usize> = (0..items.len()).collect();
+
+    if let Some(cond) = condition {
+        cond.validate()
+            .map_err(|e| api_error(ErrorCode::InvalidArgument, &e))?;
+        let mut docs_only: Vec<kosha_core::Document> =
+            items.iter().map(|(d, _)| d.clone()).collect();
+        let mut results = apply_condition_in(state, target, is_shard, cond, true, &mut docs_only)?;
+        let mut kept_items = Vec::with_capacity(docs_only.len());
+        let mut next_indices = Vec::with_capacity(docs_only.len());
+        for (idx, (res, item)) in results.iter_mut().zip(items).enumerate() {
+            if res.status == kosha_core::WriteDecision::Applied.as_str() {
+                kept_items.push(item);
+                next_indices.push(idx);
+            }
+        }
+        items = kept_items;
+        kept_indices = next_indices;
+        cond_results = Some(results);
+        if items.is_empty() {
+            return Ok((0, cond_results.unwrap_or_default()));
+        }
+    }
+
+    let mut docs_for_checks: Vec<kosha_core::Document> =
+        items.iter().map(|(d, _)| d.clone()).collect();
+    if let Some(shards) = state.indexer.shard_count(root) {
+        pin_sharded_vector_dims(state, root, shards, &docs_for_checks)?;
+    }
+    check_document_write(state, root, &docs_for_checks)?;
+    let logical_bytes = usage::documents_logical_bytes(&docs_for_checks);
+    embed_documents(state, root, &mut docs_for_checks)?;
+    check_embedded_dims(state, root, &docs_for_checks)?;
+    let vector_dimensions = state
+        .usage
+        .as_ref()
+        .map_or(0, |_| usage::documents_vector_dimensions(&docs_for_checks));
+    for ((doc, _), embedded) in items.iter_mut().zip(docs_for_checks) {
+        *doc = embedded;
+    }
+
+    let (written, atomic_results) = if let Some((tenant, limits)) = write_limits(state, root) {
+        if let Some(max) = limits.bytes_per_namespace {
+            state.tenant_limits.with_storage_admission(&tenant, || {
+                let docs_ref: Vec<kosha_core::Document> =
+                    items.iter().map(|(d, _)| d.clone()).collect();
+                check_namespace_storage(state, root, &tenant, max, &docs_ref, true)?;
+                replace_into_with_options(state, target, items, if_exists, mode)
+                    .map_err(|f| f.render(mode))
+            })?
+        } else {
+            replace_into_with_options(state, target, items, if_exists, mode)
+                .map_err(|f| f.render(mode))?
+        }
+    } else {
+        replace_into_with_options(state, target, items, if_exists, mode)
+            .map_err(|f| f.render(mode))?
     };
-    if let Err(response) = check_field_values(&request.documents) {
+
+    if written > 0 {
+        state.metrics.record_indexed(written as u64);
+        if let Some(meter) = state.usage.as_ref() {
+            meter.record_write(root, logical_bytes, written as u64, vector_dimensions);
+        }
+    }
+
+    let final_results = match cond_results {
+        Some(mut results) => {
+            reconcile_replace_results(&mut results, &kept_indices, &atomic_results);
+            results
+        }
+        None => atomic_results,
+    };
+    Ok((written, final_results))
+}
+
+fn replace_with_options_sharded(
+    state: &AppState,
+    root: &NamespaceId,
+    shards: u32,
+    items: Vec<(kosha_core::Document, Vec<String>)>,
+    if_exists: bool,
+    condition: Option<&kosha_core::WriteCondition>,
+    mode: WriteMode,
+) -> Result<(usize, Vec<kosha_core::WriteItemResult>), WriteError> {
+    if let Some(cond) = condition {
+        cond.validate()
+            .map_err(|e| api_error(ErrorCode::InvalidArgument, &e))?;
+    }
+    if let Some(response) = read_only_rejection(state, root) {
+        return Err(response.into());
+    }
+    let total_docs = items.len();
+    type ShardReplaceItem = (usize, kosha_core::Document, Vec<String>);
+    let mut grouped: std::collections::BTreeMap<u32, Vec<ShardReplaceItem>> = Default::default();
+    for (idx, (doc, removals)) in items.into_iter().enumerate() {
+        let shard = kosha_core::sharding::shard_for_document(&doc.id.0, shards);
+        grouped.entry(shard).or_default().push((idx, doc, removals));
+    }
+    let groups: Vec<(NamespaceId, Vec<ShardReplaceItem>)> = grouped
+        .into_iter()
+        .map(|(s, docs)| (kosha_core::sharding::shard_namespace(root, s), docs))
+        .collect();
+    if let Some(response) = sharded_write_backpressure(state, groups.iter().map(|(s, _)| s), mode) {
+        return Err(response.into());
+    }
+    let shard_names: Vec<NamespaceId> = groups.iter().map(|(s, _)| s.clone()).collect();
+    let per_shard = fan_out_shards(groups, |(shard_ns, shard_items)| {
+        let indices: Vec<usize> = shard_items.iter().map(|(i, _, _)| *i).collect();
+        let docs: Vec<kosha_core::Document> =
+            shard_items.iter().map(|(_, d, _)| d.clone()).collect();
+        let removals: Vec<Vec<String>> = shard_items.iter().map(|(_, _, r)| r.clone()).collect();
+        if let shard_forward::ForwardOutcome::Forwarded(res) =
+            shard_forward::try_forward_replace_with_options(
+                state, root, &shard_ns, &docs, &removals, if_exists, mode, condition,
+            )
+        {
+            let (count, item_results) =
+                res.map_err(|response| forwarded_refusal(root, response, mode.replay_safe))?;
+            let paired: Vec<(usize, kosha_core::WriteItemResult)> =
+                indices.into_iter().zip(item_results).collect();
+            return Ok::<(usize, Vec<(usize, kosha_core::WriteItemResult)>), String>((
+                count, paired,
+            ));
+        }
+        let paired_items: Vec<(kosha_core::Document, Vec<String>)> =
+            docs.into_iter().zip(removals).collect();
+        let (count, item_results) = apply_replace_in_target(
+            state,
+            root,
+            &shard_ns,
+            true,
+            paired_items,
+            if_exists,
+            condition,
+            mode,
+        )?;
+        let paired: Vec<(usize, kosha_core::WriteItemResult)> =
+            indices.into_iter().zip(item_results).collect();
+        Ok::<(usize, Vec<(usize, kosha_core::WriteItemResult)>), String>((count, paired))
+    });
+    let results = shard_names
+        .into_iter()
+        .zip(per_shard)
+        .map(|(shard, result)| {
+            let result = result.map(|(count, items)| ShardWrite { count, items });
+            (shard, result.map_err(WriteFailure::from))
+        })
+        .collect();
+    let mut total_written = 0usize;
+    let mut paired = Vec::with_capacity(total_docs);
+    for written in collect_shard_writes(shards, mode, results)? {
+        total_written += written.count;
+        paired.extend(written.items);
+    }
+    paired.sort_by_key(|(idx, _)| *idx);
+    let ordered = paired.into_iter().map(|(_, item)| item).collect();
+    Ok((total_written, ordered))
+}
+
+fn handle_replace(body: &[u8], state: &AppState) -> String {
+    let parsed = match parse_replace_request(body) {
+        Ok(parsed) => parsed,
+        Err(response) => return response,
+    };
+    let mut documents: Vec<kosha_core::Document> =
+        parsed.items.iter().map(|(d, _)| d.clone()).collect();
+    if let Err(response) = check_field_values(&documents) {
         return response;
     }
-    let namespace = request.namespace;
-    let mut documents = request.documents;
     if let Err(e) = normalize_base64_vectors(&mut documents) {
         return api_error(ErrorCode::InvalidArgument, &e);
     }
-    let mut mode = write_mode(request.disable_backpressure, request.condition.as_ref());
+    let namespace = parsed.namespace;
+    let mut mode = write_mode(parsed.disable_backpressure, parsed.condition.as_ref());
     // The root's delete gate (`delete_gate`), held across the routing (the
     // shard count is read below), the vector-dims pin, any condition check
     // and the fan-out: a write routed before a DELETE cannot land after it.
@@ -14991,8 +15292,52 @@ fn handle_replace(body: &[u8], state: &AppState) -> String {
         Err(response) => return response,
     };
     mode.entered = Some(_gate.token());
+
+    if parsed.if_exists || parsed.has_removals {
+        let items: Vec<(kosha_core::Document, Vec<String>)> = documents
+            .into_iter()
+            .zip(parsed.items.into_iter().map(|(_, r)| r))
+            .collect();
+        let report_results = parsed.condition.is_some() || parsed.if_exists;
+        if let Some(shards) = state.indexer.shard_count(&namespace) {
+            return match replace_with_options_sharded(
+                state,
+                &namespace,
+                shards,
+                items,
+                parsed.if_exists,
+                parsed.condition.as_ref(),
+                mode,
+            ) {
+                Ok((count, results)) => json_ok(&IndexResponse {
+                    indexed_count: count,
+                    namespace,
+                    results: report_results.then_some(results),
+                }),
+                Err(error) => error.into_response(),
+            };
+        }
+        return match apply_replace_in_target(
+            state,
+            &namespace,
+            &namespace,
+            false,
+            items,
+            parsed.if_exists,
+            parsed.condition.as_ref(),
+            mode,
+        ) {
+            Ok((count, results)) => json_ok(&IndexResponse {
+                indexed_count: count,
+                namespace,
+                results: report_results.then_some(results),
+            }),
+            Err(response) => response,
+        };
+    }
+
     if let (Some(ref condition), Some(shards)) =
-        (&request.condition, state.indexer.shard_count(&namespace))
+        (&parsed.condition, state.indexer.shard_count(&namespace))
     {
         return match write_conditional_sharded(
             state, &namespace, shards, condition, documents, true, mode,
@@ -15005,14 +15350,14 @@ fn handle_replace(body: &[u8], state: &AppState) -> String {
             Err(error) => error.into_response(),
         };
     }
-    let conditional_mu = request
+    let conditional_mu = parsed
         .condition
         .as_ref()
         .map(|_| conditional_write_mutex(&namespace));
     let _conditional = conditional_mu
         .as_ref()
         .map(|m| m.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
-    let results = match request.condition {
+    let results = match parsed.condition {
         Some(ref condition) => {
             match apply_condition(state, &namespace, condition, true, &mut documents) {
                 Ok(results) => Some(results),
@@ -15059,6 +15404,55 @@ fn handle_replace(body: &[u8], state: &AppState) -> String {
         }),
         Err(error) => error.into_response(),
     }
+}
+
+/// `POST /replace` with atomic `if_exists` and/or per-doc `remove_fields` for
+/// one (unsharded or shard) namespace (#983).
+fn replace_into_with_options(
+    state: &AppState,
+    namespace: &NamespaceId,
+    items: Vec<(kosha_core::Document, Vec<String>)>,
+    if_exists: bool,
+    mode: WriteMode,
+) -> Result<(usize, Vec<kosha_core::WriteItemResult>), WriteFailure> {
+    let namespace = namespace.clone();
+    let _gate = state.ensure_writable_within(&namespace, mode.entered)?;
+    if let Some(response) = state
+        .unindexed_backpressure(&namespace)
+        .filter(|_| !mode.skip_backpressure)
+    {
+        return Err(response.into());
+    }
+
+    hydrate_replacement_segments(state, &namespace)?;
+
+    let (count, results) = {
+        let indexer = &state.indexer;
+        match indexer.replace_documents_with_options(namespace.clone(), items, if_exists) {
+            Ok(outcome) => outcome,
+            Err(KoshaError::InvalidQuery(message)) => {
+                return Err(api_error(ErrorCode::InvalidArgument, &message).into())
+            }
+            Err(error) => {
+                return Err(write_failure(
+                    state,
+                    &namespace,
+                    "replacement error",
+                    &error,
+                    WriteStage::Append,
+                ))
+            }
+        }
+    };
+    if count == 0 {
+        return Ok((0, results));
+    }
+    state.ensure_namespace_registered(&namespace);
+    if let Err(e) = state.publish_namespace(&namespace) {
+        return Err(write_publication_failure("publication failed", &e));
+    }
+
+    Ok((count, results))
 }
 
 /// `POST /replace` for one (unsharded or shard) namespace. `Err` carries a
@@ -40315,6 +40709,101 @@ mod internal_tls_tests {
             "ingest should rebase on demand when requested version is ahead"
         );
         assert_eq!(tail.manifest_version, v1 + 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_replace_if_exists_and_null_field_removal() {
+        let dir =
+            std::env::temp_dir().join(format!("kosha-http-replace-983-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = AppState::new(dir.clone());
+        let ns = "dev/replace-983";
+
+        // Index one document.
+        let idx_body = serde_json::json!({
+            "namespace": ns,
+            "documents": [{
+                "id": "doc-1",
+                "fields": [
+                    {"name": "tag", "field_type": "Keyword", "value": "secret"},
+                    {"name": "title", "field_type": "Text", "value": "hello world"}
+                ]
+            }]
+        });
+        let r = handle_index(&serde_json::to_vec(&idx_body).unwrap(), &state);
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+
+        // Replace with if_exists=true: doc-1 updated + `tag` removed via value:null; ghost skipped.
+        let rep_body = serde_json::json!({
+            "namespace": ns,
+            "if_exists": true,
+            "documents": [
+                {
+                    "id": "doc-1",
+                    "fields": [
+                        {"name": "tag", "value": null},
+                        {"name": "state", "field_type": "Keyword", "value": "clean"}
+                    ]
+                },
+                {
+                    "id": "ghost-1",
+                    "fields": [
+                        {"name": "state", "field_type": "Keyword", "value": "phantom"}
+                    ]
+                }
+            ]
+        });
+        let r = handle_replace(&serde_json::to_vec(&rep_body).unwrap(), &state);
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        let body: serde_json::Value =
+            serde_json::from_str(r.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["indexed_count"], 1);
+        assert_eq!(body["results"][0]["id"], "doc-1");
+        assert_eq!(body["results"][0]["status"], "applied");
+        assert_eq!(body["results"][1]["id"], "ghost-1");
+        assert_eq!(body["results"][1]["status"], "skipped");
+
+        // Confirm ghost-1 was NOT created.
+        let ex_body = serde_json::json!({"namespace": ns, "ids": ["doc-1", "ghost-1"]});
+        let r = handle_exists(&serde_json::to_vec(&ex_body).unwrap(), &state);
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        let ex: serde_json::Value =
+            serde_json::from_str(r.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(ex["existing"], serde_json::json!(["doc-1"]));
+
+        // Confirm `tag` no longer matches filter search, while `state=clean` matches doc-1.
+        let q_removed = serde_json::json!({
+            "namespace": ns,
+            "query_text": "",
+            "filter": {"term": {"tag": "secret"}}
+        });
+        let r = handle_search_post(&serde_json::to_vec(&q_removed).unwrap(), &state);
+        let j: serde_json::Value =
+            serde_json::from_str(r.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(j["results"].as_array().unwrap().len(), 0);
+
+        let q_state = serde_json::json!({
+            "namespace": ns,
+            "query_text": "",
+            "filter": {"term": {"state": "clean"}}
+        });
+        let r = handle_search_post(&serde_json::to_vec(&q_state).unwrap(), &state);
+        let j: serde_json::Value =
+            serde_json::from_str(r.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(j["results"].as_array().unwrap().len(), 1);
+        assert_eq!(j["results"][0]["doc_id"], "doc-1");
+
+        // Contradictory if_exists + condition.not_exists -> 400.
+        let bad = serde_json::json!({
+            "namespace": ns,
+            "if_exists": true,
+            "condition": {"not_exists": true},
+            "documents": [{"id": "doc-1", "fields": []}]
+        });
+        let r = handle_replace(&serde_json::to_vec(&bad).unwrap(), &state);
+        assert!(r.starts_with("HTTP/1.1 400"), "{r}");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

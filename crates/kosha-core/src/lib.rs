@@ -7827,6 +7827,19 @@ pub fn merge_document_fields(mut base: Vec<Field>, patch: Vec<Field>) -> Vec<Fie
     base
 }
 
+/// Remove every field listed in `remove_fields` from `base`, then merge `patch`
+/// into the remaining fields (#983).
+pub fn merge_document_fields_with_removals(
+    mut base: Vec<Field>,
+    patch: Vec<Field>,
+    remove_fields: &[String],
+) -> Vec<Field> {
+    if !remove_fields.is_empty() {
+        base.retain(|candidate| !remove_fields.iter().any(|r| r == &candidate.name));
+    }
+    merge_document_fields(base, patch)
+}
+
 fn parse_vector_f32(raw: &str) -> Option<Vec<f32>> {
     serde_json::from_str::<Vec<f32>>(raw).ok()
 }

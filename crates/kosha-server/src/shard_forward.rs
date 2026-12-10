@@ -97,6 +97,10 @@ pub(crate) enum InternalShardRequest {
         replay_safe: bool,
         #[serde(default)]
         condition: Option<WriteCondition>,
+        #[serde(default)]
+        if_exists: bool,
+        #[serde(default)]
+        remove_fields: Vec<Vec<String>>,
     },
     Exists {
         shard: NamespaceId,
@@ -396,6 +400,8 @@ pub(crate) fn try_forward_write(
         skip_backpressure: mode.skip_backpressure,
         replay_safe: mode.replay_safe,
         condition: None,
+        if_exists: false,
+        remove_fields: Vec::new(),
     };
     match forward_request(state, &req) {
         ForwardOutcome::Local => ForwardOutcome::Local,
@@ -434,6 +440,50 @@ pub(crate) fn try_forward_conditional_write(
         skip_backpressure: mode.skip_backpressure,
         replay_safe: mode.replay_safe,
         condition: Some(condition.clone()),
+        if_exists: false,
+        remove_fields: Vec::new(),
+    };
+    match forward_request(state, &req) {
+        ForwardOutcome::Local => ForwardOutcome::Local,
+        ForwardOutcome::Forwarded(Ok(InternalShardResponse::Write { written, results })) => {
+            ForwardOutcome::Forwarded(Ok((written, results.unwrap_or_default())))
+        }
+        ForwardOutcome::Forwarded(Ok(_)) => ForwardOutcome::Forwarded(Err(api_error(
+            ErrorCode::Internal,
+            "unexpected internal shard-write response variant",
+        ))),
+        ForwardOutcome::Forwarded(Err(err)) => ForwardOutcome::Forwarded(Err(err)),
+    }
+}
+
+/// Forward a `/replace` slice carrying `if_exists` and/or per-doc `remove_fields` (#983).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_forward_replace_with_options(
+    state: &AppState,
+    root: &NamespaceId,
+    shard: &NamespaceId,
+    documents: &[Document],
+    remove_fields: &[Vec<String>],
+    if_exists: bool,
+    mode: WriteMode,
+    condition: Option<&WriteCondition>,
+) -> ForwardOutcome<(usize, Vec<WriteItemResult>)> {
+    if !state.shard_forward.enabled || !placement::is_managed_shard(shard) {
+        return ForwardOutcome::Local;
+    }
+    if resolve_peer_address(state, shard).is_none() {
+        return ForwardOutcome::Local;
+    }
+    let req = InternalShardRequest::Write {
+        root: root.clone(),
+        shard: shard.clone(),
+        documents: documents.to_vec(),
+        replace: true,
+        skip_backpressure: mode.skip_backpressure,
+        replay_safe: mode.replay_safe,
+        condition: condition.cloned(),
+        if_exists,
+        remove_fields: remove_fields.to_vec(),
     };
     match forward_request(state, &req) {
         ForwardOutcome::Local => ForwardOutcome::Local,
@@ -713,6 +763,8 @@ pub(crate) fn handle_internal_shard_write(
             skip_backpressure,
             replay_safe,
             condition,
+            if_exists,
+            remove_fields,
         } => {
             if let Some(response) = read_only_rejection(state, &root) {
                 return response;
@@ -731,68 +783,99 @@ pub(crate) fn handle_internal_shard_write(
                 append_only: false,
                 entered: Some(_gate.token()),
             };
-            let run_local_write = |docs: Vec<Document>| -> Result<usize, WriteFailure> {
-                if replace {
-                    replace_into(state, &shard, docs, mode)
-                } else {
-                    index_into_with(state, &shard, docs, mode)
+            let has_replace_opts =
+                replace && (if_exists || remove_fields.iter().any(|r| !r.is_empty()));
+            if has_replace_opts {
+                let mut removals = remove_fields;
+                removals.resize(documents.len(), Vec::new());
+                let paired: Vec<(Document, Vec<String>)> =
+                    documents.into_iter().zip(removals).collect();
+                match crate::apply_replace_in_target(
+                    state,
+                    &root,
+                    &shard,
+                    true,
+                    paired,
+                    if_exists,
+                    condition.as_ref(),
+                    mode,
+                ) {
+                    Ok((written, results)) => json_ok(&InternalShardResponse::Write {
+                        written,
+                        results: Some(results),
+                    }),
+                    Err(resp) => resp,
                 }
-            };
-            if let Some(cond) = condition {
-                if let Err(e) = cond.validate() {
-                    return api_error(ErrorCode::InvalidArgument, &e);
-                }
-                let lock = conditional_write_mutex(&shard);
-                let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-                let results =
-                    match apply_condition_in(state, &shard, true, &cond, replace, &mut documents) {
+            } else {
+                let run_local_write = |docs: Vec<Document>| -> Result<usize, WriteFailure> {
+                    if replace {
+                        replace_into(state, &shard, docs, mode)
+                    } else {
+                        index_into_with(state, &shard, docs, mode)
+                    }
+                };
+                if let Some(cond) = condition {
+                    if let Err(e) = cond.validate() {
+                        return api_error(ErrorCode::InvalidArgument, &e);
+                    }
+                    let lock = conditional_write_mutex(&shard);
+                    let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+                    let results = match apply_condition_in(
+                        state,
+                        &shard,
+                        true,
+                        &cond,
+                        replace,
+                        &mut documents,
+                    ) {
                         Ok(r) => r,
                         Err(resp) => return resp,
                     };
-                let written = if documents.is_empty() {
-                    0
-                } else {
-                    if let Err(resp) = check_document_write(state, &root, &documents) {
-                        return resp;
-                    }
-                    let logical_bytes = usage::documents_logical_bytes(&documents);
-                    if let Err(resp) = embed_documents(state, &root, &mut documents) {
-                        return resp;
-                    }
-                    if let Err(resp) = check_embedded_dims(state, &root, &documents) {
-                        return resp;
-                    }
-                    let vector_dimensions = state
-                        .usage
-                        .as_ref()
-                        .map_or(0, |_| usage::documents_vector_dimensions(&documents));
-                    match run_local_write(documents) {
-                        Ok(n) => {
-                            state.metrics.record_indexed(n as u64);
-                            if let Some(meter) = state.usage.as_ref() {
-                                meter.record_write(
-                                    &root,
-                                    logical_bytes,
-                                    n as u64,
-                                    vector_dimensions,
-                                );
-                            }
-                            n
+                    let written = if documents.is_empty() {
+                        0
+                    } else {
+                        if let Err(resp) = check_document_write(state, &root, &documents) {
+                            return resp;
                         }
-                        Err(f) => return f.render(mode),
-                    }
-                };
-                json_ok(&InternalShardResponse::Write {
-                    written,
-                    results: Some(results),
-                })
-            } else {
-                match run_local_write(documents) {
-                    Ok(written) => json_ok(&InternalShardResponse::Write {
+                        let logical_bytes = usage::documents_logical_bytes(&documents);
+                        if let Err(resp) = embed_documents(state, &root, &mut documents) {
+                            return resp;
+                        }
+                        if let Err(resp) = check_embedded_dims(state, &root, &documents) {
+                            return resp;
+                        }
+                        let vector_dimensions = state
+                            .usage
+                            .as_ref()
+                            .map_or(0, |_| usage::documents_vector_dimensions(&documents));
+                        match run_local_write(documents) {
+                            Ok(n) => {
+                                state.metrics.record_indexed(n as u64);
+                                if let Some(meter) = state.usage.as_ref() {
+                                    meter.record_write(
+                                        &root,
+                                        logical_bytes,
+                                        n as u64,
+                                        vector_dimensions,
+                                    );
+                                }
+                                n
+                            }
+                            Err(f) => return f.render(mode),
+                        }
+                    };
+                    json_ok(&InternalShardResponse::Write {
                         written,
-                        results: None,
-                    }),
-                    Err(f) => f.render(mode),
+                        results: Some(results),
+                    })
+                } else {
+                    match run_local_write(documents) {
+                        Ok(written) => json_ok(&InternalShardResponse::Write {
+                            written,
+                            results: None,
+                        }),
+                        Err(f) => f.render(mode),
+                    }
                 }
             }
         }
@@ -912,6 +995,8 @@ mod tests {
             skip_backpressure: false,
             replay_safe,
             condition: None,
+            if_exists: false,
+            remove_fields: Vec::new(),
         };
         let exists = InternalShardRequest::Exists {
             shard: NamespaceId("acme/ns/_shard-0000".into()),
