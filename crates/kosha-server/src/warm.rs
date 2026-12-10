@@ -763,6 +763,9 @@ fn interval(raw: Option<u64>, default_ms: u64, unit_ms: u64) -> Option<Duration>
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Source {
+    /// Pinned namespace (#808): always included ahead of explicit/usage items
+    /// and exempt from the warm byte budget.
+    Pinned,
     /// Named in `KOSHA_WARMUP_NAMESPACES`: always included, ahead of
     /// usage-derived namespaces.
     Explicit,
@@ -847,11 +850,13 @@ pub fn plan(candidates: &[Candidate], budget: Option<u64>) -> WarmPlan {
                     continue;
                 }
                 let rate = rates.as_ref().map_or(0.0, |r| r.rate(seg, class));
+                let source_tier = match c.source {
+                    Source::Pinned => 0,
+                    Source::Explicit => 1,
+                    Source::Usage => 2,
+                };
                 keyed.push(Keyed {
-                    tier: (
-                        u8::from(class != FileClass::Scoring),
-                        u8::from(c.source != Source::Explicit),
-                    ),
+                    tier: (u8::from(class != FileClass::Scoring), source_tier),
                     rate,
                     position: (ci, class.index(), si),
                     item: PlanItem {
@@ -876,6 +881,11 @@ pub fn plan(candidates: &[Candidate], budget: Option<u64>) -> WarmPlan {
     let mut used = 0u64;
     let mut over = false;
     for Keyed { item, .. } in keyed {
+        // Pinned namespaces (#808) are exempt from the warm byte budget.
+        if item.source == Source::Pinned {
+            out.warm.push(item);
+            continue;
+        }
         if !over {
             match budget {
                 Some(b) if used.saturating_add(item.bytes) > b => over = true,
@@ -1000,6 +1010,7 @@ impl WarmReport {
                 self.trigger,
                 n.namespace,
                 match n.source {
+                    Some(Source::Pinned) => "pinned",
                     Some(Source::Explicit) => "explicit",
                     Some(Source::Usage) => "usage",
                     None => "-",

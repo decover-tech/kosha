@@ -10,7 +10,8 @@
       "docs_per_namespace": 10000000,
       "bytes_per_namespace": 10737418240,
       "vector_dims": 4096,
-      "max_body_bytes": 33554432
+      "max_body_bytes": 33554432,
+      "max_pinned_replicas": 4
     }
   },
   "tenants": {}

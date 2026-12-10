@@ -115,6 +115,17 @@ pub(crate) fn forwarded_client(headers: &HashMap<String, String>) -> Option<IpAd
     client_ip(headers, trusted_proxies())
 }
 
+/// Whether the direct TCP peer of this request is inside `KOSHA_TRUSTED_PROXIES`.
+pub(crate) fn peer_is_trusted(headers: &HashMap<String, String>) -> bool {
+    let raw = headers
+        .get(crate::http::PROXY_PEER_IP_HEADER)
+        .or_else(|| headers.get(PEER_IP_HEADER));
+    let Some(peer) = raw.and_then(|v| v.trim().parse::<IpAddr>().ok()) else {
+        return false;
+    };
+    trusted_proxies().iter().any(|c| c.contains(peer))
+}
+
 pub(crate) fn client_ip(headers: &HashMap<String, String>, trusted: &[Cidr]) -> Option<IpAddr> {
     let peer: IpAddr = headers.get(PEER_IP_HEADER)?.trim().parse().ok()?;
     let is_trusted = |ip: IpAddr| trusted.iter().any(|c| c.contains(ip));

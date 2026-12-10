@@ -905,12 +905,25 @@ pub(crate) fn run_snapshot_tick(state: &AppState, now_ms: u64) -> usize {
                 Some(bytes) => {
                     let mut meters = BTreeMap::from([(meter::STORED_BYTES.to_string(), bytes)]);
                     // Pinned namespaces (G31, #808) also bill their bytes
-                    // once per reserved replica.
-                    if let Some(pinning) = state
-                        .indexer
-                        .manifest_shared(&NamespaceId(root.clone()))
-                        .and_then(|m| m.schema.as_ref().and_then(|s| s.pinning))
-                    {
+                    // once per reserved replica. Prefer the committed manifest
+                    // (consistent with `namespace_stored_bytes`), falling back
+                    // to the local indexer cache.
+                    let root_id = NamespaceId(root.clone());
+                    let pinning = state
+                        .controller
+                        .lock()
+                        .unwrap()
+                        .try_manifest_cloned(&root_id)
+                        .ok()
+                        .flatten()
+                        .and_then(|m| m.schema.and_then(|s| s.pinning))
+                        .or_else(|| {
+                            state
+                                .indexer
+                                .manifest_shared(&root_id)
+                                .and_then(|m| m.schema.as_ref().and_then(|s| s.pinning))
+                        });
+                    if let Some(pinning) = pinning {
                         meters.insert(
                             meter::PINNED_BYTES.to_string(),
                             bytes.saturating_mul(u64::from(pinning.replicas)),

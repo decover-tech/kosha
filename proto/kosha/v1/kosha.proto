@@ -17,7 +17,7 @@ option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_swagger) = {
     // The contract revision (ADR-350 §a): 1.MINOR.PATCH now that v1 is GA
     // (0.9.x and 0.10.x were pre-GA). Independent of the crate version; kept
     // equal to `api_error::API_VERSION` by a test.
-    version: "1.14.0"
+    version: "1.15.0"
     description:
       "The public Kosha HTTP/JSON API. The OpenAPI document is the wire contract; "
       "proto3 canonical JSON is not (see docs/api/versioning.md). Every request carries "
@@ -2060,7 +2060,97 @@ service KoshaService {
       }
       extensions: {
         key: "x-kosha-error-codes"
-        value: {list_value: {values: [{string_value: "internal"}, {string_value: "invalid_argument"}, {string_value: "method_not_allowed"}, {string_value: "namespace_not_found"}, {string_value: "overloaded"}, {string_value: "payload_too_large"}, {string_value: "permission_denied"}, {string_value: "request_timeout"}, {string_value: "tenant_concurrency_exceeded"}, {string_value: "tenant_qps_exceeded"}, {string_value: "tenant_queue_full"}, {string_value: "unauthenticated"}, {string_value: "unavailable"}]}}
+        value: {list_value: {values: [{string_value: "conflict"}, {string_value: "internal"}, {string_value: "invalid_argument"}, {string_value: "method_not_allowed"}, {string_value: "namespace_not_found"}, {string_value: "overloaded"}, {string_value: "payload_too_large"}, {string_value: "permission_denied"}, {string_value: "request_timeout"}, {string_value: "tenant_concurrency_exceeded"}, {string_value: "tenant_qps_exceeded"}, {string_value: "tenant_queue_full"}, {string_value: "unauthenticated"}, {string_value: "unavailable"}]}}
+      }
+      extensions: {
+        key: "x-stability-level"
+        value: {string_value: "stable"}
+      }
+    };
+  }
+
+  // Pin or unpin the namespace to `replicas` dedicated warm query replicas
+  // (G31, #808). `replicas: 0` or `"pinning": null` unpins. Rejects pod disk
+  // over-commit with 409 `conflict`. Requires an admin key.
+  rpc PatchNamespaceMetadata(PatchNamespaceMetadataRequest) returns (PatchNamespaceMetadataResponse) {
+    option (google.api.http) = {
+      patch: "/v1/namespaces/{namespace}/metadata"
+      body: "*"
+    };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      responses: {
+        key: "429"
+        value: {
+          description: "overloaded and tenant rate limits; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "503"
+        value: {
+          description: "unavailable; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "408"
+        value: {
+          description: "request_timeout: the request body did not arrive in time; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "409"
+        value: {
+          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying; sent with write_conflict only."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "502"
+        value: {
+          description: "upstream_error: a provider the server called (embedding) failed; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      extensions: {
+        key: "x-kosha-error-codes"
+        value: {list_value: {values: [{string_value: "conflict"}, {string_value: "internal"}, {string_value: "invalid_argument"}, {string_value: "method_not_allowed"}, {string_value: "namespace_not_found"}, {string_value: "overloaded"}, {string_value: "payload_too_large"}, {string_value: "permission_denied"}, {string_value: "request_timeout"}, {string_value: "tenant_concurrency_exceeded"}, {string_value: "tenant_qps_exceeded"}, {string_value: "tenant_queue_full"}, {string_value: "unauthenticated"}, {string_value: "unavailable"}]}}
       }
       extensions: {
         key: "x-stability-level"
@@ -4422,12 +4512,35 @@ message GetNamespaceSchemaResponse {
   NamespaceSchema schema = 2;
 }
 
+message PinnedReplicaStatus {
+  // Pinned query pod identifier.
+  string member_id = 1;
+  // True once every live segment of the namespace is fully local on this pod.
+  bool ready = 2;
+  // Manifest version currently local on this pod.
+  uint64 manifest_version = 3;
+  // Observed queries per second handled by this replica.
+  double qps = 4;
+}
+
 message NamespacePinning {
   // Dedicated query replicas, 1 to 16. 0 unpins.
   uint32 replicas = 1;
   // "pinned" when this deployment runs a pinned query pool
-  // (`KOSHA_PINNED_POOL_URL`), "unconfigured" otherwise. Output only.
+  // (`KOSHA_PINNED_POOL_URL` or live pinned members), "unconfigured" otherwise.
+  // Output only.
   string pool = 2;
+  // Overall pinning readiness: "ready", "warming", "degraded", or
+  // "unconfigured". Output only.
+  string status = 3;
+  // Number of assigned pinned replicas currently ready at the latest manifest.
+  // Output only.
+  uint32 ready_replicas = 4;
+  // Observed average queries per second per reserved replica. Output only.
+  double utilization = 5;
+  // Per-replica readiness and QPS state for each assigned pinned pod.
+  // Output only.
+  repeated PinnedReplicaStatus replica_states = 6;
 }
 
 message GetNamespaceMetadataRequest {
@@ -4440,6 +4553,12 @@ message PutNamespaceMetadataRequest {
   NamespacePinning pinning = 2;
 }
 
+message PatchNamespaceMetadataRequest {
+  string namespace = 1;
+  // Absent or null unpins.
+  NamespacePinning pinning = 2;
+}
+
 message GetNamespaceMetadataResponse {
   string namespace = 1;
   // Null when the namespace is not pinned.
@@ -4447,6 +4566,12 @@ message GetNamespaceMetadataResponse {
 }
 
 message PutNamespaceMetadataResponse {
+  string namespace = 1;
+  // Null when the namespace is not pinned.
+  NamespacePinning pinning = 2;
+}
+
+message PatchNamespaceMetadataResponse {
   string namespace = 1;
   // Null when the namespace is not pinned.
   NamespacePinning pinning = 2;

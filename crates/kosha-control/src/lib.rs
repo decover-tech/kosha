@@ -86,6 +86,12 @@ pub struct Controller {
     /// Live ingest members (sharding v2 P2-1), the in-memory twin of
     /// `kosha.ingest_members`.
     ingest_members: HashMap<String, (kosha_core::IngestMember, Instant)>,
+    /// Live pinned query pool members (#808), the in-memory twin of
+    /// `kosha.pinned_members`.
+    pinned_members: HashMap<String, (kosha_core::PinnedMember, Instant)>,
+    /// Per-replica readiness state of pinned namespaces (#808), the in-memory
+    /// twin of `kosha.pinned_replica_state`: `(namespace, member_id) -> state`.
+    pinned_replica_states: BTreeMap<(String, String), kosha_core::PinnedReplicaState>,
     /// Deletion records (#347), the in-memory twin of
     /// `kosha.deletion_records`.
     deletions: deletion::DeletionLog,
@@ -120,6 +126,8 @@ impl Controller {
             retired: HashMap::new(),
             writer_leases: HashMap::new(),
             ingest_members: HashMap::new(),
+            pinned_members: HashMap::new(),
+            pinned_replica_states: BTreeMap::new(),
             deletions: deletion::DeletionLog::default(),
             exports: export::ExportLog::default(),
             aliases: HashMap::new(),
@@ -545,6 +553,60 @@ impl Controller {
         self.ingest_members.remove(member_id);
     }
 
+    /// See [`ControlStore::heartbeat_pinned_member`].
+    pub fn heartbeat_pinned_member(&mut self, member: &kosha_core::PinnedMember, ttl: Duration) {
+        self.pinned_members.insert(
+            member.member_id.clone(),
+            (member.clone(), Instant::now() + ttl),
+        );
+    }
+
+    /// See [`ControlStore::list_live_pinned_members`].
+    pub fn list_live_pinned_members(&self) -> Vec<kosha_core::PinnedMember> {
+        let now = Instant::now();
+        let mut live: Vec<kosha_core::PinnedMember> = self
+            .pinned_members
+            .values()
+            .filter(|(_, exp)| *exp > now)
+            .map(|(m, _)| m.clone())
+            .collect();
+        live.sort_by(|a, b| a.member_id.cmp(&b.member_id));
+        live
+    }
+
+    /// See [`ControlStore::remove_pinned_member`].
+    pub fn remove_pinned_member(&mut self, member_id: &str) {
+        self.pinned_members.remove(member_id);
+        self.pinned_replica_states
+            .retain(|(_, m), _| m != member_id);
+    }
+
+    /// See [`ControlStore::upsert_pinned_replica_state`].
+    pub fn upsert_pinned_replica_state(&mut self, state: &kosha_core::PinnedReplicaState) {
+        self.pinned_replica_states.insert(
+            (state.namespace.clone(), state.member_id.clone()),
+            state.clone(),
+        );
+    }
+
+    /// See [`ControlStore::remove_pinned_replica_state`].
+    pub fn remove_pinned_replica_state(&mut self, namespace: &str, member_id: &str) {
+        self.pinned_replica_states
+            .remove(&(namespace.to_string(), member_id.to_string()));
+    }
+
+    /// See [`ControlStore::list_pinned_replica_states`].
+    pub fn list_pinned_replica_states(
+        &self,
+        namespace: &str,
+    ) -> Vec<kosha_core::PinnedReplicaState> {
+        self.pinned_replica_states
+            .iter()
+            .filter(|((ns, _), _)| ns == namespace)
+            .map(|(_, s)| s.clone())
+            .collect()
+    }
+
     /// See [`ControlStore::renew_writer_lease`].
     pub fn renew_writer_lease(
         &mut self,
@@ -933,6 +995,42 @@ impl ControlStore for Controller {
     fn remove_ingest_member(&mut self, member_id: &str) -> Result<(), KoshaError> {
         self.remove_ingest_member(member_id);
         Ok(())
+    }
+    fn heartbeat_pinned_member(
+        &mut self,
+        member: &kosha_core::PinnedMember,
+        ttl: Duration,
+    ) -> Result<(), KoshaError> {
+        self.heartbeat_pinned_member(member, ttl);
+        Ok(())
+    }
+    fn list_live_pinned_members(&self) -> Result<Vec<kosha_core::PinnedMember>, KoshaError> {
+        Ok(self.list_live_pinned_members())
+    }
+    fn remove_pinned_member(&mut self, member_id: &str) -> Result<(), KoshaError> {
+        self.remove_pinned_member(member_id);
+        Ok(())
+    }
+    fn upsert_pinned_replica_state(
+        &mut self,
+        state: &kosha_core::PinnedReplicaState,
+    ) -> Result<(), KoshaError> {
+        self.upsert_pinned_replica_state(state);
+        Ok(())
+    }
+    fn remove_pinned_replica_state(
+        &mut self,
+        namespace: &str,
+        member_id: &str,
+    ) -> Result<(), KoshaError> {
+        self.remove_pinned_replica_state(namespace, member_id);
+        Ok(())
+    }
+    fn list_pinned_replica_states(
+        &self,
+        namespace: &str,
+    ) -> Result<Vec<kosha_core::PinnedReplicaState>, KoshaError> {
+        Ok(self.list_pinned_replica_states(namespace))
     }
     fn renew_writer_lease(
         &mut self,
