@@ -1183,6 +1183,96 @@ pub struct Indexer {
     /// How long versioned delete tombstones are retained before compaction
     /// prunes them (`KOSHA_VERSIONED_TOMBSTONE_GRACE`, #948).
     versioned_tombstone_grace: Duration,
+    /// Optional server-level segment format defaults (#985): sized posting
+    /// shards, i8 vector quantization, and zstd doc_store compression.
+    /// `None` in library unit tests (`Indexer::new`) so unit tests keep exact
+    /// legacy segment defaults unless opted in.
+    segment_format_defaults: Option<SegmentFormatDefaults>,
+}
+
+/// Server-level defaults for newly written segments (#985).
+///
+/// Avoids 256-file posting shard sprawl (`sized` layout -> 1–4 shards for
+/// small/medium segments), eliminates 2× uncompressed float32 vector
+/// duplication (`i8` quantized `vector.idx` rescored against the single
+/// full-precision `doc_vectors.bin`), and compresses `doc_store.bin` with
+/// zstd — while honoring any explicit `KOSHA_POSTING_SHARD_LAYOUT`,
+/// `KOSHA_VECTOR_QUANTIZATION`, or `KOSHA_DOC_STORE_COMPRESSION` override.
+#[derive(Debug, Clone)]
+pub struct SegmentFormatDefaults {
+    pub sized_posting_shards: bool,
+    pub vector_quantization: kosha_segment::VectorQuantizationConfig,
+    pub doc_store_zstd: Option<kosha_segment::DocStoreZstdConfig>,
+}
+
+impl SegmentFormatDefaults {
+    /// Build production server defaults from the current environment, falling
+    /// back to `sized` posting shards, `i8` vector postings (or `f32` when
+    /// `KOSHA_VECTOR_STORE=inline`), and `zstd` doc-store compression whenever
+    /// the corresponding env var is unset.
+    pub fn server_defaults_from_env() -> Self {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
+        let sized_posting_shards = !matches!(
+            get("KOSHA_POSTING_SHARD_LAYOUT")
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("fixed")
+        );
+
+        let inline_vectors = matches!(
+            get("KOSHA_VECTOR_STORE")
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("inline")
+        );
+        let raw_q = get("KOSHA_VECTOR_QUANTIZATION");
+        let raw_q_fields = get("KOSHA_VECTOR_QUANTIZATION_FIELDS");
+        let default_q = match raw_q.as_deref().map(str::trim) {
+            None | Some("") => {
+                if inline_vectors {
+                    Some("f32")
+                } else {
+                    Some("i8")
+                }
+            }
+            other => other,
+        };
+        let vector_quantization =
+            kosha_segment::VectorQuantizationConfig::parse(default_q, raw_q_fields.as_deref());
+
+        let doc_store_zstd = match get("KOSHA_DOC_STORE_COMPRESSION")
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("none") | Some("off") | Some("raw") | Some("auto") => None,
+            _ => Some(kosha_segment::DocStoreZstdConfig::from_env()),
+        };
+
+        Self {
+            sized_posting_shards,
+            vector_quantization,
+            doc_store_zstd,
+        }
+    }
+
+    fn apply_to(&self, writer: SegmentWriter) -> SegmentWriter {
+        let writer = writer
+            .with_sized_posting_shards(self.sized_posting_shards)
+            .with_vector_quantization(self.vector_quantization.clone());
+        match self.doc_store_zstd {
+            Some(cfg) => writer.with_doc_store_zstd(Some(cfg)),
+            None => writer,
+        }
+    }
 }
 
 impl Indexer {
@@ -1280,6 +1370,7 @@ impl Indexer {
             deletes_loads: std::sync::atomic::AtomicU64::new(0),
             default_total_fields_limit: default_total_fields_limit_from_env(),
             versioned_tombstone_grace: versioned_tombstone_grace_from_env(),
+            segment_format_defaults: None,
         };
 
         // Recover un-flushed documents from WAL on startup: each namespace's
@@ -1395,6 +1486,21 @@ impl Indexer {
     pub fn with_versioned_tombstone_grace(mut self, grace: Duration) -> Self {
         self.versioned_tombstone_grace = grace;
         self
+    }
+
+    /// Apply server-level segment format defaults (`sized` posting shards,
+    /// `i8` vector postings, `zstd` doc store) to every segment written by
+    /// this indexer (#985).
+    pub fn with_segment_format_defaults(mut self, defaults: SegmentFormatDefaults) -> Self {
+        self.segment_format_defaults = Some(defaults);
+        self
+    }
+
+    fn apply_segment_format(&self, writer: SegmentWriter) -> SegmentWriter {
+        match &self.segment_format_defaults {
+            Some(defaults) => defaults.apply_to(writer),
+            None => writer,
+        }
     }
 
     /// Configured versioned delete tombstone retention grace period (#948).
@@ -1787,6 +1893,7 @@ impl Indexer {
             &self.data_dir,
             self.wal_enabled,
             self.wal.stripe_for(namespace),
+            self.segment_format_defaults.as_ref(),
         )?;
         // First compute every match; read failure must not leave a partial
         // deletion in memory that the caller was told failed.
@@ -3601,12 +3708,14 @@ impl Indexer {
             uuid::Uuid::new_v4().simple()
         ));
         let time_field = snapshot.manifest.effective_time_field().to_string();
-        let mut writer = SegmentWriter::new(
-            seg_id.clone(),
-            self.data_dir.join(&namespace.0).join(&seg_id.0),
-        )
-        .with_analysis(&snapshot.manifest.analysis_config())
-        .with_time_field(&time_field);
+        let mut writer = self.apply_segment_format(
+            SegmentWriter::new(
+                seg_id.clone(),
+                self.data_dir.join(&namespace.0).join(&seg_id.0),
+            )
+            .with_analysis(&snapshot.manifest.analysis_config())
+            .with_time_field(&time_field),
+        );
         for doc in &replacements {
             writer.add_document(doc.id.clone(), doc.fields.clone());
         }
@@ -3852,12 +3961,14 @@ impl Indexer {
             uuid::Uuid::new_v4().simple()
         ));
         let time_field = snapshot.manifest.effective_time_field().to_string();
-        let mut writer = SegmentWriter::new(
-            seg_id.clone(),
-            self.data_dir.join(&namespace.0).join(&seg_id.0),
-        )
-        .with_analysis(&snapshot.manifest.analysis_config())
-        .with_time_field(&time_field);
+        let mut writer = self.apply_segment_format(
+            SegmentWriter::new(
+                seg_id.clone(),
+                self.data_dir.join(&namespace.0).join(&seg_id.0),
+            )
+            .with_analysis(&snapshot.manifest.analysis_config())
+            .with_time_field(&time_field),
+        );
         for doc in &replacements {
             writer.add_document(doc.id.clone(), doc.fields.clone());
         }
@@ -4433,6 +4544,7 @@ impl Indexer {
                 &ns_dir,
                 handle,
                 self.segment_builds.as_ref(),
+                self.segment_format_defaults.as_ref(),
                 docs,
                 seg_id,
                 bm25_params,
@@ -4448,11 +4560,13 @@ impl Indexer {
                         let analysis = &analysis;
                         let time_field = &time_field;
                         let builds = self.segment_builds.as_ref();
+                        let seg_fmt = self.segment_format_defaults.as_ref();
                         scope.spawn(move || {
                             Self::write_flush_chunk(
                                 ns_dir,
                                 handle,
                                 builds,
+                                seg_fmt,
                                 docs,
                                 seg_id,
                                 bm25_params,
@@ -4607,6 +4721,7 @@ impl Indexer {
         ns_dir: &Path,
         handle: &NamespaceHandle,
         builds: Option<&WriterSlots>,
+        segment_format: Option<&SegmentFormatDefaults>,
         docs: Arc<Vec<Document>>,
         seg_id: SegmentId,
         bm25_params: Bm25Params,
@@ -4616,9 +4731,13 @@ impl Indexer {
         let _permit = handle.writer_slots.acquire();
         let _build = builds.map(WriterSlots::acquire);
         let seg_dir = ns_dir.join(seg_id.0.as_str());
-        let mut writer = SegmentWriter::new(seg_id.clone(), seg_dir)
+        let writer = SegmentWriter::new(seg_id.clone(), seg_dir)
             .with_analysis(analysis)
             .with_time_field(time_field);
+        let mut writer = match segment_format {
+            Some(fmt) => fmt.apply_to(writer),
+            None => writer,
+        };
         for doc in docs.iter() {
             writer.add_document(doc.id.clone(), doc.fields.clone());
         }
@@ -4794,6 +4913,7 @@ impl Indexer {
         data_dir: &Path,
         wal_enabled: bool,
         wal: &crate::wal::WalWriter,
+        segment_format: Option<&SegmentFormatDefaults>,
     ) -> Result<(), KoshaError> {
         if state.buffer.as_ref().is_none_or(|b| b.documents.is_empty()) {
             return Ok(());
@@ -4841,9 +4961,13 @@ impl Indexer {
         } else {
             (docs, seqs)
         };
-        let mut writer = SegmentWriter::new(seg_id.clone(), seg_dir)
+        let writer = SegmentWriter::new(seg_id.clone(), seg_dir)
             .with_analysis(&state.manifest.analysis_config())
             .with_time_field(&time_field);
+        let mut writer = match segment_format {
+            Some(fmt) => fmt.apply_to(writer),
+            None => writer,
+        };
         for doc in &docs {
             writer.add_document(doc.id.clone(), doc.fields.clone());
         }
@@ -5276,12 +5400,14 @@ impl Indexer {
                 }
             }
         }
-        let mut writer = kosha_segment::SegmentWriter::new(seg_id.clone(), seg_dir)
-            .with_analysis(&analysis)
-            .with_time_field(&time_field)
-            .inherit_doc_store_compression(any_input_compressed)
-            .inherit_inverted_prefix_index(any_input_blocked)
-            .with_vector_radius_reference(true);
+        let mut writer = self.apply_segment_format(
+            kosha_segment::SegmentWriter::new(seg_id.clone(), seg_dir)
+                .with_analysis(&analysis)
+                .with_time_field(&time_field)
+                .inherit_doc_store_compression(any_input_compressed)
+                .inherit_inverted_prefix_index(any_input_blocked)
+                .with_vector_radius_reference(true),
+        );
         let mut any_docs = false;
         let old_segment_ids = plan.input_ids();
         let seed_vectors = vector_index
@@ -6315,6 +6441,7 @@ impl Indexer {
                 &self.data_dir,
                 self.wal_enabled,
                 self.wal.stripe_for(ns),
+                self.segment_format_defaults.as_ref(),
             )?;
             if state.known {
                 let mut m = state.manifest.clone();
@@ -15097,6 +15224,79 @@ mod tests {
         );
         assert!(d2_names.contains(&"body"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn segment_format_defaults_shrink_vectors_doc_store_and_posting_shards() {
+        let dir = std::env::temp_dir().join(format!(
+            "kosha-seg-format-985-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let defaults = SegmentFormatDefaults::from_lookup(|_| None);
+        assert!(defaults.sized_posting_shards);
+        assert_eq!(
+            defaults.vector_quantization.default,
+            kosha_core::VectorQuantization::I8
+        );
+        assert!(defaults.doc_store_zstd.is_some());
+
+        let idx = Indexer::new(dir.clone()).with_segment_format_defaults(defaults);
+        let ns = NamespaceId("fmt-985".into());
+        let dim = 64;
+        let docs: Vec<Document> = (0..120)
+            .map(|i| {
+                let mut v = vec![0.0f32; dim];
+                v[i % dim] = 1.0;
+                v[(i + 7) % dim] = 0.5;
+                let vec_str = serde_json::to_string(&v).unwrap();
+                Document {
+                    id: DocumentId(format!("d{i}")),
+                    fields: vec![
+                        Field::text(
+                            "content",
+                            format!("indemnification legal clause {i} fiduciary duty contract"),
+                        ),
+                        Field {
+                            name: "vector".into(),
+                            field_type: kosha_core::FieldType::Vector,
+                            value: vec_str,
+                        },
+                    ],
+                }
+            })
+            .collect();
+        idx.index_documents(ns.clone(), docs).unwrap();
+        idx.flush_namespace(&ns).unwrap();
+
+        let manifest = idx.manifest_shared(&ns).unwrap();
+        assert_eq!(manifest.segments.len(), 1);
+        let seg_dir = manifest.segment_dir(&dir, &ns, &manifest.segments[0].segment_id);
+        let reader = kosha_segment::SegmentReader::open(seg_dir.clone()).unwrap();
+        let footer = reader.footer();
+        assert!(
+            footer.doc_store_compression.is_some(),
+            "doc_store.bin should be zstd compressed"
+        );
+        assert!(
+            footer.posting_blob_shards.is_some_and(|s| s <= 4),
+            "sized posting shards should avoid 256-file sprawl, got {:?}",
+            footer.posting_blob_shards
+        );
+        assert_eq!(
+            footer.vector_fields.as_ref().unwrap()[0].quantization,
+            kosha_core::VectorQuantization::I8
+        );
+
+        let posting_files = std::fs::read_dir(&seg_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with("postings-"))
+            .count();
+        assert!(
+            posting_files <= 4,
+            "expected <= 4 posting shard files, found {posting_files}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

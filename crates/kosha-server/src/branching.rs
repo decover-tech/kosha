@@ -1063,7 +1063,11 @@ mod tests {
                     .unwrap()
                     .to_string_lossy()
                     .into_owned();
-                if rel.starts_with("_wal") || rel.contains("/_wal") {
+                if rel.starts_with("_wal")
+                    || rel.contains("/_wal")
+                    || rel.starts_with("_control")
+                    || rel.contains("/_control")
+                {
                     continue;
                 }
                 if path.is_dir() {

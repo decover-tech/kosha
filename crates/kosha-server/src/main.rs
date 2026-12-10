@@ -2741,7 +2741,10 @@ impl AppState {
             .with_max_concurrent_flush_writers(max_concurrent_flush_writers)
             .with_min_docs_per_flush_writer(min_docs_per_flush_writer)
             .with_buffered_upserts(buffered_upserts)
-            .with_compaction_policy(kosha_write::CompactionPolicy::from_env());
+            .with_compaction_policy(kosha_write::CompactionPolicy::from_env())
+            .with_segment_format_defaults(
+                kosha_write::SegmentFormatDefaults::server_defaults_from_env(),
+            );
         #[cfg(test)]
         let indexer = match options.versioned_tombstone_grace {
             Some(grace) => indexer.with_versioned_tombstone_grace(grace),
