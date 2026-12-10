@@ -21,7 +21,7 @@ pub use schema::{
     FieldMappingConfig, DEFAULT_MIN_VECTOR_DIM,
 };
 pub use sources::{
-    build_file_connector, ArrowIpcConnector, CsvConnector, FileSourceKind, JsonlConnector,
-    ParquetConnector,
+    build_file_connector, list_lancedb_tables, ArrowIpcConnector, CsvConnector, FileSourceKind,
+    JsonlConnector, LanceDbConfig, LanceDbConnector, ParquetConnector, StructMode,
 };
 pub use writer::{HttpKoshaSink, HttpSinkConfig, KoshaSink, NamespaceStats};

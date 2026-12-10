@@ -2462,7 +2462,7 @@ mod tests {
             Commands::Migrate(args) => {
                 assert_eq!(args.from, migrate::MigrateSource::Parquet);
                 assert_eq!(args.uri, "s3://bucket/prefix/");
-                assert_eq!(args.namespace, "products");
+                assert_eq!(args.namespace.as_deref(), Some("products"));
                 assert!(args.dry_run);
                 assert_eq!(args.id_column, "doc_id");
                 assert_eq!(args.keyword_fields, vec!["sku", "brand"]);
@@ -2470,6 +2470,43 @@ mod tests {
                 assert_eq!(args.workers, 8);
                 assert!(args.resume);
                 assert!(args.dlq.is_some());
+            }
+            _ => panic!("expected migrate"),
+        }
+    }
+
+    #[test]
+    fn parse_migrate_lancedb_flags() {
+        let cli = Cli::try_parse_from([
+            "kosha",
+            "migrate",
+            "--from",
+            "lancedb",
+            "--uri",
+            "s3://my-bucket/my.lancedb",
+            "--all-tables",
+            "--from-version",
+            "2",
+            "--to-version",
+            "5",
+            "--metric",
+            "cosine",
+            "--struct-mode",
+            "flatten",
+            "--dry-run",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Migrate(args) => {
+                assert_eq!(args.from, migrate::MigrateSource::Lancedb);
+                assert_eq!(args.uri, "s3://my-bucket/my.lancedb");
+                assert!(args.namespace.is_none());
+                assert!(args.all_tables);
+                assert_eq!(args.from_version, Some(2));
+                assert_eq!(args.to_version, Some(5));
+                assert_eq!(args.metric.as_deref(), Some("cosine"));
+                assert_eq!(args.struct_mode, "flatten");
+                assert!(args.dry_run);
             }
             _ => panic!("expected migrate"),
         }

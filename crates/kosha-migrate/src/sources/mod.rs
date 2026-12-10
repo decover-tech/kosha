@@ -1,12 +1,18 @@
-//! Built-in file and object-store source connectors (Parquet, Arrow IPC, JSONL, CSV).
+//! Built-in file and object-store source connectors (Parquet, Arrow IPC, JSONL, CSV, LanceDB).
 
 pub mod csv;
 pub mod jsonl;
+pub mod lancedb;
 pub mod parquet;
 pub mod storage;
 
 pub use self::csv::CsvConnector;
 pub use self::jsonl::JsonlConnector;
+pub use self::lancedb::{
+    encode_lance_manifest, list_lancedb_tables, parse_manifest_bytes, LanceDataFileDef,
+    LanceDbConfig, LanceDbConnector, LanceDeletionFileDef, LanceFieldDef, LanceFragmentDef,
+    LanceIndexDef, LanceManifest, StructMode,
+};
 pub use self::parquet::{ArrowIpcConnector, ParquetConnector};
 
 use crate::connector::{MigrateError, SourceConnector};
@@ -18,6 +24,7 @@ pub enum FileSourceKind {
     Arrow,
     Jsonl,
     Csv,
+    LanceDb,
 }
 
 impl FileSourceKind {
@@ -27,8 +34,9 @@ impl FileSourceKind {
             "arrow" | "ipc" | "feather" => Ok(Self::Arrow),
             "jsonl" | "ndjson" => Ok(Self::Jsonl),
             "csv" | "tsv" => Ok(Self::Csv),
+            "lancedb" | "lance" => Ok(Self::LanceDb),
             other => Err(MigrateError::Config(format!(
-                "unsupported source format {other:?}; expected parquet, arrow, jsonl, or csv"
+                "unsupported source format {other:?}; expected parquet, arrow, jsonl, csv, or lancedb"
             ))),
         }
     }
@@ -49,6 +57,11 @@ pub fn build_file_connector(
             uri,
             mapping,
             csv_delimiter.unwrap_or(b','),
+        )?)),
+        FileSourceKind::LanceDb => Ok(Box::new(LanceDbConnector::new(
+            uri,
+            LanceDbConfig::default(),
+            mapping,
         )?)),
     }
 }

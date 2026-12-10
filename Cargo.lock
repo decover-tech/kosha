@@ -2710,6 +2710,7 @@ name = "kosha-migrate"
 version = "0.8.0"
 dependencies = [
  "arrow-array",
+ "arrow-buffer",
  "arrow-ipc",
  "arrow-schema",
  "bytes",

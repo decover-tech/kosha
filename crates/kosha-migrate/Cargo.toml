@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 kosha-core = { path = "../kosha-core" }
 arrow-array = "54"
+arrow-buffer = "54"
 arrow-ipc = "54"
 arrow-schema = "54"
 bytes = "1"
