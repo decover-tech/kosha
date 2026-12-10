@@ -271,6 +271,10 @@ impl SegmentWriter {
     }
 
     /// Create a writer with a custom storage backend (e.g., S3 via kosha-client).
+    /// The large files (`doc_store.bin`, posting blobs, `doc_vectors.bin`,
+    /// vector and late-interaction indexes) are streamed straight to
+    /// `output_dir`, not through `backend`: `backend` must store under
+    /// `output_dir` (as `LocalStorage` does).
     pub fn new_with_backend(
         segment_id: SegmentId,
         output_dir: PathBuf,
@@ -1175,24 +1179,34 @@ impl SegmentWriter {
         self.output_dir.join(BUILD_DIR)
     }
 
-    /// Writes the segment file `name` by streaming `fill` into a file in
-    /// the build dir and renaming it into place, as `write_doc_store` does
-    /// with `doc_store.bin`: the bytes are the same, but the file is never
-    /// held in memory whole.
+    /// Writes the segment file `name` under `output_dir` by streaming
+    /// `fill` into a temp file renamed into place (`atomic_write_with`, what
+    /// `LocalStorage::write` does with a whole buffer): the bytes are the
+    /// same, but the file is never held in memory whole.
     fn write_streamed<T>(
         &self,
         name: &str,
         fill: impl FnOnce(&mut std::io::BufWriter<fs::File>) -> Result<T, KoshaError>,
     ) -> Result<T, KoshaError> {
-        let dir = self.build_dir();
-        fs::create_dir_all(&dir)?;
-        let path = dir.join(name);
-        let mut out = std::io::BufWriter::new(fs::File::create(&path)?);
-        let value = fill(&mut out)?;
-        out.into_inner()
-            .map_err(|e| KoshaError::Io(e.into_error()))?;
-        fs::rename(&path, self.output_dir.join(name))?;
-        Ok(value)
+        let (mut value, mut failed) = (None, None);
+        let written = kosha_core::atomic_write_with(&self.output_dir.join(name), |tmp| {
+            let mut out = std::io::BufWriter::new(fs::File::create(tmp)?);
+            match fill(&mut out) {
+                Ok(v) => value = Some(v),
+                Err(e) => {
+                    failed = Some(e);
+                    return Err(std::io::Error::other("streamed write failed"));
+                }
+            }
+            out.into_inner().map_err(|e| e.into_error())?;
+            Ok(())
+        });
+        // `fill`'s own error, not the placeholder it was carried out by.
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        written?;
+        Ok(value.expect("fill succeeded"))
     }
 
     fn doc_store_sink(&mut self) -> Result<&mut DocStoreSink, KoshaError> {
@@ -1245,7 +1259,7 @@ impl SegmentWriter {
             1 => self.write_vectors()?,
             _ => self.write_vectors_v2()?,
         };
-        let multi_vectors = self.multi_vectors.write(&*self.backend)?;
+        let multi_vectors = self.multi_vectors.write(&self.output_dir)?;
         let footer = self.write_footer(bm25_params, vector_fields, multi_vectors)?;
         let _ = fs::remove_dir_all(self.build_dir());
         self.finalized = true;
@@ -1928,8 +1942,8 @@ impl SegmentWriter {
                         // The seeded index held every vector of the column
                         // (`column` is empty now): take them back, in the
                         // column's doc_seq order.
-                        let mut vectors: Vec<(u32, Vec<f32>)> =
-                            postings.into_iter().flat_map(|p| p.entries).collect();
+                        let mut vectors = Vec::with_capacity(len);
+                        vectors.extend(postings.into_iter().flat_map(|p| p.entries));
                         vectors.sort_unstable_by_key(|&(doc_seq, _)| doc_seq);
                         let postings = build_from_scratch(vectors, config)?.into_snapshot();
                         let fresh = radius_profile(&postings, len);
@@ -2668,19 +2682,9 @@ fn seed_cluster_index(
     }
     // A loose vector is a one-posting partition centred on itself: it goes
     // to its exact nearest posting.
-    let loose = uncovered
-        .into_iter()
-        .map(|i| {
-            let (doc_seq, v) = take(i);
-            PostingSnapshot {
-                centroid: v.clone(),
-                entries: vec![(doc_seq, v)],
-                radius: 0.0,
-            }
-        })
-        .collect();
+    let loose = uncovered.into_iter().map(take).collect();
     index
-        .absorb_postings(loose, LIRE_ABSORB_CANDIDATES)
+        .absorb_loose(loose, LIRE_ABSORB_CANDIDATES)
         .map_err(vector_index_build_error)?;
     let stats = index.rebalance();
     build.postings_split = stats.postings_split;
@@ -6392,6 +6396,14 @@ fn parse_vector_build_refine(raw: Option<&str>) -> bool {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Overrides [`vector_write_version`] on this thread, so one test
+    /// process can check every version.
+    static TEST_VECTOR_WRITE_VERSION: std::cell::Cell<Option<u32>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// The vector-index version `finalize` writes — `KOSHA_VECTOR_WRITE_VERSION`,
 /// accepted values `1` (legacy flat, no magic — full parse + `build_hnsw` on
 /// every open), `2` (posting-based, raw magnitudes), `3` (posting-based,
@@ -6406,6 +6418,10 @@ fn parse_vector_build_refine(raw: Option<&str>) -> bool {
 /// until the whole fleet reads it. Read once (segments are finalized
 /// frequently).
 fn vector_write_version() -> u32 {
+    #[cfg(test)]
+    if let Some(version) = TEST_VECTOR_WRITE_VERSION.with(std::cell::Cell::get) {
+        return version;
+    }
     static VERSION: OnceLock<u32> = OnceLock::new();
     *VERSION.get_or_init(|| match std::env::var("KOSHA_VECTOR_WRITE_VERSION").ok().as_deref() {
         Some("1") => 1,

@@ -300,6 +300,8 @@ impl ClusterIndex {
         vectors: &[(u32, Vec<f32>)],
         config: ClusterIndexConfig,
     ) -> Result<Self, VectorIndexError> {
+        // Rejected before the copy, as before vectors were moved.
+        build::validate(vectors, &config)?;
         build::build(vectors.to_vec(), config)
     }
 
@@ -406,7 +408,27 @@ impl ClusterIndex {
         postings: Vec<PostingSnapshot>,
         candidates: usize,
     ) -> Result<usize, VectorIndexError> {
-        ops::absorb::absorb(self, postings, candidates)
+        ops::absorb::absorb(self, postings, candidates, false)
+    }
+
+    /// [`Self::absorb_postings`] of loose vectors: each one absorbed as a
+    /// one-entry posting centred on itself, the same result as passing
+    /// `PostingSnapshot { centroid: v.clone(), entries: vec![(id, v)], .. }`
+    /// for each, without that copy of every vector as its own centroid.
+    pub fn absorb_loose(
+        &mut self,
+        vectors: Vec<(u32, Vec<f32>)>,
+        candidates: usize,
+    ) -> Result<usize, VectorIndexError> {
+        let postings = vectors
+            .into_iter()
+            .map(|entry| PostingSnapshot {
+                centroid: Vec::new(),
+                entries: vec![entry],
+                radius: 0.0,
+            })
+            .collect();
+        ops::absorb::absorb(self, postings, candidates, true)
     }
 
     /// An explicit, full rebalance pass: physically GCs every posting's
@@ -793,6 +815,58 @@ mod tests {
         assert_eq!(posting_imbalance_factor([0, 0]), 0.0);
         assert_eq!(posting_imbalance_factor([4, 4, 4]), 1.0);
         assert_eq!(posting_imbalance_factor([1, 3]), 1.25);
+    }
+
+    #[test]
+    fn absorb_loose_matches_absorbing_self_centred_postings() {
+        let dim = 4;
+        let point = |i: u32| {
+            let a = i as f32 * 0.37;
+            vec![a.cos(), a.sin(), (i % 5) as f32 * 0.1, 1.0]
+        };
+        let seed: Vec<(u32, Vec<f32>)> = (0..300).map(|i| (i, point(i))).collect();
+        let loose: Vec<(u32, Vec<f32>)> = (300..420).map(|i| (i, point(i))).collect();
+        let mut by_postings = ClusterIndex::build(&seed, ClusterIndexConfig::new(dim)).unwrap();
+        let mut by_loose = ClusterIndex::build(&seed, ClusterIndexConfig::new(dim)).unwrap();
+        let postings = loose
+            .iter()
+            .map(|(id, v)| PostingSnapshot {
+                centroid: v.clone(),
+                entries: vec![(*id, v.clone())],
+                radius: 0.0,
+            })
+            .collect();
+        assert_eq!(by_postings.absorb_postings(postings, 8), Ok(120));
+        assert_eq!(by_loose.absorb_loose(loose.clone(), 8), Ok(120));
+        assert_eq!(by_postings.snapshot(), by_loose.snapshot());
+        assert_eq!(
+            by_loose.absorb_loose(vec![loose[0].clone()], 8),
+            Err(VectorIndexError::DuplicateId(300))
+        );
+        assert_eq!(
+            by_loose.absorb_loose(vec![(999, vec![1.0])], 8),
+            Err(VectorIndexError::DimensionMismatch {
+                expected: dim,
+                got: 1
+            })
+        );
+        let mut empty = ClusterIndex::build(&[], ClusterIndexConfig::new(dim)).unwrap();
+        let mut empty_postings = ClusterIndex::build(&[], ClusterIndexConfig::new(dim)).unwrap();
+        empty.absorb_loose(loose.clone(), 8).unwrap();
+        empty_postings
+            .absorb_postings(
+                loose
+                    .iter()
+                    .map(|(id, v)| PostingSnapshot {
+                        centroid: v.clone(),
+                        entries: vec![(*id, v.clone())],
+                        radius: 0.0,
+                    })
+                    .collect(),
+                8,
+            )
+            .unwrap();
+        assert_eq!(empty.snapshot(), empty_postings.snapshot());
     }
 
     fn vec_at(dim: usize, angle_bucket: f32, jitter: f32) -> Vec<f32> {

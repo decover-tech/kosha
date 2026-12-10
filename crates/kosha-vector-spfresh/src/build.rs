@@ -33,25 +33,9 @@ pub(crate) fn build(
     vectors: Vec<(u32, Vec<f32>)>,
     config: ClusterIndexConfig,
 ) -> Result<ClusterIndex, VectorIndexError> {
-    validate_config(&config)?;
-
+    validate(&vectors, &config)?;
     if vectors.is_empty() {
         return Ok(ClusterIndex::empty(config));
-    }
-
-    for (_, v) in &vectors {
-        if v.len() != config.dim {
-            return Err(VectorIndexError::DimensionMismatch {
-                expected: config.dim,
-                got: v.len(),
-            });
-        }
-    }
-    let mut seen = HashSet::with_capacity(vectors.len());
-    for (id, _) in &vectors {
-        if !seen.insert(*id) {
-            return Err(VectorIndexError::DuplicateId(*id));
-        }
     }
 
     let mut rng = DeterministicRng::new(config.seed);
@@ -130,6 +114,30 @@ pub(crate) fn build(
     }
 
     Ok(index)
+}
+
+/// The config, then every vector's dimension, then unique ids: what
+/// [`build`] rejects, in that order.
+pub(crate) fn validate(
+    vectors: &[(u32, Vec<f32>)],
+    config: &ClusterIndexConfig,
+) -> Result<(), VectorIndexError> {
+    validate_config(config)?;
+    for (_, v) in vectors {
+        if v.len() != config.dim {
+            return Err(VectorIndexError::DimensionMismatch {
+                expected: config.dim,
+                got: v.len(),
+            });
+        }
+    }
+    let mut seen = HashSet::with_capacity(vectors.len());
+    for (id, _) in vectors {
+        if !seen.insert(*id) {
+            return Err(VectorIndexError::DuplicateId(*id));
+        }
+    }
+    Ok(())
 }
 
 /// How far beyond its posting's median best-candidate angle a vector must
