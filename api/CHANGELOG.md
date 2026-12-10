@@ -7,6 +7,34 @@ independent of the server's crate version; see `docs/api/versioning.md`.
 
 Sections: Added, Changed, Deprecated, Removed.
 
+## [1.15.0]
+
+### Added
+
+- Native Euclidean (`euclidean_squared`) and dot-product (`dot_product`) vector
+  distance metrics (#815): `NamespaceSchema.embedding` (`{"distance_metric": ...}`)
+  and per-field `FieldSchema.embedding.distance_metric` (immutable once set;
+  changing a metric returns `400 invalid_argument`), native unnormalized SPFresh
+  k-means / coarse centroid / i8 / RaBitQ / f16 / f32 index storage and search,
+  `knn.scoring: "dot_product"`, and raw `ScoredDocument.distance` (`_distance`
+  on OpenSearch routes) with monotone `score = 1 / (1 + d^2)`.
+- Dictionary-backed CJK tokenizers (`chinese` / cc-cedict, `japanese` / ipadic,
+  `korean` / ko-dic) behind the optional `cjk` Cargo feature (#814), with
+  accurate byte-offset highlighting and explicit `501 not_implemented` when
+  requested on a server built without `cjk`.
+- Regex filter clause (`{"regex": {"field": "...", "value": "..."}}` and
+  `{"regex": {"<field>": "..."}}`) across `filter`, `knn.filter`, `/delete`,
+  and OpenSearch `regexp` queries (#813), bounded by `KOSHA_REGEX_MAX_LEN` and
+  accelerated via literal-prefix range pruning over sorted dictionary ordinals.
+- Organization-scoped IP allowlists (`GET`/`POST /v1/admin/orgs/{org}/ip-allowlist`)
+  with per-key override / inheritance, key-rotation preservation, RFC 9110
+  joined `X-Forwarded-For` parsing, and pre-authorization enforcement (#812).
+- Multi-cloud `ObjectStore` backend with native Google Cloud Storage JSON API v1
+  (`KOSHA_OBJECT_STORE=gcs`, `KOSHA_GCS_BUCKET`, `KOSHA_GCS_ENDPOINT`, GCP ADC
+  and GKE Workload Identity, resumable uploads, ranged reads, `ifGenerationMatch`
+  conditional writes, server-side `/rewriteTo/` copy, and `versions=true`
+  erasure) (#816).
+
 ## [1.14.0]
 
 ### Added

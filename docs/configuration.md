@@ -1359,6 +1359,8 @@ Read by `kosha` (`crates/kosha-cli`). The Python client (`clients/python`) reads
 | `KOSHA_API_KEY` | API key (same as `--api-key`) | profile key | string |
 | `KOSHA_PROFILE` | Profile from the config file (same as `--profile`) | the file's `default_profile` | name |
 | `KOSHA_CONFIG` | Config file path (same as `--config`) | `~/.kosha/config.toml` | path |
+| `KOSHA_MIGRATE_SOURCE_API_KEY` | API key for remote database migration sources (`kosha migrate --source-api-key`) | unset | string |
+| `KOSHA_VERIFY_SOURCE_AUTH` | `Authorization` header value for migration verification sources (`kosha verify --source-auth`) | unset | string |
 | `KOSHA_STAGING_API_KEY` | Not read directly. A profile can name any variable to read its key from (`api_key_env`); this is the name used in the CLI README example and tests | n/a | string |
 
 ## Tests only
@@ -1366,6 +1368,8 @@ Read by `kosha` (`crates/kosha-cli`). The Python client (`clients/python`) reads
 | Variable | Purpose | Default | Units |
 | --- | --- | --- | --- |
 | `KOSHA_TEST_DATABASE_URL` | Disposable Postgres for the ignored `postgres_cas` test in `kosha-control` | unset (test ignored) | URL |
+| `KOSHA_TEST_GCS_ENDPOINT` / `KOSHA_TEST_GCS_BUCKET` | Live `fake-gcs-server` endpoint and bucket for the ignored GCS conformance, fencing, and cold-read parity test in `kosha-server` (#816) | unset (`kosha-test`) | URL / bucket |
+| `KOSHA_TEST_MINIO_ENDPOINT` / `KOSHA_TEST_MINIO_BUCKET` / `KOSHA_TEST_MINIO_ACCESS_KEY` / `KOSHA_TEST_MINIO_SECRET_KEY` | Live MinIO endpoint, bucket, and credentials for the ignored S3 conformance test in `kosha-server` (#816) | unset (`dsearch-dev`) | URL / string |
 | `KOSHA_STATS_BENCH_SEGMENTS` | Segment count for an `#[ignore]`d stats timing test in `kosha-query` | test default | segments |
 | `KOSHA_RRF_BENCH_BACKGROUND` | Background document count for an `#[ignore]`d RRF timing test in `kosha-query` | test default | documents |
 | `KOSHA_INTERLEAVING_SCHEDULES` | Randomized schedules per scenario in `kosha-write`'s `interleavings` test (needs `--features failpoints`; see `docs/testing.md`). The nightly fuzz workflow runs 2500 | `250` | schedules |
@@ -1410,3 +1414,4 @@ These do not start with `KOSHA_` but change server behavior:
 | `PGSSLMODE`, `PGSSLROOTCERT` | Fallbacks for `sslmode` and `sslrootcert` when `DATABASE_URL` does not name them |
 | `POD_IP` | This pod's IP, used as its peer-hydration address (**s3** + **postgres**) |
 | `AWS_ENDPOINT_URL`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_DEFAULT_REGION`, `AWS_REGION` | Fallbacks for the `KOSHA_S3_*` settings above |
+| `GOOGLE_APPLICATION_CREDENTIALS`, `GCE_METADATA_HOST`, `STORAGE_EMULATOR_HOST` | GCP ADC credentials file (`service_account`, `authorized_user`, `external_account`), GCE/GKE Workload Identity metadata host, and GCS emulator endpoint fallback under `KOSHA_OBJECT_STORE=gcs` (#816) |

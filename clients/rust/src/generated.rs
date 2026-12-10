@@ -689,15 +689,18 @@ pub struct V1Field {
 pub struct V1FieldSchema {
     /// Analyzer, then token filters. Analyzers: "standard" (legacy tokenizer),
     /// "standard@2" (Unicode UAX #29), "keyword", "lowercase", "whitespace",
-    /// "path_hierarchy", "cjk", or a language analyzer.
+    /// "path_hierarchy", "cjk", "chinese", "japanese", "korean" (dictionary-backed
+    /// CJK tokenizers, #814; require server built with `cjk` feature), or a
+    /// language analyzer.
     /// Filters: "lowercase", "asciifolding", "stop", "stem", "stop_<lang>",
     /// "stem_<lang>", "max_token_length:N", "edge_ngram[:MIN:MAX[:preserve_original]]"
     /// (index-time only, #945), "synonym:<set>" (query-time only, #947).
     /// Empty = "standard".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analyzer: Option<Vec<String>>,
-    /// Vector fields only (issue #209): the embedding model the server uses to
-    /// embed `knn.query_text` and text-valued documents for this field.
+    /// Vector fields only (#209, #815): optional server-side embedding model
+    /// (`provider`, `model`, `dims`) and/or per-field `distance_metric`
+    /// (`cosine`, `euclidean_squared`, `dot_product`; immutable once created).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedding: Option<serde_json::Value>,
     /// Alias of `type`.
@@ -931,7 +934,7 @@ pub struct V1KnnQuery {
     /// Text the server embeds into `vector`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query_text: Option<String>,
-    /// "cosine" (default), "late_interaction" or "euclidean_squared".
+    /// "cosine" (default), "late_interaction", "euclidean_squared" or "dot_product".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scoring: Option<String>,
     /// The query vector. Omit it and set `query_text` to have the server
@@ -1163,6 +1166,12 @@ pub struct V1NamespaceSchema {
     /// list if empty).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_stopwords: Option<Vec<String>>,
+    /// Namespace-wide default vector embedding settings (#815), e.g.
+    /// `{"distance_metric": "euclidean_squared"}`. Distance metrics are
+    /// immutable once set on a namespace (`cosine`, `euclidean_squared`,
+    /// `dot_product`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fields: Option<BTreeMap<String, V1FieldSchema>>,
     /// Set by the server on schemas set from API 1.4.0: their fields'
@@ -1354,6 +1363,11 @@ pub struct V1ScoredDocument {
     /// has no vector of that name and width.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub computed: Option<serde_json::Value>,
+    /// Raw vector distance for native non-cosine kNN queries (#815), e.g.
+    /// squared L2 distance `||q - v||^2` when the vector field uses
+    /// `euclidean_squared` (mapped to `_distance` on OpenSearch routes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distance: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub doc_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1758,6 +1772,7 @@ pub const V1_FIELD_FIELD_TYPE_UUID: &str = "Uuid";
 pub const V1_KNN_QUERY_SCORING_COSINE: &str = "cosine";
 pub const V1_KNN_QUERY_SCORING_LATE_INTERACTION: &str = "late_interaction";
 pub const V1_KNN_QUERY_SCORING_EUCLIDEAN_SQUARED: &str = "euclidean_squared";
+pub const V1_KNN_QUERY_SCORING_DOT_PRODUCT: &str = "dot_product";
 pub const V1_MATCH_BOOL_PREFIX_QUERY_OPERATOR_AND: &str = "and";
 pub const V1_MATCH_BOOL_PREFIX_QUERY_OPERATOR_OR: &str = "or";
 pub const V1_NAMESPACE_SCHEMA_DEFAULT_OPERATOR_AND: &str = "and";

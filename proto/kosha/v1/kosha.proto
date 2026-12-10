@@ -17,7 +17,7 @@ option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_swagger) = {
     // The contract revision (ADR-350 §a): 1.MINOR.PATCH now that v1 is GA
     // (0.9.x and 0.10.x were pre-GA). Independent of the crate version; kept
     // equal to `api_error::API_VERSION` by a test.
-    version: "1.14.0"
+    version: "1.15.0"
     description:
       "The public Kosha HTTP/JSON API. The OpenAPI document is the wire contract; "
       "proto3 canonical JSON is not (see docs/api/versioning.md). Every request carries "
@@ -4227,6 +4227,11 @@ message NamespaceSchema {
   repeated string default_search_analyzer = 7;
   // Stopword list for `default_search_analyzer`'s "stop" filter.
   repeated string default_search_stopwords = 8;
+  // Namespace-wide default vector embedding settings (#815), e.g.
+  // `{"distance_metric": "euclidean_squared"}`. Distance metrics are
+  // immutable once set on a namespace (`cosine`, `euclidean_squared`,
+  // `dot_product`).
+  google.protobuf.Struct embedding = 9;
 }
 
 message FieldSchema {
@@ -4245,7 +4250,9 @@ message FieldSchema {
   bool stored = 3;
   // Analyzer, then token filters. Analyzers: "standard" (legacy tokenizer),
   // "standard@2" (Unicode UAX #29), "keyword", "lowercase", "whitespace",
-  // "path_hierarchy", "cjk", or a language analyzer.
+  // "path_hierarchy", "cjk", "chinese", "japanese", "korean" (dictionary-backed
+  // CJK tokenizers, #814; require server built with `cjk` feature), or a
+  // language analyzer.
   // Filters: "lowercase", "asciifolding", "stop", "stem", "stop_<lang>",
   // "stem_<lang>", "max_token_length:N", "edge_ngram[:MIN:MAX[:preserve_original]]"
   // (index-time only, #945), "synonym:<set>" (query-time only, #947).
@@ -4254,8 +4261,9 @@ message FieldSchema {
   // Stopword list for this field's "stop" filter (built-in English list if
   // empty).
   repeated string stopwords = 5;
-  // Vector fields only (issue #209): the embedding model the server uses to
-  // embed `knn.query_text` and text-valued documents for this field.
+  // Vector fields only (#209, #815): optional server-side embedding model
+  // (`provider`, `model`, `dims`) and/or per-field `distance_metric`
+  // (`cosine`, `euclidean_squared`, `dot_product`; immutable once created).
   google.protobuf.Struct embedding = 7;
   // Optional query-time analyzer override (issue #947). Applies immediately
   // without reindexing existing segments (commonly used with `"synonym:<set>"`).
@@ -5160,12 +5168,13 @@ message KnnQuery {
   // Late-interaction (multi-vector) query vectors: an array of arrays of
   // numbers.
   google.protobuf.Value vectors = 6;
-  // "cosine" (default), "late_interaction" or "euclidean_squared".
+  // "cosine" (default), "late_interaction", "euclidean_squared" or "dot_product".
   optional string scoring = 7 [(grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
     enum: [
       "cosine",
       "late_interaction",
-      "euclidean_squared"
+      "euclidean_squared",
+      "dot_product"
     ]
   }];
   // Text the server embeds into `vector`.
@@ -5279,6 +5288,10 @@ message ScoredDocument {
   // request specifies `sort`; for `_geo_distance`, holds the numeric distance
   // in the requested `unit` (or `null` when missing).
   repeated google.protobuf.Value sort = 10;
+  // Raw vector distance for native non-cosine kNN queries (#815), e.g.
+  // squared L2 distance `||q - v||^2` when the vector field uses
+  // `euclidean_squared` (mapped to `_distance` on OpenSearch routes).
+  optional double distance = 11;
 }
 
 // 1-based ranks in each retriever's namespace-wide list; unset when the hit
