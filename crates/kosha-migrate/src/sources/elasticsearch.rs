@@ -715,6 +715,9 @@ impl ElasticsearchConnector {
                 "POST {init_path} returned HTTP {status}: {resp}"
             )));
         }
+        if let Some(sid) = resp.get("_scroll_id").and_then(Value::as_str) {
+            guard.scroll_id = Some(sid.to_string());
+        }
         ensure_complete_response(&init_path, &resp)?;
 
         let mut summary = PartitionReadSummary::default();
@@ -760,6 +763,9 @@ impl ElasticsearchConnector {
                 return Err(MigrateError::Source(format!(
                     "POST /_search/scroll returned HTTP {st}: {next_resp}"
                 )));
+            }
+            if let Some(sid) = next_resp.get("_scroll_id").and_then(Value::as_str) {
+                guard.scroll_id = Some(sid.to_string());
             }
             ensure_complete_response("POST /_search/scroll", &next_resp)?;
             resp = next_resp;
