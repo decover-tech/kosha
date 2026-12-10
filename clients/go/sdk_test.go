@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func loadFixture(t *testing.T, name string, v any) {
@@ -358,5 +360,92 @@ func TestSetShardsOnNonemptyIs400(t *testing.T) {
 	var apiErr *Error
 	if !errors.As(err, &apiErr) || apiErr.StatusCode != 400 {
 		t.Fatalf("expected 400 Error, got %v", err)
+	}
+}
+
+func TestGAAuditFixes(t *testing.T) {
+	ctx := context.Background()
+	// Scheme and option validation on NewClient
+	if _, err := NewClient(WithBaseURL("localhost:8080"), WithAPIKey("k")); !errors.Is(err, ErrConfig) {
+		t.Fatalf("expected ConfigError for schemeless URL, got %v", err)
+	}
+	if _, err := NewClient(WithBaseURL("http://x"), WithAPIKey("k"), WithTimeout(0)); !errors.Is(err, ErrConfig) {
+		t.Fatalf("expected ConfigError for zero timeout, got %v", err)
+	}
+	if _, err := NewClient(WithBaseURL("http://x"), WithAPIKey("k"), WithHTTPClient(nil)); !errors.Is(err, ErrConfig) {
+		t.Fatalf("expected ConfigError for nil http client, got %v", err)
+	}
+	// DocumentID & Integer reject +Inf/-Inf and normalize -0.0
+	if _, err := DocumentID(Doc{"id": math.Inf(1)}); !errors.Is(err, ErrConfig) {
+		t.Fatalf("expected ConfigError for +Inf id, got %v", err)
+	}
+	if _, err := EncodeValue("n", math.Inf(-1), FieldTypeInteger); !errors.Is(err, ErrConfig) {
+		t.Fatalf("expected ConfigError for -Inf integer, got %v", err)
+	}
+	negZero := math.Copysign(0, -1)
+	if f, err := EncodeValue("n", negZero, ""); err != nil || f.Value != "0" {
+		t.Fatalf("-0.0 encoded as %+v, %v", f, err)
+	}
+	// DecodeValue does not parse "NaN" as float
+	if got := DecodeValue("NaN", FieldTypeFloat); got != "NaN" {
+		t.Fatalf("NaN decoded as %#v", got)
+	}
+	// NormalizeFilter stringifies hand-written filter values
+	norm := NormalizeFilter(Filter{"term": map[string]any{"year": 2024}})
+	if norm["term"].(map[string]any)["year"] != "2024" {
+		t.Fatalf("NormalizeFilter failed: %#v", norm)
+	}
+	// DateHistogramAggWithTimeZone includes time_zone
+	dh := DateHistogramAggWithTimeZone("at", "", "day", "UTC", nil)
+	if dh["date_histogram"].(map[string]any)["time_zone"] != "UTC" {
+		t.Fatalf("missing time_zone: %#v", dh)
+	}
+	// cursorFor prefers server hit.Sort values
+	sv := []any{"1.25", "d1"}
+	if got := cursorFor(Hit{DocId: Ptr("d1"), Sort: &sv}, []string{"_geo_distance", "_id"}, []bool{false, false}); !slices.Equal(got, []string{"1.25", "d1"}) {
+		t.Fatalf("cursorFor sort = %v", got)
+	}
+	// Namespace GetSchema, Drop, GetWithOptions, n.err guards, HybridSearch mutual exclusion
+	c, calls := sdkServer(t, func(path string, body map[string]any) (int, any) {
+		if strings.HasSuffix(path, "/schema") {
+			return 200, map[string]any{"schema": map[string]any{"fields": map[string]any{"title": map[string]any{"type": "text"}}}}
+		}
+		if strings.HasSuffix(path, "/search") {
+			return 200, map[string]any{"results": []any{map[string]any{"doc_id": "a", "fields": []any{map[string]any{"name": "title", "field_type": "Text", "value": "hi"}}}}}
+		}
+		return 200, map[string]any{"acknowledged": true}
+	})
+	badNS := c.Namespace("bad", WithTypes(map[string]string{"x": "nope"}))
+	if _, err := badNS.GetSchema(ctx); !errors.Is(err, ErrConfig) {
+		t.Fatalf("expected ConfigError on badNS.GetSchema, got %v", err)
+	}
+	if _, err := badNS.PutSchema(ctx, NamespaceSchema{}); !errors.Is(err, ErrConfig) {
+		t.Fatalf("expected ConfigError on badNS.PutSchema, got %v", err)
+	}
+	if _, err := badNS.Stats(ctx); !errors.Is(err, ErrConfig) {
+		t.Fatalf("expected ConfigError on badNS.Stats, got %v", err)
+	}
+	if _, err := badNS.SearchMany(ctx, nil, 1); !errors.Is(err, ErrConfig) {
+		t.Fatalf("expected ConfigError on badNS.SearchMany, got %v", err)
+	}
+	ns := c.Namespace("good")
+	if s, err := ns.GetSchema(ctx); err != nil || s.Schema == nil {
+		t.Fatalf("GetSchema failed: %+v %v", s, err)
+	}
+	if doc, found, err := ns.GetWithOptions(ctx, "a", GetOptions{Select: []string{"title"}, Consistency: ConsistencyEventual}); err != nil || !found || doc["title"] != "hi" {
+		t.Fatalf("GetWithOptions failed: %+v %v %v", doc, found, err)
+	}
+	if _, err := ns.HybridSearch(ctx, "q", "emb", HybridOptions{Vector: []float64{1, 2}, SemanticText: "both"}); !errors.Is(err, ErrConfig) {
+		t.Fatalf("expected ConfigError for Vector+SemanticText, got %v", err)
+	}
+	if _, err := ns.Drop(ctx); err != nil {
+		t.Fatalf("Drop failed: %v", err)
+	}
+	if (*calls)[len(*calls)-1].Method != http.MethodDelete {
+		t.Fatalf("expected DELETE on Drop, got %+v", (*calls)[len(*calls)-1])
+	}
+	// Ensure WithTimeout positive works
+	if _, err := NewClient(WithBaseURL("https://kosha.example.com"), WithAPIKey("k"), WithTimeout(5*time.Second)); err != nil {
+		t.Fatalf("valid NewClient failed: %v", err)
 	}
 }

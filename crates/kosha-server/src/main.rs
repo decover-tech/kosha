@@ -58,7 +58,11 @@ mod opensearch_indices;
 mod opensearch_multi;
 mod opensearch_routes;
 mod opensearch_scroll;
+#[cfg(test)]
+mod phase_y_tests;
+mod pinning;
 mod placement;
+mod proxy_protocol;
 mod shard_forward;
 mod shard_split;
 mod synonyms;
@@ -730,6 +734,9 @@ struct AppState {
     /// `KOSHA_QUERY_POOL=pinned`: this pod is in the pinned pool; it keeps
     /// every pinned namespace warm and never forwards.
     pinned_pool: bool,
+    /// Pinned-pool runtime state (#808): membership config, cache-pin tracking,
+    /// per-namespace ready versions, QPS utilization, and routing cache.
+    pinning: pinning::PinningRuntime,
     /// Built once, lazily, only when `ingest_host` is set — no cost on the
     /// ingest pod. Bounded timeout, no built-in retry: a failed forward
     /// (e.g. the ingest pod mid-`Recreate` restart) fails fast and relies on
@@ -3049,6 +3056,10 @@ impl AppState {
             .ok()
             .filter(|u| !u.trim().is_empty() && query_role && !pinned_pool)
             .map(|u| pinned_pool_url_with_scheme(u.trim(), internal_tls::global().peer_scheme()));
+        let pinning = pinning::PinningRuntime::new(pinning::PinnedPoolConfig::from_env(
+            pinned_pool,
+            internal_tls::global().peer_scheme(),
+        ));
 
         // ── Writer lease (#254) ───────────────────────────────────────────
         let lease_ttl = options.writer_lease_ttl.unwrap_or_else(|| {
@@ -3529,6 +3540,7 @@ impl AppState {
             ingest_host,
             pinned_pool_url,
             pinned_pool,
+            pinning,
             write_http_client,
             manifest_follow: manifest_follow::ManifestFollow::new(
                 manifest_follow::refresh_interval_from_env(),
@@ -3937,6 +3949,26 @@ impl AppState {
                 }
             })
             .expect("failed to spawn ingest placement thread");
+    }
+
+    /// Background heartbeat and namespace reconciliation loop for pinned-pool
+    /// query pods (`KOSHA_QUERY_POOL=pinned`, #808).
+    fn spawn_pinned_pool_loop(self: &Arc<Self>) {
+        if !self.pinned_pool {
+            return;
+        }
+        let every = self.pinning.config.heartbeat;
+        let weak = Arc::downgrade(self);
+        std::thread::Builder::new()
+            .name("kosha-pinned-pool".into())
+            .spawn(move || {
+                while let Some(state) = weak.upgrade() {
+                    pinning::reconcile_pinned_pod(&state);
+                    drop(state);
+                    std::thread::sleep(every);
+                }
+            })
+            .expect("failed to spawn pinned pool thread");
     }
 
     /// Renew this writer's leases every TTL/3 (#254). A lease another
@@ -4752,8 +4784,28 @@ impl AppState {
                     self.metrics.record_namespace_load();
                 }
             }
+            let is_pinned_assigned = self.pinned_pool
+                && manifest
+                    .schema
+                    .as_ref()
+                    .and_then(|s| s.pinning)
+                    .is_some_and(|p| {
+                        let live = self
+                            .controller
+                            .lock()
+                            .unwrap()
+                            .list_live_pinned_members()
+                            .unwrap_or_default();
+                        pinning::is_assigned_to(
+                            &ns.0,
+                            p.replicas,
+                            &self.pinning.config.member_id,
+                            &live,
+                        )
+                    });
+            let mut pinned_prewarmed = false;
             if warm {
-                self.prewarm_followed_manifest(ns, &manifest);
+                pinned_prewarmed = self.prewarm_followed_manifest(ns, &manifest);
             }
             println!(
                 "manifest refreshed: ns={} version={} segments={}",
@@ -4765,6 +4817,20 @@ impl AppState {
                 self.indexer.restore_manifest_unloaded(ns.clone(), manifest);
             } else {
                 self.indexer.restore_manifest(ns.clone(), manifest);
+            }
+            if is_pinned_assigned && pinned_prewarmed {
+                pinning::hold_cache_pins(self, ns);
+                self.pinning.mark_local_ready(&ns.0, version);
+                let _ = self.controller.lock().unwrap().upsert_pinned_replica_state(
+                    &kosha_core::PinnedReplicaState {
+                        namespace: ns.0.clone(),
+                        member_id: self.pinning.config.member_id.clone(),
+                        ready: true,
+                        manifest_version: version,
+                        qps: self.pinning.qps.qps(&ns.0),
+                        updated_at_ms: pinning::unix_now_ms(),
+                    },
+                );
             }
         }
         self.manifest_follow.confirm(ns, version, observed_at);
@@ -4862,21 +4928,72 @@ impl AppState {
         Ok(())
     }
 
-    /// Fetch the scoring set of a manifest about to be installed, for
-    /// namespaces listed in `KOSHA_WARMUP_NAMESPACES` (same probe as boot
-    /// warmup's first phase). Fail-open: a miss only costs the first search
-    /// on the new version some latency.
-    fn prewarm_followed_manifest(&self, ns: &NamespaceId, manifest: &kosha_core::Manifest) {
+    /// Fetch segments of a manifest about to be installed, BEFORE the manifest
+    /// switch:
+    /// - For `KOSHA_WARMUP_NAMESPACES`, warms the scoring set (same probe as
+    ///   boot warmup's first phase).
+    /// - For pinned namespaces on a `pinned_pool` pod (#808), warms EVERY file
+    ///   of every segment (scoring, postings, doc_store, vectors, filters) so
+    ///   flush/compaction publishes incur zero cold window.
+    ///
+    /// Returns `true` when pinned pre-warming completed with zero missing files.
+    fn prewarm_followed_manifest(&self, ns: &NamespaceId, manifest: &kosha_core::Manifest) -> bool {
         #[cfg(feature = "s3")]
         {
+            if self.s3_storage.is_none() {
+                return false;
+            }
+            // Pinned-pool pre-warming before manifest swap (#808): warm all
+            // files of new segments before the active manifest advances.
+            if self.pinned_pool {
+                let root_ns = if kosha_core::sharding::shard_index_of(ns).is_some() {
+                    ns.0.rsplit_once('/')
+                        .map(|(r, _)| NamespaceId(r.to_string()))
+                        .unwrap_or_else(|| ns.clone())
+                } else {
+                    ns.clone()
+                };
+                let root_pinning = if root_ns == *ns {
+                    manifest.schema.as_ref().and_then(|s| s.pinning)
+                } else {
+                    self.controller
+                        .lock()
+                        .unwrap()
+                        .try_manifest_cloned(&root_ns)
+                        .ok()
+                        .flatten()
+                        .and_then(|m| m.schema.and_then(|s| s.pinning))
+                };
+                if let Some(p) = root_pinning {
+                    let live = self
+                        .controller
+                        .lock()
+                        .unwrap()
+                        .list_live_pinned_members()
+                        .unwrap_or_default();
+                    if pinning::is_assigned_to(
+                        &root_ns.0,
+                        p.replicas,
+                        &self.pinning.config.member_id,
+                        &live,
+                    ) {
+                        let mut m_clone = manifest.clone();
+                        let ok = self.warm_pinned_manifest_segments(self, ns, &mut m_clone);
+                        if ok {
+                            self.record_pinned_hydration_verdict(ns, &m_clone);
+                        }
+                        return ok;
+                    }
+                }
+            }
             // A shard (#207) is warmed when its sharded root is listed.
             let listed = self.warmup_namespaces.contains(&ns.0)
                 || kosha_core::sharding::shard_index_of(ns).is_some_and(|_| {
                     ns.0.rsplit_once('/')
                         .is_some_and(|(root, _)| self.warmup_namespaces.iter().any(|w| w == root))
                 });
-            if self.s3_storage.is_none() || !listed {
-                return;
+            if !listed {
+                return false;
             }
             let query = warmup_probe_query();
             let outcome = self.hydrate_segments_for_search(
@@ -4904,9 +5021,13 @@ impl AppState {
                     outcome.missing.len()
                 );
             }
+            false
         }
         #[cfg(not(feature = "s3"))]
-        let _ = (ns, manifest);
+        {
+            let _ = (ns, manifest);
+            false
+        }
     }
 
     /// Start the query-role manifest refresher (#232). Every
@@ -10813,6 +10934,7 @@ fn main() {
     }
     state.spawn_writer_lease_renewer();
     state.spawn_ingest_placement_loop();
+    state.spawn_pinned_pool_loop();
     state.spawn_manifest_refresher();
     #[cfg(feature = "s3")]
     state.spawn_background_durability_sweep();
@@ -10829,25 +10951,46 @@ fn main() {
     let listener = TcpListener::bind(&addr).expect("failed to bind HTTP listener");
     let config =
         http::Config::from_env(Duration::from_secs(io_timeout_secs), auth::max_body_bytes());
+    let private_listener = config.private_listen_addr.as_deref().map(|priv_addr| {
+        TcpListener::bind(priv_addr).unwrap_or_else(|e| {
+            fatal(&format!(
+                "failed to bind KOSHA_PRIVATE_LISTEN_ADDR={priv_addr}: {e}"
+            ))
+        })
+    });
     let scheme = if config.tls.is_some() {
         "https"
     } else {
         "http"
     };
-    println!(
-        "kosha-server role={role} listening on {scheme}://{addr} data_dir={data_dir} \
-         max_connections={} max_inflight={}",
-        config.max_connections, config.max_inflight
-    );
+    if let Some(priv_addr) = config.private_listen_addr.as_deref() {
+        println!(
+            "kosha-server role={role} listening on {scheme}://{addr} (private PROXY v2: {scheme}://{priv_addr}) \
+             data_dir={data_dir} max_connections={} max_inflight={}",
+            config.max_connections, config.max_inflight
+        );
+    } else {
+        println!(
+            "kosha-server role={role} listening on {scheme}://{addr} data_dir={data_dir} \
+             max_connections={} max_inflight={}",
+            config.max_connections, config.max_inflight
+        );
+    }
 
     let grace = config.shutdown_grace;
     let signalled = Arc::clone(&state);
-    if let Err(error) = serve_until(listener, Arc::clone(&state), config, async move {
-        http::os_shutdown_signal().await;
-        // No background build starts from here on; running ones finish
-        // while HTTP drains (see `shutdown`).
-        signalled.shutdown.begin();
-    }) {
+    if let Err(error) = serve_until_with_private(
+        listener,
+        private_listener,
+        Arc::clone(&state),
+        config,
+        async move {
+            http::os_shutdown_signal().await;
+            // No background build starts from here on; running ones finish
+            // while HTTP drains (see `shutdown`).
+            signalled.shutdown.begin();
+        },
+    ) {
         fatal(&format!("HTTP server failed: {error}"));
     }
     // SIGTERM/SIGINT: the listener is closed and in-flight requests are
@@ -10924,6 +11067,7 @@ fn finish_shutdown(state: &AppState, deadline: Instant) -> ShutdownReport {
         );
     }
     placement::shutdown_handoff(state, deadline);
+    pinning::shutdown_pinned_pod(state);
     let released = state.writer_leases.release_all(&state.controller);
     state.flush_usage_on_shutdown();
     ShutdownReport {
@@ -11044,14 +11188,25 @@ const SHUTDOWN_FLUSH_RETRY: Duration = Duration::from_millis(50);
 /// Serve HTTP on `listener` until `shutdown` resolves, then drain (see
 /// `http.rs`). Every request runs [`dispatch`] on the server's bounded
 /// blocking pool; the rayon scoring pool is untouched.
+#[cfg(test)]
 fn serve_until(
     listener: TcpListener,
     state: Arc<AppState>,
     config: http::Config,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
+    serve_until_with_private(listener, None, state, config, shutdown)
+}
+
+fn serve_until_with_private(
+    listener: TcpListener,
+    private_listener: Option<TcpListener>,
+    state: Arc<AppState>,
+    config: http::Config,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
     let handler: http::Handler = Arc::new(move |request| dispatch(&state, request));
-    http::run(listener, config, handler, shutdown)
+    http::run_with_private_listener(listener, private_listener, config, handler, shutdown)
 }
 
 /// Serve until the process exits, with the environment's HTTP settings.
@@ -11161,14 +11316,20 @@ fn dispatch_request(state: &AppState, request: http::Request) -> http::Response 
         tenant_key,
         acting_for,
     } = request_caller(state, &headers, &mut request_line, &body);
-    // Private-only organizations (#807): a tenant credential from outside
-    // the PrivateLink / PSC subnets is refused. Admin credentials, used
-    // from inside the cluster, are not subject to it.
-    if acting_for.is_none() {
-        if let Ok(tenant) = &authentication {
-            if let Err(denied) = private_network::global().check(tenant, &headers) {
-                authentication = Err(denied);
-            }
+    // Private-only organizations (#807): enforce both pod-level CIDR policy
+    // and DB-backed org `network_policy` (private_only + allowed_vpce_ids).
+    // Admin and internal service credentials are never subject to it.
+    if let (Some(principal), None) = (&tenant_key, &acting_for) {
+        let trust_forwarded = (state.role == role::Role::Ingest || state.pinned_pool)
+            && (headers.contains_key(http::INTERNAL_CLIENT_CERT_HEADER)
+                || ip_allowlist::peer_is_trusted(&headers));
+        if let Err(denied) = private_network::check_request(
+            &state.orgs,
+            &principal.tenant,
+            &headers,
+            trust_forwarded,
+        ) {
+            authentication = Err(denied);
         }
     }
     // The key's grant, for the handlers that narrow their answer to it
@@ -12361,9 +12522,11 @@ fn search_namespace(request_line: &str) -> Option<&str> {
 }
 
 /// G31 (#808): on a shared-pool query pod, a search of a pinned namespace
-/// goes to the pinned pool (`KOSHA_PINNED_POOL_URL`). `None` = serve it
-/// here: not pinned, already forwarded once, or the pool is unreachable
-/// (counted in `kosha_pinned_fallback_total`).
+/// routes to one of its rendezvous-assigned pinned pods (preferring ready
+/// replicas, rotating round-robin; falling back to `KOSHA_PINNED_POOL_URL` when
+/// no dynamic members are registered). `None` = serve locally on the shared
+/// pool: not pinned, already forwarded once, or every assigned pinned pod is
+/// unreachable (counted in `kosha_pinned_fallback_total`, never returning 5xx).
 fn forward_pinned_search(
     state: &AppState,
     tenant: &str,
@@ -12374,7 +12537,6 @@ fn forward_pinned_search(
     if state.pinned_pool {
         return None;
     }
-    let url = state.pinned_pool_url.as_deref()?;
     let client = state.write_http_client.as_ref()?;
     if headers
         .keys()
@@ -12383,26 +12545,48 @@ fn forward_pinned_search(
         return None;
     }
     let ns = NamespaceId(tenant_namespace(tenant, search_namespace(request_line)?));
-    let pinned = state
+    let pinning_cfg = state
         .indexer
         .manifest_shared(&ns)
-        .is_some_and(|m| m.schema.as_ref().is_some_and(|s| s.pinning.is_some()));
-    if !pinned {
+        .and_then(|m| m.schema.as_ref().and_then(|s| s.pinning))
+        .or_else(|| {
+            state
+                .controller
+                .lock()
+                .unwrap()
+                .try_manifest_cloned(&ns)
+                .ok()
+                .flatten()
+                .and_then(|m| m.schema.and_then(|s| s.pinning))
+        })?;
+    let targets = pinning::route_targets(&ns, pinning_cfg.replicas, state);
+    if targets.is_empty() {
         return None;
     }
-    let mut headers = headers.clone();
-    headers.insert(PINNED_HOP_HEADER.into(), "1".into());
-    let response = forward_to_ingest(client, url, request_line, &headers, body);
-    if response.starts_with("HTTP/1.1 503") && response.contains("ingest_unreachable") {
-        PINNED_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        state.metrics.record_pinned_fallback();
+    let mut fwd_headers = headers.clone();
+    fwd_headers.insert(PINNED_HOP_HEADER.into(), "1".into());
+    for url in &targets {
+        let response = forward_to_ingest(client, url, request_line, &fwd_headers, body);
+        let is_transport_failure = response.starts_with("HTTP/1.1 503")
+            && response.contains("ingest_unreachable")
+            || response.starts_with("HTTP/1.1 502")
+            || response.starts_with("HTTP/1.1 504");
+        if !is_transport_failure {
+            return Some(response);
+        }
+        state.pinning.invalidate_members_cache();
         eprintln!(
-            "WARN: pinned pool {url} unreachable; serving {} on the shared pool",
+            "WARN: pinned replica {url} unreachable for {}; trying next replica or shared fallback",
             ns.0
         );
-        return None;
     }
-    Some(response)
+    PINNED_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    state.metrics.record_pinned_fallback();
+    eprintln!(
+        "WARN: all pinned replicas unreachable; serving {} on the shared pool",
+        ns.0
+    );
+    None
 }
 
 fn forward_to_ingest(
@@ -12431,6 +12615,8 @@ fn forward_to_ingest(
             || k.eq_ignore_ascii_case("content-length")
             || k.eq_ignore_ascii_case("x-request-id")
             || k.eq_ignore_ascii_case("x-forwarded-for")
+            || k.eq_ignore_ascii_case(http::FORWARDED_PRIVATE_INGRESS_HEADER)
+            || k.eq_ignore_ascii_case(http::FORWARDED_VPCE_ID_HEADER)
         {
             continue;
         }
@@ -12440,6 +12626,16 @@ fn forward_to_ingest(
     // allowlist check (#812); ingest believes it when it trusts this pod.
     if let Some(client) = ip_allowlist::forwarded_client(headers) {
         req = req.header("x-forwarded-for", client.to_string());
+    }
+    // Forward verified PrivateLink metadata to ingest / pinned pods (#807).
+    if headers
+        .get(http::PRIVATE_INGRESS_HEADER)
+        .is_some_and(|v| v == "1")
+    {
+        req = req.header(http::FORWARDED_PRIVATE_INGRESS_HEADER, "1");
+    }
+    if let Some(vpce_id) = headers.get(http::VPCE_ID_HEADER) {
+        req = req.header(http::FORWARDED_VPCE_ID_HEADER, vpce_id);
     }
     req = req.header("x-request-id", api_error::current_request_id());
     if !body.is_empty() {
@@ -16429,6 +16625,9 @@ fn search_post_in(
                 phases.score_wall_ms,
                 result.knn_degraded_segments.unwrap_or(0),
             );
+            if state.pinned_pool {
+                state.pinning.qps.record(&ns.0);
+            }
             state.record_search_access(&ns, manifest, search_query, &phases, &hydration);
             state.record_cache_reads(&ns, manifest, search_query, &phases, cache_read_at);
             #[cfg(feature = "s3")]
@@ -17864,14 +18063,25 @@ fn handle_put_shards_with_ns(
 }
 
 /// `GET /v1/namespaces/{ns}/schema` — the namespace schema, `{}` if none.
-/// The namespace's pinning (G31, #808) as `/metadata` reports it.
-fn pinning_json(pinning: Option<kosha_core::Pinning>, state: &AppState) -> serde_json::Value {
-    match pinning {
-        Some(p) => serde_json::json!({
-            "replicas": p.replicas,
-            "pool": if state.pinned_pool_url.is_some() { "pinned" } else { "unconfigured" },
-        }),
-        None => serde_json::Value::Null,
+/// The namespace's pinning (G31, #808) as `/metadata` and `/stats` report it.
+fn pinning_json(
+    ns: &NamespaceId,
+    manifest_version: u64,
+    pinning: Option<kosha_core::Pinning>,
+    state: &AppState,
+) -> serde_json::Value {
+    pinning::pinning_status_json(ns, manifest_version, pinning, state)
+}
+
+/// Total stored bytes of `ns` (summing shards when `ns` is sharded).
+fn pinned_namespace_bytes(state: &AppState, ns: &NamespaceId) -> u64 {
+    if let Some(shards) = state.indexer.shard_count(ns) {
+        kosha_core::sharding::shard_namespaces(ns, shards)
+            .iter()
+            .map(|shard| usage::namespace_stored_bytes(state, shard).unwrap_or(0))
+            .fold(0u64, u64::saturating_add)
+    } else {
+        usage::namespace_stored_bytes(state, ns).unwrap_or(0)
     }
 }
 
@@ -17884,15 +18094,21 @@ fn handle_get_metadata_with_ns(namespace: &str, tenant: &str, state: &AppState) 
     match state.indexer.manifest_shared(&ns) {
         Some(manifest) => json_ok(&serde_json::json!({
             "namespace": namespace,
-            "pinning": pinning_json(manifest.schema.as_ref().and_then(|s| s.pinning), state),
+            "pinning": pinning_json(
+                &ns,
+                manifest.version,
+                manifest.schema.as_ref().and_then(|s| s.pinning),
+                state,
+            ),
         })),
         None => namespace_not_found(&ns.0),
     }
 }
 
-/// `POST /v1/namespaces/{ns}/metadata` with `{"pinning": {"replicas": N}}`
+/// `PATCH`/`POST /v1/namespaces/{ns}/metadata` with `{"pinning": {"replicas": N}}`
 /// (G31, #808): reserve `N` dedicated query replicas for the namespace.
-/// `N = 0` or `"pinning": null` unpins.
+/// `N = 0` or `"pinning": null` unpins. Enforces per-plan replica limits and
+/// rejects pod disk over-commit with `409 Conflict`.
 fn handle_put_metadata_with_ns(
     namespace: &str,
     tenant: &str,
@@ -17908,6 +18124,22 @@ fn handle_put_metadata_with_ns(
         Ok(pinning) => pinning,
         Err(e) => return api_error(ErrorCode::InvalidArgument, &e),
     };
+    // Enforce per-plan replica cap when configured (#808).
+    if let Some(p) = pinning {
+        if let Some(plan_max) = state.tenant_limits.max_pinned_replicas(tenant) {
+            if p.replicas > plan_max {
+                return ApiError::new(
+                    ErrorCode::PermissionDenied,
+                    format!(
+                        "pinning.replicas ({}) exceeds plan limit ({plan_max})",
+                        p.replicas
+                    ),
+                )
+                .detail("max_pinned_replicas", plan_max)
+                .into_raw();
+            }
+        }
+    }
     // Refused while a delete of it runs here (`delete_gate`); held to the answer.
     let _gate = match state.enter_write(&ns) {
         Ok(gate) => gate,
@@ -17916,13 +18148,76 @@ fn handle_put_metadata_with_ns(
     let Some(manifest) = state.indexer.manifest_shared(&ns) else {
         return namespace_not_found(&ns.0);
     };
+    // Over-commit check (#808): pinned bytes exceeding assigned pod disk
+    // capacity returns `409 Conflict` instead of silently evicting later.
+    if let Some(p) = pinning {
+        let live_members = state
+            .controller
+            .lock()
+            .unwrap()
+            .list_live_pinned_members()
+            .unwrap_or_default();
+        let fallback_cap = if state.pinning.config.capacity_override_bytes > 0 {
+            state.pinning.config.capacity_override_bytes
+        } else if state.pinned_pool {
+            state.cache.max_bytes().unwrap_or(0)
+        } else {
+            0
+        };
+        if !live_members.is_empty() || fallback_cap > 0 {
+            let target_bytes = pinned_namespace_bytes(state, &ns);
+            let all_ns = state.controller.lock().unwrap().list_namespaces();
+            let mut other_pinned: Vec<(String, u32, u64)> = Vec::new();
+            for other in all_ns {
+                if other == ns || kosha_core::sharding::shard_index_of(&other).is_some() {
+                    continue;
+                }
+                let other_p = state
+                    .controller
+                    .lock()
+                    .unwrap()
+                    .try_manifest_cloned(&other)
+                    .ok()
+                    .flatten()
+                    .and_then(|m| m.schema.and_then(|s| s.pinning))
+                    .or_else(|| {
+                        state
+                            .indexer
+                            .manifest_shared(&other)
+                            .and_then(|m| m.schema.as_ref().and_then(|s| s.pinning))
+                    });
+                if let Some(op) = other_p {
+                    let bytes = pinned_namespace_bytes(state, &other);
+                    other_pinned.push((other.0, op.replicas, bytes));
+                }
+            }
+            if let Err(over) = pinning::check_overcommit(
+                &ns.0,
+                p.replicas,
+                target_bytes,
+                &other_pinned,
+                &live_members,
+                fallback_cap,
+            ) {
+                return ApiError::new(ErrorCode::Conflict, over.to_string())
+                    .detail("member_id", over.member_id)
+                    .detail("required_bytes", over.required_bytes)
+                    .detail("capacity_bytes", over.capacity_bytes)
+                    .into_raw();
+            }
+        }
+    }
     let mut schema = manifest.schema.clone().unwrap_or_default();
+    let mut version = manifest.version;
     if schema.pinning != pinning {
         schema.pinning = pinning;
         match state.indexer.set_schema(&ns, schema) {
             Ok(true) => {
                 if let Err(e) = state.publish_namespace(&ns) {
                     return publication_error("publication failed", &e);
+                }
+                if let Some(updated) = state.indexer.manifest_shared(&ns) {
+                    version = updated.version;
                 }
             }
             Ok(false) => {}
@@ -17931,7 +18226,7 @@ fn handle_put_metadata_with_ns(
     }
     json_ok(&serde_json::json!({
         "namespace": namespace,
-        "pinning": pinning_json(pinning, state),
+        "pinning": pinning_json(&ns, version, pinning, state),
     }))
 }
 
@@ -18720,11 +19015,13 @@ fn handle_namespace_stats(namespace: &str, tenant: &str, state: &AppState) -> St
         "version": manifest.version,
         "manifest_version": manifest.version,
     });
-    if let Some(manifest) = state
-        .indexer
-        .manifest_shared(&NamespaceId(tenant_namespace(tenant, namespace)))
-    {
-        body["pinning"] = pinning_json(manifest.schema.as_ref().and_then(|s| s.pinning), state);
+    if let Some(manifest) = state.indexer.manifest_shared(&root_id) {
+        body["pinning"] = pinning_json(
+            &root_id,
+            manifest.version,
+            manifest.schema.as_ref().and_then(|s| s.pinning),
+            state,
+        );
     }
     // This pod's flush and publish figures, when it writes the namespace (#785).
     if let Some(ingest) = state.ingest_stats.namespace(&root_id) {
@@ -22143,6 +22440,42 @@ mod tests {
         }
         fn remove_ingest_member(&mut self, member_id: &str) -> Result<(), KoshaError> {
             ControlStore::remove_ingest_member(&mut *self.inner.lock().unwrap(), member_id)
+        }
+        fn heartbeat_pinned_member(
+            &mut self,
+            member: &kosha_core::PinnedMember,
+            ttl: Duration,
+        ) -> Result<(), KoshaError> {
+            ControlStore::heartbeat_pinned_member(&mut *self.inner.lock().unwrap(), member, ttl)
+        }
+        fn list_live_pinned_members(&self) -> Result<Vec<kosha_core::PinnedMember>, KoshaError> {
+            ControlStore::list_live_pinned_members(&*self.inner.lock().unwrap())
+        }
+        fn remove_pinned_member(&mut self, member_id: &str) -> Result<(), KoshaError> {
+            ControlStore::remove_pinned_member(&mut *self.inner.lock().unwrap(), member_id)
+        }
+        fn upsert_pinned_replica_state(
+            &mut self,
+            state: &kosha_core::PinnedReplicaState,
+        ) -> Result<(), KoshaError> {
+            ControlStore::upsert_pinned_replica_state(&mut *self.inner.lock().unwrap(), state)
+        }
+        fn remove_pinned_replica_state(
+            &mut self,
+            namespace: &str,
+            member_id: &str,
+        ) -> Result<(), KoshaError> {
+            ControlStore::remove_pinned_replica_state(
+                &mut *self.inner.lock().unwrap(),
+                namespace,
+                member_id,
+            )
+        }
+        fn list_pinned_replica_states(
+            &self,
+            namespace: &str,
+        ) -> Result<Vec<kosha_core::PinnedReplicaState>, KoshaError> {
+            ControlStore::list_pinned_replica_states(&*self.inner.lock().unwrap(), namespace)
         }
         fn compare_and_swap_manifest_fenced(
             &mut self,
@@ -36523,6 +36856,34 @@ mod tests {
                         || dest.exists()
                         || !warm_run::warm_fetches(manifest, seg, &name)
                     {
+                        continue;
+                    }
+                    o.bytes += fs::copy(f.path(), &dest).unwrap();
+                    o.files += 1;
+                }
+            }
+            o
+        }
+
+        fn warm_pinned_extras(
+            &self,
+            ns: &NamespaceId,
+            _manifest: &kosha_core::Manifest,
+            segments: &[String],
+        ) -> warm_run::BatchOutcome {
+            let mut o = warm_run::BatchOutcome::default();
+            for seg in segments {
+                let from = self.remote.join(&ns.0).join(seg);
+                let to = self.local.join(&ns.0).join(seg);
+                fs::create_dir_all(&to).unwrap();
+                for f in fs::read_dir(&from).unwrap().flatten() {
+                    let name = f.file_name().to_string_lossy().into_owned();
+                    let is_extra = name == kosha_core::FILTERS_BIN_FILE
+                        || kosha_core::is_filter_column_file(&name)
+                        || name == kosha_segment::DOC_VECTORS_FILE
+                        || name == "sort_keys.bin";
+                    let dest = to.join(&name);
+                    if !is_extra || !f.path().is_file() || dest.exists() {
                         continue;
                     }
                     o.bytes += fs::copy(f.path(), &dest).unwrap();

@@ -2,13 +2,13 @@ apiVersion: v1
 kind: Service
 metadata:
   name: kosha-private-aws
-  namespace: kosha
   annotations:
-    # Internal NLB for a VPC endpoint service (PrivateLink). Delete this file
-    # from the component's resources on GKE.
+    # Internal NLB for an AWS PrivateLink VPC endpoint service (#807).
+    # Delete this file from the component's resources on GKE.
     service.beta.kubernetes.io/aws-load-balancer-type: external
     service.beta.kubernetes.io/aws-load-balancer-nlb-target-type: ip
     service.beta.kubernetes.io/aws-load-balancer-scheme: internal
+    service.beta.kubernetes.io/aws-load-balancer-proxy-protocol: "*"
     service.beta.kubernetes.io/aws-load-balancer-cross-zone-load-balancing-enabled: "true"
     # Subnets dedicated to this NLB; their CIDRs go in
     # KOSHA_PRIVATE_NETWORK_CIDRS. Set per environment.
@@ -21,4 +21,4 @@ spec:
   ports:
     - name: https
       port: 443
-      targetPort: 8080
+      targetPort: private

@@ -384,7 +384,9 @@ pub(super) fn route_inner(
         return handle_put_schema_with_ns(&ns, tenant, body, state);
     }
 
-    if let Some(ns) = extract_namespace(request_line, "POST /v1/namespaces/", "/metadata") {
+    if let Some(ns) = extract_namespace(request_line, "POST /v1/namespaces/", "/metadata")
+        .or_else(|| extract_namespace(request_line, "PATCH /v1/namespaces/", "/metadata"))
+    {
         return crate::handle_put_metadata_with_ns(&ns, tenant, body, state);
     }
     if let Some(ns) = extract_namespace(request_line, "GET /v1/namespaces/", "/metadata") {

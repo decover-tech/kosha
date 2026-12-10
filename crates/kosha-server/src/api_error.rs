@@ -28,7 +28,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// The contract revision (`info.version` of the checked-in OpenAPI
 /// documents), sent as `Kosha-Api-Version` on every response. A test keeps
 /// it equal to the spec.
-pub(crate) const API_VERSION: &str = "1.15.0";
+pub(crate) const API_VERSION: &str = "1.16.0";
 
 /// The delay a retryable error advertises when its call site knows no
 /// better one.
@@ -43,6 +43,7 @@ pub(crate) enum ErrorCode {
     Unauthenticated,
     PaymentRequired,
     PermissionDenied,
+    PrivateNetworkRequired,
     IpNotAllowed,
     NamespaceQuotaExceeded,
     DocQuotaExceeded,
@@ -70,12 +71,13 @@ pub(crate) enum ErrorCode {
 impl ErrorCode {
     /// Every code, in the order docs/api/errors.md lists them.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) const ALL: [ErrorCode; 27] = [
+    pub(crate) const ALL: [ErrorCode; 28] = [
         Self::InvalidArgument,
         Self::InvalidQuery,
         Self::Unauthenticated,
         Self::PaymentRequired,
         Self::PermissionDenied,
+        Self::PrivateNetworkRequired,
         Self::IpNotAllowed,
         Self::NamespaceQuotaExceeded,
         Self::DocQuotaExceeded,
@@ -107,6 +109,7 @@ impl ErrorCode {
             Self::Unauthenticated => "unauthenticated",
             Self::PaymentRequired => "payment_required",
             Self::PermissionDenied => "permission_denied",
+            Self::PrivateNetworkRequired => "private_network_required",
             Self::IpNotAllowed => "ip_not_allowed",
             Self::NamespaceQuotaExceeded => "namespace_quota_exceeded",
             Self::DocQuotaExceeded => "doc_quota_exceeded",
@@ -138,6 +141,7 @@ impl ErrorCode {
             Self::Unauthenticated => 401,
             Self::PaymentRequired => 402,
             Self::PermissionDenied
+            | Self::PrivateNetworkRequired
             | Self::IpNotAllowed
             | Self::NamespaceQuotaExceeded
             | Self::DocQuotaExceeded
@@ -195,6 +199,9 @@ impl ErrorCode {
             }
             Self::PermissionDenied => {
                 "The key may not do this: the admin or internal credential is required, or a scoped key lacks the scope or namespace."
+            }
+            Self::PrivateNetworkRequired => {
+                "This organization requires requests to arrive through an allowlisted private endpoint (AWS PrivateLink / GCP Private Service Connect)."
             }
             Self::NamespaceQuotaExceeded => "The tenant is at its namespace quota.",
             Self::DocQuotaExceeded => "The namespace is at its document quota.",

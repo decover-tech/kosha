@@ -22,6 +22,26 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./rag": {
+      "types": "./dist/rag.d.ts",
+      "default": "./dist/rag.js"
+    },
+    "./ai": {
+      "types": "./dist/ai/index.d.ts",
+      "default": "./dist/ai/index.js"
+    },
+    "./ai/vercel": {
+      "types": "./dist/ai/vercel.d.ts",
+      "default": "./dist/ai/vercel.js"
+    },
+    "./ai/langchain": {
+      "types": "./dist/ai/langchain.d.ts",
+      "default": "./dist/ai/langchain.js"
+    },
+    "./ai/mastra": {
+      "types": "./dist/ai/mastra.d.ts",
+      "default": "./dist/ai/mastra.js"
+    },
     "./compat/turbopuffer": {
       "types": "./dist/compat/turbopuffer.d.ts",
       "default": "./dist/compat/turbopuffer.js"

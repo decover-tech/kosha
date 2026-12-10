@@ -483,7 +483,12 @@ export interface paths {
         delete?: never;
         options?: never;
         head?: never;
-        patch?: never;
+        /**
+         * Pin or unpin the namespace to `replicas` dedicated warm query replicas
+         *     (G31, #808). `replicas: 0` or `"pinning": null` unpins. Rejects pod disk
+         *     over-commit with 409 `conflict`. Requires an admin key.
+         */
+        patch: operations["KoshaService_PatchNamespaceMetadata"];
         trace?: never;
     };
     "/v1/namespaces/{namespace}/msearch": {
@@ -862,6 +867,9 @@ export interface components {
              *     or max_staleness_seconds, which the batch sets for all of them).
              */
             queries: components["schemas"]["v1SearchRequest"][];
+        };
+        KoshaServicePatchNamespaceMetadataBody: {
+            pinning?: components["schemas"]["v1NamespacePinning"];
         };
         KoshaServicePutNamespaceMetadataBody: {
             pinning?: components["schemas"]["v1NamespacePinning"];
@@ -1308,7 +1316,7 @@ export interface components {
              *     `retryable`: codes are added without a new API version.
              * @enum {string}
              */
-            code?: "invalid_argument" | "invalid_query" | "unauthenticated" | "payment_required" | "permission_denied" | "ip_not_allowed" | "namespace_quota_exceeded" | "doc_quota_exceeded" | "vector_dims_exceeded" | "not_found" | "namespace_not_found" | "method_not_allowed" | "request_timeout" | "already_exists" | "conflict" | "write_conflict" | "legacy_route_disabled" | "payload_too_large" | "tenant_qps_exceeded" | "tenant_concurrency_exceeded" | "tenant_write_rate_exceeded" | "tenant_queue_full" | "overloaded" | "internal" | "not_implemented" | "upstream_error" | "unavailable";
+            code?: "invalid_argument" | "invalid_query" | "unauthenticated" | "payment_required" | "permission_denied" | "private_network_required" | "ip_not_allowed" | "namespace_quota_exceeded" | "doc_quota_exceeded" | "vector_dims_exceeded" | "not_found" | "namespace_not_found" | "method_not_allowed" | "request_timeout" | "already_exists" | "conflict" | "write_conflict" | "legacy_route_disabled" | "payload_too_large" | "tenant_qps_exceeded" | "tenant_concurrency_exceeded" | "tenant_write_rate_exceeded" | "tenant_queue_full" | "overloaded" | "internal" | "not_implemented" | "upstream_error" | "unavailable";
             /** @description Code-specific detail. Keys are only ever added. */
             details?: Record<string, unknown>;
             /** @description Human-readable. Not stable: never parse it. */
@@ -1738,14 +1746,36 @@ export interface components {
         v1NamespacePinning: {
             /**
              * @description "pinned" when this deployment runs a pinned query pool
-             *     (`KOSHA_PINNED_POOL_URL`), "unconfigured" otherwise. Output only.
+             *     (`KOSHA_PINNED_POOL_URL` or live pinned members), "unconfigured" otherwise.
+             *     Output only.
              */
             readonly pool?: string;
+            /**
+             * Format: int64
+             * @description Number of assigned pinned replicas currently ready at the latest manifest.
+             *     Output only.
+             */
+            readonly ready_replicas?: number;
+            /**
+             * @description Per-replica readiness and QPS state for each assigned pinned pod.
+             *     Output only.
+             */
+            readonly replica_states?: components["schemas"]["v1PinnedReplicaStatus"][];
             /**
              * Format: int64
              * @description Dedicated query replicas, 1 to 16. 0 unpins.
              */
             replicas?: number;
+            /**
+             * @description Overall pinning readiness: "ready", "warming", "degraded", or
+             *     "unconfigured". Output only.
+             */
+            readonly status?: string;
+            /**
+             * Format: double
+             * @description Observed average queries per second per reserved replica. Output only.
+             */
+            readonly utilization?: number;
         };
         v1NamespaceSchema: {
             /** @description Analyzer for Text fields not listed in `fields`. Empty = "standard". */
@@ -1789,6 +1819,26 @@ export interface components {
             honours_indexed?: boolean;
             /** @description Refuse writes and deletes with 403 while reads keep working (#823). */
             read_only?: boolean;
+        };
+        v1PatchNamespaceMetadataResponse: {
+            namespace?: string;
+            pinning?: components["schemas"]["v1NamespacePinning"];
+        };
+        v1PinnedReplicaStatus: {
+            /**
+             * Format: uint64
+             * @description Manifest version currently local on this pod.
+             */
+            manifest_version?: string;
+            /** @description Pinned query pod identifier. */
+            member_id?: string;
+            /**
+             * Format: double
+             * @description Observed queries per second handled by this replica.
+             */
+            qps?: number;
+            /** @description True once every live segment of the namespace is fully local on this pod. */
+            ready?: boolean;
         };
         v1PutNamespaceMetadataResponse: {
             namespace?: string;
@@ -6936,6 +6986,168 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["v1PutNamespaceMetadataResponse"];
+                };
+            };
+            /** @description invalid_argument, invalid_query */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description unauthenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description payment_required (billing refuses the operation for the account's standing) */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description permission_denied and quota codes */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description not_found, namespace_not_found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description method_not_allowed; the `Allow` header lists the methods the path takes */
+            405: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description request_timeout: the request body did not arrive in time; retry after `Retry-After` seconds */
+            408: {
+                headers: {
+                    /** @description Seconds to wait before retrying. */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds */
+            409: {
+                headers: {
+                    /** @description Seconds to wait before retrying; sent with write_conflict only. */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description payload_too_large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description overloaded and tenant rate limits; retry after `Retry-After` seconds */
+            429: {
+                headers: {
+                    /** @description Seconds to wait before retrying. */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description internal */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description not_implemented: this server was built or configured without the feature (an embedding provider, s3, postgres); not retryable */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description upstream_error: a provider the server called (embedding) failed; retry after `Retry-After` seconds */
+            502: {
+                headers: {
+                    /** @description Seconds to wait before retrying. */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description unavailable; retry after `Retry-After` seconds */
+            503: {
+                headers: {
+                    /** @description Seconds to wait before retrying. */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+        };
+    };
+    KoshaService_PatchNamespaceMetadata: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                namespace: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["KoshaServicePatchNamespaceMetadataBody"];
+            };
+        };
+        responses: {
+            /** @description A successful response. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1PatchNamespaceMetadataResponse"];
                 };
             };
             /** @description invalid_argument, invalid_query */

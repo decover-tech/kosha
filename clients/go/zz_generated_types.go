@@ -84,6 +84,7 @@ const (
 	V1ErrorResponseCodePayloadTooLarge           V1ErrorResponseCode = "payload_too_large"
 	V1ErrorResponseCodePaymentRequired           V1ErrorResponseCode = "payment_required"
 	V1ErrorResponseCodePermissionDenied          V1ErrorResponseCode = "permission_denied"
+	V1ErrorResponseCodePrivateNetworkRequired    V1ErrorResponseCode = "private_network_required"
 	V1ErrorResponseCodeRequestTimeout            V1ErrorResponseCode = "request_timeout"
 	V1ErrorResponseCodeTenantConcurrencyExceeded V1ErrorResponseCode = "tenant_concurrency_exceeded"
 	V1ErrorResponseCodeTenantQpsExceeded         V1ErrorResponseCode = "tenant_qps_exceeded"
@@ -323,6 +324,11 @@ type KoshaServiceMultiSearchBody struct {
 
 // KoshaServiceMultiSearchBodyConsistency As SearchRequest.consistency, for every query of the batch.
 type KoshaServiceMultiSearchBodyConsistency string
+
+// KoshaServicePatchNamespaceMetadataBody defines model for KoshaServicePatchNamespaceMetadataBody.
+type KoshaServicePatchNamespaceMetadataBody struct {
+	Pinning *V1NamespacePinning `json:"pinning,omitempty"`
+}
 
 // KoshaServicePutNamespaceMetadataBody defines model for KoshaServicePutNamespaceMetadataBody.
 type KoshaServicePutNamespaceMetadataBody struct {
@@ -1243,11 +1249,27 @@ type V1NamespaceIngestStats struct {
 // V1NamespacePinning defines model for v1NamespacePinning.
 type V1NamespacePinning struct {
 	// Pool "pinned" when this deployment runs a pinned query pool
-	// (`KOSHA_PINNED_POOL_URL`), "unconfigured" otherwise. Output only.
+	// (`KOSHA_PINNED_POOL_URL` or live pinned members), "unconfigured" otherwise.
+	// Output only.
 	Pool *string `json:"pool,omitempty"`
+
+	// ReadyReplicas Number of assigned pinned replicas currently ready at the latest manifest.
+	// Output only.
+	ReadyReplicas *int64 `json:"ready_replicas,omitempty"`
+
+	// ReplicaStates Per-replica readiness and QPS state for each assigned pinned pod.
+	// Output only.
+	ReplicaStates *[]V1PinnedReplicaStatus `json:"replica_states,omitempty"`
 
 	// Replicas Dedicated query replicas, 1 to 16. 0 unpins.
 	Replicas *int64 `json:"replicas,omitempty"`
+
+	// Status Overall pinning readiness: "ready", "warming", "degraded", or
+	// "unconfigured". Output only.
+	Status *string `json:"status,omitempty"`
+
+	// Utilization Observed average queries per second per reserved replica. Output only.
+	Utilization *float64 `json:"utilization,omitempty"`
 }
 
 // V1NamespaceSchema defines model for v1NamespaceSchema.
@@ -1294,6 +1316,27 @@ type V1NamespaceSchema struct {
 // natural-language questions; documents matching more terms still rank
 // higher).
 type V1NamespaceSchemaDefaultOperator string
+
+// V1PatchNamespaceMetadataResponse defines model for v1PatchNamespaceMetadataResponse.
+type V1PatchNamespaceMetadataResponse struct {
+	Namespace *string             `json:"namespace,omitempty"`
+	Pinning   *V1NamespacePinning `json:"pinning,omitempty"`
+}
+
+// V1PinnedReplicaStatus defines model for v1PinnedReplicaStatus.
+type V1PinnedReplicaStatus struct {
+	// ManifestVersion Manifest version currently local on this pod.
+	ManifestVersion *string `json:"manifest_version,omitempty"`
+
+	// MemberId Pinned query pod identifier.
+	MemberId *string `json:"member_id,omitempty"`
+
+	// Qps Observed queries per second handled by this replica.
+	Qps *float64 `json:"qps,omitempty"`
+
+	// Ready True once every live segment of the namespace is fully local on this pod.
+	Ready *bool `json:"ready,omitempty"`
+}
 
 // V1PutNamespaceMetadataResponse defines model for v1PutNamespaceMetadataResponse.
 type V1PutNamespaceMetadataResponse struct {
@@ -1875,6 +1918,9 @@ type KoshaServiceFlushJSONRequestBody = KoshaServiceFlushBody
 
 // KoshaServiceHintCacheWarmJSONRequestBody defines body for KoshaServiceHintCacheWarm for application/json ContentType.
 type KoshaServiceHintCacheWarmJSONRequestBody = KoshaServiceHintCacheWarmBody
+
+// KoshaServicePatchNamespaceMetadataJSONRequestBody defines body for KoshaServicePatchNamespaceMetadata for application/json ContentType.
+type KoshaServicePatchNamespaceMetadataJSONRequestBody = KoshaServicePatchNamespaceMetadataBody
 
 // KoshaServicePutNamespaceMetadataJSONRequestBody defines body for KoshaServicePutNamespaceMetadata for application/json ContentType.
 type KoshaServicePutNamespaceMetadataJSONRequestBody = KoshaServicePutNamespaceMetadataBody

@@ -92,19 +92,30 @@ scoring is — so this is cheap.
 
 ## Namespace pinning (dedicated query pool)
 
-`POST /v1/namespaces/{ns}/metadata {"pinning": {"replicas": N}}` (admin
-key, N 1 to 16; `0` or `null` unpins) marks a namespace pinned (#808). The
-opt-in component `components/pinned-pool` adds the `kosha-query-pinned`
-Deployment (`KOSHA_QUERY_POOL=pinned`, no HPA) and its internal Service, and
-sets `KOSHA_PINNED_POOL_URL` on the shared `kosha-query` pods:
+`PATCH` (or `POST`) `/v1/namespaces/{ns}/metadata {"pinning": {"replicas": N}}`
+(admin key, N 1 to 16 bounded by the plan's `max_pinned_replicas`; `0` or
+`null` unpins; `409 conflict` on pod disk over-commit) pins a namespace to
+dedicated warm query replicas (#808). The opt-in component
+`components/pinned-pool` adds the `kosha-query-pinned` Deployment
+(`KOSHA_QUERY_POOL=pinned`, no HPA) and its internal Service, and sets
+`KOSHA_PINNED_POOL_URL` on the shared `kosha-query` pods:
 
-- Pinned-pool pods warm every pinned namespace ahead of usage-ranked ones.
-- Shared pods forward a pinned namespace's `search`/`msearch` to the pinned
-  pool. When it is unreachable they serve the search themselves and count it
-  in `kosha_pinned_fallback_total`.
-- Usage snapshots bill `pinned_bytes` = `stored_bytes` x replicas per hour.
+- Pinned-pool pods heartbeat into `kosha.pinned_members` and use rendezvous
+  (HRW) placement to assign each pinned namespace to `N` pods.
+- Pinned namespaces are discovered and warmed 100% locally without any query,
+  are exempt from disk LRU eviction and warm budgets, pre-warm new
+  flush/compaction segments before manifest switch, and release local cache on
+  unpin or reassignment.
+- Shared pods route a pinned namespace's `search`/`msearch` only to its
+  assigned pinned replicas (round-robin across ready replicas), falling back
+  to the shared pool when unreachable (`kosha_pinned_fallback_total`, never
+  5xx). Unpinned namespaces never land on the pinned pool.
+- Hourly usage snapshots meter `pinned_bytes` (`stored_bytes * replicas`),
+  billed as GB-hours (`pinned_byte_hours`) into Stripe invoices and reconciled
+  by `/v1/admin/usage/reconcile`. `/metadata` and `/stats` expose `pinning`
+  readiness, per-replica state, and `utilization` (queries/s per replica).
 
-Size the pinned Deployment to the largest `pinning.replicas` in use.
+Size the pinned Deployment to at least the largest `pinning.replicas` in use.
 
 ### Hot-NVMe pinned pool (`components/pinned-pool-nvme`)
 
@@ -132,25 +143,26 @@ for a Karpenter v1 `NodePool`/`EC2NodeClass` template.
 
 ## Private networking (PrivateLink / PSC)
 
-The opt-in component `components/private-link` (#807) adds internal load
-balancers for private customer endpoints: `kosha-private-aws` (internal NLB,
-fronted by an AWS VPC endpoint service) and `kosha-private-gcp` plus the
-`kosha-psc` ServiceAttachment (GCP Private Service Connect). Keep only the
-cloud you run on. Then set on the query pods:
+The opt-in component `components/private-link` and the `k8s/saas-privatelink`
+overlay (#807) add internal load balancers for private customer endpoints:
+`kosha-private-aws` (internal AWS NLB with PROXY protocol v2 targeting port
+`8443` / `KOSHA_PRIVATE_LISTEN_ADDR`) and `kosha-private-gcp` plus the
+`kosha-psc` ServiceAttachment (GCP Private Service Connect).
 
-- `KOSHA_PRIVATE_NETWORK_CIDRS`: the NLB subnets (AWS) or the PSC NAT subnet
-  (GCP). Requests from these addresses count as private.
-- `KOSHA_PRIVATE_ONLY_TENANTS`: tenants that may only call through the
-  private endpoint. Their tenant keys get 403 `permission_denied` from any
-  other address. Admin credentials are not restricted.
-- `KOSHA_PRIVATE_CLIENT_IP_HEADER` (optional): use this header's first entry
-  instead of the TCP peer, only behind an in-VPC proxy that overwrites it.
-
-The pod refuses to start if a CIDR does not parse, or if private-only tenants
-are set with no CIDRs. Done by hand, outside this repo: create the endpoint
-service on the NLB and allow each customer's AWS principal, or accept each
-consumer project on the service attachment, then give the customer the
-service name to create their endpoint.
+- On port `8443` (`KOSHA_PRIVATE_LISTEN_ADDR`, or main listener with
+  `KOSHA_PROXY_PROTOCOL=v2`), `kosha-server` requires a valid PROXY protocol v2
+  header and extracts the AWS VPC endpoint ID TLV (`0xEA`, subtype `0x01`).
+- Per-organization policies (`network_policy: {private_only, allowed_vpce_ids}`)
+  are managed dynamically via `GET`/`POST /v1/admin/orgs/{org}/network-policy`
+  (audited in `kosha.audit_log`, cached for `KOSHA_NETWORK_POLICY_CACHE_SECS`).
+  Public or non-allowlisted VPCE requests for a private-only org receive
+  `403 private_network_required`.
+- Static pod-level fallback env vars (`KOSHA_PRIVATE_NETWORK_CIDRS`,
+  `KOSHA_PRIVATE_ONLY_TENANTS`, `KOSHA_PRIVATE_CLIENT_IP_HEADER`) remain
+  supported; bad CIDRs or private-only tenants with empty CIDRs fail startup.
+- Provision the AWS VPC Endpoint Service with the Terraform module in
+  `deploy/terraform/privatelink/` and follow the operator + customer runbook in
+  [docs/operations/privatelink.md](../docs/operations/privatelink.md).
 
 ## Contract with the infra / deploy environment
 

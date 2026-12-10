@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+- Graduated `github.com/decover-tech/kosha/clients/go` from preview to GA (#758): added `Namespace.GetSchema`, `Namespace.Drop`, `Namespace.GetWithOptions`, `NormalizeFilter`, `DateHistogramAggWithTimeZone`, server `hit.Sort` cursor extraction in `SearchAll`, TLS handshake retry support per `RETRY.md`, strict URL scheme and client option validation, and documented SemVer guarantees.
+
 ## [0.2.0]
 
 - `Client.Namespace(name, WithTypes(...), WithConsistency(...))` returns an

@@ -309,10 +309,14 @@ const MIGRATIONS: &[Migration] = &[
     migration!("016_namespace_aliases.sql", "migration 016 failed"),
     // Tenant-scoped synonym sets (#947).
     migration!("017_synonym_sets.sql", "migration 017 failed"),
+    // Per-organization private networking policies (#807).
+    migration!("018_org_network_policies.sql", "migration 018 failed"),
+    // Pinned query pool membership and per-replica readiness (#808).
+    migration!("019_pinned_pool.sql", "migration 019 failed"),
     // Organization-scoped client IP allowlists (#812).
     migration!(
-        "018_ip_allowlists_org_scope.sql",
-        "migration 018_ip_allowlists_org_scope failed"
+        "020_ip_allowlists_org_scope.sql",
+        "migration 020_ip_allowlists_org_scope failed"
     ),
 ];
 
@@ -1201,6 +1205,164 @@ impl ControlStore for PgStore {
         self.pg
             .rt
             .block_on(crate::writer_lease::remove_member(&self.pg.pool, member_id))
+    }
+
+    fn heartbeat_pinned_member(
+        &mut self,
+        member: &kosha_core::PinnedMember,
+        ttl: Duration,
+    ) -> Result<(), KoshaError> {
+        let ttl_secs = ttl.as_secs_f64();
+        self.pg
+            .rt
+            .block_on(
+                sqlx::query(
+                    "INSERT INTO kosha.pinned_members \
+                     (member_id, address, capacity_bytes, used_bytes, expires_at, updated_at) \
+                     VALUES ($1, $2, $3, $4, NOW() + make_interval(secs => $5), NOW()) \
+                     ON CONFLICT (member_id) DO UPDATE SET \
+                         address = EXCLUDED.address, \
+                         capacity_bytes = EXCLUDED.capacity_bytes, \
+                         used_bytes = EXCLUDED.used_bytes, \
+                         expires_at = EXCLUDED.expires_at, \
+                         updated_at = NOW()",
+                )
+                .bind(&member.member_id)
+                .bind(&member.address)
+                .bind(member.capacity_bytes.min(i64::MAX as u64) as i64)
+                .bind(member.used_bytes.min(i64::MAX as u64) as i64)
+                .bind(ttl_secs)
+                .execute(&self.pg.pool),
+            )
+            .map_err(|e| KoshaError::ControlPlane(format!("heartbeat_pinned_member: {e}")))?;
+        Ok(())
+    }
+
+    fn list_live_pinned_members(&self) -> Result<Vec<kosha_core::PinnedMember>, KoshaError> {
+        let rows: Vec<(String, String, i64, i64)> = self
+            .pg
+            .rt
+            .block_on(
+                sqlx::query_as(
+                    "SELECT member_id, address, capacity_bytes, used_bytes \
+                     FROM kosha.pinned_members \
+                     WHERE expires_at > NOW() \
+                     ORDER BY member_id ASC",
+                )
+                .fetch_all(&self.pg.pool),
+            )
+            .map_err(|e| KoshaError::ControlPlane(format!("list_live_pinned_members: {e}")))?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(member_id, address, capacity_bytes, used_bytes)| kosha_core::PinnedMember {
+                    member_id,
+                    address,
+                    capacity_bytes: capacity_bytes.max(0) as u64,
+                    used_bytes: used_bytes.max(0) as u64,
+                },
+            )
+            .collect())
+    }
+
+    fn remove_pinned_member(&mut self, member_id: &str) -> Result<(), KoshaError> {
+        self.pg
+            .rt
+            .block_on(async {
+                sqlx::query("DELETE FROM kosha.pinned_replica_state WHERE member_id = $1")
+                    .bind(member_id)
+                    .execute(&self.pg.pool)
+                    .await?;
+                sqlx::query("DELETE FROM kosha.pinned_members WHERE member_id = $1")
+                    .bind(member_id)
+                    .execute(&self.pg.pool)
+                    .await?;
+                Ok::<(), sqlx::Error>(())
+            })
+            .map_err(|e| KoshaError::ControlPlane(format!("remove_pinned_member: {e}")))?;
+        Ok(())
+    }
+
+    fn upsert_pinned_replica_state(
+        &mut self,
+        state: &kosha_core::PinnedReplicaState,
+    ) -> Result<(), KoshaError> {
+        self.pg
+            .rt
+            .block_on(
+                sqlx::query(
+                    "INSERT INTO kosha.pinned_replica_state \
+                     (namespace, member_id, ready, manifest_version, qps, updated_at) \
+                     VALUES ($1, $2, $3, $4, $5, NOW()) \
+                     ON CONFLICT (namespace, member_id) DO UPDATE SET \
+                         ready = EXCLUDED.ready, \
+                         manifest_version = EXCLUDED.manifest_version, \
+                         qps = EXCLUDED.qps, \
+                         updated_at = NOW()",
+                )
+                .bind(&state.namespace)
+                .bind(&state.member_id)
+                .bind(state.ready)
+                .bind(state.manifest_version.min(i64::MAX as u64) as i64)
+                .bind(state.qps)
+                .execute(&self.pg.pool),
+            )
+            .map_err(|e| KoshaError::ControlPlane(format!("upsert_pinned_replica_state: {e}")))?;
+        Ok(())
+    }
+
+    fn remove_pinned_replica_state(
+        &mut self,
+        namespace: &str,
+        member_id: &str,
+    ) -> Result<(), KoshaError> {
+        self.pg
+            .rt
+            .block_on(
+                sqlx::query(
+                    "DELETE FROM kosha.pinned_replica_state \
+                     WHERE namespace = $1 AND member_id = $2",
+                )
+                .bind(namespace)
+                .bind(member_id)
+                .execute(&self.pg.pool),
+            )
+            .map_err(|e| KoshaError::ControlPlane(format!("remove_pinned_replica_state: {e}")))?;
+        Ok(())
+    }
+
+    fn list_pinned_replica_states(
+        &self,
+        namespace: &str,
+    ) -> Result<Vec<kosha_core::PinnedReplicaState>, KoshaError> {
+        let rows: Vec<(String, bool, i64, f64, i64)> = self
+            .pg
+            .rt
+            .block_on(
+                sqlx::query_as(
+                    "SELECT member_id, ready, manifest_version, qps, \
+                            (EXTRACT(EPOCH FROM updated_at) * 1000)::BIGINT \
+                     FROM kosha.pinned_replica_state \
+                     WHERE namespace = $1 \
+                     ORDER BY member_id ASC",
+                )
+                .bind(namespace)
+                .fetch_all(&self.pg.pool),
+            )
+            .map_err(|e| KoshaError::ControlPlane(format!("list_pinned_replica_states: {e}")))?;
+        Ok(rows
+            .into_iter()
+            .map(|(member_id, ready, manifest_version, qps, updated_at_ms)| {
+                kosha_core::PinnedReplicaState {
+                    namespace: namespace.to_string(),
+                    member_id,
+                    ready,
+                    manifest_version: manifest_version.max(0) as u64,
+                    qps,
+                    updated_at_ms: updated_at_ms.max(0) as u64,
+                }
+            })
+            .collect())
     }
 
     fn renew_writer_lease(

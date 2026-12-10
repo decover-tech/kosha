@@ -94,6 +94,9 @@ func withSub(agg Filter, sub map[string]Filter) Filter {
 
 // TermsAgg buckets by the field's values.
 func TermsAgg(field string, size int, sub map[string]Filter) Filter {
+	if size <= 0 {
+		size = 10
+	}
 	return withSub(Filter{"terms": map[string]any{"field": field, "size": size}}, sub)
 }
 
@@ -104,6 +107,11 @@ func HistogramAgg(field string, interval float64, sub map[string]Filter) Filter 
 
 // DateHistogramAgg buckets a date field by fixed ("1d") or calendar ("month") interval; set exactly one.
 func DateHistogramAgg(field, fixedInterval, calendarInterval string, sub map[string]Filter) Filter {
+	return DateHistogramAggWithTimeZone(field, fixedInterval, calendarInterval, "", sub)
+}
+
+// DateHistogramAggWithTimeZone is DateHistogramAgg with an optional IANA time zone (e.g. "UTC", "America/New_York").
+func DateHistogramAggWithTimeZone(field, fixedInterval, calendarInterval, timeZone string, sub map[string]Filter) Filter {
 	body := map[string]any{"field": field}
 	if fixedInterval != "" {
 		body["fixed_interval"] = fixedInterval
@@ -111,8 +119,85 @@ func DateHistogramAgg(field, fixedInterval, calendarInterval string, sub map[str
 	if calendarInterval != "" {
 		body["calendar_interval"] = calendarInterval
 	}
+	if timeZone != "" {
+		body["time_zone"] = timeZone
+	}
 	return withSub(Filter{"date_histogram": body}, sub)
 }
 
 // MetricAgg is min, max, sum, avg, value_count or cardinality of field.
 func MetricAgg(kind, field string) Filter { return Filter{kind: map[string]any{"field": field}} }
+
+// NormalizeFilter converts numeric, boolean, and time.Time values inside hand-written
+// term/terms/range/prefix clauses to wire strings, matching Python and TypeScript SDKs.
+func NormalizeFilter(clause Filter) Filter {
+	if clause == nil {
+		return nil
+	}
+	out := make(Filter, len(clause))
+	for k, v := range clause {
+		switch k {
+		case "term", "terms", "range", "prefix":
+			if fields, ok := v.(map[string]any); ok {
+				norm := make(map[string]any, len(fields))
+				for f, val := range fields {
+					norm[f] = normalizeClauseValue(k, val)
+				}
+				out[k] = norm
+				continue
+			}
+		}
+		out[k] = normalizeFilterAny(v)
+	}
+	return out
+}
+
+func normalizeClauseValue(kind string, v any) any {
+	if kind == "range" {
+		if bounds, ok := v.(map[string]any); ok {
+			out := make(map[string]any, len(bounds))
+			for bk, bv := range bounds {
+				switch bk {
+				case "gt", "gte", "lt", "lte":
+					out[bk] = filterValue(bv)
+				default:
+					out[bk] = bv
+				}
+			}
+			return out
+		}
+	}
+	if kind == "terms" {
+		switch xs := v.(type) {
+		case []any:
+			out := make([]string, len(xs))
+			for i, x := range xs {
+				out[i] = filterValue(x)
+			}
+			return out
+		case []string:
+			return xs
+		}
+	}
+	return filterValue(v)
+}
+
+func normalizeFilterAny(v any) any {
+	switch x := v.(type) {
+	case Filter:
+		return NormalizeFilter(x)
+	case []Filter:
+		out := make([]Filter, len(x))
+		for i, c := range x {
+			out[i] = NormalizeFilter(c)
+		}
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, item := range x {
+			out[i] = normalizeFilterAny(item)
+		}
+		return out
+	}
+	return v
+}

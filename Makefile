@@ -8,9 +8,9 @@
 #   make rust-build       — build Rust binary
 #   make cli-assets       — kosha shell completions + man pages into target/cli-assets
 #   make client-python-test — run Python client unit tests (+ the copy script smoke test)
-#   make clients-gen      — regenerate the TypeScript and Go SDK types from api/openapi
+#   make clients-gen      — regenerate SDK wire types from api/openapi (TS, Go, Rust, Java, Ruby, .NET, PHP)
 #   make clients-gen-check — clients-gen, then fail on drift (+ conformance coverage)
-#   make clients-test     — TypeScript and Go SDK unit tests
+#   make clients-test     — SDK unit tests (TS, Go, Rust, Java, Ruby, .NET, PHP)
 #   make clients-conformance — compose stack + the shared SDK conformance suite
 #   make bench-hook-test   — run commit_bench_section.sh regression tests
 #   make migration-job-manifest MIGRATION_INDICES="a b" — regen the ES→Kosha backfill Job YAML
@@ -112,13 +112,12 @@ client-python-test:
 	$(PYTHON) -m pip install -e "clients/python[hosted,ingest]" pytest pyyaml
 	$(PYTHON) -m pytest clients/python/tests/ scripts/tests/ -q
 
-# ── TypeScript, Go and Rust SDKs (#351, #757, ADR-351) ────────────────────
+# ── Multi-language SDKs (#351, #757, #760–#764, ADR-351, ADR-762) ──────────
 #
-# Types are generated from the checked-in OpenAPI 3 document; the generated
-# files are committed and `clients-gen-check` (CI: clients.yml) fails on
-# drift. The Go generator is pinned in clients/go/tools/go.mod, the TS one in
-# clients/typescript/package-lock.json, and the Rust one is stdlib Python in
-# clients/rust/tools/gen_types.py.
+# Wire types are generated from the checked-in OpenAPI 3 document; the generated
+# files are committed and `clients-gen-check` (CI: clients.yml) fails on drift.
+# TS uses openapi-typescript (package-lock.json), Go uses oapi-codegen (tools/go.mod),
+# and Rust/Java/Ruby/.NET/PHP use deterministic stdlib Python generators (ADR-762).
 
 .PHONY: clients-gen clients-gen-check clients-test clients-conformance clients-conformance-run
 
@@ -126,13 +125,29 @@ CLIENTS_COMPOSE := docker compose -f docker-compose.yml \
 	-f scripts/integration/docker-compose.integration.yml \
 	-f clients/conformance/docker-compose.clients.yml
 
+MVN ?= mvn
+RUBY ?= ruby
+DOTNET ?= dotnet
+PHP ?= php
+
 clients-gen:
 	cd clients/typescript && npm ci --no-audit --no-fund && npm run gen
 	cd clients/go && $(GO) tool -modfile=tools/go.mod oapi-codegen -config oapi-codegen.yaml ../../$(API_SPEC_DIR)/kosha.openapi.json
 	$(PYTHON) clients/rust/tools/gen_types.py $(API_SPEC_DIR)/kosha.openapi.json clients/rust/src/generated.rs
+	$(PYTHON) clients/java/tools/gen_types.py $(API_SPEC_DIR)/kosha.openapi.json clients/java/src/main/java/com/decoverai/kosha/generated/WireModels.java
+	$(PYTHON) clients/ruby/tools/gen_types.py $(API_SPEC_DIR)/kosha.openapi.json clients/ruby/lib/kosha/generated.rb
+	$(PYTHON) clients/dotnet/tools/gen_types.py $(API_SPEC_DIR)/kosha.openapi.json clients/dotnet/src/Decover.Kosha/Generated/WireModels.g.cs
+	$(PYTHON) clients/php/tools/gen_types.py $(API_SPEC_DIR)/kosha.openapi.json clients/php/src/Generated/WireModels.php
 
 clients-gen-check: clients-gen
-	@git diff --exit-code --stat -- clients/typescript/src/generated clients/go/zz_generated_types.go clients/rust/src/generated.rs || \
+	@git diff --exit-code --stat -- \
+		clients/typescript/src/generated \
+		clients/go/zz_generated_types.go \
+		clients/rust/src/generated.rs \
+		clients/java/src/main/java/com/decoverai/kosha/generated/WireModels.java \
+		clients/ruby/lib/kosha/generated.rb \
+		clients/dotnet/src/Decover.Kosha/Generated/WireModels.g.cs \
+		clients/php/src/Generated/WireModels.php || \
 		(echo "generated SDK types are stale: run 'make clients-gen' and commit the result" && exit 1)
 	$(PYTHON) clients/conformance/check_coverage.py
 	@test "$$(cd clients/go && $(GO) list -m all)" = "github.com/decover-tech/kosha/clients/go" || \
@@ -142,6 +157,10 @@ clients-test:
 	cd clients/typescript && npm ci --no-audit --no-fund && npm run typecheck && npm test
 	cd clients/go && $(GO) vet ./... && $(GO) test -race ./...
 	cd clients/rust && cargo clippy --all-targets -- -D warnings && cargo test
+	cd clients/java && $(MVN) -B test
+	cd clients/ruby && $(RUBY) -Ilib:test -e 'Dir["test/*_test.rb"].sort.each { |f| require File.expand_path(f) }'
+	cd clients/dotnet && $(DOTNET) test -c Release
+	cd clients/php && $(PHP) vendor/bin/phpunit
 
 # Brings up the read/write split stack with the conformance overlay, then
 # runs the Python, TypeScript and Go runners through faultproxy.py.
@@ -231,7 +250,9 @@ db-migrate: db-bootstrap
 	psql "$$KOSHA_DB_URL" -v ON_ERROR_STOP=1 -f crates/kosha-control/migrations/015_ingest_placement.sql; \
 	psql "$$KOSHA_DB_URL" -v ON_ERROR_STOP=1 -f crates/kosha-control/migrations/016_namespace_aliases.sql; \
 	psql "$$KOSHA_DB_URL" -v ON_ERROR_STOP=1 -f crates/kosha-control/migrations/017_synonym_sets.sql; \
-	psql "$$KOSHA_DB_URL" -v ON_ERROR_STOP=1 -f crates/kosha-control/migrations/018_ip_allowlists_org_scope.sql; \
+	psql "$$KOSHA_DB_URL" -v ON_ERROR_STOP=1 -f crates/kosha-control/migrations/018_org_network_policies.sql; \
+	psql "$$KOSHA_DB_URL" -v ON_ERROR_STOP=1 -f crates/kosha-control/migrations/019_pinned_pool.sql; \
+	psql "$$KOSHA_DB_URL" -v ON_ERROR_STOP=1 -f crates/kosha-control/migrations/020_ip_allowlists_org_scope.sql; \
 	psql "$$KOSHA_DB_URL" -v ON_ERROR_STOP=1 -f crates/kosha-control/migrations/002_grant_kosha_role.sql
 
 # ── All ────────────────────────────────────────────────────────────────────

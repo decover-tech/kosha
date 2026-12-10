@@ -112,8 +112,12 @@ pub mod billable {
     /// Average vector dimensions stored over the period (dimension-hours
     /// divided by the hours in the period), like `stored_bytes`.
     pub const VECTOR_DIMENSIONS: &str = "vector_dimensions";
+    /// Pinned namespace capacity over the period in byte-hours
+    /// (`stored_bytes * replicas * hours`, #808), rated in GB-hours
+    /// (`unit: 1_000_000_000`).
+    pub const PINNED_BYTE_HOURS: &str = "pinned_byte_hours";
     /// Every meter a plan may price.
-    pub const ALL: [&str; 8] = [
+    pub const ALL: [&str; 9] = [
         QUERIES,
         BYTES_QUERIED,
         BILLABLE_BYTES_QUERIED,
@@ -122,6 +126,7 @@ pub mod billable {
         BYTES_RETURNED,
         STORED_BYTES,
         VECTOR_DIMENSIONS,
+        PINNED_BYTE_HOURS,
     ];
     /// The invoice line of a plan's monthly base fee (not a meter).
     pub const BASE_FEE: &str = "base_fee";
@@ -297,6 +302,9 @@ pub struct PlanQuotas {
     pub vector_dims: Option<u32>,
     pub max_body_bytes: Option<u64>,
     pub weight: Option<u32>,
+    /// Maximum `pinning.replicas` a namespace on this plan may reserve (#808).
+    #[serde(default)]
+    pub max_pinned_replicas: Option<u32>,
 }
 
 /// One plan of the catalog.
@@ -518,6 +526,12 @@ pub struct UsageTotals {
     /// Vector dimensions stored now, like `stored_bytes_latest`.
     #[serde(default)]
     pub vector_dimensions_latest: u64,
+    /// Pinned byte-hours (`stored_bytes * replicas * hours`, #808).
+    #[serde(default)]
+    pub pinned_byte_hours: u64,
+    /// Pinned bytes currently reserved (sum of latest snapshots).
+    #[serde(default)]
+    pub pinned_bytes_latest: u64,
 }
 
 impl UsageTotals {
@@ -537,6 +551,8 @@ impl UsageTotals {
             stored_bytes_latest: total.stored_bytes_latest.unwrap_or(0),
             vector_dimension_hours: total.vector_dimension_hours,
             vector_dimensions_latest: total.vector_dimensions_latest.unwrap_or(0),
+            pinned_byte_hours: total.pinned_byte_hours,
+            pinned_bytes_latest: total.pinned_bytes_latest.unwrap_or(0),
         }
     }
 
@@ -552,6 +568,7 @@ impl UsageTotals {
             billable::BYTES_RETURNED => self.bytes_returned,
             billable::STORED_BYTES => self.stored_byte_hours / period_hours.max(1),
             billable::VECTOR_DIMENSIONS => self.vector_dimension_hours / period_hours.max(1),
+            billable::PINNED_BYTE_HOURS => self.pinned_byte_hours,
             _ => 0,
         }
     }
@@ -978,6 +995,7 @@ impl TenantStanding {
                 billable::BILLABLE_BYTES_WRITTEN,
                 billable::STORED_BYTES,
                 billable::VECTOR_DIMENSIONS,
+                billable::PINNED_BYTE_HOURS,
             ],
             _ => &[],
         };
