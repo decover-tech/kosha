@@ -104,6 +104,21 @@ def test_writes_are_opt_in_and_delete_is_destructive():
     assert ann["create_index"].destructiveHint is False
 
 
+def test_every_tool_has_a_title_and_a_safety_hint():
+    # The Claude connectors directory rejects tools without a title and a
+    # readOnlyHint or destructiveHint, so a new tool must declare both.
+    s, _ = server(allow_writes=True, ingest_manager=SimpleNamespace())
+    listed = asyncio.run(s.list_tools())
+    assert {t.name for t in listed} >= set(READ_TOOLS + WRITE_TOOLS + ["ingest_status", "upload_files"])
+    titles = [t.title for t in listed]
+    for t in listed:
+        assert t.title and t.title.strip(), t.name
+        assert t.annotations.title == t.title, t.name
+        assert t.annotations.readOnlyHint is True or t.annotations.destructiveHint is not None, t.name
+        assert len(t.name) <= 64, t.name
+    assert len(set(titles)) == len(titles), "tool titles must be unique"
+
+
 def test_call_tool_hits_the_api():
     s, tr = server()
     result = asyncio.run(s.call_tool("count", {"filter": {"term": {"type": "nda"}}}))

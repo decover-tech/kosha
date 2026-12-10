@@ -280,7 +280,11 @@ def build_server(
         finally:
             _CURRENT.reset(current)
 
-    def tool(scope: str | tuple, annotations: dict) -> Callable:
+    def tool(scope: str | tuple, annotations: dict, *, title: str) -> Callable:
+        # `title` is the human-readable name clients show (MCP 2025-06-18
+        # Tool.title). It is also set as `annotations.title` for clients that
+        # only read the older field. The Claude connectors directory requires
+        # one on every tool.
         scopes = scope if isinstance(scope, tuple) else (scope,)
 
         def register(fn: Callable) -> Callable:
@@ -296,12 +300,12 @@ def build_server(
                     if owned:
                         await tools.aclose()
 
-            server.tool(annotations=annotations)(call)
+            server.tool(title=title, annotations={**annotations, "title": title})(call)
             return call
 
         return register
 
-    @tool(SCOPE_READ, READ_ONLY)
+    @tool(SCOPE_READ, READ_ONLY, title="Keyword search")
     async def search(
         query: str,
         index: str | None = None,
@@ -316,7 +320,7 @@ def build_server(
         stored fields returned."""
         return await _tools().search(query, index, filter, fields, max_results, include_fields)
 
-    @tool(SCOPE_READ, READ_ONLY)
+    @tool(SCOPE_READ, READ_ONLY, title="Semantic search")
     async def semantic_search(
         field: str,
         query: str | None = None,
@@ -334,7 +338,7 @@ def build_server(
             field, query, vector, index, filter, k, hybrid, include_fields
         )
 
-    @tool(SCOPE_READ, READ_ONLY)
+    @tool(SCOPE_READ, READ_ONLY, title="Filter documents")
     async def filter(
         filter: dict,
         index: str | None = None,
@@ -349,7 +353,7 @@ def build_server(
         `search_after`."""
         return await _tools().filter(filter, index, sort, max_results, search_after, include_fields)
 
-    @tool(SCOPE_READ, READ_ONLY)
+    @tool(SCOPE_READ, READ_ONLY, title="Find documents by path pattern")
     async def glob(
         pattern: str,
         index: str | None = None,
@@ -366,7 +370,7 @@ def build_server(
             pattern, index, case_insensitive, max_results, search_after, include_fields
         )
 
-    @tool(SCOPE_READ, READ_ONLY)
+    @tool(SCOPE_READ, READ_ONLY, title="List paths")
     async def ls(
         prefix: str = "/",
         index: str | None = None,
@@ -378,7 +382,7 @@ def build_server(
         optional `filter` clause."""
         return await _tools().ls(prefix, index, filter, limit)
 
-    @tool(SCOPE_READ, READ_ONLY)
+    @tool(SCOPE_READ, READ_ONLY, title="Read document")
     async def read(
         id: str | None = None,
         path: str | None = None,
@@ -400,12 +404,12 @@ def build_server(
             id, path, index, field, start_line, end_line, page, byte_start, byte_end, max_bytes
         )
 
-    @tool(SCOPE_READ, READ_ONLY)
+    @tool(SCOPE_READ, READ_ONLY, title="Count documents")
     async def count(filter: dict | None = None, query: str = "", index: str | None = None) -> dict:
         """The exact number of documents matching `query` and `filter`."""
         return await _tools().count(filter, query, index)
 
-    @tool(SCOPE_READ, READ_ONLY)
+    @tool(SCOPE_READ, READ_ONLY, title="Aggregate documents")
     async def aggregate(
         aggs: dict, filter: dict | None = None, query: str = "", index: str | None = None
     ) -> dict:
@@ -414,28 +418,28 @@ def build_server(
         stats, cardinality, ..."""
         return await _tools().aggregate(aggs, filter, query, index)
 
-    @tool(SCOPE_READ, READ_ONLY)
+    @tool(SCOPE_READ, READ_ONLY, title="List branches")
     async def list_branches(index: str | None = None) -> dict:
         """The index's copy-on-write branches."""
         return await _tools().list_branches(index)
 
-    @tool(SCOPE_READ, READ_ONLY)
+    @tool(SCOPE_READ, READ_ONLY, title="Show account")
     async def account() -> dict:
         """The caller's tenant, plan and account standing (`state`: active,
         past_due, read_only, suspended, ...)."""
         return await _tools().account()
 
-    @tool(SCOPE_READ, READ_ONLY)
+    @tool(SCOPE_READ, READ_ONLY, title="List indexes")
     async def list_indexes() -> dict:
         """The caller's indexes and their document counts."""
         return await _tools().list_indexes()
 
-    @tool(SCOPE_BILLING, READ_ONLY)
+    @tool(SCOPE_BILLING, READ_ONLY, title="Show usage")
     async def usage() -> dict:
         """Metered usage this billing period, in total and per index."""
         return await _tools().usage()
 
-    @tool(SCOPE_BILLING, {**READ_ONLY, "openWorldHint": True})
+    @tool(SCOPE_BILLING, {**READ_ONLY, "openWorldHint": True}, title="Get billing link")
     async def billing_link(kind: str = "auto", return_url: str | None = None) -> dict:
         """A link for the user to open, never to follow yourself: `checkout`
         (add a payment method or upgrade), `portal` (invoices, cards,
@@ -445,14 +449,14 @@ def build_server(
 
     if allow_writes:
 
-        @tool(SCOPE_WRITE, WRITES)
+        @tool(SCOPE_WRITE, WRITES, title="Create branch")
         async def branch(name: str, index: str | None = None) -> dict:
             """Create a copy-on-write branch `name` of the index: instant,
             copies nothing, and later writes to it leave the parent
             unchanged. Needs an admin key."""
             return await _tools().branch(name, index)
 
-        @tool(SCOPE_WRITE, DESTRUCTIVE)
+        @tool(SCOPE_WRITE, DESTRUCTIVE, title="Index documents")
         async def index_documents(
             documents: list[dict],
             index: str | None = None,
@@ -466,14 +470,14 @@ def build_server(
             does not exist."""
             return await _tools().index_documents(documents, index, keyword_fields, flush)
 
-        @tool(SCOPE_WRITE, WRITES)
+        @tool(SCOPE_WRITE, WRITES, title="Create index")
         async def create_index(index: str, schema: dict | None = None) -> dict:
             """Create an empty index. `schema` is optional: field types are
             inferred from the first documents written, e.g.
             {"fields": {"title": {"type": "Text"}, "tag": {"type": "Keyword"}}}."""
             return await _tools().create_index(index, schema)
 
-        @tool(SCOPE_WRITE, DESTRUCTIVE)
+        @tool(SCOPE_WRITE, DESTRUCTIVE, title="Delete index")
         async def delete_index(index: str) -> dict:
             """Permanently delete the index and every document in it. Confirm
             with the user first; this cannot be undone."""
@@ -481,7 +485,7 @@ def build_server(
 
         # A new key outlives the OAuth grant and may carry billing access, so
         # minting one needs both scopes.
-        @tool((SCOPE_WRITE, SCOPE_BILLING), WRITES)
+        @tool((SCOPE_WRITE, SCOPE_BILLING), WRITES, title="Create API key")
         async def create_api_key(
             description: str = "",
             scopes: list[str] | None = None,
@@ -496,7 +500,7 @@ def build_server(
 
     if ingest_manager is not None:
 
-        @tool(SCOPE_READ, READ_ONLY)
+        @tool(SCOPE_READ, READ_ONLY, title="Check ingest status")
         async def ingest_status(job_id: str) -> dict:
             """Report per-file progress and errors for an upload ingest job
             started by `upload_files`."""
@@ -508,7 +512,7 @@ def build_server(
 
         if allow_writes:
 
-            @tool(SCOPE_WRITE, WRITES)
+            @tool(SCOPE_WRITE, WRITES, title="Upload files")
             async def upload_files(
                 files: list[dict],
                 index: str | None = None,
