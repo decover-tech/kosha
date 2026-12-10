@@ -24577,6 +24577,16 @@ mod tests {
         );
         assert!(numeric.starts_with("HTTP/1.1 400"), "{numeric}");
         assert!(numeric.contains("numeric field"), "{numeric}");
+        let regex_numeric = handle_search_post(
+            br#"{"namespace":"prefix-delete","query_text":"hello",
+                 "filter":{"regex":{"field":"page","value":"^1"}}}"#,
+            &state,
+        );
+        assert!(regex_numeric.starts_with("HTTP/1.1 400"), "{regex_numeric}");
+        assert!(
+            regex_numeric.contains("regex filter on `page`"),
+            "{regex_numeric}"
+        );
 
         for filter in [
             r#"{"prefix": {"path": 7}}"#,
@@ -24622,6 +24632,172 @@ mod tests {
         let rest = total(&state);
         assert!(rest.contains("\"total_hits\":1"), "{rest}");
         assert!(rest.contains("\"a2\""), "{rest}");
+    }
+
+    #[test]
+    fn regex_filter_spans_segments_and_unindexed_tail_and_rejects_store_only_and_bad_patterns() {
+        let state = AppState::new(test_dir());
+        let create = handle_create_namespace(
+            br#"{
+                "namespace": "regex-tail",
+                "schema": {
+                    "fields": {
+                        "path": {"type": "Keyword", "indexed": true},
+                        "raw_note": {"type": "Text", "indexed": false, "stored": true}
+                    }
+                }
+            }"#,
+            "default",
+            &state,
+        );
+        assert!(create.starts_with("HTTP/1.1 200"), "{create}");
+
+        let ns = NamespaceId(tenant_namespace("default", "regex-tail"));
+        // Batch 1 -> flushed into a segment.
+        state
+            .indexer
+            .index_documents(
+                ns.clone(),
+                vec![
+                    Document {
+                        id: DocumentId("s1".into()),
+                        fields: vec![
+                            Field::text("body", "rust compiler"),
+                            Field::keyword("path", "src/core/lib.rs"),
+                            Field::text("raw_note", "secret1"),
+                        ],
+                    },
+                    Document {
+                        id: DocumentId("s2".into()),
+                        fields: vec![
+                            Field::text("body", "rust guide"),
+                            Field::keyword("path", "docs/readme.md"),
+                            Field::text("raw_note", "secret2"),
+                        ],
+                    },
+                ],
+            )
+            .unwrap();
+        state.indexer.flush_namespace(&ns).unwrap();
+
+        // Batch 2 -> stays in the unindexed tail (not flushed).
+        state
+            .indexer
+            .index_documents(
+                ns.clone(),
+                vec![
+                    Document {
+                        id: DocumentId("t1".into()),
+                        fields: vec![
+                            Field::text("body", "rust server"),
+                            Field::keyword("path", "src/server/main.rs"),
+                            Field::text("raw_note", "secret3"),
+                        ],
+                    },
+                    Document {
+                        id: DocumentId("t2".into()),
+                        fields: vec![
+                            Field::text("body", "python sdk"),
+                            Field::keyword("path", "clients/python/app.py"),
+                            Field::text("raw_note", "secret4"),
+                        ],
+                    },
+                ],
+            )
+            .unwrap();
+
+        // Filter-only strong search (exercises inline tail + flushed segment).
+        let r = handle_search_post_with_ns(
+            "regex-tail",
+            "default",
+            br#"{"query_text":"","consistency":"strong","no_cache":true,
+                 "filter":{"regex":{"field":"path","value":"^src/.*\\.rs$","case_insensitive":false}}}"#,
+            &state,
+        );
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        let body: serde_json::Value =
+            serde_json::from_str(r.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let mut hit_ids: Vec<&str> = body["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["doc_id"].as_str().unwrap())
+            .collect();
+        hit_ids.sort();
+        assert_eq!(hit_ids, vec!["s1", "t1"]);
+
+        // Lexical + regex strong search (exercises transient tail segment + flushed segment).
+        let r = handle_search_post_with_ns(
+            "regex-tail",
+            "default",
+            br#"{"query_text":"rust","consistency":"strong","no_cache":true,
+                 "filter":{"regex":{"field":"path","value":"\\.(RS|MD)$","case_insensitive":true}}}"#,
+            &state,
+        );
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        let body: serde_json::Value =
+            serde_json::from_str(r.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let mut hit_ids: Vec<&str> = body["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["doc_id"].as_str().unwrap())
+            .collect();
+        hit_ids.sort();
+        assert_eq!(hit_ids, vec!["s1", "s2", "t1"]);
+
+        // Store-only field (indexed: false -> no filter column) returns 400.
+        let r = handle_search_post_with_ns(
+            "regex-tail",
+            "default",
+            br#"{"query_text":"","filter":{"regex":{"field":"raw_note","value":"^secret"}}}"#,
+            &state,
+        );
+        assert!(r.starts_with("HTTP/1.1 400"), "{r}");
+        assert!(r.contains("raw_note"), "{r}");
+
+        // Invalid pattern, look-around, backreference, and oversize pattern return 400 naming field.
+        let long_pat = "a".repeat(kosha_core::MAX_REGEX_PATTERN_BYTES + 1);
+        for bad_pat in ["(", "a(?=b)", r"(a)\1", &long_pat] {
+            let req = serde_json::json!({
+                "query_text": "",
+                "filter": {"regex": {"field": "path", "value": bad_pat, "case_insensitive": false}}
+            });
+            let r = handle_search_post_with_ns(
+                "default",
+                "regex-tail",
+                req.to_string().as_bytes(),
+                &state,
+            );
+            assert!(r.starts_with("HTTP/1.1 400"), "{bad_pat}: {r}");
+            assert!(r.contains("path"), "{bad_pat}: {r}");
+        }
+
+        // Delete by regex works across flushed segments and tail.
+        let del = handle_delete_with_ns(
+            "regex-tail",
+            "default",
+            br#"{"filter":{"regex":{"field":"path","value":"^src/.*\\.rs$"}}}"#,
+            &state,
+        );
+        assert!(del.starts_with("HTTP/1.1 200"), "{del}");
+        let after = handle_search_post_with_ns(
+            "regex-tail",
+            "default",
+            br#"{"query_text":"","consistency":"strong","no_cache":true,"filter":{"match_all":{}}}"#,
+            &state,
+        );
+        assert!(after.starts_with("HTTP/1.1 200"), "{after}");
+        let body: serde_json::Value =
+            serde_json::from_str(after.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let mut remaining: Vec<&str> = body["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["doc_id"].as_str().unwrap())
+            .collect();
+        remaining.sort();
+        assert_eq!(remaining, vec!["s2", "t2"]);
     }
 
     /// Finding 37: Elasticsearch-style callers send JSON booleans in `term`

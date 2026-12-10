@@ -361,8 +361,17 @@ pub fn check_filter(clause: &FilterClause, store: &FilterStore) -> Result<(), St
             }
             Ok(())
         }
-        FilterClause::Glob { glob }
-        | FilterClause::Regex {
+        FilterClause::Glob { glob } => {
+            let field = glob.field.as_str();
+            if lookup_field(&store.string_fields, field).is_none()
+                && (lookup_field(&store.integer_fields, field).is_some()
+                    || lookup_field(&store.float_fields, field).is_some())
+            {
+                return Err(glob_on_numeric_error(field));
+            }
+            Ok(())
+        }
+        FilterClause::Regex {
             regex: crate::RegexFilter(glob),
         } => {
             let field = glob.field.as_str();
@@ -370,7 +379,7 @@ pub fn check_filter(clause: &FilterClause, store: &FilterStore) -> Result<(), St
                 && (lookup_field(&store.integer_fields, field).is_some()
                     || lookup_field(&store.float_fields, field).is_some())
             {
-                return Err(glob_on_numeric_error(field));
+                return Err(regex_on_numeric_error(field));
             }
             Ok(())
         }
@@ -432,6 +441,14 @@ pub fn prefix_on_numeric_error(field: &str) -> String {
 pub fn glob_on_numeric_error(field: &str) -> String {
     format!(
         "glob filter on `{field}` is not supported: it is a numeric \
+         field; use `range` or `term` instead"
+    )
+}
+
+/// The error [`check_filter`] reports for a `regex` on a numeric field.
+pub fn regex_on_numeric_error(field: &str) -> String {
+    format!(
+        "regex filter on `{field}` is not supported: it is a numeric \
          field; use `range` or `term` instead"
     )
 }
@@ -1326,7 +1343,13 @@ mod glob_tests {
 
     #[test]
     fn regex_syntax_and_matching() {
+        // Explicit `{"field", "value", "case_insensitive"}` form (#813) and
+        // shorthand/longhand `{"<field>": ...}` forms both parse identically.
+        let r_explicit =
+            regex(r#"{"field": "path", "value": "^src/.*\\.rs$", "case_insensitive": false}"#)
+                .unwrap();
         let r = regex(r#"{"path": "^src/.*\\.rs$"}"#).unwrap();
+        assert_eq!(r_explicit, r);
         assert!(r.is_match("src/a/b.rs"));
         assert!(!r.is_match("lib/src/a.rs"), "anchored");
         assert!(!r.is_match("src/a.rsx"));
@@ -1337,7 +1360,13 @@ mod glob_tests {
         let alt = regex(r#"{"t": "^(cat|dog)s?$"}"#).unwrap();
         assert!(alt.is_match("dogs") && alt.is_match("cat") && !alt.is_match("cow"));
         let ci = regex(r#"{"t": {"value": "^kosha", "case_insensitive": true}}"#).unwrap();
+        let ci_explicit =
+            regex(r#"{"field": "t", "value": "^kosha", "case_insensitive": true}"#).unwrap();
+        assert_eq!(ci, ci_explicit);
         assert!(ci.is_match("KOSHA db") && ci.is_match("Kosha"));
+        let uni_ci =
+            regex(r#"{"field": "t", "value": "^café$", "case_insensitive": true}"#).unwrap();
+        assert!(uni_ci.is_match("CAFÉ") && uni_ci.is_match("Café"));
         let uni = regex(r#"{"t": "^caf.$"}"#).unwrap();
         assert!(uni.is_match("café"), "`.` is one character, not one byte");
         let r = regex(r#"{"path": "^src/.*"}"#).unwrap();
@@ -1351,12 +1380,15 @@ mod glob_tests {
     fn regex_literal_prefix_narrows_the_dictionary() {
         for (pattern, prefix) in [
             ("^src/.*", "src/"),
+            ("^src/(a|b)$", "src/"),
+            (r"\Asrc/foo\.rs$", "src/foo.rs"),
+            (r"^src/\.?a$", "src/"),
             ("^abc?d", "ab"),
             ("^ab*", "a"),
             ("^ab{2}", "a"),
             ("^ab+", "a"),
             ("^abc+*d$", "ab"),
-            ("^a\\.b", "a"),
+            (r"^a\.b", "a.b"),
             ("src/", ""),
             ("^a|^b", ""),
             ("^(?i)ab", ""),
@@ -1364,7 +1396,20 @@ mod glob_tests {
             let r = crate::GlobFilter::regex("p", pattern, false).unwrap();
             assert_eq!(r.literal_prefix(), prefix, "{pattern}");
             // Every match starts with the prefix.
-            for v in ["src/x", "abd", "abbd", "abcd", "ad", "a", "a.b", "b"] {
+            for v in [
+                "src/x",
+                "src/a",
+                "src/foo.rs",
+                "src/.a",
+                "src/a",
+                "abd",
+                "abbd",
+                "abcd",
+                "ad",
+                "a",
+                "a.b",
+                "b",
+            ] {
                 if r.is_match(v) {
                     assert!(v.starts_with(prefix), "{pattern} matched {v}");
                 }
@@ -1381,6 +1426,8 @@ mod glob_tests {
             r#"{"path": "a(?=b)"}"#,
             r#"{"path": "(a)\\1"}"#,
             r#"{"path": "(?<!a)b"}"#,
+            r#"{"field": "path", "value": "a(?=b)", "case_insensitive": false}"#,
+            r#"{"field": "path", "value": "(a)\\1"}"#,
         ] {
             let e = regex(bad).unwrap_err();
             assert!(e.contains("regex `path`"), "{bad}: {e}");
@@ -1389,10 +1436,54 @@ mod glob_tests {
             r#"{{"path": "{}"}}"#,
             "a".repeat(crate::MAX_REGEX_PATTERN_BYTES + 1)
         );
-        assert!(regex(&long).unwrap_err().contains("longer than"));
-        let huge = format!(r#"{{"path": "{}"}}"#, "\\w{1000}".repeat(10));
-        assert!(regex(&huge).is_err(), "compiled size limit");
+        let e = regex(&long).unwrap_err();
+        assert!(
+            e.contains("regex `path`") && e.contains("longer than"),
+            "{e}"
+        );
+        let custom_cap =
+            crate::GlobFilter::regex_with_max_len("path", "^src/foo$", false, 5).unwrap_err();
+        assert!(
+            custom_cap.contains("regex `path`") && custom_cap.contains("longer than 5"),
+            "{custom_cap}"
+        );
+        let huge = format!(r#"{{"path": "{}"}}"#, "\\\\w{1000}".repeat(10));
+        let e = regex(&huge).unwrap_err();
+        assert!(
+            e.contains("regex `path`") && e.contains("size limit"),
+            "compiled size limit: {e}"
+        );
         assert!(regex(r#"{"a": "x", "b": "y"}"#).is_err());
+        assert!(regex(r#"{"field": "path", "value": "^a", "case_insensitive": "yes"}"#).is_err());
+        assert!(regex(r#"{"field": "path", "value": "^a", "extra": true}"#).is_err());
+        // Numeric field error names `regex filter`, including inside `nested`.
+        let mut store = FilterStore::default();
+        store.integer_fields.insert("page".into(), vec![(0, 42)]);
+        let clause = FilterClause::Regex {
+            regex: crate::RegexFilter(crate::GlobFilter::regex("page", "^4", false).unwrap()),
+        };
+        let err = check_filter(&clause, &store).unwrap_err();
+        assert!(
+            err.contains("regex filter on `page`") && err.contains("numeric field"),
+            "{err}"
+        );
+        let nested_clause: FilterClause = serde_json::from_value(serde_json::json!({
+            "nested": {
+                "path": "items",
+                "query": {"regex": {"field": "items.count", "value": "^1"}}
+            }
+        }))
+        .unwrap();
+        assert!(crate::nested::has_pattern_clause(&nested_clause));
+        let mut nested_store = FilterStore::default();
+        nested_store
+            .string_fields
+            .insert("items".into(), vec![(0, r#"[{"count":1}]"#.into())]);
+        let err = check_filter(&nested_clause, &nested_store).unwrap_err();
+        assert!(
+            err.contains("regex filter on `items.count`") && err.contains("numeric field"),
+            "{err}"
+        );
     }
 
     #[test]

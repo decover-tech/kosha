@@ -36214,8 +36214,182 @@ mod prefix_filter_tests {
             )
             .expect_err("regex on a numeric field");
         assert!(
-            matches!(&err, KoshaError::InvalidQuery(msg) if msg.contains("numeric field")),
+            matches!(&err, KoshaError::InvalidQuery(msg) if msg.contains("regex filter on `page`") && msg.contains("numeric field")),
             "{err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn regex_filter_bool_should_aggs_columnar_v2_and_nested() {
+        let dir = std::env::temp_dir().join(format!(
+            "kosha-query-regex-full-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ns = NamespaceId("ns".into());
+        let mut entries = Vec::new();
+        for (seg_idx, docs) in [
+            vec![
+                (
+                    "d1",
+                    "/src/api/auth.rs",
+                    "core",
+                    10i64,
+                    1.5f64,
+                    r#"[{"name":"alice","rank":1}]"#,
+                ),
+                (
+                    "d2",
+                    "/src/query/plan.rs",
+                    "core",
+                    20i64,
+                    2.5f64,
+                    r#"[{"name":"bob","rank":2}]"#,
+                ),
+            ],
+            vec![
+                (
+                    "d3",
+                    "/src/api/routes.rs",
+                    "web",
+                    30i64,
+                    3.5f64,
+                    r#"[{"name":"alicia","rank":3}]"#,
+                ),
+                (
+                    "d4",
+                    "/docs/guide.md",
+                    "docs",
+                    40i64,
+                    4.5f64,
+                    r#"[{"name":"charlie","rank":4}]"#,
+                ),
+            ],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let sid = SegmentId(format!("seg-{seg_idx}"));
+            let mut w = SegmentWriter::new(sid.clone(), dir.join(&ns.0).join(&sid.0))
+                .with_filters_write_version(2);
+            for (id, path, team, page, score_f, members) in docs {
+                w.add_document(
+                    DocumentId(id.into()),
+                    vec![
+                        Field::text("body", "rust search engine"),
+                        Field::keyword("path", path),
+                        Field::keyword("team", team),
+                        Field::integer("page", page),
+                        Field::float_val("rating", score_f),
+                        Field::keyword("members", members),
+                    ],
+                );
+            }
+            let footer = w.finalize(Bm25Params::default()).unwrap();
+            entries.push(ManifestEntry {
+                segment_id: sid,
+                doc_count: footer.doc_count,
+                time_bounds: None,
+                inverted_prefix_index: false,
+            });
+        }
+        let manifest = Manifest {
+            version: 1,
+            segments: entries,
+            ..Default::default()
+        };
+        let searcher = Searcher::new(dir.clone());
+
+        // `bool.should` with `minimum_should_match` + explicit `{"field","value","case_insensitive"}` form.
+        let q: SearchQuery = serde_json::from_value(serde_json::json!({
+            "query_text": "",
+            "filter": {
+                "bool": {
+                    "should": [
+                        {"regex": {"field": "path", "value": "^/src/api/.*\\.rs$", "case_insensitive": false}},
+                        {"regex": {"field": "path", "value": "\\.MD$", "case_insensitive": true}}
+                    ],
+                    "minimum_should_match": 1
+                }
+            },
+            "aggs": {
+                "by_team": {"terms": {"field": "team", "size": 10}},
+                "by_kind": {
+                    "filters": {
+                        "filters": {
+                            "api_rs": {"regex": {"field": "path", "value": "^/src/api/"}},
+                            "markdown": {"regex": {"field": "path", "value": "\\.md$"}}
+                        }
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let res = searcher.search(&ns, &manifest, &q, None).unwrap();
+        let mut hit_ids: Vec<&str> = res.results.iter().map(|h| h.doc_id.0.as_str()).collect();
+        hit_ids.sort();
+        assert_eq!(hit_ids, vec!["d1", "d3", "d4"]);
+        let aggs = serde_json::to_value(res.aggregations.unwrap()).unwrap();
+        assert_eq!(aggs["by_team"]["buckets"].as_array().unwrap().len(), 3);
+        assert_eq!(aggs["by_kind"]["buckets"]["api_rs"]["doc_count"], 2);
+        assert_eq!(aggs["by_kind"]["buckets"]["markdown"]["doc_count"], 1);
+
+        // `nested` string leaf matches; `nested` numeric leaf returns InvalidQuery.
+        let nested_ok: SearchQuery = serde_json::from_value(serde_json::json!({
+            "query_text": "",
+            "filter": {
+                "nested": {
+                    "path": "members",
+                    "query": {"regex": {"field": "members.name", "value": "^alic"}}
+                }
+            }
+        }))
+        .unwrap();
+        let mut nested_ids: Vec<String> = searcher
+            .search(&ns, &manifest, &nested_ok, None)
+            .unwrap()
+            .results
+            .into_iter()
+            .map(|h| h.doc_id.0)
+            .collect();
+        nested_ids.sort();
+        assert_eq!(nested_ids, vec!["d1", "d3"]);
+
+        let nested_num: SearchQuery = serde_json::from_value(serde_json::json!({
+            "query_text": "",
+            "filter": {
+                "nested": {
+                    "path": "members",
+                    "query": {"regex": {"field": "members.rank", "value": "^1"}}
+                }
+            }
+        }))
+        .unwrap();
+        let err = searcher
+            .search(&ns, &manifest, &nested_num, None)
+            .unwrap_err();
+        assert!(
+            matches!(&err, KoshaError::InvalidQuery(m) if m.contains("regex filter on `members.rank`")),
+            "{err}"
+        );
+
+        // Float numeric field also rejected naming `regex filter`.
+        let float_err = searcher
+            .search(
+                &ns,
+                &manifest,
+                &query("", r#"{"regex": {"field": "rating", "value": "^1"}}"#),
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&float_err, KoshaError::InvalidQuery(m) if m.contains("regex filter on `rating`")),
+            "{float_err}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

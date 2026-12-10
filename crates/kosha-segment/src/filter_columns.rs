@@ -437,6 +437,13 @@ impl StringColumn {
         })
     }
 
+    /// Contiguous ordinal range of every dictionary term starting with `'['`
+    /// (JSON-encoded multi-valued lists). `O(log N)` binary search without
+    /// scanning the whole dictionary to build [`Self::list_index`].
+    pub fn json_list_ordinal_range(&self) -> std::ops::Range<u32> {
+        self.ordinal_range(Some(("[", true)), Some(("\\", false)))
+    }
+
     /// The list-element index (see [`ListIndex`]), built on first call by
     /// one pass over the dictionary.
     pub fn list_index(&self) -> &ListIndex {
