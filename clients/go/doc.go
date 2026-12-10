@@ -2,7 +2,7 @@
 //
 //	c, err := kosha.NewClient(kosha.WithBaseURL("https://kosha.example.com"), kosha.WithAPIKey(key))
 //	ns := c.Namespace("docs")
-//	page, err := ns.Search(ctx, kosha.SearchRequest{QueryText: "hello", MaxResults: kosha.Ptr[int64](10)})
+//	res, err := ns.Search(ctx, "hello", kosha.SearchOptions{Limit: 10})
 //
 // Request and response types are generated from api/openapi/v1/kosha.openapi.json
 // (zz_generated_types.go); the transport, retries, SearchAll and BulkIndex

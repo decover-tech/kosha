@@ -100,6 +100,9 @@ func numberText(name string, f float64) (string, error) {
 	if math.IsNaN(f) || math.IsInf(f, 0) {
 		return "", configErrorf("field %q: %v is not a finite number", name, f)
 	}
+	if f == 0 {
+		return "0", nil
+	}
 	if f == math.Trunc(f) && math.Abs(f) < 1e21 {
 		return strconv.FormatFloat(f, 'f', -1, 64), nil
 	}
@@ -118,6 +121,24 @@ func numbers(v any) ([]float64, bool) {
 		}
 		return out, len(x) > 0
 	case []int:
+		out := make([]float64, len(x))
+		for i, f := range x {
+			out[i] = float64(f)
+		}
+		return out, len(x) > 0
+	case []int64:
+		out := make([]float64, len(x))
+		for i, f := range x {
+			out[i] = float64(f)
+		}
+		return out, len(x) > 0
+	case []int32:
+		out := make([]float64, len(x))
+		for i, f := range x {
+			out[i] = float64(f)
+		}
+		return out, len(x) > 0
+	case []uint:
 		out := make([]float64, len(x))
 		for i, f := range x {
 			out[i] = float64(f)
@@ -163,7 +184,7 @@ func jsonText(name string, v any) (string, error) {
 
 func isSlice(v any) bool {
 	switch v.(type) {
-	case []any, []string, []float64, []float32, []int, []map[string]any:
+	case []any, []string, []float64, []float32, []int, []int64, []int32, []uint, []bool, []map[string]any, [][]float64, [][]float32:
 		return true
 	}
 	return false
@@ -176,10 +197,13 @@ func DocumentID(doc map[string]any) (string, error) {
 		if id != "" {
 			return id, nil
 		}
-	case int, int32, int64, uint, uint32, uint64:
+	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
 		return fmt.Sprint(id), nil
 	case float64:
-		if id == math.Trunc(id) {
+		if !math.IsNaN(id) && !math.IsInf(id, 0) && id == math.Trunc(id) {
+			if id == 0 {
+				return "0", nil
+			}
 			return strconv.FormatFloat(id, 'f', -1, 64), nil
 		}
 	case json.Number:
@@ -213,7 +237,7 @@ func encodeValue(name string, v any, declared FieldType) (string, FieldType, err
 		return x, FieldTypeText, nil
 	case time.Time:
 		return x.Format(time.RFC3339Nano), FieldTypeDate, nil
-	case map[string]any:
+	case map[string]any, map[string]string:
 		t, err := jsonText(name, x)
 		return t, FieldTypeKeyword, err
 	}
@@ -238,12 +262,18 @@ func encodeDeclared(name string, v any, kind FieldType) (string, error) {
 			if _, ok := v.(map[string]any); ok || isSlice(v) {
 				return jsonText(name, v)
 			}
+			if _, ok := v.(map[string]string); ok {
+				return jsonText(name, v)
+			}
 		}
 	case FieldTypeInteger:
 		if t, ok := integerText(v); ok {
 			return t, nil
 		}
-		if f, ok := asNumber(v); ok && f == math.Trunc(f) {
+		if f, ok := asNumber(v); ok && !math.IsNaN(f) && !math.IsInf(f, 0) && f == math.Trunc(f) {
+			if f == 0 {
+				return "0", nil
+			}
 			return strconv.FormatFloat(f, 'f', -1, 64), nil
 		}
 	case FieldTypeFloat:
@@ -264,6 +294,41 @@ func encodeDeclared(name string, v any, kind FieldType) (string, error) {
 	case FieldTypeVector:
 		if fs, ok := numbers(v); ok {
 			return vectorText(name, fs)
+		}
+		if multi, ok := v.([][]float64); ok && len(multi) > 0 {
+			parts := make([]string, 0, len(multi))
+			for _, m := range multi {
+				if len(m) == 0 {
+					parts = nil
+					break
+				}
+				t, err := vectorText(name, m)
+				if err != nil {
+					return "", err
+				}
+				parts = append(parts, t)
+			}
+			if parts != nil {
+				return "[" + strings.Join(parts, ",") + "]", nil
+			}
+		}
+		if multi, ok := v.([][]float32); ok && len(multi) > 0 {
+			parts := make([]string, 0, len(multi))
+			for _, m := range multi {
+				fs, ok := numbers(m)
+				if !ok {
+					parts = nil
+					break
+				}
+				t, err := vectorText(name, fs)
+				if err != nil {
+					return "", err
+				}
+				parts = append(parts, t)
+			}
+			if parts != nil {
+				return "[" + strings.Join(parts, ",") + "]", nil
+			}
 		}
 		if multi, ok := v.([]any); ok && len(multi) > 0 {
 			parts := make([]string, 0, len(multi))
@@ -347,7 +412,7 @@ func DecodeValue(value string, kind FieldType) any {
 			return i
 		}
 		if strings.TrimSpace(value) != "" {
-			if f, err := strconv.ParseFloat(value, 64); err == nil {
+			if f, err := strconv.ParseFloat(value, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
 				return f
 			}
 		}

@@ -219,7 +219,7 @@ func (n *NativeNamespace) BulkIndexSeq(ctx context.Context, docs iter.Seq[Docume
 		cur.sizes[doc.Id] = size
 		cur.bytes += size
 	}
-	if !isStopped() {
+	if !isStopped() && ctx.Err() == nil {
 		dispatch()
 	}
 	wg.Wait()

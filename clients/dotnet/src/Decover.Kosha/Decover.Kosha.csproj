@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+    <RootNamespace>Decover.Kosha</RootNamespace>
+    <AssemblyName>Decover.Kosha</AssemblyName>
+
+    <PackageId>Decover.Kosha</PackageId>
+    <Version>0.1.0</Version>
+    <Authors>Decover</Authors>
+    <Company>Decover</Company>
+    <Description>Official C# / .NET 8 SDK for Kosha (BM25, kNN, and hybrid search) with zero third-party runtime dependencies.</Description>
+    <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageProjectUrl>https://github.com/decover-tech/kosha</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/decover-tech/kosha</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageTags>kosha;search;bm25;knn;vector;hybrid;rag</PackageTags>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="..\..\README.md" Pack="true" PackagePath="\" />
+    <InternalsVisibleTo Include="Decover.Kosha.Tests" />
+  </ItemGroup>
+
+</Project>

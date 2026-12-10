@@ -1,0 +1,8 @@
+bin/
+obj/
+TestResults/
+*.nupkg
+*.snupkg
+*.user
+.vs/
+.idea/

@@ -110,9 +110,14 @@ There is no measured "Nx cheaper than OpenSearch" result in this repo. [DESIGN.m
 | --- | --- | --- |
 | Server image | [Docker Hub `decoverai/kosha`](https://hub.docker.com/r/decoverai/kosha) | `docker pull decoverai/kosha:latest` |
 | Python | [PyPI `kosha-client`](https://pypi.org/project/kosha-client/) | `pip install kosha-client` |
-| TypeScript (preview) | [`clients/typescript`](clients/typescript) | `npm install @decover/kosha` |
-| Go (preview) | [`clients/go`](clients/go) | `go get github.com/decover-tech/kosha/clients/go` |
-| Rust (preview) | [`clients/rust`](clients/rust) | `cargo add kosha-client` |
+| TypeScript | [`clients/typescript`](clients/typescript) | `npm install @decover/kosha` |
+| Go | [`clients/go`](clients/go) | `go get github.com/decover-tech/kosha/clients/go` |
+| Rust | [`clients/rust`](clients/rust) | `cargo add kosha-client` |
+| Java (JVM / Kotlin / Scala) | [`clients/java`](clients/java) | `com.decoverai:kosha-client:0.1.0` (Maven Central) |
+| Ruby | [`clients/ruby`](clients/ruby) | `gem install kosha-client` |
+| C# / .NET | [`clients/dotnet`](clients/dotnet) | `dotnet add package Decover.Kosha` |
+| PHP | [`clients/php`](clients/php) | `composer require decover/kosha` |
+| AI framework adapters | [`clients/examples/ai-adapters`](clients/examples/ai-adapters) | Vercel AI SDK, LangChain / LangChain.js, LlamaIndex, Mastra, OpenAI / Anthropic tool-use |
 | CLI | not on crates.io yet | `cargo install --path crates/kosha-cli` |
 
 Which image name is the one CI publishes, and why an older `ravidecoverai/kosha` tag still exists: [docs/development.md](docs/development.md#which-docker-image).

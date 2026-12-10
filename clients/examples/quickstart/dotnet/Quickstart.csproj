@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+
+  <!-- Checkout mode (default): builds directly against the repo SDK project. -->
+  <ItemGroup Condition="'$(KoshaPackageVersion)' == ''">
+    <ProjectReference Include="..\..\..\dotnet\src\Decover.Kosha\Decover.Kosha.csproj" />
+  </ItemGroup>
+
+  <!-- Published mode: pass -p:KoshaPackageVersion=0.1.0 (or replace above with PackageReference). -->
+  <ItemGroup Condition="'$(KoshaPackageVersion)' != ''">
+    <PackageReference Include="Decover.Kosha" Version="$(KoshaPackageVersion)" />
+  </ItemGroup>
+
+</Project>
