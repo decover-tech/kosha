@@ -97,17 +97,10 @@ fn route_checked(
                 "this route is operator-only: it cannot be called with an 'x-kosha-actor' header",
             );
         }
-        // Client IP allowlists (#812), audited like every other admin change.
+        // Client IP allowlists (#812), audited transactionally by ip_allowlist.
         if crate::ip_allowlist::is_route(path) {
-            let run = || {
-                crate::ip_allowlist::route_admin(request_line, headers, body, state)
-                    .unwrap_or_else(|| api_error(ErrorCode::MethodNotAllowed, "use GET or POST"))
-            };
-            return if method == "GET" {
-                run()
-            } else {
-                admin_audit::audited(&state.orgs, &operator, method, path, run)
-            };
+            return crate::ip_allowlist::route_admin(request_line, headers, body, &operator, state)
+                .unwrap_or_else(|| api_error(ErrorCode::MethodNotAllowed, "use GET or POST"));
         }
         // Per-operator admin credentials (#346).
         if let Some(response) = operator_admin::handle(method, path, body, &operator) {

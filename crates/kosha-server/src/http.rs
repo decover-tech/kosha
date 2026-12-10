@@ -912,10 +912,21 @@ async fn answer(
 
     let mut headers = HashMap::with_capacity(parts.headers.len());
     for (name, value) in &parts.headers {
-        headers.insert(
-            name.as_str().to_string(),
-            String::from_utf8_lossy(value.as_bytes()).trim().to_string(),
-        );
+        let key = name.as_str();
+        let val = String::from_utf8_lossy(value.as_bytes()).trim().to_string();
+        // RFC 9110 §5.3: multiple X-Forwarded-For header lines concatenate in
+        // wire order with ", " so trusted-proxy parsing sees the full chain.
+        if key == "x-forwarded-for" {
+            headers
+                .entry(key.to_string())
+                .and_modify(|existing: &mut String| {
+                    existing.push_str(", ");
+                    existing.push_str(&val);
+                })
+                .or_insert(val);
+        } else {
+            headers.insert(key.to_string(), val);
+        }
     }
     // The connection's peer address, for the console's per-IP attempt
     // limits (#345). Always the server's own value: one a client sent
@@ -1704,5 +1715,39 @@ mod tests {
             decode_bounded_gzip(&gzip_bytes, payload.len() - 1),
             Err(DecodeBodyError::TooLarge)
         ));
+    }
+
+    #[test]
+    fn repeated_x_forwarded_for_headers_concatenate_and_peer_ip_cannot_be_spoofed() {
+        use std::io::{Read, Write};
+
+        let server = TestServer::start(
+            test_config(),
+            Arc::new(|req: Request| {
+                let body = serde_json::json!({
+                    "xff": req.headers.get("x-forwarded-for"),
+                    "peer": req.headers.get(PEER_IP_HEADER),
+                })
+                .to_string();
+                Response::json(200, body)
+            }),
+        );
+        let mut raw = std::net::TcpStream::connect(server.addr).unwrap();
+        write!(
+            raw,
+            "GET /v1/echo HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             X-Forwarded-For: 203.0.113.9\r\n\
+             X-Forwarded-For: 10.0.0.5\r\n\
+             {PEER_IP_HEADER}: 198.51.100.99\r\n\
+             Connection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut resp = String::new();
+        raw.read_to_string(&mut resp).unwrap();
+        let (_, body) = resp.split_once("\r\n\r\n").unwrap();
+        let v: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(v["xff"], "203.0.113.9, 10.0.0.5");
+        assert_eq!(v["peer"], "127.0.0.1");
     }
 }

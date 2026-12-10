@@ -385,6 +385,18 @@ impl OrgTx for PgTx<'_> {
             .map_err(store_error)
     }
 
+    fn api_key_tenant(&mut self, key_hash: &str) -> Result<Option<String>, OrgError> {
+        let row: Option<(String,)> = self
+            .rt
+            .block_on(
+                sqlx::query_as("SELECT tenant_id FROM kosha.api_keys WHERE key_hash = $1")
+                    .bind(key_hash)
+                    .fetch_optional(&mut *self.tx),
+            )
+            .map_err(store_error)?;
+        Ok(row.map(|(tenant_id,)| tenant_id))
+    }
+
     fn insert_tenant(&mut self, tenant: &TenantLink) -> Result<(), OrgError> {
         self.rt
             .block_on(

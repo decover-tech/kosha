@@ -309,6 +309,11 @@ const MIGRATIONS: &[Migration] = &[
     migration!("016_namespace_aliases.sql", "migration 016 failed"),
     // Tenant-scoped synonym sets (#947).
     migration!("017_synonym_sets.sql", "migration 017 failed"),
+    // Organization-scoped client IP allowlists (#812).
+    migration!(
+        "018_ip_allowlists_org_scope.sql",
+        "migration 018_ip_allowlists_org_scope failed"
+    ),
 ];
 
 /// The migrator's own bookkeeping: one row per embedded migration file

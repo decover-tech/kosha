@@ -618,6 +618,18 @@ pub(crate) static ROUTES: &[Route] = &[
         "AdminService_ListAuditLog",
         Read,
     ),
+    admin(
+        "GET",
+        "/v1/admin/orgs/{org}/ip-allowlist",
+        "AdminService_GetOrgIpAllowlist",
+        Read,
+    ),
+    admin(
+        "POST",
+        "/v1/admin/orgs/{org}/ip-allowlist",
+        "AdminService_SetOrgIpAllowlist",
+        Write,
+    ),
 ];
 
 /// Whether `path` (no query string) fits `template`: same segment count,
@@ -880,6 +892,8 @@ mod tests {
             false,
         ),
         ("GET /v1/admin/orgs/o1/audit-log HTTP/1.1", false, false),
+        ("GET /v1/admin/orgs/o1/ip-allowlist HTTP/1.1", false, false),
+        ("POST /v1/admin/orgs/o1/ip-allowlist HTTP/1.1", true, false),
         ("GET /v1/api-keys HTTP/1.1", false, false),
         ("POST /v1/api-keys HTTP/1.1", false, false),
         ("POST /v1/api-keys/rotate HTTP/1.1", false, false),

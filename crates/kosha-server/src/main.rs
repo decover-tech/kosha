@@ -10719,6 +10719,7 @@ fn main() {
     // pod exits instead of serving unauthenticated traffic.
     auth::init_global();
     private_network::global();
+    ip_allowlist::validate_trusted_proxies_env();
     // Freed memory goes back to the OS while idle, not only on the next
     // allocation (#785).
     println!("{}", memory::enable_background_purge());
@@ -11167,25 +11168,6 @@ fn dispatch_request(state: &AppState, request: http::Request) -> http::Response 
             }
         }
     }
-    // Client IP allowlists (#812) bind tenant keys, not admin credentials.
-    if let (Some(principal), None) = (&tenant_key, &acting_for) {
-        if let Err(response) = ip_allowlist::check(
-            &state.orgs,
-            &principal.tenant,
-            principal.key_id.as_deref(),
-            &headers,
-        ) {
-            let response = http::Response::from_raw(response);
-            log_request(
-                &request_line,
-                &principal.tenant,
-                body.len(),
-                &response,
-                started,
-            );
-            return response;
-        }
-    }
     // The key's grant, for the handlers that narrow their answer to it
     // (namespace listing, `/v1/api-keys`): `authz::current_principal`.
     let response = authz::with_principal(tenant_key, || {
@@ -11275,21 +11257,34 @@ fn request_caller(
                 ))
             }
             Ok(principal) => {
-                // Before authorization, so the key's allow-list is checked
-                // against the namespace the request will actually reach.
-                if let Some(aliased) =
-                    pre_utf8_namespace_alias(request_line, &principal.tenant, state)
-                {
-                    *request_line = aliased;
-                }
-                let (method, path) = parse_method_and_path(request_line).unwrap_or(("", ""));
-                match authz::authorize(&principal, method, path, body) {
-                    Ok(()) => {
-                        let tenant = principal.tenant.clone();
-                        tenant_key = Some(principal);
-                        Ok(tenant)
+                // Client IP allowlists (#812): enforced in auth middleware
+                // ahead of namespace alias resolution and scope authorization,
+                // so a disallowed IP always receives 403 ip_not_allowed on
+                // every route class without leaking key scopes.
+                if let Err(denied) = ip_allowlist::check(
+                    &state.orgs,
+                    &principal.tenant,
+                    principal.key_id.as_deref(),
+                    headers,
+                ) {
+                    Err(denied)
+                } else {
+                    // Before authorization, so the key's allow-list is checked
+                    // against the namespace the request will actually reach.
+                    if let Some(aliased) =
+                        pre_utf8_namespace_alias(request_line, &principal.tenant, state)
+                    {
+                        *request_line = aliased;
                     }
-                    Err(message) => Err(api_error(ErrorCode::PermissionDenied, &message)),
+                    let (method, path) = parse_method_and_path(request_line).unwrap_or(("", ""));
+                    match authz::authorize(&principal, method, path, body) {
+                        Ok(()) => {
+                            let tenant = principal.tenant.clone();
+                            tenant_key = Some(principal);
+                            Ok(tenant)
+                        }
+                        Err(message) => Err(api_error(ErrorCode::PermissionDenied, &message)),
+                    }
                 }
             }
         }
