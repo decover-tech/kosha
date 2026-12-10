@@ -1421,27 +1421,36 @@ fn run_cold_read_spans_parity_test(gcs_store: Arc<dyn ObjectStore>, prefix: &str
     let ref_local = base_dir.join("ref");
     let seg_rel = std::path::PathBuf::from("acme/docs/docs-000001");
 
-    // Build a real segment on both local roots.
-    for root in [&gcs_local, &ref_local] {
-        let seg_dir = root.join(&seg_rel);
-        let mut w = kosha_segment::SegmentWriter::new(SegmentId("docs-000001".into()), seg_dir);
-        for i in 0..80u32 {
-            w.add_document(
-                DocumentId(format!("doc-{i:04}")),
-                vec![
-                    Field::text(
-                        "body",
-                        format!(
-                            "multicloud object storage segment cold read span test document {i} alpha beta gamma"
-                        ),
+    // Build one canonical segment and copy it identically to both local roots
+    // (avoiding any timestamp difference in `footer.json` between two builds).
+    let gcs_seg_dir = gcs_local.join(&seg_rel);
+    let mut w =
+        kosha_segment::SegmentWriter::new(SegmentId("docs-000001".into()), gcs_seg_dir.clone());
+    for i in 0..80u32 {
+        w.add_document(
+            DocumentId(format!("doc-{i:04}")),
+            vec![
+                Field::text(
+                    "body",
+                    format!(
+                        "multicloud object storage segment cold read span test document {i} alpha beta gamma"
                     ),
-                    Field::keyword("category", format!("cat-{}", i % 5)),
-                    Field::integer("rank", i64::from(i)),
-                    Field::vector("emb", vec![(i as f32) * 0.01, 1.0, 0.5, -0.25]),
-                ],
-            );
+                ),
+                Field::keyword("category", format!("cat-{}", i % 5)),
+                Field::integer("rank", i64::from(i)),
+                Field::vector("emb", vec![(i as f32) * 0.01, 1.0, 0.5, -0.25]),
+            ],
+        );
+    }
+    w.finalize(Bm25Params::default()).unwrap();
+
+    let ref_seg_dir = ref_local.join(&seg_rel);
+    std::fs::create_dir_all(&ref_seg_dir).unwrap();
+    for entry in std::fs::read_dir(&gcs_seg_dir).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_file() {
+            std::fs::copy(entry.path(), ref_seg_dir.join(entry.file_name())).unwrap();
         }
-        w.finalize(Bm25Params::default()).unwrap();
     }
 
     let ref_store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new("ref-bucket"));
