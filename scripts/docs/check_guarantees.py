@@ -79,6 +79,8 @@ UNITS = {
     "ms": ("ms", 1),
     "s": ("ms", 1000),
     "seconds": ("ms", 1000),
+    "d": ("ms", 86_400_000),
+    "days": ("ms", 86_400_000),
 }
 
 
@@ -208,6 +210,9 @@ CHECKS: list[Check] = [
           _env_default("KOSHA_FLUSH_THRESHOLD"), "count", "KOSHA_FLUSH_THRESHOLD"),
     Check("Idle flush check", "crates/kosha-server/src/main.rs",
           _IDLE_TICK, "ms", "KOSHA_FLUSH_MAX_AGE_MS", derive=_idle_flush_tick_ms),
+    Check("Versioned delete tombstone grace", "crates/kosha-write/src/lib.rs",
+          _const("DEFAULT_VERSIONED_TOMBSTONE_GRACE_SECS"), "s",
+          "KOSHA_VERSIONED_TOMBSTONE_GRACE"),
 ]
 
 

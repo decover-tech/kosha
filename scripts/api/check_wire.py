@@ -370,6 +370,31 @@ def run(spec: Dict, server: Server, seed: int, docs: int) -> Report:
     x("ListBranches", "GET", nst + "/branches", base + "/branches")
     x("DeleteBranch", "DELETE", nst + "/branch", "/v1/namespaces/wire-branch/branch")
     x("DeleteByQuery", "POST", nst + "/delete", base + "/delete", {"filter": {"term": {"status": "withdrawn"}}})
+    # Version-checked upsert retry ("unchanged") and version-checked deletes (#948).
+    cond = {"field": "ver", "op": "lt", "ref": "new"}
+    vdoc = {
+        "id": "wire-ver-1",
+        "fields": [
+            {"name": "title", "field_type": "Text", "value": "versioned"},
+            {"name": "ver", "field_type": "Integer", "value": "5"},
+        ],
+    }
+    x("IndexDocuments[conditional]", "POST", nst + "/documents", base + "/documents", {"documents": [vdoc], "condition": cond})
+    x("IndexDocuments[conditional-retry]", "POST", nst + "/documents", base + "/documents", {"documents": [vdoc], "condition": cond})
+    x(
+        "DeleteByQuery[versioned-ids]",
+        "POST",
+        nst + "/delete",
+        base + "/delete",
+        {"ids": ["wire-ver-1"], "versions": {"wire-ver-1": 6}, "condition": cond},
+    )
+    x(
+        "DeleteByQuery[versioned-items]",
+        "POST",
+        nst + "/delete",
+        base + "/delete",
+        {"items": [{"id": "wire-ver-1", "version": 6}], "condition": cond},
+    )
     x("CreateNamespace[sharded]", "POST", "/v1/namespaces", "/v1/namespaces", {"namespace": "wire-sharded"})
     x("PutShards", "POST", nst + "/shards", "/v1/namespaces/wire-sharded/shards", {"shards": 2})
     x("GetStats[sharded]", "GET", nst + "/stats", "/v1/namespaces/wire-sharded/stats")

@@ -3833,6 +3833,30 @@ impl StorageBackend for LocalStorage {
 
 // ─── WAL (Write-Ahead Log) types ──────────────────────────────────────────
 
+/// Recorded version of a conditionally deleted document (#948).
+///
+/// Kept on [`Manifest::versioned_tombstones`] (and WAL records until
+/// published) so a late, out-of-order conditional upsert or delete at an
+/// older version cannot resurrect or overwrite a newer deletion. Expired
+/// tombstones are pruned during compaction once `deleted_at_ms` is older
+/// than `KOSHA_VERSIONED_TOMBSTONE_GRACE`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionedTombstone {
+    /// Name of the version field checked by the delete condition (e.g. `"version"`).
+    pub field: String,
+    /// Version value at which the document was deleted.
+    pub version: String,
+    /// Wall-clock time (Unix milliseconds) when this tombstone was recorded.
+    pub deleted_at_ms: u64,
+}
+
+/// One `(id, version)` pair in a version-checked `POST /delete` request (#948).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionedDeleteItem {
+    pub id: DocumentId,
+    pub version: String,
+}
+
 /// A single WAL record: a batch of documents for one namespace at a point in time.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -3841,6 +3865,9 @@ pub struct WalRecord {
     pub documents: Vec<Document>,
     #[serde(default)]
     pub deleted_ids: Vec<DocumentId>,
+    /// Versioned tombstones carried by a conditional delete record (#948).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub versioned_deletes: Vec<(DocumentId, VersionedTombstone)>,
     pub timestamp: u64,
 }
 
@@ -3855,6 +3882,7 @@ impl WalRecord {
             namespace,
             documents,
             deleted_ids: Vec::new(),
+            versioned_deletes: Vec::new(),
             timestamp,
         }
     }
@@ -5418,6 +5446,11 @@ pub struct Manifest {
     /// Durable deletions, shared by ingest and query replicas.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub tombstones: HashMap<SegmentId, std::collections::HashSet<u32>>,
+    /// Versioned tombstones recorded by conditional deletes (#948):
+    /// `doc_id -> VersionedTombstone`. Omitted when empty so namespaces
+    /// without conditional deletes keep byte-identical manifests.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub versioned_tombstones: std::collections::BTreeMap<String, VersionedTombstone>,
     /// Immutable deletion generations keyed by segment. `tombstones` remains
     /// readable for legacy manifests and is populated in memory by readers.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -5489,6 +5522,8 @@ struct RawManifest {
     #[serde(default)]
     tombstones: HashMap<SegmentId, std::collections::HashSet<u32>>,
     #[serde(default)]
+    versioned_tombstones: std::collections::BTreeMap<String, VersionedTombstone>,
+    #[serde(default)]
     deletion_vectors: HashMap<SegmentId, deletes::DeletionVector>,
     #[serde(default)]
     deletion_snapshot: Option<deletes::DeletionSnapshot>,
@@ -5526,6 +5561,7 @@ impl TryFrom<RawManifest> for Manifest {
             wal_origin: raw.wal_origin,
             wal_checkpoints: raw.wal_checkpoints,
             tombstones: raw.tombstones,
+            versioned_tombstones: raw.versioned_tombstones,
             deletion_vectors: raw.deletion_vectors,
             deletion_snapshot: raw.deletion_snapshot,
             schema: raw.schema,
@@ -5628,6 +5664,7 @@ impl Manifest {
             wal_origin: None,
             wal_checkpoints: Default::default(),
             tombstones: Default::default(),
+            versioned_tombstones: Default::default(),
             deletion_vectors: Default::default(),
             deletion_snapshot: None,
             schema: None,
@@ -7641,12 +7678,132 @@ pub struct IndexResponse {
     pub results: Option<Vec<WriteItemResult>>,
 }
 
-/// One document's outcome under a conditional write (#729).
+/// One document's outcome under a conditional write or delete (#729, #948).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WriteItemResult {
     pub id: String,
-    /// `applied` or `skipped` (the condition did not hold).
+    /// `applied`, `skipped`, or `unchanged` (idempotent retry at the same version).
     pub status: String,
+}
+
+/// Decision for one document under a conditional write or delete (#729, #948).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteDecision {
+    Applied,
+    Skipped,
+    Unchanged,
+}
+
+impl WriteDecision {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Applied => "applied",
+            Self::Skipped => "skipped",
+            Self::Unchanged => "unchanged",
+        }
+    }
+}
+
+/// Compare two condition values using Kosha's conditional-write ordering:
+/// exact `i128` integers first (so nanosecond versions do not lose precision),
+/// then finite `f64` numbers, else raw string order.
+pub fn compare_condition_values(old: &str, new: &str) -> Option<std::cmp::Ordering> {
+    let (a, b) = (old.trim(), new.trim());
+    match (a.parse::<i128>(), b.parse::<i128>()) {
+        (Ok(a), Ok(b)) => Some(a.cmp(&b)),
+        _ => match (a.parse::<f64>(), b.parse::<f64>()) {
+            (Ok(a), Ok(b)) => a.partial_cmp(&b),
+            _ => Some(old.cmp(new)),
+        },
+    }
+}
+
+/// Whether `order` satisfies `op` (`stored op incoming`).
+pub fn condition_op_holds(op: ConditionOp, order: Option<std::cmp::Ordering>) -> bool {
+    use std::cmp::Ordering::{Equal, Less};
+    matches!(
+        (op, order),
+        (ConditionOp::Lt, Some(Less))
+            | (ConditionOp::Lte, Some(Less | Equal))
+            | (ConditionOp::Eq, Some(Equal))
+    )
+}
+
+/// Merge a partial patch into a stored document's fields (same semantics as
+/// `POST /replace`): matching field names replace in place; new names append.
+pub fn merge_document_fields(mut base: Vec<Field>, patch: Vec<Field>) -> Vec<Field> {
+    for field in patch {
+        if let Some(existing) = base
+            .iter_mut()
+            .find(|candidate| candidate.name == field.name)
+        {
+            *existing = field;
+        } else {
+            base.push(field);
+        }
+    }
+    base
+}
+
+fn parse_vector_f32(raw: &str) -> Option<Vec<f32>> {
+    serde_json::from_str::<Vec<f32>>(raw).ok()
+}
+
+fn field_values_equal(a: &Field, b: &Field) -> bool {
+    if a.name != b.name || a.field_type != b.field_type {
+        return false;
+    }
+    if a.value == b.value {
+        return true;
+    }
+    if a.field_type == FieldType::Vector {
+        if let (Some(va), Some(vb)) = (parse_vector_f32(&a.value), parse_vector_f32(&b.value)) {
+            return va.len() == vb.len()
+                && va
+                    .iter()
+                    .zip(vb.iter())
+                    .all(|(x, y)| x.to_bits() == y.to_bits() || (*x - *y).abs() <= 1e-6);
+        }
+    }
+    false
+}
+
+/// Whether two documents hold the same fields regardless of field ordering
+/// (used for conditional-write retry detection, #948).
+pub fn fields_equal(a: &[Field], b: &[Field]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    fn field_sort_key(f: &Field) -> (&str, u8, &str) {
+        let ty = match f.field_type {
+            FieldType::Text => 0u8,
+            FieldType::Keyword => 1,
+            FieldType::Integer => 2,
+            FieldType::Float => 3,
+            FieldType::Date => 4,
+            FieldType::Boolean => 5,
+            FieldType::Vector => 6,
+            FieldType::GeoPoint => 7,
+            FieldType::SparseVector => 8,
+            FieldType::Uuid => 9,
+        };
+        (f.name.as_str(), ty, f.value.as_str())
+    }
+    let mut sa: Vec<&Field> = a.iter().collect();
+    let mut sb: Vec<&Field> = b.iter().collect();
+    sa.sort_by(|x, y| field_sort_key(x).cmp(&field_sort_key(y)));
+    sb.sort_by(|x, y| field_sort_key(x).cmp(&field_sort_key(y)));
+    sa.iter()
+        .zip(sb.iter())
+        .all(|(x, y)| field_values_equal(x, y))
+}
+
+fn last_field_value<'a>(fields: &'a [Field], name: &str) -> Option<&'a str> {
+    fields
+        .iter()
+        .rev()
+        .find(|f| f.name == name)
+        .map(|f| f.value.as_str())
 }
 
 /// A conditional write (#729): `{"field": "version", "op": "lt", "ref":
@@ -7698,6 +7855,27 @@ impl WriteCondition {
         }
     }
 
+    /// Validate this condition for a version-checked `POST /delete` (#948).
+    /// Deletes require a comparison (`lt` / `lte` / `eq`), never `not_exists`.
+    pub fn validate_for_delete(&self) -> Result<(&str, ConditionOp), String> {
+        self.validate()?;
+        if self.not_exists {
+            return Err(
+                "delete condition does not support not_exists; use {\"field\", \"op\": lt|lte|eq, \"ref\": \"new\"}"
+                    .into(),
+            );
+        }
+        let field = self
+            .field
+            .as_deref()
+            .filter(|f| !f.trim().is_empty())
+            .ok_or_else(|| "delete condition needs a non-empty field".to_string())?;
+        let op = self
+            .op
+            .ok_or_else(|| "delete condition needs op: lt|lte|eq".to_string())?;
+        Ok((field, op))
+    }
+
     /// Whether `new` may be written over `existing`, the latest committed
     /// fields of its id (`None`: no live document).
     pub fn holds(&self, existing: Option<&[Field]>, new: &[Field]) -> bool {
@@ -7710,33 +7888,130 @@ impl WriteCondition {
         let (Some(field), Some(op)) = (self.field.as_deref(), self.op) else {
             return false;
         };
-        let value = |fields: &[Field]| {
-            fields
-                .iter()
-                .rev()
-                .find(|f| f.name == field)
-                .map(|f| f.value.clone())
-        };
-        let (Some(old), Some(new)) = (value(existing), value(new)) else {
+        let (Some(old), Some(new)) = (
+            last_field_value(existing, field),
+            last_field_value(new, field),
+        ) else {
             return false;
         };
-        // Integers exactly (nanosecond versions do not fit an f64's 53
-        // bits), then other numbers, then text.
-        let (a, b) = (old.trim(), new.trim());
-        let order = match (a.parse::<i128>(), b.parse::<i128>()) {
-            (Ok(a), Ok(b)) => Some(a.cmp(&b)),
-            _ => match (a.parse::<f64>(), b.parse::<f64>()) {
-                (Ok(a), Ok(b)) => a.partial_cmp(&b),
-                _ => Some(old.cmp(&new)),
-            },
+        condition_op_holds(op, compare_condition_values(old, new))
+    }
+
+    /// Whether `new` may resurrect an id that currently holds a
+    /// [`VersionedTombstone`] (no live document, #948).
+    pub fn holds_against_tombstone(&self, tombstone: &VersionedTombstone, new: &[Field]) -> bool {
+        if self.not_exists {
+            return true;
+        }
+        let (Some(field), Some(op)) = (self.field.as_deref(), self.op) else {
+            return false;
         };
-        use std::cmp::Ordering::{Equal, Less};
-        matches!(
-            (op, order),
-            (ConditionOp::Lt, Some(Less))
-                | (ConditionOp::Lte, Some(Less | Equal))
-                | (ConditionOp::Eq, Some(Equal))
-        )
+        if tombstone.field != field {
+            return true;
+        }
+        let Some(incoming) = last_field_value(new, field) else {
+            return false;
+        };
+        condition_op_holds(op, compare_condition_values(&tombstone.version, incoming))
+    }
+
+    /// Evaluate a conditional upsert or partial replace against both live
+    /// fields and any [`VersionedTombstone`] (#729, #948).
+    ///
+    /// Returns [`WriteDecision::Unchanged`] when an `lt` write retries at the
+    /// exact same version and produces identical fields to the stored live
+    /// document.
+    pub fn eval_upsert(
+        &self,
+        live_fields: Option<&[Field]>,
+        tombstone: Option<&VersionedTombstone>,
+        incoming: &[Field],
+        replace: bool,
+    ) -> WriteDecision {
+        if self.not_exists {
+            return if live_fields.is_some() {
+                WriteDecision::Skipped
+            } else {
+                WriteDecision::Applied
+            };
+        }
+        let (Some(field), Some(op)) = (self.field.as_deref(), self.op) else {
+            return WriteDecision::Skipped;
+        };
+        if let Some(existing) = live_fields {
+            let (Some(old), Some(new_val)) = (
+                last_field_value(existing, field),
+                last_field_value(incoming, field),
+            ) else {
+                return WriteDecision::Skipped;
+            };
+            let order = compare_condition_values(old, new_val);
+            if condition_op_holds(op, order) {
+                return WriteDecision::Applied;
+            }
+            if op == ConditionOp::Lt && order == Some(std::cmp::Ordering::Equal) {
+                let identical = if replace {
+                    fields_equal(
+                        existing,
+                        &merge_document_fields(existing.to_vec(), incoming.to_vec()),
+                    )
+                } else {
+                    fields_equal(existing, incoming)
+                };
+                return if identical {
+                    WriteDecision::Unchanged
+                } else {
+                    WriteDecision::Skipped
+                };
+            }
+            return WriteDecision::Skipped;
+        }
+        if let Some(tomb) = tombstone {
+            return if self.holds_against_tombstone(tomb, incoming) {
+                WriteDecision::Applied
+            } else {
+                WriteDecision::Skipped
+            };
+        }
+        WriteDecision::Applied
+    }
+
+    /// Evaluate a version-checked delete against the current live fields or
+    /// [`VersionedTombstone`] for an id (#948).
+    pub fn eval_delete(
+        &self,
+        live_fields: Option<&[Field]>,
+        tombstone: Option<&VersionedTombstone>,
+        incoming_version: &str,
+    ) -> WriteDecision {
+        let (Some(field), Some(op)) = (self.field.as_deref(), self.op) else {
+            return WriteDecision::Skipped;
+        };
+        if let Some(existing) = live_fields {
+            let Some(old) = last_field_value(existing, field) else {
+                return WriteDecision::Skipped;
+            };
+            let order = compare_condition_values(old, incoming_version);
+            return if condition_op_holds(op, order) {
+                WriteDecision::Applied
+            } else {
+                WriteDecision::Skipped
+            };
+        }
+        if let Some(tomb) = tombstone {
+            if tomb.field == field {
+                let order = compare_condition_values(&tomb.version, incoming_version);
+                if order == Some(std::cmp::Ordering::Equal) {
+                    return WriteDecision::Unchanged;
+                }
+                return if condition_op_holds(op, order) {
+                    WriteDecision::Applied
+                } else {
+                    WriteDecision::Skipped
+                };
+            }
+        }
+        WriteDecision::Applied
     }
 }
 
@@ -8319,6 +8594,105 @@ mod tests {
         assert!(eq.holds(Some(&old), &old));
     }
 
+    #[test]
+    fn versioned_delete_and_retry_decisions() {
+        let lt = WriteCondition {
+            field: Some("version".into()),
+            op: Some(ConditionOp::Lt),
+            reference: Some("new".into()),
+            not_exists: false,
+        };
+        let v5 = [Field::integer("version", 5), Field::text("body", "hello")];
+        let v5_reordered = [Field::text("body", "hello"), Field::integer("version", 5)];
+        let v5_diff = [Field::integer("version", 5), Field::text("body", "changed")];
+        let v8 = [Field::integer("version", 8), Field::text("body", "newer")];
+        let tomb7 = VersionedTombstone {
+            field: "version".into(),
+            version: "7".into(),
+            deleted_at_ms: 1000,
+        };
+
+        // Upsert retries at same version: identical fields => Unchanged, different => Skipped.
+        assert_eq!(
+            lt.eval_upsert(Some(&v5), None, &v5_reordered, false),
+            WriteDecision::Unchanged
+        );
+        assert_eq!(
+            lt.eval_upsert(Some(&v5), None, &v5_diff, false),
+            WriteDecision::Skipped
+        );
+        // Partial replace retry producing identical merged doc => Unchanged.
+        assert_eq!(
+            lt.eval_upsert(Some(&v5), None, &[Field::integer("version", 5)], true),
+            WriteDecision::Unchanged
+        );
+        assert_eq!(
+            lt.eval_upsert(
+                Some(&v5),
+                None,
+                &[Field::integer("version", 5), Field::text("body", "other")],
+                true
+            ),
+            WriteDecision::Skipped
+        );
+
+        // Versioned tombstone blocks older or same-version upsert, allows newer upsert.
+        assert_eq!(
+            lt.eval_upsert(None, Some(&tomb7), &v5, false),
+            WriteDecision::Skipped
+        );
+        assert_eq!(
+            lt.eval_upsert(
+                None,
+                Some(&tomb7),
+                &[Field::integer("version", 7), Field::text("body", "same")],
+                false
+            ),
+            WriteDecision::Skipped
+        );
+        assert_eq!(
+            lt.eval_upsert(None, Some(&tomb7), &v8, false),
+            WriteDecision::Applied
+        );
+
+        // Versioned delete against live doc, tombstone, and absent doc.
+        assert_eq!(lt.eval_delete(Some(&v5), None, "7"), WriteDecision::Applied);
+        assert_eq!(lt.eval_delete(Some(&v5), None, "5"), WriteDecision::Skipped);
+        assert_eq!(lt.eval_delete(Some(&v5), None, "3"), WriteDecision::Skipped);
+        assert_eq!(
+            lt.eval_delete(None, Some(&tomb7), "7"),
+            WriteDecision::Unchanged
+        );
+        assert_eq!(
+            lt.eval_delete(None, Some(&tomb7), "5"),
+            WriteDecision::Skipped
+        );
+        assert_eq!(
+            lt.eval_delete(None, Some(&tomb7), "9"),
+            WriteDecision::Applied
+        );
+        assert_eq!(lt.eval_delete(None, None, "7"), WriteDecision::Applied);
+
+        // `not_exists` is rejected for delete.
+        let ne = WriteCondition {
+            field: None,
+            op: None,
+            reference: None,
+            not_exists: true,
+        };
+        assert!(ne.validate_for_delete().is_err());
+
+        // Manifest JSON round-trip preserves versioned_tombstones and omits when empty.
+        let mut m = Manifest::empty(1);
+        assert!(!serde_json::to_string(&m)
+            .unwrap()
+            .contains("versioned_tombstones"));
+        m.versioned_tombstones.insert("doc-1".into(), tomb7.clone());
+        let json = serde_json::to_string(&m).unwrap();
+        let back: Manifest = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.versioned_tombstones.get("doc-1"), Some(&tomb7));
+    }
+
     use super::*;
 
     fn highlight(json: serde_json::Value) -> Result<HighlightConfig, String> {
@@ -8556,6 +8930,7 @@ mod tests {
             wal_origin: None,
             wal_checkpoints: Default::default(),
             tombstones: Default::default(),
+            versioned_tombstones: Default::default(),
             deletion_vectors: Default::default(),
             deletion_snapshot: None,
             branch: None,

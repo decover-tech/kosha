@@ -317,3 +317,67 @@ def test_synonym_set_crud_methods():
         ("DELETE", "v1/synonyms/dishes"),
     ]
     assert t.calls[0][2] == {"rules": ["kottu roti, koththu"]}
+
+
+def test_conditional_upsert_update_and_versioned_delete():
+    cond = {"field": "version", "op": "lt", "ref": "new"}
+    k, t = client({
+        "documents": {"indexed_count": 1, "results": [{"id": "1", "status": "unchanged"}]},
+        "replace": {"indexed_count": 1, "results": [{"id": "1", "status": "applied"}]},
+        "delete": {"deleted": 1, "results": [{"id": "1", "status": "applied"}]},
+    })
+    ns = k.namespace("orders")
+
+    up = ns.upsert([{"id": "1", "version": 5, "title": "a"}], condition=cond)
+    assert up == {"written": 1, "results": [{"id": "1", "status": "unchanged"}]}
+    assert t.calls[-1][2]["condition"] == cond
+
+    upd = ns.update([{"id": "1", "version": 6, "title": "b"}], condition=cond)
+    assert upd == {"written": 1, "results": [{"id": "1", "status": "applied"}]}
+    assert t.calls[-1][2]["condition"] == cond
+
+    d1 = ns.delete(["1", 2], versions={"1": 7, 2: 8}, condition=cond)
+    assert d1 == {"deleted": 1, "results": [{"id": "1", "status": "applied"}]}
+    assert t.calls[-1][2] == {
+        "ids": ["1", "2"],
+        "versions": {"1": 7, "2": 8},
+        "condition": cond,
+    }
+
+    d2 = ns.delete(items=[{"id": 1, "version": 9}], condition=cond)
+    assert d2["results"] == [{"id": "1", "status": "applied"}]
+    assert t.calls[-1][2] == {
+        "items": [{"id": "1", "version": 9}],
+        "condition": cond,
+    }
+
+    with pytest.raises(KoshaConfigError):
+        ns.delete(["1"], condition=cond)
+    with pytest.raises(KoshaConfigError):
+        ns.delete(["1"], versions={"1": 1})
+    with pytest.raises(KoshaConfigError):
+        ns.delete(items=[{"id": "1", "version": 1}])
+    with pytest.raises(KoshaConfigError):
+        ns.delete(["1"], items=[{"id": "1", "version": 1}], condition=cond)
+    with pytest.raises(KoshaConfigError):
+        ns.delete()
+
+    class AsyncFakeTransport(FakeTransport):
+        async def request(self, method, path, body=None, **kw):  # type: ignore[override]
+            return super().request(method, path, body, **kw)
+
+    async def run_async() -> None:
+        ak = AsyncKosha("http://kosha.test", api_key="sk")
+        at = AsyncFakeTransport({
+            "documents": {"indexed_count": 1, "results": [{"id": "1", "status": "applied"}]},
+            "delete": {"deleted": 1, "results": [{"id": "1", "status": "unchanged"}]},
+        })
+        ak._t = at
+        ans = ak.namespace("orders")
+        r1 = await ans.upsert([{"id": "1", "version": 5}], condition=cond)
+        assert r1["results"] == [{"id": "1", "status": "applied"}]
+        r2 = await ans.delete(items=[{"id": "1", "version": 5}], condition=cond)
+        assert r2["results"] == [{"id": "1", "status": "unchanged"}]
+        assert at.calls[-1][2] == {"items": [{"id": "1", "version": 5}], "condition": cond}
+
+    asyncio.run(run_async())

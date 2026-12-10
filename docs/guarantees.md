@@ -169,6 +169,51 @@ A branch delete (`DELETE /v1/namespaces/{ns}/branch`) and a resumed
 deletion (namespace or branch) hold the same gate, remove the branch's shard
 rows by name the same way, and keep the storage of a name that exists again.
 
+### Conditional writes, version-checked deletes, and tombstones
+
+Out-of-order writers (such as an at-least-once outbox or CDC stream) can
+converge on the highest version of every document—deletes included—using
+`condition: {"field": "<version_field>", "op": "lt", "ref": "new"}` on
+`POST /v1/namespaces/{ns}/documents`, `POST /v1/namespaces/{ns}/replace`, and
+`POST /v1/namespaces/{ns}/delete` (#729, #948).
+
+- **Atomicity.** Conditional upserts, conditional replaces, and version-checked
+  deletes acquire the same per-namespace (or per-shard) serialization lock, so
+  concurrent checks and writes/deletes never interleave.
+- **Retries (`unchanged` vs `skipped`).** Under `op: "lt"`, retrying the exact
+  same write after a timeout finds its own version already landed: if the
+  stored document's fields equal the incoming document's fields (or the merged
+  document's fields for `/replace`), the item reports `"unchanged"` rather than
+  `"skipped"`. Likewise, retrying a version-checked delete at the exact same
+  tombstoned version reports `"unchanged"`. A strictly older version—or a
+  same-version write with different fields—reports `"skipped"`.
+- **Versioned tombstones.** Every applied version-checked delete persists a
+  tombstone `(field, version, deleted_at_ms)` in the WAL and manifest, even
+  when no live document exists yet (including on an empty shard). Later
+  conditional upserts or replaces compare against that tombstone, so an
+  out-of-order delete blocks late stale writes from resurrecting the ID. A
+  newer version clears the tombstone and writes the document normally.
+
+| Setting | Value | Source |
+| --- | --- | --- |
+| Versioned delete tombstone grace | 7 days | `crates/kosha-write/src/lib.rs` (`DEFAULT_VERSIONED_TOMBSTONE_GRACE_SECS`), override `KOSHA_VERSIONED_TOMBSTONE_GRACE` |
+
+- **Tombstone expiry.** Compaction prunes versioned tombstones whose age is at
+  least `KOSHA_VERSIONED_TOMBSTONE_GRACE` (`0` prunes on the next compaction).
+  Once a tombstone has expired and been pruned, Kosha no longer knows that the
+  ID was deleted at that version: a stale write arriving *after* the grace
+  window sees an absent ID and will apply, resurrecting the document. Set
+  `KOSHA_VERSIONED_TOMBSTONE_GRACE` strictly above your maximum replay lag.
+- **Soft-delete pattern (alternative for unbounded replay windows or legacy
+  callers).** If replays can arrive after the tombstone grace window—or while
+  migrating callers that only emit upserts—you can represent deletes as a
+  conditional upsert of a marker field (e.g. `deleted: true` at the next
+  monotonic version), filter soft-deleted rows out of searches with
+  `filter: {"bool": {"must_not": [{"term": {"deleted": "true"}}]}}`, and run a
+  periodic hard delete (`POST /v1/namespaces/{ns}/delete` with a filter on
+  `deleted: true` and an age threshold) once old outbox messages can no longer
+  arrive.
+
 ### Consistency
 
 - **Read-your-writes is the default.** A search with no `consistency` field
