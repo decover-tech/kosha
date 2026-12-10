@@ -53,9 +53,16 @@ workspace = true
 
 [dependencies]
 kosha-core = { path = "../kosha-core" }
+kosha-migrate = { path = "../kosha-migrate" }
 kosha-segment = { path = "../kosha-segment" }
 kosha-vector-spfresh = { path = "../kosha-vector-spfresh" }
 clap = { version = "4", features = ["derive"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 rayon = { workspace = true }
+
+[dev-dependencies]
+arrow-array = "54"
+arrow-schema = "54"
+parquet = { version = "54", default-features = false, features = ["arrow"] }
+tempfile = "3"

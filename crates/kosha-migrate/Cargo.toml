@@ -1,0 +1,31 @@
+[package]
+name = "kosha-migrate"
+description = "Core migration engine and pluggable source connectors for Kosha"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+kosha-core = { path = "../kosha-core" }
+arrow-array = "54"
+arrow-ipc = "54"
+arrow-schema = "54"
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+csv = "1"
+glob = "0.3"
+object_store = { version = "0.11", features = ["aws", "gcp"] }
+parquet = { version = "54", default-features = false, features = ["arrow", "snap", "flate2", "zstd", "lz4"] }
+rand = "0.9"
+reqwest = { version = "0.13.4", default-features = false, features = ["blocking", "json", "rustls"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { version = "1", features = ["rt", "rt-multi-thread"] }
+url = "2"
+urlencoding = "2"
+
+[dev-dependencies]
+tempfile = "3"
