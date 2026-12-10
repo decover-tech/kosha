@@ -39,6 +39,17 @@ from .async_client import AsyncKoshaClient
 from .async_client import AsyncNamespace as AsyncNativeNamespace
 from .async_transport import AsyncTransport
 from .client import KoshaClient
+from .cutover import (
+    AsyncShadowReader,
+    CutoverMode,
+    DualWriter,
+    DualWriteStats,
+    ShadowComparison,
+    ShadowReader,
+    ShadowStats,
+    compute_top_k_overlap,
+    extract_hit_ids,
+)
 from .native import AsyncSearchIterator, BulkError, KoshaCompatibilityWarning, KoshaConfigError
 from .native import Namespace as NativeNamespace
 from .sdk import NATURAL_LANGUAGE_SCHEMA, AsyncKosha, AsyncNamespace, Kosha, Namespace
@@ -54,8 +65,12 @@ __all__ = [
     "AsyncNamespace",
     "AsyncNativeNamespace",
     "AsyncSearchIterator",
+    "AsyncShadowReader",
     "AsyncTransport",
     "BulkError",
+    "CutoverMode",
+    "DualWriteStats",
+    "DualWriter",
     "F",
     "Kosha",
     "NATURAL_LANGUAGE_SCHEMA",
@@ -65,5 +80,10 @@ __all__ = [
     "KoshaRequestError",
     "Namespace",
     "NativeNamespace",
+    "ShadowComparison",
+    "ShadowReader",
+    "ShadowStats",
+    "compute_top_k_overlap",
+    "extract_hit_ids",
     "filters",
 ]
