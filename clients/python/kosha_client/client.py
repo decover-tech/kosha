@@ -3608,11 +3608,33 @@ class IndexOps:
             ignore = (ignore,)
         return {int(code) for code in ignore}
 
+    _LANGUAGE_ANALYZERS = (
+        "arabic",
+        "danish",
+        "dutch",
+        "english",
+        "finnish",
+        "french",
+        "german",
+        "greek",
+        "hungarian",
+        "italian",
+        "norwegian",
+        "portuguese",
+        "romanian",
+        "russian",
+        "sinhala",
+        "spanish",
+        "swedish",
+        "tamil",
+        "turkish",
+    )
     _BUILTIN_ANALYZERS = {
         "standard": ["standard"],
         "whitespace": ["whitespace"],
         "keyword": ["keyword"],
         "english": ["standard", "stop", "stem"],
+        **{lang: [lang] for lang in _LANGUAGE_ANALYZERS if lang != "english"},
     }
     _TOKENIZERS = ("standard", "whitespace", "keyword", "path_hierarchy")
     _STEMMER_LANGUAGES = ("english", "porter", "light_english", "minimal_english")
@@ -3652,7 +3674,10 @@ class IndexOps:
             chain = list(cls._BUILTIN_ANALYZERS[kind])
             words = custom.get("stopwords")
             if isinstance(words, list):
-                if "stop" not in chain:
+                if "stop" not in chain and not any(
+                    isinstance(c, str) and (c.startswith("stop_") or c in cls._LANGUAGE_ANALYZERS)
+                    for c in chain
+                ):
                     chain.append("stop")
                 return {"analyzer": chain, "stopwords": [str(w) for w in words]}
             return {"analyzer": chain}
@@ -3703,16 +3728,32 @@ class IndexOps:
             elif kind == "asciifolding":
                 chain.append("asciifolding")
             elif kind == "stop":
-                chain.append("stop")
                 words = spec.get("stopwords") if isinstance(spec, dict) else None
-                if isinstance(words, list):
-                    out["stopwords"] = [str(w) for w in words]
-            elif kind == "porter_stem" or (
-                kind in ("stemmer", "snowball")
-                and str((spec or {}).get("language", (spec or {}).get("name", "english"))).lower()
-                in cls._STEMMER_LANGUAGES
-            ):
+                if isinstance(words, str) and words.startswith("_") and words.endswith("_"):
+                    lang = words[1:-1].lower()
+                    if lang == "english":
+                        chain.append("stop")
+                    elif lang == "none":
+                        chain.append("stop")
+                        out["stopwords"] = []
+                    elif lang in cls._LANGUAGE_ANALYZERS:
+                        chain.append(f"stop_{lang}")
+                    else:
+                        raise KoshaClient._unsupported(f"stopwords {words!r} in {f!r}")
+                else:
+                    chain.append("stop")
+                    if isinstance(words, list):
+                        out["stopwords"] = [str(w) for w in words]
+            elif kind == "porter_stem":
                 chain.append("stem")
+            elif kind in ("stemmer", "snowball"):
+                lang = str((spec or {}).get("language", (spec or {}).get("name", "english"))).lower()
+                if lang in cls._STEMMER_LANGUAGES:
+                    chain.append("stem")
+                elif lang in cls._LANGUAGE_ANALYZERS:
+                    chain.append(f"stem_{lang}")
+                else:
+                    raise KoshaClient._unsupported(f"token filter {f!r}")
             elif kind in ("edge_ngram", "edgeNGram"):
                 if isinstance(spec, dict):
                     extra = set(spec) - {"type", "min_gram", "max_gram", "preserve_original"}

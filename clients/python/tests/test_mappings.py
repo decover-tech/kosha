@@ -200,3 +200,41 @@ def test_synonym_graph_and_search_analyzer_translate_to_schema_and_inline_sets()
         "synonym:global_terms",
     ]
     assert inline == {"_es_menu_food_syn": ["kottu roti, koththu", "spicy, fiery"]}
+
+
+def test_multilingual_sinhala_and_tamil_mappings():
+    settings = {
+        "analysis": {
+            "filter": {
+                "si_stop": {"type": "stop", "stopwords": "_sinhala_"},
+                "si_stem": {"type": "stemmer", "language": "sinhala"},
+                "ta_stop": {"type": "stop", "stopwords": "_tamil_"},
+            },
+            "analyzer": {
+                "si_custom": {
+                    "type": "custom",
+                    "tokenizer": "standard",
+                    "filter": ["lowercase", "si_stop", "si_stem"],
+                },
+                "ta_custom": {"type": "tamil", "stopwords": ["ஒரு"]},
+            },
+        }
+    }
+    mappings = {
+        "properties": {
+            "title_si": {"type": "text", "analyzer": "sinhala"},
+            "title_ta": {"type": "text", "analyzer": "ta_custom"},
+            "body_si": {"type": "text", "analyzer": "si_custom"},
+        }
+    }
+    schema = IndexOps._schema_from_mappings(mappings, settings)
+    assert schema is not None
+    assert schema["fields"]["title_si"]["analyzer"] == ["sinhala"]
+    assert schema["fields"]["title_ta"]["analyzer"] == ["tamil"]
+    assert schema["fields"]["title_ta"]["stopwords"] == ["ஒரு"]
+    assert schema["fields"]["body_si"]["analyzer"] == [
+        "standard",
+        "lowercase",
+        "stop_sinhala",
+        "stem_sinhala",
+    ]

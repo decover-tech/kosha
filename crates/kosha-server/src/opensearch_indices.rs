@@ -26,10 +26,13 @@ const TOKENIZERS: [&str; 4] = ["standard", "whitespace", "keyword", "path_hierar
 const STEMMER_LANGUAGES: [&str; 4] = ["english", "porter", "light_english", "minimal_english"];
 
 fn builtin(name: &str) -> Option<Vec<Value>> {
-    BUILTIN_ANALYZERS
-        .iter()
-        .find(|(n, _)| *n == name)
-        .map(|(_, chain)| chain.iter().map(|s| json!(s)).collect())
+    if let Some((_, chain)) = BUILTIN_ANALYZERS.iter().find(|(n, _)| *n == name) {
+        return Some(chain.iter().map(|s| json!(s)).collect());
+    }
+    if kosha_core::analysis::STEM_LANGUAGES.contains(&name) {
+        return Some(vec![json!(name)]);
+    }
+    None
 }
 
 fn field_type_from_es(es: &str) -> Option<&'static str> {
@@ -134,11 +137,30 @@ fn analyzer_chain(
             )));
         };
         if let Some(setting) = custom.get("stopwords") {
-            if !chain.contains(&json!("stop")) {
-                chain.push(json!("stop"));
-            }
-            if let Some(words) = stopwords(setting, name)? {
-                out.insert("stopwords".into(), json!(words));
+            let has_stop = chain.iter().any(|v| {
+                v.as_str().is_some_and(|s| {
+                    s == "stop"
+                        || s.starts_with("stop_")
+                        || kosha_core::analysis::STEM_LANGUAGES.contains(&s)
+                })
+            });
+            match stopwords(setting, name)? {
+                StopwordsSetting::DefaultEnglish => {
+                    if !has_stop {
+                        chain.push(json!("stop"));
+                    }
+                }
+                StopwordsSetting::Language(lang) => {
+                    if !has_stop {
+                        chain.push(json!(format!("stop_{lang}")));
+                    }
+                }
+                StopwordsSetting::Words(words) => {
+                    if !has_stop {
+                        chain.push(json!("stop"));
+                    }
+                    out.insert("stopwords".into(), json!(words));
+                }
             }
         }
         out.insert("analyzer".into(), Value::Array(chain));
@@ -243,16 +265,29 @@ fn analyzer_chain(
             "lowercase" => chain.push(json!("lowercase")),
             "asciifolding" => chain.push(json!("asciifolding")),
             "stop" => {
-                chain.push(json!("stop"));
                 if let Some(setting) = spec.and_then(|s| s.get("stopwords")) {
-                    if let Some(words) = stopwords(setting, &f)? {
-                        out.insert("stopwords".into(), json!(words));
+                    match stopwords(setting, &f)? {
+                        StopwordsSetting::DefaultEnglish => chain.push(json!("stop")),
+                        StopwordsSetting::Language(lang) => {
+                            chain.push(json!(format!("stop_{lang}")))
+                        }
+                        StopwordsSetting::Words(words) => {
+                            chain.push(json!("stop"));
+                            out.insert("stopwords".into(), json!(words));
+                        }
                     }
+                } else {
+                    chain.push(json!("stop"));
                 }
             }
             "porter_stem" => chain.push(json!("stem")),
             "stemmer" | "snowball" if STEMMER_LANGUAGES.contains(&language.as_str()) => {
                 chain.push(json!("stem"))
+            }
+            "stemmer" | "snowball"
+                if kosha_core::analysis::STEM_LANGUAGES.contains(&language.as_str()) =>
+            {
+                chain.push(json!(format!("stem_{language}")))
             }
             "edge_ngram" | "edgeNGram" => {
                 let (min_gram, max_gram, preserve_original) =
@@ -386,14 +421,36 @@ fn parse_gram_bound(
     }
 }
 
-/// A `stopwords` setting as a word list; `None` for the English default.
-/// Named sets other than `_english_` and `_none_` are refused rather than
-/// replaced by English.
-fn stopwords(setting: &Value, name: &str) -> Result<Option<Vec<String>>, Unsupported> {
+enum StopwordsSetting {
+    DefaultEnglish,
+    Language(&'static str),
+    Words(Vec<String>),
+}
+
+/// A `stopwords` setting as a word list, `_english_`, `_none_`, or a supported
+/// built-in language stopword set (`_<language>_`, #946). Unknown named sets
+/// are refused rather than silently replaced by English.
+fn stopwords(setting: &Value, name: &str) -> Result<StopwordsSetting, Unsupported> {
     match setting {
-        Value::Array(words) => Ok(Some(words.iter().map(text).collect())),
-        Value::String(s) if s == "_english_" => Ok(None),
-        Value::String(s) if s == "_none_" => Ok(Some(Vec::new())),
+        Value::Array(words) => Ok(StopwordsSetting::Words(words.iter().map(text).collect())),
+        Value::String(s) if s == "_english_" => Ok(StopwordsSetting::DefaultEnglish),
+        Value::String(s) if s == "_none_" => Ok(StopwordsSetting::Words(Vec::new())),
+        Value::String(s) => {
+            if let Some(lang) = s
+                .strip_prefix('_')
+                .and_then(|rest| rest.strip_suffix('_'))
+                .and_then(|lang| {
+                    kosha_core::analysis::STEM_LANGUAGES
+                        .iter()
+                        .copied()
+                        .find(|&known| known == lang)
+                })
+            {
+                Ok(StopwordsSetting::Language(lang))
+            } else {
+                Err(Unsupported::new(format!("stopwords {s} in '{name}'")))
+            }
+        }
         other => Err(Unsupported::new(format!("stopwords {other} in '{name}'"))),
     }
 }
@@ -1632,11 +1689,50 @@ mod tests {
                 "filter": {"s": {"type": "stop", "stopwords": words}}}});
             schema_from_mappings(Some(&mappings), Some(&settings))
         };
-        assert!(stop(json!("_french_")).is_err());
+        assert!(stop(json!("_klingon_")).is_err());
+        let sinhala_sw = stop(json!("_sinhala_")).unwrap().unwrap();
+        assert_eq!(
+            sinhala_sw["fields"]["t"]["analyzer"],
+            json!(["standard", "stop_sinhala"])
+        );
+        let tamil_sw = stop(json!("_tamil_")).unwrap().unwrap();
+        assert_eq!(
+            tamil_sw["fields"]["t"]["analyzer"],
+            json!(["standard", "stop_tamil"])
+        );
         let none = stop(json!("_none_")).unwrap().unwrap();
         assert_eq!(none["fields"]["t"]["stopwords"], json!([]));
         let english = stop(json!("_english_")).unwrap().unwrap();
         assert!(english["fields"]["t"].get("stopwords").is_none());
+    }
+
+    #[test]
+    fn language_analyzers_and_filters_translate_in_mappings() {
+        let mappings = json!({"properties": {
+            "title_si": {"type": "text", "analyzer": "sinhala"},
+            "title_ta": {"type": "text", "analyzer": "tamil_custom"},
+            "body_si": {"type": "text", "analyzer": "si_custom"}
+        }});
+        let settings = json!({"analysis": {
+            "filter": {
+                "si_stop": {"type": "stop", "stopwords": "_sinhala_"},
+                "si_stem": {"type": "stemmer", "language": "sinhala"}
+            },
+            "analyzer": {
+                "tamil_custom": {"type": "tamil", "stopwords": ["ஒரு"]},
+                "si_custom": {"type": "custom", "tokenizer": "standard", "filter": ["lowercase", "si_stop", "si_stem"]}
+            }
+        }});
+        let schema = schema_from_mappings(Some(&mappings), Some(&settings))
+            .unwrap()
+            .unwrap();
+        assert_eq!(schema["fields"]["title_si"]["analyzer"], json!(["sinhala"]));
+        assert_eq!(schema["fields"]["title_ta"]["analyzer"], json!(["tamil"]));
+        assert_eq!(schema["fields"]["title_ta"]["stopwords"], json!(["ஒரு"]));
+        assert_eq!(
+            schema["fields"]["body_si"]["analyzer"],
+            json!(["standard", "lowercase", "stop_sinhala", "stem_sinhala"])
+        );
     }
 
     #[test]
@@ -1668,5 +1764,89 @@ mod tests {
             schema["fields"]["tag"]["analyzer"],
             json!(["standard@2", "lowercase", "edge_ngram:1:12"])
         );
+    }
+
+    #[test]
+    fn multilingual_documented_examples_end_to_end_http() {
+        use std::collections::HashMap;
+        let dir = crate::tests::test_dir();
+        let state = AppState::new(dir);
+        let call = |line: &str, body: Value| -> (u16, Value) {
+            let raw = serde_json::to_vec(&body).unwrap();
+            let resp = crate::http_routes::route(
+                &format!("{line} HTTP/1.1\r\n"),
+                &HashMap::new(),
+                &raw,
+                "acme",
+                &state,
+            );
+            let status: u16 = resp.get(9..12).and_then(|c| c.parse().ok()).unwrap_or(0);
+            let body_str = resp.split("\r\n\r\n").nth(1).unwrap_or("");
+            let parsed = serde_json::from_str(body_str)
+                .unwrap_or_else(|e| panic!("status={status} non-JSON ({e}): {body_str}"));
+            (status, parsed)
+        };
+
+        // Exact schema example from docs/reference/features.md ("Multilingual and mixed-script text").
+        let (st, _) = call(
+            "POST /v1/namespaces",
+            json!({
+                "namespace": "catalog",
+                "schema": {
+                    "fields": {
+                        "title_en": {"analyzer": ["english"]},
+                        "title_si": {"analyzer": ["sinhala"]},
+                        "title_ta": {"analyzer": ["tamil"]},
+                        "body":     {"analyzer": ["standard@2", "lowercase", "asciifolding"]}
+                    },
+                    "default_analyzer": ["standard@2", "lowercase", "asciifolding"]
+                }
+            }),
+        );
+        assert_eq!(st, 200);
+
+        let (st, _) = call(
+            "POST /v1/namespaces/catalog/documents",
+            json!({
+                "documents": [
+                    {"id": "si-1", "fields": [{"name": "title_si", "field_type": "Text", "value": "නගර ආහාර"}]},
+                    {"id": "ta-1", "fields": [{"name": "title_ta", "field_type": "Text", "value": "உணவு கடை"}]},
+                    {"id": "en-1", "fields": [{"name": "title_en", "field_type": "Text", "value": "running recipes"}]},
+                    {"id": "mix-1", "fields": [{"name": "body", "field_type": "Text", "value": "Café Kōttu කොත්තු கொத்து"}]}
+                ]
+            }),
+        );
+        assert_eq!(st, 200);
+
+        // Verify both strong (unindexed tail) and eventual (flushed segment) paths.
+        for consistency in ["strong", "eventual"] {
+            if consistency == "eventual" {
+                let (st, _) = call("POST /v1/namespaces/catalog/flush", json!({}));
+                assert_eq!(st, 200);
+            }
+            for (q, expected) in [
+                ("නගරයේ සහ ආහාරය", "si-1"),
+                ("உணவுகள் மற்றும் கடைகள்", "ta-1"),
+                ("the running recipe", "en-1"),
+                ("cafe kottu කොත්තු", "mix-1"),
+            ] {
+                let (st, resp) = call(
+                    "POST /v1/namespaces/catalog/search",
+                    json!({
+                        "query_text": q,
+                        "fields": ["title_en^2", "title_si^2", "title_ta^2", "body"],
+                        "max_results": 10,
+                        "consistency": consistency
+                    }),
+                );
+                assert_eq!(st, 200, "query {q:?} ({consistency}): {resp}");
+                let hits = resp["results"].as_array().unwrap();
+                assert_eq!(
+                    hits.first().and_then(|h| h["doc_id"].as_str()),
+                    Some(expected),
+                    "query {q:?} ({consistency}): {resp}"
+                );
+            }
+        }
     }
 }
