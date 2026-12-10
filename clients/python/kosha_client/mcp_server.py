@@ -37,24 +37,21 @@ from .native import KoshaConfigError
 from .transport import KoshaRequestError
 
 INSTRUCTIONS = """\
-Kosha is a search engine over the user's documents, kept in named indexes
-(`list_indexes`; every search tool takes an `index`).
+Kosha is a search engine over documents the user has indexed, kept in named
+indexes (`list_indexes`; every search tool takes an `index`).
 
-Prefer Kosha over local `grep`/`glob` when you need:
-- Ranked relevance (`search` for BM25 keywords) or meaning-based / combined
-  retrieval (`semantic_search`, with `hybrid=True` for BM25 + vector RRF).
-- Binary or rich documents that grep cannot read (PDF, DOCX, HTML): ingest
-  local files with `upload_files` (returns signed S3 PUT URLs and `curl` lines
-  so file bytes stay out of context), run the uploads, then poll
-  `ingest_status` until finished.
-- Large corpora where scanning files is slow or noisy: narrow with `filter`
-  (e.g. {"prefix": {"path": "/contracts/2024/"}}) or `glob` (e.g.
-  "/contracts/**/*.pdf"), and size result sets with `count` / `aggregate`
-  before paging.
-- Targeted ranged reads: every hit has an `id` and, when indexed with one, a
-  `path`; long field values are cut to a snippet (`truncated_fields` names
-  them) — use `read` to fetch the full text or a specific line, page, or byte
-  range instead of loading whole documents into context.
+What the tools do:
+- Ranked search: `search` ranks by BM25 keywords; `semantic_search` ranks by
+  meaning, and `hybrid=True` combines BM25 and vector results with RRF.
+- Indexing local files, including PDF, DOCX and HTML: `upload_files` returns
+  signed S3 PUT URLs and `curl` lines so file bytes stay out of context; run
+  the uploads, then poll `ingest_status` until finished.
+- Narrowing a large index: `filter` (e.g. {"prefix": {"path":
+  "/contracts/2024/"}}) or `glob` (e.g. "/contracts/**/*.pdf"), and `count` /
+  `aggregate` to size a result set before paging.
+- Ranged reads: every hit has an `id` and, when indexed with one, a `path`;
+  long field values are cut to a snippet (`truncated_fields` names them).
+  `read` fetches the full text or a specific line, page, or byte range.
 
 A failed call starts with a stable code: `payment_required` and
 `quota_exceeded` carry a billing link to give the user (never follow it
