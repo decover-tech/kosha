@@ -257,7 +257,14 @@ work on top of both options. A few behaviors to keep in mind:
 
 - For environments without the `kosha` binary,
   [`scripts/copy_es_to_kosha.py`](../../scripts/copy_es_to_kosha.py) provides a
-  stdlib-only scrolled HTTP copy script (Python 3.9+, optional `boto3` for SigV4).
+  stdlib-only scrolled HTTP copy script (Python 3.9+, optional `boto3` for SigV4):
+
+```bash
+python3 scripts/copy_es_to_kosha.py --index products --dry-run
+python3 scripts/copy_es_to_kosha.py --index products --create-schema-from-mapping --workers 4
+python3 scripts/copy_es_to_kosha.py --pattern 'logs-*' --create-schema-from-mapping
+```
+
 - For 10M+ document backfills on self-hosted clusters, operators can build
   segments offline with `kosha-build-segments` + `kosha import` (or
   `kosha-server migrate` — see [k8s/README.md](../../k8s/README.md)) to bypass

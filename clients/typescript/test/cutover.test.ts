@@ -9,8 +9,8 @@ import {
 
 describe("DualWriter", () => {
   it("writes to primary and mirrors to Kosha in shadow mode, then flips to primary_kosha", async () => {
-    const primaryDocs: Array<{ id: string }> = [];
-    const koshaDocs: Array<{ id: string }> = [];
+    const primaryDocs: Array<Record<string, unknown>> = [];
+    const koshaDocs: Array<Record<string, unknown>> = [];
     const deletedPrimary: string[] = [];
     const deletedKosha: string[] = [];
 
@@ -91,9 +91,9 @@ describe("ShadowReader", () => {
     });
 
     const r1 = await reader.read("bm25", "hello");
-    expect(r1.hits.hits[0]._id).toBe("d1");
+    expect(r1.hits.hits[0]?._id).toBe("d1");
     const r2 = await reader.read("bm25_err", "fail");
-    expect(r2.hits.hits[0]._id).toBe("d1");
+    expect(r2.hits.hits[0]?._id).toBe("d1");
     await reader.flushPending();
 
     const stats = reader.stats();
