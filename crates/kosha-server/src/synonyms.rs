@@ -309,7 +309,7 @@ pub(crate) fn upsert_synonym_set(
         .lock()
         .unwrap()
         .put_synonym_set(tenant, name, rules)?;
-    if state.control_plane_kind == "in-memory" {
+    if state.control_plane_kind != "postgres" {
         persist_local_set(&state.data_dir, tenant, &set);
     }
     state.synonym_cache.put(tenant, set.clone());
@@ -530,7 +530,7 @@ fn handle_delete(name: &str, tenant: &str, state: &AppState) -> String {
         .delete_synonym_set(tenant, name)
     {
         Ok(true) => {
-            if state.control_plane_kind == "in-memory" {
+            if state.control_plane_kind != "postgres" {
                 remove_local_set(&state.data_dir, tenant, name);
             }
             state.synonym_cache.invalidate(tenant, name);

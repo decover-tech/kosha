@@ -2821,8 +2821,7 @@ impl AppState {
             searcher
         };
 
-        // ── Control plane: in-memory or Postgres ─────────────────────────
-        #[cfg_attr(not(feature = "postgres"), allow(unused_mut))]
+        // ── Control plane: local file or Postgres ────────────────────────
         let mut control_plane_kind: &'static str = "in-memory";
         let mut control_store: Box<dyn ControlStore> = if let Some(store) = options.control_store {
             store
@@ -2889,10 +2888,26 @@ impl AppState {
                 Box::new(kosha_control::Controller::new())
             }
         } else {
-            println!("control plane: in-memory (no DATABASE_URL)");
-            Box::new(kosha_control::Controller::new())
+            let state_path = data_dir.join("_control").join("state.json");
+            match kosha_control::FileControlStore::open(&state_path) {
+                Ok(store) => {
+                    control_plane_kind = "local";
+                    println!(
+                        "control plane: local ({}; no DATABASE_URL)",
+                        state_path.display()
+                    );
+                    Box::new(store)
+                }
+                Err(e) => {
+                    eprintln!(
+                        "FATAL: failed to open local control store at {}: {e}",
+                        state_path.display()
+                    );
+                    std::process::exit(1);
+                }
+            }
         };
-        if control_plane_kind == "in-memory" {
+        if control_plane_kind != "postgres" {
             synonyms::restore_local_synonyms(&data_dir, control_store.as_mut());
         }
 
@@ -40803,6 +40818,53 @@ mod internal_tls_tests {
         });
         let r = handle_replace(&serde_json::to_vec(&bad).unwrap(), &state);
         assert!(r.starts_with("HTTP/1.1 400"), "{r}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn standalone_local_control_store_survives_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "kosha-standalone-restart-984-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ns = "dev/survive-984";
+
+        // Boot 1: index + flush + verify searchable.
+        {
+            let state = AppState::new(dir.clone());
+            let idx_body = serde_json::json!({
+                "namespace": ns,
+                "documents": [{
+                    "id": "d1",
+                    "fields": [
+                        {"name": "content", "field_type": "Text", "value": "fiduciary duty contract"}
+                    ]
+                }]
+            });
+            let r = handle_index(&serde_json::to_vec(&idx_body).unwrap(), &state);
+            assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+            let fl_body = serde_json::json!({"namespace": ns});
+            let r = handle_flush(&serde_json::to_vec(&fl_body).unwrap(), &state);
+            assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        }
+
+        // Boot 2: fresh AppState on the same KOSHA_DATA_DIR (no DATABASE_URL).
+        {
+            let state = AppState::new(dir.clone());
+            let q_body = serde_json::json!({
+                "namespace": ns,
+                "query_text": "fiduciary",
+                "fields": ["content"]
+            });
+            let r = handle_search_post(&serde_json::to_vec(&q_body).unwrap(), &state);
+            assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+            let j: serde_json::Value =
+                serde_json::from_str(r.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(j["results"].as_array().unwrap().len(), 1);
+            assert_eq!(j["results"][0]["doc_id"], "d1");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

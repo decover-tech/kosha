@@ -77,7 +77,27 @@ pub(crate) struct ExportLog {
     claimed_at: std::collections::HashMap<String, u64>,
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ExportLogSnapshot {
+    pub(crate) records: Vec<ExportRecord>,
+    pub(crate) issued: u64,
+}
+
 impl ExportLog {
+    pub(crate) fn snapshot(&self) -> ExportLogSnapshot {
+        ExportLogSnapshot {
+            records: self.records.clone(),
+            issued: self.issued,
+        }
+    }
+
+    pub(crate) fn from_snapshot(snap: ExportLogSnapshot) -> Self {
+        Self {
+            records: snap.records,
+            issued: snap.issued,
+            claimed_at: std::collections::HashMap::new(),
+        }
+    }
     pub(crate) fn create(&mut self, export: &NewExport) -> ExportRecord {
         self.issued += 1;
         let now = unix_millis();
