@@ -12,6 +12,7 @@ workspace = true
 kosha-core = { path = "../kosha-core" }
 kosha-opensearch = { path = "../kosha-opensearch" }
 arrow-array = "54"
+arrow-buffer = "54"
 arrow-ipc = "54"
 arrow-schema = "54"
 base64 = "0.22"

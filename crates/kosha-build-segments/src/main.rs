@@ -44,14 +44,29 @@ struct Args {
     /// Required unless --input-format and --input-uri are provided.
     #[arg(long, required_unless_present = "input_uri")]
     shards_dir: Option<PathBuf>,
-    /// Generic input format (parquet, arrow, jsonl, csv) for arbitrary-schema
-    /// offline segment builds (#962). Requires --input-uri.
+    /// Generic input format (parquet, arrow, jsonl, csv, lancedb) for arbitrary-schema
+    /// offline segment builds (#962, #965). Requires --input-uri.
     #[arg(long, requires = "input_uri")]
     input_format: Option<String>,
     /// Source path, glob, directory, or object-store URI (s3://..., gs://...)
     /// for --input-format (#962).
     #[arg(long, requires = "input_format", conflicts_with = "shards_dir")]
     input_uri: Option<String>,
+    /// LanceDB table name inside --input-uri (for --input-format lancedb)
+    #[arg(long)]
+    table: Option<String>,
+    /// Starting Lance dataset version (exclusive) for delta builds (for --input-format lancedb)
+    #[arg(long)]
+    from_version: Option<u64>,
+    /// Target Lance dataset version (inclusive; defaults to latest) (for --input-format lancedb)
+    #[arg(long)]
+    to_version: Option<u64>,
+    /// Vector distance metric override for --input-format lancedb (cosine, l2, dot)
+    #[arg(long)]
+    metric: Option<String>,
+    /// How Arrow Struct columns are mapped for --input-format lancedb (flatten or json)
+    #[arg(long, default_value = "flatten")]
+    struct_mode: String,
     /// Explicit Kosha NamespaceSchema JSON file overriding inferred types
     /// (used with --input-format).
     #[arg(long, value_name = "PATH")]
@@ -825,8 +840,26 @@ fn dispatch_generic_input(
         b[0]
     };
 
-    let connector = kosha_migrate::build_file_connector(kind, uri, mapping, Some(delim))
-        .unwrap_or_else(|e| panic!("open source {uri:?}: {e}"));
+    let connector: Box<dyn kosha_migrate::SourceConnector> = match kind {
+        kosha_migrate::FileSourceKind::LanceDb => {
+            let struct_mode = kosha_migrate::StructMode::parse(&args.struct_mode)
+                .unwrap_or_else(|e| panic!("invalid --struct-mode: {e}"));
+            let lcfg = kosha_migrate::LanceDbConfig {
+                table: args.table.clone(),
+                from_version: args.from_version,
+                to_version: args.to_version,
+                metric: args.metric.clone(),
+                struct_mode,
+                ..Default::default()
+            };
+            Box::new(
+                kosha_migrate::LanceDbConnector::new(uri, lcfg, mapping)
+                    .unwrap_or_else(|e| panic!("open LanceDB source {uri:?}: {e}")),
+            )
+        }
+        other => kosha_migrate::build_file_connector(other, uri, mapping, Some(delim))
+            .unwrap_or_else(|e| panic!("open source {uri:?}: {e}")),
+    };
     let inspect = connector
         .inspect()
         .unwrap_or_else(|e| panic!("inspect {uri:?}: {e}"));

@@ -27,11 +27,11 @@ pub use schema::{
     FieldMappingConfig, DEFAULT_MIN_VECTOR_DIM,
 };
 pub use sources::{
-    build_file_connector, list_turbopuffer_namespaces, parse_watermark_value, sign_aws_sigv4,
-    translate_turbopuffer_schema, ArrowIpcConnector, CsvConnector, DeleteReconcileReport,
-    ElasticsearchConnector, EsAuth, EsConnectorConfig, EsFlavor, EsObjectMode, EsReadMode,
-    FileSourceKind, JsonlConnector, ParquetConnector, TranslatedSchema, TurbopufferConfig,
-    TurbopufferConnector, TurbopufferHttpClient, TurbopufferMetadata, TurbopufferScanMode,
-    DEFAULT_TURBOPUFFER_URL,
+    build_file_connector, list_lancedb_tables, list_turbopuffer_namespaces, parse_watermark_value,
+    sign_aws_sigv4, translate_turbopuffer_schema, ArrowIpcConnector, CsvConnector,
+    DeleteReconcileReport, ElasticsearchConnector, EsAuth, EsConnectorConfig, EsFlavor,
+    EsObjectMode, EsReadMode, FileSourceKind, JsonlConnector, LanceDbConfig, LanceDbConnector,
+    ParquetConnector, StructMode, TranslatedSchema, TurbopufferConfig, TurbopufferConnector,
+    TurbopufferHttpClient, TurbopufferMetadata, TurbopufferScanMode, DEFAULT_TURBOPUFFER_URL,
 };
 pub use writer::{HttpKoshaSink, HttpSinkConfig, KoshaSink, NamespaceStats};

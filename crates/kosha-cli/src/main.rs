@@ -2474,7 +2474,6 @@ mod tests {
             _ => panic!("expected migrate"),
         }
     }
-
     #[test]
     fn cli_parses_migrate_elasticsearch_and_analyze_queries() {
         let es_cli = Cli::try_parse_from([
@@ -2529,6 +2528,43 @@ mod tests {
                     }
                     _ => panic!("expected analyze-queries subcommand"),
                 }
+            }
+            _ => panic!("expected migrate"),
+        }
+    }
+
+    #[test]
+    fn parse_migrate_lancedb_flags() {
+        let cli = Cli::try_parse_from([
+            "kosha",
+            "migrate",
+            "--from",
+            "lancedb",
+            "--uri",
+            "s3://my-bucket/my.lancedb",
+            "--all-tables",
+            "--from-version",
+            "2",
+            "--to-version",
+            "5",
+            "--metric",
+            "cosine",
+            "--struct-mode",
+            "flatten",
+            "--dry-run",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Migrate(args) => {
+                assert_eq!(args.from, Some(migrate::MigrateSource::Lancedb));
+                assert_eq!(args.uri.as_deref(), Some("s3://my-bucket/my.lancedb"));
+                assert!(args.namespace.is_none());
+                assert!(args.all_tables);
+                assert_eq!(args.from_version, Some(2));
+                assert_eq!(args.to_version, Some(5));
+                assert_eq!(args.metric.as_deref(), Some("cosine"));
+                assert_eq!(args.struct_mode, "flatten");
+                assert!(args.dry_run);
             }
             _ => panic!("expected migrate"),
         }
