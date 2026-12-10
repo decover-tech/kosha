@@ -61,10 +61,28 @@ jobs:
           echo "Publishing io.github.decover-tech/kosha $version"
           cat server.json
 
+      # The registry refuses a version it already has. A manual publish
+      # (e.g. 0.8.0 before its tag) would otherwise make the tag's run fail.
+      - name: Skip if this version is already published
+        id: existing
+        run: |
+          set -euo pipefail
+          version=$(jq -r .version server.json)
+          if curl --fail --silent --show-error \
+              "https://registry.modelcontextprotocol.io/v0/servers?search=io.github.decover-tech/kosha" \
+              | jq -e --arg v "$version" '[.servers[] | (.server // .) | select(.name == "io.github.decover-tech/kosha" and .version == $v)] | length > 0' >/dev/null; then
+            echo "io.github.decover-tech/kosha $version is already in the registry; nothing to publish."
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Install cosign
+        if: steps.existing.outputs.published != 'true'
         uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
 
       - name: Download and verify mcp-publisher
+        if: steps.existing.outputs.published != 'true'
         run: |
           set -euo pipefail
           archive="mcp-publisher_linux_amd64.tar.gz"
@@ -80,15 +98,19 @@ jobs:
           rm -f "$archive" "$archive.sigstore.json"
 
       - name: Validate server.json
+        if: steps.existing.outputs.published != 'true'
         run: ./mcp-publisher validate
 
       - name: Log in to the MCP Registry
+        if: steps.existing.outputs.published != 'true'
         run: ./mcp-publisher login github-oidc
 
       - name: Publish
+        if: steps.existing.outputs.published != 'true'
         run: ./mcp-publisher publish
 
       - name: Confirm the listing
+        if: steps.existing.outputs.published != 'true'
         run: |
           set -euo pipefail
           version=$(jq -r .version server.json)
