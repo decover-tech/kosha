@@ -159,6 +159,10 @@ struct MockEsState {
     scroll_clears: Arc<AtomicU64>,
     scroll_cursors: ScrollCursorMap,
     next_cursor_id: Arc<AtomicU64>,
+    /// When set, PIT `_search` pages report one failed shard (HTTP 200).
+    partial_shards: Arc<AtomicBool>,
+    /// PIT `_search` requests that carried a `slice`.
+    sliced_searches: Arc<AtomicU64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -202,6 +206,8 @@ impl MockEsServer {
             scroll_clears: Arc::new(AtomicU64::new(0)),
             scroll_cursors: Arc::new(Mutex::new(BTreeMap::new())),
             next_cursor_id: Arc::new(AtomicU64::new(1)),
+            partial_shards: Arc::new(AtomicBool::new(false)),
+            sliced_searches: Arc::new(AtomicU64::new(0)),
         };
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -352,6 +358,9 @@ fn handle_http_conn(stream: &mut std::net::TcpStream, st: &MockEsState) {
 
     // PIT _search
     if method == "POST" && path == "/_search" {
+        if body_json.get("slice").is_some() {
+            st.sliced_searches.fetch_add(1, Ordering::SeqCst);
+        }
         let docs = filter_docs(&st.docs.lock().unwrap(), body_json.get("query"));
         let sliced = apply_slice(&docs, body_json.get("slice"));
         let size = body_json.get("size").and_then(Value::as_u64).unwrap_or(10) as usize;
@@ -380,7 +389,17 @@ fn handle_http_conn(stream: &mut std::net::TcpStream, st: &MockEsState) {
                 h
             })
             .collect();
-        send_json(stream, 200, &json!({ "hits": { "hits": hits } }));
+        let shards = if st.partial_shards.load(Ordering::SeqCst) {
+            json!({ "total": 2, "successful": 1, "failed": 1,
+                    "failures": [{ "shard": 1, "reason": { "type": "node_disconnected" } }] })
+        } else {
+            json!({ "total": 2, "successful": 2, "failed": 0 })
+        };
+        send_json(
+            stream,
+            200,
+            &json!({ "_shards": shards, "timed_out": false, "hits": { "hits": hits } }),
+        );
         return;
     }
 
@@ -998,6 +1017,76 @@ fn es_delta_sync_and_delete_reconciliation() {
     assert!(sink.get_doc("products", "doc-2").is_none());
     assert!(sink.get_doc("products", "doc-3").is_none());
     assert!(sink.get_doc("products", "doc-5").is_some());
+}
+
+#[test]
+fn reconcile_deletes_reads_one_unsliced_snapshot_with_many_workers() {
+    let (mappings, settings) = sample_mappings_and_settings();
+    let server = MockEsServer::start(
+        "products",
+        mappings,
+        settings,
+        sample_docs(),
+        MockPitMode::Elasticsearch,
+        None,
+    );
+    let sink = MemorySink::new();
+    let mut cfg = EsConnectorConfig::new(&server.url, "products", EsFlavor::Elasticsearch);
+    cfg.slices = 4;
+    let conn = ElasticsearchConnector::new(cfg).unwrap();
+    let mut mcfg = MigrationConfig::new("products");
+    mcfg.workers = 4;
+    mcfg.quiet = true;
+    MigrationEngine::run(&conn, Some(&sink), &mcfg).unwrap();
+    assert_eq!(sink.doc_count("products"), 4);
+
+    let opens_before = server.state.pit_opens.load(Ordering::SeqCst);
+    let sliced_before = server.state.sliced_searches.load(Ordering::SeqCst);
+    let rec = conn.reconcile_deletes(&sink, "products", 100).unwrap();
+    assert_eq!(rec.source_ids_count, 4);
+    assert_eq!(rec.deleted_count, 0);
+    assert_eq!(
+        server.state.pit_opens.load(Ordering::SeqCst) - opens_before,
+        1
+    );
+    assert_eq!(
+        server.state.sliced_searches.load(Ordering::SeqCst),
+        sliced_before
+    );
+}
+
+#[test]
+fn partial_shard_results_abort_reconcile_without_deleting() {
+    let (mappings, settings) = sample_mappings_and_settings();
+    let server = MockEsServer::start(
+        "products",
+        mappings,
+        settings,
+        sample_docs(),
+        MockPitMode::Elasticsearch,
+        None,
+    );
+    let sink = MemorySink::new();
+    let conn = ElasticsearchConnector::new(EsConnectorConfig::new(
+        &server.url,
+        "products",
+        EsFlavor::Elasticsearch,
+    ))
+    .unwrap();
+    let mut mcfg = MigrationConfig::new("products");
+    mcfg.workers = 1;
+    mcfg.quiet = true;
+    MigrationEngine::run(&conn, Some(&sink), &mcfg).unwrap();
+    assert_eq!(sink.doc_count("products"), 4);
+
+    server.state.partial_shards.store(true, Ordering::SeqCst);
+    let err = conn
+        .reconcile_deletes(&sink, "products", 100)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("shard(s) failed"), "{err}");
+    assert_eq!(sink.doc_count("products"), 4);
+    assert!(MigrationEngine::run(&conn, Some(&sink), &mcfg).is_err());
 }
 
 // ---------------------------------------------------------------------------

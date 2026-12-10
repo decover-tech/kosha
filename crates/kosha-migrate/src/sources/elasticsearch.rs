@@ -193,6 +193,33 @@ enum PitDialect {
     OpenSearch,
 }
 
+/// Rejects a 2xx search page that Elasticsearch/OpenSearch marks as partial
+/// (`timed_out`, or failed shards): accepting it would silently drop documents
+/// from a copy and make delete reconciliation remove live ones.
+fn ensure_complete_response(what: &str, resp: &Value) -> Result<(), MigrateError> {
+    if resp.get("timed_out").and_then(Value::as_bool) == Some(true) {
+        return Err(MigrateError::Source(format!(
+            "{what} timed out and returned partial results"
+        )));
+    }
+    let failed = resp
+        .get("_shards")
+        .and_then(|s| s.get("failed"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if failed > 0 {
+        let reasons = resp
+            .get("_shards")
+            .and_then(|s| s.get("failures"))
+            .map(Value::to_string)
+            .unwrap_or_default();
+        return Err(MigrateError::Source(format!(
+            "{what} returned partial results: {failed} shard(s) failed {reasons}"
+        )));
+    }
+    Ok(())
+}
+
 /// Elasticsearch / OpenSearch `SourceConnector`.
 pub struct ElasticsearchConnector {
     base_url: Url,
@@ -535,6 +562,7 @@ impl ElasticsearchConnector {
         dialect: PitDialect,
         pit_id: String,
         slice_id: usize,
+        slices: usize,
         query: &Value,
         source_enabled: bool,
         resume_after_offset: u64,
@@ -574,10 +602,10 @@ impl ElasticsearchConnector {
             if !source_enabled {
                 body["_source"] = Value::Bool(false);
             }
-            if self.slices > 1 {
+            if slices > 1 {
                 body["slice"] = json!({
                     "id": slice_id,
-                    "max": self.slices,
+                    "max": slices,
                 });
             }
             if let Some(sa) = &search_after {
@@ -590,6 +618,7 @@ impl ElasticsearchConnector {
                     "PIT _search returned HTTP {status}: {resp}"
                 )));
             }
+            ensure_complete_response("PIT _search", &resp)?;
             // Refresh pit_id if the cluster rotated it.
             if let Some(new_pit) = resp.get("pit_id").and_then(Value::as_str) {
                 guard.pit_id = new_pit.to_string();
@@ -639,6 +668,7 @@ impl ElasticsearchConnector {
     fn read_slice_scroll(
         &self,
         slice_id: usize,
+        slices: usize,
         query: &Value,
         source_enabled: bool,
         resume_after_offset: u64,
@@ -671,10 +701,10 @@ impl ElasticsearchConnector {
         if !source_enabled {
             init_body["_source"] = Value::Bool(false);
         }
-        if self.slices > 1 {
+        if slices > 1 {
             init_body["slice"] = json!({
                 "id": slice_id,
-                "max": self.slices,
+                "max": slices,
             });
         }
 
@@ -685,6 +715,7 @@ impl ElasticsearchConnector {
                 "POST {init_path} returned HTTP {status}: {resp}"
             )));
         }
+        ensure_complete_response(&init_path, &resp)?;
 
         let mut summary = PartitionReadSummary::default();
         let mut offset = 0u64;
@@ -730,6 +761,7 @@ impl ElasticsearchConnector {
                     "POST /_search/scroll returned HTTP {st}: {next_resp}"
                 )));
             }
+            ensure_complete_response("POST /_search/scroll", &next_resp)?;
             resp = next_resp;
         }
 
@@ -748,30 +780,22 @@ impl ElasticsearchConnector {
         let mut source_ids = BTreeSet::new();
         let match_all = json!({ "match_all": {} });
 
-        for slice_id in 0..self.slices {
-            let pit_opt = match self.read_mode {
-                EsReadMode::Scroll => None,
-                EsReadMode::Auto | EsReadMode::Pit => self.open_pit()?,
-            };
-            let mut collect = |_offset: u64, hit: &Value| -> Result<bool, MigrateError> {
-                if let Some(id) = hit.get("_id").and_then(Value::as_str) {
-                    source_ids.insert(id.to_string());
-                }
-                Ok(true)
-            };
-            if let Some((dialect, pit_id)) = pit_opt {
-                self.read_slice_pit(
-                    dialect,
-                    pit_id,
-                    slice_id,
-                    &match_all,
-                    false,
-                    0,
-                    &mut collect,
-                )?;
-            } else {
-                self.read_slice_scroll(slice_id, &match_all, false, 0, &mut collect)?;
+        // One unsliced snapshot: slices opened at different times can each miss
+        // documents that move between them, and a missed id would be deleted.
+        let pit_opt = match self.read_mode {
+            EsReadMode::Scroll => None,
+            EsReadMode::Auto | EsReadMode::Pit => self.open_pit()?,
+        };
+        let mut collect = |_offset: u64, hit: &Value| -> Result<bool, MigrateError> {
+            if let Some(id) = hit.get("_id").and_then(Value::as_str) {
+                source_ids.insert(id.to_string());
             }
+            Ok(true)
+        };
+        if let Some((dialect, pit_id)) = pit_opt {
+            self.read_slice_pit(dialect, pit_id, 0, 1, &match_all, false, 0, &mut collect)?;
+        } else {
+            self.read_slice_scroll(0, 1, &match_all, false, 0, &mut collect)?;
         }
 
         let kosha_ids = sink.list_doc_ids(namespace)?;
@@ -920,13 +944,21 @@ impl SourceConnector for ElasticsearchConnector {
                 dialect,
                 pit_id,
                 slice_id,
+                self.slices,
                 &query,
                 true,
                 resume_after_offset,
                 &mut handle_hit,
             )?
         } else {
-            self.read_slice_scroll(slice_id, &query, true, resume_after_offset, &mut handle_hit)?
+            self.read_slice_scroll(
+                slice_id,
+                self.slices,
+                &query,
+                true,
+                resume_after_offset,
+                &mut handle_hit,
+            )?
         };
         summary.rows_failed = rows_failed;
         Ok(summary)
