@@ -131,6 +131,14 @@ pub struct KoshaServicePutShardsBody {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct KoshaServicePutSynonymSetBody {
+    /// Solr-format synonym rules: equivalent groups (`"a, b, c"`) or explicit
+    /// one-way mappings (`"a, b => c"`), supporting multi-word phrases (up to 6
+    /// tokens per phrase, up to 5,000 rules per set).
+    pub rules: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct KoshaServiceReadDocumentBody {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bytes: Option<V1ByteRange>,
@@ -506,6 +514,14 @@ pub struct V1DeleteNamespaceResponse {
     pub storage_reclaimed: Option<bool>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct V1DeleteSynonymSetResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
 /// One hard delete of a namespace or a tenant, as the control store keeps it
 /// (kosha.deletion_records). Holds identifiers and counters only.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -651,7 +667,8 @@ pub struct V1FieldSchema {
     /// "path_hierarchy", "cjk", or a language analyzer.
     /// Filters: "lowercase", "asciifolding", "stop", "stem", "stop_<lang>",
     /// "stem_<lang>", "max_token_length:N", "edge_ngram[:MIN:MAX[:preserve_original]]"
-    /// (index-time only, #945). Empty = "standard".
+    /// (index-time only, #945), "synonym:<set>" (query-time only, #947).
+    /// Empty = "standard".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analyzer: Option<Vec<String>>,
     /// Vector fields only (issue #209): the embedding model the server uses to
@@ -666,6 +683,13 @@ pub struct V1FieldSchema {
     /// sorted on. Omitted = true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indexed: Option<bool>,
+    /// Optional query-time analyzer override (issue #947). Applies immediately
+    /// without reindexing existing segments (commonly used with `"synonym:<set>"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_analyzer: Option<Vec<String>>,
+    /// Stopword list for `search_analyzer`'s "stop" filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_stopwords: Option<Vec<String>>,
     /// Stopword list for this field's "stop" filter (built-in English list if
     /// empty).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -802,6 +826,20 @@ pub struct V1GetStatsResponse {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct V1GetSynonymSetResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_count: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct V1GetUsageResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<i64>,
@@ -924,6 +962,17 @@ pub struct V1ListExportsResponse {
 pub struct V1ListNamespacesResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub namespaces: Option<Vec<V1ListedNamespace>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct V1ListSynonymSetsResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_more: Option<bool>,
+    /// Cursor for the next page, omitted when `has_more` is false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_after: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synonyms: Option<Vec<V1SynonymSetSummary>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1078,6 +1127,13 @@ pub struct V1NamespaceSchema {
     /// higher).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_operator: Option<String>,
+    /// Query-time default analyzer override for Text fields not declaring a
+    /// custom analyzer (issue #947). Applies immediately without reindexing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_search_analyzer: Option<Vec<String>>,
+    /// Stopword list for `default_search_analyzer`'s "stop" filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_search_stopwords: Option<Vec<String>>,
     /// Stopword list for `default_analyzer`'s "stop" filter (built-in English
     /// list if empty).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1126,6 +1182,18 @@ pub struct V1PutShardsResponse {
     pub namespace: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shards: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct V1PutSynonymSetResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_count: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1482,6 +1550,18 @@ pub struct V1SparseKnnQuery {
     pub k: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub values: Option<Vec<f64>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct V1SynonymSetSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_count: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

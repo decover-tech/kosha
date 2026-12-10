@@ -77,7 +77,8 @@ the index mapping, and sends each value with its mapped type:
 | `date`, `date_nanos` | Date (epoch milliseconds become ISO-8601 UTC) |
 | `boolean` | Boolean |
 | `dense_vector`, `knn_vector` | Vector |
-| `object`, `nested`, `geo_point`, anything else | not in the schema; the value is typed from its JSON shape |
+| `geo_point` | GeoPoint (`{"lat": .., "lon": ..}`, `[lon, lat]` and `"lat,lon"` values; geohash and WKT strings are typed from their JSON shape) |
+| `object`, `nested`, anything else | not in the schema; the value is typed from its JSON shape |
 
 A list of values for a mapped field becomes a multi-valued field, so a `term`
 filter matches a document when any of its values matches, as in
