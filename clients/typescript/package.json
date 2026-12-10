@@ -22,6 +22,10 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./compat/turbopuffer": {
+      "types": "./dist/compat/turbopuffer.d.ts",
+      "default": "./dist/compat/turbopuffer.js"
+    },
     "./package.json": "./package.json"
   },
   "main": "./dist/index.js",

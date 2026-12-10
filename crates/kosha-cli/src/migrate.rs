@@ -7,9 +7,11 @@ use std::time::Duration;
 use clap::{Args, Subcommand, ValueEnum};
 use kosha_migrate::{
     analyze_query_log_file, build_file_connector, format_query_analysis_report,
-    DeleteReconcileReport, ElasticsearchConnector, EsAuth, EsConnectorConfig, EsFlavor,
-    EsObjectMode, EsReadMode, FieldMappingConfig, FileSourceKind, HttpKoshaSink, HttpSinkConfig,
-    MigrationConfig, MigrationEngine, MigrationReport, SourceConnector,
+    list_turbopuffer_namespaces, parse_watermark_value, DeleteReconcileReport,
+    ElasticsearchConnector, EsAuth, EsConnectorConfig, EsFlavor, EsObjectMode, EsReadMode,
+    FieldMappingConfig, FileSourceKind, HttpKoshaSink, HttpSinkConfig, MigrationConfig,
+    MigrationEngine, MigrationReport, SourceConnector, TurbopufferConfig, TurbopufferConnector,
+    TurbopufferScanMode, DEFAULT_TURBOPUFFER_URL,
 };
 
 use crate::config::Connection;
@@ -22,6 +24,7 @@ pub enum MigrateSource {
     Csv,
     Elasticsearch,
     Opensearch,
+    Turbopuffer,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -104,11 +107,11 @@ pub struct MigrateArgs {
     #[arg(long, value_enum)]
     pub from: Option<MigrateSource>,
 
-    /// Source path, glob, directory, object-store URI (s3://..., gs://...), or ES/OS URL
+    /// Source path, glob, directory, object-store URI (s3://..., gs://...), or API base URL
     #[arg(long)]
     pub uri: Option<String>,
 
-    /// Target Kosha namespace
+    /// Target Kosha namespace (optional when migrating multiple namespaces with --prefix)
     #[arg(short = 'n', long)]
     pub namespace: Option<String>,
 
@@ -164,8 +167,8 @@ pub struct MigrateArgs {
     #[arg(long, requires = "since")]
     pub since_field: Option<String>,
 
-    /// Lower-bound value (inclusive) for --since-field delta catch-up
-    #[arg(long, requires = "since_field")]
+    /// Lower-bound watermark value (inclusive) for --since-field delta catch-up
+    #[arg(long, alias = "since-value", requires = "since_field")]
     pub since: Option<String>,
 
     /// After copying, diff source vs Kosha document IDs and delete stale Kosha documents
@@ -263,6 +266,38 @@ pub struct MigrateArgs {
     /// Per-request HTTP timeout in seconds
     #[arg(long, default_value_t = 120)]
     pub timeout: u64,
+
+    /// Turbopuffer API key (defaults to TURBOPUFFER_API_KEY env var)
+    #[arg(long, env = "TURBOPUFFER_API_KEY")]
+    pub tpuf_api_key: Option<String>,
+
+    /// Prefix filter when enumerating source namespaces (e.g. GET /v1/namespaces?prefix=...)
+    #[arg(long)]
+    pub prefix: Option<String>,
+
+    /// Source namespace name(s) to migrate (repeatable or comma-separated)
+    #[arg(
+        long = "source-namespace",
+        alias = "tpuf-namespace",
+        value_delimiter = ','
+    )]
+    pub source_namespaces: Vec<String>,
+
+    /// Prefix prepended to target Kosha namespace names during multi-namespace migration
+    #[arg(long, default_value = "")]
+    pub namespace_prefix: String,
+
+    /// Parallel ID-range partitions per source namespace (Turbopuffer)
+    #[arg(long, default_value_t = 1)]
+    pub partitions: usize,
+
+    /// Page size for paginated source scans (Turbopuffer)
+    #[arg(long, default_value_t = 1000)]
+    pub page_size: usize,
+
+    /// Turbopuffer scan mode: auto, export, or query
+    #[arg(long, default_value = "auto")]
+    pub tpuf_mode: String,
 }
 
 impl MigrateArgs {
@@ -387,40 +422,25 @@ pub fn run_migrate(
     let from = args
         .from
         .ok_or("--from <source> is required (or use `kosha migrate analyze-queries`)")?;
+    let mapping = parse_mapping(args)?;
+
+    if from == MigrateSource::Turbopuffer {
+        return run_turbopuffer_migrate(args, conn, json_output, mapping);
+    }
+
     let uri = args
         .uri
         .as_deref()
+        .filter(|s| !s.trim().is_empty())
         .ok_or("--uri <path-or-url> is required")?;
     let namespace = args
         .namespace
         .as_deref()
+        .filter(|s| !s.trim().is_empty())
         .ok_or("--namespace <ns> is required")?;
 
-    let mapping = parse_mapping(args)?;
-    let mut cfg = MigrationConfig::new(namespace);
-    cfg.dry_run = args.dry_run;
-    cfg.emit_schema = args.emit_schema.clone();
-    cfg.create_schema = !args.no_create_schema;
-    cfg.workers = args.workers.max(1);
-    cfg.batch_size = args.batch_size.max(1);
-    cfg.max_batch_bytes = args.max_batch_bytes.max(1024);
-    cfg.checkpoint_file = args.checkpoint_file.clone();
-    cfg.resume = args.resume;
-    cfg.dlq_file = args.dlq.clone();
-    cfg.verify = !args.no_verify;
-    cfg.allow_extra = args.allow_extra || args.since_field.is_some();
-    cfg.limit = args.limit;
-    cfg.max_segments_before_throttle = args.max_segments_before_throttle;
-    cfg.quiet = json_output;
-
-    let sink = if args.dry_run {
-        None
-    } else {
-        let c = conn.ok_or("Kosha host connection required when --dry-run is not set")?;
-        let mut sink_cfg = HttpSinkConfig::new(&c.host, c.api_key.clone());
-        sink_cfg.timeout = Duration::from_secs(args.timeout);
-        Some(HttpKoshaSink::new(sink_cfg)?)
-    };
+    let cfg = build_migration_config(args, namespace, args.checkpoint_file.clone(), json_output);
+    let sink = build_sink(args, conn)?;
 
     let (report, reconcile_report): (MigrationReport, Option<DeleteReconcileReport>) = match from {
         MigrateSource::Elasticsearch | MigrateSource::Opensearch => {
@@ -463,7 +483,9 @@ pub fn run_migrate(
                 MigrateSource::Arrow => FileSourceKind::Arrow,
                 MigrateSource::Jsonl => FileSourceKind::Jsonl,
                 MigrateSource::Csv => FileSourceKind::Csv,
-                MigrateSource::Elasticsearch | MigrateSource::Opensearch => unreachable!(),
+                MigrateSource::Elasticsearch
+                | MigrateSource::Opensearch
+                | MigrateSource::Turbopuffer => unreachable!(),
             };
             let delimiter = parse_delimiter(&args.csv_delimiter)?;
             let connector: Box<dyn SourceConnector> =
@@ -489,14 +511,144 @@ pub fn run_migrate(
         print_human_report(&report, reconcile_report.as_ref());
     }
 
-    if report.count_verified == Some(false) {
-        return Ok(ExitCode::FAILURE);
+    Ok(exit_code_for_reports(&[report]))
+}
+
+fn build_migration_config(
+    args: &MigrateArgs,
+    target_namespace: &str,
+    checkpoint_file: Option<PathBuf>,
+    json_output: bool,
+) -> MigrationConfig {
+    let mut cfg = MigrationConfig::new(target_namespace);
+    cfg.dry_run = args.dry_run;
+    cfg.emit_schema = args.emit_schema.clone();
+    cfg.create_schema = !args.no_create_schema;
+    cfg.workers = args.workers.max(1);
+    cfg.batch_size = args.batch_size.max(1);
+    cfg.max_batch_bytes = args.max_batch_bytes.max(1024);
+    cfg.checkpoint_file = checkpoint_file;
+    cfg.resume = args.resume;
+    cfg.dlq_file = args.dlq.clone();
+    cfg.verify = !args.no_verify;
+    cfg.allow_extra = args.allow_extra || args.since_field.is_some();
+    cfg.limit = args.limit;
+    cfg.max_segments_before_throttle = args.max_segments_before_throttle;
+    cfg.quiet = json_output;
+    cfg
+}
+
+fn build_sink(
+    args: &MigrateArgs,
+    conn: Option<&Connection>,
+) -> Result<Option<HttpKoshaSink>, Box<dyn std::error::Error>> {
+    if args.dry_run {
+        return Ok(None);
     }
-    if report.docs_failed > 0 {
-        // Exit 2 signals partial success (some records routed to DLQ).
-        return Ok(ExitCode::from(2));
+    let c = conn.ok_or("Kosha host connection required when --dry-run is not set")?;
+    let mut sink_cfg = HttpSinkConfig::new(&c.host, c.api_key.clone());
+    sink_cfg.timeout = Duration::from_secs(args.timeout);
+    Ok(Some(HttpKoshaSink::new(sink_cfg)?))
+}
+
+fn exit_code_for_reports(reports: &[MigrationReport]) -> ExitCode {
+    if reports.iter().any(|r| r.count_verified == Some(false)) {
+        return ExitCode::FAILURE;
     }
-    Ok(ExitCode::SUCCESS)
+    if reports.iter().any(|r| r.docs_failed > 0) {
+        return ExitCode::from(2);
+    }
+    ExitCode::SUCCESS
+}
+
+fn run_turbopuffer_migrate(
+    args: &MigrateArgs,
+    conn: Option<&Connection>,
+    json_output: bool,
+    mapping: FieldMappingConfig,
+) -> Result<ExitCode, Box<dyn std::error::Error>> {
+    let raw_uri = args.uri.as_deref().unwrap_or("").trim();
+    let base_url = if raw_uri.is_empty() {
+        DEFAULT_TURBOPUFFER_URL.to_string()
+    } else {
+        raw_uri.to_string()
+    };
+    let scan_mode = TurbopufferScanMode::parse(&args.tpuf_mode)?;
+    let timeout = Duration::from_secs(args.timeout);
+    let raw_ns = args.namespace.as_deref().unwrap_or("").trim();
+
+    let source_namespaces = if !args.source_namespaces.is_empty() || args.prefix.is_some() {
+        list_turbopuffer_namespaces(
+            &base_url,
+            args.tpuf_api_key.clone(),
+            args.prefix.as_deref(),
+            &args.source_namespaces,
+            timeout,
+        )?
+    } else if !raw_ns.is_empty() {
+        vec![raw_ns.to_string()]
+    } else {
+        list_turbopuffer_namespaces(&base_url, args.tpuf_api_key.clone(), None, &[], timeout)?
+    };
+
+    if source_namespaces.is_empty() {
+        return Err("no Turbopuffer namespaces matched the requested filter".into());
+    }
+
+    let sink = build_sink(args, conn)?;
+    let multi = source_namespaces.len() > 1;
+    let since_val = args.since.as_deref().map(parse_watermark_value);
+    let mut reports = Vec::with_capacity(source_namespaces.len());
+
+    for src_ns in &source_namespaces {
+        let target_ns = if !multi && !raw_ns.is_empty() {
+            raw_ns.to_string()
+        } else {
+            format!("{}{src_ns}", args.namespace_prefix)
+        };
+
+        let ckpt = args.checkpoint_file.as_ref().map(|p| {
+            if multi {
+                let mut name = p.file_name().unwrap_or_default().to_os_string();
+                name.push(format!(".{src_ns}"));
+                p.with_file_name(name)
+            } else {
+                p.clone()
+            }
+        });
+
+        let mut tpuf_cfg = TurbopufferConfig::new(&base_url, src_ns);
+        tpuf_cfg.api_key = args.tpuf_api_key.clone();
+        tpuf_cfg.partitions = args.partitions.max(1);
+        tpuf_cfg.page_size = args.page_size.max(1);
+        tpuf_cfg.since_field = args.since_field.clone();
+        tpuf_cfg.since_value = since_val.clone();
+        tpuf_cfg.scan_mode = scan_mode;
+        tpuf_cfg.timeout = timeout;
+
+        let connector = TurbopufferConnector::new(tpuf_cfg, mapping.clone())?;
+        let cfg = build_migration_config(args, &target_ns, ckpt, json_output);
+
+        let report = MigrationEngine::run(
+            &connector,
+            sink.as_ref().map(|s| s as &dyn kosha_migrate::KoshaSink),
+            &cfg,
+        )?;
+        if !json_output {
+            print_human_report(&report, None);
+        }
+        reports.push(report);
+    }
+
+    if json_output {
+        if multi {
+            println!("{}", serde_json::to_string_pretty(&reports)?);
+        } else if let Some(rep) = reports.first() {
+            println!("{}", serde_json::to_string_pretty(rep)?);
+        }
+    }
+
+    Ok(exit_code_for_reports(&reports))
 }
 
 fn print_human_report(report: &MigrationReport, reconcile: Option<&DeleteReconcileReport>) {

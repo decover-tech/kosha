@@ -5,6 +5,7 @@ pub mod elasticsearch;
 pub mod jsonl;
 pub mod parquet;
 pub mod storage;
+pub mod turbopuffer;
 
 pub use self::csv::CsvConnector;
 pub use self::elasticsearch::{
@@ -13,6 +14,11 @@ pub use self::elasticsearch::{
 };
 pub use self::jsonl::JsonlConnector;
 pub use self::parquet::{ArrowIpcConnector, ParquetConnector};
+pub use self::turbopuffer::{
+    list_turbopuffer_namespaces, parse_watermark_value, translate_turbopuffer_schema,
+    TranslatedSchema, TurbopufferConfig, TurbopufferConnector, TurbopufferHttpClient,
+    TurbopufferMetadata, TurbopufferScanMode, DEFAULT_TURBOPUFFER_URL,
+};
 
 use crate::connector::{MigrateError, SourceConnector};
 use crate::schema::FieldMappingConfig;
