@@ -366,6 +366,13 @@ def test_protected_resource_metadata(hosted):
     assert client.get("/healthz").text == "ok"
 
 
+def test_root_redirects_a_browser_to_the_docs(hosted):
+    client, _, _ = hosted
+    r = client.get("/", follow_redirects=False)
+    assert r.status_code == 302
+    assert r.headers["location"] == "https://getkosha.dev/docs/mcp-and-agents/"
+
+
 def test_missing_token_gets_401_with_www_authenticate(hosted):
     client, _, _ = hosted
     r = list_indexes(client, None)
