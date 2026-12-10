@@ -8,6 +8,7 @@ mod agent;
 mod client;
 mod config;
 mod keys;
+mod migrate;
 mod search;
 
 use std::fs;
@@ -274,6 +275,9 @@ enum Commands {
         #[arg(long, value_name = "SECS", default_value_t = 600)]
         timeout: u64,
     },
+    /// Migrate data from Parquet, Arrow IPC, JSONL, or CSV (local, S3, GCS)
+    /// into a Kosha namespace with checkpoint/resume, DLQ, and verification
+    Migrate(Box<migrate::MigrateArgs>),
     /// Admin operations (need an admin credential as --api-key: an operator
     /// credential, or the server's KOSHA_ADMIN_API_KEY)
     Admin {
@@ -565,6 +569,9 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 None => clap_mangen::Man::new(Cli::command()).render(&mut io::stdout())?,
             }
             return Ok(ExitCode::SUCCESS);
+        }
+        Commands::Migrate(args) if args.dry_run => {
+            return migrate::run_migrate(args, None, cli.json);
         }
         _ => {}
     }
@@ -890,6 +897,9 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 );
                 Ok(())
             })?;
+        }
+        Commands::Migrate(args) => {
+            return migrate::run_migrate(&args, Some(&conn), cli.json);
         }
         Commands::Admin {
             command: AdminCommands::ListApiKeys { tenant },
@@ -2419,6 +2429,49 @@ mod tests {
                 assert_eq!(path, "/v1/stats");
             }
             _ => panic!("expected curl"),
+        }
+    }
+
+    #[test]
+    fn parses_migrate_flags() {
+        let cli = parse(&[
+            "migrate",
+            "--from",
+            "parquet",
+            "--uri",
+            "s3://bucket/prefix/",
+            "-n",
+            "products",
+            "--dry-run",
+            "--id-column",
+            "doc_id",
+            "--keyword-field",
+            "sku,brand",
+            "--rename",
+            "title=headline",
+            "--workers",
+            "8",
+            "--checkpoint-file",
+            "/tmp/ckpt.json",
+            "--resume",
+            "--dlq",
+            "/tmp/dlq.jsonl",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Migrate(args) => {
+                assert_eq!(args.from, migrate::MigrateSource::Parquet);
+                assert_eq!(args.uri, "s3://bucket/prefix/");
+                assert_eq!(args.namespace, "products");
+                assert!(args.dry_run);
+                assert_eq!(args.id_column, "doc_id");
+                assert_eq!(args.keyword_fields, vec!["sku", "brand"]);
+                assert_eq!(args.renames, vec!["title=headline"]);
+                assert_eq!(args.workers, 8);
+                assert!(args.resume);
+                assert!(args.dlq.is_some());
+            }
+            _ => panic!("expected migrate"),
         }
     }
 }

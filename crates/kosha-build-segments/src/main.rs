@@ -40,9 +40,47 @@ use kosha_segment::{BpConfig, DocReorder, SegmentWriter, VectorQuantizationConfi
     about = "Build immutable segments from corpus shards, in parallel, without a server"
 )]
 struct Args {
-    /// Directory containing shard-*.ndjson files ({"id": ..., "text": ...})
-    #[arg(long)]
-    shards_dir: PathBuf,
+    /// Directory containing shard-*.ndjson files ({"id": ..., "text": ...}).
+    /// Required unless --input-format and --input-uri are provided.
+    #[arg(long, required_unless_present = "input_uri")]
+    shards_dir: Option<PathBuf>,
+    /// Generic input format (parquet, arrow, jsonl, csv) for arbitrary-schema
+    /// offline segment builds (#962). Requires --input-uri.
+    #[arg(long, requires = "input_uri")]
+    input_format: Option<String>,
+    /// Source path, glob, directory, or object-store URI (s3://..., gs://...)
+    /// for --input-format (#962).
+    #[arg(long, requires = "input_format", conflicts_with = "shards_dir")]
+    input_uri: Option<String>,
+    /// Explicit Kosha NamespaceSchema JSON file overriding inferred types
+    /// (used with --input-format).
+    #[arg(long, value_name = "PATH")]
+    schema: Option<PathBuf>,
+    /// Write the inferred Kosha NamespaceSchema JSON to this path
+    /// (used with --input-format).
+    #[arg(long, value_name = "PATH")]
+    emit_schema: Option<PathBuf>,
+    /// Column or JSON key to use as the document ID with --input-format
+    #[arg(long, default_value = "id")]
+    id_column: String,
+    /// Columns to index as Keyword instead of Text with --input-format
+    #[arg(long = "keyword-field", value_delimiter = ',')]
+    keyword_fields: Vec<String>,
+    /// Columns to index as Vector with --input-format (col or col:metric)
+    #[arg(long = "vector-column", value_delimiter = ',')]
+    vector_columns: Vec<String>,
+    /// Rename columns on import with --input-format (OLD=NEW)
+    #[arg(long = "rename", value_name = "OLD=NEW")]
+    renames: Vec<String>,
+    /// Only include these columns with --input-format
+    #[arg(long = "include", value_delimiter = ',')]
+    include: Vec<String>,
+    /// Exclude these columns with --input-format
+    #[arg(long = "exclude", value_delimiter = ',')]
+    exclude: Vec<String>,
+    /// Delimiter for --input-format csv (default: ,; use \t for TSV)
+    #[arg(long, default_value = ",")]
+    csv_delimiter: String,
     /// Optional directory containing emb-*.f32 / emb-*.ids embedding shards
     #[arg(long)]
     embeddings_dir: Option<PathBuf>,
@@ -300,7 +338,11 @@ fn stream_corpus(args: &Args, mut emit: impl FnMut(String, String, Option<Vec<f3
         .as_deref()
         .map(|dir| EmbReader::new(dir, args.emb_dim));
     let mut total = 0usize;
-    for shard in sorted_files(&args.shards_dir, "shard-", ".ndjson") {
+    let shards_dir = args
+        .shards_dir
+        .as_deref()
+        .expect("--shards-dir is required in shard mode");
+    for shard in sorted_files(shards_dir, "shard-", ".ndjson") {
         let file =
             std::fs::File::open(&shard).unwrap_or_else(|e| panic!("open {}: {e}", shard.display()));
         for line in std::io::BufReader::with_capacity(8 << 20, file).lines() {
@@ -655,28 +697,36 @@ fn main() {
         })
         .collect();
 
-    // ── stream shards, verify embedding alignment, dispatch batches ──────
-    let (total, seg_idx) = match args.cluster_layout.as_str() {
-        "input" => {
-            let mut batch: Vec<(DocumentId, Vec<Field>)> =
-                Vec::with_capacity(args.docs_per_segment);
-            let mut seg_idx = 0usize;
-            let total = stream_corpus(&args, |id, text, vector| {
-                batch.push((DocumentId(id), doc_fields(&args, &text, vector)));
-                if batch.len() >= args.docs_per_segment {
-                    tx.send((seg_idx, std::mem::take(&mut batch))).unwrap();
+    // ── stream source documents and dispatch segment batches ──────────────
+    let (total, seg_idx) = if let (Some(fmt), Some(uri)) = (&args.input_format, &args.input_uri) {
+        assert_eq!(
+            args.cluster_layout, "input",
+            "--cluster-layout namespace is only supported with --shards-dir/--embeddings-dir"
+        );
+        dispatch_generic_input(&args, fmt, uri, &tx)
+    } else {
+        match args.cluster_layout.as_str() {
+            "input" => {
+                let mut batch: Vec<(DocumentId, Vec<Field>)> =
+                    Vec::with_capacity(args.docs_per_segment);
+                let mut seg_idx = 0usize;
+                let total = stream_corpus(&args, |id, text, vector| {
+                    batch.push((DocumentId(id), doc_fields(&args, &text, vector)));
+                    if batch.len() >= args.docs_per_segment {
+                        tx.send((seg_idx, std::mem::take(&mut batch))).unwrap();
+                        seg_idx += 1;
+                        batch.reserve(args.docs_per_segment);
+                    }
+                });
+                if !batch.is_empty() {
+                    tx.send((seg_idx, batch)).unwrap();
                     seg_idx += 1;
-                    batch.reserve(args.docs_per_segment);
                 }
-            });
-            if !batch.is_empty() {
-                tx.send((seg_idx, batch)).unwrap();
-                seg_idx += 1;
+                (total, seg_idx)
             }
-            (total, seg_idx)
+            "namespace" => dispatch_namespace_clustered(&args, &tx),
+            other => panic!("--cluster-layout {other:?}: expected input or namespace"),
         }
-        "namespace" => dispatch_namespace_clustered(&args, &tx),
-        other => panic!("--cluster-layout {other:?}: expected input or namespace"),
     };
     drop(tx);
     let built: usize = workers.into_iter().map(|w| w.join().unwrap()).sum();
@@ -705,6 +755,135 @@ fn main() {
         "index bytes: postings {postings_bytes} (postings-*.bin) + inverted {inverted_bytes} (inverted.idx) = {}",
         postings_bytes + inverted_bytes
     );
+}
+
+/// Stream arbitrary-schema documents from Parquet, Arrow IPC, JSONL, or CSV
+/// via `kosha-migrate` and dispatch `--docs-per-segment` batches (#962).
+fn dispatch_generic_input(
+    args: &Args,
+    format: &str,
+    uri: &str,
+    tx: &mpsc::SyncSender<Batch>,
+) -> (usize, usize) {
+    let kind = kosha_migrate::FileSourceKind::parse(format)
+        .unwrap_or_else(|e| panic!("invalid --input-format: {e}"));
+    let mut mapping = kosha_migrate::FieldMappingConfig {
+        id_column: Some(args.id_column.clone()),
+        ..Default::default()
+    };
+    for k in &args.keyword_fields {
+        if !k.trim().is_empty() {
+            mapping.keyword_fields.insert(k.trim().to_string());
+        }
+    }
+    for v in &args.vector_columns {
+        let trimmed = v.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((col, metric)) = trimmed.split_once(':') {
+            mapping
+                .vector_fields
+                .insert(col.trim().to_string(), Some(metric.trim().to_string()));
+        } else {
+            mapping.vector_fields.insert(trimmed.to_string(), None);
+        }
+    }
+    for r in &args.renames {
+        let (old, new) = r
+            .split_once('=')
+            .unwrap_or_else(|| panic!("--rename {r:?} must be OLD=NEW"));
+        mapping
+            .rename
+            .insert(old.trim().to_string(), new.trim().to_string());
+    }
+    for inc in &args.include {
+        if !inc.trim().is_empty() {
+            mapping.include.insert(inc.trim().to_string());
+        }
+    }
+    for exc in &args.exclude {
+        if !exc.trim().is_empty() {
+            mapping.exclude.insert(exc.trim().to_string());
+        }
+    }
+    if let Some(schema_path) = &args.schema {
+        mapping.explicit_schema = Some(
+            kosha_migrate::FieldMappingConfig::load_schema_file(schema_path)
+                .unwrap_or_else(|e| panic!("{e}")),
+        );
+    }
+    let delim = if args.csv_delimiter == "\\t" || args.csv_delimiter == "\t" {
+        b'\t'
+    } else {
+        let b = args.csv_delimiter.as_bytes();
+        assert_eq!(
+            b.len(),
+            1,
+            "--csv-delimiter must be a single ASCII byte or \\t"
+        );
+        b[0]
+    };
+
+    let connector = kosha_migrate::build_file_connector(kind, uri, mapping, Some(delim))
+        .unwrap_or_else(|e| panic!("open source {uri:?}: {e}"));
+    let inspect = connector
+        .inspect()
+        .unwrap_or_else(|e| panic!("inspect {uri:?}: {e}"));
+    println!(
+        "generic input: {} ({}) — {} partition(s), {} mapped field(s)",
+        inspect.source_kind,
+        inspect.source_uri,
+        inspect.partitions.len(),
+        inspect.fields.len(),
+    );
+    if let Some(out_schema) = &args.emit_schema {
+        let pretty = serde_json::to_vec_pretty(&inspect.schema).expect("serialize schema");
+        if let Some(parent) = out_schema.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).expect("create schema dir");
+            }
+        }
+        std::fs::write(out_schema, pretty).expect("write emitted schema");
+    }
+
+    let mut batch: Vec<(DocumentId, Vec<Field>)> = Vec::with_capacity(args.docs_per_segment);
+    let mut seg_idx = 0usize;
+    let mut total = 0usize;
+
+    for partition in &inspect.partitions {
+        let mut stop = false;
+        connector
+            .read_partition(partition, 0, &mut |offset, rec| {
+                let doc = rec.unwrap_or_else(|e| {
+                    panic!(
+                        "record error in {} at offset {offset}: {}",
+                        partition.id, e.reason
+                    )
+                });
+                batch.push((doc.id, doc.fields));
+                total += 1;
+                if batch.len() >= args.docs_per_segment {
+                    tx.send((seg_idx, std::mem::take(&mut batch))).unwrap();
+                    seg_idx += 1;
+                    batch.reserve(args.docs_per_segment);
+                }
+                if args.max_docs > 0 && total >= args.max_docs {
+                    stop = true;
+                    return Ok(false);
+                }
+                Ok(true)
+            })
+            .unwrap_or_else(|e| panic!("read partition {}: {e}", partition.id));
+        if stop {
+            break;
+        }
+    }
+    if !batch.is_empty() {
+        tx.send((seg_idx, batch)).unwrap();
+        seg_idx += 1;
+    }
+    (total, seg_idx)
 }
 
 /// Total bytes of `postings-*.bin` and of `inverted.idx` across the segment
