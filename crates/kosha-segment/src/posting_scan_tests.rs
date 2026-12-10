@@ -210,7 +210,7 @@ fn reference_within(
             if accept.is_some_and(|accept| !accept(id)) {
                 continue;
             }
-            let sim = SegmentReader::f32_similarity(lanes, unit.as_deref(), query, &v);
+            let sim = SegmentReader::f32_similarity(vi.metric, lanes, unit.as_deref(), query, &v);
             scored.push((id, sim as f64));
         }
     }

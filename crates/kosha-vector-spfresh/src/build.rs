@@ -22,7 +22,10 @@ use std::collections::{HashMap, HashSet};
 use crate::centroid_index::CentroidIndex;
 use crate::error::VectorIndexError;
 use crate::kmeans::balanced_bisect;
-use crate::point::{dot, elkan_cutoff, mean_vector, normalize_in_place};
+use crate::point::{
+    dot, elkan_cutoff, elkan_cutoff_for, l2_distance, l2_squared, mean_vector, normalize_in_place,
+    DistanceMetric,
+};
 use crate::posting::{Posting, PostingEntry, PostingId};
 use crate::rng::DeterministicRng;
 use crate::{validate_config, ClusterIndex, ClusterIndexConfig};
@@ -148,6 +151,10 @@ const STRAY_FACTOR: f32 = 1.25;
 /// Postings that end a round empty are dropped. Stops early once a round
 /// moves nothing. Sizes are not bounded here; the caller rebalances.
 fn refine_postings(postings: &mut Vec<Posting>, config: &ClusterIndexConfig) {
+    if config.metric != DistanceMetric::Cosine {
+        refine_postings_raw_metric(postings, config);
+        return;
+    }
     let candidates = config.build_refine_candidates.max(1);
     for round in 0..config.build_refine_rounds {
         if postings.len() < 2 {
@@ -162,6 +169,7 @@ fn refine_postings(postings: &mut Vec<Posting>, config: &ClusterIndexConfig) {
             })
             .collect();
         let centroids = CentroidIndex::build(
+            DistanceMetric::Cosine,
             postings
                 .iter()
                 .enumerate()
@@ -299,6 +307,124 @@ fn refine_postings(postings: &mut Vec<Posting>, config: &ClusterIndexConfig) {
                             dot(v, &units[q]) > dot(v, &units[best])
                         };
                         if improves {
+                            best = q;
+                        }
+                    }
+                }
+                moved += usize::from(best != pid);
+                next[best].push(entry);
+            }
+        }
+        *postings = next
+            .into_iter()
+            .filter(|entries| !entries.is_empty())
+            .map(|entries| Posting {
+                centroid: mean_vector(entries.iter().map(|e| e.vector.as_slice()), config.dim),
+                entries,
+            })
+            .collect();
+        if moved == 0 {
+            return;
+        }
+    }
+}
+
+/// [`refine_postings`] for non-cosine metrics (`EuclideanSquared`,
+/// `DotProduct`): centroids stay raw (unnormalized), and assignment minimizes
+/// squared L2 distance (or maximizes inner product for `DotProduct`).
+fn refine_postings_raw_metric(postings: &mut Vec<Posting>, config: &ClusterIndexConfig) {
+    let metric = config.metric;
+    let candidates = config.build_refine_candidates.max(1);
+    for round in 0..config.build_refine_rounds {
+        if postings.len() < 2 {
+            return;
+        }
+        let centroids = CentroidIndex::build(
+            metric,
+            postings
+                .iter()
+                .enumerate()
+                .map(|(pid, p)| (pid, p.centroid.as_slice())),
+        );
+        let mut next: Vec<Vec<PostingEntry>> = (0..postings.len()).map(|_| Vec::new()).collect();
+        let mut moved = 0usize;
+        for pid in 0..postings.len() {
+            let near = centroids.nearest(&postings[pid].centroid, candidates);
+            let reach_l2 = match near.last() {
+                Some(&far) if near.len() < postings.len() => {
+                    l2_distance(&postings[pid].centroid, &postings[far].centroid)
+                }
+                _ => f32::INFINITY,
+            };
+            let cutoff_d2 =
+                if config.enable_elkan_pruning && metric == DistanceMetric::EuclideanSquared {
+                    let nearest_d2 = near
+                        .iter()
+                        .filter(|&&q| q != pid)
+                        .map(|&q| l2_squared(&postings[pid].centroid, &postings[q].centroid))
+                        .fold(f32::INFINITY, f32::min);
+                    elkan_cutoff_for(metric, nearest_d2, config.dim)
+                } else {
+                    0.0
+                };
+            let picks: Vec<(PostingId, f32, f32)> = postings[pid]
+                .entries
+                .iter()
+                .map(|entry| {
+                    let v = &entry.vector;
+                    let mut best = pid;
+                    match metric {
+                        DistanceMetric::EuclideanSquared => {
+                            let own_d2 = l2_squared(v, &postings[pid].centroid);
+                            let mut best_d2 = own_d2;
+                            if !(cutoff_d2 > 0.0 && own_d2 < cutoff_d2) {
+                                for &q in &near {
+                                    if q != pid {
+                                        let d2 = l2_squared(v, &postings[q].centroid);
+                                        if d2 < best_d2 {
+                                            best_d2 = d2;
+                                            best = q;
+                                        }
+                                    }
+                                }
+                            }
+                            (best, best_d2.sqrt(), own_d2.sqrt())
+                        }
+                        DistanceMetric::DotProduct => {
+                            let mut best_dot = dot(v, &postings[pid].centroid);
+                            for &q in &near {
+                                if q != pid {
+                                    let s = dot(v, &postings[q].centroid);
+                                    if s > best_dot {
+                                        best_dot = s;
+                                        best = q;
+                                    }
+                                }
+                            }
+                            (best, 0.0, 0.0)
+                        }
+                        DistanceMetric::Cosine => unreachable!(),
+                    }
+                })
+                .collect();
+            let stray_floor = if round == 0 && metric == DistanceMetric::EuclideanSquared {
+                let mut d: Vec<f32> = picks.iter().map(|p| p.1).collect();
+                let mid = d.len() / 2;
+                d.select_nth_unstable_by(mid, f32::total_cmp);
+                STRAY_FACTOR * d[mid]
+            } else {
+                f32::INFINITY
+            };
+            let entries = std::mem::take(&mut postings[pid].entries);
+            for (entry, (mut best, best_l2, own_l2)) in entries.into_iter().zip(picks) {
+                if metric == DistanceMetric::EuclideanSquared
+                    && best_l2 > stray_floor
+                    && best_l2 > reach_l2 - own_l2
+                {
+                    if let Some(&q) = centroids.nearest(&entry.vector, 1).first() {
+                        if l2_squared(&entry.vector, &postings[q].centroid)
+                            < l2_squared(&entry.vector, &postings[best].centroid)
+                        {
                             best = q;
                         }
                     }

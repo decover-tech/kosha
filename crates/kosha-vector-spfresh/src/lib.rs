@@ -37,18 +37,23 @@ mod lazy_npa;
 use std::collections::{HashMap, HashSet};
 
 pub use centroid_probe::{
-    nearest_centroids, nearest_centroids_dot, nearest_centroids_dot_rows, nearest_centroids_rows,
+    nearest_centroids, nearest_centroids_dot, nearest_centroids_dot_rows, nearest_centroids_l2,
+    nearest_centroids_l2_rows, nearest_centroids_rows,
 };
 pub use error::VectorIndexError;
 pub use point::{
-    cosine_distance, cosine_similarity, dot, dot_lanes, maxsim, mean_vector, normalize_in_place,
+    cosine_distance, cosine_similarity, dot, dot_lanes, l2_distance, l2_squared, l2_squared_lanes,
+    maxsim, mean_vector, metric_distance, metric_radius_distance, metric_similarity,
+    normalize_in_place, DistanceMetric,
 };
 pub use quant::{
-    dequantize_i8, dot_i16_i8, dot_i8, max_i16_query_code, quantize_i16, quantize_i8, I8_MAX_CODE,
+    dequantize_i8, dot_i16_i8, dot_i8, l2_squared_i8, max_i16_query_code, quantize_i16,
+    quantize_i8, I8_MAX_CODE,
 };
 pub use rabitq::{
-    encode_rabitq, rabitq_code_bytes, rabitq_padded_dim, RaBitQCode, RaBitQEstimator, RaBitQQuery,
-    RaBitQRotation, RABITQ_EPSILON0, RABITQ_QUERY_BITS, RABITQ_ROTATION_SEED,
+    encode_rabitq, rabitq_code_bytes, rabitq_code_dot_rotated, rabitq_padded_dim, RaBitQCode,
+    RaBitQEstimator, RaBitQQuery, RaBitQRotation, RABITQ_EPSILON0, RABITQ_QUERY_BITS,
+    RABITQ_ROTATION_SEED,
 };
 pub use rng::DeterministicRng;
 
@@ -104,9 +109,11 @@ pub struct ClusterIndexConfig {
     /// ScaNN's parallel residual weight (η >= 1) for build refinement.
     /// `None` keeps cosine assignment. Split/Merge/Reassign still use cosine.
     pub build_refine_anisotropic_eta: Option<f32>,
-    /// Skip cosine comparisons when Elkan's angular half-distance test
-    /// proves the current posting wins. Off by default for cost ablations.
+    /// Skip distance comparisons when Elkan's half-distance test proves the
+    /// current posting wins. Off by default for cost ablations.
     pub enable_elkan_pruning: bool,
+    /// Distance metric used to cluster, rebalance, and search the index (#815).
+    pub metric: DistanceMetric,
 }
 
 impl ClusterIndexConfig {
@@ -133,6 +140,7 @@ impl ClusterIndexConfig {
             build_refine_candidates: 16,
             build_refine_anisotropic_eta: None,
             enable_elkan_pruning: false,
+            metric: DistanceMetric::Cosine,
         }
     }
 }
@@ -642,7 +650,7 @@ impl ClusterIndex {
                 // live entry to clone it — no second scan.
                 let radius = entries
                     .iter()
-                    .map(|(_, v)| cosine_distance(&p.centroid, v))
+                    .map(|(_, v)| metric_radius_distance(self.config.metric, &p.centroid, v))
                     .fold(0.0f32, f32::max);
                 PostingSnapshot {
                     centroid: p.centroid.clone(),

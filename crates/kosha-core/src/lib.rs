@@ -32,9 +32,9 @@ pub mod sharding;
 pub mod split;
 pub mod tenancy;
 pub use analysis::{
-    AnalysisConfig, AnalyzerSpec, DynamicMappingMode, EmbeddingSpec, FieldSchema, NamespaceSchema,
-    Pinning, RetentionPolicy, SegmentAnalysis, TimePartitionConfig, TokenFilterSpec, TokenizerKind,
-    MAX_PINNED_REPLICAS,
+    AnalysisConfig, AnalyzerSpec, DistanceMetric, DynamicMappingMode, EmbeddingSpec, FieldSchema,
+    NamespaceEmbeddingSpec, NamespaceSchema, Pinning, RetentionPolicy, SegmentAnalysis,
+    TimePartitionConfig, TokenFilterSpec, TokenizerKind, MAX_PINNED_REPLICAS,
 };
 pub use docset::{check_filter, evaluate_filter, DocSet};
 pub use fields::{FieldBoost, FieldIndex, FieldStats, ALL_FIELD};
@@ -4396,6 +4396,11 @@ pub struct VectorFieldMeta {
     /// every footer written before #464 omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub radius_reference: Option<VectorRadiusReference>,
+    /// Distance metric this column was clustered and encoded under (#815).
+    /// Omitted for `cosine` so existing cosine footers stay byte-identical;
+    /// legacy footers without this field deserialize as `cosine`.
+    #[serde(default, skip_serializing_if = "DistanceMetric::is_cosine")]
+    pub distance_metric: DistanceMetric,
 }
 
 /// Median and p90 posting radius (cosine distance) of a vector index
@@ -6101,14 +6106,15 @@ pub enum KnnScoring {
     /// of token vectors, and the score is the sum over query tokens of the
     /// best cosine similarity against any of the document's tokens.
     LateInteraction,
-    /// Squared Euclidean distance on the raw vectors (#815): candidates
-    /// come from the cosine index and are rescored exactly from
-    /// `doc_vectors.bin`, `_score = 1 / (1 + d²)`.
+    /// Squared Euclidean distance on the raw vectors (#815): `_score = 1 / (1 + d²)`,
+    /// raw squared distance returned in `distance` (`_distance` in OpenSearch).
     EuclideanSquared,
+    /// Raw inner (dot) product on unnormalized vectors (#815).
+    DotProduct,
 }
 
 impl KnnQuery {
-    /// Whether this query is ranked by Euclidean distance (#815).
+    /// Whether this query explicitly asks for Euclidean scoring (#815).
     pub fn is_euclidean(&self) -> bool {
         self.scoring == Some(KnnScoring::EuclideanSquared)
     }
@@ -6117,7 +6123,9 @@ impl KnnQuery {
     pub fn is_late_interaction(&self) -> bool {
         match self.scoring {
             Some(KnnScoring::LateInteraction) => true,
-            Some(KnnScoring::Cosine | KnnScoring::EuclideanSquared) => false,
+            Some(KnnScoring::Cosine | KnnScoring::EuclideanSquared | KnnScoring::DotProduct) => {
+                false
+            }
             None => self.vectors.is_some(),
         }
     }
@@ -7675,6 +7683,11 @@ pub struct ScoredDocument {
     /// hit lacks the field).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sort: Option<Vec<serde_json::Value>>,
+    /// Raw vector distance for kNN hits (#815): squared L2 distance `d²` for
+    /// `euclidean_squared`, `1 - cos` for `cosine`, `-dot` for `dot_product`.
+    /// Omitted on non-kNN hits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distance: Option<f64>,
 }
 
 /// Whether `SearchResult.total_hits` is the exact match count or a capped
@@ -10614,6 +10627,73 @@ mod euclidean_knn_tests {
         }))
         .unwrap();
         assert!(bag.validate().is_err());
+    }
+
+    #[test]
+    fn footer_distance_metric_round_trips_and_legacy_defaults_to_cosine() {
+        // Legacy footer without `distance_metric` parses as cosine and omits it on write.
+        let legacy: VectorFieldMeta =
+            serde_json::from_str(r#"{"name": "emb", "dim": 8, "count": 10, "slot": 0}"#).unwrap();
+        assert_eq!(legacy.distance_metric, DistanceMetric::Cosine);
+        let serialized_legacy = serde_json::to_string(&legacy).unwrap();
+        assert!(
+            !serialized_legacy.contains("distance_metric"),
+            "cosine must omit distance_metric for byte-identical legacy footers: {serialized_legacy}"
+        );
+
+        // Non-cosine metrics round-trip faithfully.
+        for (metric, expected_str) in [
+            (DistanceMetric::EuclideanSquared, "euclidean_squared"),
+            (DistanceMetric::DotProduct, "dot_product"),
+        ] {
+            let mut meta = legacy.clone();
+            meta.distance_metric = metric;
+            let json = serde_json::to_string(&meta).unwrap();
+            assert!(json.contains(expected_str), "{json}");
+            let back: VectorFieldMeta = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, meta);
+        }
+    }
+
+    #[test]
+    fn schema_distance_metric_validation_and_conflict() {
+        let euclid: NamespaceSchema = serde_json::from_value(serde_json::json!({
+            "embedding": {"distance_metric": "euclidean_squared"},
+            "fields": {"emb": {"type": "vector"}}
+        }))
+        .unwrap();
+        let cfg = euclid.resolve().unwrap();
+        assert_eq!(
+            cfg.distance_metric_for("emb"),
+            DistanceMetric::EuclideanSquared
+        );
+        assert_eq!(
+            cfg.distance_metric_for("other"),
+            DistanceMetric::EuclideanSquared
+        );
+
+        let cosine = NamespaceSchema::default();
+        assert!(cosine.distance_metric_conflict(&euclid).is_some());
+        assert!(euclid.distance_metric_conflict(&cosine).is_some());
+        assert!(euclid.distance_metric_conflict(&euclid).is_none());
+
+        // Per-field metric-only spec works without model/dims, and invalid metric fails.
+        let per_field: NamespaceSchema = serde_json::from_value(serde_json::json!({
+            "fields": {
+                "emb": {"type": "vector", "embedding": {"distance_metric": "dot_product"}}
+            }
+        }))
+        .unwrap();
+        let cfg = per_field.resolve().unwrap();
+        assert_eq!(cfg.distance_metric_for("emb"), DistanceMetric::DotProduct);
+        assert_eq!(cfg.distance_metric_for("other"), DistanceMetric::Cosine);
+        assert!(per_field.embedded_fields().next().is_none());
+
+        let bad: NamespaceSchema = serde_json::from_value(serde_json::json!({
+            "embedding": {"distance_metric": "euclidean"}
+        }))
+        .unwrap();
+        assert!(bad.resolve().is_err());
     }
 }
 

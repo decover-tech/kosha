@@ -583,6 +583,7 @@ mod tests {
             highlight: Default::default(),
             rerank_score: Default::default(),
             sort: None,
+            distance: None,
         }
     }
 

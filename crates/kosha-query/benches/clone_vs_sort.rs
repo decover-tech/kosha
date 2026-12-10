@@ -72,6 +72,7 @@ fn clone_all_hits(source: &[Vec<Field>], scores: &[f64]) -> Vec<ScoredDocument> 
             fused_score: None,
             rerank_score: None,
             sort: None,
+            distance: None,
         });
     }
     out
@@ -115,6 +116,7 @@ fn materialize_page(
             fused_score: None,
             rerank_score: None,
             sort: None,
+            distance: None,
         })
         .collect()
 }
