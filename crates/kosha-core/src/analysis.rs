@@ -34,8 +34,9 @@ pub const ENGLISH_STOPWORDS: &[&str] = &[
     "they", "this", "to", "was", "will", "with",
 ];
 
-/// Languages the `stem_<language>` filter (and the `<language>` analyzer
-/// shorthand) accepts: every Snowball stemmer `rust-stemmers` ships.
+/// Languages the `stem_<language>` / `stop_<language>` filters (and the
+/// `<language>` analyzer shorthand) accept: the 18 Snowball stemmer languages
+/// `rust-stemmers` ships plus Sinhala's light suffix stemmer (#804, #946).
 pub const STEM_LANGUAGES: &[&str] = &[
     "arabic",
     "danish",
@@ -51,14 +52,14 @@ pub const STEM_LANGUAGES: &[&str] = &[
     "portuguese",
     "romanian",
     "russian",
+    "sinhala",
     "spanish",
     "swedish",
     "tamil",
     "turkish",
 ];
 
-/// The built-in stopword list for `language`, or `None` for a language
-/// without one (`tamil`) or an unknown name.
+/// The built-in stopword list for `language`, or `None` for an unknown name.
 pub fn stopwords_for(language: &str) -> Option<&'static [&'static str]> {
     use crate::stopwords as sw;
     Some(match language {
@@ -76,8 +77,10 @@ pub fn stopwords_for(language: &str) -> Option<&'static [&'static str]> {
         "portuguese" => sw::PORTUGUESE,
         "romanian" => sw::ROMANIAN,
         "russian" => sw::RUSSIAN,
+        "sinhala" => sw::SINHALA,
         "spanish" => sw::SPANISH,
         "swedish" => sw::SWEDISH,
+        "tamil" => sw::TAMIL,
         "turkish" => sw::TURKISH,
         _ => return None,
     })
@@ -381,7 +384,7 @@ impl AnalyzerSpec {
                                         "unknown token filter {other:?}; expected lowercase, asciifolding, stop, stem, \
                                          stem_<language>, stop_<language>, max_token_length:N, \
                                          edge_ngram[:MIN:MAX[:preserve_original]] or synonym:<set> \
-                                         (languages: {}; no built-in stopword list for tamil)",
+                                         (languages: {})",
                                         STEM_LANGUAGES.join(", ")
                                     ))
                                 }
