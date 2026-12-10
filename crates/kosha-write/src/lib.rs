@@ -1203,6 +1203,7 @@ pub struct SegmentFormatDefaults {
     pub sized_posting_shards: bool,
     pub vector_quantization: kosha_segment::VectorQuantizationConfig,
     pub doc_store_zstd: Option<kosha_segment::DocStoreZstdConfig>,
+    pub vector_reassign_radius: Option<usize>,
 }
 
 impl SegmentFormatDefaults {
@@ -1257,17 +1258,30 @@ impl SegmentFormatDefaults {
             _ => Some(kosha_segment::DocStoreZstdConfig::from_env()),
         };
 
+        let vector_reassign_radius = match get("KOSHA_VECTOR_REASSIGN_RADIUS")
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            Some(raw) => raw.parse::<usize>().ok().filter(|r| (1..=1024).contains(r)),
+            None => Some(32),
+        };
+
         Self {
             sized_posting_shards,
             vector_quantization,
             doc_store_zstd,
+            vector_reassign_radius,
         }
     }
 
     fn apply_to(&self, writer: SegmentWriter) -> SegmentWriter {
-        let writer = writer
+        let mut writer = writer
             .with_sized_posting_shards(self.sized_posting_shards)
             .with_vector_quantization(self.vector_quantization.clone());
+        if let Some(radius) = self.vector_reassign_radius {
+            writer = writer.with_vector_reassign_radius(radius);
+        }
         match self.doc_store_zstd {
             Some(cfg) => writer.with_doc_store_zstd(Some(cfg)),
             None => writer,

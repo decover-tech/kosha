@@ -6518,6 +6518,20 @@ fn sharded_knn_centroids_from_env() -> bool {
     )
 }
 
+/// Maximum exact-vector bytes a filtered kNN query will brute-force scan
+/// before switching to SPFresh ANN probing (#986). `KOSHA_KNN_EXACT_MAX_BYTES`,
+/// default 16 MiB (`0` disables the byte cap). At 1,536-d f32 (6 KiB/vector)
+/// this caps exact scans at ~2,730 passing docs (~5–10% of 25k) instead of
+/// reading 30–300 MiB from `doc_vectors.bin`.
+pub const DEFAULT_KNN_EXACT_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+fn knn_exact_max_bytes_from_env() -> u64 {
+    std::env::var("KOSHA_KNN_EXACT_MAX_BYTES")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_KNN_EXACT_MAX_BYTES)
+}
+
 fn knn_exact_threshold_from_env() -> usize {
     std::env::var("KOSHA_KNN_EXACT_THRESHOLD")
         .ok()
@@ -7661,6 +7675,8 @@ pub struct Searcher {
     knn_exact_threshold: usize,
     /// See [`DEFAULT_KNN_EXACT_FRACTION`].
     knn_exact_fraction: f64,
+    /// See [`DEFAULT_KNN_EXACT_MAX_BYTES`]; `0` disables the byte cap (#986).
+    knn_exact_max_bytes: u64,
     /// Cost-model exact selection (#465): see
     /// [`Searcher::with_knn_exact_cost_model`]. Default from
     /// `KOSHA_KNN_EXACT_COST_MODEL`, off.
@@ -7892,6 +7908,7 @@ impl Searcher {
             draining: Mutex::new(HashMap::new()),
             knn_exact_threshold: knn_exact_threshold_from_env(),
             knn_exact_fraction: knn_exact_fraction_from_env(),
+            knn_exact_max_bytes: knn_exact_max_bytes_from_env(),
             knn_exact_cost_model: knn_exact_cost_model_from_env(),
             knn_global_rescore: knn_global_rescore_from_env(),
             knn_global_rescore_max: knn_global_rescore_max_from_env(),
@@ -8031,6 +8048,14 @@ impl Searcher {
     pub fn with_knn_exact_policy(mut self, threshold: usize, fraction: f64) -> Self {
         self.knn_exact_threshold = threshold;
         self.knn_exact_fraction = fraction.max(0.0);
+        self
+    }
+
+    /// Cap the total exact-vector bytes (`passing * dim * 4`) a filtered kNN
+    /// query will brute-force scan before probing SPFresh ANN instead (#986).
+    /// `0` disables the byte cap. Default from `KOSHA_KNN_EXACT_MAX_BYTES`.
+    pub fn with_knn_exact_max_bytes(mut self, max_bytes: u64) -> Self {
+        self.knn_exact_max_bytes = max_bytes;
         self
     }
 
@@ -9143,8 +9168,15 @@ impl Searcher {
                 .sum()
         });
         let cost_model = self.knn_exact_cost_model;
-        let namespace_exact =
-            exact_enabled && !cost_model && filtered_candidates.unwrap_or(0) <= threshold as u64;
+        let dim_bytes = (knn.vector.len() as u64).saturating_mul(4);
+        let within_byte_cap = |passing: u64| {
+            self.knn_exact_max_bytes == 0
+                || passing.saturating_mul(dim_bytes) <= self.knn_exact_max_bytes
+        };
+        let namespace_exact = exact_enabled
+            && !cost_model
+            && filtered_candidates.unwrap_or(0) <= threshold as u64
+            && within_byte_cap(filtered_candidates.unwrap_or(0));
         // The cost model splits the budget over the probeable columns by
         // posting count, as the global cutoff spends it on average.
         let costs: HashMap<&kosha_core::SegmentId, kosha_segment::KnnColumnCost> =
@@ -9196,6 +9228,7 @@ impl Searcher {
                         ),
                         _ => {
                             passing <= threshold
+                                && within_byte_cap(passing as u64)
                                 && passing as f64 <= self.knn_exact_fraction * doc_count as f64
                         }
                     });
@@ -38907,6 +38940,57 @@ mod filtered_knn_tests {
             modes.push(mode.unwrap());
         }
         assert_eq!(modes.last().map(String::as_str), Some("exact"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// #986: `knn_exact_max_bytes` switches broad filters whose passing vectors
+    /// exceed the exact-scan byte cap to SPFresh ANN while keeping selective
+    /// filters exact.
+    #[test]
+    fn filtered_knn_exact_max_bytes_caps_broad_exact_scans() {
+        let dir = temp_dir("exact-max-bytes");
+        let corpus = corpus(&dir, 4, 2_000, VectorStoreMode::Sidecar);
+        let mut rng = Lcg(0xcafe);
+        let query = rng.vector();
+        let k = 10;
+        // 8,000 docs × 32-d f32 (128 bytes/vec):
+        // - s50 passes 4,000 docs -> 512,000 bytes (> 100 KiB cap -> ann)
+        // - s5  passes   400 docs ->  51,200 bytes (<= 100 KiB cap -> exact)
+        let searcher = Searcher::new(dir.clone())
+            .with_knn_exact_policy(DEFAULT_KNN_EXACT_THRESHOLD, DEFAULT_KNN_EXACT_FRACTION)
+            .with_knn_exact_max_bytes(100 * 1024);
+
+        let r_broad = searcher
+            .search(
+                &corpus.ns,
+                &corpus.manifest,
+                &knn_query(query.clone(), k, Some(term("s50"))),
+                None,
+            )
+            .unwrap();
+        assert_eq!(r_broad.knn_mode.as_deref(), Some("ann"));
+        assert_eq!(r_broad.results.len(), k);
+
+        let r_selective = searcher
+            .search(
+                &corpus.ns,
+                &corpus.manifest,
+                &knn_query(query.clone(), k, Some(term("s5"))),
+                None,
+            )
+            .unwrap();
+        assert_eq!(r_selective.knn_mode.as_deref(), Some("exact"));
+        let truth = brute_force(&corpus, &query, k, |i| i.is_multiple_of(20));
+        assert_eq!(ids(&r_selective), truth);
+
+        // Explicit `exact: true` still overrides the byte cap.
+        let mut q_forced = knn_query(query.clone(), k, Some(term("s50")));
+        q_forced.knn.as_mut().unwrap().exact = true;
+        let r_forced = searcher
+            .search(&corpus.ns, &corpus.manifest, &q_forced, None)
+            .unwrap();
+        assert_eq!(r_forced.knn_mode.as_deref(), Some("exact"));
+
         std::fs::remove_dir_all(&dir).ok();
     }
 

@@ -127,6 +127,7 @@ fn encode(
         quantization,
         write_version,
         trigger,
+        None,
         true,
         &mut idx,
     )
