@@ -19,9 +19,9 @@ dependencies = []
 [project.optional-dependencies]
 stubs = ["kosha-client-stubs>=0.1"]
 # The MCP server (`kosha-mcp`, kosha_client.mcp_server).
-mcp = ["mcp>=1.20,<2"]
+mcp = ["mcp>=1.20,<2", "google-re2>=1.1"]
 # Hosted `kosha-mcp --auth oauth` (kosha_client.mcp_hosted): JWT verification and S3 upload signing.
-hosted = ["mcp>=1.20,<2", "pyjwt[crypto]>=2.8", "boto3>=1.28"]
+hosted = ["mcp>=1.20,<2", "google-re2>=1.1", "pyjwt[crypto]>=2.8", "boto3>=1.28"]
 # `kosha-ingest` (kosha_client.ingest): PDF and DOCX text extraction.
 ingest = ["pypdf>=4", "python-docx>=1.1"]
 # Sandboxed ingest worker (`kosha-ingest-worker`, kosha_client.ingest_worker).

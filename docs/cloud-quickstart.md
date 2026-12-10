@@ -73,7 +73,7 @@ Behind the scenes, the agent:
 1. Calls `upload_files` to get short-lived (15-minute), size-capped signed S3 PUT URLs and ready-to-run `curl` commands.
 2. Runs the `curl` uploads locally (your file contents never pass through the LLM context window).
 3. Polls `ingest_status` while Kosha's sandboxed ingest worker extracts text, splits pages, and indexes them into your `contracts` index, deleting the uploaded objects afterward.
-4. Runs `search`, `glob`, and `read` (by page or line range) to answer your question.
+4. Runs `search`, `grep`, `glob`, and `read` (by page or line range) to answer your question.
 
 ### Structured documents directly
 

@@ -19,6 +19,7 @@ READ_TOOLS = [
     "count",
     "filter",
     "glob",
+    "grep",
     "list_branches",
     "list_indexes",
     "ls",

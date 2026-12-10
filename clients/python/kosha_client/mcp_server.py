@@ -56,6 +56,10 @@ Prefer Kosha over local `grep`/`glob` when you need:
   them) — use `read` to fetch the full text or a specific line, page, or byte
   range instead of loading whole documents into context.
 
+To find exact lines, use `grep`: it returns `grep -n -C`-style matches
+with context from the indexed text, PDFs and DOCX included; pass `query`
+to grep only the top BM25 hits of a large index.
+
 A failed call starts with a stable code: `payment_required` and
 `quota_exceeded` carry a billing link to give the user (never follow it
 yourself); `not_found`, `invalid_query` and `invalid_argument` mean fix the
@@ -405,6 +409,39 @@ def build_server(
         with `byte_start` = the returned `byte_end`."""
         return await _tools().read(
             id, path, index, field, start_line, end_line, page, byte_start, byte_end, max_bytes
+        )
+
+    @tool(SCOPE_READ, READ_ONLY, title="Grep lines")
+    async def grep(
+        pattern: str,
+        index: str | None = None,
+        path_glob: str | None = None,
+        filter: dict | None = None,
+        query: str | None = None,
+        field: str | None = None,
+        regex: bool = False,
+        case_insensitive: bool = False,
+        context: int = 2,
+        max_matches: int = 50,
+        max_docs: int = 50,
+        search_after: list | None = None,
+    ) -> dict:
+        """Lines matching `pattern` in the documents' text, with `context`
+        lines around each (max 10), like `grep -n -C`: in each file's
+        `lines`, `12:` marks a match, `13-` context and `--` a gap.
+        `pattern` is a fixed string unless `regex` (RE2: no backreferences
+        or look-around).
+
+        Scope with `path_glob` ("/src/**/*.py") and `filter`. Documents are
+        scanned in path order, `max_docs` per call; if the result has
+        `next_search_after`, call again with it to scan the rest. With
+        `query`, only the top `max_docs` BM25 hits for it are scanned: fast
+        on a large index, but lines in documents that don't match the query
+        are missed. Up to `max_matches` lines are shown; `match_count` is
+        each file's full total."""
+        return await _tools().grep(
+            pattern, index, path_glob, filter, query, field, regex, case_insensitive,
+            context, max_matches, max_docs, search_after,
         )
 
     @tool(SCOPE_READ, READ_ONLY, title="Count documents")
