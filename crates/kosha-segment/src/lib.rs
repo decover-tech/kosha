@@ -33,7 +33,7 @@ use kosha_core::{
 };
 use kosha_core::{AnalysisConfig, AnalyzerSpec, SegmentAnalysis};
 
-pub use analysis::Analyzer;
+pub use analysis::{AnalyzedToken, Analyzer};
 use doc_store_zstd::{compress_doc_store, parse_dict_trailer, rebuild_offsets, DocStoreDecoder};
 pub use doc_store_zstd::{DocStoreCompressionMode, DocStoreZstdConfig, DOC_STORE_DICT_MAGIC};
 pub use kosha_vector_spfresh::namespace_centroids;
@@ -11189,6 +11189,9 @@ impl SegmentReader {
             LazyLoaded::empty()
         };
         let inverted = if load_inverted {
+            if let Some(analysis) = &footer.analysis {
+                analysis.check_supported(None)?;
+            }
             LazyLoaded::new(Self::read_inverted(
                 &segment_dir,
                 postings_account.clone(),
@@ -11255,6 +11258,9 @@ impl SegmentReader {
 
     /// Ensure `inverted.idx` (or `inverted.prefix`) has been opened on this reader.
     pub fn ensure_inverted_loaded(&self) -> Result<(), KoshaError> {
+        if let Some(analysis) = &self.footer.analysis {
+            analysis.check_supported(None)?;
+        }
         self.inverted_loaded().map(|_| ())
     }
 

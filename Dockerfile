@@ -29,11 +29,11 @@ ARG KOSHA_RUSTFLAGS=""
 COPY --from=planner /app/recipe.json recipe.json
 RUN if [ -n "$KOSHA_RUSTFLAGS" ]; then export RUSTFLAGS="$KOSHA_RUSTFLAGS"; fi \
     && cargo chef cook --release --locked --recipe-path recipe.json \
-    --package kosha-server --features migrate,onnx
+    --package kosha-server --features migrate,onnx,cjk
 
 COPY . .
 RUN if [ -n "$KOSHA_RUSTFLAGS" ]; then export RUSTFLAGS="$KOSHA_RUSTFLAGS"; fi \
-    && cargo build --release --locked --package kosha-server --features migrate,onnx
+    && cargo build --release --locked --package kosha-server --features migrate,onnx,cjk
 
 # ---------- Embedding models (#691, #950) ----------
 # Bundled ONNX sentence-embedding models, pinned by revision and checksum.

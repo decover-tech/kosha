@@ -21538,6 +21538,7 @@ fn search_error_response(e: &KoshaError) -> String {
         }
         KoshaError::StorageUnavailable { .. } => storage_unavailable("search error", e),
         KoshaError::NotFound(_) => api_error(ErrorCode::NotFound, &e.to_string()),
+        KoshaError::UnsupportedFeature(_) => api_error(ErrorCode::NotImplemented, &e.to_string()),
         // Internal I/O, serde and segment text (local paths among it) goes
         // to the log keyed by request id, never to the caller (ADR-350 §b).
         KoshaError::SegmentNotFound(_)
@@ -24798,6 +24799,76 @@ mod tests {
             .collect();
         remaining.sort();
         assert_eq!(remaining, vec!["s2", "t2"]);
+    }
+
+    #[test]
+    fn cjk_schema_validation_unknown_dictionary_and_search_highlighting() {
+        let state = AppState::new(test_dir());
+        let create = handle_create_namespace(br#"{"namespace":"cjk-http"}"#, "default", &state);
+        assert!(create.starts_with("HTTP/1.1 200"), "{create}");
+
+        // Unknown dictionary feature -> clear 400 at schema update.
+        let bad = handle_put_schema_with_ns(
+            "cjk-http",
+            "default",
+            br#"{"fields":{"body":{"type":"Text","analyzer":["japanese:unidic"]}}}"#,
+            &state,
+        );
+        assert!(bad.starts_with("HTTP/1.1 400"), "{bad}");
+        assert!(bad.contains("unknown dictionary"), "{bad}");
+
+        let put_ja = handle_put_schema_with_ns(
+            "cjk-http",
+            "default",
+            br#"{"fields":{"body":{"type":"Text","analyzer":["japanese"]}}}"#,
+            &state,
+        );
+        if !cfg!(feature = "cjk") {
+            assert!(put_ja.starts_with("HTTP/1.1 400"), "{put_ja}");
+            assert!(put_ja.contains("cjk"), "{put_ja}");
+            let err_resp = search_error_response(&KoshaError::UnsupportedFeature(
+                "tokenizer \"japanese\" requires cjk".into(),
+            ));
+            assert!(err_resp.starts_with("HTTP/1.1 501"), "{err_resp}");
+            assert!(err_resp.contains("japanese"), "{err_resp}");
+            return;
+        }
+
+        assert!(put_ja.starts_with("HTTP/1.1 200"), "{put_ja}");
+        let idx = handle_index_with_ns(
+            "cjk-http",
+            "default",
+            r#"{"documents":[
+                {"id":"1","fields":[{"name":"body","field_type":"Text","value":"東京都に住んでいる"}]},
+                {"id":"2","fields":[{"name":"body","field_type":"Text","value":"関東の京都へ行く"}]}
+            ]}"#
+            .as_bytes(),
+            &state,
+        );
+        assert!(idx.starts_with("HTTP/1.1 200"), "{idx}");
+        let flush = handle_flush_with_ns("cjk-http", "default", b"", &state);
+        assert!(flush.starts_with("HTTP/1.1 200"), "{flush}");
+
+        let search = handle_search_post_with_ns(
+            "cjk-http",
+            "default",
+            r#"{"query_text":"東京","fields":["body"],"highlight":{"pre_tags":["<mark>"],"post_tags":["</mark>"],"fields":{"body":{}}}}"#
+                .as_bytes(),
+            &state,
+        );
+        assert!(search.starts_with("HTTP/1.1 200"), "{search}");
+        let body: serde_json::Value =
+            serde_json::from_str(search.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let results = body["results"].as_array().unwrap();
+        assert_eq!(results.len(), 1, "{search}");
+        assert_eq!(results[0]["doc_id"], "1");
+        assert!(
+            results[0]["highlight"]["body"][0]
+                .as_str()
+                .unwrap()
+                .contains("<mark>東京</mark>"),
+            "{search}"
+        );
     }
 
     /// Finding 37: Elasticsearch-style callers send JSON booleans in `term`

@@ -134,6 +134,67 @@ pub enum TokenizerKind {
     /// Lucene's `CJKBigramFilter` (#814). Dictionary-free, so it needs no
     /// per-language data.
     Cjk,
+    /// Chinese dictionary morphological tokenizer (Lindera `cc-cedict`, #814).
+    /// Requires the `cjk` Cargo feature at runtime; deserializes unconditionally
+    /// so footers stay readable by non-CJK operations and fail loudly on queries
+    /// that need it.
+    Chinese,
+    /// Japanese dictionary morphological tokenizer (Lindera `ipadic`, #814).
+    Japanese,
+    /// Korean dictionary morphological tokenizer (Lindera `ko-dic`, #814).
+    Korean,
+}
+
+impl TokenizerKind {
+    /// Canonical lowercase name as recorded in segment footers and schemas.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Whitespace => "whitespace",
+            Self::Keyword => "keyword",
+            Self::PathHierarchy => "path_hierarchy",
+            Self::Cjk => "cjk",
+            Self::Chinese => "chinese",
+            Self::Japanese => "japanese",
+            Self::Korean => "korean",
+        }
+    }
+
+    /// Embedded Lindera dictionary backing this tokenizer, if any (#814).
+    pub fn dictionary_name(self) -> Option<&'static str> {
+        match self {
+            Self::Chinese => Some("cc-cedict"),
+            Self::Japanese => Some("ipadic"),
+            Self::Korean => Some("ko-dic"),
+            _ => None,
+        }
+    }
+
+    /// True when this tokenizer requires the `cjk` Cargo feature.
+    pub fn requires_cjk_feature(self) -> bool {
+        matches!(self, Self::Chinese | Self::Japanese | Self::Korean)
+    }
+
+    /// True when this binary has the implementation compiled in.
+    pub fn is_compiled_in(self) -> bool {
+        !self.requires_cjk_feature() || cfg!(feature = "cjk")
+    }
+
+    /// Fails loudly with [`crate::KoshaError::UnsupportedFeature`] when this
+    /// binary was built without the Cargo feature needed by `self`.
+    pub fn check_supported(self) -> Result<(), crate::KoshaError> {
+        if self.is_compiled_in() {
+            Ok(())
+        } else {
+            let dict = self.dictionary_name().unwrap_or("unknown");
+            Err(crate::KoshaError::UnsupportedFeature(format!(
+                "tokenizer {:?} (dictionary {:?}) requires the `cjk` cargo feature, \
+                 which is not enabled in this build",
+                self.as_str(),
+                dict
+            )))
+        }
+    }
 }
 
 /// Default minimum gram length for bare `edge_ngram` (#945).
@@ -214,6 +275,12 @@ impl AnalyzerSpec {
         self.tokenizer == TokenizerKind::Standard
             && self.version == STANDARD_TOKENIZER_V1
             && self.filters == [TokenFilterSpec::Lowercase]
+    }
+
+    /// Fails loudly if this chain's tokenizer requires a Cargo feature (such as
+    /// `cjk`) that is not compiled into this binary.
+    pub fn check_supported(&self) -> Result<(), crate::KoshaError> {
+        self.tokenizer.check_supported()
     }
 
     /// Whether this chain contains any index-time-only filter (such as
@@ -318,6 +385,58 @@ impl AnalyzerSpec {
                 version: 0,
                 filters: vec![TokenFilterSpec::Lowercase],
             },
+            // Lindera dictionary tokenizers (#814): `chinese` (cc-cedict),
+            // `japanese` (ipadic), `korean` (ko-dic). Also accepts explicit
+            // `<lang>:<dict>` for validation, rejecting unknown dictionaries
+            // with a clear 400.
+            Some(name)
+                if matches!(name, "chinese" | "japanese" | "korean")
+                    || name.starts_with("chinese:")
+                    || name.starts_with("japanese:")
+                    || name.starts_with("korean:")
+                    || name.starts_with("cjk:") =>
+            {
+                let (kind, expected_dict) = match name.split_once(':') {
+                    None => match name {
+                        "chinese" => (TokenizerKind::Chinese, "cc-cedict"),
+                        "japanese" => (TokenizerKind::Japanese, "ipadic"),
+                        "korean" => (TokenizerKind::Korean, "ko-dic"),
+                        _ => unreachable!(),
+                    },
+                    Some((lang, dict)) => {
+                        let (kind, expected) = match lang {
+                            "chinese" => (TokenizerKind::Chinese, "cc-cedict"),
+                            "japanese" => (TokenizerKind::Japanese, "ipadic"),
+                            "korean" => (TokenizerKind::Korean, "ko-dic"),
+                            _ => {
+                                return Err(format!(
+                                    "unknown CJK dictionary {name:?}; expected chinese (cc-cedict), \
+                                     japanese (ipadic), or korean (ko-dic)"
+                                ));
+                            }
+                        };
+                        if dict != expected {
+                            return Err(format!(
+                                "unknown dictionary {dict:?} for analyzer {lang:?}; expected {expected:?}"
+                            ));
+                        }
+                        (kind, expected)
+                    }
+                };
+                if !kind.is_compiled_in() {
+                    return Err(format!(
+                        "analyzer {:?} (dictionary {:?}) requires the `cjk` cargo feature, \
+                         which is not enabled in this build",
+                        kind.as_str(),
+                        expected_dict
+                    ));
+                }
+                Self {
+                    tokenizer: kind,
+                    version: 0,
+                    filters: vec![TokenFilterSpec::Lowercase],
+                }
+            }
             // Whitespace split, case and punctuation preserved.
             Some("whitespace") => Self {
                 tokenizer: TokenizerKind::Whitespace,
@@ -339,7 +458,8 @@ impl AnalyzerSpec {
             Some(other) => {
                 return Err(format!(
                     "unknown analyzer {other:?}; expected one of standard, standard@1, \
-                     standard@2, keyword, lowercase, whitespace, path_hierarchy, cjk, or a language ({})",
+                     standard@2, keyword, lowercase, whitespace, path_hierarchy, cjk, \
+                     chinese, japanese, korean, or a language ({})",
                     STEM_LANGUAGES.join(", ")
                 ))
             }
@@ -1100,6 +1220,35 @@ impl SegmentAnalysis {
         }
         chains
     }
+
+    /// Look up the chain recorded for `field` (falling back to `default`).
+    pub fn spec_for(&self, field: &str) -> &AnalyzerSpec {
+        self.fields.get(field).unwrap_or(&self.default)
+    }
+
+    /// Verify that every analyzer needed for `fields` (`None` = every active
+    /// chain recorded in this segment) is compiled into this binary (#814).
+    pub fn check_supported(&self, fields: Option<&[&str]>) -> Result<(), crate::KoshaError> {
+        match fields {
+            None => {
+                for chain in self.chains() {
+                    chain.check_supported()?;
+                }
+            }
+            Some(field_list) => {
+                for field in field_list {
+                    if *field == "_all" || *field == "*" {
+                        for chain in self.chains() {
+                            chain.check_supported()?;
+                        }
+                    } else {
+                        self.spec_for(field).check_supported()?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The chains to analyze a query with for a segment whose footer holds
@@ -1317,5 +1466,56 @@ mod tests {
             default_used: true,
         };
         assert_eq!(segment_query_chains(Some(&analysis)), vec![base]);
+    }
+
+    #[test]
+    fn cjk_dictionary_tokenizers_round_trip_footer_and_gate_on_feature() {
+        for (name, kind, dict) in [
+            ("chinese", TokenizerKind::Chinese, "cc-cedict"),
+            ("japanese", TokenizerKind::Japanese, "ipadic"),
+            ("korean", TokenizerKind::Korean, "ko-dic"),
+        ] {
+            let spec = AnalyzerSpec {
+                tokenizer: kind,
+                version: 0,
+                filters: vec![TokenFilterSpec::Lowercase],
+            };
+            let json = serde_json::to_string(&spec).unwrap();
+            assert!(
+                json.contains(&format!("\"tokenizer\":\"{name}\"")),
+                "{json}"
+            );
+            let back: AnalyzerSpec = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, spec);
+            assert_eq!(kind.dictionary_name(), Some(dict));
+            assert!(kind.requires_cjk_feature());
+
+            if cfg!(feature = "cjk") {
+                assert_eq!(AnalyzerSpec::resolve(&names(&[name]), None).unwrap(), spec);
+                assert_eq!(
+                    AnalyzerSpec::resolve(&names(&[&format!("{name}:{dict}")]), None).unwrap(),
+                    spec
+                );
+                assert!(spec.check_supported().is_ok());
+            } else {
+                let err = AnalyzerSpec::resolve(&names(&[name]), None).unwrap_err();
+                assert!(err.contains("cjk") && err.contains(dict), "{err}");
+                let err = spec.check_supported().unwrap_err();
+                assert!(
+                    matches!(err, crate::KoshaError::UnsupportedFeature(ref m) if m.contains("cjk") && m.contains(name)),
+                    "{err:?}"
+                );
+            }
+        }
+        // Unknown dictionaries always fail clearly regardless of feature flags.
+        for bad in [
+            "japanese:unidic",
+            "chinese:jieba",
+            "korean:unknown",
+            "cjk:foo",
+        ] {
+            let err = AnalyzerSpec::resolve(&names(&[bad]), None).unwrap_err();
+            assert!(err.contains("unknown"), "{bad}: {err}");
+        }
     }
 }

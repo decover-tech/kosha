@@ -5701,6 +5701,131 @@ pub fn apply_highlight(
     result
 }
 
+/// Highlight `text` by analyzing both `query_text` and `text` with `analyzer`
+/// and wrapping matched token byte spans (`offset_from..offset_to`).
+/// Adjacent matched spans (`prev_end == start`) are merged so multi-morpheme
+/// CJK matches such as `住ん`+`で`+`いる` render cleanly as `<em>住んでいる</em>`.
+pub fn apply_highlight_analyzed(
+    text: &str,
+    query_text: &str,
+    analyzer: &kosha_segment::Analyzer,
+    extra_terms: &[String],
+    pre_tag: &str,
+    post_tag: &str,
+) -> Option<String> {
+    let mut wanted: std::collections::HashSet<String> =
+        analyzer.analyze(query_text).into_iter().collect();
+    for term in extra_terms {
+        if !term.is_empty() {
+            wanted.insert(term.clone());
+        }
+    }
+    if wanted.is_empty() {
+        return None;
+    }
+    let mut raw_spans: Vec<(usize, usize)> = Vec::new();
+    for tok in analyzer.analyze_with_offsets(text) {
+        if wanted.contains(&tok.text)
+            && tok.offset_from < tok.offset_to
+            && tok.offset_to <= text.len()
+            && text.is_char_boundary(tok.offset_from)
+            && text.is_char_boundary(tok.offset_to)
+        {
+            raw_spans.push((tok.offset_from, tok.offset_to));
+        }
+    }
+    if raw_spans.is_empty() {
+        return None;
+    }
+    raw_spans.sort_unstable();
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(raw_spans.len());
+    for (start, end) in raw_spans {
+        if let Some(last) = spans.last_mut() {
+            if start <= last.1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        spans.push((start, end));
+    }
+    let mut result =
+        String::with_capacity(text.len() + spans.len() * (pre_tag.len() + post_tag.len()));
+    let mut cursor = 0;
+    for (start, end) in spans {
+        result.push_str(&text[cursor..start]);
+        result.push_str(pre_tag);
+        result.push_str(&text[start..end]);
+        result.push_str(post_tag);
+        cursor = end;
+    }
+    result.push_str(&text[cursor..]);
+    Some(result)
+}
+
+/// Fills `doc`'s highlight output for `config`, using each field's segment
+/// analyzer when it is non-legacy (so CJK morphological/bigram tokenizers and
+/// `asciifolding` highlight accurately by token offsets, #814), falling back
+/// to [`apply_highlight`] for legacy analyzers and wildcard/prefix queries.
+fn apply_highlights_for_segment(
+    doc: &mut ScoredDocument,
+    config: &HighlightConfig,
+    query_text: &str,
+    query_terms: &[String],
+    segment_analysis: Option<&kosha_core::SegmentAnalysis>,
+    schema_analysis: Option<&kosha_core::AnalysisConfig>,
+) {
+    let analyzer_for = |field_name: &str| -> Option<kosha_segment::Analyzer> {
+        let spec = segment_analysis
+            .map(|a| a.spec_for(field_name))
+            .or_else(|| schema_analysis.map(|c| c.spec_for(field_name)))?;
+        let query_spec = spec.for_query();
+        if query_spec.is_legacy() || !query_spec.tokenizer.is_compiled_in() {
+            return None;
+        }
+        Some(kosha_segment::Analyzer::new(&query_spec))
+    };
+    let highlight_one = |text: &str, field_name: &str, pre: &str, post: &str| -> String {
+        if let Some(analyzer) = analyzer_for(field_name) {
+            if let Some(marked) =
+                apply_highlight_analyzed(text, query_text, &analyzer, &[], pre, post)
+            {
+                return marked;
+            }
+        }
+        apply_highlight(text, query_terms, pre, post)
+    };
+
+    let mut by_field: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for requested in &config.fields {
+        let pre = config.pre_tag(requested);
+        let post = config.post_tag(requested);
+        let mut fragments: Vec<String> = doc
+            .fields
+            .iter()
+            .filter(|f| f.name == requested.name && f.field_type == FieldType::Text)
+            .map(|f| highlight_one(&f.value, &requested.name, pre, post))
+            .collect();
+        if fragments.is_empty() {
+            fragments = nested_highlight_sources(&doc.fields, &requested.name)
+                .iter()
+                .map(|text| highlight_one(text, &requested.name, pre, post))
+                .collect();
+        }
+        if !fragments.is_empty() {
+            by_field.insert(requested.name.clone(), fragments);
+        }
+    }
+    if by_field.is_empty() {
+        return;
+    }
+    if config.legacy_single_field {
+        doc.highlights = by_field.into_values().next();
+    } else {
+        doc.highlight = Some(by_field);
+    }
+}
+
 /// Fills `doc`'s highlight output for `config`, marking up `query_terms`
 /// (the query's analyzed terms, shared by every field) in each requested
 /// field. A requested field the document lacks, or that is not a text
@@ -13932,6 +14057,61 @@ impl Searcher {
             }
         };
         phase_stats.knn_segments_pruned = pruned.len();
+        // Fail loudly when this binary was built without the `cjk` feature and
+        // this query needs inverted postings/analysis from a segment written
+        // with a CJK dictionary tokenizer (#814). Non-inverted queries (pure
+        // kNN or filter-only without token clauses) stay allowed.
+        if query_reads_inverted(query) || query.highlight.is_some() {
+            let touched_fields: Option<Vec<&str>> = if query.fields.is_empty()
+                && query.match_phrase.is_none()
+                && query.fuzzy.is_none()
+                && query.match_bool_prefix.is_none()
+            {
+                None
+            } else {
+                let mut f: Vec<&str> = query.fields.iter().map(String::as_str).collect();
+                if let Some(mp) = &query.match_phrase {
+                    if !mp.fields.is_empty() {
+                        f.extend(mp.fields.iter().map(String::as_str));
+                    } else if !mp.field.is_empty() {
+                        f.push(mp.field.as_str());
+                    } else {
+                        f.push("_all");
+                    }
+                }
+                if let Some(fz) = &query.fuzzy {
+                    if !fz.field.is_empty() {
+                        f.push(fz.field.as_str());
+                    } else {
+                        f.push("_all");
+                    }
+                }
+                if let Some(mbp) = &query.match_bool_prefix {
+                    if !mbp.field.is_empty() {
+                        f.push(mbp.field.as_str());
+                    } else {
+                        f.push("_all");
+                    }
+                }
+                if let Some(hl) = &query.highlight {
+                    for hf in &hl.fields {
+                        f.push(hf.name.as_str());
+                    }
+                }
+                Some(f)
+            };
+            let touched_slice = touched_fields.as_deref();
+            for entry in &manifest.segments {
+                let seg_dir = self.data_dir.join(&namespace.0).join(&entry.segment_id.0);
+                if let Some(footer) = manifest.footer_or_read(&entry.segment_id, || {
+                    SegmentReader::read_footer(&seg_dir).ok()
+                }) {
+                    if let Some(analysis) = &footer.analysis {
+                        analysis.check_supported(touched_slice)?;
+                    }
+                }
+            }
+        }
         let analysis_config = manifest.schema.as_ref().and_then(|s| s.resolve().ok());
         let query_analysis =
             QueryAnalysis::new_with_analysis(query, analysis_config.as_ref(), synonyms);
@@ -14552,22 +14732,27 @@ impl Searcher {
                 })
                 .collect());
         }
+        let highlight_query_text = if !query.query_text.trim().is_empty() {
+            query.query_text.as_str()
+        } else if let Some(ref mbp) = query.match_bool_prefix {
+            mbp.query.as_str()
+        } else if let Some(ref mp) = query.match_phrase {
+            mp.phrase.as_str()
+        } else if let Some(ref fuzzy) = query.fuzzy {
+            fuzzy.value.as_str()
+        } else {
+            ""
+        };
+        let highlight_schema_cfg = query
+            .highlight
+            .as_ref()
+            .and_then(|_| manifest.schema.as_ref().and_then(|s| s.resolve().ok()));
         let query_terms = query.highlight.as_ref().map(|_| {
-            let text = if !query.query_text.trim().is_empty() {
-                query.query_text.as_str()
-            } else if let Some(ref mbp) = query.match_bool_prefix {
-                mbp.query.as_str()
-            } else if let Some(ref mp) = query.match_phrase {
-                mp.phrase.as_str()
-            } else if let Some(ref fuzzy) = query.fuzzy {
-                fuzzy.value.as_str()
-            } else {
-                ""
-            };
+            let text = highlight_query_text;
             let mut terms = tokenize(text);
             if !synonyms.is_empty() {
-                if let Some(cfg) = manifest.schema.as_ref().and_then(|s| s.resolve().ok()) {
-                    let qa = QueryAnalysis::new_with_analysis(query, Some(&cfg), synonyms);
+                if let Some(cfg) = highlight_schema_cfg.as_ref() {
+                    let qa = QueryAnalysis::new_with_analysis(query, Some(cfg), synonyms);
                     for reading in qa.for_segment(None) {
                         for t in reading.scoring_terms() {
                             if !terms.contains(&t) {
@@ -14685,8 +14870,15 @@ impl Searcher {
                 sort: hit_sort_values(cand, &query.sort, &sort_value_fields),
             };
             if let (Some(highlight), Some(query_terms)) = (&query.highlight, &query_terms) {
-                if !query_terms.is_empty() {
-                    apply_highlights(&mut doc, highlight, query_terms);
+                if !query_terms.is_empty() || !highlight_query_text.trim().is_empty() {
+                    apply_highlights_for_segment(
+                        &mut doc,
+                        highlight,
+                        highlight_query_text,
+                        query_terms,
+                        reader.footer().analysis.as_ref(),
+                        highlight_schema_cfg.as_ref(),
+                    );
                 }
             }
             // After highlighting, which reads the field it marks up even
@@ -33076,6 +33268,168 @@ mod field_tests {
             hits(&root, &manifest, &query("검색", &["content"])),
             ["kyoto"]
         );
+    }
+
+    #[cfg(feature = "cjk")]
+    #[test]
+    fn lindera_cjk_search_phrases_precision_and_highlighting() {
+        let root = temp_root("lindera-cjk");
+        let schema: NamespaceSchema = serde_json::from_value(serde_json::json!({
+            "fields": {
+                "ja": {"type": "Text", "analyzer": ["japanese"]},
+                "ja_std2": {"type": "Text", "analyzer": ["standard@2"]},
+                "zh": {"type": "Text", "analyzer": ["chinese"]},
+                "ko": {"type": "Text", "analyzer": ["korean"]}
+            }
+        }))
+        .unwrap();
+        let config = schema.resolve().unwrap();
+        let mut manifest = empty_manifest();
+        manifest.schema = Some(schema);
+        add_segment(
+            &root,
+            &mut manifest,
+            Seg {
+                name: "s1",
+                field_index: true,
+                config: Some(&config),
+            },
+            vec![
+                (
+                    "d_tokyo",
+                    vec![
+                        Field::text("ja", "東京都に住んでいるエンジニア Rust"),
+                        Field::text("ja_std2", "東京都に住んでいるエンジニア Rust"),
+                        Field::text("zh", "北京是中国首都的科技中心"),
+                        Field::text("ko", "서울특별시에 살고 있습니다"),
+                    ],
+                ),
+                (
+                    "d_kyoto",
+                    vec![
+                        // Shares the character 京 with 東京 and 東 in 関東 — standard@2
+                        // splits every Han char into 1-char tokens so "東京" false-matches!
+                        Field::text("ja", "関東の京都にある寺院"),
+                        Field::text("ja_std2", "関東の京都にある寺院"),
+                        Field::text("zh", "南京是中国的历史名城"),
+                        Field::text("ko", "부산에서 여행을 갔습니다"),
+                    ],
+                ),
+            ],
+        );
+
+        // Multi-character word precision vs standard@2:
+        // On `ja` (ipadic), "東京" matches ONLY d_tokyo (no single-char false hit on d_kyoto).
+        assert_eq!(hits(&root, &manifest, &query("東京", &["ja"])), ["d_tokyo"]);
+        // On `ja_std2`, "東京" splits into ["東", "京"] and false-matches d_kyoto too!
+        let mut std2_hits = hits(&root, &manifest, &query("東京", &["ja_std2"]));
+        std2_hits.sort();
+        assert_eq!(std2_hits, ["d_kyoto", "d_tokyo"]);
+
+        // Chinese & Korean multi-char word retrieval:
+        assert_eq!(hits(&root, &manifest, &query("北京", &["zh"])), ["d_tokyo"]);
+        assert_eq!(hits(&root, &manifest, &query("南京", &["zh"])), ["d_kyoto"]);
+        assert_eq!(hits(&root, &manifest, &query("서울", &["ko"])), ["d_tokyo"]);
+        assert_eq!(hits(&root, &manifest, &query("부산", &["ko"])), ["d_kyoto"]);
+
+        // Phrase queries preserve morphological order.
+        assert_eq!(
+            hits(&root, &manifest, &phrase("東京都に住んでいる", "ja", 0)),
+            ["d_tokyo"]
+        );
+        assert!(hits(&root, &manifest, &phrase("住んでいる東京都", "ja", 0)).is_empty());
+
+        // Highlighting on CJK text uses the field's morphological analyzer + offsets.
+        let mut hl_q = query("東京 住んでいる", &["ja"]);
+        hl_q.highlight = Some(
+            serde_json::from_value(serde_json::json!({
+                "pre_tags": ["<em>"],
+                "post_tags": ["</em>"],
+                "fields": {"ja": {}}
+            }))
+            .unwrap(),
+        );
+        let res = Searcher::new(root.clone())
+            .search(&NamespaceId("ns".into()), &manifest, &hl_q, None)
+            .unwrap();
+        assert_eq!(res.results.len(), 1);
+        let hl = &res.results[0].highlight.as_ref().unwrap()["ja"][0];
+        assert!(
+            hl.contains("<em>東京</em>") && hl.contains("<em>住んでいる</em>"),
+            "unexpected CJK highlight: {hl}"
+        );
+    }
+
+    #[cfg(not(feature = "cjk"))]
+    #[test]
+    fn cjk_segment_fails_loudly_on_lexical_query_without_feature_but_allows_filter_only() {
+        let root = temp_root("cjk-no-feature");
+        let seg_dir = root.join("ns").join("s1");
+        let mut w = SegmentWriter::new(SegmentId("s1".into()), seg_dir.clone());
+        w.add_document(
+            DocumentId("d1".into()),
+            vec![Field::text("title", "hello"), Field::keyword("tag", "jp")],
+        );
+        w.finalize(Bm25Params::default()).unwrap();
+
+        // Simulate a segment written by a CJK-enabled server by recording
+        // `tokenizer: "japanese"` in footer.json.
+        let footer_path = seg_dir.join("footer.json");
+        let mut footer: kosha_core::Footer =
+            serde_json::from_slice(&std::fs::read(&footer_path).unwrap()).unwrap();
+        footer.analysis = Some(kosha_core::SegmentAnalysis {
+            default: AnalyzerSpec {
+                tokenizer: kosha_core::TokenizerKind::Japanese,
+                version: 0,
+                filters: vec![kosha_core::TokenFilterSpec::Lowercase],
+            },
+            fields: Default::default(),
+            default_used: true,
+        });
+        std::fs::write(&footer_path, serde_json::to_vec(&footer).unwrap()).unwrap();
+
+        let mut manifest = empty_manifest();
+        manifest.segments.push(ManifestEntry {
+            segment_id: SegmentId("s1".into()),
+            doc_count: 1,
+            time_bounds: None,
+            inverted_prefix_index: false,
+        });
+
+        // Direct inverted open fails loudly.
+        let open_err = SegmentReader::open(seg_dir.clone())
+            .err()
+            .expect("open must fail without cjk");
+        assert!(
+            matches!(open_err, KoshaError::UnsupportedFeature(ref m) if m.contains("japanese") && m.contains("cjk")),
+            "{open_err:?}"
+        );
+
+        // Lexical query fails loudly with UnsupportedFeature.
+        let searcher = Searcher::new(root.clone());
+        let lex_err = searcher
+            .search(
+                &NamespaceId("ns".into()),
+                &manifest,
+                &query("東京", &[]),
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(lex_err, KoshaError::UnsupportedFeature(ref m) if m.contains("japanese") && m.contains("cjk")),
+            "{lex_err:?}"
+        );
+
+        // Filter-only query that does not need the CJK tokenizer still succeeds.
+        let filter_q: SearchQuery = serde_json::from_value(serde_json::json!({
+            "query_text": "",
+            "filter": {"term": {"tag": "jp"}}
+        }))
+        .unwrap();
+        let res = searcher
+            .search(&NamespaceId("ns".into()), &manifest, &filter_q, None)
+            .unwrap();
+        assert_eq!(res.results.len(), 1);
     }
 
     #[test]

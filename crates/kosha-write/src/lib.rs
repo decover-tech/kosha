@@ -8327,7 +8327,7 @@ mod tests {
 
         fetcher.serving.store(true, Ordering::SeqCst);
         let found = idx.existing_ids(&ns, &ids(&["a", "b", "x"])).unwrap();
-        assert_eq!(found, ids(&["a", "b"]).into_iter().collect());
+        assert_eq!(found, ids(&["a", "b"]).into_iter().collect::<HashSet<_>>());
         assert_eq!(fetcher.calls.load(Ordering::SeqCst), 2);
         // Built and local: no more fetches.
         idx.existing_ids(&ns, &ids(&["a"])).unwrap();
@@ -12097,7 +12097,7 @@ mod tests {
             segment_ids(&local)
                 .union(&HashSet::from([other.clone()]))
                 .cloned()
-                .collect()
+                .collect::<HashSet<_>>()
         );
         assert_eq!(rebased.tombstones[&s1], HashSet::from([0, 1]));
         assert_eq!(rebased.tombstones[&other], HashSet::from([2]));
@@ -13104,7 +13104,7 @@ mod tests {
             segment_ids(&local.1)
                 .union(&HashSet::from([other]))
                 .cloned()
-                .collect()
+                .collect::<HashSet<_>>()
         );
         let _ = std::fs::remove_dir_all(dir);
     }

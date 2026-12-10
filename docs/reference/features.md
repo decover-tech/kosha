@@ -515,7 +515,8 @@ The first name picks the analyzer, every later name appends a filter:
 | `whitespace` | Split on whitespace; case and punctuation kept |
 | `arabic`, `danish`, `dutch`, `english`, `finnish`, `french`, `german`, `greek`, `hungarian`, `italian`, `norwegian`, `portuguese`, `romanian`, `russian`, `sinhala`, `spanish`, `swedish`, `tamil`, `turkish` | Language analyzer (19 languages, #804, #946): `standard@2`, `lowercase`, `stop_<language>`, and `stem_<language>`, like Elasticsearch's language analyzers. The field's `stopwords` replace the built-in list |
 | `path_hierarchy` | Every `/`-prefix of the value, case kept: `/a/b/c` → `/a` `/a/b` `/a/b/c`. For folder filters: `contains_tokens` on `/a/b` matches everything under it |
-| `cjk` | Chinese, Japanese and Korean (#814): each run of Han, Hiragana, Katakana or Hangul becomes overlapping bigrams (`東京都` to `東京`, `京都`; a lone character stays a unigram), like Lucene's `CJKBigramFilter`; other text is split like `standard@2`; lowercased. Dictionary-free, so a single shared character no longer matches, and a phrase query matches the bigrams in order. A server older than #814 cannot open a segment written with it |
+| `cjk` | Dictionary-free CJK bigram tokenizer (#814): each run of Han, Hiragana, Katakana or Hangul becomes overlapping bigrams (`東京都` to `東京`, `京都`; a lone character stays a unigram), like Lucene's `CJKBigramFilter`; other text is split like `standard@2`; lowercased |
+| `chinese`, `japanese`, `korean` | Dictionary-backed CJK morphological tokenizers powered by Lindera (`cc-cedict` / `ipadic` / `ko-dic`, #814), gated behind the `cjk` Cargo feature (enabled by default in the server container image). Splits words on dictionary boundaries (e.g. `東京都に住んでいる` → `東京`, `都`, `に`, `住ん`, `で`, `いる`), keeps mixed Latin tokens unchanged (`standard@2`), preserves monotonic byte offsets and positions for phrase queries and highlighting, and records the tokenizer name in the segment footer (opening a lexical query against a CJK segment on a binary built without `--features cjk` fails loudly with HTTP 501 `not_implemented`; configuring a CJK analyzer without the feature or with an unknown dictionary fails with HTTP 400) |
 
 | Filter | Effect |
 | --- | --- |
@@ -545,7 +546,7 @@ Choose the analyzer strategy based on whether a field's language is known ahead 
   intact, and `asciifolding` normalizes romanized accents (`kōttu` → `kottu`, `café` → `cafe`)
   without altering Sinhala, Tamil, Arabic, Greek, Cyrillic, or CJK characters.
 - **One field per language** when the language is known: give each language its own field and
-  language analyzer (`english`, `sinhala`, `tamil`, `cjk`, etc.), and query across them with
+  language analyzer (`english`, `sinhala`, `tamil`, `chinese`, `japanese`, `korean`, `cjk`, etc.), and query across them with
   `fields`. Each field scores with its own postings, document lengths, and `avgdl`, and multi-field
   `AND` queries respect per-language stopwords so a stopword dropped by one language's analyzer
   (e.g. English `the` or Sinhala `සහ`) does not block matches in that language's field.

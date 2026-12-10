@@ -8184,6 +8184,10 @@ pub enum KoshaError {
         /// `details.outcome` (`not_applied` / `unknown`).
         maybe_applied: bool,
     },
+    /// The segment or request requires a compile-time Cargo feature (such as
+    /// `cjk` for Lindera Chinese/Japanese/Korean tokenizers, #814) that is not
+    /// enabled in this binary. Surfaces loudly (HTTP 501 `not_implemented`).
+    UnsupportedFeature(String),
 }
 
 impl std::fmt::Display for KoshaError {
@@ -8209,6 +8213,7 @@ impl std::fmt::Display for KoshaError {
             Self::StorageUnavailable { message, .. } => {
                 write!(f, "object store unavailable: {message}")
             }
+            Self::UnsupportedFeature(msg) => write!(f, "unsupported feature: {msg}"),
         }
     }
 }

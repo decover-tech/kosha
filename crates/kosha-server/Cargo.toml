@@ -19,6 +19,13 @@ s3 = [
 ]
 postgres = ["kosha-control/postgres"]
 onnx = ["dep:tract-onnx", "dep:tokenizers"]
+# Dictionary-backed CJK tokenizers (cc-cedict / ipadic / ko-dic, #814).
+cjk = [
+    "kosha-core/cjk",
+    "kosha-segment/cjk",
+    "kosha-query/cjk",
+    "kosha-write/cjk",
+]
 migrate = [
     "s3",
     "postgres",

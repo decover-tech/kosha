@@ -8,6 +8,10 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+cjk = ["kosha-core/cjk", "kosha-segment/cjk"]
+
 [dependencies]
 kosha-core = { path = "../kosha-core" }
 kosha-segment = { path = "../kosha-segment" }
