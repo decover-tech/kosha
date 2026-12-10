@@ -21,7 +21,9 @@ pub use schema::{
     FieldMappingConfig, DEFAULT_MIN_VECTOR_DIM,
 };
 pub use sources::{
-    build_file_connector, ArrowIpcConnector, CsvConnector, FileSourceKind, JsonlConnector,
-    ParquetConnector,
+    build_file_connector, list_turbopuffer_namespaces, parse_watermark_value,
+    translate_turbopuffer_schema, ArrowIpcConnector, CsvConnector, FileSourceKind, JsonlConnector,
+    ParquetConnector, TranslatedSchema, TurbopufferConfig, TurbopufferConnector,
+    TurbopufferHttpClient, TurbopufferMetadata, TurbopufferScanMode, DEFAULT_TURBOPUFFER_URL,
 };
 pub use writer::{HttpKoshaSink, HttpSinkConfig, KoshaSink, NamespaceStats};
