@@ -838,3 +838,24 @@ fn metric_helpers_handle_ties_dates_and_vectors() {
     assert!(l2_distance(&[1.0, 0.0], &[1.0, 0.0]) < 1e-9);
     assert!((l2_distance(&[0.0, 0.0], &[3.0, 4.0]) - 5.0).abs() < 1e-9);
 }
+
+#[test]
+fn report_source_uri_masks_credentials() {
+    use kosha_migrate::verify::redact_uri_credentials;
+    assert_eq!(
+        redact_uri_credentials("https://elastic:s3cret@es.example.com:9200/products"),
+        "https://***:***@es.example.com:9200/products"
+    );
+    assert_eq!(
+        redact_uri_credentials("https://token@es.example.com"),
+        "https://***@es.example.com/"
+    );
+    assert_eq!(
+        redact_uri_credentials("http://localhost:9200"),
+        "http://localhost:9200"
+    );
+    assert_eq!(
+        redact_uri_credentials("./exports/*.parquet"),
+        "./exports/*.parquet"
+    );
+}

@@ -1014,7 +1014,7 @@ impl Verifier {
         Ok(VerifyReport {
             passed,
             source_kind: source.kind().to_string(),
-            source_uri: source.uri().to_string(),
+            source_uri: redact_uri_credentials(source.uri()),
             namespace: cfg.namespace.clone(),
             elapsed_secs: start.elapsed().as_secs_f64(),
             thresholds: cfg.thresholds.clone(),
@@ -1023,6 +1023,24 @@ impl Verifier {
             level3,
             failures: all_failures,
         })
+    }
+}
+
+/// Masks the userinfo of a URL (`https://user:pass@host` becomes
+/// `https://***:***@host`) so reports can be shared without leaking source
+/// credentials. Values that are not URLs (local paths) are returned unchanged.
+pub fn redact_uri_credentials(uri: &str) -> String {
+    match url::Url::parse(uri) {
+        Ok(mut parsed) if !parsed.username().is_empty() || parsed.password().is_some() => {
+            if !parsed.username().is_empty() {
+                let _ = parsed.set_username("***");
+            }
+            if parsed.password().is_some() {
+                let _ = parsed.set_password(Some("***"));
+            }
+            parsed.to_string()
+        }
+        _ => uri.to_string(),
     }
 }
 
