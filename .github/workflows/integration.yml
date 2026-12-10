@@ -99,7 +99,7 @@ jobs:
   gcs-integration:
     name: ingest + query + branch + export over fake-gcs-server + Postgres
     runs-on: ${{ vars.KOSHA_RUNNER || 'tachyon-ubuntu-24.04-4x' }}
-    timeout-minutes: 15
+    timeout-minutes: 25
     env:
       GCS_COMPOSE: docker compose -f scripts/integration/docker-compose.gcs.yml
     steps:

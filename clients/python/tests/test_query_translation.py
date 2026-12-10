@@ -1333,3 +1333,20 @@ def test_type_ahead_validation_errors():
     refused({"query": {"match_bool_prefix": {"title": {"query": "a", "max_expansions": 0}}}})
     refused({"query": {"match_phrase_prefix": {"title": {"query": "a", "max_expansions": -1}}}})
     refused({"query": {"match_bool_prefix": {"title": {"query": "a", "analyzer": "english"}}}})
+
+
+def test_knn_distance_forwarded_as_underscore_distance():
+    client = KoshaClient("http://x", namespace="vecs")
+    resp = client._build_search_response(
+        {
+            "results": [
+                {"doc_id": "d1", "score": 0.5, "distance": 1.0, "fields": []},
+                {"doc_id": "d2", "score": 0.25, "fields": []},
+            ],
+            "total_hits": 2,
+        },
+        context={},
+    )
+    hits = resp["hits"]["hits"]
+    assert hits[0]["_distance"] == 1.0
+    assert "_distance" not in hits[1]

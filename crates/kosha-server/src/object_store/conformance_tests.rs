@@ -43,6 +43,7 @@ async fn run_conformance_suite(
     store: Arc<dyn ObjectStore>,
     prefix: &str,
     supports_generation_cas: bool,
+    supports_get_generation_match: bool,
     supports_versions: bool,
     large_payload_bytes: usize,
 ) {
@@ -162,7 +163,7 @@ async fn run_conformance_suite(
         "expected 416 RangeNotSatisfiable, got {oob:?}"
     );
 
-    if supports_generation_cas {
+    if supports_get_generation_match {
         let wrong_gen = head.generation.unwrap() + 999_999;
         let mismatch = store
             .get_bytes(
@@ -732,11 +733,58 @@ fn handle_mock_gcs_conn(mut stream: std::net::TcpStream, state: Arc<Mutex<MockGc
         let kms = params.get("kmsKeyName").cloned();
         let if_match = headers.get("if-match").map(String::as_str);
 
-        if upload_type == "media" {
+        if upload_type == "media" || upload_type == "multipart" {
+            let (obj_name, obj_body) = if upload_type == "multipart" {
+                let ct = headers
+                    .get("content-type")
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let boundary = ct
+                    .split("boundary=")
+                    .nth(1)
+                    .unwrap_or("")
+                    .trim()
+                    .trim_matches('"');
+                let delim = format!("--{boundary}\r\n");
+                let close = format!("\r\n--{boundary}--");
+                let rest = body
+                    .strip_prefix(delim.as_bytes())
+                    .expect("multipart opening boundary");
+                let sep = format!("\r\n--{boundary}\r\n");
+                let split_at = rest
+                    .windows(sep.len())
+                    .position(|w| w == sep.as_bytes())
+                    .expect("multipart part separator");
+                let meta_part = &rest[..split_at];
+                let data_part_with_close = &rest[split_at + sep.len()..];
+                let close_at = data_part_with_close
+                    .windows(close.len())
+                    .position(|w| w == close.as_bytes())
+                    .expect("multipart closing boundary");
+                let data_part = &data_part_with_close[..close_at];
+                let meta_hdr_end = meta_part
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .expect("metadata headers");
+                let meta_json: serde_json::Value =
+                    serde_json::from_slice(&meta_part[meta_hdr_end + 4..])
+                        .expect("valid multipart JSON metadata");
+                let parsed_name = meta_json["name"]
+                    .as_str()
+                    .expect("multipart metadata name")
+                    .to_string();
+                let data_hdr_end = data_part
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .expect("data headers");
+                (parsed_name, data_part[data_hdr_end + 4..].to_vec())
+            } else {
+                (name, body)
+            };
             let mut st = state.lock().unwrap();
-            match st.put_with_cond(&name, body, if_gen, if_match, kms) {
+            match st.put_with_cond(&obj_name, obj_body, if_gen, if_match, kms) {
                 Ok(obj) => {
-                    let json = obj_meta_json(&name, &obj).to_string();
+                    let json = obj_meta_json(&obj_name, &obj).to_string();
                     write_http_response(
                         &mut stream,
                         200,
@@ -1091,7 +1139,14 @@ fn in_memory_object_store_conformance() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let store: Arc<dyn ObjectStore> =
         Arc::new(InMemoryObjectStore::with_page_size("mem-bucket", 2));
-    rt.block_on(run_conformance_suite(store, "conf", true, true, 140 * 1024));
+    rt.block_on(run_conformance_suite(
+        store,
+        "conf",
+        true,
+        true,
+        true,
+        140 * 1024,
+    ));
 }
 
 #[test]
@@ -1103,6 +1158,7 @@ fn gcs_mock_server_conformance_suite_and_metrics() {
     rt.block_on(run_conformance_suite(
         Arc::clone(&store),
         "kosha/acme/docs",
+        true,
         true,
         true,
         140 * 1024,
@@ -1900,10 +1956,15 @@ fn live_fake_gcs_server_conformance_fencing_and_cold_reads() {
 
     let rt = tokio::runtime::Runtime::new().unwrap();
     // 1. Conformance suite (including >5 MiB resumable upload!).
+    // `fake-gcs-server` does not enforce `ifGenerationMatch` on GET downloads
+    // (covered by the in-process `gcs_mock_server_conformance_suite_and_metrics`),
+    // while conditional PUT (`IfAbsent` and `IfGenerationMatch`) is enforced
+    // via `uploadType=multipart`.
     rt.block_on(run_conformance_suite(
         Arc::clone(&gcs),
         &format!("{run_prefix}/conf"),
         true,
+        false,
         true,
         6 * 1024 * 1024 + 321,
     ));
@@ -1961,6 +2022,7 @@ fn live_minio_s3_conformance() {
     rt.block_on(run_conformance_suite(
         s3,
         &format!("{run_prefix}/conf"),
+        false,
         false,
         false,
         6 * 1024 * 1024 + 321,

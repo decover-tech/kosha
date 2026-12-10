@@ -334,6 +334,82 @@ impl GcsObjectStore {
         query
     }
 
+    fn build_multipart_query(opts: &PutOptions) -> String {
+        let mut query = String::from("uploadType=multipart");
+        match opts.condition {
+            PutCondition::None | PutCondition::IfMatch(_) => {}
+            PutCondition::IfAbsent => query.push_str("&ifGenerationMatch=0"),
+            PutCondition::IfGenerationMatch(gen) => {
+                query.push_str(&format!("&ifGenerationMatch={gen}"));
+            }
+        }
+        if let Some(kms_key) = opts.sse.as_ref().and_then(|s| s.kms_key_id.as_deref()) {
+            query.push_str(&format!("&kmsKeyName={}", percent_encode_rfc3986(kms_key)));
+        }
+        query
+    }
+
+    async fn put_multipart(
+        &self,
+        key: &str,
+        data: Vec<u8>,
+        opts: &PutOptions,
+    ) -> Result<PutResult, ObjectStoreError> {
+        let url = format!(
+            "{}?{}",
+            self.upload_url(),
+            Self::build_multipart_query(opts)
+        );
+        let conditional = !matches!(opts.condition, PutCondition::None);
+        let if_match = match &opts.condition {
+            PutCondition::IfMatch(etag) => Some(etag.clone()),
+            _ => None,
+        };
+        let logical_len = data.len() as u64;
+
+        // Pick a boundary that does not appear in `data` (RFC 2387 multipart/related).
+        static BOUNDARY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let boundary = loop {
+            let seq = BOUNDARY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let candidate = format!("kosha-gcs-boundary-{seq:016x}");
+            if !data
+                .windows(candidate.len())
+                .any(|w| w == candidate.as_bytes())
+            {
+                break candidate;
+            }
+        };
+        let metadata = serde_json::json!({ "name": key }).to_string();
+        let mut body = Vec::with_capacity(metadata.len() + data.len() + 256);
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{metadata}\r\n--{boundary}\r\nContent-Type: application/octet-stream\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(&data);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let content_type = format!("multipart/related; boundary={boundary}");
+        let body_len = body.len().to_string();
+
+        let resp = self
+            .send_with_retry(Op::Put, key, true, conditional, Some(logical_len), || {
+                let mut req = self
+                    .http
+                    .post(&url)
+                    .timeout(UPLOAD_CHUNK_TIMEOUT)
+                    .header("Content-Type", &content_type)
+                    .header("Content-Length", &body_len)
+                    .body(body.clone());
+                if let Some(ref etag) = if_match {
+                    req = req.header("If-Match", etag);
+                }
+                req
+            })
+            .await?;
+        parse_put_result(resp).await
+    }
+
     async fn put_media(
         &self,
         key: &str,
@@ -661,7 +737,15 @@ impl ObjectStore for GcsObjectStore {
     ) -> BoxFuture<'a, Result<PutResult, ObjectStoreError>> {
         Box::pin(async move {
             if (data.len() as u64) <= self.resumable_threshold {
-                self.put_media(key, data, &opts).await
+                if matches!(opts.condition, PutCondition::None) {
+                    self.put_media(key, data, &opts).await
+                } else {
+                    // Use GCS JSON API v1 `uploadType=multipart` for conditional
+                    // single-shot uploads so `ifGenerationMatch` is enforced on
+                    // both real GCS and `fake-gcs-server` (which ignores
+                    // preconditions on `uploadType=media`).
+                    self.put_multipart(key, data, &opts).await
+                }
             } else {
                 self.put_resumable_bytes(key, data, &opts).await
             }
