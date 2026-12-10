@@ -7,6 +7,7 @@ pub mod engine;
 pub mod query_analyzer;
 pub mod schema;
 pub mod sources;
+pub mod verify;
 pub mod writer;
 
 pub use checkpoint::{CheckpointState, CheckpointStore, PartitionCheckpoint, PartitionStatus};
@@ -33,5 +34,14 @@ pub use sources::{
     EsObjectMode, EsReadMode, FileSourceKind, JsonlConnector, LanceDbConfig, LanceDbConnector,
     ParquetConnector, StructMode, TranslatedSchema, TurbopufferConfig, TurbopufferConnector,
     TurbopufferHttpClient, TurbopufferMetadata, TurbopufferScanMode, DEFAULT_TURBOPUFFER_URL,
+};
+pub use verify::{
+    cosine_similarity, hit_score_correlation, knn_recall_at_k, l2_distance, load_queries_jsonl,
+    ndcg_at_k, parse_date_epoch_ms, tie_tolerant_rank_mismatch, top_k_overlap, DebugRecallResult,
+    DocDiff, EsVerifySource, ExpectedField, FieldDiff, FixtureVerifySource, HitEntry,
+    HttpKoshaVerifyClient, KoshaVerifyClient, LatencySummary, Level1Report, Level2Report,
+    Level3Report, NormalizedDoc, QueryKind, QueryReplayEntry, QueryResult, SchemaTypeMismatch,
+    SourceSchema, TurbopufferRecordingSource, VectorDimMismatch, Verifier, VerifyConfig,
+    VerifyQuery, VerifyReport, VerifySource, VerifyThresholds,
 };
 pub use writer::{HttpKoshaSink, HttpSinkConfig, KoshaSink, NamespaceStats};

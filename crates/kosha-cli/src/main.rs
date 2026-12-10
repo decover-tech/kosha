@@ -2460,6 +2460,7 @@ mod tests {
         .unwrap();
         match cli.command {
             Commands::Migrate(args) => {
+                assert!(args.command.is_none());
                 assert_eq!(args.from, Some(migrate::MigrateSource::Parquet));
                 assert_eq!(args.uri.as_deref(), Some("s3://bucket/prefix/"));
                 assert_eq!(args.namespace.as_deref(), Some("products"));
@@ -2565,6 +2566,62 @@ mod tests {
                 assert_eq!(args.metric.as_deref(), Some("cosine"));
                 assert_eq!(args.struct_mode, "flatten");
                 assert!(args.dry_run);
+            }
+            _ => panic!("expected migrate"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_migrate_verify_flags() {
+        let cli = Cli::try_parse_from([
+            "kosha",
+            "migrate",
+            "verify",
+            "--from",
+            "elasticsearch",
+            "--uri",
+            "http://localhost:9200",
+            "--index",
+            "products-v1",
+            "-n",
+            "products",
+            "--sample",
+            "25",
+            "--stratify-field",
+            "category",
+            "--queries",
+            "/tmp/queries.jsonl",
+            "--debug-recall",
+            "--min-recall",
+            "0.95",
+            "--max-doc-diff",
+            "2",
+            "--report-json",
+            "/tmp/verify.json",
+            "--report-md",
+            "/tmp/verify.md",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Migrate(args) => {
+                assert!(!args.is_offline());
+                match args.command {
+                    Some(migrate::MigrateSubcommand::Verify(v)) => {
+                        assert_eq!(v.from, migrate::VerifySourceKindArg::Elasticsearch);
+                        assert_eq!(v.uri, "http://localhost:9200");
+                        assert_eq!(v.index.as_deref(), Some("products-v1"));
+                        assert_eq!(v.namespace, "products");
+                        assert_eq!(v.sample, 25);
+                        assert_eq!(v.stratify_field.as_deref(), Some("category"));
+                        assert_eq!(v.queries, Some(PathBuf::from("/tmp/queries.jsonl")));
+                        assert!(v.debug_recall);
+                        assert!((v.min_recall - 0.95).abs() < 1e-9);
+                        assert_eq!(v.max_doc_diff, 2);
+                        assert_eq!(v.report_json, Some(PathBuf::from("/tmp/verify.json")));
+                        assert_eq!(v.report_md, Some(PathBuf::from("/tmp/verify.md")));
+                    }
+                    _ => panic!("expected migrate verify subcommand"),
+                }
             }
             _ => panic!("expected migrate"),
         }
