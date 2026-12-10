@@ -1,5 +1,6 @@
 //! Pluggable source connector trait and report types for `kosha migrate`.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use kosha_core::{Document, FieldType, NamespaceSchema};
@@ -100,6 +101,11 @@ pub struct InspectReport {
     pub estimated_bytes: Option<u64>,
     pub fields: Vec<FieldMappingInfo>,
     pub schema: NamespaceSchema,
+    /// Optional Kosha synonym sets (`set_name -> Solr rules`, #947) discovered
+    /// from the source (e.g. Meilisearch or Typesense) to be created before
+    /// the namespace schema is applied.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub synonym_sets: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub warnings: Vec<String>,
 }

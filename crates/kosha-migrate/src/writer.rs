@@ -31,6 +31,12 @@ pub trait KoshaSink: Send + Sync {
         schema: Option<&NamespaceSchema>,
     ) -> Result<(), MigrateError>;
 
+    /// Upsert a tenant-scoped synonym set (`PUT /v1/synonyms/{name}`, #947)
+    /// before creating a namespace schema that references `synonym:<name>`.
+    fn ensure_synonym_set(&self, _name: &str, _rules: &[String]) -> Result<(), MigrateError> {
+        Ok(())
+    }
+
     /// Write a batch of documents to `namespace`. Returns `(written_count, retry_count)`.
     fn write_batch(
         &self,
@@ -218,6 +224,13 @@ impl KoshaSink for HttpKoshaSink {
             payload["schema"] = schema_val;
         }
         self.send_with_retry(Method::POST, "/v1/namespaces", Some(&payload), true)?;
+        Ok(())
+    }
+
+    fn ensure_synonym_set(&self, name: &str, rules: &[String]) -> Result<(), MigrateError> {
+        let path = format!("/v1/synonyms/{}", encode_ns(name));
+        let payload = json!({ "rules": rules });
+        self.send_with_retry(Method::PUT, &path, Some(&payload), false)?;
         Ok(())
     }
 

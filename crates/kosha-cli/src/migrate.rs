@@ -10,10 +10,12 @@ use kosha_migrate::{
     list_lancedb_tables, list_turbopuffer_namespaces, parse_watermark_value, DeleteReconcileReport,
     ElasticsearchConnector, EsAuth, EsConnectorConfig, EsFlavor, EsObjectMode, EsReadMode,
     EsVerifySource, FieldMappingConfig, FileSourceKind, FixtureVerifySource, HttpKoshaSink,
-    HttpKoshaVerifyClient, HttpSinkConfig, LanceDbConfig, LanceDbConnector, MigrationConfig,
-    MigrationEngine, MigrationReport, SourceConnector, StructMode, TurbopufferConfig,
-    TurbopufferConnector, TurbopufferRecordingSource, TurbopufferScanMode, Verifier, VerifyConfig,
-    VerifySource, VerifyThresholds, DEFAULT_TURBOPUFFER_URL,
+    HttpKoshaVerifyClient, HttpSinkConfig, LanceDbConfig, LanceDbConnector, MeilisearchConfig,
+    MeilisearchConnector, MigrationConfig, MigrationEngine, MigrationReport, PineconeConfig,
+    PineconeConnector, QdrantConfig, QdrantConnector, SourceConnector, StructMode,
+    TurbopufferConfig, TurbopufferConnector, TurbopufferRecordingSource, TurbopufferScanMode,
+    TypesenseConfig, TypesenseConnector, Verifier, VerifyConfig, VerifySource, VerifyThresholds,
+    WeaviateConfig, WeaviateConnector, DEFAULT_TURBOPUFFER_URL,
 };
 
 use crate::config::Connection;
@@ -28,6 +30,11 @@ pub enum MigrateSource {
     Opensearch,
     Turbopuffer,
     Lancedb,
+    Qdrant,
+    Pinecone,
+    Weaviate,
+    Meilisearch,
+    Typesense,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -400,6 +407,22 @@ pub struct MigrateArgs {
     #[arg(long, default_value = ",")]
     pub csv_delimiter: String,
 
+    /// API key for remote database sources (Qdrant, Pinecone, Weaviate, Meilisearch, Typesense)
+    #[arg(long, env = "KOSHA_MIGRATE_SOURCE_API_KEY")]
+    pub source_api_key: Option<String>,
+
+    /// Source collection, class, or index name (required for Qdrant, Weaviate, Meilisearch, Typesense)
+    #[arg(long, value_name = "NAME")]
+    pub source_collection: Option<String>,
+
+    /// Weaviate multi-tenancy tenant name
+    #[arg(long, value_name = "TENANT")]
+    pub source_tenant: Option<String>,
+
+    /// Target Kosha synonym set name for Meilisearch/Typesense synonyms (default: <collection>-synonyms)
+    #[arg(long, value_name = "NAME")]
+    pub synonym_set: Option<String>,
+
     /// Parallel worker threads (also controls ES/OS slice count)
     #[arg(long, default_value_t = 4)]
     pub workers: usize,
@@ -472,9 +495,9 @@ pub struct MigrateArgs {
     #[arg(long, default_value_t = 1)]
     pub partitions: usize,
 
-    /// Page size for paginated source scans (Turbopuffer)
-    #[arg(long, default_value_t = 1000)]
-    pub page_size: usize,
+    /// Page/scroll batch size for HTTP source connectors (defaults: 1000 for Turbopuffer, 250 for Qdrant/Pinecone/Weaviate/Meilisearch)
+    #[arg(long)]
+    pub page_size: Option<usize>,
 
     /// Turbopuffer scan mode: auto, export, or query
     #[arg(long, default_value = "auto")]
@@ -549,7 +572,6 @@ fn parse_delimiter(raw: &str) -> Result<u8, Box<dyn std::error::Error>> {
     }
 }
 
-<<<<<<< HEAD
 fn build_es_auth(args: &MigrateArgs) -> Result<EsAuth, Box<dyn std::error::Error>> {
     if args.aws_sigv4 {
         let region = args
@@ -636,6 +658,109 @@ fn build_migration_config(
     cfg
 }
 
+fn require_source_collection(
+    args: &MigrateArgs,
+    engine: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    args.source_collection
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| format!("--source-collection is required for --from {engine}").into())
+}
+
+fn build_connector(
+    from: MigrateSource,
+    uri: &str,
+    args: &MigrateArgs,
+    mapping: FieldMappingConfig,
+) -> Result<Box<dyn SourceConnector>, Box<dyn std::error::Error>> {
+    let timeout = Duration::from_secs(args.timeout.max(1));
+    let page_size = args.page_size.unwrap_or(250).max(1);
+
+    match from {
+        MigrateSource::Parquet => Ok(build_file_connector(
+            FileSourceKind::Parquet,
+            uri,
+            mapping,
+            None,
+        )?),
+        MigrateSource::Arrow => Ok(build_file_connector(
+            FileSourceKind::Arrow,
+            uri,
+            mapping,
+            None,
+        )?),
+        MigrateSource::Jsonl => Ok(build_file_connector(
+            FileSourceKind::Jsonl,
+            uri,
+            mapping,
+            None,
+        )?),
+        MigrateSource::Csv => {
+            let delimiter = parse_delimiter(&args.csv_delimiter)?;
+            Ok(build_file_connector(
+                FileSourceKind::Csv,
+                uri,
+                mapping,
+                Some(delimiter),
+            )?)
+        }
+        MigrateSource::Qdrant => {
+            let collection = require_source_collection(args, "qdrant")?;
+            let mut cfg = QdrantConfig::new(uri, collection, mapping);
+            cfg.api_key = args.source_api_key.clone();
+            cfg.page_size = page_size;
+            cfg.timeout = timeout;
+            Ok(Box::new(QdrantConnector::new(cfg)?))
+        }
+        MigrateSource::Pinecone => {
+            let mut cfg = PineconeConfig::new(uri, mapping);
+            cfg.api_key = args.source_api_key.clone();
+            cfg.namespaces = args
+                .source_namespaces
+                .iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            cfg.list_page_size = page_size;
+            cfg.fetch_batch_size = page_size.min(100);
+            cfg.timeout = timeout;
+            Ok(Box::new(PineconeConnector::new(cfg)?))
+        }
+        MigrateSource::Weaviate => {
+            let class_name = require_source_collection(args, "weaviate")?;
+            let mut cfg = WeaviateConfig::new(uri, class_name, mapping);
+            cfg.api_key = args.source_api_key.clone();
+            cfg.tenant = args.source_tenant.clone();
+            cfg.page_size = page_size;
+            cfg.timeout = timeout;
+            Ok(Box::new(WeaviateConnector::new(cfg)?))
+        }
+        MigrateSource::Meilisearch => {
+            let index_uid = require_source_collection(args, "meilisearch")?;
+            let mut cfg = MeilisearchConfig::new(uri, index_uid, mapping);
+            cfg.api_key = args.source_api_key.clone();
+            cfg.page_size = page_size;
+            cfg.synonym_set_name = args.synonym_set.clone();
+            cfg.timeout = timeout;
+            Ok(Box::new(MeilisearchConnector::new(cfg)?))
+        }
+        MigrateSource::Typesense => {
+            let collection = require_source_collection(args, "typesense")?;
+            let mut cfg = TypesenseConfig::new(uri, collection, mapping);
+            cfg.api_key = args.source_api_key.clone();
+            cfg.synonym_set_name = args.synonym_set.clone();
+            cfg.timeout = timeout;
+            Ok(Box::new(TypesenseConnector::new(cfg)?))
+        }
+        MigrateSource::Elasticsearch
+        | MigrateSource::Opensearch
+        | MigrateSource::Turbopuffer
+        | MigrateSource::Lancedb => unreachable!(),
+    }
+}
 pub fn run_migrate(
     args: &MigrateArgs,
     conn: Option<&Connection>,
@@ -723,20 +848,8 @@ pub fn run_migrate(
             };
             (rep, rec)
         }
-        file_src => {
-            let kind = match file_src {
-                MigrateSource::Parquet => FileSourceKind::Parquet,
-                MigrateSource::Arrow => FileSourceKind::Arrow,
-                MigrateSource::Jsonl => FileSourceKind::Jsonl,
-                MigrateSource::Csv => FileSourceKind::Csv,
-                MigrateSource::Elasticsearch
-                | MigrateSource::Opensearch
-                | MigrateSource::Turbopuffer
-                | MigrateSource::Lancedb => unreachable!(),
-            };
-            let delimiter = parse_delimiter(&args.csv_delimiter)?;
-            let connector: Box<dyn SourceConnector> =
-                build_file_connector(kind, uri, mapping, Some(delimiter))?;
+        other_src => {
+            let connector = build_connector(other_src, uri, args, mapping)?;
             let rep = MigrationEngine::run(
                 connector.as_ref(),
                 sink.as_ref().map(|s| s as &dyn kosha_migrate::KoshaSink),
@@ -833,7 +946,7 @@ fn run_turbopuffer_migrate(
         let mut tpuf_cfg = TurbopufferConfig::new(&base_url, src_ns);
         tpuf_cfg.api_key = args.tpuf_api_key.clone();
         tpuf_cfg.partitions = args.partitions.max(1);
-        tpuf_cfg.page_size = args.page_size.max(1);
+        tpuf_cfg.page_size = args.page_size.unwrap_or(1000).max(1);
         tpuf_cfg.since_field = args.since_field.clone();
         tpuf_cfg.since_value = since_val.clone();
         tpuf_cfg.scan_mode = scan_mode;
@@ -969,6 +1082,12 @@ fn print_human_report(report: &MigrationReport, reconcile: Option<&DeleteReconci
                         "  {:<24} {:<24} {:<22} {:<12}",
                         f.source_name, f.target_name, f.source_type, ktype
                     );
+                }
+            }
+            if !ins.synonym_sets.is_empty() {
+                println!("\nSynonym sets:");
+                for (name, rules) in &ins.synonym_sets {
+                    println!("  {name} ({} rules)", rules.len());
                 }
             }
         }

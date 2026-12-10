@@ -32,8 +32,11 @@ pub use sources::{
     sign_aws_sigv4, translate_turbopuffer_schema, ArrowIpcConnector, CsvConnector,
     DeleteReconcileReport, ElasticsearchConnector, EsAuth, EsConnectorConfig, EsFlavor,
     EsObjectMode, EsReadMode, FileSourceKind, JsonlConnector, LanceDbConfig, LanceDbConnector,
-    ParquetConnector, StructMode, TranslatedSchema, TurbopufferConfig, TurbopufferConnector,
-    TurbopufferHttpClient, TurbopufferMetadata, TurbopufferScanMode, DEFAULT_TURBOPUFFER_URL,
+    MeilisearchConfig, MeilisearchConnector, ParquetConnector, PineconeConfig, PineconeConnector,
+    QdrantConfig, QdrantConnector, StructMode, TranslatedSchema, TurbopufferConfig,
+    TurbopufferConnector, TurbopufferHttpClient, TurbopufferMetadata, TurbopufferScanMode,
+    TypesenseConfig, TypesenseConnector, WeaviateConfig, WeaviateConnector,
+    DEFAULT_TURBOPUFFER_URL,
 };
 pub use verify::{
     cosine_similarity, hit_score_correlation, knn_recall_at_k, l2_distance, load_queries_jsonl,
