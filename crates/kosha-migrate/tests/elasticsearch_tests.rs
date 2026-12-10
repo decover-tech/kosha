@@ -430,6 +430,7 @@ fn handle_http_conn(stream: &mut std::net::TcpStream, st: &MockEsState) {
             st.next_cursor_id.fetch_add(1, Ordering::SeqCst)
         );
         let remaining = sliced.into_iter().skip(size).collect::<Vec<_>>();
+        let partial = u64::from(st.partial_shards.load(Ordering::SeqCst));
         st.scroll_cursors
             .lock()
             .unwrap()
@@ -437,7 +438,11 @@ fn handle_http_conn(stream: &mut std::net::TcpStream, st: &MockEsState) {
         send_json(
             stream,
             200,
-            &json!({ "_scroll_id": sid, "hits": { "hits": page } }),
+            &json!({
+                "_scroll_id": sid,
+                "_shards": { "total": 2, "successful": 2 - partial, "failed": partial },
+                "hits": { "hits": page }
+            }),
         );
         return;
     }
@@ -1087,6 +1092,31 @@ fn partial_shard_results_abort_reconcile_without_deleting() {
     assert!(err.contains("shard(s) failed"), "{err}");
     assert_eq!(sink.doc_count("products"), 4);
     assert!(MigrationEngine::run(&conn, Some(&sink), &mcfg).is_err());
+}
+
+#[test]
+fn partial_scroll_page_errors_and_clears_its_cursor() {
+    let (mappings, settings) = sample_mappings_and_settings();
+    let server = MockEsServer::start(
+        "products",
+        mappings,
+        settings,
+        sample_docs(),
+        MockPitMode::Disabled,
+        None,
+    );
+    server.state.partial_shards.store(true, Ordering::SeqCst);
+    let mut cfg = EsConnectorConfig::new(&server.url, "products", EsFlavor::Elasticsearch);
+    cfg.read_mode = EsReadMode::Scroll;
+    let conn = ElasticsearchConnector::new(cfg).unwrap();
+    let sink = MemorySink::new();
+    let err = conn
+        .reconcile_deletes(&sink, "products", 100)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("shard(s) failed"), "{err}");
+    assert_eq!(server.state.scroll_starts.load(Ordering::SeqCst), 1);
+    assert_eq!(server.state.scroll_clears.load(Ordering::SeqCst), 1);
 }
 
 // ---------------------------------------------------------------------------
