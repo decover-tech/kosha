@@ -177,8 +177,9 @@ const (
 
 // Defines values for V1WriteItemResultStatus.
 const (
-	V1WriteItemResultStatusApplied V1WriteItemResultStatus = "applied"
-	V1WriteItemResultStatusSkipped V1WriteItemResultStatus = "skipped"
+	V1WriteItemResultStatusApplied   V1WriteItemResultStatus = "applied"
+	V1WriteItemResultStatusSkipped   V1WriteItemResultStatus = "skipped"
+	V1WriteItemResultStatusUnchanged V1WriteItemResultStatus = "unchanged"
 )
 
 // KoshaServiceBranchNamespaceBody defines model for KoshaServiceBranchNamespaceBody.
@@ -246,11 +247,28 @@ type KoshaServiceDebugRecallBody struct {
 
 // KoshaServiceDeleteByQueryBody defines model for KoshaServiceDeleteByQueryBody.
 type KoshaServiceDeleteByQueryBody struct {
+	// Condition A conditional write (#729) or version-checked delete (#948):
+	// `{"field", "op", "ref": "new"}` compares the stored document's (or active
+	// versioned tombstone's) `field` with the incoming one's (`stored op new`), or
+	// `{"not_exists": true}` requires that no live document has the id (writes only).
+	Condition *V1WriteCondition `json:"condition,omitempty"`
+
 	// Filter Kosha-native filter (term/terms/range/bool/exists/geo_distance/ids/contains_tokens/...).
 	Filter *map[string]interface{} `json:"filter,omitempty"`
 
+	// Ids Document IDs to delete directly (#948). Mutually exclusive with `filter`/`query` and `items`.
+	// Combine with `condition` and `versions` for version-checked deletes.
+	Ids *[]string `json:"ids,omitempty"`
+
+	// Items Row items carrying `id` and `version`, used with `condition` (#948).
+	// Mutually exclusive with `filter`/`query`, `ids`, and `versions`.
+	Items *[]V1DeleteItem `json:"items,omitempty"`
+
 	// Query OpenSearch-style alias of `filter`.
 	Query *map[string]interface{} `json:"query,omitempty"`
+
+	// Versions Map of document ID -> version value (string or number) used with `ids` and `condition` (#948).
+	Versions *map[string]interface{} `json:"versions,omitempty"`
 }
 
 // KoshaServiceExistsBody defines model for KoshaServiceExistsBody.
@@ -272,9 +290,10 @@ type KoshaServiceIndexDocumentsBody struct {
 	// field out of its document. Equivalent to the same rows in `documents`.
 	Columns *map[string]interface{} `json:"columns,omitempty"`
 
-	// Condition A conditional write (#729): `{"field", "op", "ref": "new"}` compares the
-	// stored document's `field` with the incoming one's (`stored op new`), or
-	// `{"not_exists": true}` requires that no live document has the id.
+	// Condition A conditional write (#729) or version-checked delete (#948):
+	// `{"field", "op", "ref": "new"}` compares the stored document's (or active
+	// versioned tombstone's) `field` with the incoming one's (`stored op new`), or
+	// `{"not_exists": true}` requires that no live document has the id (writes only).
 	Condition *V1WriteCondition `json:"condition,omitempty"`
 
 	// DisableBackpressure Skip the unindexed-backlog 429 (#819): for bulk loaders that accept
@@ -315,6 +334,14 @@ type KoshaServicePutShardsBody struct {
 	Shards int64 `json:"shards"`
 }
 
+// KoshaServicePutSynonymSetBody defines model for KoshaServicePutSynonymSetBody.
+type KoshaServicePutSynonymSetBody struct {
+	// Rules Solr-format synonym rules: equivalent groups (`"a, b, c"`) or explicit
+	// one-way mappings (`"a, b => c"`), supporting multi-word phrases (up to 6
+	// tokens per phrase, up to 5,000 rules per set).
+	Rules []string `json:"rules"`
+}
+
 // KoshaServiceReadDocumentBody defines model for KoshaServiceReadDocumentBody.
 type KoshaServiceReadDocumentBody struct {
 	// Bytes 0-based, end-exclusive bytes of the UTF-8 value, widened to whole
@@ -346,9 +373,10 @@ type KoshaServiceReadDocumentBody struct {
 
 // KoshaServiceReplaceDocumentsBody defines model for KoshaServiceReplaceDocumentsBody.
 type KoshaServiceReplaceDocumentsBody struct {
-	// Condition A conditional write (#729): `{"field", "op", "ref": "new"}` compares the
-	// stored document's `field` with the incoming one's (`stored op new`), or
-	// `{"not_exists": true}` requires that no live document has the id.
+	// Condition A conditional write (#729) or version-checked delete (#948):
+	// `{"field", "op", "ref": "new"}` compares the stored document's (or active
+	// versioned tombstone's) `field` with the incoming one's (`stored op new`), or
+	// `{"not_exists": true}` requires that no live document has the id (writes only).
 	Condition *V1WriteCondition `json:"condition,omitempty"`
 
 	// DisableBackpressure eventual consistency. Body-size and storage limits still apply.
@@ -639,12 +667,24 @@ type V1DeleteBranchResponse struct {
 type V1DeleteByQueryResponse struct {
 	Deleted   *int64  `json:"deleted,omitempty"`
 	Namespace *string `json:"namespace,omitempty"`
+
+	// Results Present on version-checked deletes only (#948): per-item outcome in request order.
+	Results *[]V1WriteItemResult `json:"results,omitempty"`
 }
 
 // V1DeleteExportResponse defines model for v1DeleteExportResponse.
 type V1DeleteExportResponse struct {
 	// Body The JSON response body.
 	Body *map[string]interface{} `json:"body,omitempty"`
+}
+
+// V1DeleteItem One item of a version-checked delete (#948): document id and version value.
+type V1DeleteItem struct {
+	Id string `json:"id"`
+
+	// Version Version value (string or number) compared against the stored document or
+	// versioned tombstone under `condition`.
+	Version interface{} `json:"version"`
 }
 
 // V1DeleteNamespaceResponse defines model for v1DeleteNamespaceResponse.
@@ -660,6 +700,12 @@ type V1DeleteNamespaceResponse struct {
 	// (local segment files or S3 objects) could not be removed. They are
 	// unreferenced and never reused by a re-created namespace.
 	StorageReclaimed *bool `json:"storage_reclaimed,omitempty"`
+}
+
+// V1DeleteSynonymSetResponse defines model for v1DeleteSynonymSetResponse.
+type V1DeleteSynonymSetResponse struct {
+	Deleted *bool   `json:"deleted,omitempty"`
+	Name    *string `json:"name,omitempty"`
 }
 
 // V1DeletionRecord One hard delete of a namespace or a tenant, as the control store keeps it
@@ -813,7 +859,8 @@ type V1FieldSchema struct {
 	// "path_hierarchy", "cjk", or a language analyzer.
 	// Filters: "lowercase", "asciifolding", "stop", "stem", "stop_<lang>",
 	// "stem_<lang>", "max_token_length:N", "edge_ngram[:MIN:MAX[:preserve_original]]"
-	// (index-time only, #945). Empty = "standard".
+	// (index-time only, #945), "synonym:<set>" (query-time only, #947).
+	// Empty = "standard".
 	Analyzer *[]string `json:"analyzer,omitempty"`
 
 	// Embedding Vector fields only (issue #209): the embedding model the server uses to
@@ -827,6 +874,13 @@ type V1FieldSchema struct {
 	// value is stored and returned but cannot be searched, filtered or
 	// sorted on. Omitted = true.
 	Indexed *bool `json:"indexed,omitempty"`
+
+	// SearchAnalyzer Optional query-time analyzer override (issue #947). Applies immediately
+	// without reindexing existing segments (commonly used with `"synonym:<set>"`).
+	SearchAnalyzer *[]string `json:"search_analyzer,omitempty"`
+
+	// SearchStopwords Stopword list for `search_analyzer`'s "stop" filter.
+	SearchStopwords *[]string `json:"search_stopwords,omitempty"`
 
 	// Stopwords Stopword list for this field's "stop" filter (built-in English list if
 	// empty).
@@ -941,6 +995,15 @@ type V1GetStatsResponse struct {
 	Version            *int64 `json:"version,omitempty"`
 }
 
+// V1GetSynonymSetResponse defines model for v1GetSynonymSetResponse.
+type V1GetSynonymSetResponse struct {
+	Name        *string   `json:"name,omitempty"`
+	Revision    *string   `json:"revision,omitempty"`
+	RuleCount   *int64    `json:"rule_count,omitempty"`
+	Rules       *[]string `json:"rules,omitempty"`
+	UpdatedAtMs *int64    `json:"updated_at_ms,omitempty"`
+}
+
 // V1GetUsageResponse defines model for v1GetUsageResponse.
 type V1GetUsageResponse struct {
 	From *int64 `json:"from,omitempty"`
@@ -1051,6 +1114,15 @@ type V1ListExportsResponse struct {
 // V1ListNamespacesResponse defines model for v1ListNamespacesResponse.
 type V1ListNamespacesResponse struct {
 	Namespaces *[]V1ListedNamespace `json:"namespaces,omitempty"`
+}
+
+// V1ListSynonymSetsResponse defines model for v1ListSynonymSetsResponse.
+type V1ListSynonymSetsResponse struct {
+	HasMore *bool `json:"has_more,omitempty"`
+
+	// NextAfter Cursor for the next page, omitted when `has_more` is false.
+	NextAfter *string                `json:"next_after,omitempty"`
+	Synonyms  *[]V1SynonymSetSummary `json:"synonyms,omitempty"`
 }
 
 // V1ListTenantApiKeysResponse defines model for v1ListTenantApiKeysResponse.
@@ -1185,6 +1257,13 @@ type V1NamespaceSchema struct {
 	// higher).
 	DefaultOperator *V1NamespaceSchemaDefaultOperator `json:"default_operator,omitempty"`
 
+	// DefaultSearchAnalyzer Query-time default analyzer override for Text fields not declaring a
+	// custom analyzer (issue #947). Applies immediately without reindexing.
+	DefaultSearchAnalyzer *[]string `json:"default_search_analyzer,omitempty"`
+
+	// DefaultSearchStopwords Stopword list for `default_search_analyzer`'s "stop" filter.
+	DefaultSearchStopwords *[]string `json:"default_search_stopwords,omitempty"`
+
 	// DefaultStopwords Stopword list for `default_analyzer`'s "stop" filter (built-in English
 	// list if empty).
 	DefaultStopwords *[]string                 `json:"default_stopwords,omitempty"`
@@ -1229,6 +1308,14 @@ type V1PutShardsResponse struct {
 	Changed   *bool   `json:"changed,omitempty"`
 	Namespace *string `json:"namespace,omitempty"`
 	Shards    *int64  `json:"shards,omitempty"`
+}
+
+// V1PutSynonymSetResponse defines model for v1PutSynonymSetResponse.
+type V1PutSynonymSetResponse struct {
+	Name        *string `json:"name,omitempty"`
+	Revision    *string `json:"revision,omitempty"`
+	RuleCount   *int64  `json:"rule_count,omitempty"`
+	UpdatedAtMs *int64  `json:"updated_at_ms,omitempty"`
 }
 
 // V1Rank defines model for v1Rank.
@@ -1562,6 +1649,14 @@ type V1SparseKnnQuery struct {
 	Values *[]float32 `json:"values,omitempty"`
 }
 
+// V1SynonymSetSummary defines model for v1SynonymSetSummary.
+type V1SynonymSetSummary struct {
+	Name        *string `json:"name,omitempty"`
+	Revision    *string `json:"revision,omitempty"`
+	RuleCount   *int64  `json:"rule_count,omitempty"`
+	UpdatedAtMs *int64  `json:"updated_at_ms,omitempty"`
+}
+
 // V1UpdateDocumentsResponse defines model for v1UpdateDocumentsResponse.
 type V1UpdateDocumentsResponse struct {
 	Created   *int64  `json:"created,omitempty"`
@@ -1635,22 +1730,23 @@ type V1WildcardQuery struct {
 	Pattern         string `json:"pattern"`
 }
 
-// V1WriteCondition A conditional write (#729): `{"field", "op", "ref": "new"}` compares the
-// stored document's `field` with the incoming one's (`stored op new`), or
-// `{"not_exists": true}` requires that no live document has the id.
+// V1WriteCondition A conditional write (#729) or version-checked delete (#948):
+// `{"field", "op", "ref": "new"}` compares the stored document's (or active
+// versioned tombstone's) `field` with the incoming one's (`stored op new`), or
+// `{"not_exists": true}` requires that no live document has the id (writes only).
 type V1WriteCondition struct {
 	Field     *string             `json:"field,omitempty"`
 	NotExists *bool               `json:"not_exists,omitempty"`
 	Op        *V1WriteConditionOp `json:"op,omitempty"`
 
-	// Ref `"new"`: the incoming document's value of `field`.
+	// Ref `"new"`: the incoming document's or delete's value of `field`.
 	Ref *string `json:"ref,omitempty"`
 }
 
 // V1WriteConditionOp defines model for V1WriteCondition.Op.
 type V1WriteConditionOp string
 
-// V1WriteItemResult One document of a conditional write.
+// V1WriteItemResult One document of a conditional write (#729) or version-checked delete (#948).
 type V1WriteItemResult struct {
 	Id     *string                  `json:"id,omitempty"`
 	Status *V1WriteItemResultStatus `json:"status,omitempty"`
@@ -1693,6 +1789,19 @@ type KoshaServiceCreateExportJSONBody = map[string]interface{}
 type KoshaServiceDownloadExportParams struct {
 	// Part The part to download (default 0).
 	Part *int64 `form:"part,omitempty" json:"part,omitempty"`
+}
+
+// KoshaServiceListSynonymSetsParams defines parameters for KoshaServiceListSynonymSets.
+type KoshaServiceListSynonymSetsParams struct {
+	// Limit Page size (default 100, max 1000).
+	Limit *int64 `form:"limit,omitempty" json:"limit,omitempty"`
+
+	// After Cursor: list sets lexicographically after this set name (`next_after` of
+	// the previous page).
+	After *string `form:"after,omitempty" json:"after,omitempty"`
+
+	// Prefix Optional set-name prefix filter.
+	Prefix *string `form:"prefix,omitempty" json:"prefix,omitempty"`
 }
 
 // KoshaServiceGetUsageParams defines parameters for KoshaServiceGetUsage.
@@ -1775,3 +1884,6 @@ type KoshaServicePutShardsJSONRequestBody = KoshaServicePutShardsBody
 
 // KoshaServiceUpdateDocumentsJSONRequestBody defines body for KoshaServiceUpdateDocuments for application/json ContentType.
 type KoshaServiceUpdateDocumentsJSONRequestBody = KoshaServiceUpdateDocumentsBody
+
+// KoshaServicePutSynonymSetJSONRequestBody defines body for KoshaServicePutSynonymSet for application/json ContentType.
+type KoshaServicePutSynonymSetJSONRequestBody = KoshaServicePutSynonymSetBody

@@ -172,6 +172,8 @@ mod usage_reconcile;
 mod usage_reconcile_tests;
 #[cfg(test)]
 mod usage_tests;
+#[cfg(test)]
+mod versioned_delete_tests;
 mod wal_indexer;
 mod warm;
 mod warm_run;
@@ -2325,6 +2327,10 @@ struct StateOptions {
     /// Boot durability check instead of `KOSHA_BOOT_DURABILITY_SWEEP`.
     #[cfg(feature = "s3")]
     durability_sweep: Option<upload_journal::SweepMode>,
+    /// Versioned tombstone retention grace instead of
+    /// `KOSHA_VERSIONED_TOMBSTONE_GRACE` (tests, #948).
+    #[cfg(test)]
+    versioned_tombstone_grace: Option<Duration>,
 }
 
 fn fatal(message: &str) -> ! {
@@ -2718,6 +2724,11 @@ impl AppState {
             .with_min_docs_per_flush_writer(min_docs_per_flush_writer)
             .with_buffered_upserts(buffered_upserts)
             .with_compaction_policy(kosha_write::CompactionPolicy::from_env());
+        #[cfg(test)]
+        let indexer = match options.versioned_tombstone_grace {
+            Some(grace) => indexer.with_versioned_tombstone_grace(grace),
+            None => indexer,
+        };
         let indexer = if role == role::Role::Indexer {
             indexer.with_max_concurrent_segment_builds(cores)
         } else {
@@ -13387,7 +13398,13 @@ pub(crate) fn index_documents(
         .as_ref()
         .map(|m| m.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
     let results = match condition {
-        Some(ref condition) => Some(apply_condition(state, &ns, condition, &mut documents)?),
+        Some(ref condition) => Some(apply_condition(
+            state,
+            &ns,
+            condition,
+            false,
+            &mut documents,
+        )?),
         None => None,
     };
     if documents.is_empty() && results.is_some() {
@@ -14420,17 +14437,26 @@ fn conditional_write_mutex(namespace: &NamespaceId) -> Arc<Mutex<()>> {
 
 /// Evaluate `condition` against one target (unsharded namespace or one shard)
 /// under that target's [`conditional_write_mutex`].
-fn apply_condition_in(
+///
+/// Checks both live documents and active versioned delete tombstones (#948).
+/// Preserves the Phase V.1 fast path (columnar version-field lookup only) for
+/// normal writes, fetching full stored fields on demand only for `op: "lt"`
+/// candidates whose stored version equals the incoming version so identical
+/// retries can be reported as `"unchanged"`.
+pub(crate) fn apply_condition_in(
     state: &AppState,
     target: &NamespaceId,
     is_shard: bool,
     condition: &kosha_core::WriteCondition,
+    replace: bool,
     documents: &mut Vec<kosha_core::Document>,
 ) -> Result<Vec<kosha_core::WriteItemResult>, String> {
     let mut latest: HashMap<kosha_core::DocumentId, Vec<kosha_core::Field>> = HashMap::new();
+    let mut full_latest: HashMap<kosha_core::DocumentId, Vec<kosha_core::Field>> = HashMap::new();
+    let ids: Vec<kosha_core::DocumentId> = documents.iter().map(|d| d.id.clone()).collect();
+    let mut tombstones = state.indexer.versioned_tombstones_for(target, &ids);
     let skip_lookup = is_shard && state.indexer.manifest_version(target).is_none();
     if !skip_lookup {
-        let ids: Vec<kosha_core::DocumentId> = documents.iter().map(|d| d.id.clone()).collect();
         let existing = existing_ids_in(state, target, &ids)?;
         if !existing.is_empty() {
             if condition.not_exists {
@@ -14453,19 +14479,97 @@ fn apply_condition_in(
                         )
                     })?;
                 latest.extend(found);
+
+                // For `op: "lt"`, an identical retry at the exact same version
+                // reports `"unchanged"` (#948). Fetch full stored fields ONLY
+                // for existing ids where stored_version == incoming_version (or
+                // repeated ids in the same partial-replace batch) so normal
+                // writes keep the O(log N) columnar fast path.
+                if condition.op == Some(kosha_core::ConditionOp::Lt) {
+                    if let Some(field_name) = condition.field.as_deref() {
+                        let mut id_counts: HashMap<&kosha_core::DocumentId, usize> = HashMap::new();
+                        if replace {
+                            for doc in documents.iter() {
+                                *id_counts.entry(&doc.id).or_insert(0) += 1;
+                            }
+                        }
+                        let mut need_full: Vec<kosha_core::DocumentId> = Vec::new();
+                        let mut queued: std::collections::HashSet<&kosha_core::DocumentId> =
+                            std::collections::HashSet::new();
+                        for doc in documents.iter() {
+                            let Some(stored_fields) = latest.get(&doc.id) else {
+                                continue;
+                            };
+                            let duplicate_replace =
+                                replace && id_counts.get(&doc.id).copied().unwrap_or(0) > 1;
+                            let equal_version = stored_fields
+                                .iter()
+                                .rev()
+                                .find(|f| f.name == field_name)
+                                .zip(doc.fields.iter().rev().find(|f| f.name == field_name))
+                                .is_some_and(|(s, inc)| {
+                                    kosha_core::compare_condition_values(&s.value, &inc.value)
+                                        == Some(std::cmp::Ordering::Equal)
+                                });
+                            if (equal_version || duplicate_replace) && queued.insert(&doc.id) {
+                                need_full.push(doc.id.clone());
+                            }
+                        }
+                        if !need_full.is_empty() {
+                            let full = state
+                                .indexer
+                                .latest_fields_for(target, &need_full, None)
+                                .map_err(|e| {
+                                    write_error(
+                                        state,
+                                        target,
+                                        "condition lookup",
+                                        &e,
+                                        WriteMode::PLAIN,
+                                        WriteStage::Lookup,
+                                    )
+                                })?;
+                            for (id, fields) in full {
+                                latest.insert(id.clone(), fields.clone());
+                                full_latest.insert(id, fields);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
     let mut results = Vec::with_capacity(documents.len());
     let mut kept = Vec::with_capacity(documents.len());
     for doc in documents.drain(..) {
-        let applies = condition.holds(latest.get(&doc.id).map(Vec::as_slice), &doc.fields);
+        let stored = full_latest
+            .get(&doc.id)
+            .or_else(|| latest.get(&doc.id))
+            .map(Vec::as_slice);
+        let tombstone = if stored.is_some() {
+            None
+        } else {
+            tombstones.get(&doc.id)
+        };
+        let decision = condition.eval_upsert(stored, tombstone, &doc.fields, replace);
         results.push(kosha_core::WriteItemResult {
             id: doc.id.0.clone(),
-            status: if applies { "applied" } else { "skipped" }.into(),
+            status: decision.as_str().into(),
         });
-        if applies {
-            latest.insert(doc.id.clone(), doc.fields.clone());
+        if decision == kosha_core::WriteDecision::Applied {
+            tombstones.remove(&doc.id);
+            let next_fields = if replace {
+                match full_latest.get(&doc.id) {
+                    Some(prev) => {
+                        kosha_core::merge_document_fields(prev.clone(), doc.fields.clone())
+                    }
+                    None => doc.fields.clone(),
+                }
+            } else {
+                doc.fields.clone()
+            };
+            latest.insert(doc.id.clone(), next_fields.clone());
+            full_latest.insert(doc.id.clone(), next_fields);
             kept.push(doc);
         }
     }
@@ -14531,7 +14635,8 @@ fn write_conditional_sharded(
         }
         let lock = conditional_write_mutex(&shard_ns);
         let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let item_results = apply_condition_in(state, &shard_ns, true, condition, &mut shard_docs)?;
+        let item_results =
+            apply_condition_in(state, &shard_ns, true, condition, replace, &mut shard_docs)?;
         let count = if shard_docs.is_empty() {
             0
         } else {
@@ -14581,12 +14686,13 @@ fn apply_condition(
     state: &AppState,
     namespace: &NamespaceId,
     condition: &kosha_core::WriteCondition,
+    replace: bool,
     documents: &mut Vec<kosha_core::Document>,
 ) -> Result<Vec<kosha_core::WriteItemResult>, String> {
     condition
         .validate()
         .map_err(|e| api_error(ErrorCode::InvalidArgument, &e))?;
-    apply_condition_in(state, namespace, false, condition, documents)
+    apply_condition_in(state, namespace, false, condition, replace, documents)
 }
 
 fn existing_ids_in(
@@ -14697,7 +14803,7 @@ fn handle_replace(body: &[u8], state: &AppState) -> String {
         .map(|m| m.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
     let results = match request.condition {
         Some(ref condition) => {
-            match apply_condition(state, &namespace, condition, &mut documents) {
+            match apply_condition(state, &namespace, condition, true, &mut documents) {
                 Ok(results) => Some(results),
                 Err(response) => return response,
             }
@@ -15067,7 +15173,157 @@ fn run_idle_flush_tick(
     flushed
 }
 
-// ─── POST /delete (delete by query) ──────────────────────────────────────────
+// ─── POST /delete (delete by query, IDs, or version-checked IDs) ────────────
+
+enum DeleteTarget {
+    Filter(kosha_core::FilterClause),
+    Ids(Vec<kosha_core::DocumentId>),
+    Versioned {
+        condition: kosha_core::WriteCondition,
+        items: Vec<kosha_core::VersionedDeleteItem>,
+    },
+}
+
+fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+fn parse_delete_version(val: &serde_json::Value, context: &str) -> Result<String, String> {
+    match val {
+        serde_json::Value::String(s) => {
+            if s.is_empty() {
+                Err(format!("{context}: version must not be empty"))
+            } else {
+                Ok(s.clone())
+            }
+        }
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Ok(i.to_string())
+            } else if let Some(u) = n.as_u64() {
+                Ok(u.to_string())
+            } else if let Some(f) = n.as_f64().filter(|f| f.is_finite()) {
+                Ok(f.to_string())
+            } else {
+                Err(format!(
+                    "{context}: version must be a finite number or string"
+                ))
+            }
+        }
+        _ => Err(format!("{context}: version must be a string or number")),
+    }
+}
+
+fn parse_delete_target(body_val: &serde_json::Value) -> Result<DeleteTarget, String> {
+    let filter_val = body_val.get("filter").or_else(|| body_val.get("query"));
+    let ids_val = body_val.get("ids");
+    let items_val = body_val.get("items");
+    let condition_val = body_val.get("condition");
+    let versions_val = body_val.get("versions");
+
+    if let Some(v) = filter_val {
+        if ids_val.is_some()
+            || items_val.is_some()
+            || condition_val.is_some()
+            || versions_val.is_some()
+        {
+            return Err(
+                "cannot combine 'filter'/'query' with 'ids', 'items', 'condition', or 'versions'"
+                    .into(),
+            );
+        }
+        let filter: kosha_core::FilterClause =
+            serde_json::from_value(v.clone()).map_err(|e| format!("invalid filter: {e}"))?;
+        return Ok(DeleteTarget::Filter(filter));
+    }
+
+    if ids_val.is_some() && items_val.is_some() {
+        return Err("cannot specify both 'ids' and 'items'".into());
+    }
+
+    if let Some(items_raw) = items_val {
+        if versions_val.is_some() {
+            return Err("cannot combine 'items' with 'versions'".into());
+        }
+        let condition: kosha_core::WriteCondition = match condition_val {
+            Some(v) => {
+                serde_json::from_value(v.clone()).map_err(|e| format!("invalid condition: {e}"))?
+            }
+            None => return Err("conditional delete with 'items' requires 'condition'".into()),
+        };
+        condition.validate_for_delete()?;
+        let cond_field = condition.field.as_deref().unwrap_or("version");
+        let arr = items_raw
+            .as_array()
+            .ok_or_else(|| "'items' must be an array".to_string())?;
+        if arr.is_empty() {
+            return Err("'items' must not be empty".into());
+        }
+        let mut items = Vec::with_capacity(arr.len());
+        for (i, item) in arr.iter().enumerate() {
+            let obj = item
+                .as_object()
+                .ok_or_else(|| format!("items[{i}] must be an object"))?;
+            let id = obj
+                .get("id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("items[{i}]: missing non-empty 'id'"))?;
+            let ver_val = obj
+                .get("version")
+                .or_else(|| obj.get(cond_field))
+                .ok_or_else(|| format!("items[{i}]: missing 'version'"))?;
+            let version = parse_delete_version(ver_val, &format!("items[{i}]"))?;
+            items.push(kosha_core::VersionedDeleteItem {
+                id: kosha_core::DocumentId(id.to_owned()),
+                version,
+            });
+        }
+        return Ok(DeleteTarget::Versioned { condition, items });
+    }
+
+    if let Some(ids_raw) = ids_val {
+        let arr = ids_raw
+            .as_array()
+            .ok_or_else(|| "'ids' must be an array".to_string())?;
+        if arr.is_empty() {
+            return Err("'ids' must not be empty".into());
+        }
+        let mut ids = Vec::with_capacity(arr.len());
+        for (i, entry) in arr.iter().enumerate() {
+            let id = entry
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("ids[{i}] must be a non-empty string"))?;
+            ids.push(kosha_core::DocumentId(id.to_owned()));
+        }
+        if condition_val.is_some() || versions_val.is_some() {
+            let condition: kosha_core::WriteCondition = match condition_val {
+                Some(v) => serde_json::from_value(v.clone())
+                    .map_err(|e| format!("invalid condition: {e}"))?,
+                None => return Err("'versions' requires 'condition'".into()),
+            };
+            condition.validate_for_delete()?;
+            let versions_map = versions_val.and_then(|v| v.as_object()).ok_or_else(|| {
+                "conditional delete with 'ids' requires 'versions' object".to_string()
+            })?;
+            let mut items = Vec::with_capacity(ids.len());
+            for id in ids {
+                let ver_val = versions_map
+                    .get(&id.0)
+                    .ok_or_else(|| format!("missing version for id '{}'", id.0))?;
+                let version = parse_delete_version(ver_val, &format!("versions['{}']", id.0))?;
+                items.push(kosha_core::VersionedDeleteItem { id, version });
+            }
+            return Ok(DeleteTarget::Versioned { condition, items });
+        }
+        return Ok(DeleteTarget::Ids(ids));
+    }
+
+    Err("missing 'filter', 'query', 'ids', or 'items'".into())
+}
 
 fn handle_delete(body: &[u8], state: &AppState) -> String {
     let body_val: serde_json::Value = match serde_json::from_slice(body) {
@@ -15090,65 +15346,361 @@ fn handle_delete(body: &[u8], state: &AppState) -> String {
         Ok(gate) => gate,
         Err(response) => return response,
     };
-
-    // Extract filter from body — supports ES-style "query" field.
-    let filter_val = body_val.get("filter").or_else(|| body_val.get("query"));
-    let filter: kosha_core::FilterClause = match filter_val {
-        Some(v) => match serde_json::from_value(v.clone()) {
-            Ok(f) => f,
-            Err(e) => {
-                return api_error(ErrorCode::InvalidArgument, &format!("invalid filter: {e}"))
-            }
-        },
-        None => return api_error(ErrorCode::InvalidArgument, "missing 'filter' or 'query'"),
+    let target = match parse_delete_target(&body_val) {
+        Ok(t) => t,
+        Err(e) => return api_error(ErrorCode::InvalidArgument, &e),
     };
 
-    // Each (shard) namespace meters its own deletes as soon as they are
-    // applied (#348), so a later publish failure or another shard's error
-    // cannot drop deletes that did happen.
-    let deleted = match state.indexer.shard_count(&ns) {
-        None => delete_in(state, &ns, &ns, &filter, Some(_gate.token())),
-        // A sharded namespace (#207, sharding v2 P1-1 / P2-3): delete across all
-        // existing or peer-owned shards in parallel and sum counts.
-        Some(shards) => {
-            let active: Vec<NamespaceId> = kosha_core::sharding::shard_namespaces(&ns, shards)
-                .into_iter()
-                .filter(|shard| {
-                    state.indexer.manifest_version(shard).is_some()
-                        || shard_forward::resolve_peer_address(state, shard).is_some()
-                })
-                .collect();
-            let results = fan_out_shards(active, |shard| {
-                match shard_forward::try_forward_delete(state, &ns, &shard, &filter) {
-                    // A delete by filter is harmless to replay.
-                    shard_forward::ForwardOutcome::Forwarded(res) => {
-                        res.map_err(|response| forwarded_refusal(&ns, response, true))
-                    }
-                    shard_forward::ForwardOutcome::Local => {
-                        delete_in(state, &shard, &ns, &filter, Some(_gate.token()))
-                    }
+    match target {
+        DeleteTarget::Filter(filter) => {
+            // Each (shard) namespace meters its own deletes as soon as they are
+            // applied (#348), so a later publish failure or another shard's error
+            // cannot drop deletes that did happen.
+            let deleted = match state.indexer.shard_count(&ns) {
+                None => delete_in(state, &ns, &ns, &filter, Some(_gate.token())),
+                // A sharded namespace (#207, sharding v2 P1-1 / P2-3): delete across all
+                // existing or peer-owned shards in parallel and sum counts.
+                Some(shards) => {
+                    let active: Vec<NamespaceId> =
+                        kosha_core::sharding::shard_namespaces(&ns, shards)
+                            .into_iter()
+                            .filter(|shard| {
+                                state.indexer.manifest_version(shard).is_some()
+                                    || shard_forward::resolve_peer_address(state, shard).is_some()
+                            })
+                            .collect();
+                    let results = fan_out_shards(active, |shard| {
+                        match shard_forward::try_forward_delete(state, &ns, &shard, &filter) {
+                            // A delete by filter is harmless to replay.
+                            shard_forward::ForwardOutcome::Forwarded(res) => {
+                                res.map_err(|response| forwarded_refusal(&ns, response, true))
+                            }
+                            shard_forward::ForwardOutcome::Local => {
+                                delete_in(state, &shard, &ns, &filter, Some(_gate.token()))
+                            }
+                        }
+                    });
+                    // A delete by filter is replay-safe: a retry deletes what is
+                    // still there.
+                    combine_shard_responses(results, |(count, _)| *count > 0, WriteMode::PLAIN).map(
+                        |per_shard| {
+                            per_shard
+                                .into_iter()
+                                .fold((0usize, 0u64), |(c, b), (count, bytes)| {
+                                    (c + count, b + bytes)
+                                })
+                        },
+                    )
                 }
-            });
-            // A delete by filter is replay-safe: a retry deletes what is
-            // still there.
-            combine_shard_responses(results, |(count, _)| *count > 0, WriteMode::PLAIN).map(
-                |per_shard| {
-                    per_shard
-                        .into_iter()
-                        .fold((0usize, 0u64), |(c, b), (count, bytes)| {
-                            (c + count, b + bytes)
-                        })
-                },
-            )
+            };
+            match deleted {
+                Ok((count, _bytes)) => json_ok(&serde_json::json!({
+                    "deleted": count,
+                    "namespace": ns.0,
+                })),
+                Err(response) => response,
+            }
         }
-    };
-    match deleted {
-        Ok((count, _bytes)) => json_ok(&serde_json::json!({
-            "deleted": count,
-            "namespace": ns.0,
-        })),
-        Err(response) => response,
+        DeleteTarget::Ids(ids) => {
+            let deleted = match state.indexer.shard_count(&ns) {
+                None => delete_ids_in(state, &ns, &ns, false, &ids, Some(_gate.token())),
+                Some(shards) => {
+                    let mut grouped: std::collections::BTreeMap<u32, Vec<kosha_core::DocumentId>> =
+                        Default::default();
+                    for id in ids {
+                        let shard = kosha_core::sharding::shard_for_document(&id.0, shards);
+                        grouped.entry(shard).or_default().push(id);
+                    }
+                    let groups: Vec<(NamespaceId, Vec<kosha_core::DocumentId>)> = grouped
+                        .into_iter()
+                        .map(|(s, ids)| (kosha_core::sharding::shard_namespace(&ns, s), ids))
+                        .filter(|(shard, _)| {
+                            state.indexer.manifest_version(shard).is_some()
+                                || shard_forward::resolve_peer_address(state, shard).is_some()
+                        })
+                        .collect();
+                    let results = fan_out_shards(groups, |(shard, shard_ids)| {
+                        match shard_forward::try_forward_delete_ids(state, &ns, &shard, &shard_ids)
+                        {
+                            shard_forward::ForwardOutcome::Forwarded(res) => {
+                                res.map_err(|response| forwarded_refusal(&ns, response, true))
+                            }
+                            shard_forward::ForwardOutcome::Local => delete_ids_in(
+                                state,
+                                &shard,
+                                &ns,
+                                true,
+                                &shard_ids,
+                                Some(_gate.token()),
+                            ),
+                        }
+                    });
+                    combine_shard_responses(results, |(count, _)| *count > 0, WriteMode::PLAIN).map(
+                        |per_shard| {
+                            per_shard
+                                .into_iter()
+                                .fold((0usize, 0u64), |(c, b), (count, bytes)| {
+                                    (c + count, b + bytes)
+                                })
+                        },
+                    )
+                }
+            };
+            match deleted {
+                Ok((count, _bytes)) => json_ok(&serde_json::json!({
+                    "deleted": count,
+                    "namespace": ns.0,
+                })),
+                Err(response) => response,
+            }
+        }
+        DeleteTarget::Versioned { condition, items } => {
+            let outcome = match state.indexer.shard_count(&ns) {
+                None => delete_versioned_in(
+                    state,
+                    &ns,
+                    &ns,
+                    false,
+                    &condition,
+                    &items,
+                    Some(_gate.token()),
+                )
+                .map(|(deleted, _bytes, results)| (deleted, results)),
+                Some(shards) => delete_versioned_sharded(
+                    state,
+                    &ns,
+                    shards,
+                    &condition,
+                    items,
+                    Some(_gate.token()),
+                ),
+            };
+            match outcome {
+                Ok((count, results)) => json_ok(&serde_json::json!({
+                    "deleted": count,
+                    "namespace": ns.0,
+                    "results": results,
+                })),
+                Err(response) => response,
+            }
+        }
     }
+}
+
+/// Unconditional delete by IDs in one (unsharded or shard) namespace and publish.
+pub(crate) fn delete_ids_in(
+    state: &AppState,
+    ns: &NamespaceId,
+    metered_as: &NamespaceId,
+    is_shard: bool,
+    ids: &[kosha_core::DocumentId],
+    entered: Option<delete_gate::Entered>,
+) -> Result<(usize, u64), String> {
+    let _gate = state.ensure_writable_within(ns, entered)?;
+    if state.indexer.manifest_version(ns).is_none() && state.indexer.unindexed_usage(ns).0 == 0 {
+        return if is_shard {
+            Ok((0, 0))
+        } else {
+            Err(namespace_not_found(&ns.0))
+        };
+    }
+    let lock = conditional_write_mutex(ns);
+    let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+    let _ = existing_ids_in(state, ns, ids)?;
+    let outcome = state
+        .indexer
+        .delete_by_ids_measured(ns, ids, Vec::new())
+        .map_err(|e| server_error("delete error", &e))?;
+    if outcome.documents > 0 {
+        if let Some(meter) = state.usage.as_ref() {
+            meter.record_delete(metered_as, outcome.documents as u64, outcome.stored_bytes);
+        }
+        if let Err(e) = state.publish_namespace(ns) {
+            return Err(publication_error("deletion publication failed", &e));
+        }
+    }
+    Ok((outcome.documents, outcome.stored_bytes))
+}
+
+/// Version-checked delete by IDs in one (unsharded or shard) namespace (#948).
+///
+/// Acquires the same [`conditional_write_mutex`] as conditional upserts and
+/// replaces so check-and-write and check-and-delete never interleave on the
+/// same target. Persists versioned tombstones for every applied item even when
+/// no live document exists yet (preventing late stale writes from resurrecting
+/// deleted IDs).
+pub(crate) fn delete_versioned_in(
+    state: &AppState,
+    ns: &NamespaceId,
+    metered_as: &NamespaceId,
+    is_shard: bool,
+    condition: &kosha_core::WriteCondition,
+    items: &[kosha_core::VersionedDeleteItem],
+    entered: Option<delete_gate::Entered>,
+) -> Result<(usize, u64, Vec<kosha_core::WriteItemResult>), String> {
+    condition
+        .validate_for_delete()
+        .map_err(|e| api_error(ErrorCode::InvalidArgument, &e))?;
+    let _gate = state.ensure_writable_within(ns, entered)?;
+    if is_shard {
+        shard_forward::seed_shard_schema_from_root(state, metered_as, ns);
+    }
+    let lock = conditional_write_mutex(ns);
+    let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+
+    let ids: Vec<kosha_core::DocumentId> = items.iter().map(|it| it.id.clone()).collect();
+    let mut latest: HashMap<kosha_core::DocumentId, Vec<kosha_core::Field>> = HashMap::new();
+    let mut tombstones = state.indexer.versioned_tombstones_for(ns, &ids);
+    let skip_lookup =
+        state.indexer.manifest_version(ns).is_none() && state.indexer.unindexed_usage(ns).0 == 0;
+    if !skip_lookup {
+        let existing = existing_ids_in(state, ns, &ids)?;
+        if !existing.is_empty() {
+            let existing_ids: Vec<kosha_core::DocumentId> = existing.into_iter().collect();
+            let found = state
+                .indexer
+                .latest_fields_for(ns, &existing_ids, condition.field.as_deref())
+                .map_err(|e| {
+                    write_error(
+                        state,
+                        ns,
+                        "delete condition lookup",
+                        &e,
+                        WriteMode::PLAIN,
+                        WriteStage::Lookup,
+                    )
+                })?;
+            latest.extend(found);
+        }
+    }
+
+    let field_name = condition.field.as_deref().unwrap_or("version").to_owned();
+    let now_ms = unix_now_ms();
+    let mut results = Vec::with_capacity(items.len());
+    let mut applied_by_id: std::collections::BTreeMap<
+        String,
+        (kosha_core::DocumentId, kosha_core::VersionedTombstone),
+    > = std::collections::BTreeMap::new();
+    for item in items {
+        let stored = latest.get(&item.id).map(Vec::as_slice);
+        let tombstone = if stored.is_some() {
+            None
+        } else {
+            tombstones.get(&item.id)
+        };
+        let decision = condition.eval_delete(stored, tombstone, &item.version);
+        results.push(kosha_core::WriteItemResult {
+            id: item.id.0.clone(),
+            status: decision.as_str().into(),
+        });
+        if decision == kosha_core::WriteDecision::Applied {
+            latest.remove(&item.id);
+            let tomb = kosha_core::VersionedTombstone {
+                field: field_name.clone(),
+                version: item.version.clone(),
+                deleted_at_ms: now_ms,
+            };
+            tombstones.insert(item.id.clone(), tomb.clone());
+            applied_by_id.insert(item.id.0.clone(), (item.id.clone(), tomb));
+        }
+    }
+
+    if applied_by_id.is_empty() {
+        return Ok((0, 0, results));
+    }
+
+    if state.ensure_namespace_registered(ns) == registered::Registration::Created
+        && state.indexer.published_version(ns).is_some_and(|v| v > 0)
+    {
+        let pub_lock = state.publication_lock(ns);
+        let _pub_guard = pub_lock.lock().unwrap();
+        if state.discard_if_deleted_elsewhere(ns) {
+            state.ensure_namespace_registered(ns);
+        }
+    }
+
+    let applied_ids: Vec<kosha_core::DocumentId> =
+        applied_by_id.values().map(|(id, _)| id.clone()).collect();
+    let applied_tombstones: Vec<(kosha_core::DocumentId, kosha_core::VersionedTombstone)> =
+        applied_by_id.into_values().collect();
+
+    let outcome = state
+        .indexer
+        .delete_by_ids_measured(ns, &applied_ids, applied_tombstones)
+        .map_err(|e| server_error("delete error", &e))?;
+    if outcome.documents > 0 {
+        if let Some(meter) = state.usage.as_ref() {
+            meter.record_delete(metered_as, outcome.documents as u64, outcome.stored_bytes);
+        }
+    }
+    if let Err(e) = state.publish_namespace(ns) {
+        return Err(publication_error("deletion publication failed", &e));
+    }
+    Ok((outcome.documents, outcome.stored_bytes, results))
+}
+
+/// Version-checked delete across a sharded namespace (#948): routes every item
+/// to its target shard (including shards with no documents yet, so tombstones
+/// block late upserts), executes in parallel, and reassembles `results` in the
+/// caller's original request order.
+fn delete_versioned_sharded(
+    state: &AppState,
+    root: &NamespaceId,
+    shards: u32,
+    condition: &kosha_core::WriteCondition,
+    items: Vec<kosha_core::VersionedDeleteItem>,
+    entered: Option<delete_gate::Entered>,
+) -> Result<(usize, Vec<kosha_core::WriteItemResult>), String> {
+    let total_items = items.len();
+    let mut grouped: std::collections::BTreeMap<
+        u32,
+        Vec<(usize, kosha_core::VersionedDeleteItem)>,
+    > = Default::default();
+    for (idx, item) in items.into_iter().enumerate() {
+        let shard = kosha_core::sharding::shard_for_document(&item.id.0, shards);
+        grouped.entry(shard).or_default().push((idx, item));
+    }
+    let groups: Vec<(NamespaceId, Vec<(usize, kosha_core::VersionedDeleteItem)>)> = grouped
+        .into_iter()
+        .map(|(s, items)| (kosha_core::sharding::shard_namespace(root, s), items))
+        .collect();
+    let per_shard = fan_out_shards(groups, |(shard_ns, shard_items)| {
+        let indices: Vec<usize> = shard_items.iter().map(|(i, _)| *i).collect();
+        let raw_items: Vec<kosha_core::VersionedDeleteItem> =
+            shard_items.into_iter().map(|(_, it)| it).collect();
+        let (deleted, item_results) = match shard_forward::try_forward_versioned_delete(
+            state, root, &shard_ns, condition, &raw_items,
+        ) {
+            shard_forward::ForwardOutcome::Forwarded(res) => {
+                let (d, _bytes, results) =
+                    res.map_err(|response| forwarded_refusal(root, response, true))?;
+                (d, results)
+            }
+            shard_forward::ForwardOutcome::Local => {
+                let (d, _bytes, results) = delete_versioned_in(
+                    state, &shard_ns, root, true, condition, &raw_items, entered,
+                )?;
+                (d, results)
+            }
+        };
+        let paired: Vec<(usize, kosha_core::WriteItemResult)> =
+            indices.into_iter().zip(item_results).collect();
+        Ok::<(usize, Vec<(usize, kosha_core::WriteItemResult)>), String>((deleted, paired))
+    });
+    let combined = combine_shard_responses(
+        per_shard,
+        |(deleted, items)| *deleted > 0 || items.iter().any(|(_, r)| r.status == "applied"),
+        WriteMode::PLAIN,
+    )?;
+    let mut total_deleted = 0usize;
+    let mut paired = Vec::with_capacity(total_items);
+    for (deleted, items) in combined {
+        total_deleted += deleted;
+        paired.extend(items);
+    }
+    paired.sort_by_key(|(idx, _)| *idx);
+    let ordered = paired.into_iter().map(|(_, r)| r).collect();
+    Ok((total_deleted, ordered))
 }
 
 /// Delete by query in one (unsharded or shard) namespace and publish.
@@ -19216,7 +19768,8 @@ fn handle_compaction_status(state: &AppState) -> String {
         .into_iter()
         .filter_map(|ns| {
             let manifest = state.indexer.manifest_cloned(&ns)?;
-            let needs = kosha_write::needs_compaction(&manifest, state.indexer.compaction_policy());
+            let needs = kosha_write::needs_compaction(&manifest, state.indexer.compaction_policy())
+                || state.indexer.has_expired_versioned_tombstones(&manifest);
             Some((
                 compaction_sched::Candidate {
                     namespace: ns,
@@ -19871,6 +20424,15 @@ fn compaction_pass_with(
         }
     }
 
+    if !outcome.merged && state.indexer.prune_expired_versioned_tombstones(ns) > 0 {
+        let publish = if state.role == role::Role::Indexer {
+            state.publish_namespace_unfenced(ns)
+        } else {
+            state.publish_namespace(ns)
+        };
+        publish.map_err(|e| format!("publication failed: {e}"))?;
+    }
+
     outcome.segments_after = state
         .indexer
         .manifest_cloned(ns)
@@ -19994,7 +20556,8 @@ fn run_compaction_scheduler_tick(state: &Arc<AppState>, now: Instant) -> Vec<Nam
         .filter_map(|ns| {
             let manifest = state.indexer.manifest_cloned(&ns)?;
             Some(compaction_sched::Candidate {
-                needs_compaction: kosha_write::needs_compaction(&manifest, &policy),
+                needs_compaction: kosha_write::needs_compaction(&manifest, &policy)
+                    || state.indexer.has_expired_versioned_tombstones(&manifest),
                 manifest_version: manifest.version,
                 namespace: ns,
             })

@@ -64,12 +64,25 @@ pub struct KoshaServiceDebugRecallBody {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct KoshaServiceDeleteByQueryBody {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<V1WriteCondition>,
     /// Kosha-native filter (term/terms/range/bool/exists/geo_distance/ids/contains_tokens/...).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter: Option<serde_json::Value>,
+    /// Document IDs to delete directly (#948). Mutually exclusive with `filter`/`query` and `items`.
+    /// Combine with `condition` and `versions` for version-checked deletes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ids: Option<Vec<String>>,
+    /// Row items carrying `id` and `version`, used with `condition` (#948).
+    /// Mutually exclusive with `filter`/`query`, `ids`, and `versions`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items: Option<Vec<V1DeleteItem>>,
     /// OpenSearch-style alias of `filter`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query: Option<serde_json::Value>,
+    /// Map of document ID -> version value (string or number) used with `ids` and `condition` (#948).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub versions: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -128,6 +141,14 @@ pub struct KoshaServicePutNamespaceMetadataBody {
 pub struct KoshaServicePutShardsBody {
     /// 1 to 256.
     pub shards: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct KoshaServicePutSynonymSetBody {
+    /// Solr-format synonym rules: equivalent groups (`"a, b, c"`) or explicit
+    /// one-way mappings (`"a, b => c"`), supporting multi-word phrases (up to 6
+    /// tokens per phrase, up to 5,000 rules per set).
+    pub rules: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -482,6 +503,9 @@ pub struct V1DeleteByQueryResponse {
     pub deleted: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
+    /// Present on version-checked deletes only (#948): per-item outcome in request order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub results: Option<Vec<V1WriteItemResult>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -489,6 +513,15 @@ pub struct V1DeleteExportResponse {
     /// The JSON response body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<serde_json::Value>,
+}
+
+/// One item of a version-checked delete (#948): document id and version value.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct V1DeleteItem {
+    pub id: String,
+    /// Version value (string or number) compared against the stored document or
+    /// versioned tombstone under `condition`.
+    pub version: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -504,6 +537,14 @@ pub struct V1DeleteNamespaceResponse {
     /// unreferenced and never reused by a re-created namespace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_reclaimed: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct V1DeleteSynonymSetResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 /// One hard delete of a namespace or a tenant, as the control store keeps it
@@ -651,7 +692,8 @@ pub struct V1FieldSchema {
     /// "path_hierarchy", "cjk", or a language analyzer.
     /// Filters: "lowercase", "asciifolding", "stop", "stem", "stop_<lang>",
     /// "stem_<lang>", "max_token_length:N", "edge_ngram[:MIN:MAX[:preserve_original]]"
-    /// (index-time only, #945). Empty = "standard".
+    /// (index-time only, #945), "synonym:<set>" (query-time only, #947).
+    /// Empty = "standard".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analyzer: Option<Vec<String>>,
     /// Vector fields only (issue #209): the embedding model the server uses to
@@ -666,6 +708,13 @@ pub struct V1FieldSchema {
     /// sorted on. Omitted = true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indexed: Option<bool>,
+    /// Optional query-time analyzer override (issue #947). Applies immediately
+    /// without reindexing existing segments (commonly used with `"synonym:<set>"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_analyzer: Option<Vec<String>>,
+    /// Stopword list for `search_analyzer`'s "stop" filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_stopwords: Option<Vec<String>>,
     /// Stopword list for this field's "stop" filter (built-in English list if
     /// empty).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -802,6 +851,20 @@ pub struct V1GetStatsResponse {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct V1GetSynonymSetResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_count: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct V1GetUsageResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<i64>,
@@ -924,6 +987,17 @@ pub struct V1ListExportsResponse {
 pub struct V1ListNamespacesResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub namespaces: Option<Vec<V1ListedNamespace>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct V1ListSynonymSetsResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_more: Option<bool>,
+    /// Cursor for the next page, omitted when `has_more` is false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_after: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synonyms: Option<Vec<V1SynonymSetSummary>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1078,6 +1152,13 @@ pub struct V1NamespaceSchema {
     /// higher).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_operator: Option<String>,
+    /// Query-time default analyzer override for Text fields not declaring a
+    /// custom analyzer (issue #947). Applies immediately without reindexing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_search_analyzer: Option<Vec<String>>,
+    /// Stopword list for `default_search_analyzer`'s "stop" filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_search_stopwords: Option<Vec<String>>,
     /// Stopword list for `default_analyzer`'s "stop" filter (built-in English
     /// list if empty).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1126,6 +1207,18 @@ pub struct V1PutShardsResponse {
     pub namespace: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shards: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct V1PutSynonymSetResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_count: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1485,6 +1578,18 @@ pub struct V1SparseKnnQuery {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct V1SynonymSetSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_count: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct V1UpdateDocumentsResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created: Option<i64>,
@@ -1566,9 +1671,10 @@ pub struct V1WildcardQuery {
     pub pattern: String,
 }
 
-/// A conditional write (#729): `{"field", "op", "ref": "new"}` compares the
-/// stored document's `field` with the incoming one's (`stored op new`), or
-/// `{"not_exists": true}` requires that no live document has the id.
+/// A conditional write (#729) or version-checked delete (#948):
+/// `{"field", "op", "ref": "new"}` compares the stored document's (or active
+/// versioned tombstone's) `field` with the incoming one's (`stored op new`), or
+/// `{"not_exists": true}` requires that no live document has the id (writes only).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct V1WriteCondition {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1577,12 +1683,12 @@ pub struct V1WriteCondition {
     pub not_exists: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub op: Option<String>,
-    /// `"new"`: the incoming document's value of `field`.
+    /// `"new"`: the incoming document's or delete's value of `field`.
     #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
     pub r#ref: Option<String>,
 }
 
-/// One document of a conditional write.
+/// One document of a conditional write (#729) or version-checked delete (#948).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct V1WriteItemResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1677,3 +1783,4 @@ pub const V1_WRITE_CONDITION_OP_LTE: &str = "lte";
 pub const V1_WRITE_CONDITION_OP_EQ: &str = "eq";
 pub const V1_WRITE_ITEM_RESULT_STATUS_APPLIED: &str = "applied";
 pub const V1_WRITE_ITEM_RESULT_STATUS_SKIPPED: &str = "skipped";
+pub const V1_WRITE_ITEM_RESULT_STATUS_UNCHANGED: &str = "unchanged";

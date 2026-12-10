@@ -16,14 +16,16 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use kosha_core::{
-    Document, DocumentId, FilterClause, KoshaError, NamespaceId, WriteCondition, WriteItemResult,
+    Document, DocumentId, FilterClause, KoshaError, NamespaceId, VersionedDeleteItem,
+    WriteCondition, WriteItemResult,
 };
 
 use crate::{
     api_error, apply_condition_in, check_document_write, check_embedded_dims,
-    conditional_write_mutex, delete_in, embed_documents, existing_ids_in, flush_and_publish_local,
-    index_into_with, json_ok, placement, read_only_rejection, replace_into, usage, ApiError,
-    AppState, ErrorCode, WriteFailure, WriteMode,
+    conditional_write_mutex, delete_ids_in, delete_in, delete_versioned_in, embed_documents,
+    existing_ids_in, flush_and_publish_local, index_into_with, json_ok, placement,
+    read_only_rejection, replace_into, usage, ApiError, AppState, ErrorCode, WriteFailure,
+    WriteMode,
 };
 
 /// Single-hop guard header placed on forwarded shard requests.
@@ -105,6 +107,17 @@ pub(crate) enum InternalShardRequest {
         shard: NamespaceId,
         filter: FilterClause,
     },
+    DeleteByIds {
+        root: NamespaceId,
+        shard: NamespaceId,
+        ids: Vec<DocumentId>,
+    },
+    VersionedDelete {
+        root: NamespaceId,
+        shard: NamespaceId,
+        condition: WriteCondition,
+        items: Vec<VersionedDeleteItem>,
+    },
     Flush {
         shard: NamespaceId,
         wait: bool,
@@ -117,6 +130,8 @@ impl InternalShardRequest {
             Self::Write { shard, .. }
             | Self::Exists { shard, .. }
             | Self::Delete { shard, .. }
+            | Self::DeleteByIds { shard, .. }
+            | Self::VersionedDelete { shard, .. }
             | Self::Flush { shard, .. } => shard,
         }
     }
@@ -127,7 +142,10 @@ impl InternalShardRequest {
     fn replay_safe(&self) -> Option<bool> {
         match self {
             Self::Write { replay_safe, .. } => Some(*replay_safe),
-            Self::Delete { .. } | Self::Flush { .. } => Some(true),
+            Self::Delete { .. }
+            | Self::DeleteByIds { .. }
+            | Self::VersionedDelete { .. }
+            | Self::Flush { .. } => Some(true),
             Self::Exists { .. } => None,
         }
     }
@@ -167,6 +185,11 @@ pub(crate) enum InternalShardResponse {
     Delete {
         deleted: usize,
         bytes: u64,
+    },
+    VersionedDelete {
+        deleted: usize,
+        bytes: u64,
+        results: Vec<WriteItemResult>,
     },
     Flush {
         published: bool,
@@ -485,6 +508,72 @@ pub(crate) fn try_forward_delete(
     }
 }
 
+/// Forward a delete-by-IDs slice for one shard if another pod owns it.
+pub(crate) fn try_forward_delete_ids(
+    state: &AppState,
+    root: &NamespaceId,
+    shard: &NamespaceId,
+    ids: &[DocumentId],
+) -> ForwardOutcome<(usize, u64)> {
+    if !state.shard_forward.enabled || !placement::is_managed_shard(shard) {
+        return ForwardOutcome::Local;
+    }
+    if resolve_peer_address(state, shard).is_none() {
+        return ForwardOutcome::Local;
+    }
+    let req = InternalShardRequest::DeleteByIds {
+        root: root.clone(),
+        shard: shard.clone(),
+        ids: ids.to_vec(),
+    };
+    match forward_request(state, &req) {
+        ForwardOutcome::Local => ForwardOutcome::Local,
+        ForwardOutcome::Forwarded(Ok(InternalShardResponse::Delete { deleted, bytes })) => {
+            ForwardOutcome::Forwarded(Ok((deleted, bytes)))
+        }
+        ForwardOutcome::Forwarded(Ok(_)) => ForwardOutcome::Forwarded(Err(api_error(
+            ErrorCode::Internal,
+            "unexpected internal shard-delete response variant",
+        ))),
+        ForwardOutcome::Forwarded(Err(err)) => ForwardOutcome::Forwarded(Err(err)),
+    }
+}
+
+/// Forward a version-checked delete slice for one shard if another pod owns it (#948).
+pub(crate) fn try_forward_versioned_delete(
+    state: &AppState,
+    root: &NamespaceId,
+    shard: &NamespaceId,
+    condition: &WriteCondition,
+    items: &[VersionedDeleteItem],
+) -> ForwardOutcome<(usize, u64, Vec<WriteItemResult>)> {
+    if !state.shard_forward.enabled || !placement::is_managed_shard(shard) {
+        return ForwardOutcome::Local;
+    }
+    if resolve_peer_address(state, shard).is_none() {
+        return ForwardOutcome::Local;
+    }
+    let req = InternalShardRequest::VersionedDelete {
+        root: root.clone(),
+        shard: shard.clone(),
+        condition: condition.clone(),
+        items: items.to_vec(),
+    };
+    match forward_request(state, &req) {
+        ForwardOutcome::Local => ForwardOutcome::Local,
+        ForwardOutcome::Forwarded(Ok(InternalShardResponse::VersionedDelete {
+            deleted,
+            bytes,
+            results,
+        })) => ForwardOutcome::Forwarded(Ok((deleted, bytes, results))),
+        ForwardOutcome::Forwarded(Ok(_)) => ForwardOutcome::Forwarded(Err(api_error(
+            ErrorCode::Internal,
+            "unexpected internal shard-versioned-delete response variant",
+        ))),
+        ForwardOutcome::Forwarded(Err(err)) => ForwardOutcome::Forwarded(Err(err)),
+    }
+}
+
 /// Forward a flush/publish for one shard if another pod owns it.
 pub(crate) fn try_forward_flush(
     state: &AppState,
@@ -529,7 +618,11 @@ fn not_leaseholder_response(shard: &NamespaceId, holder_address: Option<String>)
 
 /// Seed a freshly created shard's schema from its root manifest in the control
 /// store so cross-pod writes to a new shard inherit analyzers and vector dims.
-fn seed_shard_schema_from_root(state: &AppState, root: &NamespaceId, shard: &NamespaceId) {
+pub(crate) fn seed_shard_schema_from_root(
+    state: &AppState,
+    root: &NamespaceId,
+    shard: &NamespaceId,
+) {
     if state.indexer.manifest_version(shard).is_some() {
         return;
     }
@@ -651,10 +744,11 @@ pub(crate) fn handle_internal_shard_write(
                 }
                 let lock = conditional_write_mutex(&shard);
                 let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-                let results = match apply_condition_in(state, &shard, true, &cond, &mut documents) {
-                    Ok(r) => r,
-                    Err(resp) => return resp,
-                };
+                let results =
+                    match apply_condition_in(state, &shard, true, &cond, replace, &mut documents) {
+                        Ok(r) => r,
+                        Err(resp) => return resp,
+                    };
                 let written = if documents.is_empty() {
                     0
                 } else {
@@ -721,6 +815,46 @@ pub(crate) fn handle_internal_shard_write(
             }
             match delete_in(state, &shard, &root, &filter, None) {
                 Ok((deleted, bytes)) => json_ok(&InternalShardResponse::Delete { deleted, bytes }),
+                Err(resp) => resp,
+            }
+        }
+        InternalShardRequest::DeleteByIds { root, shard, ids } => {
+            if let Some(response) = read_only_rejection(state, &root) {
+                return response;
+            }
+            match delete_ids_in(state, &shard, &root, true, &ids, None) {
+                Ok((deleted, bytes)) => json_ok(&InternalShardResponse::Delete { deleted, bytes }),
+                Err(resp) => resp,
+            }
+        }
+        InternalShardRequest::VersionedDelete {
+            root,
+            shard,
+            condition,
+            items,
+        } => {
+            if let Some(response) = read_only_rejection(state, &root) {
+                return response;
+            }
+            let _gate = match state.enter_write(&shard) {
+                Ok(gate) => gate,
+                Err(response) => return response,
+            };
+            seed_shard_schema_from_root(state, &root, &shard);
+            match delete_versioned_in(
+                state,
+                &shard,
+                &root,
+                true,
+                &condition,
+                &items,
+                Some(_gate.token()),
+            ) {
+                Ok((deleted, bytes, results)) => json_ok(&InternalShardResponse::VersionedDelete {
+                    deleted,
+                    bytes,
+                    results,
+                }),
                 Err(resp) => resp,
             }
         }

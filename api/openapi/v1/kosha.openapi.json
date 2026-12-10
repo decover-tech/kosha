@@ -101,12 +101,34 @@
       },
       "KoshaServiceDeleteByQueryBody": {
         "properties": {
+          "condition": {
+            "$ref": "#/components/schemas/v1WriteCondition"
+          },
           "filter": {
             "description": "Kosha-native filter (term/terms/range/bool/exists/geo_distance/ids/contains_tokens/...).",
             "type": "object"
           },
+          "ids": {
+            "description": "Document IDs to delete directly (#948). Mutually exclusive with `filter`/`query` and `items`.\nCombine with `condition` and `versions` for version-checked deletes.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "items": {
+            "description": "Row items carrying `id` and `version`, used with `condition` (#948).\nMutually exclusive with `filter`/`query`, `ids`, and `versions`.",
+            "items": {
+              "$ref": "#/components/schemas/v1DeleteItem"
+            },
+            "type": "array"
+          },
           "query": {
             "description": "OpenSearch-style alias of `filter`.",
+            "type": "object"
+          },
+          "versions": {
+            "additionalProperties": {},
+            "description": "Map of document ID -> version value (string or number) used with `ids` and `condition` (#948).",
             "type": "object"
           }
         },
@@ -776,6 +798,13 @@
           },
           "namespace": {
             "type": "string"
+          },
+          "results": {
+            "description": "Present on version-checked deletes only (#948): per-item outcome in request order.",
+            "items": {
+              "$ref": "#/components/schemas/v1WriteItemResult"
+            },
+            "type": "array"
           }
         },
         "type": "object"
@@ -787,6 +816,22 @@
             "type": "object"
           }
         },
+        "type": "object"
+      },
+      "v1DeleteItem": {
+        "description": "One item of a version-checked delete (#948): document id and version value.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "version": {
+            "description": "Version value (string or number) compared against the stored document or\nversioned tombstone under `condition`."
+          }
+        },
+        "required": [
+          "id",
+          "version"
+        ],
         "type": "object"
       },
       "v1DeleteNamespaceResponse": {
@@ -2611,7 +2656,7 @@
         "type": "object"
       },
       "v1WriteCondition": {
-        "description": "A conditional write (#729): `{\"field\", \"op\", \"ref\": \"new\"}` compares the\nstored document's `field` with the incoming one's (`stored op new`), or\n`{\"not_exists\": true}` requires that no live document has the id.",
+        "description": "A conditional write (#729) or version-checked delete (#948):\n`{\"field\", \"op\", \"ref\": \"new\"}` compares the stored document's (or active\nversioned tombstone's) `field` with the incoming one's (`stored op new`), or\n`{\"not_exists\": true}` requires that no live document has the id (writes only).",
         "properties": {
           "field": {
             "type": "string"
@@ -2628,14 +2673,14 @@
             "type": "string"
           },
           "ref": {
-            "description": "`\"new\"`: the incoming document's value of `field`.",
+            "description": "`\"new\"`: the incoming document's or delete's value of `field`.",
             "type": "string"
           }
         },
         "type": "object"
       },
       "v1WriteItemResult": {
-        "description": "One document of a conditional write.",
+        "description": "One document of a conditional write (#729) or version-checked delete (#948).",
         "properties": {
           "id": {
             "type": "string"
@@ -2643,7 +2688,8 @@
           "status": {
             "enum": [
               "applied",
-              "skipped"
+              "skipped",
+              "unchanged"
             ],
             "type": "string"
           }
@@ -2669,7 +2715,7 @@
   "info": {
     "description": "The public Kosha HTTP/JSON API. The OpenAPI document is the wire contract; proto3 canonical JSON is not (see docs/api/versioning.md). Every request carries a tenant API key (`Authorization: Bearer <key>` or `X-Api-Key: <key>`), and every namespace in a path is relative to that key's tenant.",
     "title": "Kosha API",
-    "version": "1.13.0"
+    "version": "1.14.0"
   },
   "openapi": "3.0.3",
   "paths": {
@@ -6956,7 +7002,7 @@
             }
           }
         },
-        "summary": "Delete the documents matching a filter (tombstones).",
+        "summary": "Delete documents matching a filter, by explicit IDs, or with a version check (#948).",
         "tags": [
           "KoshaService"
         ],
