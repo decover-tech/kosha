@@ -174,7 +174,20 @@ impl GcsObjectStore {
     }
 
     fn resolve_location(&self, location: &str) -> String {
-        if location.starts_with("http://") || location.starts_with("https://") {
+        if let Some(rest) = location
+            .strip_prefix("http://")
+            .or_else(|| location.strip_prefix("https://"))
+        {
+            // Custom endpoints (e.g. `fake-gcs-server` behind Docker Compose
+            // port-forwarding) may advertise an internal host (`fake-gcs:4443`
+            // or `0.0.0.0:4443`) in `Location`. Rebind the session path+query
+            // onto the configured endpoint so host-side callers reach it; keep
+            // production GCS redirect targets untouched.
+            if self.endpoint != GCS_JSON_ENDPOINT {
+                if let Some(path_idx) = rest.find('/') {
+                    return format!("{}{}", self.endpoint, &rest[path_idx..]);
+                }
+            }
             location.to_string()
         } else if location.starts_with('/') {
             format!("{}{location}", self.endpoint)
@@ -1449,4 +1462,53 @@ struct GcsRewriteResponse {
     done: bool,
     #[serde(default, rename = "rewriteToken")]
     rewrite_token: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::object_store::gcs_auth::CredentialSource;
+
+    #[test]
+    fn resolve_location_rebinds_custom_endpoint_and_keeps_production_gcs() {
+        static COUNTS: S3RequestCounts = S3RequestCounts::new();
+        let http = build_http_client().unwrap();
+        let auth = Arc::new(GcsAuth::new(CredentialSource::Anonymous, http));
+
+        let custom = GcsObjectStore::with_auth(
+            "kosha-test".into(),
+            "".into(),
+            "http://127.0.0.1:4443".into(),
+            Arc::clone(&auth),
+            GetTimeouts::default(),
+            &COUNTS,
+        )
+        .unwrap();
+        assert_eq!(
+            custom.resolve_location(
+                "http://fake-gcs:4443/upload/storage/v1/b/kosha-test/o?uploadType=resumable&upload_id=abc"
+            ),
+            "http://127.0.0.1:4443/upload/storage/v1/b/kosha-test/o?uploadType=resumable&upload_id=abc"
+        );
+        assert_eq!(
+            custom.resolve_location("/upload/resumable/sess-1"),
+            "http://127.0.0.1:4443/upload/resumable/sess-1"
+        );
+
+        let prod = GcsObjectStore::with_auth(
+            "kosha-prod".into(),
+            "".into(),
+            GCS_JSON_ENDPOINT.into(),
+            auth,
+            GetTimeouts::default(),
+            &COUNTS,
+        )
+        .unwrap();
+        assert_eq!(
+            prod.resolve_location(
+                "https://storage.googleapis.com/upload/storage/v1/b/kosha-prod/o?upload_id=xyz"
+            ),
+            "https://storage.googleapis.com/upload/storage/v1/b/kosha-prod/o?upload_id=xyz"
+        );
+    }
 }

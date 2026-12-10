@@ -13011,7 +13011,7 @@ fn bare_namespace(request_line: &str, method: &str) -> Option<String> {
 
 /// Canonical schema field type names (`FieldSchema.type` in
 /// `proto/kosha/v1/kosha.proto`), by their historical enum number.
-const SCHEMA_FIELD_TYPES: [&str; 9] = [
+const SCHEMA_FIELD_TYPES: [&str; 10] = [
     "FIELD_TYPE_UNSPECIFIED",
     "FIELD_TYPE_TEXT",
     "FIELD_TYPE_KEYWORD",
@@ -13021,6 +13021,7 @@ const SCHEMA_FIELD_TYPES: [&str; 9] = [
     "FIELD_TYPE_BOOLEAN",
     "FIELD_TYPE_VECTOR",
     "FIELD_TYPE_SPARSE_VECTOR",
+    "FIELD_TYPE_GEO_POINT",
 ];
 
 fn parse_schema_field_type(value: &serde_json::Value) -> Option<&'static str> {
@@ -23003,6 +23004,7 @@ mod tests {
                 "body": {"type": "text", "indexed": true, "analyzer": ["standard"]},
                 "sku": {"type": "FIELD_TYPE_KEYWORD", "stored": true},
                 "qty": {"field_type": 3},
+                "location": {"type": "geo_point"},
             }}}),
         );
         assert_eq!(status_of(&with_schema), 200, "{with_schema}");
@@ -23012,10 +23014,11 @@ mod tests {
                 "body": {"type": "FIELD_TYPE_TEXT", "indexed": true, "stored": false, "analyzer": ["standard"]},
                 "sku": {"type": "FIELD_TYPE_KEYWORD", "indexed": true, "stored": true, "analyzer": []},
                 "qty": {"type": "FIELD_TYPE_INTEGER", "indexed": true, "stored": false, "analyzer": []},
+                "location": {"type": "FIELD_TYPE_GEO_POINT", "indexed": true, "stored": false, "analyzer": []},
             }, "honours_indexed": true})
         );
         for bad_schema in [
-            serde_json::json!({"fields": {"x": {"type": "geo_point"}}}),
+            serde_json::json!({"fields": {"x": {"type": "geo_shape"}}}),
             serde_json::json!({"fields": {"x": {"type": 99}}}),
             serde_json::json!({"fields": {"x": {"typo": true}}}),
             serde_json::json!({"fields": {"x": {"indexed": "yes"}}}),
