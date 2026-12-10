@@ -89,6 +89,7 @@ mod embedding;
 mod embedding_server_tests;
 mod exports;
 mod fair_admission;
+mod fd_limit;
 mod http;
 mod http_routes;
 #[cfg(feature = "s3")]
@@ -2209,6 +2210,14 @@ pub(crate) fn server_error(context: &str, error: &KoshaError) -> String {
     match error {
         KoshaError::StorageUnavailable { .. } => storage_unavailable(context, error),
         KoshaError::ControlPlane(_) => control_store_unavailable(&format!("{context}: {error}")),
+        KoshaError::Io(io) if fd_limit::is_fd_exhausted(io) => {
+            ApiError::new(ErrorCode::Unavailable, format!("{context}: {error}"))
+                .redact(format!(
+                    "{context}: server file descriptor limit reached; retry"
+                ))
+                .detail("reason", "fd_exhausted")
+                .into_raw()
+        }
         _ => api_error(ErrorCode::Internal, &format!("{context}: {error}")),
     }
 }
@@ -10843,6 +10852,12 @@ fn main() {
     // Freed memory goes back to the OS while idle, not only on the next
     // allocation (#785).
     println!("{}", memory::enable_background_purge());
+    // Raise soft RLIMIT_NOFILE before opening WAL/segments/listeners (#982).
+    let (fd_info, fd_warn) = fd_limit::raise_nofile_limit();
+    println!("{fd_info}");
+    if let Some(warn) = fd_warn {
+        eprintln!("WARN: {warn}");
+    }
 
     // Before anything else reads the environment: a pod whose KOSHA_ROLE
     // contradicts the rest of its configuration exits here (#254).
@@ -21839,6 +21854,12 @@ fn search_error_response(e: &KoshaError) -> String {
                 .into_raw()
         }
         KoshaError::StorageUnavailable { .. } => storage_unavailable("search error", e),
+        KoshaError::Io(io) if fd_limit::is_fd_exhausted(io) => {
+            ApiError::new(ErrorCode::Unavailable, format!("search error: {e}"))
+                .redact("search error: server file descriptor limit reached; retry")
+                .detail("reason", "fd_exhausted")
+                .into_raw()
+        }
         KoshaError::NotFound(_) => api_error(ErrorCode::NotFound, &e.to_string()),
         // Internal I/O, serde and segment text (local paths among it) goes
         // to the log keyed by request id, never to the caller (ADR-350 §b).
