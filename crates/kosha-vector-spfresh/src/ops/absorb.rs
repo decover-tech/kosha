@@ -29,12 +29,23 @@ use crate::point::{cosine_distance, mean_vector};
 use crate::posting::{Posting, PostingEntry, PostingId};
 use crate::{ClusterIndex, PostingSnapshot};
 
+/// `loose`: every posting is one entry with an empty `centroid`, and is
+/// centred on that entry's vector (see `ClusterIndex::absorb_loose`), so
+/// the vector needs no second copy as its centroid.
 pub(crate) fn absorb(
     index: &mut ClusterIndex,
     postings: Vec<PostingSnapshot>,
     candidates: usize,
+    loose: bool,
 ) -> Result<usize, VectorIndexError> {
     let dim = index.config.dim;
+    let centre = |p: &PostingSnapshot| -> usize {
+        if loose {
+            p.entries[0].1.len()
+        } else {
+            p.centroid.len()
+        }
+    };
     // Validate everything first: a failed call leaves the index untouched.
     for p in &postings {
         for (id, v) in &p.entries {
@@ -48,10 +59,10 @@ pub(crate) fn absorb(
                 return Err(VectorIndexError::DuplicateId(*id));
             }
         }
-        if !p.entries.is_empty() && p.centroid.len() != dim {
+        if !p.entries.is_empty() && centre(p) != dim {
             return Err(VectorIndexError::DimensionMismatch {
                 expected: dim,
-                got: p.centroid.len(),
+                got: centre(p),
             });
         }
     }
@@ -75,8 +86,13 @@ pub(crate) fn absorb(
         }
         if centroids.is_none() && index.active_posting_count() == 0 {
             // Nothing to absorb into: the posting comes over whole.
+            let centroid = if loose {
+                p.entries[0].1.clone()
+            } else {
+                p.centroid
+            };
             let pid = index.alloc_slot(Posting {
-                centroid: p.centroid,
+                centroid,
                 entries: Vec::new(),
             });
             for (id, vector) in p.entries {
@@ -94,7 +110,10 @@ pub(crate) fn absorb(
                         }),
                     )
                 })
-                .nearest(&p.centroid, candidates.max(1));
+                .nearest(
+                    if loose { &p.entries[0].1 } else { &p.centroid },
+                    candidates.max(1),
+                );
         for (id, vector) in p.entries {
             let target = near
                 .iter()
