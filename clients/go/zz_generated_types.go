@@ -177,8 +177,9 @@ const (
 
 // Defines values for V1WriteItemResultStatus.
 const (
-	V1WriteItemResultStatusApplied V1WriteItemResultStatus = "applied"
-	V1WriteItemResultStatusSkipped V1WriteItemResultStatus = "skipped"
+	V1WriteItemResultStatusApplied   V1WriteItemResultStatus = "applied"
+	V1WriteItemResultStatusSkipped   V1WriteItemResultStatus = "skipped"
+	V1WriteItemResultStatusUnchanged V1WriteItemResultStatus = "unchanged"
 )
 
 // KoshaServiceBranchNamespaceBody defines model for KoshaServiceBranchNamespaceBody.
@@ -246,11 +247,28 @@ type KoshaServiceDebugRecallBody struct {
 
 // KoshaServiceDeleteByQueryBody defines model for KoshaServiceDeleteByQueryBody.
 type KoshaServiceDeleteByQueryBody struct {
+	// Condition A conditional write (#729) or version-checked delete (#948):
+	// `{"field", "op", "ref": "new"}` compares the stored document's (or active
+	// versioned tombstone's) `field` with the incoming one's (`stored op new`), or
+	// `{"not_exists": true}` requires that no live document has the id (writes only).
+	Condition *V1WriteCondition `json:"condition,omitempty"`
+
 	// Filter Kosha-native filter (term/terms/range/bool/exists/geo_distance/ids/contains_tokens/...).
 	Filter *map[string]interface{} `json:"filter,omitempty"`
 
+	// Ids Document IDs to delete directly (#948). Mutually exclusive with `filter`/`query` and `items`.
+	// Combine with `condition` and `versions` for version-checked deletes.
+	Ids *[]string `json:"ids,omitempty"`
+
+	// Items Row items carrying `id` and `version`, used with `condition` (#948).
+	// Mutually exclusive with `filter`/`query`, `ids`, and `versions`.
+	Items *[]V1DeleteItem `json:"items,omitempty"`
+
 	// Query OpenSearch-style alias of `filter`.
 	Query *map[string]interface{} `json:"query,omitempty"`
+
+	// Versions Map of document ID -> version value (string or number) used with `ids` and `condition` (#948).
+	Versions *map[string]interface{} `json:"versions,omitempty"`
 }
 
 // KoshaServiceExistsBody defines model for KoshaServiceExistsBody.
@@ -272,9 +290,10 @@ type KoshaServiceIndexDocumentsBody struct {
 	// field out of its document. Equivalent to the same rows in `documents`.
 	Columns *map[string]interface{} `json:"columns,omitempty"`
 
-	// Condition A conditional write (#729): `{"field", "op", "ref": "new"}` compares the
-	// stored document's `field` with the incoming one's (`stored op new`), or
-	// `{"not_exists": true}` requires that no live document has the id.
+	// Condition A conditional write (#729) or version-checked delete (#948):
+	// `{"field", "op", "ref": "new"}` compares the stored document's (or active
+	// versioned tombstone's) `field` with the incoming one's (`stored op new`), or
+	// `{"not_exists": true}` requires that no live document has the id (writes only).
 	Condition *V1WriteCondition `json:"condition,omitempty"`
 
 	// DisableBackpressure Skip the unindexed-backlog 429 (#819): for bulk loaders that accept
@@ -354,9 +373,10 @@ type KoshaServiceReadDocumentBody struct {
 
 // KoshaServiceReplaceDocumentsBody defines model for KoshaServiceReplaceDocumentsBody.
 type KoshaServiceReplaceDocumentsBody struct {
-	// Condition A conditional write (#729): `{"field", "op", "ref": "new"}` compares the
-	// stored document's `field` with the incoming one's (`stored op new`), or
-	// `{"not_exists": true}` requires that no live document has the id.
+	// Condition A conditional write (#729) or version-checked delete (#948):
+	// `{"field", "op", "ref": "new"}` compares the stored document's (or active
+	// versioned tombstone's) `field` with the incoming one's (`stored op new`), or
+	// `{"not_exists": true}` requires that no live document has the id (writes only).
 	Condition *V1WriteCondition `json:"condition,omitempty"`
 
 	// DisableBackpressure eventual consistency. Body-size and storage limits still apply.
@@ -647,12 +667,24 @@ type V1DeleteBranchResponse struct {
 type V1DeleteByQueryResponse struct {
 	Deleted   *int64  `json:"deleted,omitempty"`
 	Namespace *string `json:"namespace,omitempty"`
+
+	// Results Present on version-checked deletes only (#948): per-item outcome in request order.
+	Results *[]V1WriteItemResult `json:"results,omitempty"`
 }
 
 // V1DeleteExportResponse defines model for v1DeleteExportResponse.
 type V1DeleteExportResponse struct {
 	// Body The JSON response body.
 	Body *map[string]interface{} `json:"body,omitempty"`
+}
+
+// V1DeleteItem One item of a version-checked delete (#948): document id and version value.
+type V1DeleteItem struct {
+	Id string `json:"id"`
+
+	// Version Version value (string or number) compared against the stored document or
+	// versioned tombstone under `condition`.
+	Version interface{} `json:"version"`
 }
 
 // V1DeleteNamespaceResponse defines model for v1DeleteNamespaceResponse.
@@ -1698,22 +1730,23 @@ type V1WildcardQuery struct {
 	Pattern         string `json:"pattern"`
 }
 
-// V1WriteCondition A conditional write (#729): `{"field", "op", "ref": "new"}` compares the
-// stored document's `field` with the incoming one's (`stored op new`), or
-// `{"not_exists": true}` requires that no live document has the id.
+// V1WriteCondition A conditional write (#729) or version-checked delete (#948):
+// `{"field", "op", "ref": "new"}` compares the stored document's (or active
+// versioned tombstone's) `field` with the incoming one's (`stored op new`), or
+// `{"not_exists": true}` requires that no live document has the id (writes only).
 type V1WriteCondition struct {
 	Field     *string             `json:"field,omitempty"`
 	NotExists *bool               `json:"not_exists,omitempty"`
 	Op        *V1WriteConditionOp `json:"op,omitempty"`
 
-	// Ref `"new"`: the incoming document's value of `field`.
+	// Ref `"new"`: the incoming document's or delete's value of `field`.
 	Ref *string `json:"ref,omitempty"`
 }
 
 // V1WriteConditionOp defines model for V1WriteCondition.Op.
 type V1WriteConditionOp string
 
-// V1WriteItemResult One document of a conditional write.
+// V1WriteItemResult One document of a conditional write (#729) or version-checked delete (#948).
 type V1WriteItemResult struct {
 	Id     *string                  `json:"id,omitempty"`
 	Status *V1WriteItemResultStatus `json:"status,omitempty"`

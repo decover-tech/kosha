@@ -320,7 +320,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Delete the documents matching a filter (tombstones). */
+        /** Delete documents matching a filter, by explicit IDs, or with a version check (#948). */
         post: operations["KoshaService_DeleteByQuery"];
         delete?: never;
         options?: never;
@@ -800,10 +800,25 @@ export interface components {
             top_k?: number;
         };
         KoshaServiceDeleteByQueryBody: {
+            condition?: components["schemas"]["v1WriteCondition"];
             /** @description Kosha-native filter (term/terms/range/bool/exists/geo_distance/ids/contains_tokens/...). */
             filter?: Record<string, unknown>;
+            /**
+             * @description Document IDs to delete directly (#948). Mutually exclusive with `filter`/`query` and `items`.
+             *     Combine with `condition` and `versions` for version-checked deletes.
+             */
+            ids?: string[];
+            /**
+             * @description Row items carrying `id` and `version`, used with `condition` (#948).
+             *     Mutually exclusive with `filter`/`query`, `ids`, and `versions`.
+             */
+            items?: components["schemas"]["v1DeleteItem"][];
             /** @description OpenSearch-style alias of `filter`. */
             query?: Record<string, unknown>;
+            /** @description Map of document ID -> version value (string or number) used with `ids` and `condition` (#948). */
+            versions?: {
+                [key: string]: unknown;
+            };
         };
         KoshaServiceExistsBody: {
             ids: string[];
@@ -1175,10 +1190,21 @@ export interface components {
             /** Format: int64 */
             deleted?: number;
             namespace?: string;
+            /** @description Present on version-checked deletes only (#948): per-item outcome in request order. */
+            results?: components["schemas"]["v1WriteItemResult"][];
         };
         v1DeleteExportResponse: {
             /** @description The JSON response body. */
             body?: Record<string, unknown>;
+        };
+        /** @description One item of a version-checked delete (#948): document id and version value. */
+        v1DeleteItem: {
+            id: string;
+            /**
+             * @description Version value (string or number) compared against the stored document or
+             *     versioned tombstone under `condition`.
+             */
+            version: unknown;
         };
         v1DeleteNamespaceResponse: {
             acknowledged?: boolean;
@@ -2202,23 +2228,24 @@ export interface components {
             pattern: string;
         };
         /**
-         * @description A conditional write (#729): `{"field", "op", "ref": "new"}` compares the
-         *     stored document's `field` with the incoming one's (`stored op new`), or
-         *     `{"not_exists": true}` requires that no live document has the id.
+         * @description A conditional write (#729) or version-checked delete (#948):
+         *     `{"field", "op", "ref": "new"}` compares the stored document's (or active
+         *     versioned tombstone's) `field` with the incoming one's (`stored op new`), or
+         *     `{"not_exists": true}` requires that no live document has the id (writes only).
          */
         v1WriteCondition: {
             field?: string;
             not_exists?: boolean;
             /** @enum {string} */
             op?: "lt" | "lte" | "eq";
-            /** @description `"new"`: the incoming document's value of `field`. */
+            /** @description `"new"`: the incoming document's or delete's value of `field`. */
             ref?: string;
         };
-        /** @description One document of a conditional write. */
+        /** @description One document of a conditional write (#729) or version-checked delete (#948). */
         v1WriteItemResult: {
             id?: string;
             /** @enum {string} */
-            status?: "applied" | "skipped";
+            status?: "applied" | "skipped" | "unchanged";
         };
     };
     responses: never;

@@ -2083,6 +2083,18 @@ impl WalWriter {
         self.append_record(&record)
     }
 
+    pub fn append_versioned_delete(
+        &self,
+        namespace: &NamespaceId,
+        ids: Vec<DocumentId>,
+        versioned_deletes: Vec<(DocumentId, kosha_core::VersionedTombstone)>,
+    ) -> Result<u64, KoshaError> {
+        let mut record = WalRecord::new(namespace.clone(), Vec::new());
+        record.deleted_ids = ids;
+        record.versioned_deletes = versioned_deletes;
+        self.append_record(&record)
+    }
+
     pub fn append_record(&self, record: &WalRecord) -> Result<u64, KoshaError> {
         let lsn = self.enqueue(self.encode(record));
         self.wait_durable(lsn)
@@ -2796,6 +2808,16 @@ impl StripedWalWriter {
         self.stripe_for(namespace).append_delete(namespace, ids)
     }
 
+    pub fn append_versioned_delete(
+        &self,
+        namespace: &NamespaceId,
+        ids: Vec<DocumentId>,
+        versioned_deletes: Vec<(DocumentId, kosha_core::VersionedTombstone)>,
+    ) -> Result<u64, KoshaError> {
+        self.stripe_for(namespace)
+            .append_versioned_delete(namespace, ids, versioned_deletes)
+    }
+
     pub fn clear_through(
         &self,
         namespace: &NamespaceId,
@@ -3173,6 +3195,10 @@ fn encode_record_with_compression(
 
 const VALUE_STRING: u8 = 0;
 const VALUE_F32: u8 = 1;
+/// Optional trailer tag appended after `deleted_ids` in v3 WAL records when
+/// `WalRecord::versioned_deletes` is non-empty (#948). Records without
+/// versioned tombstones emit the exact pre-#948 byte representation.
+const WAL_EXT_VERSIONED_DELETES: u8 = 1;
 
 fn field_type_code(field_type: FieldType) -> u8 {
     match field_type {
@@ -3254,6 +3280,16 @@ pub(crate) fn encode_record(record: &WalRecord) -> Vec<u8> {
     for id in &record.deleted_ids {
         put_str(&mut out, &id.0);
     }
+    if !record.versioned_deletes.is_empty() {
+        out.push(WAL_EXT_VERSIONED_DELETES);
+        out.extend_from_slice(&(record.versioned_deletes.len() as u32).to_le_bytes());
+        for (id, tombstone) in &record.versioned_deletes {
+            put_str(&mut out, &id.0);
+            put_str(&mut out, &tombstone.field);
+            put_str(&mut out, &tombstone.version);
+            out.extend_from_slice(&tombstone.deleted_at_ms.to_le_bytes());
+        }
+    }
     out
 }
 
@@ -3307,6 +3343,35 @@ fn decode_record(payload: &[u8]) -> Result<WalRecord, KoshaError> {
         let len = u32_value(input)? as usize;
         deleted_ids.push(DocumentId(string(input, len)?));
     }
+    let mut versioned_deletes = Vec::new();
+    if !input.is_empty() {
+        match take(input, 1)?[0] {
+            WAL_EXT_VERSIONED_DELETES => {
+                let count = u32_value(input)?;
+                if count == 0 {
+                    return Err(invalid("empty WAL versioned_deletes extension"));
+                }
+                for _ in 0..count {
+                    let len = u32_value(input)? as usize;
+                    let id = DocumentId(string(input, len)?);
+                    let len = u32_value(input)? as usize;
+                    let field = string(input, len)?;
+                    let len = u32_value(input)? as usize;
+                    let version = string(input, len)?;
+                    let deleted_at_ms = u64_value(input)?;
+                    versioned_deletes.push((
+                        id,
+                        kosha_core::VersionedTombstone {
+                            field,
+                            version,
+                            deleted_at_ms,
+                        },
+                    ));
+                }
+            }
+            _ => return Err(invalid("trailing WAL record bytes")),
+        }
+    }
     if !input.is_empty() {
         return Err(invalid("trailing WAL record bytes"));
     }
@@ -3314,6 +3379,7 @@ fn decode_record(payload: &[u8]) -> Result<WalRecord, KoshaError> {
         namespace,
         documents,
         deleted_ids,
+        versioned_deletes,
         timestamp,
     })
 }
@@ -3676,6 +3742,7 @@ fn decode_file(data: &[u8]) -> Result<Vec<WalRecord>, KoshaError> {
                     timestamp,
                     documents,
                     deleted_ids: Vec::new(),
+                    versioned_deletes: Vec::new(),
                 });
             }
             if !input.is_empty() {

@@ -233,7 +233,57 @@ class _Plan:
     @staticmethod
     def write_result(raw: Any, count: int) -> dict:
         written = raw.get("indexed_count", count) if isinstance(raw, Mapping) else count
-        return {"written": written}
+        out: dict = {"written": written}
+        if isinstance(raw, Mapping) and "results" in raw and raw["results"] is not None:
+            out["results"] = raw["results"]
+        return out
+
+    @staticmethod
+    def write_body(docs: list[dict], condition: Mapping | None) -> dict:
+        body: dict = {"documents": docs}
+        if condition is not None:
+            if not isinstance(condition, Mapping):
+                raise KoshaConfigError("condition must be a mapping")
+            body["condition"] = dict(condition)
+        return body
+
+    @staticmethod
+    def delete_body(
+        ids: Any = None,
+        *,
+        condition: Mapping | None = None,
+        versions: Mapping | None = None,
+        items: Sequence[Mapping] | None = None,
+    ) -> dict:
+        if items is not None:
+            if ids is not None or versions is not None:
+                raise KoshaConfigError("pass either items= or ids=/versions=, not both")
+            if condition is None or not isinstance(condition, Mapping):
+                raise KoshaConfigError("delete(items=...) requires condition=")
+            encoded_items: list[dict] = []
+            for item in items:
+                if not isinstance(item, Mapping):
+                    raise KoshaConfigError("each delete item must be a mapping with 'id' and 'version'")
+                entry = dict(item)
+                entry["id"] = D.doc_id({"id": entry.get("id")})
+                encoded_items.append(entry)
+            if not encoded_items:
+                raise KoshaConfigError("pass at least one delete item")
+            return {"items": encoded_items, "condition": dict(condition)}
+        if ids is None:
+            raise KoshaConfigError("pass ids or items")
+        encoded_ids = _Plan.ids(ids)
+        if condition is not None or versions is not None:
+            if condition is None or not isinstance(condition, Mapping):
+                raise KoshaConfigError("delete(versions=...) requires condition=")
+            if versions is None or not isinstance(versions, Mapping):
+                raise KoshaConfigError("conditional delete with ids requires versions=")
+            return {
+                "ids": encoded_ids,
+                "versions": {D.doc_id({"id": k}): v for k, v in versions.items()},
+                "condition": dict(condition),
+            }
+        return {"filter": {"terms": {"id": encoded_ids}}}
 
     @staticmethod
     def get_body(doc_id: str, select: Any, consistency: str | None) -> dict:
@@ -383,24 +433,31 @@ class Namespace(_NamespaceCommon):
         return self._t.request("DELETE", self._p.path())
 
     # Writes ----------------------------------------------------------------
-    def upsert(self, documents: Any) -> dict:
+    def upsert(self, documents: Any, *, condition: Mapping | None = None) -> dict:
         """Write whole documents: each replaces any stored document with its id."""
         docs = self._p.encode(documents)
-        return _Plan.write_result(self._post("documents", {"documents": docs}), len(docs))
+        return _Plan.write_result(self._post("documents", _Plan.write_body(docs, condition)), len(docs))
 
-    def update(self, documents: Any) -> dict:
+    def update(self, documents: Any, *, condition: Mapping | None = None) -> dict:
         """Merge the given fields into stored documents (fields not given are kept)."""
         docs = self._p.encode(documents, partial=True)
-        return _Plan.write_result(self._post("replace", {"documents": docs}), len(docs))
+        return _Plan.write_result(self._post("replace", _Plan.write_body(docs, condition)), len(docs))
 
     def bulk_upsert(self, documents: Iterable[Mapping], *, max_docs_per_batch: int = 500, max_bytes_per_batch: int = 8 * 1024 * 1024, concurrency: int = 2, on_error: str = "stop") -> dict:
         """Upsert any number of documents in byte/count-capped batches (same model as upsert)."""
         encoded = (D.encode_document(d, self._p.types) for d in documents)
         return native.bulk_index(self._t, self.name, encoded, max_docs_per_batch=max_docs_per_batch, max_bytes_per_batch=max_bytes_per_batch, concurrency=concurrency, on_error=on_error)
 
-    def delete(self, ids: Any) -> dict:
-        """Delete documents by id. Returns ``{"deleted": n}``."""
-        return self._post("delete", {"filter": {"terms": {"id": _Plan.ids(ids)}}})
+    def delete(
+        self,
+        ids: Any = None,
+        *,
+        condition: Mapping | None = None,
+        versions: Mapping | None = None,
+        items: Sequence[Mapping] | None = None,
+    ) -> dict:
+        """Delete documents by id, optionally version-checked via ``condition`` + ``versions`` or ``items``."""
+        return self._post("delete", _Plan.delete_body(ids, condition=condition, versions=versions, items=items))
 
     def delete_where(self, filter: Any) -> dict:
         if not filter:
@@ -531,13 +588,13 @@ class AsyncNamespace(_NamespaceCommon):
     async def drop(self) -> dict:
         return await self._t.request("DELETE", self._p.path())
 
-    async def upsert(self, documents: Any) -> dict:
+    async def upsert(self, documents: Any, *, condition: Mapping | None = None) -> dict:
         docs = self._p.encode(documents)
-        return _Plan.write_result(await self._post("documents", {"documents": docs}), len(docs))
+        return _Plan.write_result(await self._post("documents", _Plan.write_body(docs, condition)), len(docs))
 
-    async def update(self, documents: Any) -> dict:
+    async def update(self, documents: Any, *, condition: Mapping | None = None) -> dict:
         docs = self._p.encode(documents, partial=True)
-        return _Plan.write_result(await self._post("replace", {"documents": docs}), len(docs))
+        return _Plan.write_result(await self._post("replace", _Plan.write_body(docs, condition)), len(docs))
 
     async def bulk_upsert(self, documents: Iterable[Mapping] | AsyncIterable[Mapping], *, max_docs_per_batch: int = 500, max_bytes_per_batch: int = 8 * 1024 * 1024, concurrency: int = 2, on_error: str = "stop") -> dict:
         types = self._p.types
@@ -552,8 +609,15 @@ class AsyncNamespace(_NamespaceCommon):
 
         return await native.async_bulk_index(self._t, self.name, encoded(), max_docs_per_batch=max_docs_per_batch, max_bytes_per_batch=max_bytes_per_batch, concurrency=concurrency, on_error=on_error)
 
-    async def delete(self, ids: Any) -> dict:
-        return await self._post("delete", {"filter": {"terms": {"id": _Plan.ids(ids)}}})
+    async def delete(
+        self,
+        ids: Any = None,
+        *,
+        condition: Mapping | None = None,
+        versions: Mapping | None = None,
+        items: Sequence[Mapping] | None = None,
+    ) -> dict:
+        return await self._post("delete", _Plan.delete_body(ids, condition=condition, versions=versions, items=items))
 
     async def delete_where(self, filter: Any) -> dict:
         if not filter:

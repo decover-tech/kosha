@@ -281,6 +281,9 @@ struct NamespaceState {
     /// ([`Indexer::forget_committed_in`]) instead of tombstoning a later
     /// copy of the id.
     recovered_deletes: HashMap<DocumentId, u64>,
+    /// Versioned tombstones recovered from WAL records after the restored
+    /// manifest's checkpoint (#948), keyed by doc id with `(wal_seq, tombstone)`.
+    recovered_versioned_tombstones: HashMap<DocumentId, (u64, kosha_core::VersionedTombstone)>,
     replay_required: bool,
     /// The checkpoint of this writer's own WAL stream that the manifest it
     /// last adopted (a rebase, a restore) committed, lowered as well as
@@ -381,6 +384,9 @@ const MAX_PENDING_BASES: usize = 4;
 struct PublishedBase {
     segments: HashSet<SegmentId>,
     tombstones: HashMap<SegmentId, HashSet<u32>>,
+    /// Versioned tombstones at `published_version` (#948), so a rebase can
+    /// 3-way merge locally added/cleared tombstones with remote ones.
+    versioned_tombstones: std::collections::BTreeMap<String, kosha_core::VersionedTombstone>,
     /// The namespace schema as published (#220), so a rebase can tell a
     /// local, unpublished schema change from the remote's.
     schema: Option<kosha_core::NamespaceSchema>,
@@ -409,6 +415,7 @@ impl PublishedBase {
         Self {
             segments,
             tombstones,
+            versioned_tombstones: manifest.versioned_tombstones.clone(),
             schema: manifest.schema.clone(),
             wal_checkpoints,
         }
@@ -530,6 +537,7 @@ struct ManifestStamp {
     tombstoned_segments: usize,
     tombstones: usize,
     deletion_vectors: usize,
+    versioned_tombstones: usize,
 }
 
 impl ManifestStamp {
@@ -541,6 +549,7 @@ impl ManifestStamp {
             tombstoned_segments: state.tombstones.len(),
             tombstones: state.tombstones.values().map(HashSet::len).sum(),
             deletion_vectors: state.manifest.deletion_vectors.len(),
+            versioned_tombstones: state.manifest.versioned_tombstones.len(),
         }
     }
 }
@@ -582,6 +591,7 @@ impl NamespaceState {
             tail_epoch: 0,
             recovered: Vec::new(),
             recovered_deletes: HashMap::new(),
+            recovered_versioned_tombstones: HashMap::new(),
             replay_required: false,
             committed_through: 0,
             unpublished_flushes: Vec::new(),
@@ -957,6 +967,131 @@ fn default_total_fields_limit_from_env() -> Option<u32> {
 /// Default ceiling for `KOSHA_ADAPTIVE_FLUSH_MAX_DOCS` (#703).
 pub const DEFAULT_ADAPTIVE_FLUSH_MAX_DOCS: usize = 50_000;
 
+/// Default retention window for versioned delete tombstones
+/// (`KOSHA_VERSIONED_TOMBSTONE_GRACE`, #948): 7 days. Tombstones older than
+/// this are pruned during compaction.
+pub const DEFAULT_VERSIONED_TOMBSTONE_GRACE_SECS: u64 = 7 * 24 * 3600;
+
+fn parse_duration_grace(raw: &str) -> Option<Duration> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = s.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+    let (num, mult_ms): (&str, u64) = if let Some(n) = s.strip_suffix("ms") {
+        (n, 1)
+    } else if let Some(n) = s.strip_suffix('s') {
+        (n, 1_000)
+    } else if let Some(n) = s.strip_suffix('m') {
+        (n, 60_000)
+    } else if let Some(n) = s.strip_suffix('h') {
+        (n, 3_600_000)
+    } else {
+        (s.strip_suffix('d')?, 86_400_000)
+    };
+    let n: u64 = num.trim().parse().ok()?;
+    Some(Duration::from_millis(n.checked_mul(mult_ms)?))
+}
+
+fn versioned_tombstone_grace_from_env() -> Duration {
+    let default = Duration::from_secs(DEFAULT_VERSIONED_TOMBSTONE_GRACE_SECS);
+    match std::env::var("KOSHA_VERSIONED_TOMBSTONE_GRACE") {
+        Ok(v) if !v.trim().is_empty() => parse_duration_grace(&v).unwrap_or_else(|| {
+            eprintln!(
+                "WARN: invalid KOSHA_VERSIONED_TOMBSTONE_GRACE={v:?}, using default {}s",
+                DEFAULT_VERSIONED_TOMBSTONE_GRACE_SECS
+            );
+            default
+        }),
+        _ => default,
+    }
+}
+
+fn merge_versioned_tombstone(
+    map: &mut std::collections::BTreeMap<String, kosha_core::VersionedTombstone>,
+    id: &str,
+    incoming: kosha_core::VersionedTombstone,
+) -> bool {
+    if let Some(existing) = map.get(id) {
+        if existing.field == incoming.field {
+            if let Some(ord) =
+                kosha_core::compare_condition_values(&existing.version, &incoming.version)
+            {
+                if ord == std::cmp::Ordering::Greater {
+                    return false;
+                }
+                if ord == std::cmp::Ordering::Equal
+                    && existing.deleted_at_ms >= incoming.deleted_at_ms
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    map.insert(id.to_owned(), incoming);
+    true
+}
+
+fn prune_expired_versioned_tombstones_in(
+    map: &mut std::collections::BTreeMap<String, kosha_core::VersionedTombstone>,
+    now_ms: u64,
+    grace: Duration,
+) -> usize {
+    let grace_ms = u64::try_from(grace.as_millis()).unwrap_or(u64::MAX);
+    let before = map.len();
+    map.retain(|_, tomb| now_ms.saturating_sub(tomb.deleted_at_ms) < grace_ms);
+    before - map.len()
+}
+
+fn has_expired_versioned_tombstones_in(
+    map: &std::collections::BTreeMap<String, kosha_core::VersionedTombstone>,
+    now_ms: u64,
+    grace: Duration,
+) -> bool {
+    let grace_ms = u64::try_from(grace.as_millis()).unwrap_or(u64::MAX);
+    map.values()
+        .any(|tomb| now_ms.saturating_sub(tomb.deleted_at_ms) >= grace_ms)
+}
+
+fn merge_versioned_tombstones_three_way(
+    base: &std::collections::BTreeMap<String, kosha_core::VersionedTombstone>,
+    local: &std::collections::BTreeMap<String, kosha_core::VersionedTombstone>,
+    remote: &std::collections::BTreeMap<String, kosha_core::VersionedTombstone>,
+) -> std::collections::BTreeMap<String, kosha_core::VersionedTombstone> {
+    let mut merged = std::collections::BTreeMap::new();
+    let keys: HashSet<&String> = local.keys().chain(remote.keys()).collect();
+    for key in keys {
+        match (local.get(key), remote.get(key), base.get(key)) {
+            (Some(l), Some(r), _) => {
+                merged.insert(key.clone(), r.clone());
+                merge_versioned_tombstone(&mut merged, key, l.clone());
+            }
+            (Some(l), None, Some(b)) => {
+                // Remote removed/expired it; keep only if local updated it.
+                if l != b {
+                    merged.insert(key.clone(), l.clone());
+                }
+            }
+            (Some(l), None, None) => {
+                merged.insert(key.clone(), l.clone());
+            }
+            (None, Some(r), Some(b)) => {
+                // Local removed/expired it; keep only if remote updated it.
+                if r != b {
+                    merged.insert(key.clone(), r.clone());
+                }
+            }
+            (None, Some(r), None) => {
+                merged.insert(key.clone(), r.clone());
+            }
+            (None, None, _) => {}
+        }
+    }
+    merged
+}
+
 fn adaptive_flush_from_env() -> bool {
     matches!(
         std::env::var("KOSHA_ADAPTIVE_FLUSH")
@@ -1045,6 +1180,9 @@ pub struct Indexer {
     /// `NamespaceSchema::total_fields_limit` is unset (#704). `None` = unlimited.
     /// Read from `KOSHA_DEFAULT_TOTAL_FIELDS_LIMIT` (`0` or unset = unlimited).
     default_total_fields_limit: Option<u32>,
+    /// How long versioned delete tombstones are retained before compaction
+    /// prunes them (`KOSHA_VERSIONED_TOMBSTONE_GRACE`, #948).
+    versioned_tombstone_grace: Duration,
 }
 
 impl Indexer {
@@ -1141,6 +1279,7 @@ impl Indexer {
             post_durable_lease_check: Mutex::new(None),
             deletes_loads: std::sync::atomic::AtomicU64::new(0),
             default_total_fields_limit: default_total_fields_limit_from_env(),
+            versioned_tombstone_grace: versioned_tombstone_grace_from_env(),
         };
 
         // Recover un-flushed documents from WAL on startup: each namespace's
@@ -1195,8 +1334,25 @@ impl Indexer {
                 state.recovered_deletes.insert(id.clone(), seq);
                 deleted_at.insert(id, count);
             }
+            for (id, tomb) in record.versioned_deletes {
+                state.recovered_deletes.insert(id.clone(), seq);
+                deleted_at.insert(id.clone(), count);
+                let replace = match state.recovered_versioned_tombstones.get(&id) {
+                    Some((_, existing)) if existing.field == tomb.field => !matches!(
+                        kosha_core::compare_condition_values(&existing.version, &tomb.version),
+                        Some(std::cmp::Ordering::Greater)
+                    ),
+                    _ => true,
+                };
+                if replace {
+                    state
+                        .recovered_versioned_tombstones
+                        .insert(id.clone(), (seq, tomb.clone()));
+                }
+            }
             for doc in &record.documents {
                 state.recovered_deletes.remove(&doc.id);
+                state.recovered_versioned_tombstones.remove(&doc.id);
             }
             written.extend(record.documents.into_iter().map(|doc| (count, seq, doc)));
             namespace.get_or_insert(record.namespace);
@@ -1232,6 +1388,18 @@ impl Indexer {
     pub fn with_default_total_fields_limit(mut self, limit: Option<u32>) -> Self {
         self.default_total_fields_limit = limit.filter(|&n| n > 0);
         self
+    }
+
+    /// Override the versioned delete tombstone retention grace period (#948),
+    /// regardless of `KOSHA_VERSIONED_TOMBSTONE_GRACE`.
+    pub fn with_versioned_tombstone_grace(mut self, grace: Duration) -> Self {
+        self.versioned_tombstone_grace = grace;
+        self
+    }
+
+    /// Configured versioned delete tombstone retention grace period (#948).
+    pub fn versioned_tombstone_grace(&self) -> Duration {
+        self.versioned_tombstone_grace
     }
 
     /// Compact into segments whose documents are reordered by `mode`
@@ -1699,6 +1867,265 @@ impl Indexer {
         })
     }
 
+    /// Delete documents directly by ID, optionally persisting versioned
+    /// tombstones in the WAL and manifest (#948).
+    ///
+    /// Unlike [`Self::delete_by_query_measured`], this handles both buffered
+    /// and flushed copies without forcing an unrelated buffer flush, and works
+    /// on empty/uninitialized namespaces so an out-of-order conditional delete
+    /// can record a versioned tombstone before any upsert arrives.
+    pub fn delete_by_ids_measured(
+        &self,
+        namespace: &NamespaceId,
+        ids: &[DocumentId],
+        versioned: Vec<(DocumentId, kosha_core::VersionedTombstone)>,
+    ) -> Result<DeleteOutcome, KoshaError> {
+        if ids.is_empty() && versioned.is_empty() {
+            return Ok(DeleteOutcome::default());
+        }
+        self.ensure_deletes(namespace);
+        let all_ids: HashSet<DocumentId> = ids
+            .iter()
+            .cloned()
+            .chain(versioned.iter().map(|(id, _)| id.clone()))
+            .collect();
+        let handle = self.ns_handle(namespace);
+        let (_writes, _compact, _mutation, snapshot) = loop {
+            self.ensure_id_index(namespace, &handle)?;
+            let writes = Self::lock_writes(&handle);
+            Self::refuse_sharded_root(&handle, namespace)?;
+            if self.needs_recovery_hydration(namespace) {
+                self.flush_namespace(namespace)?;
+            }
+            let compact = handle.compact.lock().unwrap();
+            let mutation = handle.mutation.lock().unwrap();
+            let state = handle.state.lock().unwrap();
+            if state.id_index.is_some() {
+                let snapshot = state.clone();
+                drop(state);
+                break (writes, compact, mutation, snapshot);
+            }
+        };
+
+        let mut buffered_live_ids: HashSet<DocumentId> = HashSet::new();
+        let mut buffered_bytes = 0u64;
+        if let Some(buf) = snapshot.buffer.as_ref() {
+            for doc in buf.documents.iter().rev() {
+                if all_ids.contains(&doc.id) && buffered_live_ids.insert(doc.id.clone()) {
+                    buffered_bytes = buffered_bytes.saturating_add(approx_document_bytes(doc));
+                }
+            }
+        }
+
+        let mut flushed_by_seg: HashMap<SegmentId, (PathBuf, Vec<(DocumentId, u32)>)> =
+            HashMap::new();
+        let mut flushed_live_ids: HashSet<DocumentId> = HashSet::new();
+        for id in &all_ids {
+            for (seg, seq) in Self::live_upsert_locations(&snapshot, id) {
+                flushed_live_ids.insert(id.clone());
+                let entry = flushed_by_seg.entry(seg.clone()).or_insert_with(|| {
+                    (
+                        snapshot
+                            .manifest
+                            .segment_dir(&self.data_dir, namespace, seg),
+                        Vec::new(),
+                    )
+                });
+                entry.1.push((id.clone(), seq));
+            }
+        }
+
+        let mut flushed_bytes = 0u64;
+        let mut changes: Vec<(SegmentId, Vec<u32>)> = Vec::with_capacity(flushed_by_seg.len());
+        for (seg_id, (seg_dir, targets)) in flushed_by_seg {
+            let mut seqs: Vec<u32> = Vec::with_capacity(targets.len());
+            if seg_dir.exists() {
+                let reader = kosha_segment::SegmentReader::open_with_options(seg_dir, false)?;
+                for (id, seq) in targets {
+                    // Do not double-count bytes for an id whose buffered copy
+                    // already supersedes this flushed copy.
+                    if !buffered_live_ids.contains(&id) {
+                        if let Some((_, length)) = reader.doc_span(seq) {
+                            flushed_bytes = flushed_bytes.saturating_add(u64::from(length));
+                        }
+                    }
+                    seqs.push(seq);
+                }
+            } else {
+                for (_, seq) in targets {
+                    seqs.push(seq);
+                }
+            }
+            seqs.sort_unstable();
+            seqs.dedup();
+            if !seqs.is_empty() {
+                changes.push((seg_id, seqs));
+            }
+        }
+
+        let mut live_deleted_ids: Vec<DocumentId> = buffered_live_ids
+            .union(&flushed_live_ids)
+            .cloned()
+            .collect();
+        live_deleted_ids.sort_by(|a, b| a.0.cmp(&b.0));
+        let live_deleted_count = live_deleted_ids.len();
+        let stored_bytes = buffered_bytes.saturating_add(flushed_bytes);
+
+        fail::fail_point!("delete.persist.before");
+
+        let wal_lsn = if self.wal_enabled && (live_deleted_count > 0 || !versioned.is_empty()) {
+            let lsn = if versioned.is_empty() {
+                self.wal.append_delete(namespace, live_deleted_ids)?
+            } else {
+                self.wal
+                    .append_versioned_delete(namespace, live_deleted_ids, versioned.clone())?
+            };
+            Some(lsn)
+        } else {
+            None
+        };
+
+        let origin = self.wal.origin_for(namespace).to_owned();
+        let mut state = handle.state.lock().unwrap();
+        if let Some(lsn) = wal_lsn {
+            state.wal_sequence = state.wal_sequence.max(lsn);
+        }
+        if !buffered_live_ids.is_empty() {
+            if let Some(buf) = state.buffer.as_mut() {
+                buf.retain(|doc, _| !buffered_live_ids.contains(&doc.id));
+            }
+            state.tail_epoch += 1;
+        }
+        for (segment, seqs) in changes {
+            state.tombstones.entry(segment).or_default().extend(seqs);
+        }
+        let mut versioned_changed = false;
+        if versioned.is_empty() {
+            // An unconditional delete of a live buffered document clears any
+            // older manifest tombstone that the buffered upsert had superseded,
+            // so a pre-upsert tombstone cannot resurface after the buffer entry
+            // is removed.
+            for id in &buffered_live_ids {
+                state.recovered_versioned_tombstones.remove(id);
+                if state.manifest.versioned_tombstones.remove(&id.0).is_some() {
+                    versioned_changed = true;
+                }
+            }
+        }
+        for (id, tomb) in versioned {
+            state.recovered_versioned_tombstones.remove(&id);
+            if merge_versioned_tombstone(&mut state.manifest.versioned_tombstones, &id.0, tomb) {
+                versioned_changed = true;
+            }
+        }
+        if live_deleted_count > 0 || versioned_changed {
+            state.known = true;
+            state.manifest.version += 1;
+            state.manifest.tombstones = state.tombstones.clone();
+            state.shared_manifest = None;
+        }
+        // Only advance the WAL checkpoint when no other buffered documents
+        // remain unindexed; otherwise those documents must stay WAL-recoverable.
+        if let Some(lsn) = wal_lsn {
+            if state.buffer.as_ref().is_none_or(|b| b.documents.is_empty())
+                && state.flushing_docs.is_empty()
+            {
+                state.manifest.record_wal_checkpoint(origin, lsn);
+            }
+        }
+        Ok(DeleteOutcome {
+            documents: live_deleted_count,
+            stored_bytes: if live_deleted_count > 0 {
+                stored_bytes
+            } else {
+                0
+            },
+            segments_pruned: 0,
+        })
+    }
+
+    /// Active versioned tombstones for `ids` in `namespace` (#948).
+    ///
+    /// Combines the manifest's `versioned_tombstones` with any uncheckpointed
+    /// WAL-recovered versioned tombstones, excluding any id that currently has
+    /// a live unindexed document in the write buffer or in-flight flush.
+    pub fn versioned_tombstones_for(
+        &self,
+        namespace: &NamespaceId,
+        ids: &[DocumentId],
+    ) -> HashMap<DocumentId, kosha_core::VersionedTombstone> {
+        let mut out = HashMap::new();
+        if ids.is_empty() {
+            return out;
+        }
+        let Some(handle) = self.namespaces.read().unwrap().get(namespace).cloned() else {
+            return out;
+        };
+        let state = handle.state.lock().unwrap();
+        if !state.known && state.recovered_versioned_tombstones.is_empty() {
+            return out;
+        }
+        for id in ids {
+            if out.contains_key(id) {
+                continue;
+            }
+            let live_unindexed = state
+                .buffer
+                .as_ref()
+                .is_some_and(|b| b.doc_ids.contains(id))
+                || state.flushing_ids.contains(id);
+            if live_unindexed {
+                continue;
+            }
+            let manifest_tomb = state.manifest.versioned_tombstones.get(&id.0);
+            let recovered_tomb = state.recovered_versioned_tombstones.get(id).map(|(_, t)| t);
+            let chosen = match (manifest_tomb, recovered_tomb) {
+                (Some(m), Some(r)) => {
+                    if m.field == r.field {
+                        match kosha_core::compare_condition_values(&m.version, &r.version) {
+                            Some(std::cmp::Ordering::Greater) => Some(m.clone()),
+                            _ => Some(r.clone()),
+                        }
+                    } else {
+                        Some(r.clone())
+                    }
+                }
+                (Some(m), None) => Some(m.clone()),
+                (None, Some(r)) => Some(r.clone()),
+                (None, None) => None,
+            };
+            if let Some(tomb) = chosen {
+                out.insert(id.clone(), tomb);
+            }
+        }
+        out
+    }
+
+    /// Prune expired versioned delete tombstones from `namespace`'s manifest
+    /// without merging segments (#948). Returns how many tombstones were
+    /// removed (bumping `manifest.version` when non-zero so the caller can
+    /// publish the updated manifest).
+    pub fn prune_expired_versioned_tombstones(&self, namespace: &NamespaceId) -> usize {
+        let Some(handle) = self.namespaces.read().unwrap().get(namespace).cloned() else {
+            return 0;
+        };
+        let _compact = handle.compact.lock().unwrap();
+        let mut state = handle.state.lock().unwrap();
+        if !state.known || state.manifest.versioned_tombstones.is_empty() {
+            return 0;
+        }
+        let pruned = prune_expired_versioned_tombstones_in(
+            &mut state.manifest.versioned_tombstones,
+            unix_now_ms(),
+            self.versioned_tombstone_grace,
+        );
+        if pruned > 0 {
+            state.manifest.version += 1;
+            state.shared_manifest = None;
+        }
+        pruned
+    }
+
     /// Get tombstoned doc_seqs for a namespace, keyed by segment.
     pub fn get_tombstones(
         &self,
@@ -1741,6 +2168,13 @@ impl Indexer {
                 }
             }
         }
+        for chunk in &state.flushing_docs {
+            for doc in chunk.iter() {
+                if wanted.contains(&doc.id) {
+                    found.insert(doc.id.clone());
+                }
+            }
+        }
 
         if found.len() == wanted.len() {
             return Ok(found);
@@ -1755,7 +2189,7 @@ impl Indexer {
         }
         if let Some(index) = state.id_index.as_ref() {
             for id in ids {
-                if found.contains(id) {
+                if found.contains(id) || state.recovered_deletes.contains_key(id) {
                     continue;
                 }
                 let alive = index.get(id).any(|(seg, seq)| {
@@ -2980,6 +3414,11 @@ impl Indexer {
         let threshold = self.effective_doc_threshold(state);
         state.known = true;
         state.tail_epoch += 1;
+        if !state.recovered_versioned_tombstones.is_empty() {
+            for doc in &documents {
+                state.recovered_versioned_tombstones.remove(&doc.id);
+            }
+        }
         let buf = Self::buffer_mut_in(state, namespace.clone(), &self.data_dir, &self.bm25_params);
         buf.push_write(seq, documents);
         buf.documents.len() >= threshold
@@ -3015,6 +3454,7 @@ impl Indexer {
                     || (catch_up && (state.id_index_base.is_some() || state.id_index_catching_up)))
                 && !state.replay_required
                 && state.recovered_deletes.is_empty()
+                && state.recovered_versioned_tombstones.is_empty()
         };
         ready && handle.vector_dims.lock().unwrap().is_some()
     }
@@ -3211,6 +3651,10 @@ impl Indexer {
         if let Some(buffer) = state.buffer.as_mut() {
             buffer.retain(|doc, _| !ids.contains(&doc.id));
         }
+        for id in &ids {
+            state.manifest.versioned_tombstones.remove(&id.0);
+            state.recovered_versioned_tombstones.remove(*id);
+        }
         state.tail_epoch += 1;
         for (segment, seq) in locations {
             state.tombstones.entry(segment).or_default().insert(seq);
@@ -3252,10 +3696,14 @@ impl Indexer {
         // buffer holds the whole round's documents.
         let (ids, index) = {
             let state = handle.state.lock().unwrap();
-            if !state.replay_required && state.recovered_deletes.is_empty() {
+            if !state.replay_required
+                && state.recovered_deletes.is_empty()
+                && state.recovered_versioned_tombstones.is_empty()
+            {
                 return Ok(None);
             }
             let mut ids: HashSet<DocumentId> = state.recovered_deletes.keys().cloned().collect();
+            ids.extend(state.recovered_versioned_tombstones.keys().cloned());
             if state.replay_required {
                 if let Some(buffer) = state.buffer.as_ref() {
                     ids.extend(buffer.documents.iter().map(|d| d.id.clone()));
@@ -3299,11 +3747,15 @@ impl Indexer {
             for (segment, ids) in changes {
                 state.tombstones.entry(segment).or_default().extend(ids);
             }
+            for (id, (_, tomb)) in std::mem::take(&mut state.recovered_versioned_tombstones) {
+                merge_versioned_tombstone(&mut state.manifest.versioned_tombstones, &id.0, tomb);
+            }
             state.manifest.tombstones = state.tombstones.clone();
             state.manifest.version += 1;
             state.tail_epoch += 1;
             state.recovered_deletes.clear();
             state.replay_required = false;
+            state.shared_manifest = None;
         }
     }
 
@@ -3895,6 +4347,11 @@ impl Indexer {
                 }
                 state.unpublished_flushes.push(flush);
                 Self::remember_flushed_ids_in(&mut state, &seg_id, &docs);
+                if !state.manifest.versioned_tombstones.is_empty() {
+                    for doc in docs.iter() {
+                        state.manifest.versioned_tombstones.remove(&doc.id.0);
+                    }
+                }
                 state.known = true;
                 state.manifest.version += 1;
                 let entry = ManifestEntry::from_footer(&footer, &time_field);
@@ -4201,6 +4658,11 @@ impl Indexer {
         });
 
         Self::remember_flushed_ids_in(state, &seg_id, &docs);
+        if !state.manifest.versioned_tombstones.is_empty() {
+            for doc in &docs {
+                state.manifest.versioned_tombstones.remove(&doc.id.0);
+            }
+        }
 
         state.known = true;
         state.manifest.version += 1;
@@ -4479,7 +4941,18 @@ impl Indexer {
                 |seg_id: &SegmentId| manifest.segment_dir(&self.data_dir, namespace, seg_id);
             let plan = match select(manifest, &seg_dir) {
                 Some(p) => p,
-                None => return Ok(CompactResult::unchanged(segments_before)),
+                None => {
+                    let pruned = prune_expired_versioned_tombstones_in(
+                        &mut state.manifest.versioned_tombstones,
+                        unix_now_ms(),
+                        self.versioned_tombstone_grace,
+                    );
+                    if pruned > 0 {
+                        state.manifest.version += 1;
+                        state.shared_manifest = None;
+                    }
+                    return Ok(CompactResult::unchanged(segments_before));
+                }
             };
             let mut tombstones = HashMap::new();
             for entry in &plan.inputs {
@@ -4908,6 +5381,11 @@ impl Indexer {
                 .manifest
                 .segments
                 .retain(|e| !old_segment_ids.contains(&e.segment_id));
+            prune_expired_versioned_tombstones_in(
+                &mut state.manifest.versioned_tombstones,
+                unix_now_ms(),
+                self.versioned_tombstone_grace,
+            );
             state.manifest.version += 1;
             let merged_segment_id = seg_id.clone();
             if let Some(footer) = footer {
@@ -4976,9 +5454,22 @@ impl Indexer {
     /// Whether a scheduler should run a tiered compaction pass on `namespace`.
     pub fn needs_compaction(&self, namespace: &NamespaceId) -> bool {
         match self.manifest_cloned(namespace) {
-            Some(m) => needs_compaction(&m, &self.compaction_policy),
+            Some(m) => {
+                needs_compaction(&m, &self.compaction_policy)
+                    || self.has_expired_versioned_tombstones(&m)
+            }
             None => false,
         }
+    }
+
+    /// Whether `manifest` holds any versioned delete tombstones older than
+    /// `KOSHA_VERSIONED_TOMBSTONE_GRACE` (#948).
+    pub fn has_expired_versioned_tombstones(&self, manifest: &Manifest) -> bool {
+        has_expired_versioned_tombstones_in(
+            &manifest.versioned_tombstones,
+            unix_now_ms(),
+            self.versioned_tombstone_grace,
+        )
     }
 
     pub fn flush_all(&self) -> Result<(), KoshaError> {
@@ -5166,11 +5657,14 @@ impl Indexer {
         let mut state = handle.state.lock().unwrap();
         let buffered = state.buffer.as_ref().map_or(0, |b| b.documents.len());
         let unpublished_deletes = state.known
-            && PublishedBase::of(&state.manifest, &state.tombstones).tombstones
-                != state.published_base.tombstones;
+            && (PublishedBase::of(&state.manifest, &state.tombstones).tombstones
+                != state.published_base.tombstones
+                || state.manifest.versioned_tombstones
+                    != state.published_base.versioned_tombstones);
         if buffered > 0
             || !state.recovered.is_empty()
             || !state.recovered_deletes.is_empty()
+            || !state.recovered_versioned_tombstones.is_empty()
             || (state.known && state.manifest.version != state.published_version)
             || unpublished_deletes
         {
@@ -5503,6 +5997,7 @@ impl Indexer {
                 || !state.tombstones.is_empty()
                 || !state.recovered.is_empty()
                 || !state.recovered_deletes.is_empty()
+                || !state.recovered_versioned_tombstones.is_empty()
             {
                 return Ok(None);
             }
@@ -5543,7 +6038,8 @@ impl Indexer {
                         .is_some_and(|b| !b.documents.is_empty())
                     || !state.tombstones.is_empty()
                     || !state.recovered.is_empty()
-                    || !state.recovered_deletes.is_empty(),
+                    || !state.recovered_deletes.is_empty()
+                    || !state.recovered_versioned_tombstones.is_empty(),
                 manifest: state.manifest.clone(),
             })
         };
@@ -5714,7 +6210,8 @@ impl Indexer {
         }
         let pending = state.buffer.as_ref().map_or(0, |b| b.documents.len())
             + state.recovered.len()
-            + state.recovered_deletes.len();
+            + state.recovered_deletes.len()
+            + state.recovered_versioned_tombstones.len();
         if !state.manifest.segments.is_empty() || pending > 0 {
             return Err(KoshaError::InvalidQuery(
                 "namespace already holds documents; a shard count can only be set \
@@ -6263,7 +6760,9 @@ impl Indexer {
     pub fn needs_recovery_hydration(&self, namespace: &NamespaceId) -> bool {
         let handle = self.ns_handle(namespace);
         let state = handle.state.lock().unwrap();
-        state.replay_required || !state.recovered_deletes.is_empty()
+        state.replay_required
+            || !state.recovered_deletes.is_empty()
+            || !state.recovered_versioned_tombstones.is_empty()
     }
 
     /// Checkpoint in `manifest` that applies to this writer's own WAL stream
@@ -6313,6 +6812,11 @@ impl Indexer {
         let deletes = state.recovered_deletes.len();
         state.recovered_deletes.retain(|_, seq| *seq > checkpoint);
         changed |= state.recovered_deletes.len() != deletes;
+        let vt = state.recovered_versioned_tombstones.len();
+        state
+            .recovered_versioned_tombstones
+            .retain(|_, (seq, _)| *seq > checkpoint);
+        changed |= state.recovered_versioned_tombstones.len() != vt;
         if changed {
             state.tail_epoch += 1;
         }
@@ -6699,6 +7203,12 @@ impl Indexer {
                 }
             }
 
+            let versioned_tombstones = merge_versioned_tombstones_three_way(
+                &base.versioned_tombstones,
+                &state.manifest.versioned_tombstones,
+                &remote.versioned_tombstones,
+            );
+
             let manifest = Manifest {
                 version: state.manifest.version.max(remote.version) + 1,
                 segments,
@@ -6708,6 +7218,7 @@ impl Indexer {
                 wal_origin,
                 wal_checkpoints: merged_wal_checkpoints,
                 tombstones: tombstones.clone(),
+                versioned_tombstones,
                 // Rebuilt from `tombstones` by `prepare_publication`.
                 deletion_vectors: Default::default(),
                 deletion_snapshot: None,
@@ -14053,6 +14564,170 @@ mod tests {
         assert!(idx.forget_indexed_namespace(&ns));
         idx.restore_manifest(ns.clone(), committed);
         assert_eq!(wal_sequence(&idx, &ns), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_by_ids_keeps_unflushed_buffer_recoverable_in_wal() {
+        let dir = std::env::temp_dir().join(format!("kosha-vdel-wal-cp-{}", uuid::Uuid::new_v4()));
+        let ns = NamespaceId("docs".into());
+        let doc = |id: &str| Document {
+            id: DocumentId(id.into()),
+            fields: vec![Field::text("text", id)],
+        };
+
+        let published_manifest = {
+            let idx = Indexer::new(dir.clone()).with_flush_threshold(100);
+            idx.index_documents(ns.clone(), vec![doc("flushed")])
+                .unwrap();
+            idx.flush_namespace(&ns).unwrap();
+            let _ = publish(&idx, &ns);
+
+            // Buffer `kept` (unflushed) and `victim` (unflushed), then delete `victim`
+            // with a versioned tombstone and publish the manifest WITHOUT flushing `kept`.
+            idx.index_documents(ns.clone(), vec![doc("kept"), doc("victim")])
+                .unwrap();
+            let tomb = kosha_core::VersionedTombstone {
+                field: "version".into(),
+                version: "5".into(),
+                deleted_at_ms: unix_now_ms(),
+            };
+            let out = idx
+                .delete_by_ids_measured(
+                    &ns,
+                    &[DocumentId("victim".into())],
+                    vec![(DocumentId("victim".into()), tomb)],
+                )
+                .unwrap();
+            assert_eq!(out.documents, 1);
+            publish(&idx, &ns)
+        };
+
+        // Restart from disk + published manifest: `kept` MUST still be recovered from WAL
+        // (because `delete_by_ids_measured` did not advance `wal_checkpoint` past it),
+        // while `victim` remains deleted with its versioned tombstone intact.
+        let recovered = Indexer::new(dir.clone()).with_flush_threshold(100);
+        recovered.restore_manifest(ns.clone(), published_manifest);
+        let ids = [
+            DocumentId("flushed".into()),
+            DocumentId("kept".into()),
+            DocumentId("victim".into()),
+        ];
+        let alive = recovered.existing_ids(&ns, &ids).unwrap();
+        assert!(alive.contains(&DocumentId("flushed".into())));
+        assert!(alive.contains(&DocumentId("kept".into())));
+        assert!(!alive.contains(&DocumentId("victim".into())));
+        let tombs = recovered.versioned_tombstones_for(&ns, &ids);
+        assert_eq!(tombs[&DocumentId("victim".into())].version, "5");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rebase_merges_versioned_tombstones_three_way() {
+        let dir = std::env::temp_dir().join(format!("kosha-vdel-rebase-{}", uuid::Uuid::new_v4()));
+        let ns = NamespaceId("docs".into());
+        let tomb = |v: &str| kosha_core::VersionedTombstone {
+            field: "version".into(),
+            version: v.into(),
+            deleted_at_ms: 1_800_000_000_000,
+        };
+
+        let idx = Indexer::new(dir.clone()).with_flush_threshold(100);
+        // Base published manifest holds tombstone `shared` at v5 and `remote_cleared` at v3.
+        idx.delete_by_ids_measured(
+            &ns,
+            &[],
+            vec![
+                (DocumentId("shared".into()), tomb("5")),
+                (DocumentId("remote_cleared".into()), tomb("3")),
+            ],
+        )
+        .unwrap();
+        let base_manifest = publish(&idx, &ns);
+
+        // Local writer adds `local_only` at v9 and raises `shared` to v8.
+        idx.delete_by_ids_measured(
+            &ns,
+            &[],
+            vec![
+                (DocumentId("local_only".into()), tomb("9")),
+                (DocumentId("shared".into()), tomb("8")),
+            ],
+        )
+        .unwrap();
+
+        // Remote writer (from base) clears `remote_cleared`, adds `remote_only` at v4,
+        // and sets `shared` to v6 (lower than local v8).
+        let mut remote = base_manifest.clone();
+        remote.version += 1;
+        remote.versioned_tombstones.remove("remote_cleared");
+        remote
+            .versioned_tombstones
+            .insert("remote_only".into(), tomb("4"));
+        remote
+            .versioned_tombstones
+            .insert("shared".into(), tomb("6"));
+
+        let outcome = idx.rebase_onto(&ns, remote).unwrap();
+        assert_eq!(outcome, RebaseOutcome::Rebased);
+        let merged = idx.manifest(&ns).unwrap();
+        assert_eq!(merged.versioned_tombstones["shared"].version, "8");
+        assert_eq!(merged.versioned_tombstones["local_only"].version, "9");
+        assert_eq!(merged.versioned_tombstones["remote_only"].version, "4");
+        assert!(!merged.versioned_tombstones.contains_key("remote_cleared"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unconditional_id_delete_clears_superseded_versioned_tombstone_of_buffered_doc() {
+        let dir =
+            std::env::temp_dir().join(format!("kosha-vdel-uncond-buf-{}", uuid::Uuid::new_v4()));
+        let ns = NamespaceId("docs".into());
+        let id = DocumentId("doc-1".into());
+        let tomb7 = kosha_core::VersionedTombstone {
+            field: "version".into(),
+            version: "7".into(),
+            deleted_at_ms: unix_now_ms(),
+        };
+
+        let idx = Indexer::new(dir.clone()).with_flush_threshold(100);
+        // 1. Versioned delete at v7 records tombstone in manifest.
+        idx.delete_by_ids_measured(&ns, &[], vec![(id.clone(), tomb7)])
+            .unwrap();
+        assert_eq!(
+            idx.versioned_tombstones_for(&ns, std::slice::from_ref(&id))
+                .get(&id)
+                .map(|t| t.version.as_str()),
+            Some("7")
+        );
+
+        // 2. Newer v8 upsert lands in the unflushed buffer (manifest tombstone not flushed yet).
+        idx.index_documents(
+            ns.clone(),
+            vec![Document {
+                id: id.clone(),
+                fields: vec![Field::integer("version", 8), Field::text("text", "alive")],
+            }],
+        )
+        .unwrap();
+        assert!(idx
+            .versioned_tombstones_for(&ns, std::slice::from_ref(&id))
+            .is_empty());
+
+        // 3. Unconditional delete by ID removes the buffered doc and MUST NOT resurrect stale v7 tombstone.
+        let out = idx
+            .delete_by_ids_measured(&ns, std::slice::from_ref(&id), Vec::new())
+            .unwrap();
+        assert_eq!(out.documents, 1);
+        assert!(idx
+            .existing_ids(&ns, std::slice::from_ref(&id))
+            .unwrap()
+            .is_empty());
+        assert!(
+            idx.versioned_tombstones_for(&ns, std::slice::from_ref(&id))
+                .is_empty(),
+            "stale pre-upsert versioned tombstone must not resurface after unconditional delete"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

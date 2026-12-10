@@ -7,6 +7,24 @@ independent of the server's crate version; see `docs/api/versioning.md`.
 
 Sections: Added, Changed, Deprecated, Removed.
 
+## [1.14.0]
+
+### Added
+
+- Version-checked deletes and direct ID deletes on
+  `POST /v1/namespaces/{namespace}/delete` (#948): accepts `ids` (with
+  optional `condition` + `versions` map) or `items: [{"id", "version"}]`
+  with `condition` (`field`, `op`: `lt` | `lte` | `eq`, `ref: "new"`),
+  returning per-item `results: [{"id", "status": "applied" | "skipped" | "unchanged"}]`.
+  Applied conditional deletes persist versioned tombstones in the WAL and
+  manifest (retained for `KOSHA_VERSIONED_TOMBSTONE_GRACE`, default `7d`,
+  pruned during compaction) so stale out-of-order upserts or replaces
+  cannot resurrect deleted IDs.
+- `"unchanged"` status in `WriteItemResult.status` (#948): retrying an
+  identical conditional `op: "lt"` upsert, replace, or version-checked
+  delete at the exact same version reports `"unchanged"` instead of
+  `"skipped"`.
+
 ## [1.13.0]
 
 ### Added

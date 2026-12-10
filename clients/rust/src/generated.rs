@@ -64,12 +64,25 @@ pub struct KoshaServiceDebugRecallBody {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct KoshaServiceDeleteByQueryBody {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<V1WriteCondition>,
     /// Kosha-native filter (term/terms/range/bool/exists/geo_distance/ids/contains_tokens/...).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter: Option<serde_json::Value>,
+    /// Document IDs to delete directly (#948). Mutually exclusive with `filter`/`query` and `items`.
+    /// Combine with `condition` and `versions` for version-checked deletes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ids: Option<Vec<String>>,
+    /// Row items carrying `id` and `version`, used with `condition` (#948).
+    /// Mutually exclusive with `filter`/`query`, `ids`, and `versions`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items: Option<Vec<V1DeleteItem>>,
     /// OpenSearch-style alias of `filter`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query: Option<serde_json::Value>,
+    /// Map of document ID -> version value (string or number) used with `ids` and `condition` (#948).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub versions: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -490,6 +503,9 @@ pub struct V1DeleteByQueryResponse {
     pub deleted: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
+    /// Present on version-checked deletes only (#948): per-item outcome in request order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub results: Option<Vec<V1WriteItemResult>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -497,6 +513,15 @@ pub struct V1DeleteExportResponse {
     /// The JSON response body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<serde_json::Value>,
+}
+
+/// One item of a version-checked delete (#948): document id and version value.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct V1DeleteItem {
+    pub id: String,
+    /// Version value (string or number) compared against the stored document or
+    /// versioned tombstone under `condition`.
+    pub version: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1646,9 +1671,10 @@ pub struct V1WildcardQuery {
     pub pattern: String,
 }
 
-/// A conditional write (#729): `{"field", "op", "ref": "new"}` compares the
-/// stored document's `field` with the incoming one's (`stored op new`), or
-/// `{"not_exists": true}` requires that no live document has the id.
+/// A conditional write (#729) or version-checked delete (#948):
+/// `{"field", "op", "ref": "new"}` compares the stored document's (or active
+/// versioned tombstone's) `field` with the incoming one's (`stored op new`), or
+/// `{"not_exists": true}` requires that no live document has the id (writes only).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct V1WriteCondition {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1657,12 +1683,12 @@ pub struct V1WriteCondition {
     pub not_exists: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub op: Option<String>,
-    /// `"new"`: the incoming document's value of `field`.
+    /// `"new"`: the incoming document's or delete's value of `field`.
     #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
     pub r#ref: Option<String>,
 }
 
-/// One document of a conditional write.
+/// One document of a conditional write (#729) or version-checked delete (#948).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct V1WriteItemResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1757,3 +1783,4 @@ pub const V1_WRITE_CONDITION_OP_LTE: &str = "lte";
 pub const V1_WRITE_CONDITION_OP_EQ: &str = "eq";
 pub const V1_WRITE_ITEM_RESULT_STATUS_APPLIED: &str = "applied";
 pub const V1_WRITE_ITEM_RESULT_STATUS_SKIPPED: &str = "skipped";
+pub const V1_WRITE_ITEM_RESULT_STATUS_UNCHANGED: &str = "unchanged";

@@ -349,14 +349,28 @@ class Namespace:
         return self._call("POST", "shards", {"shards": validate_shard_count(shards)}, headers=headers)
 
     def upsert(
-        self, documents: Sequence[dict], *, headers: dict[str, str] | None = None
+        self,
+        documents: Sequence[dict],
+        *,
+        condition: dict | None = None,
+        headers: dict[str, str] | None = None,
     ) -> dict:
-        return self._call("POST", "documents", {"documents": list(documents)}, headers=headers)
+        body: dict = {"documents": list(documents)}
+        if condition is not None:
+            body["condition"] = dict(condition)
+        return self._call("POST", "documents", body, headers=headers)
 
     def merge(
-        self, documents: Sequence[dict], *, headers: dict[str, str] | None = None
+        self,
+        documents: Sequence[dict],
+        *,
+        condition: dict | None = None,
+        headers: dict[str, str] | None = None,
     ) -> dict:
-        return self._call("POST", "replace", {"documents": list(documents)}, headers=headers)
+        body: dict = {"documents": list(documents)}
+        if condition is not None:
+            body["condition"] = dict(condition)
+        return self._call("POST", "replace", body, headers=headers)
 
     def search(self, body: dict, *, headers: dict[str, str] | None = None) -> dict:
         return self._call(
