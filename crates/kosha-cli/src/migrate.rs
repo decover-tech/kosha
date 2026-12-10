@@ -1,13 +1,15 @@
-//! `kosha migrate` subcommand (#961, #962).
+//! `kosha migrate` subcommand (#961, #962, #963).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use clap::{Args, ValueEnum};
+use clap::{Args, Subcommand, ValueEnum};
 use kosha_migrate::{
-    build_file_connector, FieldMappingConfig, FileSourceKind, HttpKoshaSink, HttpSinkConfig,
-    MigrationConfig, MigrationEngine, MigrationReport,
+    analyze_query_log_file, build_file_connector, format_query_analysis_report,
+    DeleteReconcileReport, ElasticsearchConnector, EsAuth, EsConnectorConfig, EsFlavor,
+    EsObjectMode, EsReadMode, FieldMappingConfig, FileSourceKind, HttpKoshaSink, HttpSinkConfig,
+    MigrationConfig, MigrationEngine, MigrationReport, SourceConnector,
 };
 
 use crate::config::Connection;
@@ -18,32 +20,161 @@ pub enum MigrateSource {
     Arrow,
     Jsonl,
     Csv,
+    Elasticsearch,
+    Opensearch,
 }
 
-impl From<MigrateSource> for FileSourceKind {
-    fn from(s: MigrateSource) -> Self {
-        match s {
-            MigrateSource::Parquet => FileSourceKind::Parquet,
-            MigrateSource::Arrow => FileSourceKind::Arrow,
-            MigrateSource::Jsonl => FileSourceKind::Jsonl,
-            MigrateSource::Csv => FileSourceKind::Csv,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum QueryLogSource {
+    Elasticsearch,
+    Opensearch,
+}
+
+impl QueryLogSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            QueryLogSource::Elasticsearch => "elasticsearch",
+            QueryLogSource::Opensearch => "opensearch",
         }
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliEsReadMode {
+    Auto,
+    Pit,
+    Scroll,
+}
+
+impl From<CliEsReadMode> for EsReadMode {
+    fn from(m: CliEsReadMode) -> Self {
+        match m {
+            CliEsReadMode::Auto => EsReadMode::Auto,
+            CliEsReadMode::Pit => EsReadMode::Pit,
+            CliEsReadMode::Scroll => EsReadMode::Scroll,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliEsObjectMode {
+    Flatten,
+    FlattenAll,
+    JsonKeyword,
+}
+
+impl From<CliEsObjectMode> for EsObjectMode {
+    fn from(m: CliEsObjectMode) -> Self {
+        match m {
+            CliEsObjectMode::Flatten => EsObjectMode::Flatten,
+            CliEsObjectMode::FlattenAll => EsObjectMode::FlattenAll,
+            CliEsObjectMode::JsonKeyword => EsObjectMode::JsonKeyword,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MigrateSubcommand {
+    /// Analyze a JSONL log of captured Elasticsearch/OpenSearch _search queries
+    /// for Kosha compatibility and rewrite hints
+    AnalyzeQueries(AnalyzeQueriesArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct AnalyzeQueriesArgs {
+    /// Source query dialect
+    #[arg(long, value_enum, default_value_t = QueryLogSource::Elasticsearch)]
+    pub from: QueryLogSource,
+
+    /// Path to JSONL file of captured _search request bodies
+    #[arg(short = 'i', long = "input", value_name = "PATH")]
+    pub input: PathBuf,
+
+    /// Optional path to docs/compat/opensearch.json to enrich compatibility notes
+    #[arg(long = "compat-matrix", value_name = "PATH")]
+    pub compat_matrix: Option<PathBuf>,
+}
+
 #[derive(Debug, Args)]
 pub struct MigrateArgs {
+    #[command(subcommand)]
+    pub command: Option<MigrateSubcommand>,
+
     /// Source format to migrate from
     #[arg(long, value_enum)]
-    pub from: MigrateSource,
+    pub from: Option<MigrateSource>,
 
-    /// Source path, glob, directory, or object-store URI (s3://..., gs://...)
+    /// Source path, glob, directory, object-store URI (s3://..., gs://...), or ES/OS URL
     #[arg(long)]
-    pub uri: String,
+    pub uri: Option<String>,
 
     /// Target Kosha namespace
     #[arg(short = 'n', long)]
-    pub namespace: String,
+    pub namespace: Option<String>,
+
+    /// Source Elasticsearch/OpenSearch index or alias name (optional if embedded in --uri path)
+    #[arg(long)]
+    pub index: Option<String>,
+
+    /// Elasticsearch/OpenSearch HTTP Basic auth username
+    #[arg(long, env = "ELASTICSEARCH_USER")]
+    pub es_user: Option<String>,
+
+    /// Elasticsearch/OpenSearch HTTP Basic auth password
+    #[arg(long, env = "ELASTICSEARCH_PASSWORD")]
+    pub es_password: Option<String>,
+
+    /// Elasticsearch API key (id:api_key or base64-encoded token; sent as `Authorization: ApiKey ...`)
+    #[arg(long, env = "ELASTICSEARCH_API_KEY")]
+    pub es_api_key: Option<String>,
+
+    /// Bearer token for Elasticsearch/OpenSearch auth
+    #[arg(long, env = "ELASTICSEARCH_BEARER_TOKEN")]
+    pub es_bearer_token: Option<String>,
+
+    /// Sign Elasticsearch/OpenSearch requests with AWS SigV4 (uses AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_SESSION_TOKEN)
+    #[arg(long)]
+    pub aws_sigv4: bool,
+
+    /// AWS region for --aws-sigv4
+    #[arg(long, env = "AWS_REGION")]
+    pub aws_region: Option<String>,
+
+    /// AWS SigV4 service name (`es` for Amazon OpenSearch Service, `aoss` for OpenSearch Serverless)
+    #[arg(long, default_value = "es")]
+    pub aws_service: String,
+
+    /// Pagination strategy for ES/OS (`auto` prefers PIT + search_after and falls back to scroll)
+    #[arg(long, value_enum, default_value_t = CliEsReadMode::Auto)]
+    pub es_read_mode: CliEsReadMode,
+
+    /// Page size per ES/OS search request
+    #[arg(long, default_value_t = 1000)]
+    pub es_page_size: usize,
+
+    /// Keep-alive duration for ES/OS PIT or scroll contexts (e.g. 2m, 5m)
+    #[arg(long, default_value = "2m")]
+    pub es_keep_alive: String,
+
+    /// How ES/OS object and nested fields are mapped to Kosha fields
+    #[arg(long, value_enum, default_value_t = CliEsObjectMode::Flatten)]
+    pub es_object_mode: CliEsObjectMode,
+
+    /// Timestamp/watermark field for incremental delta catch-up (e.g. updated_at)
+    #[arg(long, requires = "since")]
+    pub since_field: Option<String>,
+
+    /// Lower-bound value (inclusive) for --since-field delta catch-up
+    #[arg(long, requires = "since_field")]
+    pub since: Option<String>,
+
+    /// After copying, diff source vs Kosha document IDs and delete stale Kosha documents
+    #[arg(long)]
+    pub reconcile_deletes: bool,
+
+    /// Skip TLS certificate verification when talking to self-signed ES/OS clusters
+    #[arg(long)]
+    pub insecure_tls: bool,
 
     /// Inspect source schema, partition counts, and compatibility without writing
     #[arg(long)]
@@ -85,7 +216,7 @@ pub struct MigrateArgs {
     #[arg(long, default_value = ",")]
     pub csv_delimiter: String,
 
-    /// Parallel worker threads
+    /// Parallel worker threads (also controls ES/OS slice count)
     #[arg(long, default_value_t = 4)]
     pub workers: usize,
 
@@ -132,6 +263,13 @@ pub struct MigrateArgs {
     /// Per-request HTTP timeout in seconds
     #[arg(long, default_value_t = 120)]
     pub timeout: u64,
+}
+
+impl MigrateArgs {
+    /// True when the command runs without requiring a live Kosha server connection.
+    pub fn is_offline(&self) -> bool {
+        self.dry_run || self.command.is_some()
+    }
 }
 
 pub fn parse_mapping(args: &MigrateArgs) -> Result<FieldMappingConfig, Box<dyn std::error::Error>> {
@@ -191,16 +329,75 @@ fn parse_delimiter(raw: &str) -> Result<u8, Box<dyn std::error::Error>> {
     }
 }
 
+fn build_es_auth(args: &MigrateArgs) -> Result<EsAuth, Box<dyn std::error::Error>> {
+    if args.aws_sigv4 {
+        let region = args
+            .aws_region
+            .clone()
+            .or_else(|| std::env::var("AWS_DEFAULT_REGION").ok())
+            .ok_or("--aws-sigv4 requires --aws-region or AWS_REGION")?;
+        let access_key_id = std::env::var("AWS_ACCESS_KEY_ID")
+            .map_err(|_| "--aws-sigv4 requires AWS_ACCESS_KEY_ID in the environment")?;
+        let secret_access_key = std::env::var("AWS_SECRET_ACCESS_KEY")
+            .map_err(|_| "--aws-sigv4 requires AWS_SECRET_ACCESS_KEY in the environment")?;
+        let session_token = std::env::var("AWS_SESSION_TOKEN").ok();
+        return Ok(EsAuth::AwsSigV4 {
+            region,
+            service: args.aws_service.clone(),
+            access_key_id,
+            secret_access_key,
+            session_token,
+        });
+    }
+    if let Some(api_key) = &args.es_api_key {
+        return Ok(EsAuth::ApiKey(api_key.clone()));
+    }
+    if let Some(token) = &args.es_bearer_token {
+        return Ok(EsAuth::Bearer(token.clone()));
+    }
+    if let Some(user) = &args.es_user {
+        return Ok(EsAuth::Basic {
+            username: user.clone(),
+            password: args.es_password.clone().unwrap_or_default(),
+        });
+    }
+    Ok(EsAuth::None)
+}
+
 pub fn run_migrate(
     args: &MigrateArgs,
     conn: Option<&Connection>,
     json_output: bool,
 ) -> Result<ExitCode, Box<dyn std::error::Error>> {
-    let mapping = parse_mapping(args)?;
-    let delimiter = parse_delimiter(&args.csv_delimiter)?;
-    let connector = build_file_connector(args.from.into(), &args.uri, mapping, Some(delimiter))?;
+    if let Some(MigrateSubcommand::AnalyzeQueries(aq)) = &args.command {
+        let report =
+            analyze_query_log_file(&aq.input, aq.from.as_str(), aq.compat_matrix.as_deref())?;
+        if json_output {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            print!("{}", format_query_analysis_report(&report));
+        }
+        return Ok(if report.unsupported_count > 0 {
+            ExitCode::from(2)
+        } else {
+            ExitCode::SUCCESS
+        });
+    }
 
-    let mut cfg = MigrationConfig::new(&args.namespace);
+    let from = args
+        .from
+        .ok_or("--from <source> is required (or use `kosha migrate analyze-queries`)")?;
+    let uri = args
+        .uri
+        .as_deref()
+        .ok_or("--uri <path-or-url> is required")?;
+    let namespace = args
+        .namespace
+        .as_deref()
+        .ok_or("--namespace <ns> is required")?;
+
+    let mapping = parse_mapping(args)?;
+    let mut cfg = MigrationConfig::new(namespace);
     cfg.dry_run = args.dry_run;
     cfg.emit_schema = args.emit_schema.clone();
     cfg.create_schema = !args.no_create_schema;
@@ -211,7 +408,7 @@ pub fn run_migrate(
     cfg.resume = args.resume;
     cfg.dlq_file = args.dlq.clone();
     cfg.verify = !args.no_verify;
-    cfg.allow_extra = args.allow_extra;
+    cfg.allow_extra = args.allow_extra || args.since_field.is_some();
     cfg.limit = args.limit;
     cfg.max_segments_before_throttle = args.max_segments_before_throttle;
     cfg.quiet = json_output;
@@ -225,16 +422,71 @@ pub fn run_migrate(
         Some(HttpKoshaSink::new(sink_cfg)?)
     };
 
-    let report = MigrationEngine::run(
-        connector.as_ref(),
-        sink.as_ref().map(|s| s as &dyn kosha_migrate::KoshaSink),
-        &cfg,
-    )?;
+    let (report, reconcile_report): (MigrationReport, Option<DeleteReconcileReport>) = match from {
+        MigrateSource::Elasticsearch | MigrateSource::Opensearch => {
+            let flavor = if from == MigrateSource::Opensearch {
+                EsFlavor::OpenSearch
+            } else {
+                EsFlavor::Elasticsearch
+            };
+            let mut es_cfg =
+                EsConnectorConfig::new(uri, args.index.as_deref().unwrap_or(""), flavor);
+            es_cfg.auth = build_es_auth(args)?;
+            es_cfg.read_mode = args.es_read_mode.into();
+            es_cfg.slices = args.workers.max(1);
+            es_cfg.page_size = args.es_page_size.max(1);
+            es_cfg.keep_alive = args.es_keep_alive.clone();
+            es_cfg.since_field = args.since_field.clone();
+            es_cfg.since = args.since.clone();
+            es_cfg.object_mode = args.es_object_mode.into();
+            es_cfg.timeout = Duration::from_secs(args.timeout);
+            es_cfg.mapping = mapping;
+            es_cfg.insecure_tls = args.insecure_tls;
+
+            let connector = ElasticsearchConnector::new(es_cfg)?;
+            let rep = MigrationEngine::run(
+                &connector,
+                sink.as_ref().map(|s| s as &dyn kosha_migrate::KoshaSink),
+                &cfg,
+            )?;
+            let rec = if args.reconcile_deletes && !args.dry_run {
+                let s = sink.as_ref().expect("sink required when not dry_run");
+                Some(connector.reconcile_deletes(s, namespace, args.batch_size)?)
+            } else {
+                None
+            };
+            (rep, rec)
+        }
+        file_src => {
+            let kind = match file_src {
+                MigrateSource::Parquet => FileSourceKind::Parquet,
+                MigrateSource::Arrow => FileSourceKind::Arrow,
+                MigrateSource::Jsonl => FileSourceKind::Jsonl,
+                MigrateSource::Csv => FileSourceKind::Csv,
+                MigrateSource::Elasticsearch | MigrateSource::Opensearch => unreachable!(),
+            };
+            let delimiter = parse_delimiter(&args.csv_delimiter)?;
+            let connector: Box<dyn SourceConnector> =
+                build_file_connector(kind, uri, mapping, Some(delimiter))?;
+            let rep = MigrationEngine::run(
+                connector.as_ref(),
+                sink.as_ref().map(|s| s as &dyn kosha_migrate::KoshaSink),
+                &cfg,
+            )?;
+            (rep, None)
+        }
+    };
 
     if json_output {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        if let Some(rec) = &reconcile_report {
+            let mut val = serde_json::to_value(&report)?;
+            val["delete_reconciliation"] = serde_json::to_value(rec)?;
+            println!("{}", serde_json::to_string_pretty(&val)?);
+        } else {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
     } else {
-        print_human_report(&report);
+        print_human_report(&report, reconcile_report.as_ref());
     }
 
     if report.count_verified == Some(false) {
@@ -247,7 +499,7 @@ pub fn run_migrate(
     Ok(ExitCode::SUCCESS)
 }
 
-fn print_human_report(report: &MigrationReport) {
+fn print_human_report(report: &MigrationReport, reconcile: Option<&DeleteReconcileReport>) {
     if report.dry_run {
         println!(
             "Dry run: {} ({}) -> namespace {}",
@@ -300,6 +552,12 @@ fn print_human_report(report: &MigrationReport) {
                 "  Verify:     Kosha has {} docs ({})",
                 kosha_docs,
                 if ok { "OK" } else { "MISMATCH" }
+            );
+        }
+        if let Some(rec) = reconcile {
+            println!(
+                "  Deletes:    {} stale docs removed (source={}, kosha_before={})",
+                rec.deleted_count, rec.source_ids_count, rec.kosha_ids_count
             );
         }
     }

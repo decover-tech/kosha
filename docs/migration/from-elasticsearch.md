@@ -1,209 +1,264 @@
 # Migrating from Elasticsearch or OpenSearch
 
-This guide moves an Elasticsearch or OpenSearch index into Kosha and switches
-an application over to it. It uses two tools from this repository:
+This guide moves an Elasticsearch 7/8 or OpenSearch 2/3 index into Kosha and
+switches an application over to it.
 
-- [`scripts/copy_es_to_kosha.py`](../../scripts/copy_es_to_kosha.py) copies
-  documents through Kosha's public `/v1` API. It needs network access to both
-  clusters and a Kosha API key, nothing else (Python 3.9+, standard library
-  only).
-- [kosha-client](../../clients/python), the Python client, which accepts
-  OpenSearch and Elasticsearch request bodies and translates them into Kosha's
-  native API, so most `opensearch-py` code runs unchanged.
+Kosha provides three ways to work with OpenSearch/Elasticsearch workloads:
 
-Kosha has no server-side OpenSearch endpoint (`_search`, `_bulk`). The
-[compatibility matrix](../compat/opensearch.md) lists which query clauses,
-filters, aggregations, body keys and index APIs the Python client supports,
-partially supports or rejects. Read it before you start: a query that uses a
-rejected construct fails with HTTP 400 `unsupported by Kosha: ...` instead of
-returning different results. The TypeScript and Go SDKs take native `/v1`
-bodies only.
+- **`kosha migrate`** (`crates/kosha-cli` / `crates/kosha-migrate`): the
+  turnkey CLI for pre-flight query-log analysis (`kosha migrate analyze-queries`)
+  and fast, resumable index migration (`kosha migrate --from elasticsearch|opensearch`)
+  with PIT + `search_after` (falling back to sliced `scroll`), full mapping
+  translation, checkpoint/resume, incremental delta catch-up, and optional
+  ID-diff delete reconciliation.
+- **Server-side OpenSearch compatibility routes in `kosha-server`**: Kosha
+  serves OpenSearch-compatible HTTP endpoints under both `/opensearch/...` and
+  root-level paths (`/_search`, `/_count`, `/_msearch`, `/_bulk`, `/_doc`,
+  `/_create`, `/_update`, `/_mget`, `/_refresh`, `/_flush`, `/_mapping`,
+  `/_settings`, `/_open`, `/_close`, `/_update_by_query`, `/_delete_by_query`,
+  `/_tasks/{id}`, `/_search/scroll`, `/_search/point_in_time`, and
+  `/_cluster/health`). Stock `opensearch-py`, Elasticsearch HTTP clients, and
+  log shippers (Fluent Bit, Logstash, Vector) can point directly at Kosha.
+- **[`kosha-client`](../../clients/python)** (Python): translates OpenSearch /
+  Elasticsearch request bodies into Kosha's native `/v1` API client-side if you
+  prefer talking only to `/v1`. The TypeScript and Go SDKs target native `/v1`
+  directly (or you can use any language's standard OpenSearch client against
+  `kosha-server`'s OpenSearch routes).
 
-## 1. Check your queries against the matrix
+The [compatibility matrix](../compat/opensearch.md) lists which query clauses,
+filters, aggregations, sort options, body keys, and index APIs are supported,
+partially supported, or rejected with HTTP 400 `unsupported by Kosha: ...`.
 
-List the query DSL your application sends (log a sample of request bodies,
-or search the code for `query`, `aggs` and `sort`) and look each construct up
-in the [matrix](../compat/opensearch.md). Pay attention to the partial rows,
-which run but answer differently. Among the most common:
+## 1. Analyze your query log up front
 
-- `match_all` alone, or a body with no `query`, matches nothing; write it as
-  `{"bool": {"filter": [{"match_all": {}}]}}`. `count()` without a query is
-  affected in the same way.
-- `multi_match` scores every type as `most_fields`.
-- `post_filter` also narrows the aggregations.
-- `wildcard` does not restrict the search to the named field.
-
-## 2. Point the script at both clusters
-
-```bash
-export ELASTICSEARCH_HOST=https://user:password@es.example.com:9200
-export KOSHA_HOST=https://kosha.example.com
-export KOSHA_API_KEY=sk-...
-```
-
-For Amazon OpenSearch Service with IAM, set `ELASTICSEARCH_AUTH_MODE=sigv4`
-and `AWS_REGION`; the script then signs requests with the credentials boto3
-finds (it needs `boto3` installed only in this mode). Both hosts can also be
-given as flags (`--es-host`, `--kosha-host`).
-
-## 3. Dry run
-
-Count what would be copied, without writing anything:
+Before moving data, capture a sample of `_search` request bodies (from slow
+logs, proxy logs, or application logs) as JSONL and run the compatibility
+analyzer:
 
 ```bash
-python3 scripts/copy_es_to_kosha.py --index products --dry-run
+kosha migrate analyze-queries --from elasticsearch --input queries.jsonl
+# Machine-readable JSON report:
+kosha --json migrate analyze-queries --from elasticsearch --input queries.jsonl
 ```
 
-`--index` takes an exact index or alias name and can be repeated. `--pattern`
-expands a pattern through `_cat/indices` (system indices are skipped). Each
-index is copied into a Kosha namespace of the same name; an alias keeps its
-alias name rather than the name of its backing index.
+The analyzer evaluates every request against `crates/kosha-opensearch` and the
+compatibility rules in `docs/compat/opensearch.json`, grouping traffic by query
+shape and reporting `% fully supported`, `% partial`, and `% unsupported` with
+concrete rewrite hints.
 
-## 4. Copy a sample into a scratch namespace
+Common partial behaviors to review before cutover (see the
+[compatibility matrix](../compat/opensearch.md) for the full list):
+
+- `multi_match` scores `best_fields` and `cross_fields` as `most_fields` (field boosts are preserved).
+- `post_filter` also narrows aggregations.
+- `min_score` drops hits below the threshold from the returned page.
+- `query_string` / `simple_query_string` and nested bucket sub-aggregations are
+  supported on `kosha-server`'s `/opensearch` routes (while `kosha-client`
+  rejects them client-side).
+
+## 2. Dry run and inspect schema mapping
+
+Point `kosha migrate` at your source cluster and inspect the translated Kosha
+schema, analyzer chains, and compatibility warnings without writing anything:
 
 ```bash
-python3 scripts/copy_es_to_kosha.py --index products --namespace products-smoke --limit 10 --create-schema-from-mapping
+kosha migrate \
+  --from elasticsearch \
+  --uri https://es.example.com:9200 \
+  --index products \
+  --namespace products \
+  --es-api-key "$ELASTICSEARCH_API_KEY" \
+  --dry-run \
+  --emit-schema products-schema.json
 ```
 
-`--create-schema-from-mapping` creates the namespace with a schema built from
-the index mapping, and sends each value with its mapped type:
+For OpenSearch clusters, pass `--from opensearch` (which probes OpenSearch's
+`/_search/point_in_time` endpoint before Elasticsearch's `/_pit`).
 
-| Elasticsearch type | Kosha field type |
+### Authentication options
+
+| Auth mode | CLI flags / environment variables |
 | --- | --- |
-| `text`, `match_only_text` | Text (`standard`, `whitespace`, `keyword` and `english` analyzers, and custom analyzers built from the standard, whitespace, keyword and `path_hierarchy` tokenizers with lowercase, stop and English stemming filters, are kept; others fall back to Kosha's default analysis). A `keyword` multi-field (`fields.keyword`) is kept as `name.keyword` |
-| `keyword`, `constant_keyword` | Keyword |
-| `long`, `integer`, `short`, `byte` | Integer |
-| `double`, `float`, `half_float`, `scaled_float` | Float |
-| `date`, `date_nanos` | Date (epoch milliseconds become ISO-8601 UTC) |
-| `boolean` | Boolean |
-| `dense_vector`, `knn_vector` | Vector |
-| `geo_point` | GeoPoint (`{"lat": .., "lon": ..}`, `[lon, lat]` and `"lat,lon"` values; geohash and WKT strings are typed from their JSON shape) |
-| `object`, `nested`, anything else | not in the schema; the value is typed from its JSON shape |
+| HTTP Basic | `--es-user` / `--es-password` (`ELASTICSEARCH_USER` / `ELASTICSEARCH_PASSWORD`), or URL userinfo `https://user:pass@host:9200` |
+| Elasticsearch API key | `--es-api-key` (`ELASTICSEARCH_API_KEY`, raw `id:api_key` or pre-encoded base64) |
+| Bearer token | `--es-bearer-token` (`ELASTICSEARCH_BEARER_TOKEN`) |
+| AWS SigV4 (Amazon OpenSearch Service / Serverless) | `--aws-sigv4 --aws-region us-east-1 [--aws-service es\|aoss]` with `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and optional `AWS_SESSION_TOKEN` |
 
-A list of values for a mapped field becomes a multi-valued field, so a `term`
-filter matches a document when any of its values matches, as in
-Elasticsearch. Without the flag every value is typed from its JSON shape, the
-way kosha-client's `index()` types it: strings become Text, numbers Float, and
-lists and objects JSON-encoded Keyword. Prefer the flag: a `keyword` field
-copied as Text is tokenized, and a `term` filter on it stops matching whole
-values.
+### Mapping translation
 
-If the namespace already exists, the script leaves its schema as it is and
-still uses the mapping to type values.
+`kosha migrate` reads `GET /{index}/_mapping` and `GET /{index}/_settings` and
+translates them into a Kosha `NamespaceSchema`:
 
-Search the scratch namespace with the queries from step 1 before going on.
-Delete it afterwards with `client.indices.delete("products-smoke")`.
+| Elasticsearch / OpenSearch type | Kosha field type |
+| --- | --- |
+| `text`, `match_only_text` | `Text` — built-in (`standard`, `whitespace`, `keyword`, `english`, `simple`, `stop`, and language analyzers) and custom tokenizer/filter chains (`standard`, `whitespace`, `keyword`, `path_hierarchy`, `edge_ngram`, `lowercase`, `asciifolding`, `stop`, stemming) are preserved; unsupported analyzers warn and fall back to default analysis. `fields.<subname>` of type `keyword` (e.g. `fields.keyword`) are preserved as `<name>.keyword`. |
+| `keyword`, `constant_keyword`, `wildcard`, `ip`, `version` | `Keyword` |
+| `long`, `integer`, `short`, `byte`, `unsigned_long` | `Integer` |
+| `double`, `float`, `half_float`, `scaled_float` | `Float` |
+| `date`, `date_nanos` | `Date` (epoch milliseconds/nanoseconds/seconds become RFC 3339 UTC strings) |
+| `boolean` | `Boolean` |
+| `dense_vector`, `knn_vector` | `Vector` (captures `dims`/`dimension`; warns when similarity/`space_type` is non-cosine) |
+| `geo_point` | `GeoPoint` (handles `{"lat", "lon"}`, `[lon, lat]`, and `"lat,lon"`) |
+| `object`, `nested` | Configurable via `--es-object-mode`: `flatten` (default: flattens `object` properties with dot-notation, stores `nested` as JSON `Keyword`), `flatten-all` (flattens both `object` and `nested`), or `json-keyword` |
 
-## 5. Copy everything
+## 3. Copy a sample into a scratch namespace
 
 ```bash
-python3 scripts/copy_es_to_kosha.py --index products --create-schema-from-mapping --workers 4
-python3 scripts/copy_es_to_kosha.py --pattern 'logs-*' --create-schema-from-mapping
+kosha migrate \
+  --from elasticsearch \
+  --uri https://es.example.com:9200 \
+  --index products \
+  --namespace products-smoke \
+  --es-api-key "$ELASTICSEARCH_API_KEY" \
+  --limit 100
 ```
 
-| Flag | Default | Effect |
-| --- | --- | --- |
-| `--workers N` | 1 | N parallel sliced scrolls per index. |
-| `--batch-size N` | 200 | Documents per Kosha write. Lower it if writes are refused as too large. |
-| `--scroll-size N` | 1000 | ES scroll page size. |
-| `--sleep S` | 0 | Pause between batches, to throttle the copy. |
-| `--limit N` | none | Copy at most N documents per index. |
-| `--embedding-field F` | none | Also report how many documents carry field F. |
-| `--no-verify` | off | Skip the count check described below. |
-| `--allow-extra` | off | In the count check, accept a namespace holding more documents than Elasticsearch (a re-run after deletes there). |
+Run representative queries against `products-smoke` (via `kosha search` or
+`/opensearch/products-smoke/_search`) to verify field types and search parity,
+then delete the scratch namespace when satisfied.
 
-Writes are upserts by document id, so a copy that stopped part-way can simply
-be run again. The script retries Kosha's 429 and 503 answers (honouring
-`Retry-After`). It flushes each namespace once its documents are written.
-
-The copy is a snapshot of each index as its scroll reads it. Documents written
-to Elasticsearch after that are not copied, and deletions are not propagated:
-keep writing to both systems until you cut over, or run the copy again just
-before switching (it upserts changed documents, but does not remove documents
-deleted in Elasticsearch). Pass `--allow-extra` to that re-run, because any
-document deleted in Elasticsearch since the first copy is still in Kosha and
-the count check would otherwise fail:
+## 4. Full resumable backfill
 
 ```bash
-python3 scripts/copy_es_to_kosha.py --index products --allow-extra
+kosha migrate \
+  --from elasticsearch \
+  --uri https://es.example.com:9200 \
+  --index products \
+  --namespace products \
+  --es-api-key "$ELASTICSEARCH_API_KEY" \
+  --workers 4 \
+  --batch-size 250 \
+  --checkpoint-file ./products.ckpt.json \
+  --dlq ./products.dlq.jsonl
 ```
 
-To drop those stale documents instead, delete the namespace
-(`DELETE /v1/namespaces/products`) and run the copy into it again.
+- **PIT + `search_after` with scroll fallback:** By default (`--es-read-mode auto`),
+  each worker slice opens a Point-in-Time cursor (`_pit` or `_search/point_in_time`)
+  and paginates with `search_after`. If the cluster does not support PIT, it
+  automatically falls back to sliced `_search?scroll=...`. Force either mode
+  with `--es-read-mode pit` or `--es-read-mode scroll`.
+- **Resume after interruption:** Re-run with `--resume` and the same
+  `--checkpoint-file`; completed slices are skipped and partial slices resume
+  from their last flushed offset.
+- **Dead-letter queue:** Pass `--dlq <path>` to record malformed documents
+  without aborting the backfill (exit code `2` signals partial success with DLQ
+  records).
+- **Count verification:** After flushing, `kosha migrate` compares Kosha's
+  namespace document count against the number of documents written (skip with
+  `--no-verify` or relax with `--allow-extra`).
 
-## 6. Verify
+## 5. Incremental delta catch-up & delete reconciliation
 
-After each index the script counts the documents in the namespace and
-compares the number with Elasticsearch's `_count` (or with `--limit`). A
-mismatch is logged as `count mismatch` and the script exits with status 1.
-With `--allow-extra`, more documents in Kosha than in Elasticsearch is a
-warning instead; fewer is still a mismatch.
+For low-downtime cutovers, run an incremental delta pass after the initial
+backfill using a monotonic timestamp field, and optionally reconcile documents
+deleted in Elasticsearch since the backfill started:
 
-`_count` is read when an index's copy finishes, not when its scroll started.
-On an index that is still taking writes or deletes, the two numbers can
-differ even though the copy did what it should. Run the verifying copy
-after writes to Elasticsearch have stopped for the cutover, or treat a
-mismatch on a live index as expected and re-run once writes stop.
+```bash
+kosha migrate \
+  --from elasticsearch \
+  --uri https://es.example.com:9200 \
+  --index products \
+  --namespace products \
+  --es-api-key "$ELASTICSEARCH_API_KEY" \
+  --since-field updated_at \
+  --since 2026-12-09T00:00:00Z \
+  --reconcile-deletes
+```
 
-Then compare search results for a handful of real queries, sending the same
-body through both clients:
+- `--since-field` + `--since` filters the source scan to
+  `{"range": {"<field>": {"gte": "<since>"}}}` and upserts changed documents.
+- `--reconcile-deletes` scans all live `_id`s from Elasticsearch (`_source: false`),
+  diffs them against Kosha's document IDs, and deletes stale IDs from Kosha in
+  batches.
+
+## 6. Verify search parity
+
+Compare results for real queries against both clusters (using stock
+`opensearch-py` against Kosha's server-side `/opensearch` routes, or
+`kosha-client`):
 
 ```python
 from opensearchpy import OpenSearch
-from kosha_client import KoshaClient
 
 es = OpenSearch("https://es.example.com:9200")
-kosha = KoshaClient(hosts="https://kosha.example.com", api_key="sk-...")
+kosha = OpenSearch(
+    "https://kosha.example.com/opensearch",
+    headers={"Authorization": "Bearer sk-..."},
+)
 
-body = {"query": {"bool": {"must": [{"match": {"name": "lamp"}}],
-                           "filter": [{"term": {"sku": "LMP-1"}}]}}}
+body = {
+    "query": {
+        "bool": {
+            "must": [{"match": {"name": "lamp"}}],
+            "filter": [{"term": {"sku": "LMP-1"}}],
+        }
+    }
+}
 es_ids = [h["_id"] for h in es.search(index="products", body=body)["hits"]["hits"]]
 kosha_ids = [h["_id"] for h in kosha.search(index="products", body=body)["hits"]["hits"]]
 print(es_ids, kosha_ids)
 ```
 
-Expect the same documents for supported constructs. Rankings are close but
-not identical: both engines use BM25 with `k1=1.2`, `b=0.75`, but Kosha
-computes its statistics over the whole namespace and tokenizes text its own
-way (see [Analyzers](../reference/features.md#analyzers)).
+Expect the same matching documents for supported constructs. Rankings are close
+but not identical: both engines use BM25 (`k1=1.2`, `b=0.75`), while Kosha
+computes corpus statistics across the whole namespace (see
+[Analyzers](../reference/features.md#analyzers)).
 
 ## 7. Switch the application
+
+### Option A: Keep stock `opensearch-py` / Elasticsearch HTTP clients (server-side routes)
+
+Point your existing OpenSearch/Elasticsearch client at Kosha's `/opensearch`
+prefix (or root URL) with your Kosha API key in `Authorization: Bearer <key>`
+(or `X-Api-Key: <key>`):
+
+```python
+from opensearchpy import OpenSearch
+
+client = OpenSearch(
+    hosts=["https://kosha.example.com/opensearch"],
+    headers={"Authorization": "Bearer sk-..."},
+)
+```
+
+Server-side routes support `_search`, `_count`, `_msearch`, `_bulk`, `_doc`,
+`_create`, `_update`, `_mget`, `_refresh`, `_flush`, `_mapping`, `_settings`,
+`_update_by_query`, `_delete_by_query`, `_search/scroll`, `_search/point_in_time`,
+and `_cluster/health` (including `query_string` / `simple_query_string` and
+nested bucket aggregations).
+
+### Option B: Drop-in Python `kosha-client`
 
 ```bash
 pip install kosha-client
 ```
 
 ```python
-# Before
-from opensearchpy import OpenSearch
-client = OpenSearch(hosts=["https://es.example.com:9200"], http_auth=("user", "password"))
-
-# After
 from kosha_client import KoshaClient as OpenSearch
+
 client = OpenSearch(hosts="https://kosha.example.com", api_key="sk-...")
 ```
 
 `opensearch_dsl` (`Search`, `Q`, `Document.save`) and `opensearchpy.helpers.bulk`
-work on top of it. A few behaviours to know:
+work on top of both options. A few behaviors to keep in mind:
 
-- **Visibility.** With the server's default `strong` consistency a write is
-  searchable as soon as the call returns. `refresh=True` or
-  `refresh="wait_for"` also flushes. `KoshaClient(consistency="eventual")`
-  searches only flushed data, like Elasticsearch between refreshes.
-- **Index settings** (shards, replicas, refresh interval) have no Kosha
-  equivalent; `indices.put_settings` and `indices.put_mapping` are
-  not applied: they warn and return `acknowledged: false` (raise under `KOSHA_COMPAT_STRICT=1`). Set the schema when the namespace is created.
-- **Fetch by id** (`get`, `mget`) is a search, and a missing document returns
-  `found: false` instead of raising.
-- **`scroll`** is not supported; page with `search_after` or `from`/`size`.
+- **Visibility:** With the server's default `strong` consistency a write is
+  searchable as soon as the call returns. `refresh=True` or `refresh="wait_for"`
+  also flushes.
+- **Index settings:** Shard/replica/refresh settings have no Kosha equivalent.
+  `indices.put_settings` (with `analysis`) and `indices.put_mapping` warn and
+  return `acknowledged: false` (or raise under `KOSHA_COMPAT_STRICT=1`); set the
+  schema when creating the namespace.
+- **Scroll & PIT:** Both `_search/scroll` and `_search/point_in_time` are
+  supported on `kosha-server` (stateless cursor tokens with keep-alive up to
+  1d); for new code, `search_after` is preferred.
 
-The [matrix](../compat/opensearch.md) has the full list.
+## Lightweight Python script & self-hosted bulk backfills
 
-## Self-hosted bulk backfills
-
-Operators who run Kosha themselves can backfill very large indices without
-going through the HTTP API: `kosha-server migrate` reads OpenSearch directly,
-builds segments in-process and publishes them to S3 and Postgres. It needs
-the server's storage credentials and replaces the namespace manifest, so it
-is an operator tool rather than part of this guide; see "Migrating data from
-OpenSearch → Kosha" in [k8s/README.md](../../k8s/README.md).
+- For environments without the `kosha` binary,
+  [`scripts/copy_es_to_kosha.py`](../../scripts/copy_es_to_kosha.py) provides a
+  stdlib-only scrolled HTTP copy script (Python 3.9+, optional `boto3` for SigV4).
+- For 10M+ document backfills on self-hosted clusters, operators can build
+  segments offline with `kosha-build-segments` + `kosha import` (or
+  `kosha-server migrate` — see [k8s/README.md](../../k8s/README.md)) to bypass
+  HTTP write overhead and S3-WAL segment sprawl.

@@ -1,11 +1,16 @@
 //! Built-in file and object-store source connectors (Parquet, Arrow IPC, JSONL, CSV).
 
 pub mod csv;
+pub mod elasticsearch;
 pub mod jsonl;
 pub mod parquet;
 pub mod storage;
 
 pub use self::csv::CsvConnector;
+pub use self::elasticsearch::{
+    sign_aws_sigv4, DeleteReconcileReport, ElasticsearchConnector, EsAuth, EsConnectorConfig,
+    EsFlavor, EsObjectMode, EsReadMode,
+};
 pub use self::jsonl::JsonlConnector;
 pub use self::parquet::{ArrowIpcConnector, ParquetConnector};
 
