@@ -867,6 +867,7 @@ impl SourceConnector for ElasticsearchConnector {
             estimated_bytes: None,
             fields: parsed.fields_info.clone(),
             schema: parsed.schema.clone(),
+            synonym_sets: Default::default(),
             warnings: parsed.warnings.clone(),
         })
     }

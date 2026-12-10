@@ -1217,6 +1217,7 @@ impl SourceConnector for TurbopufferConnector {
             estimated_bytes: state.metadata.approx_logical_bytes,
             fields: state.translated.fields.clone(),
             schema: state.translated.schema.clone(),
+            synonym_sets: Default::default(),
             warnings: state.translated.warnings.clone(),
         })
     }

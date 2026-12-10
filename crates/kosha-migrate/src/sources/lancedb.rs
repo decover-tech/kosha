@@ -536,6 +536,7 @@ impl SourceConnector for LanceDbConnector {
             estimated_bytes,
             fields,
             schema,
+            synonym_sets: Default::default(),
             warnings,
         })
     }
