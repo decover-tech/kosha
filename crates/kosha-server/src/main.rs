@@ -105,6 +105,8 @@ mod migrate;
 mod namespace_deletion;
 #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
 mod namespace_migrate;
+#[cfg(feature = "s3")]
+mod object_store;
 mod operator_admin;
 mod org_admin;
 #[cfg(all(test, feature = "s3"))]
@@ -2405,7 +2407,7 @@ fn wal_stores_from_env(
             #[cfg(feature = "s3")]
             {
                 let Some(s3) = s3 else {
-                    fatal("KOSHA_WAL_MODE=s3 needs S3 storage (set KOSHA_S3_BUCKET)");
+                    fatal("KOSHA_WAL_MODE=s3 needs object storage (set KOSHA_S3_BUCKET or KOSHA_GCS_BUCKET)");
                 };
                 let writer = std::env::var("KOSHA_WAL_WRITER_ID")
                     .ok()
@@ -2428,15 +2430,16 @@ fn wal_stores_from_env(
                     if stripe == 0 {
                         if let Err(e) = store.verify_conditional_put() {
                             fatal(&format!(
-                                "KOSHA_WAL_MODE=s3: the object store must honor If-None-Match: * on \
-                                 PutObject so one writer owns each WAL key ({e})"
+                                "KOSHA_WAL_MODE=s3: the object store must honor conditional create-if-absent \
+                                 (If-None-Match: * on S3 / ifGenerationMatch=0 on GCS) so one writer owns each WAL key ({e})"
                             ));
                         }
                     }
                     stores.push(Arc::new(store));
                 }
+                let backend_label = if s3.is_gcs() { "gcs" } else { "s3" };
                 println!(
-                    "WAL: s3 (bucket={} prefix={} writer={writer} stripes={stripes}, timeout {timeout:?}); writes are acked after the S3 PUT",
+                    "WAL: {backend_label} (bucket={} prefix={} writer={writer} stripes={stripes}, timeout {timeout:?}); writes are acked after the object-store PUT",
                     s3.bucket(),
                     s3.prefix(),
                 );

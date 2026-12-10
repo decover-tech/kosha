@@ -1,47 +1,48 @@
-//! S3 backend for the object-store WAL (`KOSHA_WAL_MODE=s3`, #236).
+//! Object-store backend for the durable WAL (`KOSHA_WAL_MODE=s3`, #236, #816).
 //!
-//! Implements [`WalObjectBackend`] with `aws-sdk-s3`: group commits are
-//! created with `PutObject` + `If-None-Match: *` (HTTP 412, or 409 for a
-//! concurrent conditional write, means another writer owns the key). Every
-//! call has a deadline (`KOSHA_WAL_S3_TIMEOUT_MS`, default 10000): a WAL
-//! put sits on the acknowledgement path, and an S3 call without a timeout
-//! would hold every queued write. A timed-out put has an unknown outcome;
-//! the WAL writer resolves it on its next put of the same key.
+//! Implements [`WalObjectBackend`] over [`crate::object_store::ObjectStore`]
+//! (supporting AWS S3, S3-compatible stores, and Google Cloud Storage native
+//! JSON API): group commits are created with conditional create-if-absent
+//! (`If-None-Match: *` on S3, `ifGenerationMatch=0` on GCS; HTTP 412 / 409
+//! means another writer owns the key). Every call has a deadline
+//! (`KOSHA_WAL_S3_TIMEOUT_MS`, default 10000): a WAL put sits on the
+//! acknowledgement path, and a call without a timeout would hold every queued
+//! write. A timed-out put has an unknown outcome (`maybe_applied = true`); the
+//! WAL writer resolves it on its next put of the same key.
 //!
 //! Keys are `{KOSHA_S3_PREFIX}/{key}`, the same prefix as segments, e.g.
 //! `{prefix}/_wal/{writer_id}/{lsn:020}.bin`.
 //!
-//! Every put carries the segment store's SSE headers (#343). A WAL stream
-//! belongs to one ingest writer, not one tenant (a group commit holds
-//! records of every tenant that wrote in that window), so WAL objects use
-//! the default key, never a per-tenant one.
+//! Every put carries the segment store's default encryption settings (#343). A
+//! WAL stream belongs to one ingest writer, not one tenant (a group commit
+//! holds records of every tenant that wrote in that window), so WAL objects
+//! use the default key, never a per-tenant one.
+
 use std::fmt;
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use kosha_core::KoshaError;
 use kosha_write::object_wal::WalObjectBackend;
 
-use crate::s3_storage::{
-    join_s3_key, log_s3_error, s3_answer_transient, s3_transient, ApplySse, ObjectSse, S3Storage,
-};
+use crate::object_store::{GetOptions, ObjectStore, ObjectStoreError, PutCondition, PutOptions};
+use crate::s3_storage::{join_s3_key, ObjectSse, S3Storage};
 
 pub struct S3WalBackend {
-    client: aws_sdk_s3::Client,
-    bucket: String,
-    /// GCS takes `x-goog-if-generation-match: 0` for "create unless exists".
-    gcs: bool,
+    store: Arc<dyn ObjectStore>,
     prefix: String,
     timeout: Duration,
     rt: tokio::runtime::Runtime,
-    /// SSE headers for every put: the default key, see the module docs.
+    /// Default encryption headers for every put (never per-tenant).
     sse: Option<ObjectSse>,
 }
 
 impl fmt::Debug for S3WalBackend {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("S3WalBackend")
-            .field("bucket", &self.bucket)
+            .field("backend", &self.store.kind().name())
+            .field("bucket", &self.store.bucket())
             .field("prefix", &self.prefix)
             .field("timeout", &self.timeout)
             .field("sse", &self.sse.as_ref().map(|s| s.algorithm.as_str()))
@@ -60,21 +61,33 @@ pub fn timeout_from_env() -> Duration {
 }
 
 impl S3WalBackend {
-    /// Shares the segment store's client, bucket and prefix.
+    /// Shares the segment store's [`ObjectStore`], bucket, prefix, and default SSE.
     pub fn new(s3: &S3Storage, timeout: Duration) -> Result<Self, KoshaError> {
+        Self::from_store(
+            s3.store(),
+            s3.prefix().to_owned(),
+            s3.sse().for_tenant(None),
+            timeout,
+        )
+    }
+
+    pub(crate) fn from_store(
+        store: Arc<dyn ObjectStore>,
+        prefix: String,
+        sse: Option<ObjectSse>,
+        timeout: Duration,
+    ) -> Result<Self, KoshaError> {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
-            .thread_name("kosha-wal-s3")
+            .thread_name("kosha-wal-obj")
             .enable_all()
             .build()?;
         Ok(Self {
-            client: s3.client().clone(),
-            bucket: s3.bucket().to_owned(),
-            gcs: s3.is_gcs(),
-            prefix: s3.prefix().to_owned(),
+            store,
+            prefix,
             timeout,
             rt,
-            sse: s3.sse().for_tenant(None),
+            sse,
         })
     }
 
@@ -82,7 +95,7 @@ impl S3WalBackend {
         join_s3_key(&self.prefix, key)
     }
 
-    /// Run one S3 call with the WAL deadline.
+    /// Run one object-store call with the WAL deadline.
     fn call<T>(
         &self,
         what: &str,
@@ -104,124 +117,23 @@ impl S3WalBackend {
 
     fn put_object(&self, key: &str, bytes: &[u8], conditional: bool) -> Result<(), KoshaError> {
         let full = self.key(key);
-        let request = self
-            .client
-            .put_object()
-            .bucket(&self.bucket)
-            .key(&full)
-            .apply_sse(self.sse.as_ref())
-            .body(aws_sdk_s3::primitives::ByteStream::from(bytes.to_vec()));
-        let gcs = self.gcs;
-        let request = if conditional && !gcs {
-            request.if_none_match("*")
-        } else {
-            request
+        let store = Arc::clone(&self.store);
+        let data = bytes.to_vec();
+        let opts = PutOptions {
+            condition: if conditional {
+                PutCondition::IfAbsent
+            } else {
+                PutCondition::None
+            },
+            sse: self.sse.clone(),
         };
-        let attempts = AttemptLog::default();
-        let request = request
-            .customize()
-            .interceptor(attempts.clone())
-            .mutate_request(move |r| {
-                if conditional && gcs {
-                    r.headers_mut().insert("x-goog-if-generation-match", "0");
-                }
-            });
         self.call("put", async move {
-            match request.send().await {
-                Ok(_) => Ok(()),
-                Err(error) => {
-                    let status = error.raw_response().map(|r| r.status().as_u16());
-                    let kind = match status {
-                        Some(412 | 409) if conditional => std::io::ErrorKind::AlreadyExists,
-                        _ => std::io::ErrorKind::Other,
-                    };
-                    // The chain (role ARN, bucket, request ids) and the key
-                    // go to the pod log only: this message can reach a
-                    // tenant's response body (`indexing error: …`). A
-                    // conditional put losing to an existing object is the
-                    // expected answer (callers treat it as success: the
-                    // startup probe, `create_meta`, migration replays), so
-                    // it is not logged.
-                    let short = if kind == std::io::ErrorKind::AlreadyExists {
-                        error.to_string()
-                    } else {
-                        log_s3_error("put_object", &full, &error)
-                    };
-                    let message = format!("S3 put_object (status {status:?}): {short}");
-                    match s3_transient(&error) {
-                        // The SDK's earlier attempts count too: one that
-                        // stored the object and lost its answer is
-                        // followed by a refusal (`SlowDown`) as easily as
-                        // by anything else.
-                        Some(maybe_applied) if kind != std::io::ErrorKind::AlreadyExists => {
-                            Err(KoshaError::storage_unavailable(
-                                message,
-                                maybe_applied || attempts.any_maybe_applied(),
-                            ))
-                        }
-                        _ => Err(std::io::Error::new(kind, message).into()),
-                    }
-                }
-            }
+            store
+                .put_bytes(&full, data, opts)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.into_wal_error(conditional))
         })
-    }
-}
-
-/// Whether each attempt the SDK made of one put may have stored it: an
-/// attempt refused before acting (429, a throttling code, a 4xx) did not;
-/// one that timed out, lost its connection or got a 5xx without a
-/// throttling code may have ([`s3_answer_transient`]). The SDK retries a
-/// put up to its attempt limit, so the request's outcome is unknown when
-/// any attempt's is, whatever the last attempt answered.
-#[derive(Debug, Clone, Default)]
-struct AttemptLog(std::sync::Arc<std::sync::Mutex<Vec<bool>>>);
-
-impl AttemptLog {
-    fn any_maybe_applied(&self) -> bool {
-        self.0.lock().unwrap().iter().any(|&maybe| maybe)
-    }
-}
-
-impl aws_sdk_s3::config::Intercept for AttemptLog {
-    fn name(&self) -> &'static str {
-        "AttemptLog"
-    }
-
-    fn read_after_attempt(
-        &self,
-        context: &aws_sdk_s3::config::interceptors::FinalizerInterceptorContextRef<'_>,
-        _runtime_components: &aws_sdk_s3::config::RuntimeComponents,
-        _cfg: &mut aws_sdk_s3::config::ConfigBag,
-    ) -> Result<(), aws_sdk_s3::error::BoxError> {
-        use aws_sdk_s3::error::ProvideErrorMetadata;
-        use aws_sdk_s3::operation::put_object::PutObjectError;
-        let Some(Err(error)) = context.output_or_error() else {
-            return Ok(());
-        };
-        let maybe_applied = match context.response() {
-            // No answer: the request may have reached the store.
-            None => true,
-            Some(response) => {
-                let code = error
-                    .as_operation_error()
-                    .and_then(|e| e.downcast_ref::<PutObjectError>())
-                    .and_then(|e| e.code());
-                s3_answer_transient(Some(response.status().as_u16()), code).unwrap_or(false)
-            }
-        };
-        self.0.lock().unwrap().push(maybe_applied);
-        Ok(())
-    }
-}
-
-/// A failed WAL request as a [`KoshaError`]: a transient failure
-/// (`Some(maybe_applied)`, see [`s3_transient`]) is
-/// [`KoshaError::StorageUnavailable`], anything else an I/O error, as
-/// before.
-fn s3_error(transient: Option<bool>, what: String) -> KoshaError {
-    match transient {
-        Some(maybe_applied) => KoshaError::storage_unavailable(what, maybe_applied),
-        None => std::io::Error::other(what).into(),
     }
 }
 
@@ -236,39 +148,13 @@ impl WalObjectBackend for S3WalBackend {
 
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>, KoshaError> {
         let full = self.key(key);
-        let request = self.client.get_object().bucket(&self.bucket).key(&full);
+        let store = Arc::clone(&self.store);
         self.call("get", async move {
-            let response = match request.send().await {
-                Ok(response) => response,
-                Err(error) => {
-                    if error.as_service_error().is_some_and(|e| e.is_no_such_key())
-                        || error.raw_response().map(|r| r.status().as_u16()) == Some(404)
-                    {
-                        return Ok(None);
-                    }
-                    return Err(s3_error(
-                        s3_transient(&error),
-                        format!(
-                            "S3 get_object: {}",
-                            log_s3_error("get_object", &full, &error)
-                        ),
-                    ));
-                }
-            };
-            let bytes = response
-                .body
-                .collect()
-                .await
-                .map_err(|e| {
-                    // A body cut off mid-stream: transient; a read
-                    // applies nothing.
-                    s3_error(
-                        Some(false),
-                        format!("S3 read body: {}", log_s3_error("read body", &full, &e)),
-                    )
-                })?
-                .into_bytes();
-            Ok(Some(bytes.to_vec()))
+            match store.get_bytes(&full, GetOptions::default()).await {
+                Ok(out) => Ok(Some(out.bytes)),
+                Err(ObjectStoreError::NotFound(_)) => Ok(None),
+                Err(e) => Err(e.into_wal_error(false)),
+            }
         })
     }
 
@@ -280,30 +166,21 @@ impl WalObjectBackend for S3WalBackend {
         } else {
             format!("{}/", strip.trim_end_matches('/'))
         };
-        let client = self.client.clone();
-        let bucket = self.bucket.clone();
+        let store = Arc::clone(&self.store);
         self.call("list", async move {
             let mut keys = Vec::new();
-            let mut pages = client
-                .list_objects_v2()
-                .bucket(&bucket)
-                .prefix(&full)
-                .into_paginator()
-                .send();
-            while let Some(page) = pages.next().await {
-                let page = page.map_err(|e| {
-                    s3_error(
-                        s3_transient(&e),
-                        format!(
-                            "S3 list_objects_v2: {}",
-                            log_s3_error("list_objects_v2", &full, &e)
-                        ),
-                    )
-                })?;
-                for object in page.contents() {
-                    if let Some(key) = object.key() {
-                        keys.push(key.strip_prefix(&strip).unwrap_or(key).to_owned());
-                    }
+            let mut token: Option<String> = None;
+            loop {
+                let page = store
+                    .list_page(&full, None, token.as_deref())
+                    .await
+                    .map_err(|e| e.into_wal_error(false))?;
+                for obj in page.objects {
+                    keys.push(obj.key.strip_prefix(&strip).unwrap_or(&obj.key).to_owned());
+                }
+                match page.next_token {
+                    Some(next) => token = Some(next),
+                    None => break,
                 }
             }
             Ok(keys)
@@ -312,40 +189,12 @@ impl WalObjectBackend for S3WalBackend {
 
     fn delete(&self, keys: &[String]) -> Result<(), KoshaError> {
         let keys: Vec<String> = keys.iter().map(|k| self.key(k)).collect();
-        let client = self.client.clone();
-        let bucket = self.bucket.clone();
+        let store = Arc::clone(&self.store);
         self.call("delete", async move {
-            let mut tasks = tokio::task::JoinSet::new();
-            for key in keys {
-                let client = client.clone();
-                let bucket = bucket.clone();
-                tasks.spawn(async move {
-                    client
-                        .delete_object()
-                        .bucket(&bucket)
-                        .key(&key)
-                        .send()
-                        .await
-                        .map(|_| ())
-                        .map_err(|e| {
-                            s3_error(
-                                s3_transient(&e),
-                                format!(
-                                    "S3 delete_object: {}",
-                                    log_s3_error("delete_object", &key, &e)
-                                ),
-                            )
-                        })
-                });
-            }
-            let mut first_error = None;
-            while let Some(result) = tasks.join_next().await {
-                let result = result.map_err(|e| s3_error(None, format!("S3 delete task: {e}")))?;
-                if let Err(e) = result {
-                    first_error.get_or_insert(e);
-                }
-            }
-            first_error.map_or(Ok(()), Err)
+            store
+                .delete_batch(&keys)
+                .await
+                .map_err(|e| e.into_wal_error(false))
         })
     }
 }
@@ -407,18 +256,5 @@ mod tests {
         let requests = capture.take();
         assert_eq!(requests.len(), 1);
         assert!(requests[0].sse_headers().is_empty(), "{:?}", requests[0]);
-    }
-
-    #[test]
-    fn gcs_conditional_puts_use_a_generation_precondition() {
-        let (mut wal, capture) = backend(SseConfig::default(), "gcs");
-        wal.gcs = true;
-        assert!(wal.put_if_absent("_wal/ingest-0/a.bin", b"group").is_err());
-        assert!(wal.put("_wal/ingest-0/meta/sequence", b"1").is_err());
-        let requests = capture.take();
-        assert_eq!(requests.len(), 2, "{requests:?}");
-        assert_eq!(requests[0].header("x-goog-if-generation-match"), Some("0"));
-        assert_eq!(requests[0].header("if-none-match"), None);
-        assert_eq!(requests[1].header("x-goog-if-generation-match"), None);
     }
 }

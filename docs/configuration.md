@@ -34,11 +34,10 @@ it, segments stay on local disk under `KOSHA_DATA_DIR`. Read in `S3Config::from_
 
 | Variable | Purpose | Default | Units |
 | --- | --- | --- | --- |
-| `KOSHA_S3_BUCKET` | Bucket holding segments. Setting it enables S3. `kosha-server migrate` requires it | unset (S3 disabled, local-only) | bucket name |
-| `KOSHA_OBJECT_STORE` | `s3`, or `gcs` for Google Cloud Storage through its S3-interoperable XML API (#816): endpoint `https://storage.googleapis.com`, path-style, flexible checksums off, per-object deletes, and `x-goog-if-generation-match: 0` for the WAL's create-unless-exists. Credentials are a GCS HMAC key (workload identity is not supported on this path). Namespace erasure deletes live objects only; with Object Versioning on, noncurrent generations follow the bucket's lifecycle rules | `s3` | `s3` / `gcs` |
+| `KOSHA_S3_BUCKET` | Bucket holding segments. Setting it enables S3 (or serves as fallback bucket under GCS). `kosha-server migrate` requires it | unset (object store disabled, local-only) | bucket name |
+| `KOSHA_OBJECT_STORE` | `s3` (AWS S3 / S3-compatible) or `gcs` (Google Cloud Storage native JSON API v1, #816): media & resumable uploads, ranged reads, `ifGenerationMatch` conditional writes, `/rewriteTo/` server-side copy, `versions=true` erasure, CMEK (`kmsKeyName`), and GCP ADC / GKE Workload Identity (`GOOGLE_APPLICATION_CREDENTIALS`, gcloud ADC, or GCE/GKE Metadata Server) | `s3` | `s3` / `gcs` |
 | `KOSHA_GCS_BUCKET` | Bucket under `KOSHA_OBJECT_STORE=gcs`; falls back to `KOSHA_S3_BUCKET` | unset | bucket name |
-| `KOSHA_GCS_HMAC_ACCESS_ID` / `KOSHA_GCS_HMAC_SECRET` | GCS HMAC key under `KOSHA_OBJECT_STORE=gcs`; fall back to `KOSHA_S3_ACCESS_KEY` / `KOSHA_S3_SECRET_KEY` | unset | string |
-| `KOSHA_GCS_REGION` | SigV4 signing region under `KOSHA_OBJECT_STORE=gcs` | `auto` | string |
+| `KOSHA_GCS_ENDPOINT` | Custom GCS JSON API endpoint (e.g. `http://fake-gcs:4443` for `fake-gcs-server`). Falls back to `STORAGE_EMULATOR_HOST`, else `https://storage.googleapis.com`. Under `KOSHA_INTERNAL_TLS=required`, a custom endpoint must use `https://` | unset (`https://storage.googleapis.com`) | URL |
 | `KOSHA_S3_PREFIX` | Key prefix inside the bucket, e.g. `kosha/` | empty | string |
 | `KOSHA_S3_ENDPOINT` | Custom S3-compatible endpoint (MinIO: `http://localhost:9000`). Falls back to `AWS_ENDPOINT_URL` | unset (real AWS) | URL |
 | `KOSHA_S3_FORCE_PATH_STYLE` | Path-style URLs (`endpoint/bucket/key`), needed by MinIO. `1`, `true` or `yes` turn it on; any other value turns it off | on when an endpoint is set, otherwise off | flag |
