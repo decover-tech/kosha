@@ -141,6 +141,9 @@ impl MigrationEngine {
         })?;
 
         if cfg.create_schema {
+            for (name, rules) in &inspect.synonym_sets {
+                sink.ensure_synonym_set(name, rules)?;
+            }
             sink.ensure_namespace(&cfg.namespace, Some(&inspect.schema))?;
         }
 

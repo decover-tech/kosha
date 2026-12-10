@@ -1,12 +1,10 @@
-"""OpenSearch compatibility shim.
+"""Compatibility shims for OpenSearch and Turbopuffer.
 
-``opensearchpy.helpers.bulk()`` (as used by typical bulk-indexing code)
-reaches into ``client.transport.serializer`` to JSON-encode and chunk
-actions by size, then calls ``client.bulk(body=ndjson)`` once per chunk.
-
-This module provides the exact duck-typed objects that
-``opensearchpy.helpers.bulk()`` and ``opensearch_dsl`` expect so that the
-KoshaClient can be used as a drop-in replacement for ``opensearchpy.OpenSearch``.
+- ``Serializer`` and ``Transport`` provide the duck-typed objects that
+  ``opensearchpy.helpers.bulk()`` and ``opensearch_dsl`` expect so that
+  ``KoshaClient`` works as a drop-in replacement for ``opensearchpy.OpenSearch``.
+- ``kosha_client.compat.turbopuffer`` provides a supported drop-in Turbopuffer
+  client adapter and request/response translation layer (#964).
 """
 
 from __future__ import annotations
@@ -14,7 +12,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from .transport import json_default
+from ..transport import json_default
 
 
 class Serializer:
@@ -40,3 +38,6 @@ class Transport:
 
     def __init__(self) -> None:
         self.serializer = Serializer()
+
+
+__all__ = ["Serializer", "Transport"]

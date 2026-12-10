@@ -79,6 +79,7 @@ impl SourceConnector for ParquetConnector {
             estimated_bytes: Some(estimated_bytes),
             fields,
             schema,
+            synonym_sets: std::collections::BTreeMap::new(),
             warnings,
         })
     }
@@ -205,6 +206,7 @@ impl SourceConnector for ArrowIpcConnector {
             estimated_bytes: Some(estimated_bytes),
             fields,
             schema,
+            synonym_sets: std::collections::BTreeMap::new(),
             warnings,
         })
     }
