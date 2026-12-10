@@ -61,6 +61,9 @@ A failed call starts with a stable code: `payment_required` and
 yourself); `not_found`, `invalid_query` and `invalid_argument` mean fix the
 call."""
 
+# Where GET / on the HTTP transport sends a browser.
+DOCS_URL = "https://getkosha.dev/docs/mcp-and-agents/"
+
 READ_ONLY = {"readOnlyHint": True, "openWorldHint": False}
 WRITES = {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}
 DESTRUCTIVE = {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": False}
@@ -549,6 +552,15 @@ def build_server(
         from starlette.responses import PlainTextResponse
 
         return PlainTextResponse("ok")
+
+    # A person who opens the server's bare URL (it is listed in MCP
+    # directories) gets the docs instead of a 404. MCP clients use /mcp and
+    # never request /.
+    @server.custom_route("/", methods=["GET"])
+    async def root(_request: Any) -> Any:
+        from starlette.responses import RedirectResponse
+
+        return RedirectResponse(DOCS_URL, status_code=302)
 
     return server
 
