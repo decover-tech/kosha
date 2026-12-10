@@ -132,6 +132,12 @@ pub struct KoshaServiceMultiSearchBody {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct KoshaServicePatchNamespaceMetadataBody {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinning: Option<V1NamespacePinning>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct KoshaServicePutNamespaceMetadataBody {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinning: Option<V1NamespacePinning>,
@@ -1133,12 +1139,28 @@ pub struct V1NamespaceIngestStats {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct V1NamespacePinning {
     /// "pinned" when this deployment runs a pinned query pool
-    /// (`KOSHA_PINNED_POOL_URL`), "unconfigured" otherwise. Output only.
+    /// (`KOSHA_PINNED_POOL_URL` or live pinned members), "unconfigured" otherwise.
+    /// Output only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pool: Option<String>,
+    /// Number of assigned pinned replicas currently ready at the latest manifest.
+    /// Output only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_replicas: Option<i64>,
+    /// Per-replica readiness and QPS state for each assigned pinned pod.
+    /// Output only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replica_states: Option<Vec<V1PinnedReplicaStatus>>,
     /// Dedicated query replicas, 1 to 16. 0 unpins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replicas: Option<i64>,
+    /// Overall pinning readiness: "ready", "warming", "degraded", or
+    /// "unconfigured". Output only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// Observed average queries per second per reserved replica. Output only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub utilization: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1174,6 +1196,30 @@ pub struct V1NamespaceSchema {
     /// Refuse writes and deletes with 403 while reads keep working (#823).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_only: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct V1PatchNamespaceMetadataResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinning: Option<V1NamespacePinning>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct V1PinnedReplicaStatus {
+    /// Manifest version currently local on this pod.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_version: Option<String>,
+    /// Pinned query pod identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_id: Option<String>,
+    /// Observed queries per second handled by this replica.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qps: Option<f64>,
+    /// True once every live segment of the namespace is fully local on this pod.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1724,6 +1770,7 @@ pub const V1_ERROR_RESPONSE_CODE_INVALID_QUERY: &str = "invalid_query";
 pub const V1_ERROR_RESPONSE_CODE_UNAUTHENTICATED: &str = "unauthenticated";
 pub const V1_ERROR_RESPONSE_CODE_PAYMENT_REQUIRED: &str = "payment_required";
 pub const V1_ERROR_RESPONSE_CODE_PERMISSION_DENIED: &str = "permission_denied";
+pub const V1_ERROR_RESPONSE_CODE_PRIVATE_NETWORK_REQUIRED: &str = "private_network_required";
 pub const V1_ERROR_RESPONSE_CODE_IP_NOT_ALLOWED: &str = "ip_not_allowed";
 pub const V1_ERROR_RESPONSE_CODE_NAMESPACE_QUOTA_EXCEEDED: &str = "namespace_quota_exceeded";
 pub const V1_ERROR_RESPONSE_CODE_DOC_QUOTA_EXCEEDED: &str = "doc_quota_exceeded";

@@ -75,6 +75,12 @@ spec:
             # Keep every pinned namespace warm; never forward searches.
             - name: KOSHA_QUERY_POOL
               value: pinned
+            - name: KOSHA_PINNED_HEARTBEAT_MS
+              value: "5000"
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
             # The pod's own namespace, so in-cluster URLs below resolve to
             # this cell's Services whatever namespace the overlay uses
             # (kosha for the Decover backend cell, kosha-saas for SaaS).

@@ -36,6 +36,7 @@ Every response, success or error, carries `X-Request-Id` and `Kosha-Api-Version`
 | `unauthenticated` | 401 | no | No API key, or an unknown one. The response carries `WWW-Authenticate`. |
 | `payment_required` | 402 | no | Billing (#349) refuses this operation for the tenant's account standing. |
 | `permission_denied` | 403 | no | The key may not do this: the admin or internal credential is required, or a scoped key lacks the scope or namespace. |
+| `private_network_required` | 403 | no | This organization requires requests to arrive through an allowlisted private endpoint (AWS PrivateLink / GCP Private Service Connect). |
 | `ip_not_allowed` | 403 | no | The client address is outside the tenant's or the API key's IP allowlist (`/v1/admin/tenants/{tenant}/ip-allowlist`, `/v1/admin/api-keys/{key_id}/ip-allowlist`). |
 | `namespace_quota_exceeded` | 403 | no | The tenant is at its namespace quota. |
 | `doc_quota_exceeded` | 403 | no | The namespace is at its document quota. |

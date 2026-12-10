@@ -72,6 +72,9 @@ pub(crate) struct TenantLimits {
     /// Share of the search queue when several tenants wait (deficit round
     /// robin). Default 1.
     pub weight: Option<u32>,
+    /// Maximum `pinning.replicas` a namespace of this tenant may reserve (#808).
+    #[serde(default)]
+    pub max_pinned_replicas: Option<u32>,
 }
 
 impl TenantLimits {
@@ -88,6 +91,7 @@ impl TenantLimits {
             vector_dims: over.vector_dims.or(self.vector_dims),
             max_body_bytes: over.max_body_bytes.or(self.max_body_bytes),
             weight: over.weight.or(self.weight),
+            max_pinned_replicas: over.max_pinned_replicas.or(self.max_pinned_replicas),
         }
     }
 
@@ -130,6 +134,8 @@ pub(crate) struct TenantEntry {
     pub vector_dims: Option<u32>,
     pub max_body_bytes: Option<u64>,
     pub weight: Option<u32>,
+    #[serde(default)]
+    pub max_pinned_replicas: Option<u32>,
 }
 
 impl TenantEntry {
@@ -146,6 +152,7 @@ impl TenantEntry {
             vector_dims: self.vector_dims,
             max_body_bytes: self.max_body_bytes,
             weight: self.weight,
+            max_pinned_replicas: self.max_pinned_replicas,
         }
     }
 }
@@ -804,6 +811,11 @@ impl TenantLimiter {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         f()
+    }
+
+    /// Maximum `pinning.replicas` allowed for `tenant` by its plan/limits, if set (#808).
+    pub(crate) fn max_pinned_replicas(&self, tenant: &str) -> Option<u32> {
+        self.limits(tenant).and_then(|l| l.max_pinned_replicas)
     }
 
     /// Admit `docs` documents against the tenant's write docs per second.

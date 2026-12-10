@@ -208,6 +208,12 @@ pub(crate) static ROUTES: &[Route] = &[
         Write,
     ),
     public(
+        "PATCH",
+        "/v1/namespaces/{namespace}/metadata",
+        "KoshaService_PatchNamespaceMetadata",
+        Write,
+    ),
+    public(
         "GET",
         "/v1/namespaces/{namespace}/metadata",
         "KoshaService_GetNamespaceMetadata",
@@ -614,6 +620,18 @@ pub(crate) static ROUTES: &[Route] = &[
     ),
     admin(
         "GET",
+        "/v1/admin/orgs/{org}/network-policy",
+        "AdminService_GetOrgNetworkPolicy",
+        Read,
+    ),
+    admin(
+        "POST",
+        "/v1/admin/orgs/{org}/network-policy",
+        "AdminService_PutOrgNetworkPolicy",
+        Write,
+    ),
+    admin(
+        "GET",
         "/v1/admin/orgs/{org}/audit-log",
         "AdminService_ListAuditLog",
         Read,
@@ -777,6 +795,7 @@ mod tests {
         ("POST /v1/namespaces/docs/schema HTTP/1.1", true, false),
         ("GET /v1/namespaces/docs/schema HTTP/1.1", false, false),
         ("POST /v1/namespaces/docs/metadata HTTP/1.1", true, false),
+        ("PATCH /v1/namespaces/docs/metadata HTTP/1.1", true, false),
         ("GET /v1/namespaces/docs/metadata HTTP/1.1", false, false),
         ("POST /v1/namespaces/docs/shards HTTP/1.1", true, false),
         ("POST /v1/namespaces/docs/branch HTTP/1.1", true, false),
@@ -876,6 +895,16 @@ mod tests {
         ("POST /v1/admin/orgs/o1/tenants HTTP/1.1", true, false),
         (
             "POST /v1/admin/orgs/o1/tenants/t1/api-keys HTTP/1.1",
+            true,
+            false,
+        ),
+        (
+            "GET /v1/admin/orgs/o1/network-policy HTTP/1.1",
+            false,
+            false,
+        ),
+        (
+            "POST /v1/admin/orgs/o1/network-policy HTTP/1.1",
             true,
             false,
         ),

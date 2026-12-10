@@ -365,10 +365,16 @@ Query pods warm the listed namespaces before `/readyz` passes. Needs **s3**. Rea
 | `KOSHA_WARMSET_PERSIST_SECS` | How often the warm set is persisted; `0` disables | `60` | seconds |
 | `KOSHA_RECALL_SAMPLE_RATE` | Share of pure-kNN searches re-run exactly in the background, one at a time, to feed the `kosha_knn_recall_*` metrics (#805). `0` turns sampling off | `0` | 0..=1 |
 | `KOSHA_WARM_HINT_TTL_SECS` | A `hint_cache_warm` for a namespace within this long of the last one starts no second warm pass | `60` | seconds |
-| `KOSHA_QUERY_POOL` | `pinned` marks a query pod as part of the pinned pool (#808): it warms every pinned namespace ahead of usage-ranked ones and never forwards searches | unset (shared pool) | `pinned` |
-| `KOSHA_PINNED_POOL_URL` | On shared query pods, where searches of pinned namespaces are forwarded. Without a scheme it takes the pod's internal scheme (`https` under internal TLS). The search is served locally if the pinned pool is unreachable | unset (no forwarding) | URL or `host:port` |
+| `KOSHA_QUERY_POOL` | `pinned` marks a query pod as part of the pinned pool (#808): it registers in `kosha.pinned_members`, holds its rendezvous-assigned pinned namespaces 100% local (exempt from LRU eviction and warm budgets), pre-warms new segments before manifest switch, releases cache on unpin, and never forwards searches | unset (shared pool) | `pinned` |
+| `KOSHA_PINNED_POOL_URL` | On shared query pods, fallback URL where searches of pinned namespaces are forwarded when no live pods are registered in `kosha.pinned_members`. Without a scheme it takes the pod's internal scheme (`https` under internal TLS). The search is served locally if the pinned pool is unreachable | unset (uses live `kosha.pinned_members` only) | URL or `host:port` |
+| `KOSHA_PINNED_HEARTBEAT_MS` | How often a pinned-pool pod heartbeats into `kosha.pinned_members` and reconciles its assigned pinned namespaces (#808); member TTL is 3× this interval (minimum 250 ms) | `5000` | milliseconds |
+| `KOSHA_PINNED_ADVERTISE_ADDR` | Reachable HTTP(S) base URL advertised by a pinned-pool pod in `kosha.pinned_members` for rendezvous routing (#808). Defaults to `{scheme}://{POD_IP}:{KOSHA_HTTP_PORT}` when `POD_IP` is set | unset (derived from `POD_IP`) | URL |
+| `KOSHA_PINNED_POD_CAPACITY_BYTES` | Usable disk cache capacity advertised by a pinned-pool pod for `409 conflict` over-commit checks (#808). Accepts a `K`/`M`/`G`/`T` suffix; `0` falls back to `KOSHA_CACHE_MAX_BYTES` | `0` (`KOSHA_CACHE_MAX_BYTES`) | bytes |
+| `KOSHA_PROXY_PROTOCOL` | PROXY protocol v2 requirement on the main HTTP listener (#807): `off` (default) or `v2` / `required` (drops connections without a valid PROXY protocol v2 header; extracts AWS VPCE ID TLV `0xEA`/subtype `0x01`) | `off` | `off` \| `v2` \| `required` |
+| `KOSHA_PRIVATE_LISTEN_ADDR` | Optional dedicated PrivateLink listen address (e.g. `0.0.0.0:8443`, #807) that always enforces PROXY protocol v2 on every accepted connection while keeping the main listener free for probes, metrics, and public ingress | unset | `host:port` |
+| `KOSHA_NETWORK_POLICY_CACHE_SECS` | Per-pod TTL for cached organization private network policies (`kosha.org_network_policies`, #807); policy updates apply across pods within this bound without restart (`0` disables caching) | `10` | seconds |
 | `KOSHA_PRIVATE_NETWORK_CIDRS` | Client addresses that count as private: the AWS PrivateLink NLB subnets or the GCP PSC NAT subnet (#807). An unparsable entry fails startup | unset | comma-separated CIDRs |
-| `KOSHA_PRIVATE_ONLY_TENANTS` | Tenants whose tenant keys get 403 `permission_denied` unless the request comes from `KOSHA_PRIVATE_NETWORK_CIDRS`. Setting it without CIDRs fails startup | unset | comma-separated tenants |
+| `KOSHA_PRIVATE_ONLY_TENANTS` | Static list of tenants whose tenant keys get 403 `private_network_required` unless the request arrives over PROXY protocol v2 or from `KOSHA_PRIVATE_NETWORK_CIDRS`. Setting it without CIDRs fails startup | unset | comma-separated tenants |
 | `KOSHA_PRIVATE_CLIENT_IP_HEADER` | Header whose first entry is the client address for the private-network check, instead of the TCP peer. Set it only behind an in-VPC proxy that overwrites the header | unset (TCP peer) | header name |
 | `KOSHA_REWARM_INTERVAL_MS` | How often a query pod polls its hot namespaces' manifest versions to re-warm a new version; `0` disables | `5000` | milliseconds |
 | `KOSHA_ACCESS_HALF_LIFE_SECS` | Half-life of a read in the access counters that rank the warm set | `600` | seconds |
@@ -1402,10 +1408,12 @@ cannot reach full overlap. The RaBitQ confidence margin is not a guaranteed boun
 
 ## Other environment variables
 
-These do not start with `KOSHA_` but change server behavior:
+These do not start with `KOSHA_` (or are read only by `kosha migrate` / `kosha verify` CLI commands) and change behavior:
 
 | Variable | Purpose |
 | --- | --- |
+| `KOSHA_MIGRATE_SOURCE_API_KEY` | API key for remote database sources in `kosha migrate` (Qdrant, Pinecone, Weaviate, Meilisearch, Typesense); overrides `--source-api-key` |
+| `KOSHA_VERIFY_SOURCE_AUTH` | Optional `Authorization` header value for source HTTP requests in `kosha verify` (e.g. `ApiKey ...` or `Basic ...`); overrides `--source-auth` |
 | `DATABASE_URL` | Postgres control plane and API-key registry (**postgres**). Required by `kosha-server migrate`. Add `sslmode=verify-full&sslrootcert=<path>` to encrypt the connection (see "TLS to Postgres") |
 | `PGSSLMODE`, `PGSSLROOTCERT` | Fallbacks for `sslmode` and `sslrootcert` when `DATABASE_URL` does not name them |
 | `POD_IP` | This pod's IP, used as its peer-hydration address (**s3** + **postgres**) |

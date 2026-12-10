@@ -567,6 +567,15 @@ pub(crate) struct NamespaceReport {
     pub difference_bytes: Option<i64>,
     /// The difference this run allowed for these two numbers.
     pub allowed_difference_bytes: Option<u64>,
+    /// Pinned GB-hour metering reconciliation (#808): expected pinned bytes
+    /// (`storage.referenced_bytes * replicas`), latest metered `pinned_bytes`
+    /// snapshot, and their difference (`expected - metered`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pinned_expected_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pinned_snapshot_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pinned_difference_bytes: Option<i64>,
     pub status: Status,
     pub within_tolerance: bool,
 }
@@ -584,6 +593,10 @@ pub(crate) struct Unattributed {
 pub(crate) struct Totals {
     /// Sum of the snapshots of the namespaces that have one.
     pub snapshot_bytes: u64,
+    #[serde(default)]
+    pub pinned_expected_bytes: u64,
+    #[serde(default)]
+    pub pinned_snapshot_bytes: u64,
     pub storage: Storage,
 }
 
@@ -879,35 +892,45 @@ fn scan_unknown(
 /// `(tenant, namespace) -> (hour start, bytes)` of a `stored_bytes` snapshot.
 type Snapshots = HashMap<(String, String), (u64, u64)>;
 
-/// The latest `stored_bytes` snapshot of each namespace inside the window.
-fn latest_snapshots(usage: &dyn UsageStore, options: &Options) -> Result<Snapshots, KoshaError> {
+/// The latest `stored_bytes` and `pinned_bytes` snapshots of each namespace
+/// inside the window.
+fn latest_snapshots(
+    usage: &dyn UsageStore,
+    options: &Options,
+) -> Result<(Snapshots, Snapshots), KoshaError> {
     // Rounded down to the start of an hour: snapshots are stamped with the
     // start of theirs, so a window of exactly one hour opened at 07:02
     // would otherwise begin after the 06:00 snapshot while the 07:00 one
     // is not taken yet.
     let from_ms = options.now_ms.saturating_sub(options.max_snapshot_age_ms) / HOUR_MS * HOUR_MS;
     let to_ms = options.now_ms.saturating_add(1);
-    let mut latest = Snapshots::new();
+    let mut stored = Snapshots::new();
+    let mut pinned = Snapshots::new();
     for bucket in usage.hourly(options.tenant.as_deref(), from_ms, to_ms)? {
-        if bucket.meter != meter::STORED_BYTES {
-            continue;
-        }
-        let entry = latest
+        let target = match bucket.meter.as_str() {
+            meter::STORED_BYTES => &mut stored,
+            meter::PINNED_BYTES => &mut pinned,
+            _ => continue,
+        };
+        let entry = target
             .entry((bucket.tenant, bucket.namespace))
             .or_insert((bucket.hour_start_ms, bucket.quantity));
         if bucket.hour_start_ms >= entry.0 {
             *entry = (bucket.hour_start_ms, bucket.quantity);
         }
     }
-    Ok(latest)
+    Ok((stored, pinned))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn judge(
     tenant: String,
     namespace: String,
     control_plane: ControlPlane,
     deletion: Option<&DeletionRecord>,
     snapshot: Option<(u64, u64)>,
+    pinned_replicas: u32,
+    pinned_snapshot: Option<(u64, u64)>,
     storage: Storage,
     options: &Options,
 ) -> NamespaceReport {
@@ -916,6 +939,29 @@ fn judge(
         let difference = difference.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
         (difference, options.allowed(storage.referenced_bytes, bytes))
     });
+    let pinned_expected = (pinned_replicas > 0 && control_plane == ControlPlane::Live).then(|| {
+        storage
+            .referenced_bytes
+            .saturating_mul(u64::from(pinned_replicas))
+    });
+    let pinned_snapshot_bytes = pinned_snapshot.map(|(_, bytes)| bytes);
+    let pinned_difference_bytes = match (pinned_expected, pinned_snapshot_bytes) {
+        (Some(expected), Some(metered)) => Some(
+            (i128::from(expected) - i128::from(metered))
+                .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
+        ),
+        (Some(expected), None) => Some(expected.min(i64::MAX as u64) as i64),
+        (None, Some(metered)) if metered > 0 => Some(-(metered.min(i64::MAX as u64) as i64)),
+        _ => None,
+    };
+    let pinned_mismatch = match (pinned_expected, pinned_snapshot_bytes) {
+        (Some(expected), Some(metered)) if expected > 0 => {
+            let diff = expected.abs_diff(metered);
+            diff > options.allowed(expected, metered)
+        }
+        (Some(expected), None) if expected > 0 => true,
+        _ => false,
+    };
     // The byte floor of the tolerance is for two measurements of the same
     // segments taken minutes apart. A snapshot of something against no
     // referenced bytes at all is not that: an `unknown` prefix (whose
@@ -952,7 +998,11 @@ fn judge(
         (_, Some((difference, allowed)))
             if !nothing_referenced && difference.unsigned_abs() <= allowed =>
         {
-            Status::Match
+            if pinned_mismatch {
+                Status::Mismatch
+            } else {
+                Status::Match
+            }
         }
         (_, Some(_)) if has_storage => Status::Mismatch,
         (_, Some(_)) => Status::SnapshotWithoutStorage,
@@ -967,6 +1017,9 @@ fn judge(
         storage,
         difference_bytes: compared.map(|(difference, _)| difference),
         allowed_difference_bytes: compared.map(|(_, allowed)| allowed),
+        pinned_expected_bytes: pinned_expected,
+        pinned_snapshot_bytes,
+        pinned_difference_bytes,
         status,
         within_tolerance: status.within_tolerance(),
     }
@@ -1019,7 +1072,7 @@ pub(crate) fn reconcile(
         }
     }
 
-    let mut snapshots =
+    let (mut snapshots, mut pinned_snapshots) =
         latest_snapshots(usage, options).map_err(|e| format!("usage store: {e}"))?;
     let deletions = match control.deletions(DELETION_RECORD_LIMIT) {
         Ok(records) => {
@@ -1045,14 +1098,22 @@ pub(crate) fn reconcile(
     // 1. Every namespace the control plane lists.
     for (root, member_ids) in &roots {
         let mut members = Vec::with_capacity(member_ids.len());
+        let mut pinned_replicas = 0u32;
         for id in member_ids {
             let manifest = control.manifest(id).map_err(control_error)?;
+            if id.0 == *root {
+                pinned_replicas = manifest
+                    .as_ref()
+                    .and_then(|m| m.schema.as_ref().and_then(|s| s.pinning))
+                    .map_or(0, |p| p.replicas);
+            }
             members.push(Member::of(id, manifest.as_ref()));
         }
         let storage = scan_root(root, &members, &known, &branches, inventory)
             .map_err(|e| listing_error(root, e))?;
         let (tenant, namespace) = usage::usage_identity(&NamespaceId(root.clone()));
         let snapshot = snapshots.remove(&(tenant.clone(), namespace.clone()));
+        let pinned_snapshot = pinned_snapshots.remove(&(tenant.clone(), namespace.clone()));
         rows.insert(
             (tenant.clone(), namespace.clone()),
             judge(
@@ -1061,6 +1122,8 @@ pub(crate) fn reconcile(
                 ControlPlane::Live,
                 None,
                 snapshot,
+                pinned_replicas,
+                pinned_snapshot,
                 storage,
                 options,
             ),
@@ -1149,6 +1212,7 @@ pub(crate) fn reconcile(
         let storage =
             scan_unknown(&prefix, &branches, inventory).map_err(|e| listing_error(&prefix, e))?;
         let snapshot = snapshots.remove(&(tenant.clone(), namespace.clone()));
+        let pinned_snapshot = pinned_snapshots.remove(&(tenant.clone(), namespace.clone()));
         if storage.objects == 0 && snapshot.is_none() {
             continue;
         }
@@ -1166,6 +1230,8 @@ pub(crate) fn reconcile(
                 control_plane,
                 deletion,
                 snapshot,
+                0,
+                pinned_snapshot,
                 storage,
                 options,
             ),
@@ -1184,6 +1250,12 @@ pub(crate) fn reconcile(
         totals.snapshot_bytes = totals
             .snapshot_bytes
             .saturating_add(row.snapshot_bytes.unwrap_or(0));
+        totals.pinned_expected_bytes = totals
+            .pinned_expected_bytes
+            .saturating_add(row.pinned_expected_bytes.unwrap_or(0));
+        totals.pinned_snapshot_bytes = totals
+            .pinned_snapshot_bytes
+            .saturating_add(row.pinned_snapshot_bytes.unwrap_or(0));
         totals.storage.absorb(&row.storage);
     }
     let out_of_tolerance = namespaces
