@@ -192,8 +192,8 @@ Peers share cold segments through hydration leases when the binary has **s3** an
 
 | Variable | Purpose | Default | Units |
 | --- | --- | --- | --- |
-| `KOSHA_MAX_CONCURRENT_SEARCHES` | Searches that run at once | `8` | searches |
-| `KOSHA_SEARCH_QUEUE_DEPTH` | Searches that may wait for a slot; beyond it requests are shed. A full queue is shared fairly: an arrival from a tenant holding less of it takes the place of the newest waiter of the tenant holding the most, which is shed instead | 4 × `KOSHA_MAX_CONCURRENT_SEARCHES` (`32`) | searches |
+| `KOSHA_MAX_CONCURRENT_SEARCHES` | Searches that run at once | `32` | searches |
+| `KOSHA_SEARCH_QUEUE_DEPTH` | Searches that may wait for a slot; beyond it requests are shed. A full queue is shared fairly: an arrival from a tenant holding less of it takes the place of the newest waiter of the tenant holding the most, which is shed instead | 4 × `KOSHA_MAX_CONCURRENT_SEARCHES` (`128`) | searches |
 | `KOSHA_SEARCH_QUEUE_TIMEOUT_MS` | How long a queued search waits for a slot; `0` waits without a deadline | `10000` | milliseconds |
 | `KOSHA_SEARCH_QUEUE_DEPTH_PER_TENANT` | Searches one tenant may have waiting for a slot; beyond it that tenant's searches are shed while other tenants still queue. Waiters are served round robin across tenants (#341, `fair_admission.rs`). `0`: only `KOSHA_SEARCH_QUEUE_DEPTH` applies | `0` | searches |
 | `KOSHA_SEARCH_THREADS_PER_QUERY` | Research knob (#698): run each search's per-segment work (hydration and scoring) on a private pool of this many threads instead of the shared rayon pool, to measure fan-out overhead against throughput. Pair it with a larger `KOSHA_MAX_CONCURRENT_SEARCHES`, since each running search then uses at most this many cores. `0`: the shared pool (one search may use every core) | `0` | threads |

@@ -409,7 +409,7 @@ whose shard applied it, 429 for one whose shard refused it.
 | --- | --- | --- | --- |
 | Open HTTP connections | 1024 | 503 `unavailable`, retryable, with `Retry-After` (below), connection closed | `crates/kosha-server/src/http.rs` (`Config::new`), override `KOSHA_HTTP_MAX_CONNECTIONS` |
 | Requests in flight | 256 | 503 `unavailable`, retryable, with `Retry-After` (below) | `crates/kosha-server/src/http.rs` (`Config::new`), override `KOSHA_HTTP_MAX_INFLIGHT` |
-| Concurrent searches | 8 | queued up to the search queue depth (below), then 429 `overloaded`, retryable | `crates/kosha-server/src/main.rs` (search admission), override `KOSHA_MAX_CONCURRENT_SEARCHES` |
+| Concurrent searches | 32 | queued up to the search queue depth (below), then 429 `overloaded`, retryable | `crates/kosha-server/src/main.rs` (search admission), override `KOSHA_MAX_CONCURRENT_SEARCHES` |
 | Search queue wait | 10,000 ms | 429 `overloaded`, retryable | `crates/kosha-server/src/main.rs` (search admission), override `KOSHA_SEARCH_QUEUE_TIMEOUT_MS` |
 | Search run time | 30,000 ms | 429 `overloaded`, retryable, at the next stage boundary | `crates/kosha-server/src/main.rs` (`Searcher::with_search_deadline`), override `KOSHA_SEARCH_DEADLINE_MS` (`0` disables) |
 | Request body read timeout | 300 s | 408 `request_timeout`, retryable | `crates/kosha-server/src/main.rs` (`io_timeout_secs`), override `KOSHA_HTTP_IO_TIMEOUT_SECS` |

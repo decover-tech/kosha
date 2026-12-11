@@ -482,7 +482,7 @@ struct AppState {
     consistency_fallbacks: publish_lag::ThrottledWarn,
     publication_refusals: publish_lag::ThrottledWarn,
     /// Ceiling on concurrent `/search` executions
-    /// (`KOSHA_MAX_CONCURRENT_SEARCHES`, default 8). Complements the
+    /// (`KOSHA_MAX_CONCURRENT_SEARCHES`, default 32). Complements the
     /// searcher's own live-bytes admission gate (`kosha_query::MemoryLedger`):
     /// the ledger bounds pinned *segment* memory, while this bounds the
     /// per-request working memory the ledger can't see (candidate vectors,
@@ -3493,7 +3493,7 @@ impl AppState {
                 let permits = std::env::var("KOSHA_MAX_CONCURRENT_SEARCHES")
                     .ok()
                     .and_then(|v| v.parse().ok())
-                    .unwrap_or(8);
+                    .unwrap_or(32);
                 // Queue bound + wait cap: overload must shed, not pile up.
                 // Default queue depth is 4x the permits — enough to ride out
                 // a burst, far short of the two-minute queues that formed on
@@ -16750,8 +16750,10 @@ fn search_post_in(
                 // A kNN-degraded answer is never inserted (see `cacheable`
                 // below), but a hit must not claim a degraded body warm
                 // either way.
+                let total_ms = t_request.elapsed().as_secs_f64() * 1e3;
                 let timings = dashboard::SearchTimings {
-                    total_ms: t_request.elapsed().as_secs_f64() * 1e3,
+                    total_ms,
+                    exec_ms: total_ms,
                     cached: true,
                     fully_cached: !degraded,
                     ..Default::default()
@@ -17102,10 +17104,13 @@ fn search_post_in(
                     state.rerankers.record(&call);
                 }
             }
+            let total_ms = t_request.elapsed().as_secs_f64() * 1e3;
             let timings = dashboard::SearchTimings {
-                total_ms: t_request.elapsed().as_secs_f64() * 1e3,
+                total_ms,
+                exec_ms: (total_ms - queue_ms).max(0.0),
                 hydrate_ms,
                 queue_ms,
+                queue_wait_ms: queue_ms,
                 admit_ms: phases.admit_wall_ms,
                 bm25_stats_ms: phases.bm25_stats_ms,
                 score_ms: phases.score_wall_ms,
@@ -17162,12 +17167,12 @@ fn search_post_in(
                 if want_timings {
                     return with_search_timings(body, &timings);
                 }
-                return json_ok(&body);
+                return with_queue_wait_header(json_ok(&body), timings.queue_ms);
             }
             if want_timings {
                 return with_search_timings(response_body_json(&resp), &timings);
             }
-            resp
+            with_queue_wait_header(resp, timings.queue_ms)
         }
         Err(e) => {
             // A search failure (segment file IO error after eviction, or
@@ -17376,7 +17381,28 @@ fn with_search_timings(mut body: serde_json::Value, timings: &dashboard::SearchT
     if let Some(obj) = body.as_object_mut() {
         obj.insert("timings".into(), serde_json::json!(timings));
     }
-    json_ok(&body)
+    let resp = json_ok(&body);
+    insert_http_header(
+        resp,
+        "x-kosha-queue-wait-ms",
+        &format!("{:.2}", timings.queue_ms),
+    )
+}
+
+fn with_queue_wait_header(resp: String, queue_ms: f64) -> String {
+    if queue_ms > 0.0 {
+        insert_http_header(resp, "x-kosha-queue-wait-ms", &format!("{queue_ms:.2}"))
+    } else {
+        resp
+    }
+}
+
+fn insert_http_header(resp: String, name: &str, value: &str) -> String {
+    if let Some((head, body)) = resp.split_once("\r\n\r\n") {
+        format!("{head}\r\n{name}: {value}\r\n\r\n{body}")
+    } else {
+        resp
+    }
 }
 
 /// Whole-response cache for `POST /search` — see the cache block in
