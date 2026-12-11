@@ -607,7 +607,12 @@ fn free_tier_is_enforced_in_dispatch_and_an_upgrade_lifts_it() {
 fn billing_off_changes_nothing() {
     let state = AppState::with_options(crate::tests::test_dir(), StateOptions::default());
     assert!(state.billing.is_none());
-    assert!(!state.tenant_limits.enabled());
+    // #989: default fallback tenant caps are active even without billing or a
+    // limits file, but billing itself imposes no namespace or plan restrictions.
+    assert!(state
+        .tenant_limits
+        .limits("acme")
+        .is_none_or(|l| l.namespaces.is_none() && l.docs_per_namespace.is_none()));
     for line in [
         "POST /v1/namespaces/docs/documents HTTP/1.1\r\n",
         "POST /v1/namespaces/docs/search HTTP/1.1\r\n",
@@ -636,7 +641,12 @@ fn a_tenant_without_a_plan_is_left_alone() {
     f.record("acme", "q", oct().start_ms(), &[(meter::QUERIES, 50)]);
     f.refresh();
     assert_eq!(f.billing().standing("acme"), None);
-    assert_eq!(f.state.tenant_limits.limits("acme"), None);
+    // #989: built-in fallback QPS/concurrency caps still apply, with no plan
+    // namespace or storage limits layered on top.
+    assert_eq!(
+        f.state.tenant_limits.limits("acme"),
+        tenant_limits::default_fallback_limits()
+    );
     assert_eq!(
         status_of(&f.call("acme", "POST /v1/namespaces/a/documents", docs("d"))),
         200

@@ -48,6 +48,8 @@ fn full_access(tenant_id: &str) -> NewApiKey {
         description: "test".into(),
         scopes: Scopes::ALL,
         namespaces: None,
+        mandatory_filter: None,
+        excluded_fields: None,
         expires_at: None,
     }
 }
@@ -64,6 +66,8 @@ fn created_keys_are_stored_hashed_with_their_attributes() {
             description: "read only".into(),
             scopes: Scopes::of(&[Scope::Read]),
             namespaces: Some(vec!["docs".into(), "wiki".into()]),
+            mandatory_filter: None,
+            excluded_fields: None,
             expires_at: Some(expires),
         })
         .unwrap();
@@ -649,6 +653,8 @@ fn create_rotate_and_revoke_are_audited_without_secrets() {
             description: "ci".into(),
             scopes: Scopes::of(&[Scope::Read, Scope::Write]),
             namespaces: Some(vec!["docs".into()]),
+            mandatory_filter: None,
+            excluded_fields: None,
             expires_at: Some(expires),
         })
         .unwrap();

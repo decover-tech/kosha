@@ -391,10 +391,86 @@ pub mod sse {
         }
     }
 
+    /// Hot-reloadable backing file for `KOSHA_S3_TENANT_KMS_KEYS_FILE` (#990).
+    /// Reloads automatically when the file's `(mtime, len)` changes, keeping the
+    /// last known good map if a reload read or JSON parse fails.
+    struct TenantKeysFile {
+        path: std::path::PathBuf,
+        modified: Option<std::time::SystemTime>,
+        len: u64,
+        keys: BTreeMap<String, String>,
+    }
+
+    impl TenantKeysFile {
+        fn load(path: std::path::PathBuf) -> Result<Self, String> {
+            let meta = std::fs::metadata(&path).map_err(|e| {
+                format!(
+                    "{TENANT_KEYS_FILE_ENV}: cannot read {}: {e}",
+                    path.display()
+                )
+            })?;
+            let raw = std::fs::read_to_string(&path).map_err(|e| {
+                format!(
+                    "{TENANT_KEYS_FILE_ENV}: cannot read {}: {e}",
+                    path.display()
+                )
+            })?;
+            let keys = parse_tenant_keys_json(&raw)
+                .map_err(|e| format!("{TENANT_KEYS_FILE_ENV} ({}): {e}", path.display()))?;
+            Ok(Self {
+                path,
+                modified: meta.modified().ok(),
+                len: meta.len(),
+                keys,
+            })
+        }
+
+        fn maybe_reload_if_changed(cell: &std::sync::RwLock<Self>) {
+            let (path, prev_mod, prev_len) = {
+                let guard = cell.read().unwrap_or_else(|e| e.into_inner());
+                (guard.path.clone(), guard.modified, guard.len)
+            };
+            let Ok(meta) = std::fs::metadata(&path) else {
+                return;
+            };
+            let cur_mod = meta.modified().ok();
+            let cur_len = meta.len();
+            if cur_mod == prev_mod && cur_len == prev_len {
+                return;
+            }
+            let Ok(raw) = std::fs::read_to_string(&path) else {
+                eprintln!(
+                    "WARN: failed to re-read {TENANT_KEYS_FILE_ENV} ({}) — keeping previous tenant KMS keys",
+                    path.display()
+                );
+                return;
+            };
+            match parse_tenant_keys_json(&raw) {
+                Ok(keys) => {
+                    let count = keys.len();
+                    let mut guard = cell.write().unwrap_or_else(|e| e.into_inner());
+                    guard.modified = cur_mod;
+                    guard.len = cur_len;
+                    guard.keys = keys;
+                    eprintln!(
+                        "INFO: reloaded {TENANT_KEYS_FILE_ENV} ({}): {count} tenant KMS keys active",
+                        path.display()
+                    );
+                }
+                Err(e) => {
+                    eprintln!(
+                        "WARN: failed to parse reloaded {TENANT_KEYS_FILE_ENV} ({}): {e} — keeping previous tenant KMS keys",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
+
     /// Resolved, validated encryption settings. `Debug` prints a summary
     /// (mode, whether a default key is set, how many tenant keys), never
     /// the key ids.
-    #[derive(Clone, Default, PartialEq, Eq)]
+    #[derive(Clone, Default)]
     pub struct SseConfig {
         pub mode: SseMode,
         /// KMS key for objects with no per-tenant key. `None` with
@@ -402,9 +478,22 @@ pub mod sse {
         pub default_kms_key_id: Option<String>,
         /// `Some` sends `x-amz-server-side-encryption-bucket-key-enabled`.
         pub bucket_key_enabled: Option<bool>,
-        /// Per-tenant KMS keys (BYOK), keyed by tenant id.
+        /// Per-tenant KMS keys (BYOK), keyed by tenant id (initial snapshot).
         pub tenant_kms_keys: BTreeMap<String, String>,
+        /// Live-reloading file state when loaded from `KOSHA_S3_TENANT_KMS_KEYS_FILE`.
+        tenant_keys_file: Option<std::sync::Arc<std::sync::RwLock<TenantKeysFile>>>,
     }
+
+    impl PartialEq for SseConfig {
+        fn eq(&self, other: &Self) -> bool {
+            self.mode == other.mode
+                && self.default_kms_key_id == other.default_kms_key_id
+                && self.bucket_key_enabled == other.bucket_key_enabled
+                && self.tenant_kms_keys == other.tenant_kms_keys
+        }
+    }
+
+    impl Eq for SseConfig {}
 
     impl Debug for SseConfig {
         fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
@@ -447,20 +536,22 @@ pub mod sse {
                 .transpose()?;
             let inline = get(TENANT_KEYS_ENV);
             let file = get(TENANT_KEYS_FILE_ENV);
-            let tenant_kms_keys = match (&inline, &file) {
+            let (tenant_kms_keys, tenant_keys_file) = match (&inline, &file) {
                 (Some(_), Some(_)) => {
                     return Err(format!(
                         "set only one of {TENANT_KEYS_ENV} and {TENANT_KEYS_FILE_ENV}"
                     ))
                 }
-                (Some(raw), None) => parse_tenant_keys(raw)?,
+                (Some(raw), None) => (parse_tenant_keys(raw)?, None),
                 (None, Some(path)) => {
-                    let raw = std::fs::read_to_string(path)
-                        .map_err(|e| format!("{TENANT_KEYS_FILE_ENV}: cannot read {path}: {e}"))?;
-                    parse_tenant_keys_json(&raw)
-                        .map_err(|e| format!("{TENANT_KEYS_FILE_ENV} ({path}): {e}"))?
+                    let loaded = TenantKeysFile::load(std::path::PathBuf::from(path))?;
+                    let snapshot = loaded.keys.clone();
+                    (
+                        snapshot,
+                        Some(std::sync::Arc::new(std::sync::RwLock::new(loaded))),
+                    )
                 }
-                (None, None) => BTreeMap::new(),
+                (None, None) => (BTreeMap::new(), None),
             };
 
             if mode != SseMode::AwsKms {
@@ -483,6 +574,7 @@ pub mod sse {
                 default_kms_key_id,
                 bucket_key_enabled,
                 tenant_kms_keys,
+                tenant_keys_file,
             })
         }
 
@@ -493,6 +585,19 @@ pub mod sse {
         /// destination path.
         pub fn for_path(&self, logical_path: &str) -> Option<ObjectSse> {
             self.for_tenant(tenant_of_path(logical_path))
+        }
+
+        fn lookup_tenant_kms_key(&self, tenant: &str) -> Option<String> {
+            if let Some(ref cell) = self.tenant_keys_file {
+                TenantKeysFile::maybe_reload_if_changed(cell);
+                return cell
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .keys
+                    .get(tenant)
+                    .cloned();
+            }
+            self.tenant_kms_keys.get(tenant).cloned()
         }
 
         /// The SSE headers for an object of `tenant` (`None`: an object
@@ -508,9 +613,8 @@ pub mod sse {
                 SseMode::AwsKms => Some(ObjectSse {
                     algorithm: ServerSideEncryption::AwsKms,
                     kms_key_id: tenant
-                        .and_then(|t| self.tenant_kms_keys.get(t))
-                        .or(self.default_kms_key_id.as_ref())
-                        .cloned(),
+                        .and_then(|t| self.lookup_tenant_kms_key(t))
+                        .or_else(|| self.default_kms_key_id.clone()),
                     bucket_key_enabled: self.bucket_key_enabled,
                 }),
             }
@@ -825,6 +929,49 @@ pub mod sse {
                 (TENANT_KEYS_FILE_ENV, missing.to_str().unwrap()),
             ])
             .is_err());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn tenant_keys_file_hot_reloads_and_keeps_last_good_on_error() {
+            let dir = std::env::temp_dir().join(format!(
+                "kosha-sse-hotreload-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("keys.json");
+            let beta_key = "arn:aws:kms:us-east-1:111122223333:key/beta-rotated";
+            std::fs::write(&path, format!(r#"{{"acme": "{ACME_KEY}"}}"#)).unwrap();
+            let cfg = parse(&[
+                (SSE_ENV, "aws:kms"),
+                (TENANT_KEYS_FILE_ENV, path.to_str().unwrap()),
+            ])
+            .unwrap();
+            assert_eq!(
+                cfg.for_path("acme/d/s/f").unwrap().kms_key_id.as_deref(),
+                Some(ACME_KEY)
+            );
+            assert_eq!(cfg.for_path("beta/d/s/f").unwrap().kms_key_id, None);
+
+            // Update file (different length -> guaranteed stat change even within same mtime tick).
+            std::fs::write(
+                &path,
+                format!(r#"{{"acme": "{ACME_KEY}", "beta": "{beta_key}"}}"#),
+            )
+            .unwrap();
+            assert_eq!(
+                cfg.for_path("beta/d/s/f").unwrap().kms_key_id.as_deref(),
+                Some(beta_key)
+            );
+
+            // Corrupt update keeps last-known-good map without crashing or dropping keys.
+            std::fs::write(&path, "{not-valid-json").unwrap();
+            assert_eq!(
+                cfg.for_path("beta/d/s/f").unwrap().kms_key_id.as_deref(),
+                Some(beta_key)
+            );
             let _ = std::fs::remove_dir_all(&dir);
         }
 

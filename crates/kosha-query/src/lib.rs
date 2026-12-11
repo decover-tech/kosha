@@ -2911,32 +2911,159 @@ impl CeilingCache {
 
 // ─── Wildcard matcher ───────────────────────────────────────────────────────
 
-pub fn wildcard_terms(terms: &[&str], pattern: &str, case_insensitive: bool) -> Vec<String> {
-    terms
-        .iter()
-        .filter(|t| simple_wildcard_match(t, pattern, case_insensitive))
-        .map(|t| t.to_string())
-        .collect()
+/// Pre-compiled wildcard pattern matcher (#987): avoids per-term `to_lowercase()`
+/// and `Vec<char>` allocations when scanning a segment's vocabulary.
+enum WildcardMatcher {
+    /// Pure ASCII prefix `literal*` (case-sensitive).
+    PrefixAsciiCs(Vec<u8>),
+    /// Pure ASCII prefix `literal*` (case-insensitive, lowercased bytes).
+    PrefixAsciiCi(Vec<u8>),
+    /// General ASCII wildcard pattern (`*` and `?`), zero allocations per term.
+    Ascii {
+        pat: Vec<u8>,
+        case_insensitive: bool,
+    },
+    /// General Unicode wildcard pattern (non-ASCII), pre-split once.
+    Unicode {
+        pat: Vec<char>,
+        case_insensitive: bool,
+    },
 }
 
-fn simple_wildcard_match(text: &str, pattern: &str, case_insensitive: bool) -> bool {
-    let text = if case_insensitive {
-        text.to_lowercase()
-    } else {
-        text.to_string()
-    };
-    let pattern = if case_insensitive {
-        pattern.to_lowercase()
-    } else {
-        pattern.to_string()
-    };
+impl WildcardMatcher {
+    fn new(pattern: &str, case_insensitive: bool) -> Self {
+        if pattern.is_ascii() {
+            let bytes = pattern.as_bytes();
+            // Pure prefix: ends with one or more `*`, and contains no `?` or earlier `*`.
+            let trimmed_len = bytes
+                .iter()
+                .rposition(|&b| b != b'*')
+                .map_or(0, |idx| idx + 1);
+            if trimmed_len < bytes.len()
+                && !bytes[..trimmed_len].iter().any(|&b| b == b'*' || b == b'?')
+            {
+                return if case_insensitive {
+                    Self::PrefixAsciiCi(
+                        bytes[..trimmed_len]
+                            .iter()
+                            .map(u8::to_ascii_lowercase)
+                            .collect(),
+                    )
+                } else {
+                    Self::PrefixAsciiCs(bytes[..trimmed_len].to_vec())
+                };
+            }
+            let pat = if case_insensitive {
+                bytes.iter().map(u8::to_ascii_lowercase).collect()
+            } else {
+                bytes.to_vec()
+            };
+            Self::Ascii {
+                pat,
+                case_insensitive,
+            }
+        } else {
+            let pat: Vec<char> = if case_insensitive {
+                pattern.to_lowercase().chars().collect()
+            } else {
+                pattern.chars().collect()
+            };
+            Self::Unicode {
+                pat,
+                case_insensitive,
+            }
+        }
+    }
 
-    let t: Vec<char> = text.chars().collect();
-    let p: Vec<char> = pattern.chars().collect();
-    let mut ti = 0;
-    let mut pi = 0;
+    fn matches(&self, text: &str, scratch: &mut Vec<char>) -> bool {
+        match self {
+            Self::PrefixAsciiCs(prefix) => text.as_bytes().starts_with(prefix),
+            Self::PrefixAsciiCi(prefix) => {
+                let tb = text.as_bytes();
+                tb.len() >= prefix.len()
+                    && tb[..prefix.len()]
+                        .iter()
+                        .zip(prefix.iter())
+                        .all(|(&t, &p)| t.to_ascii_lowercase() == p)
+            }
+            Self::Ascii {
+                pat,
+                case_insensitive,
+            } => {
+                if text.is_ascii() {
+                    wildcard_match_ascii(text.as_bytes(), pat, *case_insensitive)
+                } else {
+                    // Non-ASCII term matched against an ASCII pattern: fall back to
+                    // char-level matching so `?` counts Unicode scalar values.
+                    scratch.clear();
+                    if *case_insensitive {
+                        for ch in text.chars() {
+                            scratch.extend(ch.to_lowercase());
+                        }
+                    } else {
+                        scratch.extend(text.chars());
+                    }
+                    let pat_chars: Vec<char> = pat.iter().map(|&b| b as char).collect();
+                    wildcard_match_chars(scratch, &pat_chars)
+                }
+            }
+            Self::Unicode {
+                pat,
+                case_insensitive,
+            } => {
+                scratch.clear();
+                if *case_insensitive {
+                    for ch in text.chars() {
+                        scratch.extend(ch.to_lowercase());
+                    }
+                } else {
+                    scratch.extend(text.chars());
+                }
+                wildcard_match_chars(scratch, pat)
+            }
+        }
+    }
+}
+
+fn wildcard_match_ascii(t: &[u8], p: &[u8], case_insensitive: bool) -> bool {
+    let mut ti = 0usize;
+    let mut pi = 0usize;
     let mut backtrack_t = 0usize;
-    let mut backtrack_p = 0usize;
+    let mut backtrack_p = usize::MAX;
+
+    while ti < t.len() {
+        let tc = if case_insensitive {
+            t[ti].to_ascii_lowercase()
+        } else {
+            t[ti]
+        };
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == tc) {
+            ti += 1;
+            pi += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            backtrack_t = ti;
+            backtrack_p = pi;
+            pi += 1;
+        } else if backtrack_p != usize::MAX {
+            backtrack_t += 1;
+            ti = backtrack_t;
+            pi = backtrack_p + 1;
+        } else {
+            return false;
+        }
+    }
+
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi >= p.len()
+}
+
+fn wildcard_match_chars(t: &[char], p: &[char]) -> bool {
+    let mut ti = 0usize;
+    let mut pi = 0usize;
+    let mut backtrack_t = 0usize;
+    let mut backtrack_p = usize::MAX;
 
     while ti < t.len() {
         if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
@@ -2946,7 +3073,7 @@ fn simple_wildcard_match(text: &str, pattern: &str, case_insensitive: bool) -> b
             backtrack_t = ti;
             backtrack_p = pi;
             pi += 1;
-        } else if backtrack_p < p.len() {
+        } else if backtrack_p != usize::MAX {
             backtrack_t += 1;
             ti = backtrack_t;
             pi = backtrack_p + 1;
@@ -2959,6 +3086,75 @@ fn simple_wildcard_match(text: &str, pattern: &str, case_insensitive: bool) -> b
         pi += 1;
     }
     pi >= p.len()
+}
+
+pub fn wildcard_terms(terms: &[&str], pattern: &str, case_insensitive: bool) -> Vec<String> {
+    let matcher = WildcardMatcher::new(pattern, case_insensitive);
+    let mut scratch = Vec::new();
+    let mut out = Vec::new();
+    for &t in terms {
+        if matcher.matches(t, &mut scratch) {
+            out.push(t.to_string());
+        }
+    }
+    out
+}
+
+/// [`wildcard_terms`] over a lexicographically sorted `terms` slice (such as
+/// `SegmentReader::all_terms()`): narrows to the literal prefix range by
+/// binary search before running the zero-allocation matcher (#987).
+fn wildcard_terms_sorted(terms: &[&str], pattern: &str, case_insensitive: bool) -> Vec<String> {
+    let matcher = WildcardMatcher::new(pattern, case_insensitive);
+    let lit_end = pattern.find(['*', '?']).unwrap_or(pattern.len());
+    let literal = &pattern[..lit_end];
+    let mut scratch = Vec::new();
+    let mut out = Vec::new();
+
+    if !literal.is_empty() && !case_insensitive {
+        let start = terms.partition_point(|&t| t < literal);
+        for &t in &terms[start..] {
+            if !t.starts_with(literal) {
+                break;
+            }
+            if matcher.matches(t, &mut scratch) {
+                out.push(t.to_string());
+            }
+        }
+        return out;
+    }
+
+    if !literal.is_empty() && case_insensitive {
+        let first = literal.as_bytes()[0];
+        if first.is_ascii() {
+            let lower = first.to_ascii_lowercase();
+            let upper = first.to_ascii_uppercase();
+            let scan_byte = |b: u8, out: &mut Vec<String>, scratch: &mut Vec<char>| {
+                let start_str = [b];
+                let start_prefix = std::str::from_utf8(&start_str).unwrap();
+                let start = terms.partition_point(|&t| t < start_prefix);
+                for &t in &terms[start..] {
+                    if t.as_bytes().first() != Some(&b) {
+                        break;
+                    }
+                    if matcher.matches(t, scratch) {
+                        out.push(t.to_string());
+                    }
+                }
+            };
+            if upper != lower {
+                scan_byte(upper, &mut out, &mut scratch);
+            }
+            scan_byte(lower, &mut out, &mut scratch);
+            return out;
+        }
+    }
+
+    for &t in terms {
+        if matcher.matches(t, &mut scratch) {
+            out.push(t.to_string());
+        }
+    }
+    out
 }
 
 // ─── Match phrase scorer ────────────────────────────────────────────────────
@@ -6643,6 +6839,20 @@ fn sharded_knn_centroids_from_env() -> bool {
     )
 }
 
+/// Maximum exact-vector bytes a filtered kNN query will brute-force scan
+/// before switching to SPFresh ANN probing (#986). `KOSHA_KNN_EXACT_MAX_BYTES`,
+/// default 16 MiB (`0` disables the byte cap). At 1,536-d f32 (6 KiB/vector)
+/// this caps exact scans at ~2,730 passing docs (~5–10% of 25k) instead of
+/// reading 30–300 MiB from `doc_vectors.bin`.
+pub const DEFAULT_KNN_EXACT_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+fn knn_exact_max_bytes_from_env() -> u64 {
+    std::env::var("KOSHA_KNN_EXACT_MAX_BYTES")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_KNN_EXACT_MAX_BYTES)
+}
+
 fn knn_exact_threshold_from_env() -> usize {
     std::env::var("KOSHA_KNN_EXACT_THRESHOLD")
         .ok()
@@ -7807,6 +8017,8 @@ pub struct Searcher {
     knn_exact_threshold: usize,
     /// See [`DEFAULT_KNN_EXACT_FRACTION`].
     knn_exact_fraction: f64,
+    /// See [`DEFAULT_KNN_EXACT_MAX_BYTES`]; `0` disables the byte cap (#986).
+    knn_exact_max_bytes: u64,
     /// Cost-model exact selection (#465): see
     /// [`Searcher::with_knn_exact_cost_model`]. Default from
     /// `KOSHA_KNN_EXACT_COST_MODEL`, off.
@@ -8038,6 +8250,7 @@ impl Searcher {
             draining: Mutex::new(HashMap::new()),
             knn_exact_threshold: knn_exact_threshold_from_env(),
             knn_exact_fraction: knn_exact_fraction_from_env(),
+            knn_exact_max_bytes: knn_exact_max_bytes_from_env(),
             knn_exact_cost_model: knn_exact_cost_model_from_env(),
             knn_global_rescore: knn_global_rescore_from_env(),
             knn_global_rescore_max: knn_global_rescore_max_from_env(),
@@ -8177,6 +8390,14 @@ impl Searcher {
     pub fn with_knn_exact_policy(mut self, threshold: usize, fraction: f64) -> Self {
         self.knn_exact_threshold = threshold;
         self.knn_exact_fraction = fraction.max(0.0);
+        self
+    }
+
+    /// Cap the total exact-vector bytes (`passing * dim * 4`) a filtered kNN
+    /// query will brute-force scan before probing SPFresh ANN instead (#986).
+    /// `0` disables the byte cap. Default from `KOSHA_KNN_EXACT_MAX_BYTES`.
+    pub fn with_knn_exact_max_bytes(mut self, max_bytes: u64) -> Self {
+        self.knn_exact_max_bytes = max_bytes;
         self
     }
 
@@ -9297,8 +9518,15 @@ impl Searcher {
                 .sum()
         });
         let cost_model = self.knn_exact_cost_model;
-        let namespace_exact =
-            exact_enabled && !cost_model && filtered_candidates.unwrap_or(0) <= threshold as u64;
+        let dim_bytes = (knn.vector.len() as u64).saturating_mul(4);
+        let within_byte_cap = |passing: u64| {
+            self.knn_exact_max_bytes == 0
+                || passing.saturating_mul(dim_bytes) <= self.knn_exact_max_bytes
+        };
+        let namespace_exact = exact_enabled
+            && !cost_model
+            && filtered_candidates.unwrap_or(0) <= threshold as u64
+            && within_byte_cap(filtered_candidates.unwrap_or(0));
         // The cost model splits the budget over the probeable columns by
         // posting count, as the global cutoff spends it on average.
         let costs: HashMap<&kosha_core::SegmentId, kosha_segment::KnnColumnCost> =
@@ -9350,6 +9578,7 @@ impl Searcher {
                         ),
                         _ => {
                             passing <= threshold
+                                && within_byte_cap(passing as u64)
                                 && passing as f64 <= self.knn_exact_fraction * doc_count as f64
                         }
                     });
@@ -10480,15 +10709,6 @@ impl Searcher {
         // straight from `filter_set`).
         let filter_only_no_hits = has_only_filter
             && (count_only_segment || query.from.saturating_add(query.max_results) == 0);
-        let mut filter_only_count: Option<usize> = None;
-
-        // Per-segment hits keyed by doc_seq for O(1) kNN hybrid merge.
-        // Score only — `DocumentId` (an owned `String` allocation) is
-        // deferred until after the top-k cut below, the same discipline
-        // `BoundedTopK` already uses on the WAND paths: don't materialize
-        // a candidate until it's known to have a shot at the final page.
-        let mut seg_hits = DocScores::default();
-        let mut prefix_expansions_truncated = false;
 
         let operator = query.operator.unwrap_or(kosha_core::QueryOperator::And);
 
@@ -10503,7 +10723,7 @@ impl Searcher {
                     entry.segment_id.0
                 )));
             }
-            wildcard_terms(&all_terms, &wc.pattern, wc.case_insensitive)
+            wildcard_terms_sorted(&all_terms, &wc.pattern, wc.case_insensitive)
         } else if !query_terms.is_empty() {
             query_terms.to_vec()
         } else {
@@ -10611,191 +10831,275 @@ impl Searcher {
         };
         let field_top_k = (!analysis.has_active_synonyms() && field_wand_eligible(query))
             .then(|| query.from.saturating_add(query.max_results));
-        if let Some(composite) = query.composite_rank() {
-            seg_hits = score_composite(
-                &reader,
-                &entry.segment_id.0,
-                analysis,
-                composite,
-                corpus,
-                params.clone(),
-                &scorer,
-                &rejected,
-                &|key, clause| reader.filter_set(key, clause),
-                vector_fetch,
-                field_top_k,
-            )?;
-            seg_hits.retain(|&doc_seq, _| reader.doc_meta(doc_seq).is_some());
-        } else if let Some(ref fuzzy) = query.fuzzy {
-            let scored = score_fuzzy_query(
-                &reader,
-                &entry.segment_id.0,
-                analysis,
-                fuzzy,
-                operator,
-                corpus,
-                params.clone(),
-                &scorer,
-                &rejected,
-                vector_fetch,
-            )?;
-            // Taken whole, not re-hashed into another map (same below).
-            seg_hits = scored;
-            seg_hits.retain(|&doc_seq, _| reader.doc_meta(doc_seq).is_some());
-        } else if let Some(ref mbp) = query.match_bool_prefix {
-            if let Some(output) = try_score_single_slot_prefix_topk(
-                &reader,
-                &entry.segment_id.0,
-                analysis,
-                mbp,
-                query,
-                corpus,
-                params.clone(),
-                &scorer,
-                restricted,
-                sparse_filter,
-                count_budget,
-                &rejected,
-                vector_fetch,
-            )? {
-                return Ok(Some(output));
-            }
-            let (scored, truncated) = score_match_bool_prefix_query(
-                &reader,
-                &entry.segment_id.0,
-                analysis,
-                mbp,
-                operator,
-                corpus,
-                params.clone(),
-                &scorer,
-                &rejected,
-                vector_fetch,
-            )?;
-            prefix_expansions_truncated |= truncated;
-            seg_hits = scored;
-            seg_hits.retain(|&doc_seq, _| reader.doc_meta(doc_seq).is_some());
-        } else if let Some(mp) = query.match_phrase.as_ref().filter(|mp| mp.last_as_prefix) {
-            let (scored, truncated) = score_match_phrase_prefix_query(
-                &reader,
-                &entry.segment_id.0,
-                analysis,
-                mp,
-                corpus,
-                params.clone(),
-                &scorer,
-                &rejected,
-                vector_fetch,
-            )?;
-            prefix_expansions_truncated |= truncated;
-            seg_hits = scored;
-            seg_hits.retain(|&doc_seq, _| reader.doc_meta(doc_seq).is_some());
-        } else if let Some(fields) = field_query {
-            let scored = score_field_query(
-                &reader,
-                &entry.segment_id.0,
-                &[(analysis, fields)],
-                operator,
-                corpus,
-                params.clone(),
-                &scorer,
-                &rejected,
-                vector_fetch,
-                field_top_k,
-            )?;
-            seg_hits = scored;
-            seg_hits.retain(|&doc_seq, _| reader.doc_meta(doc_seq).is_some());
-        } else if multi_reading
-            || ((!effective_terms.is_empty() || phrase_tokenized.is_some())
-                && !missing_required_term)
-        {
-            let terms_for_bm25 = if let Some(ref pt) = phrase_tokenized {
-                pt
-            } else {
-                &effective_terms
-            };
 
-            // ── Block-max WAND early termination for plain BM25 queries ──
-            //
-            // The largest remaining lever on the warm path. A broad Zipfian
-            // term like "the" scores 10⁵–10⁶ candidate docs per segment in
-            // full, but only the top-`from + max_results` ever reach the
-            // page. Lucene/Elasticsearch prunes postings whose maximum
-            // achievable score can't reach the running top-k threshold; this
-            // is the same pruning applied at Kosha's grain (per segment, per
-            // block of 128 postings, BM25-fitted via the
-            // [`Bm25Scorer::block_max_score`] upper bound). The Zipfian
-            // shape of real terms means a handful of high-tf / short-len docs
-            // form a high threshold early, and the long tail of
-            // low-tf / long-len docs lives in blocks whose UB falls below it.
-            //
-            //   * single present term: block-by-block walk of the one
-            //     postings list, skipping whole blocks whose UB can't reach
-            //     the k-th-best score. `total_hits` is exact for free —
-            //     it's the term's document frequency (`postings.len()`).
-            //   * multi term (AND semantics, matching the general path):
-            //     a leapfrog cursor join over the terms' doc_seq-sorted
-            //     postings lists — galloping past non-intersecting
-            //     stretches instead of building a doc→posting HashMap per
-            //     term like the general path — with per-term block UBs
-            //     (computed lazily, only for blocks a cursor lands in)
-            //     summed into a per-doc ceiling: once top-k is full, an
-            //     intersection member whose summed UB can't beat the
-            //     k-th-best score is *counted but never scored*.
-            //     `total_hits` stays exact because every intersection
-            //     member is still visited; only the BM25 math and the
-            //     `DocumentId` allocation are skipped. Each alignment pass
-            //     probes cursors rarest-list-first (by df) rather than in
-            //     query-term order: `advance_to` is O(log blocks) on any
-            //     list regardless of size (the skip table already makes
-            //     "walking" a huge list as cheap as probing it), so the
-            //     only real lever left is finding a mismatch — or raising
-            //     `target` — using as few probes as possible, and a rare
-            //     term rejects or advances the candidate before a
-            //     stopword-scale one is even asked. (A fixed
-            //     smallest-list-drives / everything-else-only-probed
-            //     design was tried first — same idea taken further — but
-            //     measured *worse* on queries with several mid-frequency
-            //     terms and no standout rarest one: giving up the
-            //     round-robin's ability to raise the candidate off
-            //     whichever cursor currently knows the most outweighed the
-            //     win from not "walking" the bigger lists, which was never
-            //     costly to begin with.) See [`TermCursor`].
-            //
-            // Guard conditions each have a why-not:
-            //   * wildcard: expands to N unknown terms whose per-term block
-            //     boundaries don't align.
-            //   * phrase / filter / aggs / search_after / custom sort / knn:
-            //     each adds post-scoring work that the full path already
-            //     handles and that the early-termination path would
-            //     silently short-circuit (agg slices, filter comparisons,
-            //     phrase re-ranking, knn-only hybrid merge, …).
-            // Deletion membership is tested before counting/scoring. Block
-            // bounds remain conservative when documents are deleted.
-            //
-            // Every path above stays exact per segment, on purpose — no
-            // pruning here ever bends a count (the KIZC lesson: a pruning
-            // path that bends counts looks better while broken). The
-            // OpenSearch-style capped/`gte` reporting callers actually see
-            // is applied once, centrally, in `search_inner` after these
-            // exact per-segment totals are already summed — see
-            // `resolve_total_hits`. The one exception is the capped
-            // multi-term joins below: the AND join may stop once its own
-            // count reaches the budget and the per-term suffix-max bounds
-            // (built from the v5 skip table) prove the page is settled, and
-            // the OR join may skip candidates past the budget; either sets
-            // `hits_capped`, which turns the relation into `gte`.
-            // True when some document of the segment may be ruled out, by
-            // the filter or by a tombstone. The single-term arm then has to
-            // count the accepted postings instead of taking the term's
-            // document frequency.
-            let segment_has_tombstones = restricted;
-            // A filter no longer rules the fast path out: each arm asks
-            // `rejected` per candidate, exactly as it already did for
-            // tombstones, so a filtered query is pruned like an unfiltered
-            // one. Every request scoped to a matter carries a filter, so
-            // this is the path nearly all of them take.
-            let can_block_max_wand = !effective_terms.is_empty()
+        // Pure count-only OR / wildcard query (size=0, no aggs/knn/cursor/rank_by):
+        // union posting doc_ids into a tiny L1-resident bitset instead of computing
+        // BM25 scores and allocating DocScores (#987).
+        let lexical_count_only = query.from.saturating_add(query.max_results) == 0
+            && query.aggs.is_empty()
+            && query.knn.is_none()
+            && query.rank_by.is_none()
+            && query.search_after.as_ref().is_none_or(|a| a.is_empty())
+            && !multi_reading
+            && phrase_match.is_none()
+            && query.fuzzy.is_none()
+            && query.match_bool_prefix.is_none()
+            && query.composite_rank().is_none()
+            && !query.has_prefix_expansion()
+            && field_query.is_none()
+            && restricted_phrase.is_none()
+            && (is_wildcard_mode || !primary.has_query_synonyms)
+            && (is_wildcard_mode || operator == kosha_core::QueryOperator::Or);
+
+        enum LexicalStep {
+            Early(SegmentOutput),
+            Scored {
+                seg_hits: DocScores,
+                prefix_expansions_truncated: bool,
+                filter_only_count: Option<usize>,
+            },
+        }
+
+        struct KnnStep {
+            knn_results: Vec<(u32, f64)>,
+            late_interaction: bool,
+            effective_metric: DistanceMetric,
+            degraded: bool,
+            failed: bool,
+            corrupt: bool,
+        }
+
+        let run_lexical = || -> Result<LexicalStep, KoshaError> {
+            let mut seg_hits = DocScores::default();
+            let mut prefix_expansions_truncated = false;
+            let mut filter_only_count: Option<usize> = None;
+
+            if lexical_count_only && has_query && !missing_required_term {
+                let terms_for_bm25 = effective_terms.as_slice();
+                let or_postings = reader.read_scoring_postings_for_terms(terms_for_bm25)?;
+                if !reader.is_tiered() && reader.take_blob_read_failure() {
+                    return Err(KoshaError::CorruptSegment(format!(
+                        "segment {}: posting blob unreadable for a present term \
+                         (evicted or corrupt) — retry after rehydration",
+                        entry.segment_id.0
+                    )));
+                }
+                let doc_count = reader.doc_count() as usize;
+                let mut bits = vec![0u64; doc_count.div_ceil(64)];
+                let mut count = 0usize;
+                let mut block: Vec<ScoringPosting> = Vec::with_capacity(SCORING_BLOCK_LEN);
+                for (_, postings) in &or_postings {
+                    for_each_scoring_posting(
+                        postings,
+                        &mut block,
+                        &entry.segment_id.0,
+                        |doc, _| {
+                            let d = doc as usize;
+                            if d >= doc_count || (restricted && !accept(doc)) {
+                                return;
+                            }
+                            let word = d >> 6;
+                            let mask = 1u64 << (d & 63);
+                            if (bits[word] & mask) == 0 && reader.doc_meta(doc).is_some() {
+                                bits[word] |= mask;
+                                count += 1;
+                            }
+                        },
+                    )?;
+                }
+                filter_only_count = Some(count);
+                return Ok(LexicalStep::Scored {
+                    seg_hits,
+                    prefix_expansions_truncated,
+                    filter_only_count,
+                });
+            }
+
+            if let Some(composite) = query.composite_rank() {
+                seg_hits = score_composite(
+                    &reader,
+                    &entry.segment_id.0,
+                    analysis,
+                    composite,
+                    corpus,
+                    params.clone(),
+                    &scorer,
+                    &rejected,
+                    &|key, clause| reader.filter_set(key, clause),
+                    vector_fetch,
+                    field_top_k,
+                )?;
+                seg_hits.retain(|&doc_seq, _| reader.doc_meta(doc_seq).is_some());
+            } else if let Some(ref fuzzy) = query.fuzzy {
+                let scored = score_fuzzy_query(
+                    &reader,
+                    &entry.segment_id.0,
+                    analysis,
+                    fuzzy,
+                    operator,
+                    corpus,
+                    params.clone(),
+                    &scorer,
+                    &rejected,
+                    vector_fetch,
+                )?;
+                // Taken whole, not re-hashed into another map (same below).
+                seg_hits = scored;
+                seg_hits.retain(|&doc_seq, _| reader.doc_meta(doc_seq).is_some());
+            } else if let Some(ref mbp) = query.match_bool_prefix {
+                if let Some(output) = try_score_single_slot_prefix_topk(
+                    &reader,
+                    &entry.segment_id.0,
+                    analysis,
+                    mbp,
+                    query,
+                    corpus,
+                    params.clone(),
+                    &scorer,
+                    restricted,
+                    sparse_filter,
+                    count_budget,
+                    &rejected,
+                    vector_fetch,
+                )? {
+                    return Ok(LexicalStep::Early(output));
+                }
+                let (scored, truncated) = score_match_bool_prefix_query(
+                    &reader,
+                    &entry.segment_id.0,
+                    analysis,
+                    mbp,
+                    operator,
+                    corpus,
+                    params.clone(),
+                    &scorer,
+                    &rejected,
+                    vector_fetch,
+                )?;
+                prefix_expansions_truncated |= truncated;
+                seg_hits = scored;
+                seg_hits.retain(|&doc_seq, _| reader.doc_meta(doc_seq).is_some());
+            } else if let Some(mp) = query.match_phrase.as_ref().filter(|mp| mp.last_as_prefix) {
+                let (scored, truncated) = score_match_phrase_prefix_query(
+                    &reader,
+                    &entry.segment_id.0,
+                    analysis,
+                    mp,
+                    corpus,
+                    params.clone(),
+                    &scorer,
+                    &rejected,
+                    vector_fetch,
+                )?;
+                prefix_expansions_truncated |= truncated;
+                seg_hits = scored;
+                seg_hits.retain(|&doc_seq, _| reader.doc_meta(doc_seq).is_some());
+            } else if let Some(fields) = field_query {
+                let scored = score_field_query(
+                    &reader,
+                    &entry.segment_id.0,
+                    &[(analysis, fields)],
+                    operator,
+                    corpus,
+                    params.clone(),
+                    &scorer,
+                    &rejected,
+                    vector_fetch,
+                    field_top_k,
+                )?;
+                seg_hits = scored;
+                seg_hits.retain(|&doc_seq, _| reader.doc_meta(doc_seq).is_some());
+            } else if multi_reading
+                || ((!effective_terms.is_empty() || phrase_tokenized.is_some())
+                    && !missing_required_term)
+            {
+                let terms_for_bm25 = if let Some(ref pt) = phrase_tokenized {
+                    pt
+                } else {
+                    &effective_terms
+                };
+
+                // ── Block-max WAND early termination for plain BM25 queries ──
+                //
+                // The largest remaining lever on the warm path. A broad Zipfian
+                // term like "the" scores 10⁵–10⁶ candidate docs per segment in
+                // full, but only the top-`from + max_results` ever reach the
+                // page. Lucene/Elasticsearch prunes postings whose maximum
+                // achievable score can't reach the running top-k threshold; this
+                // is the same pruning applied at Kosha's grain (per segment, per
+                // block of 128 postings, BM25-fitted via the
+                // [`Bm25Scorer::block_max_score`] upper bound). The Zipfian
+                // shape of real terms means a handful of high-tf / short-len docs
+                // form a high threshold early, and the long tail of
+                // low-tf / long-len docs lives in blocks whose UB falls below it.
+                //
+                //   * single present term: block-by-block walk of the one
+                //     postings list, skipping whole blocks whose UB can't reach
+                //     the k-th-best score. `total_hits` is exact for free —
+                //     it's the term's document frequency (`postings.len()`).
+                //   * multi term (AND semantics, matching the general path):
+                //     a leapfrog cursor join over the terms' doc_seq-sorted
+                //     postings lists — galloping past non-intersecting
+                //     stretches instead of building a doc→posting HashMap per
+                //     term like the general path — with per-term block UBs
+                //     (computed lazily, only for blocks a cursor lands in)
+                //     summed into a per-doc ceiling: once top-k is full, an
+                //     intersection member whose summed UB can't beat the
+                //     k-th-best score is *counted but never scored*.
+                //     `total_hits` stays exact because every intersection
+                //     member is still visited; only the BM25 math and the
+                //     `DocumentId` allocation are skipped. Each alignment pass
+                //     probes cursors rarest-list-first (by df) rather than in
+                //     query-term order: `advance_to` is O(log blocks) on any
+                //     list regardless of size (the skip table already makes
+                //     "walking" a huge list as cheap as probing it), so the
+                //     only real lever left is finding a mismatch — or raising
+                //     `target` — using as few probes as possible, and a rare
+                //     term rejects or advances the candidate before a
+                //     stopword-scale one is even asked. (A fixed
+                //     smallest-list-drives / everything-else-only-probed
+                //     design was tried first — same idea taken further — but
+                //     measured *worse* on queries with several mid-frequency
+                //     terms and no standout rarest one: giving up the
+                //     round-robin's ability to raise the candidate off
+                //     whichever cursor currently knows the most outweighed the
+                //     win from not "walking" the bigger lists, which was never
+                //     costly to begin with.) See [`TermCursor`].
+                //
+                // Guard conditions each have a why-not:
+                //   * wildcard: expands to N unknown terms whose per-term block
+                //     boundaries don't align.
+                //   * phrase / filter / aggs / search_after / custom sort / knn:
+                //     each adds post-scoring work that the full path already
+                //     handles and that the early-termination path would
+                //     silently short-circuit (agg slices, filter comparisons,
+                //     phrase re-ranking, knn-only hybrid merge, …).
+                // Deletion membership is tested before counting/scoring. Block
+                // bounds remain conservative when documents are deleted.
+                //
+                // Every path above stays exact per segment, on purpose — no
+                // pruning here ever bends a count (the KIZC lesson: a pruning
+                // path that bends counts looks better while broken). The
+                // OpenSearch-style capped/`gte` reporting callers actually see
+                // is applied once, centrally, in `search_inner` after these
+                // exact per-segment totals are already summed — see
+                // `resolve_total_hits`. The one exception is the capped
+                // multi-term joins below: the AND join may stop once its own
+                // count reaches the budget and the per-term suffix-max bounds
+                // (built from the v5 skip table) prove the page is settled, and
+                // the OR join may skip candidates past the budget; either sets
+                // `hits_capped`, which turns the relation into `gte`.
+                // True when some document of the segment may be ruled out, by
+                // the filter or by a tombstone. The single-term arm then has to
+                // count the accepted postings instead of taking the term's
+                // document frequency.
+                let segment_has_tombstones = restricted;
+                // A filter no longer rules the fast path out: each arm asks
+                // `rejected` per candidate, exactly as it already did for
+                // tombstones, so a filtered query is pruned like an unfiltered
+                // one. Every request scoped to a matter carries a filter, so
+                // this is the path nearly all of them take.
+                let can_block_max_wand = !effective_terms.is_empty()
                 && !multi_reading
                 && !primary.has_query_synonyms
                 && !is_wildcard_mode
@@ -10818,449 +11122,627 @@ impl Searcher {
                 // the order-agnostic general path (a debug_assert alone
                 // would let a release build silently drop hits).
                 && reader.has_ordered_postings();
-            if can_block_max_wand {
-                // The whole WAND attempt is fallible: a corrupt v5 block
-                // detected mid-walk yields `None`, and the query falls
-                // through to the general path below, whose full decode
-                // drops undecodable terms — the same fail-closed semantics
-                // v4 corruption always had. Returning partial output here
-                // instead would truncate AND intersections or report an
-                // exact-looking total_hits with missing candidates.
-                // The namespace-wide floor (issue #248), and what this
-                // segment did with it: whether it published a value (see
-                // `GlobalWandFloor::poisoned`) and how many documents it
-                // actually scored (reported in `SearchPhaseStats`).
-                let global = shared_wand.map(|w| w.floor);
-                let published = std::cell::Cell::new(false);
-                let docs_scored = std::cell::Cell::new(0usize);
-                let count_scored = || docs_scored.set(docs_scored.get() + 1);
-                // The capped AND join's early-exit outcome (#114), reported
-                // only when the WAND attempt's output is used.
-                let and_join_exited = std::cell::Cell::new(false);
-                let and_join_past_cap = std::cell::Cell::new(0usize);
-                let wand_attempt = || -> Option<SegmentOutput> {
-                    // Required AND terms were verified in the TOC above;
-                    // absent optional OR terms can be omitted here.
-                    //
-                    // v5 (skip-split) segments hand back block-lazy skip-table
-                    // views: positions bytes are never decoded on this path,
-                    // and a block the pruning or the gallop steps over is never
-                    // varint-decoded at all. Older formats degrade to the
-                    // classic full decode, walked in the same 128-posting
-                    // windows the pre-skip-table code used — identical cost.
-                    // Alongside each source, the `df` its scores and block
-                    // ceilings use (namespace-level unless segment stats).
-                    let (score_dfs, sources): (Vec<u32>, Vec<ScoringBlocks<'_>>) = reader
-                        .read_scoring_postings_for_terms(terms_for_bm25)
-                        .ok()?
-                        .into_iter()
-                        .map(|(term, scoring)| {
-                            let source = ScoringBlocks::new(scoring);
-                            let segment_df = u32::try_from(source.doc_count()).unwrap_or(u32::MAX);
-                            (scorer.doc_frequency(term, segment_df), source)
-                        })
-                        .unzip();
-                    if !reader.is_tiered() && reader.take_blob_read_failure() {
-                        // A TOC-present term's blob shard was unreadable —
-                        // fall through to the general path, whose refetch
-                        // either succeeds or surfaces a hard error. Serving
-                        // the WAND result would silently omit the term.
-                        return None;
-                    }
-                    if sources.is_empty() {
-                        // No query term appears in this segment.
-                        return Some(SegmentOutput {
-                            candidates: Vec::new(),
-                            vector_candidates: Vec::new(),
-                            aggs: HashMap::new(),
-                            total_hits: 0,
-                            hits_capped: false,
-                            prefix_expansions_truncated: false,
-                            knn_segment_degraded: None,
-                            knn_failed_segment: None,
-                        });
-                    }
-
-                    // `from` deep pagination still needs `from + max_results`
-                    // candidates per segment to slot the page correctly after
-                    // the cross-segment sort — the bounded-topk test's
-                    // `from=20, max_results=5` would otherwise have only 5
-                    // candidates and an empty page. Under `rank_by` it is the
-                    // rescore window (#212): WAND still ranks by BM25 alone,
-                    // so its block ceilings stay valid, and keeps the exact
-                    // top-`window` the modifiers are then applied to.
-                    let effective_k = query.collect_depth();
-
-                    if let [source] = sources.as_slice() {
-                        // ── Single present term: block-by-block walk ──
-                        let df = score_dfs[0];
-                        // False when the sparse pre-filter has no document
-                        // in the block's doc range: nothing in it can pass.
-                        let block_may_pass = |block: usize| -> bool {
-                            sparse_filter.is_none_or(|set| {
-                                let first = match block {
-                                    0 => 0,
-                                    _ => source.last_doc(block - 1).saturating_add(1),
-                                };
-                                set.any_in_range(first, source.last_doc(block))
+                if can_block_max_wand {
+                    // The whole WAND attempt is fallible: a corrupt v5 block
+                    // detected mid-walk yields `None`, and the query falls
+                    // through to the general path below, whose full decode
+                    // drops undecodable terms — the same fail-closed semantics
+                    // v4 corruption always had. Returning partial output here
+                    // instead would truncate AND intersections or report an
+                    // exact-looking total_hits with missing candidates.
+                    // The namespace-wide floor (issue #248), and what this
+                    // segment did with it: whether it published a value (see
+                    // `GlobalWandFloor::poisoned`) and how many documents it
+                    // actually scored (reported in `SearchPhaseStats`).
+                    let global = shared_wand.map(|w| w.floor);
+                    let published = std::cell::Cell::new(false);
+                    let docs_scored = std::cell::Cell::new(0usize);
+                    let count_scored = || docs_scored.set(docs_scored.get() + 1);
+                    // The capped AND join's early-exit outcome (#114), reported
+                    // only when the WAND attempt's output is used.
+                    let and_join_exited = std::cell::Cell::new(false);
+                    let and_join_past_cap = std::cell::Cell::new(0usize);
+                    let wand_attempt = || -> Option<SegmentOutput> {
+                        // Required AND terms were verified in the TOC above;
+                        // absent optional OR terms can be omitted here.
+                        //
+                        // v5 (skip-split) segments hand back block-lazy skip-table
+                        // views: positions bytes are never decoded on this path,
+                        // and a block the pruning or the gallop steps over is never
+                        // varint-decoded at all. Older formats degrade to the
+                        // classic full decode, walked in the same 128-posting
+                        // windows the pre-skip-table code used — identical cost.
+                        // Alongside each source, the `df` its scores and block
+                        // ceilings use (namespace-level unless segment stats).
+                        let (score_dfs, sources): (Vec<u32>, Vec<ScoringBlocks<'_>>) = reader
+                            .read_scoring_postings_for_terms(terms_for_bm25)
+                            .ok()?
+                            .into_iter()
+                            .map(|(term, scoring)| {
+                                let source = ScoringBlocks::new(scoring);
+                                let segment_df =
+                                    u32::try_from(source.doc_count()).unwrap_or(u32::MAX);
+                                (scorer.doc_frequency(term, segment_df), source)
                             })
-                        };
-                        let total_hits = if segment_has_tombstones {
-                            let mut count = 0;
-                            let mut postings = Vec::new();
+                            .unzip();
+                        if !reader.is_tiered() && reader.take_blob_read_failure() {
+                            // A TOC-present term's blob shard was unreadable —
+                            // fall through to the general path, whose refetch
+                            // either succeeds or surfaces a hard error. Serving
+                            // the WAND result would silently omit the term.
+                            return None;
+                        }
+                        if sources.is_empty() {
+                            // No query term appears in this segment.
+                            return Some(SegmentOutput {
+                                candidates: Vec::new(),
+                                vector_candidates: Vec::new(),
+                                aggs: HashMap::new(),
+                                total_hits: 0,
+                                hits_capped: false,
+                                prefix_expansions_truncated: false,
+                                knn_segment_degraded: None,
+                                knn_failed_segment: None,
+                            });
+                        }
+
+                        // `from` deep pagination still needs `from + max_results`
+                        // candidates per segment to slot the page correctly after
+                        // the cross-segment sort — the bounded-topk test's
+                        // `from=20, max_results=5` would otherwise have only 5
+                        // candidates and an empty page. Under `rank_by` it is the
+                        // rescore window (#212): WAND still ranks by BM25 alone,
+                        // so its block ceilings stay valid, and keeps the exact
+                        // top-`window` the modifiers are then applied to.
+                        let effective_k = query.collect_depth();
+
+                        if let [source] = sources.as_slice() {
+                            // ── Single present term: block-by-block walk ──
+                            let df = score_dfs[0];
+                            // False when the sparse pre-filter has no document
+                            // in the block's doc range: nothing in it can pass.
+                            let block_may_pass = |block: usize| -> bool {
+                                sparse_filter.is_none_or(|set| {
+                                    let first = match block {
+                                        0 => 0,
+                                        _ => source.last_doc(block - 1).saturating_add(1),
+                                    };
+                                    set.any_in_range(first, source.last_doc(block))
+                                })
+                            };
+                            let total_hits = if segment_has_tombstones {
+                                let mut count = 0;
+                                let mut postings = Vec::new();
+                                for block in 0..source.block_count() {
+                                    if !block_may_pass(block) {
+                                        continue;
+                                    }
+                                    if !source.read_block(block, &mut postings) {
+                                        return None;
+                                    }
+                                    count +=
+                                        postings.iter().filter(|p| !rejected(p.doc_id)).count();
+                                }
+                                count
+                            } else {
+                                source.doc_count()
+                            };
+                            if effective_k == 0 {
+                                // Pure count-only: skip all scoring; total_hits IS df.
+                                return Some(SegmentOutput {
+                                    candidates: Vec::new(),
+                                    vector_candidates: Vec::new(),
+                                    aggs: HashMap::new(),
+                                    total_hits,
+                                    hits_capped: false,
+                                    prefix_expansions_truncated: false,
+                                    knn_segment_degraded: None,
+                                    knn_failed_segment: None,
+                                });
+                            }
+
+                            // The whole segment's ceiling is already below the
+                            // namespace-wide floor: none of its documents can
+                            // reach the page, so not one block is looked at.
+                            // `total_hits` above is still exact.
+                            if shared_wand.is_some_and(|w| w.segment_upper_bound < w.floor.get()) {
+                                open_stats
+                                    .wand_segments_skipped
+                                    .fetch_add(1, Ordering::Relaxed);
+                                return Some(SegmentOutput {
+                                    candidates: Vec::new(),
+                                    vector_candidates: Vec::new(),
+                                    aggs: HashMap::new(),
+                                    total_hits,
+                                    hits_capped: false,
+                                    prefix_expansions_truncated: false,
+                                    knn_segment_degraded: None,
+                                    knn_failed_segment: None,
+                                });
+                            }
+
+                            let mut topk = BoundedTopK::new(effective_k);
+                            let mut buf: Vec<ScoringPosting> =
+                                Vec::with_capacity(SCORING_BLOCK_LEN);
                             for block in 0..source.block_count() {
                                 if !block_may_pass(block) {
                                     continue;
                                 }
-                                if !source.read_block(block, &mut postings) {
-                                    return None;
-                                }
-                                count += postings.iter().filter(|p| !rejected(p.doc_id)).count();
-                            }
-                            count
-                        } else {
-                            source.doc_count()
-                        };
-                        if effective_k == 0 {
-                            // Pure count-only: skip all scoring; total_hits IS df.
-                            return Some(SegmentOutput {
-                                candidates: Vec::new(),
-                                vector_candidates: Vec::new(),
-                                aggs: HashMap::new(),
-                                total_hits,
-                                hits_capped: false,
-                                prefix_expansions_truncated: false,
-                                knn_segment_degraded: None,
-                                knn_failed_segment: None,
-                            });
-                        }
-
-                        // The whole segment's ceiling is already below the
-                        // namespace-wide floor: none of its documents can
-                        // reach the page, so not one block is looked at.
-                        // `total_hits` above is still exact.
-                        if shared_wand.is_some_and(|w| w.segment_upper_bound < w.floor.get()) {
-                            open_stats
-                                .wand_segments_skipped
-                                .fetch_add(1, Ordering::Relaxed);
-                            return Some(SegmentOutput {
-                                candidates: Vec::new(),
-                                vector_candidates: Vec::new(),
-                                aggs: HashMap::new(),
-                                total_hits,
-                                hits_capped: false,
-                                prefix_expansions_truncated: false,
-                                knn_segment_degraded: None,
-                                knn_failed_segment: None,
-                            });
-                        }
-
-                        let mut topk = BoundedTopK::new(effective_k);
-                        let mut buf: Vec<ScoringPosting> = Vec::with_capacity(SCORING_BLOCK_LEN);
-                        for block in 0..source.block_count() {
-                            if !block_may_pass(block) {
-                                continue;
-                            }
-                            // The block's per-doc score ceiling. v5 reads it
-                            // straight from the skip entry — no posting decode,
-                            // no doc_meta pass. Legacy formats recompute it by
-                            // decoding the block and scanning doc_meta (shared
-                            // fallback logic with `TermCursor::block_upper_bound`
-                            // via `block_bounds`).
-                            let stored = source.stored_summary(block);
-                            let (max_tf, min_fl) = match stored {
-                                Some(summary) => summary,
-                                None => {
-                                    if !source.read_block(block, &mut buf) {
-                                        // Corrupt block: abandon the WAND
-                                        // attempt — skipping it would leave
-                                        // total_hits (= span-header df) claiming
-                                        // docs the page can never contain.
-                                        return None;
+                                // The block's per-doc score ceiling. v5 reads it
+                                // straight from the skip entry — no posting decode,
+                                // no doc_meta pass. Legacy formats recompute it by
+                                // decoding the block and scanning doc_meta (shared
+                                // fallback logic with `TermCursor::block_upper_bound`
+                                // via `block_bounds`).
+                                let stored = source.stored_summary(block);
+                                let (max_tf, min_fl) = match stored {
+                                    Some(summary) => summary,
+                                    None => {
+                                        if !source.read_block(block, &mut buf) {
+                                            // Corrupt block: abandon the WAND
+                                            // attempt — skipping it would leave
+                                            // total_hits (= span-header df) claiming
+                                            // docs the page can never contain.
+                                            return None;
+                                        }
+                                        let Some(bounds) = block_bounds(&buf, &reader) else {
+                                            // block had no resolvable metas — skip it
+                                            // as unscorable, treating it as "can't
+                                            // reach" to avoid an UB of +inf leaking
+                                            // past the threshold.
+                                            continue;
+                                        };
+                                        bounds
                                     }
-                                    let Some(bounds) = block_bounds(&buf, &reader) else {
-                                        // block had no resolvable metas — skip it
-                                        // as unscorable, treating it as "can't
-                                        // reach" to avoid an UB of +inf leaking
-                                        // past the threshold.
-                                        continue;
-                                    };
-                                    bounds
-                                }
-                            };
-                            // Upper bound for any doc's BM25 score in this block.
-                            let block_ub = scorer.block_max_score(max_tf, df, min_fl);
+                                };
+                                // Upper bound for any doc's BM25 score in this block.
+                                let block_ub = scorer.block_max_score(max_tf, df, min_fl);
 
-                            // WAND pivot test: skip the block entirely iff we
-                            // already hold `effective_k` candidates AND the best
-                            // candidate score in the block can't beat the
-                            // current k-th-best. Strictly below only: a block
-                            // whose ceiling ties the floor can still win the
-                            // page under the (score desc, doc_id asc) total
-                            // order the merge uses, so it must be scored. The
-                            // threshold rises monotonically as higher-scoring
-                            // docs land in `topk`, so later buckets face
-                            // progressively tighter UBs — the long tail of
-                            // low-tf high-dl docs falls off fast for Zipfian
-                            // terms. On v5 a skipped block was never decoded in
-                            // the first place.
-                            if block_ub < topk.threshold(global) {
-                                continue;
-                            }
-                            // v5: only a block that survived the pivot test is
-                            // ever varint-decoded (legacy already decoded above
-                            // to compute bounds).
-                            if stored.is_some() && !source.read_block(block, &mut buf) {
-                                // Corrupt block — fail the attempt closed, same
-                                // as above.
-                                return None;
-                            }
-                            for sp in &buf {
-                                if rejected(sp.doc_id) {
+                                // WAND pivot test: skip the block entirely iff we
+                                // already hold `effective_k` candidates AND the best
+                                // candidate score in the block can't beat the
+                                // current k-th-best. Strictly below only: a block
+                                // whose ceiling ties the floor can still win the
+                                // page under the (score desc, doc_id asc) total
+                                // order the merge uses, so it must be scored. The
+                                // threshold rises monotonically as higher-scoring
+                                // docs land in `topk`, so later buckets face
+                                // progressively tighter UBs — the long tail of
+                                // low-tf high-dl docs falls off fast for Zipfian
+                                // terms. On v5 a skipped block was never decoded in
+                                // the first place.
+                                if block_ub < topk.threshold(global) {
                                     continue;
                                 }
-                                if let Some(meta) = reader.doc_meta(sp.doc_id) {
-                                    let score =
-                                        scorer.score_term(sp.term_frequency, df, meta.field_length);
-                                    count_scored();
-                                    topk.insert(score, sp.doc_id, meta.doc_id);
+                                // v5: only a block that survived the pivot test is
+                                // ever varint-decoded (legacy already decoded above
+                                // to compute bounds).
+                                if stored.is_some() && !source.read_block(block, &mut buf) {
+                                    // Corrupt block — fail the attempt closed, same
+                                    // as above.
+                                    return None;
+                                }
+                                for sp in &buf {
+                                    if rejected(sp.doc_id) {
+                                        continue;
+                                    }
+                                    if let Some(meta) = reader.doc_meta(sp.doc_id) {
+                                        let score = scorer.score_term(
+                                            sp.term_frequency,
+                                            df,
+                                            meta.field_length,
+                                        );
+                                        count_scored();
+                                        topk.insert(score, sp.doc_id, meta.doc_id);
+                                    }
+                                }
+                                if topk.publish(global) {
+                                    published.set(true);
                                 }
                             }
-                            if topk.publish(global) {
-                                published.set(true);
+
+                            return Some(SegmentOutput {
+                                candidates: topk.into_candidates(&reader),
+                                vector_candidates: Vec::new(),
+                                aggs: HashMap::new(),
+                                total_hits,
+                                hits_capped: false,
+                                prefix_expansions_truncated: false,
+                                knn_segment_degraded: None,
+                                knn_failed_segment: None,
+                            });
+                        }
+
+                        if operator == kosha_core::QueryOperator::Or {
+                            // An exact union count needs every member visited,
+                            // and this join's speed comes from skipping them
+                            // (see below), so an exact-count OR over several
+                            // terms takes the general path's full union scan.
+                            //
+                            // That check sits here, after the single-term arms,
+                            // and not in the gate above. With one term present
+                            // in the segment OR and AND are the same query, and
+                            // the single-term walk counts exactly. Gating on
+                            // the operator sent every single-word search with
+                            // an exact total down the general path, because an
+                            // OpenSearch `match` is OR by default and that is
+                            // what the client sends.
+                            count_budget?;
+                            // ── Multi-term block-max OR: WAND pivot join ──
+                            //
+                            // Union membership doesn't need every cursor to
+                            // agree the way AND does — a doc matching just one
+                            // rare term is still a hit — so this can't leapfrog
+                            // to "the next doc every cursor lands on". Instead
+                            // it merges on "the smallest doc any live cursor
+                            // sits on", counting and (UB-permitting) scoring
+                            // each exactly once, same discipline as AND's
+                            // leapfrog: every union member is visited while
+                            // `total_hits` still needs to be trustworthy.
+                            //
+                            // The one thing genuinely unique to OR is what
+                            // happens *after* the count budget is spent
+                            // (`can_skip` below): once `total_hits` has already
+                            // reached the cap, further exactness buys nothing,
+                            // so the join switches to classic WAND pivoting
+                            // (Broder et al.) — cursors sitting before the
+                            // "pivot" doc (the smallest doc whose cumulative
+                            // remaining-ceiling bound, summed cursor by cursor
+                            // in ascending doc order, first reaches the k-th-
+                            // best score) jump straight past whatever they were
+                            // sitting on, because nothing before the pivot
+                            // could ever beat the floor. That skip is where
+                            // `total_hits` stops being trustworthy — hence
+                            // gating it behind the budget already being spent,
+                            // not merely behind top-k being full: pivoting the
+                            // instant top-k fills (irrespective of the cap)
+                            // would silently under-count ordinary queries far
+                            // short of 10_000 hits.
+                            //
+                            // `can_block_max_wand` only allows this branch in
+                            // capped mode (`count_budget.is_some()`) — a
+                            // pivot's skip is never visited, so it can never be
+                            // counted either, and `exact_total_hits: true`
+                            // needs every union member seen. That query takes
+                            // the general path's full union scan instead.
+                            //
+                            // Effective_k == 0 (pure count, e.g. a warmup
+                            // probe) has no ranking to speed up and gets
+                            // nothing from any of this — fall to the general
+                            // path rather than special-casing k == 0 here too.
+                            if effective_k == 0 {
+                                return None;
                             }
+
+                            let mut cursors: Vec<TermCursor<'_>> = sources
+                                .iter()
+                                .zip(&score_dfs)
+                                .map(|(source, &df)| TermCursor::new(source, df))
+                                .collect();
+
+                            // Format guard: pivoting needs every term's
+                            // remaining-ceiling bound. A legacy source with no
+                            // stored block summaries can't supply one —
+                            // abandon the attempt (falls to the general path)
+                            // instead of silently running an unbounded join.
+                            for cursor in cursors.iter_mut() {
+                                cursor.remaining_upper_bound(&scorer)?;
+                            }
+
+                            // Seed every cursor at its first posting.
+                            let mut cur: Vec<Option<u32>> =
+                                cursors.iter_mut().map(|c| c.advance_to(0)).collect();
+
+                            let mut total_hits = 0usize;
+                            // Of `total_hits`, how many are already added to the
+                            // namespace-wide count (`GlobalWandFloor::counted`).
+                            let mut published_hits = 0usize;
+                            let mut hits_capped = false;
+                            let mut topk = BoundedTopK::new(effective_k);
+                            // Set once pivoting proves no remaining combination
+                            // of live terms can ever beat the k-th-best score:
+                            // ranking is fully done, nothing left could ever
+                            // enter the page.
+                            let mut ranking_settled = false;
+
+                            // Live cursors in doc order, rebuilt per step into
+                            // one reused buffer (was a fresh Vec per member).
+                            let mut order: Vec<usize> = Vec::with_capacity(cursors.len());
+                            'or_join: loop {
+                                order.clear();
+                                order.extend((0..cursors.len()).filter(|&i| cur[i].is_some()));
+                                if order.is_empty() {
+                                    break 'or_join;
+                                }
+                                order.sort_by_key(|&i| cur[i].unwrap());
+
+                                // Only once the count budget is already spent
+                                // may the walk itself start skipping members —
+                                // see the doc comment above. Before that,
+                                // top-k being full still prunes *scoring*
+                                // below, just never candidate discovery.
+                                //
+                                // Pivoting also needs a full top-k: until `k`
+                                // candidates exist there is no k-th-best score
+                                // to skip against (any doc can still enter),
+                                // and `floor()` has no entry to read — a capped
+                                // OR asking for more hits than the cap
+                                // (`max_results` 1000, cap 10) used to index
+                                // past the end and panic here.
+                                // The threshold may come from other segments
+                                // (issue #248) before this one's top-k fills.
+                                let threshold = topk.threshold(global);
+                                // The budget is spent once this segment, or all
+                                // segments together, have counted `cap` members.
+                                let can_skip = count_budget.is_some_and(|cap| {
+                                    total_hits >= cap
+                                        || global.is_some_and(|g| {
+                                            g.counted.load(Ordering::Relaxed)
+                                                + (total_hits - published_hits)
+                                                >= cap
+                                        })
+                                }) && threshold > f64::NEG_INFINITY;
+                                let pivot_pos = if can_skip && !ranking_settled {
+                                    let floor = threshold;
+                                    let mut acc = 0.0;
+                                    let mut found = None;
+                                    for (pos, &i) in order.iter().enumerate() {
+                                        acc += cursors[i]
+                                            .remaining_upper_bound(&scorer)
+                                            .expect("checked for every cursor before the join");
+                                        if acc >= floor {
+                                            found = Some(pos);
+                                            break;
+                                        }
+                                    }
+                                    match found {
+                                        Some(pos) => pos,
+                                        None => {
+                                            ranking_settled = true;
+                                            0
+                                        }
+                                    }
+                                } else {
+                                    0
+                                };
+                                let pivot_doc = cur[order[pivot_pos]].unwrap();
+                                // Sorted ascending, so the smallest live doc is
+                                // always order[0] — strictly less than
+                                // pivot_doc iff something is being skipped.
+                                // Only reachable when can_skip was true above.
+                                if cur[order[0]].unwrap() < pivot_doc {
+                                    hits_capped = true;
+                                }
+
+                                // Catch up every cursor sitting *before*
+                                // pivot_doc to pivot_doc itself (not past it):
+                                // a cursor being skipped ahead may independently
+                                // also have a posting exactly at pivot_doc, and
+                                // that only shows up if it's allowed to land
+                                // there before the scoring pass below reads
+                                // `cur[]`. Whatever such a cursor had strictly
+                                // between its old position and pivot_doc is
+                                // still lost (that's the actual skip, already
+                                // flagged as `hits_capped` above) — this just
+                                // makes sure pivot_doc's own score is never
+                                // short a term that's really there.
+                                for i in 0..cursors.len() {
+                                    if cur[i].is_some_and(|d| d < pivot_doc) {
+                                        cur[i] = cursors[i].advance_to(pivot_doc);
+                                    }
+                                }
+
+                                if rejected(pivot_doc) {
+                                    for i in 0..cursors.len() {
+                                        if cur[i] == Some(pivot_doc) {
+                                            cur[i] = pivot_doc
+                                                .checked_add(1)
+                                                .and_then(|next| cursors[i].advance_to(next));
+                                        }
+                                    }
+                                    continue 'or_join;
+                                }
+                                total_hits += 1;
+                                if total_hits - published_hits >= SHARED_COUNT_BATCH {
+                                    if let Some(g) = global {
+                                        g.counted.fetch_add(
+                                            total_hits - published_hits,
+                                            Ordering::Relaxed,
+                                        );
+                                    }
+                                    published_hits = total_hits;
+                                }
+                                if let Some(meta) = reader.doc_meta(pivot_doc) {
+                                    // Query-term order (0..cursors.len()), not
+                                    // doc-sorted `order` — matches the general
+                                    // path's `term_maps` summation order bit
+                                    // for bit (see the AND join's identical
+                                    // note above): identical float rounding,
+                                    // identical ties.
+                                    let threshold = topk.threshold(global);
+                                    let prune = threshold > f64::NEG_INFINITY && {
+                                        let mut ub = 0.0;
+                                        for (i, cursor) in cursors.iter_mut().enumerate() {
+                                            if cur[i] == Some(pivot_doc) {
+                                                ub += cursor.block_upper_bound(&scorer, &reader);
+                                            }
+                                        }
+                                        ub < threshold
+                                    };
+                                    if !prune {
+                                        let mut score = 0.0;
+                                        for (i, cursor) in cursors.iter().enumerate() {
+                                            if cur[i] == Some(pivot_doc) {
+                                                let sp = cursor.current();
+                                                score += scorer.score_term(
+                                                    sp.term_frequency,
+                                                    cursor.score_df,
+                                                    meta.field_length,
+                                                );
+                                            }
+                                        }
+                                        count_scored();
+                                        topk.insert(score, pivot_doc, meta.doc_id);
+                                        if topk.publish(global) {
+                                            published.set(true);
+                                        }
+                                    }
+                                }
+
+                                // Every cursor that matters is now caught up to
+                                // at most pivot_doc — consume whichever ones
+                                // actually landed exactly on it (just scored).
+                                for i in 0..cursors.len() {
+                                    if cur[i] == Some(pivot_doc) {
+                                        cur[i] = if pivot_doc == u32::MAX {
+                                            None
+                                        } else {
+                                            cursors[i].advance_to(pivot_doc + 1)
+                                        };
+                                    }
+                                }
+
+                                if ranking_settled {
+                                    hits_capped = true;
+                                    break 'or_join;
+                                }
+                            }
+
+                            if cursors.iter().any(|c| c.corrupt) {
+                                return None;
+                            }
+
+                            return Some(SegmentOutput {
+                                candidates: topk.into_candidates(&reader),
+                                vector_candidates: Vec::new(),
+                                aggs: HashMap::new(),
+                                total_hits,
+                                hits_capped,
+                                prefix_expansions_truncated: false,
+                                knn_segment_degraded: None,
+                                knn_failed_segment: None,
+                            });
                         }
 
-                        return Some(SegmentOutput {
-                            candidates: topk.into_candidates(&reader),
-                            vector_candidates: Vec::new(),
-                            aggs: HashMap::new(),
-                            total_hits,
-                            hits_capped: false,
-                            prefix_expansions_truncated: false,
-                            knn_segment_degraded: None,
-                            knn_failed_segment: None,
-                        });
-                    }
-
-                    if operator == kosha_core::QueryOperator::Or {
-                        // An exact union count needs every member visited,
-                        // and this join's speed comes from skipping them
-                        // (see below), so an exact-count OR over several
-                        // terms takes the general path's full union scan.
-                        //
-                        // That check sits here, after the single-term arms,
-                        // and not in the gate above. With one term present
-                        // in the segment OR and AND are the same query, and
-                        // the single-term walk counts exactly. Gating on
-                        // the operator sent every single-word search with
-                        // an exact total down the general path, because an
-                        // OpenSearch `match` is OR by default and that is
-                        // what the client sends.
-                        count_budget?;
-                        // ── Multi-term block-max OR: WAND pivot join ──
-                        //
-                        // Union membership doesn't need every cursor to
-                        // agree the way AND does — a doc matching just one
-                        // rare term is still a hit — so this can't leapfrog
-                        // to "the next doc every cursor lands on". Instead
-                        // it merges on "the smallest doc any live cursor
-                        // sits on", counting and (UB-permitting) scoring
-                        // each exactly once, same discipline as AND's
-                        // leapfrog: every union member is visited while
-                        // `total_hits` still needs to be trustworthy.
-                        //
-                        // The one thing genuinely unique to OR is what
-                        // happens *after* the count budget is spent
-                        // (`can_skip` below): once `total_hits` has already
-                        // reached the cap, further exactness buys nothing,
-                        // so the join switches to classic WAND pivoting
-                        // (Broder et al.) — cursors sitting before the
-                        // "pivot" doc (the smallest doc whose cumulative
-                        // remaining-ceiling bound, summed cursor by cursor
-                        // in ascending doc order, first reaches the k-th-
-                        // best score) jump straight past whatever they were
-                        // sitting on, because nothing before the pivot
-                        // could ever beat the floor. That skip is where
-                        // `total_hits` stops being trustworthy — hence
-                        // gating it behind the budget already being spent,
-                        // not merely behind top-k being full: pivoting the
-                        // instant top-k fills (irrespective of the cap)
-                        // would silently under-count ordinary queries far
-                        // short of 10_000 hits.
-                        //
-                        // `can_block_max_wand` only allows this branch in
-                        // capped mode (`count_budget.is_some()`) — a
-                        // pivot's skip is never visited, so it can never be
-                        // counted either, and `exact_total_hits: true`
-                        // needs every union member seen. That query takes
-                        // the general path's full union scan instead.
-                        //
-                        // Effective_k == 0 (pure count, e.g. a warmup
-                        // probe) has no ranking to speed up and gets
-                        // nothing from any of this — fall to the general
-                        // path rather than special-casing k == 0 here too.
-                        if effective_k == 0 {
-                            return None;
-                        }
-
+                        // ── Multi-term block-max AND: leapfrog join ──
+                        // `scoring_postings_for_terms` (and its `postings_for_terms`
+                        // fallback) guarantee requested-term order — they emit into
+                        // per-term slots, never HashMap iteration order — so the
+                        // per-doc score summation below runs in the same
+                        // deterministic order as the general path's `term_maps`
+                        // loop: identical float rounding, identical ties. `cursors`
+                        // stays in that query-term order for the whole function —
+                        // only the *alignment probe order* (which cursor gets
+                        // asked first each pass) is sorted by df, tracked
+                        // separately as an index list.
                         let mut cursors: Vec<TermCursor<'_>> = sources
                             .iter()
                             .zip(&score_dfs)
                             .map(|(source, &df)| TermCursor::new(source, df))
                             .collect();
 
-                        // Format guard: pivoting needs every term's
-                        // remaining-ceiling bound. A legacy source with no
-                        // stored block summaries can't supply one —
-                        // abandon the attempt (falls to the general path)
-                        // instead of silently running an unbounded join.
-                        for cursor in cursors.iter_mut() {
-                            cursor.remaining_upper_bound(&scorer)?;
+                        // Probe/alignment order: smallest posting list first.
+                        // Ties broken by first occurrence (arbitrary — any order
+                        // is correct, this just keeps it deterministic). Checking
+                        // the rarest term first means a false candidate is
+                        // rejected — and the round below re-driven — before the
+                        // huge lists are ever touched.
+                        //
+                        // `QueryOrder` (the pre-#104 behavior) is selectable via
+                        // `set_wand_probe_order` so a bench can A/B the two on
+                        // the same corpus/shape — see `WandProbeOrder` for why
+                        // that switch exists. Result is identical either way
+                        // (intersection is commutative w.r.t. probe order); only
+                        // convergence speed differs.
+                        let mut align_order: Vec<usize> = (0..cursors.len()).collect();
+                        if wand_probe_order() == WandProbeOrder::RarestFirst {
+                            align_order.sort_by_key(|&i| cursors[i].df);
                         }
 
-                        // Seed every cursor at its first posting.
-                        let mut cur: Vec<Option<u32>> =
-                            cursors.iter_mut().map(|c| c.advance_to(0)).collect();
-
                         let mut total_hits = 0usize;
-                        // Of `total_hits`, how many are already added to the
-                        // namespace-wide count (`GlobalWandFloor::counted`).
-                        let mut published_hits = 0usize;
-                        let mut hits_capped = false;
                         let mut topk = BoundedTopK::new(effective_k);
-                        // Set once pivoting proves no remaining combination
-                        // of live terms can ever beat the k-th-best score:
-                        // ranking is fully done, nothing left could ever
-                        // enter the page.
-                        let mut ranking_settled = false;
-
-                        // Live cursors in doc order, rebuilt per step into
-                        // one reused buffer (was a fresh Vec per member).
-                        let mut order: Vec<usize> = Vec::with_capacity(cursors.len());
-                        'or_join: loop {
-                            order.clear();
-                            order.extend((0..cursors.len()).filter(|&i| cur[i].is_some()));
-                            if order.is_empty() {
-                                break 'or_join;
-                            }
-                            order.sort_by_key(|&i| cur[i].unwrap());
-
-                            // Only once the count budget is already spent
-                            // may the walk itself start skipping members —
-                            // see the doc comment above. Before that,
-                            // top-k being full still prunes *scoring*
-                            // below, just never candidate discovery.
-                            //
-                            // Pivoting also needs a full top-k: until `k`
-                            // candidates exist there is no k-th-best score
-                            // to skip against (any doc can still enter),
-                            // and `floor()` has no entry to read — a capped
-                            // OR asking for more hits than the cap
-                            // (`max_results` 1000, cap 10) used to index
-                            // past the end and panic here.
-                            // The threshold may come from other segments
-                            // (issue #248) before this one's top-k fills.
-                            let threshold = topk.threshold(global);
-                            // The budget is spent once this segment, or all
-                            // segments together, have counted `cap` members.
-                            let can_skip = count_budget.is_some_and(|cap| {
-                                total_hits >= cap
-                                    || global.is_some_and(|g| {
-                                        g.counted.load(Ordering::Relaxed)
-                                            + (total_hits - published_hits)
-                                            >= cap
-                                    })
-                            }) && threshold > f64::NEG_INFINITY;
-                            let pivot_pos = if can_skip && !ranking_settled {
-                                let floor = threshold;
-                                let mut acc = 0.0;
-                                let mut found = None;
-                                for (pos, &i) in order.iter().enumerate() {
-                                    acc += cursors[i]
-                                        .remaining_upper_bound(&scorer)
-                                        .expect("checked for every cursor before the join");
-                                    if acc >= floor {
-                                        found = Some(pos);
-                                        break;
+                        let mut target: u32 = 0;
+                        // Capped-mode early exit (V2 of the total_hits cap):
+                        // once the count budget is met and the page is full,
+                        // the join may stop IF the summed per-term suffix-max
+                        // ceilings prove no future intersection member can
+                        // displace the k-th-best. Bounds come from the v5
+                        // skip table already in memory; a term without stored
+                        // summaries (legacy format) disables the exit and the
+                        // walk stays exact, v1-style.
+                        //
+                        // Postings are in doc_seq (ingestion) order, so a
+                        // term's suffix max stays at its best block until the
+                        // walk passes that block, usually late in the list:
+                        // the exit only fires when the competitive documents
+                        // are front-loaded (#114). Checking the bound before
+                        // the budget is met would not change that, and every
+                        // early stop marks the count `gte`, so the gate stays
+                        // `total_hits >= cap`. `and_join_members_past_cap` in
+                        // `SearchPhaseStats` measures the walk the exit missed.
+                        let mut early_exit_enabled = count_budget.is_some();
+                        let mut hits_capped = false;
+                        'join: loop {
+                            // Align every cursor on the smallest doc_seq >= `target`
+                            // present in ALL lists: repeatedly raise the candidate
+                            // to the highest cursor landing until one full pass
+                            // moves nothing (= every cursor agrees). Rarest-first
+                            // order means the common case — a rare term rules out
+                            // `target` outright — is caught in the first probe of
+                            // the first pass, without consulting the huge lists.
+                            let mut candidate = target;
+                            loop {
+                                let mut moved = false;
+                                for &i in &align_order {
+                                    match cursors[i].advance_to(candidate) {
+                                        // Some list exhausted → intersection done.
+                                        None => break 'join,
+                                        Some(doc) if doc > candidate => {
+                                            candidate = doc;
+                                            moved = true;
+                                        }
+                                        Some(_) => {}
                                     }
                                 }
-                                match found {
-                                    Some(pos) => pos,
-                                    None => {
-                                        ranking_settled = true;
-                                        0
-                                    }
-                                }
-                            } else {
-                                0
-                            };
-                            let pivot_doc = cur[order[pivot_pos]].unwrap();
-                            // Sorted ascending, so the smallest live doc is
-                            // always order[0] — strictly less than
-                            // pivot_doc iff something is being skipped.
-                            // Only reachable when can_skip was true above.
-                            if cur[order[0]].unwrap() < pivot_doc {
-                                hits_capped = true;
-                            }
-
-                            // Catch up every cursor sitting *before*
-                            // pivot_doc to pivot_doc itself (not past it):
-                            // a cursor being skipped ahead may independently
-                            // also have a posting exactly at pivot_doc, and
-                            // that only shows up if it's allowed to land
-                            // there before the scoring pass below reads
-                            // `cur[]`. Whatever such a cursor had strictly
-                            // between its old position and pivot_doc is
-                            // still lost (that's the actual skip, already
-                            // flagged as `hits_capped` above) — this just
-                            // makes sure pivot_doc's own score is never
-                            // short a term that's really there.
-                            for i in 0..cursors.len() {
-                                if cur[i].is_some_and(|d| d < pivot_doc) {
-                                    cur[i] = cursors[i].advance_to(pivot_doc);
+                                if !moved {
+                                    break;
                                 }
                             }
-
-                            if rejected(pivot_doc) {
-                                for i in 0..cursors.len() {
-                                    if cur[i] == Some(pivot_doc) {
-                                        cur[i] = pivot_doc
-                                            .checked_add(1)
-                                            .and_then(|next| cursors[i].advance_to(next));
-                                    }
-                                }
-                                continue 'or_join;
+                            // Every cursor sits on `candidate`: an intersection
+                            // member. Count it unconditionally — total_hits must
+                            // stay exact, and it must count postings-intersection
+                            // membership exactly like the single-present-term arm's
+                            // `postings.len()` does (meta resolvability affects
+                            // whether a doc can be *scored*, never whether it is
+                            // *counted*) — then score it only if its summed
+                            // per-term block ceiling says it could still make the
+                            // page.
+                            if rejected(candidate) {
+                                let Some(next) = candidate.checked_add(1) else {
+                                    break;
+                                };
+                                target = next;
+                                continue 'join;
                             }
                             total_hits += 1;
-                            if total_hits - published_hits >= SHARED_COUNT_BATCH {
-                                if let Some(g) = global {
-                                    g.counted
-                                        .fetch_add(total_hits - published_hits, Ordering::Relaxed);
-                                }
-                                published_hits = total_hits;
+                            if count_budget.is_some_and(|cap| total_hits > cap) {
+                                and_join_past_cap.set(and_join_past_cap.get() + 1);
                             }
-                            if let Some(meta) = reader.doc_meta(pivot_doc) {
-                                // Query-term order (0..cursors.len()), not
-                                // doc-sorted `order` — matches the general
-                                // path's `term_maps` summation order bit
-                                // for bit (see the AND join's identical
-                                // note above): identical float rounding,
-                                // identical ties.
-                                let threshold = topk.threshold(global);
-                                let prune = threshold > f64::NEG_INFINITY && {
-                                    let mut ub = 0.0;
-                                    for (i, cursor) in cursors.iter_mut().enumerate() {
-                                        if cur[i] == Some(pivot_doc) {
+                            if effective_k > 0 {
+                                if let Some(meta) = reader.doc_meta(candidate) {
+                                    let threshold = topk.threshold(global);
+                                    let prune = threshold > f64::NEG_INFINITY && {
+                                        let mut ub = 0.0;
+                                        for cursor in cursors.iter_mut() {
                                             ub += cursor.block_upper_bound(&scorer, &reader);
                                         }
-                                    }
-                                    ub < threshold
-                                };
-                                if !prune {
-                                    let mut score = 0.0;
-                                    for (i, cursor) in cursors.iter().enumerate() {
-                                        if cur[i] == Some(pivot_doc) {
+                                        // Strict: a doc whose ceiling ties the
+                                        // floor can still win by doc_id tiebreak.
+                                        ub < threshold
+                                    };
+                                    if !prune {
+                                        let mut score = 0.0;
+                                        for cursor in &cursors {
                                             let sp = cursor.current();
                                             score += scorer.score_term(
                                                 sp.term_frequency,
@@ -11268,39 +11750,62 @@ impl Searcher {
                                                 meta.field_length,
                                             );
                                         }
-                                    }
-                                    count_scored();
-                                    topk.insert(score, pivot_doc, meta.doc_id);
-                                    if topk.publish(global) {
-                                        published.set(true);
+                                        count_scored();
+                                        topk.insert(score, candidate, meta.doc_id);
+                                        if topk.publish(global) {
+                                            published.set(true);
+                                        }
                                     }
                                 }
                             }
 
-                            // Every cursor that matters is now caught up to
-                            // at most pivot_doc — consume whichever ones
-                            // actually landed exactly on it (just scored).
-                            for i in 0..cursors.len() {
-                                if cur[i] == Some(pivot_doc) {
-                                    cur[i] = if pivot_doc == u32::MAX {
-                                        None
-                                    } else {
-                                        cursors[i].advance_to(pivot_doc + 1)
-                                    };
+                            let threshold = topk.threshold(global);
+                            if early_exit_enabled
+                                && count_budget.is_some_and(|cap| total_hits >= cap)
+                                && threshold > f64::NEG_INFINITY
+                            {
+                                let mut bound = 0.0;
+                                let mut have_bounds = true;
+                                for cursor in cursors.iter_mut() {
+                                    match cursor.remaining_upper_bound(&scorer) {
+                                        Some(b) => bound += b,
+                                        None => {
+                                            have_bounds = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if !have_bounds {
+                                    // Legacy source in the join — no cheap
+                                    // remaining bound; count exactly instead.
+                                    early_exit_enabled = false;
+                                } else if bound < threshold {
+                                    // No future member can beat the page
+                                    // (strict: a tie could still win by
+                                    // doc_id). total_hits is now a lower
+                                    // bound >= the budget.
+                                    hits_capped = true;
+                                    and_join_exited.set(true);
+                                    break;
                                 }
                             }
 
-                            if ranking_settled {
-                                hits_capped = true;
-                                break 'or_join;
+                            if candidate == u32::MAX {
+                                break;
                             }
+                            target = candidate + 1;
                         }
 
+                        // A cursor that stopped on a corrupt block (rather than
+                        // genuine exhaustion) truncated the join at that doc range
+                        // — intersection members past it were neither counted nor
+                        // scored. Fail the attempt closed instead of returning the
+                        // truncated result as if it were exact.
                         if cursors.iter().any(|c| c.corrupt) {
                             return None;
                         }
 
-                        return Some(SegmentOutput {
+                        Some(SegmentOutput {
                             candidates: topk.into_candidates(&reader),
                             vector_candidates: Vec::new(),
                             aggs: HashMap::new(),
@@ -11309,368 +11814,189 @@ impl Searcher {
                             prefix_expansions_truncated: false,
                             knn_segment_degraded: None,
                             knn_failed_segment: None,
-                        });
-                    }
-
-                    // ── Multi-term block-max AND: leapfrog join ──
-                    // `scoring_postings_for_terms` (and its `postings_for_terms`
-                    // fallback) guarantee requested-term order — they emit into
-                    // per-term slots, never HashMap iteration order — so the
-                    // per-doc score summation below runs in the same
-                    // deterministic order as the general path's `term_maps`
-                    // loop: identical float rounding, identical ties. `cursors`
-                    // stays in that query-term order for the whole function —
-                    // only the *alignment probe order* (which cursor gets
-                    // asked first each pass) is sorted by df, tracked
-                    // separately as an index list.
-                    let mut cursors: Vec<TermCursor<'_>> = sources
-                        .iter()
-                        .zip(&score_dfs)
-                        .map(|(source, &df)| TermCursor::new(source, df))
-                        .collect();
-
-                    // Probe/alignment order: smallest posting list first.
-                    // Ties broken by first occurrence (arbitrary — any order
-                    // is correct, this just keeps it deterministic). Checking
-                    // the rarest term first means a false candidate is
-                    // rejected — and the round below re-driven — before the
-                    // huge lists are ever touched.
-                    //
-                    // `QueryOrder` (the pre-#104 behavior) is selectable via
-                    // `set_wand_probe_order` so a bench can A/B the two on
-                    // the same corpus/shape — see `WandProbeOrder` for why
-                    // that switch exists. Result is identical either way
-                    // (intersection is commutative w.r.t. probe order); only
-                    // convergence speed differs.
-                    let mut align_order: Vec<usize> = (0..cursors.len()).collect();
-                    if wand_probe_order() == WandProbeOrder::RarestFirst {
-                        align_order.sort_by_key(|&i| cursors[i].df);
-                    }
-
-                    let mut total_hits = 0usize;
-                    let mut topk = BoundedTopK::new(effective_k);
-                    let mut target: u32 = 0;
-                    // Capped-mode early exit (V2 of the total_hits cap):
-                    // once the count budget is met and the page is full,
-                    // the join may stop IF the summed per-term suffix-max
-                    // ceilings prove no future intersection member can
-                    // displace the k-th-best. Bounds come from the v5
-                    // skip table already in memory; a term without stored
-                    // summaries (legacy format) disables the exit and the
-                    // walk stays exact, v1-style.
-                    //
-                    // Postings are in doc_seq (ingestion) order, so a
-                    // term's suffix max stays at its best block until the
-                    // walk passes that block, usually late in the list:
-                    // the exit only fires when the competitive documents
-                    // are front-loaded (#114). Checking the bound before
-                    // the budget is met would not change that, and every
-                    // early stop marks the count `gte`, so the gate stays
-                    // `total_hits >= cap`. `and_join_members_past_cap` in
-                    // `SearchPhaseStats` measures the walk the exit missed.
-                    let mut early_exit_enabled = count_budget.is_some();
-                    let mut hits_capped = false;
-                    'join: loop {
-                        // Align every cursor on the smallest doc_seq >= `target`
-                        // present in ALL lists: repeatedly raise the candidate
-                        // to the highest cursor landing until one full pass
-                        // moves nothing (= every cursor agrees). Rarest-first
-                        // order means the common case — a rare term rules out
-                        // `target` outright — is caught in the first probe of
-                        // the first pass, without consulting the huge lists.
-                        let mut candidate = target;
-                        loop {
-                            let mut moved = false;
-                            for &i in &align_order {
-                                match cursors[i].advance_to(candidate) {
-                                    // Some list exhausted → intersection done.
-                                    None => break 'join,
-                                    Some(doc) if doc > candidate => {
-                                        candidate = doc;
-                                        moved = true;
-                                    }
-                                    Some(_) => {}
-                                }
-                            }
-                            if !moved {
-                                break;
-                            }
-                        }
-                        // Every cursor sits on `candidate`: an intersection
-                        // member. Count it unconditionally — total_hits must
-                        // stay exact, and it must count postings-intersection
-                        // membership exactly like the single-present-term arm's
-                        // `postings.len()` does (meta resolvability affects
-                        // whether a doc can be *scored*, never whether it is
-                        // *counted*) — then score it only if its summed
-                        // per-term block ceiling says it could still make the
-                        // page.
-                        if rejected(candidate) {
-                            let Some(next) = candidate.checked_add(1) else {
-                                break;
-                            };
-                            target = next;
-                            continue 'join;
-                        }
-                        total_hits += 1;
-                        if count_budget.is_some_and(|cap| total_hits > cap) {
-                            and_join_past_cap.set(and_join_past_cap.get() + 1);
-                        }
-                        if effective_k > 0 {
-                            if let Some(meta) = reader.doc_meta(candidate) {
-                                let threshold = topk.threshold(global);
-                                let prune = threshold > f64::NEG_INFINITY && {
-                                    let mut ub = 0.0;
-                                    for cursor in cursors.iter_mut() {
-                                        ub += cursor.block_upper_bound(&scorer, &reader);
-                                    }
-                                    // Strict: a doc whose ceiling ties the
-                                    // floor can still win by doc_id tiebreak.
-                                    ub < threshold
-                                };
-                                if !prune {
-                                    let mut score = 0.0;
-                                    for cursor in &cursors {
-                                        let sp = cursor.current();
-                                        score += scorer.score_term(
-                                            sp.term_frequency,
-                                            cursor.score_df,
-                                            meta.field_length,
-                                        );
-                                    }
-                                    count_scored();
-                                    topk.insert(score, candidate, meta.doc_id);
-                                    if topk.publish(global) {
-                                        published.set(true);
-                                    }
-                                }
-                            }
-                        }
-
-                        let threshold = topk.threshold(global);
-                        if early_exit_enabled
-                            && count_budget.is_some_and(|cap| total_hits >= cap)
-                            && threshold > f64::NEG_INFINITY
-                        {
-                            let mut bound = 0.0;
-                            let mut have_bounds = true;
-                            for cursor in cursors.iter_mut() {
-                                match cursor.remaining_upper_bound(&scorer) {
-                                    Some(b) => bound += b,
-                                    None => {
-                                        have_bounds = false;
-                                        break;
-                                    }
-                                }
-                            }
-                            if !have_bounds {
-                                // Legacy source in the join — no cheap
-                                // remaining bound; count exactly instead.
-                                early_exit_enabled = false;
-                            } else if bound < threshold {
-                                // No future member can beat the page
-                                // (strict: a tie could still win by
-                                // doc_id). total_hits is now a lower
-                                // bound >= the budget.
-                                hits_capped = true;
-                                and_join_exited.set(true);
-                                break;
-                            }
-                        }
-
-                        if candidate == u32::MAX {
-                            break;
-                        }
-                        target = candidate + 1;
-                    }
-
-                    // A cursor that stopped on a corrupt block (rather than
-                    // genuine exhaustion) truncated the join at that doc range
-                    // — intersection members past it were neither counted nor
-                    // scored. Fail the attempt closed instead of returning the
-                    // truncated result as if it were exact.
-                    if cursors.iter().any(|c| c.corrupt) {
-                        return None;
-                    }
-
-                    Some(SegmentOutput {
-                        candidates: topk.into_candidates(&reader),
-                        vector_candidates: Vec::new(),
-                        aggs: HashMap::new(),
-                        total_hits,
-                        hits_capped,
-                        prefix_expansions_truncated: false,
-                        knn_segment_degraded: None,
-                        knn_failed_segment: None,
-                    })
-                };
-                let attempt = wand_attempt();
-                open_stats
-                    .wand_docs_scored
-                    .fetch_add(docs_scored.get(), Ordering::Relaxed);
-                if attempt.is_some() {
-                    if and_join_exited.get() {
-                        open_stats
-                            .and_join_early_exits
-                            .fetch_add(1, Ordering::Relaxed);
-                    }
+                        })
+                    };
+                    let attempt = wand_attempt();
                     open_stats
-                        .and_join_members_past_cap
-                        .fetch_add(and_join_past_cap.get(), Ordering::Relaxed);
-                }
-                if let Some(output) = attempt {
-                    return Ok(Some(output));
-                }
-                if published.get() {
-                    // This segment raised the shared floor from scores the
-                    // general path below may not reproduce; see
-                    // `GlobalWandFloor::poisoned`.
-                    if let Some(global) = global {
-                        global.poisoned.store(true, Ordering::Relaxed);
+                        .wand_docs_scored
+                        .fetch_add(docs_scored.get(), Ordering::Relaxed);
+                    if attempt.is_some() {
+                        if and_join_exited.get() {
+                            open_stats
+                                .and_join_early_exits
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        open_stats
+                            .and_join_members_past_cap
+                            .fetch_add(and_join_past_cap.get(), Ordering::Relaxed);
                     }
+                    if let Some(output) = attempt {
+                        return Ok(LexicalStep::Early(output));
+                    }
+                    if published.get() {
+                        // This segment raised the shared floor from scores the
+                        // general path below may not reproduce; see
+                        // `GlobalWandFloor::poisoned`.
+                        if let Some(global) = global {
+                            global.poisoned.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    // Corruption detected: fall through to the general path,
+                    // whose full decode drops undecodable terms (fail-closed,
+                    // v4-equivalent) instead of truncating or inflating.
                 }
-                // Corruption detected: fall through to the general path,
-                // whose full decode drops undecodable terms (fail-closed,
-                // v4-equivalent) instead of truncating or inflating.
-            }
 
-            // The general path, as a function of one reading of the query:
-            // run once for an ordinary segment, and once per reading for a
-            // segment whose fields used different analysis chains (#220).
-            //
-            // `scorer` and `lengths` are the combined index's by default; a
-            // phrase restricted to a field (#249) passes that field's keys,
-            // scorer and per-document lengths instead.
-            let score_reading = |terms_for_bm25: &[String],
-                                 phrase_match: Option<&(Vec<String>, Vec<u32>, u32)>,
-                                 scorer: &Bm25Scorer,
-                                 lengths: Option<&[u32]>|
-             -> Result<DocScores, KoshaError> {
-                let _tier_holds = (multi_reading || restricted_phrase.is_some()).then(|| {
-                    reader.fetch_tier_tails(terms_for_bm25.iter().map(String::as_str), vector_fetch)
-                });
-                let length_of = |doc_seq: u32, combined: u32| -> u32 {
-                    match lengths {
-                        Some(lengths) => lengths.get(doc_seq as usize).copied().unwrap_or(0),
-                        None => combined,
-                    }
-                };
-                let phrase_tokenized = phrase_match.map(|p| &p.0);
-                let is_phrase = phrase_tokenized.is_some();
-                // AND for a multi-term query and for a phrase (a phrase needs
-                // every one of its terms in the document before positions are
-                // worth looking at); OR for a wildcard expansion or an explicit
-                // `operator: or` (and, below, for a single present term).
-                let and_reading =
-                    !is_wildcard_mode && (is_phrase || operator == kosha_core::QueryOperator::And);
-                // `PostingsRef`: legacy segments lend a borrow into their parsed
-                // map; v2 segments hand out a shared Arc of the on-demand decode
-                // — see `SegmentReader::postings`. Fetched once per term here
-                // and held for the whole scoring pass either way.
+                // The general path, as a function of one reading of the query:
+                // run once for an ordinary segment, and once per reading for a
+                // segment whose fields used different analysis chains (#220).
                 //
-                // An OR reading needs `(doc_seq, tf)` only, so it takes the
-                // scoring view: v5+ segments hand out their skip-table spans and
-                // positions are never decoded (the full decode allocated one
-                // positions `Vec` per posting: 19.5% decode + most of the 21%
-                // malloc in the exact-OR profile). Other formats, and tiered
-                // segments, fall back to the same full decode as before.
-                let term_postings = if and_reading {
-                    reader.read_postings_for_terms(terms_for_bm25)?
-                } else {
-                    Vec::new()
-                };
-                let or_postings = if and_reading {
-                    Vec::new()
-                } else {
-                    reader.read_scoring_postings_for_terms(terms_for_bm25)?
-                };
-                if !reader.is_tiered() && reader.take_blob_read_failure() {
-                    // A term the TOC contains could not be served (blob shard
-                    // evicted/corrupt). Erroring here — instead of scoring
-                    // without the term — is what keeps eviction races from
-                    // producing silently-wrong results, and what lets the
-                    // server invalidate its hydration/presence caches and
-                    // refetch on retry.
-                    return Err(KoshaError::CorruptSegment(format!(
+                // `scorer` and `lengths` are the combined index's by default; a
+                // phrase restricted to a field (#249) passes that field's keys,
+                // scorer and per-document lengths instead.
+                let score_reading = |terms_for_bm25: &[String],
+                                     phrase_match: Option<&(Vec<String>, Vec<u32>, u32)>,
+                                     scorer: &Bm25Scorer,
+                                     lengths: Option<&[u32]>|
+                 -> Result<DocScores, KoshaError> {
+                    let _tier_holds = (multi_reading || restricted_phrase.is_some()).then(|| {
+                        reader.fetch_tier_tails(
+                            terms_for_bm25.iter().map(String::as_str),
+                            vector_fetch,
+                        )
+                    });
+                    let length_of = |doc_seq: u32, combined: u32| -> u32 {
+                        match lengths {
+                            Some(lengths) => lengths.get(doc_seq as usize).copied().unwrap_or(0),
+                            None => combined,
+                        }
+                    };
+                    let phrase_tokenized = phrase_match.map(|p| &p.0);
+                    let is_phrase = phrase_tokenized.is_some();
+                    // AND for a multi-term query and for a phrase (a phrase needs
+                    // every one of its terms in the document before positions are
+                    // worth looking at); OR for a wildcard expansion or an explicit
+                    // `operator: or` (and, below, for a single present term).
+                    let and_reading = !is_wildcard_mode
+                        && (is_phrase || operator == kosha_core::QueryOperator::And);
+                    // `PostingsRef`: legacy segments lend a borrow into their parsed
+                    // map; v2 segments hand out a shared Arc of the on-demand decode
+                    // — see `SegmentReader::postings`. Fetched once per term here
+                    // and held for the whole scoring pass either way.
+                    //
+                    // An OR reading needs `(doc_seq, tf)` only, so it takes the
+                    // scoring view: v5+ segments hand out their skip-table spans and
+                    // positions are never decoded (the full decode allocated one
+                    // positions `Vec` per posting: 19.5% decode + most of the 21%
+                    // malloc in the exact-OR profile). Other formats, and tiered
+                    // segments, fall back to the same full decode as before.
+                    let term_postings = if and_reading {
+                        reader.read_postings_for_terms(terms_for_bm25)?
+                    } else {
+                        Vec::new()
+                    };
+                    let or_postings = if and_reading {
+                        Vec::new()
+                    } else {
+                        reader.read_scoring_postings_for_terms(terms_for_bm25)?
+                    };
+                    if !reader.is_tiered() && reader.take_blob_read_failure() {
+                        // A term the TOC contains could not be served (blob shard
+                        // evicted/corrupt). Erroring here — instead of scoring
+                        // without the term — is what keeps eviction races from
+                        // producing silently-wrong results, and what lets the
+                        // server invalidate its hydration/presence caches and
+                        // refetch on retry.
+                        return Err(KoshaError::CorruptSegment(format!(
                         "segment {}: posting blob unreadable for a present term                      (evicted or corrupt) — retry after rehydration",
                         entry.segment_id.0
                     )));
-                }
+                    }
 
-                // Each present term with the `df` it scores with, in the
-                // requested order both fetches guarantee.
-                let present_terms: Vec<(&str, u32)> = term_postings
-                    .iter()
-                    .map(|(t, p)| (*t, p.len()))
-                    .chain(or_postings.iter().map(|(t, p)| (*t, p.doc_count())))
-                    .map(|(t, len)| {
-                        let segment_df = u32::try_from(len).unwrap_or(u32::MAX);
-                        (t, scorer.doc_frequency(t, segment_df))
-                    })
-                    .collect();
-                let doc_frequencies: HashMap<&str, u32> = present_terms.iter().copied().collect();
+                    // Each present term with the `df` it scores with, in the
+                    // requested order both fetches guarantee.
+                    let present_terms: Vec<(&str, u32)> = term_postings
+                        .iter()
+                        .map(|(t, p)| (*t, p.len()))
+                        .chain(or_postings.iter().map(|(t, p)| (*t, p.doc_count())))
+                        .map(|(t, len)| {
+                            let segment_df = u32::try_from(len).unwrap_or(u32::MAX);
+                            (t, scorer.doc_frequency(t, segment_df))
+                        })
+                        .collect();
+                    let doc_frequencies: HashMap<&str, u32> =
+                        present_terms.iter().copied().collect();
 
-                // ── Postings AND/OR ──
-                //
-                // `accept` is asked before anything is scored, so a document the
-                // filter or a tombstone rules out costs one bit test, not a
-                // `doc_meta` lookup and a BM25 evaluation per term.
-                let mut scored = DocScores::default();
-                let use_and = and_reading && present_terms.len() > 1;
-                // `postings_for_terms` only returns terms this segment contains.
-                // A phrase with a term missing here can match nothing here.
-                let phrase_term_missing = phrase_tokenized.is_some_and(|terms| {
-                    let wanted: HashSet<&str> = terms.iter().map(String::as_str).collect();
-                    let present: HashSet<&str> = present_terms.iter().map(|(t, _)| *t).collect();
-                    wanted.iter().any(|t| !present.contains(t))
-                });
+                    // ── Postings AND/OR ──
+                    //
+                    // `accept` is asked before anything is scored, so a document the
+                    // filter or a tombstone rules out costs one bit test, not a
+                    // `doc_meta` lookup and a BM25 evaluation per term.
+                    let mut scored = DocScores::default();
+                    let use_and = and_reading && present_terms.len() > 1;
+                    // `postings_for_terms` only returns terms this segment contains.
+                    // A phrase with a term missing here can match nothing here.
+                    let phrase_term_missing = phrase_tokenized.is_some_and(|terms| {
+                        let wanted: HashSet<&str> = terms.iter().map(String::as_str).collect();
+                        let present: HashSet<&str> =
+                            present_terms.iter().map(|(t, _)| *t).collect();
+                        wanted.iter().any(|t| !present.contains(t))
+                    });
 
-                if phrase_term_missing {
-                    // No candidate at all.
-                } else if !use_and {
-                    // An AND reading with one present term is this same union.
-                    let sources: Vec<(&str, kosha_segment::ScoringPostingsRef<'_>)> = if and_reading
-                    {
-                        term_postings
-                            .into_iter()
-                            .map(|(t, p)| (t, kosha_segment::ScoringPostingsRef::Decoded(p)))
-                            .collect()
+                    if phrase_term_missing {
+                        // No candidate at all.
+                    } else if !use_and {
+                        // An AND reading with one present term is this same union.
+                        let sources: Vec<(&str, kosha_segment::ScoringPostingsRef<'_>)> =
+                            if and_reading {
+                                term_postings
+                                    .into_iter()
+                                    .map(|(t, p)| {
+                                        (t, kosha_segment::ScoringPostingsRef::Decoded(p))
+                                    })
+                                    .collect()
+                            } else {
+                                or_postings
+                            };
+                        let dfs: Vec<u32> = present_terms.iter().map(|&(_, df)| df).collect();
+                        scored = or_union_scores(
+                            &sources,
+                            &dfs,
+                            reader.doc_count() as usize,
+                            &entry.segment_id.0,
+                            |doc_seq, tf, df| {
+                                if restricted && !accept(doc_seq) {
+                                    return None;
+                                }
+                                let meta = reader.doc_meta(doc_seq)?;
+                                Some(scorer.score_term(
+                                    tf,
+                                    df,
+                                    length_of(doc_seq, meta.field_length),
+                                ))
+                            },
+                        )?;
                     } else {
-                        or_postings
-                    };
-                    let dfs: Vec<u32> = present_terms.iter().map(|&(_, df)| df).collect();
-                    scored = or_union_scores(
-                        &sources,
-                        &dfs,
-                        reader.doc_count() as usize,
-                        &entry.segment_id.0,
-                        |doc_seq, tf, df| {
-                            if restricted && !accept(doc_seq) {
-                                return None;
-                            }
-                            let meta = reader.doc_meta(doc_seq)?;
-                            Some(scorer.score_term(tf, df, length_of(doc_seq, meta.field_length)))
-                        },
-                    )?;
-                } else {
-                    // Intersect starting from the shortest list. Postings are
-                    // stored in ascending doc order in every format the writer
-                    // emits, so membership in another list is a binary search;
-                    // legacy unordered segments get a per-term map instead (the
-                    // earlier code built that map for every segment, i.e. hashed
-                    // every posting of every term whatever the intersection
-                    // turned out to be).
-                    let ordered = reader.has_ordered_postings();
-                    let maps: Vec<HashMap<u32, &kosha_core::Posting>> = if ordered {
-                        Vec::new()
-                    } else {
-                        term_postings
-                            .iter()
-                            .map(|(_, postings)| postings.iter().map(|p| (p.doc_id, p)).collect())
-                            .collect()
-                    };
-                    let lookup =
-                        |term_index: usize, doc_seq: u32| -> Option<&kosha_core::Posting> {
+                        // Intersect starting from the shortest list. Postings are
+                        // stored in ascending doc order in every format the writer
+                        // emits, so membership in another list is a binary search;
+                        // legacy unordered segments get a per-term map instead (the
+                        // earlier code built that map for every segment, i.e. hashed
+                        // every posting of every term whatever the intersection
+                        // turned out to be).
+                        let ordered = reader.has_ordered_postings();
+                        let maps: Vec<HashMap<u32, &kosha_core::Posting>> = if ordered {
+                            Vec::new()
+                        } else {
+                            term_postings
+                                .iter()
+                                .map(|(_, postings)| {
+                                    postings.iter().map(|p| (p.doc_id, p)).collect()
+                                })
+                                .collect()
+                        };
+                        let lookup = |term_index: usize,
+                                      doc_seq: u32|
+                         -> Option<&kosha_core::Posting> {
                             if ordered {
                                 let postings: &[kosha_core::Posting] = &term_postings[term_index].1;
                                 postings
@@ -11682,177 +12008,130 @@ impl Searcher {
                             }
                         };
 
-                    let shortest = (0..term_postings.len())
-                        .min_by_key(|&i| term_postings[i].1.len())
-                        .expect("use_and implies at least two terms");
-                    let mut and_candidates: Vec<u32> = term_postings[shortest]
-                        .1
-                        .iter()
-                        .map(|p| p.doc_id)
-                        .filter(|doc_seq| !restricted || accept(*doc_seq))
-                        .collect();
-                    for term_index in 0..term_postings.len() {
-                        if term_index == shortest {
-                            continue;
+                        let shortest = (0..term_postings.len())
+                            .min_by_key(|&i| term_postings[i].1.len())
+                            .expect("use_and implies at least two terms");
+                        let mut and_candidates: Vec<u32> = term_postings[shortest]
+                            .1
+                            .iter()
+                            .map(|p| p.doc_id)
+                            .filter(|doc_seq| !restricted || accept(*doc_seq))
+                            .collect();
+                        for term_index in 0..term_postings.len() {
+                            if term_index == shortest {
+                                continue;
+                            }
+                            and_candidates.retain(|doc_seq| lookup(term_index, *doc_seq).is_some());
+                            if and_candidates.is_empty() {
+                                break;
+                            }
                         }
-                        and_candidates.retain(|doc_seq| lookup(term_index, *doc_seq).is_some());
-                        if and_candidates.is_empty() {
-                            break;
+
+                        for doc_seq in and_candidates {
+                            if let Some(meta) = reader.doc_meta(doc_seq) {
+                                let field_length = length_of(doc_seq, meta.field_length);
+                                // Summed in query-term order, as the WAND join does,
+                                // so both paths round identically.
+                                let mut total_score = 0.0;
+                                for (term_index, (term, _)) in term_postings.iter().enumerate() {
+                                    if let Some(p) = lookup(term_index, doc_seq) {
+                                        let df = doc_frequencies.get(term).copied().unwrap_or(0);
+                                        total_score +=
+                                            scorer.score_term(p.term_frequency, df, field_length);
+                                    }
+                                }
+                                scored.insert(doc_seq, total_score);
+                            }
                         }
                     }
 
-                    for doc_seq in and_candidates {
-                        if let Some(meta) = reader.doc_meta(doc_seq) {
-                            let field_length = length_of(doc_seq, meta.field_length);
-                            // Summed in query-term order, as the WAND join does,
-                            // so both paths round identically.
-                            let mut total_score = 0.0;
-                            for (term_index, (term, _)) in term_postings.iter().enumerate() {
-                                if let Some(p) = lookup(term_index, doc_seq) {
-                                    let df = doc_frequencies.get(term).copied().unwrap_or(0);
-                                    total_score +=
-                                        scorer.score_term(p.term_frequency, df, field_length);
+                    // Apply phrase matching (filter out docs that don't match the phrase).
+                    if let Some((phrase_terms, phrase_positions, slop)) = phrase_match {
+                        // Fetch each phrase term's postings once (not once per
+                        // candidate doc) and index by doc_id for O(1) lookup.
+                        // `postings()` is an on-demand decode for v2 segments, so
+                        // the once-per-term discipline matters for real: the decoded
+                        // handles are bound first (they must outlive the maps, which
+                        // borrow position slices out of them).
+                        let phrase_postings_data = phrase_terms
+                            .iter()
+                            .map(|pt| reader.read_postings(pt))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        if !reader.is_tiered() && reader.take_blob_read_failure() {
+                            // Same contract as the scoring fetch above: an
+                            // unreadable blob for a TOC-present phrase term must
+                            // error, not silently fail the phrase.
+                            return Err(KoshaError::CorruptSegment(format!(
+                                "segment {}: posting blob unreadable for a phrase \
+                             term (evicted or corrupt) — retry after rehydration",
+                                entry.segment_id.0
+                            )));
+                        }
+                        // Keyed by segment-local doc_seq and only looked up:
+                        // FxHash, as `DocScores` (one insert per phrase-term
+                        // posting).
+                        let phrase_postings: Vec<HashMap<u32, &[u32], rustc_hash::FxBuildHasher>> =
+                            phrase_postings_data
+                                .iter()
+                                .map(|data| {
+                                    data.as_ref()
+                                        .map(|postings| {
+                                            postings
+                                                .iter()
+                                                .map(|p| (p.doc_id, p.positions.as_slice()))
+                                                .collect()
+                                        })
+                                        .unwrap_or_default()
+                                })
+                                .collect();
+
+                        let doc_ids: Vec<u32> = scored.keys().copied().collect();
+                        for doc_id in doc_ids {
+                            // Borrowed positions straight out of `phrase_postings`
+                            // (which already holds `&[u32]` slices into the
+                            // decoded postings) — `match_phrase_score` only reads,
+                            // so there's no need to clone each term's position
+                            // list into a fresh `Vec` per candidate doc.
+                            let mut term_positions: Vec<&[u32]> = Vec::new();
+                            for term_map in &phrase_postings {
+                                if let Some(&positions) = term_map.get(&doc_id) {
+                                    term_positions.push(positions);
                                 }
                             }
-                            scored.insert(doc_seq, total_score);
-                        }
-                    }
-                }
-
-                // Apply phrase matching (filter out docs that don't match the phrase).
-                if let Some((phrase_terms, phrase_positions, slop)) = phrase_match {
-                    // Fetch each phrase term's postings once (not once per
-                    // candidate doc) and index by doc_id for O(1) lookup.
-                    // `postings()` is an on-demand decode for v2 segments, so
-                    // the once-per-term discipline matters for real: the decoded
-                    // handles are bound first (they must outlive the maps, which
-                    // borrow position slices out of them).
-                    let phrase_postings_data = phrase_terms
-                        .iter()
-                        .map(|pt| reader.read_postings(pt))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    if !reader.is_tiered() && reader.take_blob_read_failure() {
-                        // Same contract as the scoring fetch above: an
-                        // unreadable blob for a TOC-present phrase term must
-                        // error, not silently fail the phrase.
-                        return Err(KoshaError::CorruptSegment(format!(
-                            "segment {}: posting blob unreadable for a phrase \
-                             term (evicted or corrupt) — retry after rehydration",
-                            entry.segment_id.0
-                        )));
-                    }
-                    // Keyed by segment-local doc_seq and only looked up:
-                    // FxHash, as `DocScores` (one insert per phrase-term
-                    // posting).
-                    let phrase_postings: Vec<HashMap<u32, &[u32], rustc_hash::FxBuildHasher>> =
-                        phrase_postings_data
-                            .iter()
-                            .map(|data| {
-                                data.as_ref()
-                                    .map(|postings| {
-                                        postings
-                                            .iter()
-                                            .map(|p| (p.doc_id, p.positions.as_slice()))
-                                            .collect()
-                                    })
-                                    .unwrap_or_default()
-                            })
-                            .collect();
-
-                    let doc_ids: Vec<u32> = scored.keys().copied().collect();
-                    for doc_id in doc_ids {
-                        // Borrowed positions straight out of `phrase_postings`
-                        // (which already holds `&[u32]` slices into the
-                        // decoded postings) — `match_phrase_score` only reads,
-                        // so there's no need to clone each term's position
-                        // list into a fresh `Vec` per candidate doc.
-                        let mut term_positions: Vec<&[u32]> = Vec::new();
-                        for term_map in &phrase_postings {
-                            if let Some(&positions) = term_map.get(&doc_id) {
-                                term_positions.push(positions);
+                            if term_positions.len() < phrase_terms.len() {
+                                // Not all phrase terms appear in this doc.
+                                scored.remove(&doc_id);
+                                continue;
+                            }
+                            let phrase_score =
+                                match_phrase_score_at(&term_positions, phrase_positions, *slop);
+                            if phrase_score == 0.0 {
+                                scored.remove(&doc_id);
+                            } else {
+                                // Boost the score for matching the phrase.
+                                *scored.get_mut(&doc_id).unwrap() *= 1.0 + phrase_score * 0.5;
                             }
                         }
-                        if term_positions.len() < phrase_terms.len() {
-                            // Not all phrase terms appear in this doc.
-                            scored.remove(&doc_id);
-                            continue;
-                        }
-                        let phrase_score =
-                            match_phrase_score_at(&term_positions, phrase_positions, *slop);
-                        if phrase_score == 0.0 {
-                            scored.remove(&doc_id);
-                        } else {
-                            // Boost the score for matching the phrase.
-                            *scored.get_mut(&doc_id).unwrap() *= 1.0 + phrase_score * 0.5;
-                        }
                     }
-                }
 
-                Ok(scored)
-            };
-            let scored = if let Some(((phrase_fields, mp), field_index)) = restricted_phrase {
-                // A phrase restricted to fields (#249): matched in each
-                // field's own postings, read with that field's chain and
-                // scored with its statistics; a document matches if the
-                // phrase occurs in one of the fields, scored with the best.
-                let segment_analysis = reader.footer().analysis.as_ref();
-                let mut best = DocScores::default();
-                for field in phrase_fields {
-                    let Some(stats) = field_index.fields.get(field) else {
-                        continue;
-                    };
-                    let reading = analysis.for_field(segment_analysis, field);
-                    let field_scorer = Bm25Scorer::for_field(corpus, stats, field, params.clone());
-                    let lengths = reader.field_lengths(field)?.unwrap_or_default();
-                    let scored = if reading.has_phrase_synonyms {
-                        let Some(ref slots) = reading.phrase_slots else {
+                    Ok(scored)
+                };
+                let scored = if let Some(((phrase_fields, mp), field_index)) = restricted_phrase {
+                    // A phrase restricted to fields (#249): matched in each
+                    // field's own postings, read with that field's chain and
+                    // scored with its statistics; a document matches if the
+                    // phrase occurs in one of the fields, scored with the best.
+                    let segment_analysis = reader.footer().analysis.as_ref();
+                    let mut best = DocScores::default();
+                    for field in phrase_fields {
+                        let Some(stats) = field_index.fields.get(field) else {
                             continue;
                         };
-                        if slots.is_empty() {
-                            continue;
-                        }
-                        score_synonym_phrase_reading(
-                            &reader,
-                            &entry.segment_id.0,
-                            slots,
-                            &field_term_key(field, ""),
-                            mp.slop,
-                            &field_scorer,
-                            Some(&lengths[..]),
-                            &rejected,
-                            vector_fetch,
-                        )?
-                    } else {
-                        let (keys, positions): (Vec<String>, Vec<u32>) = reading
-                            .phrase
-                            .clone()
-                            .unwrap_or_default()
-                            .into_iter()
-                            .map(|(term, pos)| (field_term_key(field, &term), pos))
-                            .unzip();
-                        if keys.is_empty() {
-                            continue;
-                        }
-                        let slop = segment_phrase_slop(&reader, &positions, mp.slop);
-                        let phrase = (keys.clone(), positions, slop);
-                        score_reading(&keys, Some(&phrase), &field_scorer, Some(&lengths[..]))?
-                    };
-                    for (doc_seq, score) in scored {
-                        let slot = best.entry(doc_seq).or_insert(score);
-                        if score > *slot {
-                            *slot = score;
-                        }
-                    }
-                }
-                best
-            } else if multi_reading {
-                // A document matches if it matches some one reading in
-                // full, and scores with its best reading — Elasticsearch's
-                // `cross_fields` grouping by analyzer, combined `dis_max`.
-                let mut best = DocScores::default();
-                for reading in &readings {
-                    let reading_scores = if let Some(ref mp) = query.match_phrase {
-                        if reading.has_phrase_synonyms {
+                        let reading = analysis.for_field(segment_analysis, field);
+                        let field_scorer =
+                            Bm25Scorer::for_field(corpus, stats, field, params.clone());
+                        let lengths = reader.field_lengths(field)?.unwrap_or_default();
+                        let scored = if reading.has_phrase_synonyms {
                             let Some(ref slots) = reading.phrase_slots else {
                                 continue;
                             };
@@ -11863,653 +12142,770 @@ impl Searcher {
                                 &reader,
                                 &entry.segment_id.0,
                                 slots,
-                                "",
+                                &field_term_key(field, ""),
                                 mp.slop,
+                                &field_scorer,
+                                Some(&lengths[..]),
+                                &rejected,
+                                vector_fetch,
+                            )?
+                        } else {
+                            let (keys, positions): (Vec<String>, Vec<u32>) = reading
+                                .phrase
+                                .clone()
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(|(term, pos)| (field_term_key(field, &term), pos))
+                                .unzip();
+                            if keys.is_empty() {
+                                continue;
+                            }
+                            let slop = segment_phrase_slop(&reader, &positions, mp.slop);
+                            let phrase = (keys.clone(), positions, slop);
+                            score_reading(&keys, Some(&phrase), &field_scorer, Some(&lengths[..]))?
+                        };
+                        for (doc_seq, score) in scored {
+                            let slot = best.entry(doc_seq).or_insert(score);
+                            if score > *slot {
+                                *slot = score;
+                            }
+                        }
+                    }
+                    best
+                } else if multi_reading {
+                    // A document matches if it matches some one reading in
+                    // full, and scores with its best reading — Elasticsearch's
+                    // `cross_fields` grouping by analyzer, combined `dis_max`.
+                    let mut best = DocScores::default();
+                    for reading in &readings {
+                        let reading_scores = if let Some(ref mp) = query.match_phrase {
+                            if reading.has_phrase_synonyms {
+                                let Some(ref slots) = reading.phrase_slots else {
+                                    continue;
+                                };
+                                if slots.is_empty() {
+                                    continue;
+                                }
+                                score_synonym_phrase_reading(
+                                    &reader,
+                                    &entry.segment_id.0,
+                                    slots,
+                                    "",
+                                    mp.slop,
+                                    &scorer,
+                                    None,
+                                    &rejected,
+                                    vector_fetch,
+                                )?
+                            } else {
+                                let (terms, positions): (Vec<String>, Vec<u32>) = reading
+                                    .phrase
+                                    .clone()
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .unzip();
+                                if terms.is_empty() {
+                                    continue;
+                                }
+                                let slop = segment_phrase_slop(&reader, &positions, mp.slop);
+                                let phrase = (terms.clone(), positions, slop);
+                                score_reading(&terms, Some(&phrase), &scorer, None)?
+                            }
+                        } else if reading.has_query_synonyms {
+                            if reading.slots.is_empty() {
+                                continue;
+                            }
+                            score_synonym_slots(
+                                &reader,
+                                &entry.segment_id.0,
+                                &reading.slots,
+                                "",
+                                operator,
                                 &scorer,
                                 None,
                                 &rejected,
                                 vector_fetch,
                             )?
                         } else {
-                            let (terms, positions): (Vec<String>, Vec<u32>) = reading
-                                .phrase
-                                .clone()
-                                .unwrap_or_default()
-                                .into_iter()
-                                .unzip();
-                            if terms.is_empty() {
+                            let missing = operator == kosha_core::QueryOperator::And
+                                && reading.terms.iter().any(|term| !reader.contains_term(term));
+                            if !reader.is_tiered() && reader.take_blob_read_failure() {
+                                return Err(KoshaError::CorruptSegment(format!(
+                                    "segment {}: dictionary block unreadable \
+                                 (evicted or corrupt) — retry after rehydration",
+                                    entry.segment_id.0
+                                )));
+                            }
+                            if missing || reading.terms.is_empty() {
                                 continue;
                             }
-                            let slop = segment_phrase_slop(&reader, &positions, mp.slop);
-                            let phrase = (terms.clone(), positions, slop);
-                            score_reading(&terms, Some(&phrase), &scorer, None)?
+                            score_reading(&reading.terms, None, &scorer, None)?
+                        };
+                        for (doc_seq, score) in reading_scores {
+                            let slot = best.entry(doc_seq).or_insert(score);
+                            if score > *slot {
+                                *slot = score;
+                            }
                         }
-                    } else if reading.has_query_synonyms {
-                        if reading.slots.is_empty() {
-                            continue;
-                        }
-                        score_synonym_slots(
+                    }
+                    best
+                } else if let Some(mp) = query
+                    .match_phrase
+                    .as_ref()
+                    .filter(|_| primary.has_phrase_synonyms)
+                {
+                    if let Some(ref slots) = primary.phrase_slots {
+                        score_synonym_phrase_reading(
                             &reader,
                             &entry.segment_id.0,
-                            &reading.slots,
+                            slots,
                             "",
-                            operator,
+                            mp.slop,
                             &scorer,
                             None,
                             &rejected,
                             vector_fetch,
                         )?
                     } else {
-                        let missing = operator == kosha_core::QueryOperator::And
-                            && reading.terms.iter().any(|term| !reader.contains_term(term));
-                        if !reader.is_tiered() && reader.take_blob_read_failure() {
-                            return Err(KoshaError::CorruptSegment(format!(
-                                "segment {}: dictionary block unreadable \
-                                 (evicted or corrupt) — retry after rehydration",
-                                entry.segment_id.0
-                            )));
-                        }
-                        if missing || reading.terms.is_empty() {
-                            continue;
-                        }
-                        score_reading(&reading.terms, None, &scorer, None)?
-                    };
-                    for (doc_seq, score) in reading_scores {
-                        let slot = best.entry(doc_seq).or_insert(score);
-                        if score > *slot {
-                            *slot = score;
-                        }
+                        DocScores::default()
                     }
-                }
-                best
-            } else if let Some(mp) = query
-                .match_phrase
-                .as_ref()
-                .filter(|_| primary.has_phrase_synonyms)
-            {
-                if let Some(ref slots) = primary.phrase_slots {
-                    score_synonym_phrase_reading(
+                } else if !is_wildcard_mode && primary.has_query_synonyms {
+                    score_synonym_slots(
                         &reader,
                         &entry.segment_id.0,
-                        slots,
+                        &primary.slots,
                         "",
-                        mp.slop,
+                        operator,
                         &scorer,
                         None,
                         &rejected,
                         vector_fetch,
                     )?
                 } else {
-                    DocScores::default()
-                }
-            } else if !is_wildcard_mode && primary.has_query_synonyms {
-                score_synonym_slots(
-                    &reader,
-                    &entry.segment_id.0,
-                    &primary.slots,
-                    "",
-                    operator,
-                    &scorer,
-                    None,
-                    &rejected,
-                    vector_fetch,
-                )?
-            } else {
-                score_reading(terms_for_bm25, phrase_match.as_ref(), &scorer, None)?
-            };
+                    score_reading(terms_for_bm25, phrase_match.as_ref(), &scorer, None)?
+                };
 
-            // `accept` already ran on every candidate above, and no other
-            // arm has filled `seg_hits`: take the map whole instead of
-            // re-hashing every hit into another.
-            debug_assert!(seg_hits.is_empty());
-            seg_hits = scored;
-            seg_hits.retain(|&doc_seq, _| reader.doc_meta(doc_seq).is_some());
-        } else if has_only_filter {
-            let set = filter_set
-                .as_ref()
-                .expect("a filter-only query has a filter set");
-            let effective_k_pre = query.collect_depth();
-            let has_cursor_pre = query.search_after.as_ref().is_some_and(|a| !a.is_empty());
-            let group_cap_pre = GroupCap::for_query(query, sort_value_fields);
-            let col_topk = if !filter_only_no_hits
-                && columnar_filters
-                && query.rank_by.is_none()
-                && !has_cursor_pre
-                && group_cap_pre.is_none()
-                && effective_k_pre > 0
-            {
-                if let Some((sort_field, descending, missing_first)) =
-                    leading_column_order(&query.sort)
+                // `accept` already ran on every candidate above, and no other
+                // arm has filled `seg_hits`: take the map whole instead of
+                // re-hashing every hit into another.
+                debug_assert!(seg_hits.is_empty());
+                seg_hits = scored;
+                seg_hits.retain(|&doc_seq, _| reader.doc_meta(doc_seq).is_some());
+            } else if has_only_filter {
+                let set = filter_set
+                    .as_ref()
+                    .expect("a filter-only query has a filter set");
+                let effective_k_pre = query.collect_depth();
+                let has_cursor_pre = query.search_after.as_ref().is_some_and(|a| !a.is_empty());
+                let group_cap_pre = GroupCap::for_query(query, sort_value_fields);
+                let col_topk = if !filter_only_no_hits
+                    && columnar_filters
+                    && query.rank_by.is_none()
+                    && !has_cursor_pre
+                    && group_cap_pre.is_none()
+                    && effective_k_pre > 0
                 {
-                    select_filter_only_column_topk(
-                        &reader,
-                        set,
-                        sort_field,
-                        descending,
-                        missing_first,
-                        effective_k_pre,
-                    )?
+                    if let Some((sort_field, descending, missing_first)) =
+                        leading_column_order(&query.sort)
+                    {
+                        select_filter_only_column_topk(
+                            &reader,
+                            set,
+                            sort_field,
+                            descending,
+                            missing_first,
+                            effective_k_pre,
+                        )?
+                    } else {
+                        None
+                    }
                 } else {
                     None
-                }
-            } else {
-                None
-            };
-            if filter_only_no_hits {
-                // Nothing will be returned or ranked from this segment's
-                // hits, so only their number (and aggregations, if any, read
-                // directly from `filter_set`) is needed. Deleted documents
-                // are already out of `filter_set`.
-                filter_only_count = Some(set.count());
-            } else if let Some(selected) = col_topk {
-                // Bounded per-segment top-k (including all boundary ties) from
-                // the primary columnar sort field: avoids allocating millions
-                // of `DocScores`, `SortValue`, and `HitCandidate` entries on
-                // multi-day log scans (#701).
-                filter_only_count = Some(set.count());
-                for doc_seq in selected {
-                    if let Some(meta) = reader.doc_meta(doc_seq) {
-                        let score = scorer.score_term(
-                            1,
-                            scorer.match_all_doc_frequency(),
-                            meta.field_length,
-                        );
-                        seg_hits.insert(doc_seq, score);
+                };
+                if filter_only_no_hits {
+                    // Nothing will be returned or ranked from this segment's
+                    // hits, so only their number (and aggregations, if any, read
+                    // directly from `filter_set`) is needed. Deleted documents
+                    // are already out of `filter_set`.
+                    filter_only_count = Some(set.count());
+                } else if let Some(selected) = col_topk {
+                    // Bounded per-segment top-k (including all boundary ties) from
+                    // the primary columnar sort field: avoids allocating millions
+                    // of `DocScores`, `SortValue`, and `HitCandidate` entries on
+                    // multi-day log scans (#701).
+                    filter_only_count = Some(set.count());
+                    for doc_seq in selected {
+                        if let Some(meta) = reader.doc_meta(doc_seq) {
+                            let score = scorer.score_term(
+                                1,
+                                scorer.match_all_doc_frequency(),
+                                meta.field_length,
+                            );
+                            seg_hits.insert(doc_seq, score);
+                        }
                     }
-                }
-            } else {
-                for doc_seq in set.iter() {
-                    if !accept(doc_seq) {
-                        continue;
-                    }
-                    if let Some(meta) = reader.doc_meta(doc_seq) {
-                        let score = scorer.score_term(
-                            1,
-                            scorer.match_all_doc_frequency(),
-                            meta.field_length,
-                        );
-                        seg_hits.insert(doc_seq, score);
+                } else {
+                    for doc_seq in set.iter() {
+                        if !accept(doc_seq) {
+                            continue;
+                        }
+                        if let Some(meta) = reader.doc_meta(doc_seq) {
+                            let score = scorer.score_term(
+                                1,
+                                scorer.match_all_doc_frequency(),
+                                meta.field_length,
+                            );
+                            seg_hits.insert(doc_seq, score);
+                        }
                     }
                 }
             }
-        }
+            Ok(LexicalStep::Scored {
+                seg_hits,
+                prefix_expansions_truncated,
+                filter_only_count,
+            })
+        };
 
         // ── kNN search (SPFresh lazy posting index when the segment has
         // one, else HNSW, else flat fallback — unchanged for anything that
         // isn't a v2 segment) ──
-        let mut knn_segment_degraded = false;
-        // Degraded by an error, not by design: see `knn_failed_segment`.
-        let mut knn_segment_failed = false;
-        // The failure is a corrupt vector index body, fixed at open.
-        let mut knn_segment_corrupt = false;
-        // Hybrid only: this segment's vector hits, nearest first, kept out
-        // of `seg_hits` so the two retrievers can be ranked separately.
-        // Carries `(doc_seq, score, raw_distance)`.
-        let mut knn_hits: Vec<(u32, f64, Option<f64>)> = Vec::new();
-        // Pure kNN only: raw vector distance per doc_seq (#815), parallel to `seg_hits`.
-        let mut seg_distances: HashMap<u32, f64> = HashMap::new();
-        if let Some(ref knn) = query.knn {
-            // The kNN-scoped filter, the top-level filter and tombstones
-            // all decide which documents may be a vector hit, and they are
-            // applied *inside* the probe: a posting's vectors are only
-            // scored for documents `knn_accept` lets through.
-            //
-            // They used to be applied after the segment had already cut to
-            // its top `k` (times an over-fetch factor). In a namespace
-            // shared by many matters that returned few or no hits for a
-            // small matter: its nearest neighbours were crowded out of the
-            // top `k` by closer vectors from other matters and then thrown
-            // away by the filter.
-            let knn_filter_set: Option<Arc<DocSet>> = match (&knn.filter, &filter_keys.knn) {
-                (Some(clause), Some(key)) => Some(reader.filter_set(key, clause)?),
-                _ => None,
-            };
-            let knn_accept = |doc_seq: u32| -> bool {
-                knn_filter_set
-                    .as_ref()
-                    .is_none_or(|set| set.contains(doc_seq))
-                    && accept(doc_seq)
-            };
-            let knn_restricted = restricted || knn_filter_set.is_some();
-            // A filter can put its only passing documents in a segment the
-            // global budget chose nothing from, so a filtered probe refills
-            // everywhere. Deleted documents alone do not move the nearest
-            // neighbours to another segment: a segment outside the cutoff
-            // stays unprobed, as it would be with no tombstone in it.
-            let knn_refill = if filtered || knn_filter_set.is_some() {
-                kosha_segment::KnnRefill::Always
-            } else {
-                kosha_segment::KnnRefill::BudgetedSegments
-            };
-            let knn_accept_dyn: Option<kosha_segment::KnnAccept<'_>> = if knn_restricted {
-                Some(&knn_accept)
-            } else {
-                None
-            };
-            let nothing_passes = knn_filter_set.as_ref().is_some_and(|set| set.is_empty());
-            // Under `limit_per` the nearest `k` of a segment can all be one
-            // group, so the probe hands back everything it scored (up to
-            // `num_candidates`) and the cap picks the nearest `k` across
-            // groups from those. Diversity is found within the probed
-            // candidates: a corpus where one group crowds out the rest
-            // needs a larger `num_candidates`, as filtered kNN does.
-            let keep_k = if query.limit_per.is_some() {
-                knn.k.max(knn.num_candidates)
-            } else {
-                knn.k
-            };
-            // `knn.num_candidates` is a WHOLE-QUERY probe budget, not a
-            // per-segment one. When the query layer managed to compute a
-            // global cutoff, probe only centroids inside it; the union
-            // across segments is then ~`num_candidates` postings for the
-            // query. Falling back to per-segment `nprobe` (no cutoff) is
-            // correct but pays `num_candidates` in EVERY segment, so total
-            // probe depth scales with segment count.
-            //
-            // Only `knn.field`'s own index is searched (#204): another
-            // vector column of the same documents is never a candidate.
-            //
-            // Late interaction (#205) is ColBERT-style MaxSim over the
-            // field's token bags. A segment without bags for the field has
-            // no hits (never the single-vector paths below); a query of the
-            // wrong dimension is the client's error, not a degraded segment.
-            let late_interaction = knn.is_late_interaction();
-            let mut late_results: Option<Vec<(u32, f64)>> = None;
-            if late_interaction && !nothing_passes {
-                match reader.late_interaction_search(
-                    &knn.field,
-                    &knn.query_tokens(),
-                    keep_k,
-                    late_interaction_params(knn),
-                    knn_accept_dyn,
-                ) {
-                    Ok(found) => {
-                        open_stats
-                            .knn_postings
-                            .fetch_add(found.postings_probed, Ordering::Relaxed);
-                        if found.postings_probed > 0 {
-                            open_stats.knn_segments.fetch_add(1, Ordering::Relaxed);
+        let run_knn = || -> Result<KnnStep, KoshaError> {
+            let mut knn_segment_degraded = false;
+            // Degraded by an error, not by design: see `knn_failed_segment`.
+            let mut knn_segment_failed = false;
+            // The failure is a corrupt vector index body, fixed at open.
+            let mut knn_segment_corrupt = false;
+            let mut knn_out: Vec<(u32, f64)> = Vec::new();
+            let mut step_late_interaction = false;
+            let mut step_effective_metric = DistanceMetric::Cosine;
+            if let Some(ref knn) = query.knn {
+                // The kNN-scoped filter, the top-level filter and tombstones
+                // all decide which documents may be a vector hit, and they are
+                // applied *inside* the probe: a posting's vectors are only
+                // scored for documents `knn_accept` lets through.
+                //
+                // They used to be applied after the segment had already cut to
+                // its top `k` (times an over-fetch factor). In a namespace
+                // shared by many matters that returned few or no hits for a
+                // small matter: its nearest neighbours were crowded out of the
+                // top `k` by closer vectors from other matters and then thrown
+                // away by the filter.
+                let knn_filter_set: Option<Arc<DocSet>> = match (&knn.filter, &filter_keys.knn) {
+                    (Some(clause), Some(key)) => Some(reader.filter_set(key, clause)?),
+                    _ => None,
+                };
+                let knn_accept = |doc_seq: u32| -> bool {
+                    knn_filter_set
+                        .as_ref()
+                        .is_none_or(|set| set.contains(doc_seq))
+                        && accept(doc_seq)
+                };
+                let knn_restricted = restricted || knn_filter_set.is_some();
+                // A filter can put its only passing documents in a segment the
+                // global budget chose nothing from, so a filtered probe refills
+                // everywhere. Deleted documents alone do not move the nearest
+                // neighbours to another segment: a segment outside the cutoff
+                // stays unprobed, as it would be with no tombstone in it.
+                let knn_refill = if filtered || knn_filter_set.is_some() {
+                    kosha_segment::KnnRefill::Always
+                } else {
+                    kosha_segment::KnnRefill::BudgetedSegments
+                };
+                let knn_accept_dyn: Option<kosha_segment::KnnAccept<'_>> = if knn_restricted {
+                    Some(&knn_accept)
+                } else {
+                    None
+                };
+                let nothing_passes = knn_filter_set.as_ref().is_some_and(|set| set.is_empty());
+                // Under `limit_per` the nearest `k` of a segment can all be one
+                // group, so the probe hands back everything it scored (up to
+                // `num_candidates`) and the cap picks the nearest `k` across
+                // groups from those. Diversity is found within the probed
+                // candidates: a corpus where one group crowds out the rest
+                // needs a larger `num_candidates`, as filtered kNN does.
+                let keep_k = if query.limit_per.is_some() {
+                    knn.k.max(knn.num_candidates)
+                } else {
+                    knn.k
+                };
+                // `knn.num_candidates` is a WHOLE-QUERY probe budget, not a
+                // per-segment one. When the query layer managed to compute a
+                // global cutoff, probe only centroids inside it; the union
+                // across segments is then ~`num_candidates` postings for the
+                // query. Falling back to per-segment `nprobe` (no cutoff) is
+                // correct but pays `num_candidates` in EVERY segment, so total
+                // probe depth scales with segment count.
+                //
+                // Only `knn.field`'s own index is searched (#204): another
+                // vector column of the same documents is never a candidate.
+                //
+                // Late interaction (#205) is ColBERT-style MaxSim over the
+                // field's token bags. A segment without bags for the field has
+                // no hits (never the single-vector paths below); a query of the
+                // wrong dimension is the client's error, not a degraded segment.
+                let late_interaction = knn.is_late_interaction();
+                step_late_interaction = late_interaction;
+                let mut late_results: Option<Vec<(u32, f64)>> = None;
+                if late_interaction && !nothing_passes {
+                    match reader.late_interaction_search(
+                        &knn.field,
+                        &knn.query_tokens(),
+                        keep_k,
+                        late_interaction_params(knn),
+                        knn_accept_dyn,
+                    ) {
+                        Ok(found) => {
+                            open_stats
+                                .knn_postings
+                                .fetch_add(found.postings_probed, Ordering::Relaxed);
+                            if found.postings_probed > 0 {
+                                open_stats.knn_segments.fetch_add(1, Ordering::Relaxed);
+                            }
+                            late_results = Some(found.hits);
                         }
-                        late_results = Some(found.hits);
-                    }
-                    Err(e @ KoshaError::InvalidQuery(_)) => return Err(e),
-                    Err(e) => {
-                        eprintln!(
+                        Err(e @ KoshaError::InvalidQuery(_)) => return Err(e),
+                        Err(e) => {
+                            eprintln!(
                             "WARN: late-interaction search failed in {}: {e} — treating as no vector hits for this segment",
                             reader.segment_dir().display()
                         );
-                        knn_segment_degraded = true;
-                        knn_segment_failed = true;
-                        late_results = Some(Vec::new());
+                            knn_segment_degraded = true;
+                            knn_segment_failed = true;
+                            late_results = Some(Vec::new());
+                        }
                     }
                 }
-            }
-            // Native embedding (#209): a column written under another
-            // embedding model holds vectors of another space. It
-            // contributes nothing, and the segment is reported degraded,
-            // instead of being compared against this query's vector.
-            let model_mismatch = segment_embedding_model_mismatch(reader.footer(), knn);
-            if model_mismatch {
-                knn_segment_degraded = true;
-            }
-            let field_index = if nothing_passes || late_interaction || model_mismatch {
-                Ok(None)
-            } else {
-                reader.vector_field(&knn.field)
-            };
-            // Determine the column's indexed metric vs any explicit query-time
-            // `knn.scoring` override (#815). When the column was indexed under
-            // the target metric natively, probe/exact/rescore run directly in
-            // that metric with no cosine-shortlist shim.
-            let col_metric = field_index
-                .as_ref()
-                .ok()
-                .and_then(|o| o.as_ref())
-                .map(|i| i.distance_metric())
-                .unwrap_or(DistanceMetric::Cosine);
-            let effective_metric = if col_metric != DistanceMetric::Cosine {
-                col_metric
-            } else if knn.is_euclidean() {
-                DistanceMetric::EuclideanSquared
-            } else if knn.scoring == Some(KnnScoring::DotProduct) {
-                DistanceMetric::DotProduct
-            } else {
-                DistanceMetric::Cosine
-            };
-            let used_flat_scan = field_index
-                .as_ref()
-                .ok()
-                .and_then(|o| o.as_ref())
-                .is_some_and(|i| !i.has_lazy_index() && !i.flat().vectors.is_empty());
-            let needs_override_rescore =
-                !late_interaction && !used_flat_scan && col_metric != effective_metric;
-            let fetch_k = if needs_override_rescore {
-                if knn_exact {
-                    reader.doc_count() as usize
-                } else {
-                    keep_k.max(knn.num_candidates).max(knn.k.saturating_mul(4))
+                // Native embedding (#209): a column written under another
+                // embedding model holds vectors of another space. It
+                // contributes nothing, and the segment is reported degraded,
+                // instead of being compared against this query's vector.
+                let model_mismatch = segment_embedding_model_mismatch(reader.footer(), knn);
+                if model_mismatch {
+                    knn_segment_degraded = true;
                 }
-            } else {
-                keep_k
-            };
-            let knn_results: Vec<(u32, f64)> = match field_index {
-                Err(e) => {
-                    eprintln!(
+                let field_index = if nothing_passes || late_interaction || model_mismatch {
+                    Ok(None)
+                } else {
+                    reader.vector_field(&knn.field)
+                };
+                // Determine the column's indexed metric vs any explicit query-time
+                // `knn.scoring` override (#815). When the column was indexed under
+                // the target metric natively, probe/exact/rescore run directly in
+                // that metric with no cosine-shortlist shim.
+                let col_metric = field_index
+                    .as_ref()
+                    .ok()
+                    .and_then(|o| o.as_ref())
+                    .map(|i| i.distance_metric())
+                    .unwrap_or(DistanceMetric::Cosine);
+                let effective_metric = if col_metric != DistanceMetric::Cosine {
+                    col_metric
+                } else if knn.is_euclidean() {
+                    DistanceMetric::EuclideanSquared
+                } else if knn.scoring == Some(KnnScoring::DotProduct) {
+                    DistanceMetric::DotProduct
+                } else {
+                    DistanceMetric::Cosine
+                };
+                step_effective_metric = effective_metric;
+                let used_flat_scan = field_index
+                    .as_ref()
+                    .ok()
+                    .and_then(|o| o.as_ref())
+                    .is_some_and(|i| !i.has_lazy_index() && !i.flat().vectors.is_empty());
+                let needs_override_rescore =
+                    !late_interaction && !used_flat_scan && col_metric != effective_metric;
+                let fetch_k = if needs_override_rescore {
+                    if knn_exact {
+                        reader.doc_count() as usize
+                    } else {
+                        keep_k.max(knn.num_candidates).max(knn.k.saturating_mul(4))
+                    }
+                } else {
+                    keep_k
+                };
+                let knn_results: Vec<(u32, f64)> = match field_index {
+                    Err(e) => {
+                        eprintln!(
                         "WARN: vector field '{}' of {} could not be loaded: {e} — treating as no vector hits for this segment",
                         knn.field,
                         reader.segment_dir().display()
                     );
-                    knn_segment_degraded = true;
-                    knn_segment_failed = true;
-                    Vec::new()
-                }
-                // No vectors for this field in this segment.
-                Ok(None) => Vec::new(),
-                // A legacy segment's unnamed index holding another field's
-                // vectors (the namespace-wide check in `search_inner`
-                // already rejected a mismatch on an indexed column).
-                Ok(Some(index)) if index.dim().is_some_and(|dim| dim != knn.vector.len()) => {
-                    Vec::new()
-                }
-                // Decided by the global rescoring pass (#381): exact
-                // scores, or estimates it could not rescore (reported).
-                Ok(Some(_)) if knn_global.is_some() => {
-                    let global = knn_global.expect("checked by the guard");
-                    if global.unavailable > 0 {
                         knn_segment_degraded = true;
+                        knn_segment_failed = true;
+                        Vec::new()
                     }
-                    global.hits.clone()
-                }
-                Ok(Some(index)) if index.has_lazy_index() && knn_exact => {
-                    // Every document the filters and tombstones let
-                    // through, scored exactly (#252). Planned only for a
-                    // filtered query, so one of the sets exists.
-                    let base = knn_filter_set.as_deref().or(filter_set.as_deref());
-                    let candidates: Vec<u32> = match base {
-                        Some(set) => set.iter().filter(|&doc_seq| knn_accept(doc_seq)).collect(),
-                        None => (0..reader.doc_count())
-                            .filter(|&doc_seq| knn_accept(doc_seq))
-                            .collect(),
-                    };
-                    let (exact, scan) = kosha_segment::with_knn_scan_stats(|| {
-                        reader.knn_exact_filtered_fetching(
-                            &knn.field,
-                            &knn.vector,
-                            fetch_k,
-                            &candidates,
-                            vector_fetch,
-                        )
-                    });
-                    open_stats.add_knn_scan(&scan);
-                    match exact {
-                        // A quantized column scored from its postings (the
-                        // sidecar header was not local) holds estimates, not
-                        // exact scores: a lost segment (503), never a 200.
-                        Some(Ok(exact))
-                            if index.is_quantized()
-                                && reader.footer().doc_vectors
-                                && exact.source == kosha_segment::ExactKnnSource::Postings =>
-                        {
-                            eprintln!(
+                    // No vectors for this field in this segment.
+                    Ok(None) => Vec::new(),
+                    // A legacy segment's unnamed index holding another field's
+                    // vectors (the namespace-wide check in `search_inner`
+                    // already rejected a mismatch on an indexed column).
+                    Ok(Some(index)) if index.dim().is_some_and(|dim| dim != knn.vector.len()) => {
+                        Vec::new()
+                    }
+                    // Decided by the global rescoring pass (#381): exact
+                    // scores, or estimates it could not rescore (reported).
+                    Ok(Some(_)) if knn_global.is_some() => {
+                        let global = knn_global.expect("checked by the guard");
+                        if global.unavailable > 0 {
+                            knn_segment_degraded = true;
+                        }
+                        global.hits.clone()
+                    }
+                    Ok(Some(index)) if index.has_lazy_index() && knn_exact => {
+                        // Every document the filters and tombstones let
+                        // through, scored exactly (#252). Planned only for a
+                        // filtered query, so one of the sets exists.
+                        let base = knn_filter_set.as_deref().or(filter_set.as_deref());
+                        let candidates: Vec<u32> = match base {
+                            Some(set) => {
+                                set.iter().filter(|&doc_seq| knn_accept(doc_seq)).collect()
+                            }
+                            None => (0..reader.doc_count())
+                                .filter(|&doc_seq| knn_accept(doc_seq))
+                                .collect(),
+                        };
+                        let (exact, scan) = kosha_segment::with_knn_scan_stats(|| {
+                            reader.knn_exact_filtered_fetching(
+                                &knn.field,
+                                &knn.vector,
+                                fetch_k,
+                                &candidates,
+                                vector_fetch,
+                            )
+                        });
+                        open_stats.add_knn_scan(&scan);
+                        match exact {
+                            // A quantized column scored from its postings (the
+                            // sidecar header was not local) holds estimates, not
+                            // exact scores: a lost segment (503), never a 200.
+                            Some(Ok(exact))
+                                if index.is_quantized()
+                                    && reader.footer().doc_vectors
+                                    && exact.source == kosha_segment::ExactKnnSource::Postings =>
+                            {
+                                eprintln!(
                                 "WARN: exact knn on a quantized column of {} could not read its \
                                  exact vectors (doc_vectors.bin header not local) — treating as \
                                  a lost segment",
                                 reader.segment_dir().display()
                             );
-                            knn_segment_degraded = true;
-                            knn_segment_failed = true;
-                            Vec::new()
-                        }
-                        Some(Ok(exact)) => {
-                            open_stats
-                                .knn_postings
-                                .fetch_add(exact.postings_hydrated, Ordering::Relaxed);
-                            if exact.postings_hydrated > 0 || exact.vectors_scored > 0 {
-                                open_stats.knn_segments.fetch_add(1, Ordering::Relaxed);
+                                knn_segment_degraded = true;
+                                knn_segment_failed = true;
+                                Vec::new()
                             }
-                            open_stats
-                                .knn_exact_vectors
-                                .fetch_add(exact.vectors_scored, Ordering::Relaxed);
-                            exact.hits
-                        }
-                        // A client error, not a lost segment: a 400, never
-                        // a retried 503.
-                        Some(Err(e @ KoshaError::InvalidQuery(_))) => return Err(e),
-                        Some(Err(e)) => {
-                            eprintln!(
+                            Some(Ok(exact)) => {
+                                open_stats
+                                    .knn_postings
+                                    .fetch_add(exact.postings_hydrated, Ordering::Relaxed);
+                                if exact.postings_hydrated > 0 || exact.vectors_scored > 0 {
+                                    open_stats.knn_segments.fetch_add(1, Ordering::Relaxed);
+                                }
+                                open_stats
+                                    .knn_exact_vectors
+                                    .fetch_add(exact.vectors_scored, Ordering::Relaxed);
+                                exact.hits
+                            }
+                            // A client error, not a lost segment: a 400, never
+                            // a retried 503.
+                            Some(Err(e @ KoshaError::InvalidQuery(_))) => return Err(e),
+                            Some(Err(e)) => {
+                                eprintln!(
                                 "WARN: exact knn failed for a v2 vector index in {}: {e} — treating as no vector hits for this segment",
                                 reader.segment_dir().display()
                             );
-                            knn_segment_degraded = true;
-                            knn_segment_failed = true;
-                            Vec::new()
+                                knn_segment_degraded = true;
+                                knn_segment_failed = true;
+                                Vec::new()
+                            }
+                            None => Vec::new(),
                         }
-                        None => Vec::new(),
                     }
-                }
-                Ok(Some(index)) if index.has_lazy_index() => {
-                    // Observability only (#381, off by default).
-                    if self.knn_rescore_stats_on() && index.is_quantized() {
-                        open_stats.knn_seg_quantized.fetch_add(1, Ordering::Relaxed);
-                    }
-                    // A quantized column that can never be rescored (inline
-                    // vectors, a sidecar without the field) is a structural
-                    // fault a retry cannot fix: the search fails as an
-                    // internal error, not a retryable 503 (F42).
-                    if let Some(why) = reader.quantized_rescore_unsupported(&knn.field) {
-                        eprintln!("ERROR: {why}");
-                        return Err(KoshaError::CorruptSegment(why));
-                    }
-                    // Every quantized column rescores its shortlist through
-                    // one path (the segment's `rescore_probed_shortlist`),
-                    // with exact vectors read by range where the sidecar is
-                    // not whole. An RRF leg brings its share of the request's
-                    // byte ceiling; any other kNN takes an even share over
-                    // the manifest's segments, so the segments together stay
-                    // within the ceiling, whatever order they score in.
-                    let fused = index.is_quantized().then(|| {
-                        fused_shortlist.unwrap_or_else(|| {
-                            self.segment_shortlist_limit(manifest.segments.len())
-                        })
-                    });
-                    let probe_mode = (fused, knn_cutoff);
-                    let (probe, scan) = kosha_segment::with_knn_scan_stats(|| match probe_mode {
-                        (Some(limit), _) => {
-                            let budget = match (knn_cutoff, knn_ranking) {
-                                (_, Some(ranking)) => kosha_segment::KnnProbeBudget::Planned {
-                                    ranking,
-                                    refill: knn_refill,
-                                },
-                                (Some((max_distance, max_probes)), None) => {
-                                    kosha_segment::KnnProbeBudget::Within {
-                                        max_distance,
-                                        max_probes,
-                                        refill: knn_refill,
-                                    }
+                    Ok(Some(index)) if index.has_lazy_index() => {
+                        // Observability only (#381, off by default).
+                        if self.knn_rescore_stats_on() && index.is_quantized() {
+                            open_stats.knn_seg_quantized.fetch_add(1, Ordering::Relaxed);
+                        }
+                        // A quantized column that can never be rescored (inline
+                        // vectors, a sidecar without the field) is a structural
+                        // fault a retry cannot fix: the search fails as an
+                        // internal error, not a retryable 503 (F42).
+                        if let Some(why) = reader.quantized_rescore_unsupported(&knn.field) {
+                            eprintln!("ERROR: {why}");
+                            return Err(KoshaError::CorruptSegment(why));
+                        }
+                        // Every quantized column rescores its shortlist through
+                        // one path (the segment's `rescore_probed_shortlist`),
+                        // with exact vectors read by range where the sidecar is
+                        // not whole. An RRF leg brings its share of the request's
+                        // byte ceiling; any other kNN takes an even share over
+                        // the manifest's segments, so the segments together stay
+                        // within the ceiling, whatever order they score in.
+                        let fused = index.is_quantized().then(|| {
+                            fused_shortlist.unwrap_or_else(|| {
+                                self.segment_shortlist_limit(manifest.segments.len())
+                            })
+                        });
+                        let probe_mode = (fused, knn_cutoff);
+                        let (probe, scan) =
+                            kosha_segment::with_knn_scan_stats(|| match probe_mode {
+                                (Some(limit), _) => {
+                                    let budget = match (knn_cutoff, knn_ranking) {
+                                        (_, Some(ranking)) => {
+                                            kosha_segment::KnnProbeBudget::Planned {
+                                                ranking,
+                                                refill: knn_refill,
+                                            }
+                                        }
+                                        (Some((max_distance, max_probes)), None) => {
+                                            kosha_segment::KnnProbeBudget::Within {
+                                                max_distance,
+                                                max_probes,
+                                                refill: knn_refill,
+                                            }
+                                        }
+                                        (None, None) => kosha_segment::KnnProbeBudget::Nprobe(
+                                            knn.num_candidates,
+                                        ),
+                                    };
+                                    reader
+                                        .knn_rescore_shortlist_fetching(
+                                            &knn.field,
+                                            &knn.vector,
+                                            fetch_k,
+                                            budget,
+                                            knn_accept_dyn,
+                                            vector_fetch,
+                                            limit,
+                                        )
+                                        .map(|r| {
+                                            r.map(|(hits, probes)| {
+                                                open_stats
+                                                    .knn_postings
+                                                    .fetch_add(probes, Ordering::Relaxed);
+                                                if probes > 0 {
+                                                    open_stats
+                                                        .knn_segments
+                                                        .fetch_add(1, Ordering::Relaxed);
+                                                }
+                                                hits
+                                            })
+                                        })
                                 }
-                                (None, None) => {
-                                    kosha_segment::KnnProbeBudget::Nprobe(knn.num_candidates)
+                                (None, Some((cutoff, effective_budget))) => match knn_ranking {
+                                    // The plan already ranked this segment's
+                                    // postings inside the cutoff (#436).
+                                    Some(ranking) => reader.knn_search_planned_fetching(
+                                        &knn.field,
+                                        &knn.vector,
+                                        fetch_k,
+                                        ranking,
+                                        knn_accept_dyn,
+                                        knn_refill,
+                                        vector_fetch,
+                                    ),
+                                    None => reader.knn_search_within_filtered_fetching(
+                                        &knn.field,
+                                        &knn.vector,
+                                        fetch_k,
+                                        cutoff,
+                                        effective_budget,
+                                        knn_accept_dyn,
+                                        knn_refill,
+                                        vector_fetch,
+                                    ),
                                 }
-                            };
-                            reader
-                                .knn_rescore_shortlist_fetching(
-                                    &knn.field,
-                                    &knn.vector,
-                                    fetch_k,
-                                    budget,
-                                    knn_accept_dyn,
-                                    vector_fetch,
-                                    limit,
-                                )
                                 .map(|r| {
-                                    r.map(|(hits, probes)| {
+                                    r.map(|(results, probes)| {
                                         open_stats
                                             .knn_postings
                                             .fetch_add(probes, Ordering::Relaxed);
                                         if probes > 0 {
                                             open_stats.knn_segments.fetch_add(1, Ordering::Relaxed);
                                         }
-                                        hits
+                                        results
                                     })
-                                })
+                                }),
+                                (None, None) => reader
+                                    .knn_search_filtered_fetching(
+                                        &knn.field,
+                                        &knn.vector,
+                                        fetch_k,
+                                        knn.num_candidates,
+                                        knn_accept_dyn,
+                                        vector_fetch,
+                                    )
+                                    .map(|r| {
+                                        r.inspect(|_| {
+                                            // Per-segment fallback probes up to
+                                            // `num_candidates` in THIS segment;
+                                            // record the ceiling so the metric still
+                                            // reflects the fan-out being paid.
+                                            open_stats
+                                                .knn_postings
+                                                .fetch_add(knn.num_candidates, Ordering::Relaxed);
+                                            open_stats.knn_segments.fetch_add(1, Ordering::Relaxed);
+                                        })
+                                    }),
+                            });
+                        open_stats.add_knn_scan(&scan);
+                        if self.knn_rescore_stats_on() && scan.rescored > 0 {
+                            open_stats
+                                .knn_segment_rescored
+                                .fetch_add(scan.rescored, Ordering::Relaxed);
                         }
-                        (None, Some((cutoff, effective_budget))) => match knn_ranking {
-                            // The plan already ranked this segment's
-                            // postings inside the cutoff (#436).
-                            Some(ranking) => reader.knn_search_planned_fetching(
-                                &knn.field,
-                                &knn.vector,
-                                fetch_k,
-                                ranking,
-                                knn_accept_dyn,
-                                knn_refill,
-                                vector_fetch,
-                            ),
-                            None => reader.knn_search_within_filtered_fetching(
-                                &knn.field,
-                                &knn.vector,
-                                fetch_k,
-                                cutoff,
-                                effective_budget,
-                                knn_accept_dyn,
-                                knn_refill,
-                                vector_fetch,
-                            ),
+                        // Estimates returned as final: only with rescoring off
+                        // (`KOSHA_VECTOR_RESCORE_FACTOR=0`); an unreadable exact
+                        // vector fails the segment instead.
+                        if self.knn_rescore_stats_on() && scan.unrescored > 0 {
+                            open_stats
+                                .knn_seg_unrescored
+                                .fetch_add(1, Ordering::Relaxed);
                         }
-                        .map(|r| {
-                            r.map(|(results, probes)| {
-                                open_stats.knn_postings.fetch_add(probes, Ordering::Relaxed);
-                                if probes > 0 {
-                                    open_stats.knn_segments.fetch_add(1, Ordering::Relaxed);
-                                }
-                                results
-                            })
-                        }),
-                        (None, None) => reader
-                            .knn_search_filtered_fetching(
-                                &knn.field,
-                                &knn.vector,
-                                fetch_k,
-                                knn.num_candidates,
-                                knn_accept_dyn,
-                                vector_fetch,
-                            )
-                            .map(|r| {
-                                r.inspect(|_| {
-                                    // Per-segment fallback probes up to
-                                    // `num_candidates` in THIS segment;
-                                    // record the ceiling so the metric still
-                                    // reflects the fan-out being paid.
-                                    open_stats
-                                        .knn_postings
-                                        .fetch_add(knn.num_candidates, Ordering::Relaxed);
-                                    open_stats.knn_segments.fetch_add(1, Ordering::Relaxed);
-                                })
-                            }),
-                    });
-                    open_stats.add_knn_scan(&scan);
-                    if self.knn_rescore_stats_on() && scan.rescored > 0 {
-                        open_stats
-                            .knn_segment_rescored
-                            .fetch_add(scan.rescored, Ordering::Relaxed);
-                    }
-                    // Estimates returned as final: only with rescoring off
-                    // (`KOSHA_VECTOR_RESCORE_FACTOR=0`); an unreadable exact
-                    // vector fails the segment instead.
-                    if self.knn_rescore_stats_on() && scan.unrescored > 0 {
-                        open_stats
-                            .knn_seg_unrescored
-                            .fetch_add(1, Ordering::Relaxed);
-                    }
-                    match probe {
-                        Some(Ok(results)) => results,
-                        // As above: a client error is a 400.
-                        Some(Err(e @ KoshaError::InvalidQuery(_))) => return Err(e),
-                        Some(Err(e)) => {
-                            eprintln!(
+                        match probe {
+                            Some(Ok(results)) => results,
+                            // As above: a client error is a 400.
+                            Some(Err(e @ KoshaError::InvalidQuery(_))) => return Err(e),
+                            Some(Err(e)) => {
+                                eprintln!(
                                 "WARN: knn_search failed for a v2 vector index in {}: {e} — treating as no vector hits for this segment",
                                 reader.segment_dir().display()
                             );
-                            // This segment's true nearest neighbors are
-                            // missing from the page below. Counted in
-                            // `SearchResult::knn_degraded_segments` and,
-                            // as a failure, in
-                            // `SearchPhaseStats::knn_failed_segments`, which
-                            // the server turns into a 503: a caller checking
-                            // only HTTP status must not take it as complete.
-                            knn_segment_degraded = true;
-                            knn_segment_failed = true;
-                            Vec::new()
+                                // This segment's true nearest neighbors are
+                                // missing from the page below. Counted in
+                                // `SearchResult::knn_degraded_segments` and,
+                                // as a failure, in
+                                // `SearchPhaseStats::knn_failed_segments`, which
+                                // the server turns into a 503: a caller checking
+                                // only HTTP status must not take it as complete.
+                                knn_segment_degraded = true;
+                                knn_segment_failed = true;
+                                Vec::new()
+                            }
+                            None => Vec::new(),
                         }
-                        None => Vec::new(),
                     }
-                }
-                Ok(Some(index)) if !index.flat().vectors.is_empty() => {
-                    // Legacy flat segments (pre-v2 vector index) or a
-                    // missing sidecar: the flat scan sees every vector and
-                    // filters exactly.
-                    let vectors = &index.flat().vectors;
-                    if knn_restricted {
-                        let allowed: Vec<(u32, Vec<f32>)> = vectors
-                            .iter()
-                            .filter(|(doc_seq, _)| knn_accept(*doc_seq))
-                            .cloned()
-                            .collect();
-                        flat_knn_with_metric(&knn.vector, &allowed, fetch_k, effective_metric)
-                    } else {
-                        flat_knn_with_metric(&knn.vector, vectors, fetch_k, effective_metric)
+                    Ok(Some(index)) if !index.flat().vectors.is_empty() => {
+                        // Legacy flat segments (pre-v2 vector index) or a
+                        // missing sidecar: the flat scan sees every vector and
+                        // filters exactly.
+                        let vectors = &index.flat().vectors;
+                        if knn_restricted {
+                            let allowed: Vec<(u32, Vec<f32>)> = vectors
+                                .iter()
+                                .filter(|(doc_seq, _)| knn_accept(*doc_seq))
+                                .cloned()
+                                .collect();
+                            flat_knn_with_metric(&knn.vector, &allowed, fetch_k, effective_metric)
+                        } else {
+                            flat_knn_with_metric(&knn.vector, vectors, fetch_k, effective_metric)
+                        }
                     }
-                }
-                Ok(Some(index)) => {
-                    // No lazy index and no flat vectors. That shape is
-                    // shared by two different states: a column with no
-                    // vectors (legitimate, no flag), and one whose
-                    // vector.idx has a valid header but a corrupt/truncated
-                    // body (its true neighbors are silently missing — must
-                    // be counted).
-                    if index.degraded() {
-                        eprintln!(
+                    Ok(Some(index)) => {
+                        // No lazy index and no flat vectors. That shape is
+                        // shared by two different states: a column with no
+                        // vectors (legitimate, no flag), and one whose
+                        // vector.idx has a valid header but a corrupt/truncated
+                        // body (its true neighbors are silently missing — must
+                        // be counted).
+                        if index.degraded() {
+                            eprintln!(
                             "WARN: segment {} has a corrupt vector.idx body — treating as no vector hits for this segment",
                             reader.segment_dir().display()
                         );
-                        knn_segment_degraded = true;
-                        knn_segment_failed = true;
-                        knn_segment_corrupt = true;
+                            knn_segment_degraded = true;
+                            knn_segment_failed = true;
+                            knn_segment_corrupt = true;
+                        }
+                        Vec::new()
                     }
-                    Vec::new()
-                }
-            };
-            let knn_results = if needs_override_rescore && !knn_results.is_empty() {
-                let seqs: Vec<u32> = knn_results.iter().map(|&(doc_seq, _)| doc_seq).collect();
-                let exact = reader.knn_exact_scores_fetching_for_metric(
-                    &knn.field,
-                    &knn.vector,
-                    &seqs,
-                    vector_fetch,
-                    effective_metric,
-                );
-                if exact.unavailable > 0 {
-                    knn_segment_degraded = true;
-                }
-                let mut scored = exact.scores;
-                scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-                scored
+                };
+                let knn_results = if needs_override_rescore && !knn_results.is_empty() {
+                    let seqs: Vec<u32> = knn_results.iter().map(|&(doc_seq, _)| doc_seq).collect();
+                    let exact = reader.knn_exact_scores_fetching_for_metric(
+                        &knn.field,
+                        &knn.vector,
+                        &seqs,
+                        vector_fetch,
+                        effective_metric,
+                    );
+                    if exact.unavailable > 0 {
+                        knn_segment_degraded = true;
+                    }
+                    let mut scored = exact.scores;
+                    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                    scored
+                } else {
+                    knn_results
+                };
+                let knn_results = late_results
+                    .unwrap_or(knn_results)
+                    .into_iter()
+                    // Filters and tombstones were applied inside the probe.
+                    .filter(|(doc_seq, _)| reader.doc_meta(*doc_seq).is_some())
+                    .take(keep_k);
+                knn_out.extend(knn_results);
+            }
+            Ok(KnnStep {
+                knn_results: knn_out,
+                late_interaction: step_late_interaction,
+                effective_metric: step_effective_metric,
+                degraded: knn_segment_degraded,
+                failed: knn_segment_failed,
+                corrupt: knn_segment_corrupt,
+            })
+        };
+
+        // Hybrid RRF queries run BOTH lexical BM25 and vector kNN on the same
+        // segment: overlap them with `rayon::join` so compacted single-segment
+        // namespaces pay max(BM25, kNN) instead of BM25 + kNN (#987).
+        let (lex_res, knn_res) = if rrf.is_some() && query.knn.is_some() {
+            rayon::join(run_lexical, run_knn)
+        } else {
+            let l = run_lexical();
+            let k = if l.is_ok() {
+                run_knn()
             } else {
-                knn_results
+                Ok(KnnStep {
+                    knn_results: Vec::new(),
+                    late_interaction: false,
+                    effective_metric: DistanceMetric::Cosine,
+                    degraded: false,
+                    failed: false,
+                    corrupt: false,
+                })
             };
-            let knn_results = late_results
-                .unwrap_or(knn_results)
-                .into_iter()
-                // Filters and tombstones were applied inside the probe.
-                .filter(|(doc_seq, _)| reader.doc_meta(*doc_seq).is_some())
-                .take(keep_k);
+            (l, k)
+        };
+        let (mut seg_hits, prefix_expansions_truncated, filter_only_count) = match lex_res? {
+            LexicalStep::Early(output) => return Ok(Some(output)),
+            LexicalStep::Scored {
+                seg_hits,
+                prefix_expansions_truncated,
+                filter_only_count,
+            } => (seg_hits, prefix_expansions_truncated, filter_only_count),
+        };
+        let knn_step = knn_res?;
+        let knn_segment_degraded = knn_step.degraded;
+        let knn_segment_failed = knn_step.failed;
+        let knn_segment_corrupt = knn_step.corrupt;
+        let late_interaction = knn_step.late_interaction;
+        let effective_metric = knn_step.effective_metric;
+        // Hybrid only: this segment's vector hits, nearest first, kept out
+        // of `seg_hits` so the two retrievers can be ranked separately.
+        // Carries `(doc_seq, score, raw_distance)`.
+        let mut knn_hits: Vec<(u32, f64, Option<f64>)> = Vec::new();
+        // Pure kNN only: raw vector distance per doc_seq (#815), parallel to `seg_hits`.
+        let mut seg_distances: HashMap<u32, f64> = HashMap::new();
+        if query.knn.is_some() {
             if rrf.is_some() {
                 // Hybrid: fused by rank across the namespace, never here.
                 // Merging per segment is what issue #250 was about: a
                 // segment's own top neighbour got rank 1 however far it
                 // was from the namespace's, and vector-only hits were
                 // dropped from segments that had lexical matches.
-                for (doc_seq, raw) in knn_results {
+                for (doc_seq, raw) in knn_step.knn_results {
                     let (score, dist) = if late_interaction {
                         (raw, None)
                     } else {
@@ -12529,7 +12925,7 @@ impl Searcher {
                 // `seg_hits`: a top-level filter was applied inside the
                 // probe, as `knn.filter` is.
                 debug_assert!(seg_hits.is_empty());
-                for (doc_seq, raw) in knn_results {
+                for (doc_seq, raw) in knn_step.knn_results {
                     let (score, dist) = if late_interaction {
                         ((raw + 1.0) * 10.0, None)
                     } else {
@@ -12668,6 +13064,31 @@ impl Searcher {
         if !pure_knn && !score_ranked && rrf.is_none() && !has_cursor && group_cap.is_none() {
             if let Some(descending) = leading_score_order(&query.sort) {
                 cut_below_score_boundary(&mut ranked, effective_k, descending);
+            }
+        }
+
+        // Default-ranked `collapse` / `limit_per` fast path (#987): sort the
+        // lightweight `(score, doc_seq)` pairs and resolve the group column
+        // directly, stopping at the first `effective_k` surviving hits so we
+        // only materialize `SortValue`s and `HitCandidate`s for the winners.
+        if !pure_knn
+            && rrf.is_none()
+            && !has_cursor
+            && query.rank_by.is_none()
+            && sort_is_default_ranking(&query.sort)
+            && columnar_filters
+            && ranked.len() > effective_k
+        {
+            if let Some(cap) = group_cap {
+                if let Some(group_field) = sort_value_fields.get(cap.index) {
+                    prune_default_ranked_group_cap(
+                        &reader,
+                        &mut ranked,
+                        group_field,
+                        cap,
+                        effective_k,
+                    )?;
+                }
             }
         }
 
@@ -13985,20 +14406,47 @@ impl Searcher {
             if shortlist_limit.max_bytes != u64::MAX {
                 shortlist_limit.max_bytes /= shares as u64;
             }
-            for (i, subquery) in subqueries.enumerate() {
-                let (page, result, phase) = self.rank_inner(
-                    namespace,
-                    manifest,
-                    &subquery,
-                    tombstones,
-                    vector_fetch,
-                    Some(shortlist_limit),
-                    permit,
-                    None,
-                    None,
-                    None,
-                    synonyms,
-                )?;
+            let subqueries: Vec<SearchQuery> = subqueries.collect();
+            let leg_outcomes: Vec<_> = if subqueries.len() > 1 {
+                subqueries
+                    .par_iter()
+                    .map(|subquery| {
+                        self.rank_inner(
+                            namespace,
+                            manifest,
+                            subquery,
+                            tombstones,
+                            vector_fetch,
+                            Some(shortlist_limit),
+                            permit,
+                            None,
+                            None,
+                            None,
+                            synonyms,
+                        )
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                subqueries
+                    .iter()
+                    .map(|subquery| {
+                        self.rank_inner(
+                            namespace,
+                            manifest,
+                            subquery,
+                            tombstones,
+                            vector_fetch,
+                            Some(shortlist_limit),
+                            permit,
+                            None,
+                            None,
+                            None,
+                            synonyms,
+                        )
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            for (i, (page, result, phase)) in leg_outcomes.into_iter().enumerate() {
                 let weight = rrf.weights.as_ref().map_or(1.0, |weights| weights[i]);
                 fuse_ranked_hits(
                     &mut fused,
@@ -14291,26 +14739,92 @@ impl Searcher {
         //
         // Late interaction (#205) probes its own per-field token index;
         // none of this applies to it.
-        let t_knn_plan = Instant::now();
-        let knn_plan = match query.knn {
-            Some(ref knn) if !knn.is_late_interaction() => {
-                let plan = self.knn_plan(
-                    namespace,
-                    manifest,
-                    query,
-                    knn,
-                    pruned,
-                    &filter_keys,
-                    tombstones,
-                    permit,
-                    &open_stats,
-                )?;
-                phase_stats.knn_plan_ms = t_knn_plan.elapsed().as_secs_f64() * 1e3;
-                permit.check_deadline("scoring (after the kNN plan)")?;
-                plan
-            }
-            _ => KnnPlan::default(),
-        };
+        let stats_open_stats = OpenStatsCollector::default();
+        // When a range filter prunes historical segments (e.g. a 15m log query
+        // with full-text `match` over 30 days of segments), avoid opening every
+        // pruned segment solely for namespace-wide BM25 `df` (#702).
+        let time_field = manifest.effective_time_field();
+        let any_range_pruned = query.has_prunable_filter()
+            && manifest.segments.iter().any(|entry| {
+                query.manifest_entry_pruned_by_range(time_field, entry)
+                    || manifest
+                        .segment_footer(&entry.segment_id)
+                        .is_some_and(|footer| query.segment_pruned_by_range(footer))
+            });
+        let skip_ns_stats_for_range = any_range_pruned && range_prune_skips_bm25_stats();
+        let run_ns_stats = uses_namespace_stats(query) && !skip_ns_stats_for_range;
+        let knn_plan_target = query.knn.as_ref().filter(|knn| !knn.is_late_interaction());
+
+        // Overlap kNN planning and namespace BM25 corpus stats via `rayon::join`
+        // for hybrid queries (#987).
+        let ((knn_plan_res, knn_plan_ms), (corpus_opt, bm25_stats_ms)) =
+            match (knn_plan_target, run_ns_stats) {
+                (Some(knn), true) => rayon::join(
+                    || {
+                        let t = Instant::now();
+                        let res = self.knn_plan(
+                            namespace,
+                            manifest,
+                            query,
+                            knn,
+                            pruned,
+                            &filter_keys,
+                            tombstones,
+                            permit,
+                            &open_stats,
+                        );
+                        (res, t.elapsed().as_secs_f64() * 1e3)
+                    },
+                    || {
+                        let t = Instant::now();
+                        let corpus = self.namespace_corpus_stats(
+                            namespace,
+                            manifest,
+                            query,
+                            &query_analysis,
+                            permit,
+                            &stats_open_stats,
+                        );
+                        (corpus, t.elapsed().as_secs_f64() * 1e3)
+                    },
+                ),
+                (Some(knn), false) => {
+                    let t = Instant::now();
+                    let res = self.knn_plan(
+                        namespace,
+                        manifest,
+                        query,
+                        knn,
+                        pruned,
+                        &filter_keys,
+                        tombstones,
+                        permit,
+                        &open_stats,
+                    );
+                    ((res, t.elapsed().as_secs_f64() * 1e3), (None, 0.0))
+                }
+                (None, true) => {
+                    let t = Instant::now();
+                    let corpus = self.namespace_corpus_stats(
+                        namespace,
+                        manifest,
+                        query,
+                        &query_analysis,
+                        permit,
+                        &stats_open_stats,
+                    );
+                    (
+                        (Ok(KnnPlan::default()), 0.0),
+                        (corpus, t.elapsed().as_secs_f64() * 1e3),
+                    )
+                }
+                (None, false) => ((Ok(KnnPlan::default()), 0.0), (None, 0.0)),
+            };
+        let knn_plan = knn_plan_res?;
+        if knn_plan_target.is_some() {
+            phase_stats.knn_plan_ms = knn_plan_ms;
+            permit.check_deadline("scoring (after the kNN plan)")?;
+        }
         phase_stats.knn_mode = knn_plan.mode;
         phase_stats.knn_filtered_candidates = knn_plan.filtered_candidates;
         phase_stats.knn_cutoff_rule = knn_plan.cutoff_rule;
@@ -14362,51 +14876,18 @@ impl Searcher {
             _ => None,
         };
 
-        // ── BM25 collection statistics (issue #246) ────────────────────
-        // Namespace-level by default, so every segment scores with the same
-        // `N` / `df` / `avgdl`. Wildcards keep per-segment statistics: their
-        // expansion is per segment, and a namespace-level `df` for every
-        // expanded term would mean expanding the pattern everywhere first.
-        let t_stats = Instant::now();
-        // Opens done by the `df` pass, kept apart so a segment it opens cold
-        // and the scoring pass then finds cached is reported once, as cold.
-        let stats_open_stats = OpenStatsCollector::default();
-        // When a range filter prunes historical segments (e.g. a 15m log query
-        // with full-text `match` over 30 days of segments), avoid opening every
-        // pruned segment solely for namespace-wide BM25 `df` (#702).
-        let time_field = manifest.effective_time_field();
-        let any_range_pruned = query.has_prunable_filter()
-            && manifest.segments.iter().any(|entry| {
-                query.manifest_entry_pruned_by_range(time_field, entry)
-                    || manifest
-                        .segment_footer(&entry.segment_id)
-                        .is_some_and(|footer| query.segment_pruned_by_range(footer))
-            });
-        let skip_ns_stats_for_range = any_range_pruned && range_prune_skips_bm25_stats();
-        let corpus: Option<Arc<CorpusStats>> =
-            match uses_namespace_stats(query) && !skip_ns_stats_for_range {
-                false => {
-                    phase_stats.bm25_stats = Bm25StatsUsed::Segment;
-                    None
-                }
-                true => {
-                    let corpus = self.namespace_corpus_stats(
-                        namespace,
-                        manifest,
-                        query,
-                        &query_analysis,
-                        permit,
-                        &stats_open_stats,
-                    );
-                    phase_stats.bm25_stats = if corpus.is_some() {
-                        Bm25StatsUsed::Namespace
-                    } else {
-                        Bm25StatsUsed::SegmentFallback
-                    };
-                    corpus
-                }
+        let corpus: Option<Arc<CorpusStats>> = if !run_ns_stats {
+            phase_stats.bm25_stats = Bm25StatsUsed::Segment;
+            None
+        } else {
+            phase_stats.bm25_stats = if corpus_opt.is_some() {
+                Bm25StatsUsed::Namespace
+            } else {
+                Bm25StatsUsed::SegmentFallback
             };
-        phase_stats.bm25_stats_ms = t_stats.elapsed().as_secs_f64() * 1e3;
+            corpus_opt
+        };
+        phase_stats.bm25_stats_ms = bm25_stats_ms;
 
         let t_score = Instant::now();
         let local_count_only;
@@ -16906,9 +17387,10 @@ fn select_filter_only_column_topk(
             if !c.list_index().lists.is_empty() {
                 return Ok(None);
             }
+            let ords = c.ords();
             Ok(topk_from_ordered_column(
                 c.docs(),
-                c.ords(),
+                |i| ords[i],
                 set,
                 total_matching,
                 k,
@@ -16916,23 +17398,27 @@ fn select_filter_only_column_topk(
                 missing_sorts_first,
             ))
         }
-        FilterColumn::Integer(c) => Ok(topk_from_ordered_column(
-            c.docs(),
-            c.values(),
-            set,
-            total_matching,
-            k,
-            descending,
-            missing_sorts_first,
-        )),
+        FilterColumn::Integer(c) => {
+            let values = c.values();
+            Ok(topk_from_ordered_column(
+                c.docs(),
+                |i| values[i],
+                set,
+                total_matching,
+                k,
+                descending,
+                missing_sorts_first,
+            ))
+        }
         FilterColumn::Float(c) => {
             let values = c.values();
             if values.iter().any(|v| v.is_nan()) {
                 return Ok(None);
             }
-            // Total-order key for non-NaN f64 values (matches `f64::partial_cmp`).
-            let docs = c.docs();
-            let to_key = |v: f64| -> i64 {
+            // Total-order key for non-NaN f64 values (matches `f64::partial_cmp`),
+            // computed inline without allocating a full-column `Vec<i64>` (#987).
+            let to_key = |i: usize| -> i64 {
+                let v = values[i];
                 let bits = (if v == 0.0 { 0.0f64 } else { v }).to_bits() as i64;
                 if bits < 0 {
                     bits ^ i64::MAX
@@ -16940,10 +17426,9 @@ fn select_filter_only_column_topk(
                     bits
                 }
             };
-            let keys: Vec<i64> = values.iter().map(|&v| to_key(v)).collect();
             Ok(topk_from_ordered_column(
-                docs,
-                &keys,
+                c.docs(),
+                to_key,
                 set,
                 total_matching,
                 k,
@@ -16954,11 +17439,16 @@ fn select_filter_only_column_topk(
     }
 }
 
-/// Two-pass exact boundary-preserving top-k over parallel `(docs, values)`
-/// column arrays (non-decreasing `docs`).
+/// Single-pass exact boundary-preserving top-k over parallel `(docs, val_at(i))`
+/// column arrays (non-decreasing `docs`) (#987).
+///
+/// Tracks the exact `k` best `(key, doc_seq)` entries in a bounded heap PLUS
+/// any additional `doc_seq`s tied with the current `k`-th worst cutoff key, so
+/// secondary sort keys and `_id` tie-breaking stay 100% exact without a second
+/// scan over the column.
 fn topk_from_ordered_column<T: Copy + Ord>(
     docs: &[u32],
-    values: &[T],
+    val_at: impl Fn(usize) -> T,
     set: &DocSet,
     total_matching: usize,
     k: usize,
@@ -16968,47 +17458,68 @@ fn topk_from_ordered_column<T: Copy + Ord>(
     use std::cmp::Reverse;
     use std::collections::BinaryHeap;
 
-    // Pass 1: coalesce multi-valued entries per doc_seq (keeping max for desc,
-    // min for asc) and find the exact k-th cutoff key using an O(k) heap.
     let mut present_count: usize = 0;
-    let mut desc_heap: BinaryHeap<Reverse<T>> = if descending {
+    let mut desc_heap: BinaryHeap<(Reverse<T>, u32)> = if descending {
         BinaryHeap::with_capacity(k + 1)
     } else {
         BinaryHeap::new()
     };
-    let mut asc_heap: BinaryHeap<T> = if !descending {
+    let mut asc_heap: BinaryHeap<(T, u32)> = if !descending {
         BinaryHeap::with_capacity(k + 1)
     } else {
         BinaryHeap::new()
+    };
+    // Extra docs tied with the heap's current `k`-th worst key.
+    let mut boundary_ties: Option<(T, Vec<u32>)> = None;
+    let push_tie = |ties: &mut Option<(T, Vec<u32>)>, key: T, doc: u32| match ties {
+        Some((tkey, list)) if *tkey == key => list.push(doc),
+        _ => *ties = Some((key, vec![doc])),
     };
 
     let mut cur_doc: Option<u32> = None;
     let mut cur_val: Option<T> = None;
-    let mut flush_doc = |val: T| {
+    let mut flush_doc = |doc: u32, val: T| {
         present_count += 1;
         if descending {
             if desc_heap.len() < k {
-                desc_heap.push(Reverse(val));
-            } else if let Some(&Reverse(worst)) = desc_heap.peek() {
+                desc_heap.push((Reverse(val), doc));
+            } else if let Some(&(Reverse(worst), _)) = desc_heap.peek() {
                 if val > worst {
-                    desc_heap.pop();
-                    desc_heap.push(Reverse(val));
+                    let (Reverse(old_key), old_doc) = desc_heap.pop().unwrap();
+                    desc_heap.push((Reverse(val), doc));
+                    let new_worst = desc_heap.peek().unwrap().0 .0;
+                    if new_worst == old_key {
+                        push_tie(&mut boundary_ties, old_key, old_doc);
+                    } else {
+                        boundary_ties = None;
+                    }
+                } else if val == worst {
+                    push_tie(&mut boundary_ties, worst, doc);
                 }
             }
         } else if asc_heap.len() < k {
-            asc_heap.push(val);
-        } else if let Some(&worst) = asc_heap.peek() {
+            asc_heap.push((val, doc));
+        } else if let Some(&(worst, _)) = asc_heap.peek() {
             if val < worst {
-                asc_heap.pop();
-                asc_heap.push(val);
+                let (old_key, old_doc) = asc_heap.pop().unwrap();
+                asc_heap.push((val, doc));
+                let new_worst = asc_heap.peek().unwrap().0;
+                if new_worst == old_key {
+                    push_tie(&mut boundary_ties, old_key, old_doc);
+                } else {
+                    boundary_ties = None;
+                }
+            } else if val == worst {
+                push_tie(&mut boundary_ties, worst, doc);
             }
         }
     };
 
-    for (&doc, &val) in docs.iter().zip(values.iter()) {
+    for (idx, &doc) in docs.iter().enumerate() {
         if !set.contains(doc) {
             continue;
         }
+        let val = val_at(idx);
         if cur_doc == Some(doc) {
             let best = cur_val.unwrap();
             cur_val = Some(if descending {
@@ -17017,15 +17528,15 @@ fn topk_from_ordered_column<T: Copy + Ord>(
                 best.min(val)
             });
         } else {
-            if let Some(prev_val) = cur_val.take() {
-                flush_doc(prev_val);
+            if let (Some(prev_doc), Some(prev_val)) = (cur_doc.take(), cur_val.take()) {
+                flush_doc(prev_doc, prev_val);
             }
             cur_doc = Some(doc);
             cur_val = Some(val);
         }
     }
-    if let Some(prev_val) = cur_val.take() {
-        flush_doc(prev_val);
+    if let (Some(prev_doc), Some(prev_val)) = (cur_doc, cur_val) {
+        flush_doc(prev_doc, prev_val);
     }
 
     // If missing values sort ahead of present values and any matching doc is
@@ -17036,49 +17547,200 @@ fn topk_from_ordered_column<T: Copy + Ord>(
     }
 
     let cutoff = if descending {
-        desc_heap.peek()?.0
+        desc_heap.peek()?.0 .0
     } else {
-        *asc_heap.peek()?
+        asc_heap.peek()?.0
     };
-
-    // Pass 2: emit every matching doc_seq whose coalesced value is at least as
-    // good as `cutoff` (boundary ties included for secondary sort / `_id` tie-break).
-    let mut out = Vec::with_capacity(k);
-    let mut cur_doc2: Option<u32> = None;
-    let mut cur_val2: Option<T> = None;
-    let mut emit_if_kept = |doc: u32, val: T| {
-        let keep = if descending {
-            val >= cutoff
-        } else {
-            val <= cutoff
-        };
-        if keep {
-            out.push(doc);
-        }
-    };
-    for (&doc, &val) in docs.iter().zip(values.iter()) {
-        if !set.contains(doc) {
-            continue;
-        }
-        if cur_doc2 == Some(doc) {
-            let best = cur_val2.unwrap();
-            cur_val2 = Some(if descending {
-                best.max(val)
-            } else {
-                best.min(val)
-            });
-        } else {
-            if let (Some(prev_doc), Some(prev_val)) = (cur_doc2.take(), cur_val2.take()) {
-                emit_if_kept(prev_doc, prev_val);
-            }
-            cur_doc2 = Some(doc);
-            cur_val2 = Some(val);
-        }
+    let tie_len = boundary_ties
+        .as_ref()
+        .filter(|(k_val, _)| *k_val == cutoff)
+        .map_or(0, |(_, list)| list.len());
+    let mut out = Vec::with_capacity(k + tie_len);
+    if descending {
+        out.extend(desc_heap.into_iter().map(|(_, doc)| doc));
+    } else {
+        out.extend(asc_heap.into_iter().map(|(_, doc)| doc));
     }
-    if let (Some(prev_doc), Some(prev_val)) = (cur_doc2, cur_val2) {
-        emit_if_kept(prev_doc, prev_val);
+    if let Some((tkey, ties)) = boundary_ties {
+        if tkey == cutoff {
+            out.extend(ties);
+        }
     }
     Some(out)
+}
+
+/// Fast path for default-ranked `collapse` / `limit_per` on columnar segments
+/// (#987): sorts lightweight `(score, doc_seq)` pairs by `(score DESC, doc_id ASC)`,
+/// looks up each doc's group key directly from the column via binary search,
+/// and stops as soon as `effective_k` surviving hits have been collected — so
+/// `SortValue`s and `HitCandidate`s are materialized only for those winners.
+fn prune_default_ranked_group_cap(
+    reader: &SegmentReader,
+    ranked: &mut Vec<(f64, u32)>,
+    field: &str,
+    cap: GroupCap,
+    effective_k: usize,
+) -> Result<(), KoshaError> {
+    use kosha_core::FilterColumnKind;
+    use kosha_segment::filter_columns::FilterColumn;
+    use kosha_segment::filter_eval::resolve_column;
+
+    if effective_k == 0 {
+        ranked.clear();
+        return Ok(());
+    }
+
+    let mut column = None;
+    for kind in [
+        FilterColumnKind::String,
+        FilterColumnKind::Integer,
+        FilterColumnKind::Float,
+    ] {
+        column = resolve_column(reader, field, kind)?;
+        if column.is_some() {
+            break;
+        }
+    }
+
+    // Sort `(score, doc_seq)` in the exact default ranking order `(score DESC, doc_id ASC)`
+    // using borrowed `doc_meta.doc_id` (zero String allocations).
+    let cmp_rank = |a: &(f64, u32), b: &(f64, u32)| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                let a_id = reader.doc_meta(a.1).map(|m| m.doc_id).unwrap_or_default();
+                let b_id = reader.doc_meta(b.1).map(|m| m.doc_id).unwrap_or_default();
+                a_id.cmp(b_id)
+            })
+    };
+
+    let Some(column) = column else {
+        // Field absent in this segment: every doc has a missing group value.
+        let keep = if cap.cap_missing {
+            cap.max.min(effective_k)
+        } else {
+            effective_k
+        };
+        if ranked.len() > keep {
+            ranked.select_nth_unstable_by(keep - 1, cmp_rank);
+            ranked.truncate(keep);
+        }
+        return Ok(());
+    };
+
+    ranked.sort_unstable_by(cmp_rank);
+    let mut kept: Vec<(f64, u32)> = Vec::with_capacity(effective_k);
+    let mut missing_count = 0usize;
+
+    match column.as_ref() {
+        FilterColumn::String(c) => {
+            let docs = c.docs();
+            let ords = c.ords();
+            let mut seen: HashMap<u32, usize> = HashMap::with_capacity(effective_k);
+            for &(score, doc_seq) in ranked.iter() {
+                let idx = docs.partition_point(|&d| d < doc_seq);
+                if idx < docs.len() && docs[idx] == doc_seq {
+                    // Multi-valued string field under ascending default order:
+                    // `build_sort_value_maps_columnar` picks the lexicographically
+                    // smallest term, which is the smallest dictionary ordinal.
+                    let mut min_ord = ords[idx];
+                    let mut j = idx + 1;
+                    while j < docs.len() && docs[j] == doc_seq {
+                        min_ord = min_ord.min(ords[j]);
+                        j += 1;
+                    }
+                    let count = seen.entry(min_ord).or_insert(0);
+                    *count += 1;
+                    if *count <= cap.max {
+                        kept.push((score, doc_seq));
+                        if kept.len() == effective_k {
+                            break;
+                        }
+                    }
+                } else if !cap.cap_missing || {
+                    missing_count += 1;
+                    missing_count <= cap.max
+                } {
+                    kept.push((score, doc_seq));
+                    if kept.len() == effective_k {
+                        break;
+                    }
+                }
+            }
+        }
+        FilterColumn::Integer(c) => {
+            let docs = c.docs();
+            let values = c.values();
+            let mut seen: HashMap<i64, usize> = HashMap::with_capacity(effective_k);
+            for &(score, doc_seq) in ranked.iter() {
+                let idx = docs.partition_point(|&d| d < doc_seq);
+                if idx < docs.len() && docs[idx] == doc_seq {
+                    let mut min_val = values[idx];
+                    let mut j = idx + 1;
+                    while j < docs.len() && docs[j] == doc_seq {
+                        min_val = min_val.min(values[j]);
+                        j += 1;
+                    }
+                    let count = seen.entry(min_val).or_insert(0);
+                    *count += 1;
+                    if *count <= cap.max {
+                        kept.push((score, doc_seq));
+                        if kept.len() == effective_k {
+                            break;
+                        }
+                    }
+                } else if !cap.cap_missing || {
+                    missing_count += 1;
+                    missing_count <= cap.max
+                } {
+                    kept.push((score, doc_seq));
+                    if kept.len() == effective_k {
+                        break;
+                    }
+                }
+            }
+        }
+        FilterColumn::Float(c) => {
+            let docs = c.docs();
+            let values = c.values();
+            if values.iter().any(|v| v.is_nan()) {
+                return Ok(());
+            }
+            let mut seen: HashMap<u64, usize> = HashMap::with_capacity(effective_k);
+            for &(score, doc_seq) in ranked.iter() {
+                let idx = docs.partition_point(|&d| d < doc_seq);
+                if idx < docs.len() && docs[idx] == doc_seq {
+                    let mut min_val = values[idx];
+                    let mut j = idx + 1;
+                    while j < docs.len() && docs[j] == doc_seq {
+                        if values[j] < min_val {
+                            min_val = values[j];
+                        }
+                        j += 1;
+                    }
+                    let count = seen.entry(min_val.to_bits()).or_insert(0);
+                    *count += 1;
+                    if *count <= cap.max {
+                        kept.push((score, doc_seq));
+                        if kept.len() == effective_k {
+                            break;
+                        }
+                    }
+                } else if !cap.cap_missing || {
+                    missing_count += 1;
+                    missing_count <= cap.max
+                } {
+                    kept.push((score, doc_seq));
+                    if kept.len() == effective_k {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    *ranked = kept;
+    Ok(())
 }
 
 fn merge_agg_maps(
@@ -18140,18 +18802,33 @@ fn source_values(
                 };
                 match &*column {
                     FilterColumn::String(c) => {
-                        // Key ids per dictionary ordinal, made once.
-                        let mut ord_keys: HashMap<u32, Vec<u32>> = HashMap::new();
                         let ords = c.ords();
-                        for_each_wanted_entry(c.docs(), wanted, |wi, i| {
-                            let ord = ords[i];
-                            let ids = ord_keys.entry(ord).or_insert_with(|| {
-                                let mut ids = Vec::new();
-                                keys.intern_value(c.term(ord), &mut ids);
-                                ids
+                        if c.list_index().lists.is_empty() {
+                            // Fast path (#987): dense ordinal -> key id table,
+                            // zero HashMap lookups and zero per-ord Vec allocs.
+                            let mut ord_to_id = vec![u32::MAX; c.term_count()];
+                            for_each_wanted_entry(c.docs(), wanted, |wi, i| {
+                                let ord = ords[i] as usize;
+                                let mut id = ord_to_id[ord];
+                                if id == u32::MAX {
+                                    id = keys.intern(c.term(ord as u32));
+                                    ord_to_id[ord] = id;
+                                }
+                                pairs.push((wi as u32, id));
                             });
-                            pairs.extend(ids.iter().map(|id| (wi as u32, *id)));
-                        });
+                        } else {
+                            // Key ids per dictionary ordinal, made once.
+                            let mut ord_keys: HashMap<u32, Vec<u32>> = HashMap::new();
+                            for_each_wanted_entry(c.docs(), wanted, |wi, i| {
+                                let ord = ords[i];
+                                let ids = ord_keys.entry(ord).or_insert_with(|| {
+                                    let mut ids = Vec::new();
+                                    keys.intern_value(c.term(ord), &mut ids);
+                                    ids
+                                });
+                                pairs.extend(ids.iter().map(|id| (wi as u32, *id)));
+                            });
+                        }
                     }
                     FilterColumn::Integer(c) => {
                         let values = c.values();
@@ -18177,7 +18854,10 @@ fn source_values(
             }
         }
     }
-    sort_dedup(&mut pairs);
+    let already_strictly_sorted = pairs.windows(2).all(|w| w[0] < w[1]);
+    if !already_strictly_sorted {
+        sort_dedup(&mut pairs);
+    }
     Ok(SourceValues {
         names: keys.names,
         pairs,
@@ -18280,6 +18960,170 @@ fn aggregate_matches(
         }
         return Ok(state);
     }
+    // Ordinal-keyed fast path (#987) for `terms` / `composite` with metric
+    // sub-aggregations (no nested bucket sub-aggs and no `missing` key):
+    // accumulates counts and metric partials by integer key ordinals and
+    // materializes `Vec<String>` keys once per unique bucket instead of once
+    // per matching document.
+    if bucket_subs.is_empty() && missing_key.is_none() {
+        let sub_count = subs.len();
+        let make_partials =
+            || -> Vec<MetricPartial> { (0..sub_count).map(|_| MetricPartial::default()).collect() };
+        let fold_subs = |wi: usize, target: &mut Vec<MetricPartial>| {
+            for (si, (_, per_doc)) in subs.iter().enumerate() {
+                per_doc.merge_into(wi, &mut target[si]);
+            }
+        };
+        let insert_bucket = |state: &mut AggregationState,
+                             key: Vec<String>,
+                             count: usize,
+                             partials: Vec<MetricPartial>| {
+            if !subs.is_empty() {
+                let mut map = HashMap::with_capacity(subs.len());
+                for ((name, _), partial) in subs.iter().zip(partials) {
+                    map.insert((*name).clone(), partial);
+                }
+                state.sub.insert(key.clone(), map);
+            }
+            state.buckets.insert(key, count);
+        };
+
+        match values.as_mut_slice() {
+            [only] => {
+                let n = only.names.len();
+                let mut counts = vec![0usize; n];
+                let mut partials: Vec<Vec<MetricPartial>> =
+                    (0..n).map(|_| make_partials()).collect();
+                for &(wi, id) in &only.pairs {
+                    let idx = id as usize;
+                    counts[idx] += 1;
+                    fold_subs(wi as usize, &mut partials[idx]);
+                }
+                for (id, (count, bucket_partials)) in counts.into_iter().zip(partials).enumerate() {
+                    if count > 0 {
+                        let key = vec![std::mem::take(&mut only.names[id])];
+                        insert_bucket(&mut state, key, count, bucket_partials);
+                    }
+                }
+                return Ok(state);
+            }
+            [v0, v1] => {
+                let b0 = v0.by_doc(wanted.len());
+                let b1 = v1.by_doc(wanted.len());
+                let n0 = v0.names.len();
+                let n1 = v1.names.len();
+                if let Some(total_cells) = n0.checked_mul(n1).filter(|&p| p <= 65_536) {
+                    let mut counts = vec![0usize; total_cells];
+                    let mut partials: Vec<Vec<MetricPartial>> =
+                        (0..total_cells).map(|_| make_partials()).collect();
+                    for wi in 0..wanted.len() {
+                        let ids0 = b0[wi];
+                        let ids1 = b1[wi];
+                        if ids0.is_empty() || ids1.is_empty() {
+                            continue;
+                        }
+                        for &(_, id0) in ids0 {
+                            let row = (id0 as usize) * n1;
+                            for &(_, id1) in ids1 {
+                                let cell = row + id1 as usize;
+                                counts[cell] += 1;
+                                fold_subs(wi, &mut partials[cell]);
+                            }
+                        }
+                    }
+                    for (cell, (count, bucket_partials)) in
+                        counts.into_iter().zip(partials).enumerate()
+                    {
+                        if count > 0 {
+                            let id0 = cell / n1;
+                            let id1 = cell % n1;
+                            let key = vec![v0.names[id0].clone(), v1.names[id1].clone()];
+                            insert_bucket(&mut state, key, count, bucket_partials);
+                        }
+                    }
+                } else {
+                    let mut map: HashMap<u64, (usize, Vec<MetricPartial>)> = HashMap::new();
+                    for wi in 0..wanted.len() {
+                        let ids0 = b0[wi];
+                        let ids1 = b1[wi];
+                        if ids0.is_empty() || ids1.is_empty() {
+                            continue;
+                        }
+                        for &(_, id0) in ids0 {
+                            let hi = (id0 as u64) << 32;
+                            for &(_, id1) in ids1 {
+                                let entry = map
+                                    .entry(hi | (id1 as u64))
+                                    .or_insert_with(|| (0, make_partials()));
+                                entry.0 += 1;
+                                fold_subs(wi, &mut entry.1);
+                            }
+                        }
+                    }
+                    for (packed, (count, bucket_partials)) in map {
+                        let id0 = (packed >> 32) as usize;
+                        let id1 = (packed as u32) as usize;
+                        let key = vec![v0.names[id0].clone(), v1.names[id1].clone()];
+                        insert_bucket(&mut state, key, count, bucket_partials);
+                    }
+                }
+                return Ok(state);
+            }
+            _ => {
+                let by_doc: Vec<Vec<&[(u32, u32)]>> =
+                    values.iter().map(|v| v.by_doc(wanted.len())).collect();
+                let mut map: HashMap<Vec<u32>, (usize, Vec<MetricPartial>)> = HashMap::new();
+                let mut combo: Vec<u32> = Vec::with_capacity(values.len());
+                for wi in 0..wanted.len() {
+                    if by_doc.iter().any(|b| b[wi].is_empty()) {
+                        continue;
+                    }
+                    // Fast single-value-per-source path (common case).
+                    if by_doc.iter().all(|b| b[wi].len() == 1) {
+                        combo.clear();
+                        combo.extend(by_doc.iter().map(|b| b[wi][0].1));
+                        let entry = match map.get_mut(&combo) {
+                            Some(entry) => entry,
+                            None => map
+                                .entry(combo.clone())
+                                .or_insert_with(|| (0, make_partials())),
+                        };
+                        entry.0 += 1;
+                        fold_subs(wi, &mut entry.1);
+                        continue;
+                    }
+                    let mut combos: Vec<Vec<u32>> = vec![Vec::with_capacity(values.len())];
+                    for b in &by_doc {
+                        let ids = b[wi];
+                        combos = combos
+                            .into_iter()
+                            .flat_map(|prefix| {
+                                ids.iter().map(move |&(_, id)| {
+                                    let mut key = prefix.clone();
+                                    key.push(id);
+                                    key
+                                })
+                            })
+                            .collect();
+                    }
+                    for key_ids in combos {
+                        let entry = map.entry(key_ids).or_insert_with(|| (0, make_partials()));
+                        entry.0 += 1;
+                        fold_subs(wi, &mut entry.1);
+                    }
+                }
+                for (key_ids, (count, bucket_partials)) in map {
+                    let key: Vec<String> = key_ids
+                        .into_iter()
+                        .zip(&values)
+                        .map(|(id, source)| source.names[id as usize].clone())
+                        .collect();
+                    insert_bucket(&mut state, key, count, bucket_partials);
+                }
+                return Ok(state);
+            }
+        }
+    }
     let by_doc: Vec<Vec<&[(u32, u32)]>> = values.iter().map(|v| v.by_doc(wanted.len())).collect();
     let mut bucket_docs: std::collections::BTreeMap<Vec<String>, Vec<u32>> =
         std::collections::BTreeMap::new();
@@ -18313,9 +19157,7 @@ fn aggregate_matches(
                 let bucket = state.sub.entry(key.clone()).or_default();
                 for (name, per_doc) in &subs {
                     let partial = bucket.entry((*name).clone()).or_default();
-                    if let Some(doc_partial) = per_doc.get(&wi) {
-                        partial.merge(doc_partial);
-                    }
+                    per_doc.merge_into(wi, partial);
                 }
             }
             if !bucket_subs.is_empty() {
@@ -18393,9 +19235,7 @@ fn aggregate_filters(
                     let bucket = state.sub.entry(key_vec.clone()).or_default();
                     for (name, per_doc) in &subs {
                         let partial = bucket.entry((*name).clone()).or_default();
-                        if let Some(doc_partial) = per_doc.get(&wi) {
-                            partial.merge(doc_partial);
-                        }
+                        per_doc.merge_into(wi, partial);
                     }
                 }
                 if !bucket_subs.is_empty() {
@@ -18429,9 +19269,7 @@ fn aggregate_filters(
                     let bucket = state.sub.entry(other_key.clone()).or_default();
                     for (name, per_doc) in &subs {
                         let partial = bucket.entry((*name).clone()).or_default();
-                        if let Some(doc_partial) = per_doc.get(&wi) {
-                            partial.merge(doc_partial);
-                        }
+                        per_doc.merge_into(wi, partial);
                     }
                 }
                 if !bucket_subs.is_empty() {
@@ -18568,9 +19406,37 @@ fn aggregate_nested(
     })
 }
 
-/// Metric sub-aggregation partials by name, each keyed by index into the
-/// segment's sorted candidate list.
-type SubPartials<'a> = Vec<(&'a String, HashMap<usize, MetricPartial>)>;
+/// Per-candidate metric partial storage (#987): uses a dense `Vec<f64>`
+/// (`f64::NAN` = absent) for single-valued finite scalar numeric metrics
+/// (`sum`/`avg`/`min`/`max`/`stats`/`extended_stats`), avoiding 200+ byte
+/// `HashMap<usize, MetricPartial>` entries per matching document.
+enum PerDocPartials {
+    DenseNumeric { kind: MetricKind, values: Vec<f64> },
+    Map(HashMap<usize, MetricPartial>),
+}
+
+impl PerDocPartials {
+    fn merge_into(&self, wi: usize, target: &mut MetricPartial) {
+        match self {
+            Self::DenseNumeric { kind, values } => {
+                if let Some(&v) = values.get(wi) {
+                    if !v.is_nan() {
+                        target.observe(*kind, MetricSample::Number(v, false));
+                    }
+                }
+            }
+            Self::Map(map) => {
+                if let Some(doc_partial) = map.get(&wi) {
+                    target.merge(doc_partial);
+                }
+            }
+        }
+    }
+}
+
+/// Metric sub-aggregation partials by name, each indexed by the segment's
+/// sorted candidate list.
+type SubPartials<'a> = Vec<(&'a String, PerDocPartials)>;
 
 /// Per-candidate partials of each metric sub-aggregation of `agg`, to be
 /// folded into every bucket a document lands in.
@@ -18594,7 +19460,7 @@ fn metric_sub_partials<'a>(
                     })
                     .insert(values.names[*id as usize].clone());
             }
-            subs.push((name, per_doc));
+            subs.push((name, PerDocPartials::Map(per_doc)));
             continue;
         }
         if matches!(sub, Aggregation::ReverseNested { .. }) {
@@ -18608,17 +19474,62 @@ fn metric_sub_partials<'a>(
                     .get_or_insert_with(Default::default)
                     .insert(values.names[*id as usize].clone());
             }
-            subs.push((name, per_doc));
+            subs.push((name, PerDocPartials::Map(per_doc)));
             continue;
         }
         let Some((kind, field)) = sub.metric() else {
             continue;
         };
-        let mut per_doc: HashMap<usize, MetricPartial> = HashMap::new();
-        visit_metric_values(src, field, kind, wanted, |wi, sample| {
-            per_doc.entry(wi).or_default().observe(kind, sample)
-        })?;
-        subs.push((name, per_doc));
+        if matches!(
+            kind,
+            MetricKind::Sum
+                | MetricKind::Min
+                | MetricKind::Max
+                | MetricKind::Avg
+                | MetricKind::Stats
+                | MetricKind::ExtendedStats
+        ) {
+            let mut dense = vec![f64::NAN; wanted.len()];
+            let mut fallback: Option<HashMap<usize, MetricPartial>> = None;
+            visit_metric_values(src, field, kind, wanted, |wi, sample| {
+                if let Some(ref mut map) = fallback {
+                    map.entry(wi).or_default().observe(kind, sample);
+                    return;
+                }
+                if let MetricSample::Number(v, false) = sample {
+                    if v.is_finite() && dense[wi].is_nan() {
+                        dense[wi] = v;
+                        return;
+                    }
+                }
+                let mut map: HashMap<usize, MetricPartial> = HashMap::new();
+                for (i, &val) in dense.iter().enumerate() {
+                    if !val.is_nan() {
+                        map.entry(i)
+                            .or_default()
+                            .observe(kind, MetricSample::Number(val, false));
+                    }
+                }
+                map.entry(wi).or_default().observe(kind, sample);
+                fallback = Some(map);
+            })?;
+            match fallback {
+                Some(map) => subs.push((name, PerDocPartials::Map(map))),
+                None => subs.push((
+                    name,
+                    PerDocPartials::DenseNumeric {
+                        kind,
+                        values: dense,
+                    },
+                )),
+            }
+        } else {
+            let mut per_doc: HashMap<usize, MetricPartial> = HashMap::new();
+            visit_metric_values(src, field, kind, wanted, |wi, sample| {
+                per_doc.entry(wi).or_default().observe(kind, sample)
+            })?;
+            subs.push((name, PerDocPartials::Map(per_doc)));
+        }
     }
     Ok(subs)
 }
@@ -18673,9 +19584,7 @@ fn aggregate_histogram(
             let bucket = state.histogram_sub.entry(index).or_default();
             for (name, partials) in &subs {
                 let partial = bucket.entry((*name).clone()).or_default();
-                if let Some(doc_partial) = partials.get(&(wi as usize)) {
-                    partial.merge(doc_partial);
-                }
+                partials.merge_into(wi as usize, partial);
             }
         }
         if !bucket_subs.is_empty() {
@@ -31206,7 +32115,7 @@ mod corpus_stats_tests {
             },
         ] {
             for text in ["alpha", "kappa", "beta gamma", "theta iota kappa"] {
-                let mut q = query(text, 100_000);
+                let mut q = query(text, 10_000);
                 q.bm25_params = params.clone();
                 q.operator = Some(kosha_core::QueryOperator::Or);
                 let analysis = QueryAnalysis::new(&q);
@@ -31553,7 +32462,7 @@ mod rrf_tests {
             // Far above the corpus size: the vector probe is exhaustive, so
             // the vector retriever's list is exact and the tests below
             // compare fusion, not ANN recall.
-            num_candidates: 100_000,
+            num_candidates: 10_000,
             filter: None,
             vectors: None,
             scoring: None,
@@ -33935,7 +34844,7 @@ mod limit_per_tests {
             k,
             // Exhaustive probe: the tests compare diversification, not
             // ANN recall.
-            num_candidates: 100_000,
+            num_candidates: 10_000,
             filter: None,
             scoring: None,
             vectors: None,
@@ -34842,7 +35751,7 @@ mod rank_by_tests {
             field: "emb".into(),
             vector: unit(0.0),
             k: 15,
-            num_candidates: 100_000,
+            num_candidates: 10_000,
             filter: None,
             scoring: None,
             vectors: None,
@@ -39855,6 +40764,57 @@ mod filtered_knn_tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// #986: `knn_exact_max_bytes` switches broad filters whose passing vectors
+    /// exceed the exact-scan byte cap to SPFresh ANN while keeping selective
+    /// filters exact.
+    #[test]
+    fn filtered_knn_exact_max_bytes_caps_broad_exact_scans() {
+        let dir = temp_dir("exact-max-bytes");
+        let corpus = corpus(&dir, 4, 2_000, VectorStoreMode::Sidecar);
+        let mut rng = Lcg(0xcafe);
+        let query = rng.vector();
+        let k = 10;
+        // 8,000 docs × 32-d f32 (128 bytes/vec):
+        // - s50 passes 4,000 docs -> 512,000 bytes (> 100 KiB cap -> ann)
+        // - s5  passes   400 docs ->  51,200 bytes (<= 100 KiB cap -> exact)
+        let searcher = Searcher::new(dir.clone())
+            .with_knn_exact_policy(DEFAULT_KNN_EXACT_THRESHOLD, DEFAULT_KNN_EXACT_FRACTION)
+            .with_knn_exact_max_bytes(100 * 1024);
+
+        let r_broad = searcher
+            .search(
+                &corpus.ns,
+                &corpus.manifest,
+                &knn_query(query.clone(), k, Some(term("s50"))),
+                None,
+            )
+            .unwrap();
+        assert_eq!(r_broad.knn_mode.as_deref(), Some("ann"));
+        assert_eq!(r_broad.results.len(), k);
+
+        let r_selective = searcher
+            .search(
+                &corpus.ns,
+                &corpus.manifest,
+                &knn_query(query.clone(), k, Some(term("s5"))),
+                None,
+            )
+            .unwrap();
+        assert_eq!(r_selective.knn_mode.as_deref(), Some("exact"));
+        let truth = brute_force(&corpus, &query, k, |i| i.is_multiple_of(20));
+        assert_eq!(ids(&r_selective), truth);
+
+        // Explicit `exact: true` still overrides the byte cap.
+        let mut q_forced = knn_query(query.clone(), k, Some(term("s50")));
+        q_forced.knn.as_mut().unwrap().exact = true;
+        let r_forced = searcher
+            .search(&corpus.ns, &corpus.manifest, &q_forced, None)
+            .unwrap();
+        assert_eq!(r_forced.knn_mode.as_deref(), Some("exact"));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn knn_exact_cost_model_compares_bytes_read() {
         // 100 postings of 100 f32 entries (dim 128: 516 bytes each).
@@ -39996,7 +40956,7 @@ mod filtered_knn_tests {
         let corpus = corpus(&dir, 2, 1_000, VectorStoreMode::Sidecar);
         let query = Lcg(11).vector();
         let mut q = knn_query(query, 10, Some(term("s5")));
-        q.knn.as_mut().unwrap().num_candidates = 100_000;
+        q.knn.as_mut().unwrap().num_candidates = 10_000;
         let exact = Searcher::new(dir.clone())
             .search(&corpus.ns, &corpus.manifest, &q, None)
             .unwrap();
@@ -40142,7 +41102,7 @@ mod filtered_knn_tests {
             ] {
                 let label = format!("query {q} {path}");
                 let mut request = knn_query(query.clone(), 10, filter);
-                request.knn.as_mut().unwrap().num_candidates = 100_000;
+                request.knn.as_mut().unwrap().num_candidates = 10_000;
                 let run = |dir: &Path| {
                     let searcher = Searcher::new(dir.to_path_buf());
                     let searcher = match exact_policy {

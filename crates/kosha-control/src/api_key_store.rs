@@ -90,6 +90,8 @@ type Row = (
     Option<i64>,
     Option<i64>,
     i64,
+    Option<String>,
+    Option<Vec<String>>,
 );
 
 fn select(condition: &str) -> String {
@@ -97,14 +99,26 @@ fn select(condition: &str) -> String {
         "SELECT {KEY_HASH}, tenant_id, description, scopes, namespaces, \
                 EXTRACT(EPOCH FROM expires_at)::BIGINT, \
                 EXTRACT(EPOCH FROM last_used_at)::BIGINT, \
-                EXTRACT(EPOCH FROM created_at)::BIGINT \
+                EXTRACT(EPOCH FROM created_at)::BIGINT, \
+                mandatory_filter::TEXT, excluded_fields \
          FROM kosha.api_keys WHERE {condition}"
     )
 }
 
 fn record(row: Row) -> ApiKeyRecord {
-    let (key_hash, tenant_id, description, scopes, namespaces, expires_at, last_used_at, created) =
-        row;
+    let (
+        key_hash,
+        tenant_id,
+        description,
+        scopes,
+        namespaces,
+        expires_at,
+        last_used_at,
+        created,
+        mandatory_filter_raw,
+        excluded_fields,
+    ) = row;
+    let mandatory_filter = mandatory_filter_raw.and_then(|s| serde_json::from_str(&s).ok());
     ApiKeyRecord {
         key_hash,
         tenant_id,
@@ -114,6 +128,8 @@ fn record(row: Row) -> ApiKeyRecord {
         expires_at,
         last_used_at,
         created_at: created,
+        mandatory_filter,
+        excluded_fields,
     }
 }
 
@@ -137,8 +153,8 @@ pub struct RotatedApiKey {
 }
 
 const INSERT: &str = "INSERT INTO kosha.api_keys \
-        (api_key, key_hash, tenant_id, description, scopes, namespaces, expires_at) \
-     VALUES ($1, $2, $3, $4, $5, $6, to_timestamp($7::BIGINT::DOUBLE PRECISION)) \
+        (api_key, key_hash, tenant_id, description, scopes, namespaces, expires_at, mandatory_filter, excluded_fields) \
+     VALUES ($1, $2, $3, $4, $5, $6, to_timestamp($7::BIGINT::DOUBLE PRECISION), $8::TEXT::JSONB, $9) \
      RETURNING EXTRACT(EPOCH FROM created_at)::BIGINT";
 
 /// How many characters of a key's id (its hash) an audit row carries:
@@ -160,6 +176,8 @@ fn issued_detail(issued: &IssuedApiKey) -> serde_json::Value {
         "scopes": issued.record.scopes.names(),
         "namespaces": issued.record.namespaces,
         "expires_at": issued.record.expires_at,
+        "has_mandatory_filter": issued.record.mandatory_filter.is_some(),
+        "excluded_fields": issued.record.excluded_fields,
     })
 }
 
@@ -198,6 +216,10 @@ where
     // A random UUID prefixed with "sk-" (secret key): 122 bits of entropy.
     let api_key = format!("sk-{}", Uuid::new_v4());
     let key_hash = hash_api_key(&api_key);
+    let mandatory_filter_json = new
+        .mandatory_filter
+        .as_ref()
+        .map(serde_json::Value::to_string);
     let (created_at,): (i64,) = sqlx::query_as(INSERT)
         .bind(placeholder(&key_hash))
         .bind(&key_hash)
@@ -206,6 +228,8 @@ where
         .bind(new.scopes.to_column())
         .bind(&new.namespaces)
         .bind(new.expires_at)
+        .bind(&mandatory_filter_json)
+        .bind(&new.excluded_fields)
         .fetch_one(executor)
         .await?;
     Ok(IssuedApiKey {
@@ -219,6 +243,8 @@ where
             expires_at: new.expires_at,
             last_used_at: None,
             created_at,
+            mandatory_filter: new.mandatory_filter.clone(),
+            excluded_fields: new.excluded_fields.clone(),
         },
     })
 }
@@ -267,6 +293,8 @@ async fn rotate(
             scopes: old.scopes,
             namespaces: old.namespaces,
             expires_at: new_expires_at,
+            mandatory_filter: old.mandatory_filter,
+            excluded_fields: old.excluded_fields,
         },
     )
     .await?;
@@ -680,6 +708,8 @@ impl PgStore {
                     scopes: Scopes::NONE,
                     namespaces: None,
                     expires_at,
+                    mandatory_filter: None,
+                    excluded_fields: None,
                 },
             )
             .await

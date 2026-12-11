@@ -36,7 +36,31 @@ pub(crate) struct DeletionLog {
     acks: HashMap<String, Vec<(String, u64)>>,
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct DeletionLogSnapshot {
+    pub(crate) records: Vec<DeletionRecord>,
+    pub(crate) issued: u64,
+    #[serde(default)]
+    pub(crate) acks: HashMap<String, Vec<(String, u64)>>,
+}
+
 impl DeletionLog {
+    pub(crate) fn snapshot(&self) -> DeletionLogSnapshot {
+        DeletionLogSnapshot {
+            records: self.records.clone(),
+            issued: self.issued,
+            acks: self.acks.clone(),
+        }
+    }
+
+    pub(crate) fn from_snapshot(snap: DeletionLogSnapshot) -> Self {
+        Self {
+            records: snap.records,
+            issued: snap.issued,
+            pods: HashMap::new(),
+            acks: snap.acks,
+        }
+    }
     pub(crate) fn begin(&mut self, deletion: &NewDeletion, last_version: u64) -> DeletionRecord {
         self.issued += 1;
         let now = unix_millis();

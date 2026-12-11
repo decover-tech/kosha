@@ -3250,6 +3250,54 @@ fn reject_unsupported_percentiles_options(body: &serde_json::Value) -> Result<()
 /// Maximum nesting depth of bucket sub-aggregations (#706).
 pub const MAX_AGG_DEPTH: usize = 4;
 
+/// Default hard cap on `terms.size` and `composite.size` (#989).
+/// Override with `KOSHA_MAX_AGG_BUCKETS` (`0` disables).
+pub const DEFAULT_MAX_AGG_BUCKETS: usize = 10_000;
+
+/// Default hard cap on `max_results` and `from + max_results` (#989).
+/// Override with `KOSHA_MAX_RESULTS` (`0` disables).
+pub const DEFAULT_MAX_RESULTS: usize = 10_000;
+
+/// Default hard cap on `knn.k` (#989).
+/// Override with `KOSHA_MAX_KNN_K` (`0` disables).
+pub const DEFAULT_MAX_KNN_K: usize = 10_000;
+
+/// Default hard cap on `knn.num_candidates` (#989).
+/// Override with `KOSHA_MAX_KNN_NUM_CANDIDATES` (`0` disables).
+pub const DEFAULT_MAX_KNN_NUM_CANDIDATES: usize = 10_000;
+
+fn env_cap_usize(var: &str, default: usize) -> usize {
+    std::env::var(var)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(default)
+}
+
+pub fn max_agg_buckets_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| env_cap_usize("KOSHA_MAX_AGG_BUCKETS", DEFAULT_MAX_AGG_BUCKETS))
+}
+
+pub fn max_results_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| env_cap_usize("KOSHA_MAX_RESULTS", DEFAULT_MAX_RESULTS))
+}
+
+pub fn max_knn_k_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| env_cap_usize("KOSHA_MAX_KNN_K", DEFAULT_MAX_KNN_K))
+}
+
+pub fn max_knn_num_candidates_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        env_cap_usize(
+            "KOSHA_MAX_KNN_NUM_CANDIDATES",
+            DEFAULT_MAX_KNN_NUM_CANDIDATES,
+        )
+    })
+}
+
 /// Aggregation type keys `Aggregation` accepts, as reported in parse errors.
 const AGGREGATION_KEYS: [&str; 16] = [
     "terms",
@@ -3369,7 +3417,24 @@ impl Aggregation {
             }
         }
         let in_nested = in_nested || matches!(self, Aggregation::Nested { .. });
+        let max_buckets = max_agg_buckets_cap();
         match self {
+            Aggregation::Terms { terms, .. } => {
+                if max_buckets > 0 && terms.size > max_buckets {
+                    return Err(in_agg(format!(
+                        "`terms.size` ({}) exceeds maximum of {max_buckets}",
+                        terms.size
+                    )));
+                }
+            }
+            Aggregation::Composite { composite, .. } => {
+                if max_buckets > 0 && composite.size > max_buckets {
+                    return Err(in_agg(format!(
+                        "`composite.size` ({}) exceeds maximum of {max_buckets}",
+                        composite.size
+                    )));
+                }
+            }
             Aggregation::Histogram { histogram, .. } => histogram.validate().map_err(in_agg)?,
             Aggregation::DateHistogram { date_histogram, .. } => {
                 date_histogram.validate().map_err(in_agg)?
@@ -6224,6 +6289,17 @@ impl KnnQuery {
 
     /// Shape checks that need no segment. An `Err` is a client error.
     pub fn validate(&self) -> Result<(), String> {
+        let max_k = max_knn_k_cap();
+        if max_k > 0 && self.k > max_k {
+            return Err(format!("knn.k ({}) exceeds maximum of {max_k}", self.k));
+        }
+        let max_nc = max_knn_num_candidates_cap();
+        if max_nc > 0 && self.num_candidates > max_nc {
+            return Err(format!(
+                "knn.num_candidates ({}) exceeds maximum of {max_nc}",
+                self.num_candidates
+            ));
+        }
         if let Some(ref text) = self.query_text {
             // Exactly one of vector / vectors / query_text.
             if !self.vector.is_empty() || self.vectors.is_some() {
@@ -6961,6 +7037,22 @@ impl SearchQuery {
     /// Request-level checks that do not need any segment: currently the
     /// BM25 parameter ranges. An `Err` is a client error (HTTP 400).
     pub fn validate(&self) -> Result<(), KoshaError> {
+        let max_res = max_results_cap();
+        if max_res > 0 {
+            if self.max_results > max_res {
+                return Err(KoshaError::InvalidQuery(format!(
+                    "max_results ({}) exceeds maximum of {max_res}",
+                    self.max_results
+                )));
+            }
+            let window = self.from.saturating_add(self.max_results);
+            if window > max_res {
+                return Err(KoshaError::InvalidQuery(format!(
+                    "from + max_results ({window}) exceeds maximum of {max_res}; \
+                     use search_after for deep pagination"
+                )));
+            }
+        }
         self.bm25_params
             .validate()
             .map_err(KoshaError::InvalidQuery)?;
@@ -7662,6 +7754,211 @@ impl SearchQuery {
     }
 }
 
+/// Combine an optional request filter with a mandatory document-level security
+/// (DLS) filter using logical AND (`bool.must`) (#991).
+pub fn merge_mandatory_filter(
+    existing: Option<FilterClause>,
+    mandatory: FilterClause,
+) -> FilterClause {
+    match existing {
+        None => mandatory,
+        Some(existing) => FilterClause::Bool {
+            bool: BoolFilter {
+                must: vec![existing, mandatory],
+                must_not: Vec::new(),
+                should: Vec::new(),
+                minimum_should_match: 0,
+            },
+        },
+    }
+}
+
+/// Whether `field` (or its base field when `.keyword`/`.raw` is used) is
+/// barred by a principal's field-level security (FLS) `excluded_fields` list (#991).
+pub fn field_is_excluded(field: &str, excluded: &[String]) -> bool {
+    let base = base_field_name(field);
+    excluded.iter().any(|pat| {
+        field_pattern_matches(pat, field)
+            || field_pattern_matches(pat, base)
+            || field_pattern_matches(base_field_name(pat), base)
+    })
+}
+
+fn agg_references_excluded_field<'a>(agg: &'a Aggregation, excluded: &[String]) -> Option<&'a str> {
+    let direct: Vec<&str> = match agg {
+        Aggregation::Terms { terms, .. } => vec![terms.field.as_str()],
+        Aggregation::Cardinality { cardinality } => vec![cardinality.field.as_str()],
+        Aggregation::Composite { composite, .. } => composite
+            .sources
+            .iter()
+            .flat_map(|s| s.source.values().map(|t| t.terms.field.as_str()))
+            .collect(),
+        Aggregation::Min { min } => vec![min.field.as_str()],
+        Aggregation::Max { max } => vec![max.field.as_str()],
+        Aggregation::Sum { sum } => vec![sum.field.as_str()],
+        Aggregation::Avg { avg } => vec![avg.field.as_str()],
+        Aggregation::ValueCount { value_count } => vec![value_count.field.as_str()],
+        Aggregation::Percentiles { percentiles } => vec![percentiles.field.as_str()],
+        Aggregation::Stats { stats } => vec![stats.field.as_str()],
+        Aggregation::ExtendedStats { extended_stats } => vec![extended_stats.field.as_str()],
+        Aggregation::Histogram { histogram, .. } => vec![histogram.field.as_str()],
+        Aggregation::DateHistogram { date_histogram, .. } => vec![date_histogram.field.as_str()],
+        Aggregation::Nested { nested, .. } => vec![nested.path.as_str()],
+        Aggregation::Filters { .. } | Aggregation::ReverseNested { .. } => Vec::new(),
+    };
+    if let Some(hit) = direct.into_iter().find(|f| field_is_excluded(f, excluded)) {
+        return Some(hit);
+    }
+    if let Some(subs) = agg.sub_aggregations() {
+        for sub in subs.values() {
+            if let Some(hit) = agg_references_excluded_field(sub, excluded) {
+                return Some(hit);
+            }
+        }
+    }
+    None
+}
+
+impl SearchQuery {
+    /// Enforce document-level security (`mandatory_filter`) and field-level
+    /// security (`excluded_fields`) on this search query (#991).
+    ///
+    /// Must be called BEFORE caching (`canonical_query_for_cache`) and before
+    /// execution so results for restricted callers cannot bypass filters, leak
+    /// excluded fields via `_source`/highlights/aggregations/sort/collapse, or
+    /// collide in the result cache with unrestricted callers.
+    pub fn apply_dls_fls(
+        &mut self,
+        mandatory_filter: Option<&FilterClause>,
+        excluded_fields: Option<&[String]>,
+    ) -> Result<(), String> {
+        if let Some(excluded) = excluded_fields.filter(|e| !e.is_empty()) {
+            let check_filter = |f: &FilterClause| -> Result<(), String> {
+                let mut forbidden: Option<String> = None;
+                f.for_each_field(&mut |field| {
+                    if forbidden.is_none() && field_is_excluded(field, excluded) {
+                        forbidden = Some(field.to_string());
+                    }
+                });
+                f.for_each_token_field(&mut |field| {
+                    if forbidden.is_none() && field_is_excluded(field, excluded) {
+                        forbidden = Some(field.to_string());
+                    }
+                });
+                if let Some(field) = forbidden {
+                    return Err(format!("filter references excluded field '{field}'"));
+                }
+                Ok(())
+            };
+            if let Some(ref f) = self.filter {
+                check_filter(f)?;
+            }
+            if let Some(RankBy::Fusion(ref fusion)) = self.rank_by {
+                for sub in &fusion.rrf.queries {
+                    if let Some(ref f) = sub.filter {
+                        check_filter(f)?;
+                    }
+                    if let Some(ref knn) = sub.knn {
+                        if field_is_excluded(&knn.field, excluded) {
+                            return Err(format!(
+                                "knn subquery references excluded field '{}'",
+                                knn.field
+                            ));
+                        }
+                    }
+                    for field in &sub.fields {
+                        let base = field.split('^').next().unwrap_or(field);
+                        if field_is_excluded(base, excluded) {
+                            return Err(format!("subquery references excluded field '{base}'"));
+                        }
+                    }
+                }
+            }
+            for field in &self.fields {
+                let base = field.split('^').next().unwrap_or(field);
+                if field_is_excluded(base, excluded) {
+                    return Err(format!("query references excluded field '{base}'"));
+                }
+            }
+            if let Some(ref knn) = self.knn {
+                if field_is_excluded(&knn.field, excluded) {
+                    return Err(format!("knn references excluded field '{}'", knn.field));
+                }
+            }
+            if let Some(ref sparse) = self.sparse_knn {
+                if field_is_excluded(&sparse.field, excluded) {
+                    return Err(format!(
+                        "sparse_knn references excluded field '{}'",
+                        sparse.field
+                    ));
+                }
+            }
+            if let Some(ref rerank) = self.rerank {
+                if field_is_excluded(&rerank.field, excluded) {
+                    return Err(format!(
+                        "rerank references excluded field '{}'",
+                        rerank.field
+                    ));
+                }
+            }
+            for agg in self.aggs.values() {
+                if let Some(field) = agg_references_excluded_field(agg, excluded) {
+                    return Err(format!("aggregation references excluded field '{field}'"));
+                }
+            }
+            if let Some(ref c) = self.collapse {
+                if field_is_excluded(&c.field, excluded) {
+                    return Err(format!("collapse references excluded field '{}'", c.field));
+                }
+            }
+            if let Some(ref lp) = self.limit_per {
+                if field_is_excluded(&lp.field, excluded) {
+                    return Err(format!(
+                        "limit_per references excluded field '{}'",
+                        lp.field
+                    ));
+                }
+            }
+            for spec in &self.sort {
+                for field in spec.fields.keys() {
+                    if field != "_score" && field != "_id" && field_is_excluded(field, excluded) {
+                        return Err(format!("sort references excluded field '{field}'"));
+                    }
+                }
+                if let Some(ref geo) = spec.geo_distance {
+                    if field_is_excluded(&geo.field, excluded) {
+                        return Err(format!(
+                            "geo_distance sort references excluded field '{}'",
+                            geo.field
+                        ));
+                    }
+                }
+            }
+            let target = self.source_excludes.get_or_insert_with(Vec::new);
+            for field in excluded {
+                if !target.iter().any(|existing| existing == field) {
+                    target.push(field.clone());
+                }
+            }
+            if let Some(ref mut hl) = self.highlight {
+                hl.fields.retain(|f| !field_is_excluded(&f.name, excluded));
+            }
+        }
+        if let Some(mandatory) = mandatory_filter {
+            self.filter = Some(merge_mandatory_filter(
+                self.filter.take(),
+                mandatory.clone(),
+            ));
+            if let Some(RankBy::Fusion(ref mut fusion)) = self.rank_by {
+                for sub in &mut fusion.rrf.queries {
+                    sub.filter = Some(merge_mandatory_filter(sub.filter.take(), mandatory.clone()));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Whether `field` matches a `_source` pattern, where `*` matches any run
 /// of characters.
 pub fn field_pattern_matches(pattern: &str, field: &str) -> bool {
@@ -7936,6 +8233,19 @@ pub fn merge_document_fields(mut base: Vec<Field>, patch: Vec<Field>) -> Vec<Fie
         }
     }
     base
+}
+
+/// Remove every field listed in `remove_fields` from `base`, then merge `patch`
+/// into the remaining fields (#983).
+pub fn merge_document_fields_with_removals(
+    mut base: Vec<Field>,
+    patch: Vec<Field>,
+    remove_fields: &[String],
+) -> Vec<Field> {
+    if !remove_fields.is_empty() {
+        base.retain(|candidate| !remove_fields.iter().any(|r| r == &candidate.name));
+    }
+    merge_document_fields(base, patch)
 }
 
 fn parse_vector_f32(raw: &str) -> Option<Vec<f32>> {
@@ -10859,5 +11169,53 @@ mod id_and_uuid_tests {
         ] {
             assert_eq!(canonical_uuid(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn hard_query_caps_reject_unbounded_sizes_and_accept_boundaries() {
+        // max_results boundary
+        let ok: SearchQuery =
+            serde_json::from_str(r#"{"query_text":"a","max_results":10000}"#).unwrap();
+        assert!(ok.validate().is_ok());
+
+        let bad_max: SearchQuery =
+            serde_json::from_str(r#"{"query_text":"a","max_results":10001}"#).unwrap();
+        assert!(bad_max.validate().is_err());
+
+        let bad_window: SearchQuery =
+            serde_json::from_str(r#"{"query_text":"a","from":9995,"max_results":10}"#).unwrap();
+        assert!(bad_window.validate().is_err());
+
+        // knn.k and knn.num_candidates boundaries
+        let ok_knn: SearchQuery = serde_json::from_str(
+            r#"{"query_text":"","knn":{"field":"v","vector":[1.0,0.0],"k":10000,"num_candidates":10000}}"#,
+        )
+        .unwrap();
+        assert!(ok_knn.validate().is_ok());
+
+        let bad_k: SearchQuery = serde_json::from_str(
+            r#"{"query_text":"","knn":{"field":"v","vector":[1.0,0.0],"k":10001,"num_candidates":100}}"#,
+        )
+        .unwrap();
+        assert!(bad_k.validate().is_err());
+
+        let bad_nc: SearchQuery = serde_json::from_str(
+            r#"{"query_text":"","knn":{"field":"v","vector":[1.0,0.0],"k":10,"num_candidates":10001}}"#,
+        )
+        .unwrap();
+        assert!(bad_nc.validate().is_err());
+
+        // terms.size and composite.size boundaries
+        let bad_terms: SearchQuery = serde_json::from_str(
+            r#"{"query_text":"","aggs":{"t":{"terms":{"field":"k","size":10001}}}}"#,
+        )
+        .unwrap();
+        assert!(bad_terms.validate().is_err());
+
+        let bad_comp: SearchQuery = serde_json::from_str(
+            r#"{"query_text":"","aggs":{"c":{"composite":{"size":10001,"sources":[{"a":{"terms":{"field":"k"}}}]}}}}"#,
+        )
+        .unwrap();
+        assert!(bad_comp.validate().is_err());
     }
 }

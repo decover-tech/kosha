@@ -690,6 +690,8 @@ impl Cache {
                 if dir == root
                     && entry.file_name().to_str().is_some_and(|name| {
                         name == "_wal"
+                            || name == "_control"
+                            || name == "_synonyms"
                             || name == "_usage"
                             || name == "_exports"
                             || name == "_upload_journal"

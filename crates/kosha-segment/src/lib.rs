@@ -171,6 +171,8 @@ pub struct SegmentWriter {
     /// How each vector column's posting entries are stored (#210). See
     /// [`VectorQuantizationConfig`].
     vector_quantization: VectorQuantizationConfig,
+    /// Optional override for SPFresh LIRE `reassign_radius` (#459, #986).
+    vector_reassign_radius: Option<usize>,
     /// `(doc_seq, field_idx, where the vector is buffered)` for each vector
     /// moved to the sidecar, in doc_seq then field order.
     doc_vector_entries: Vec<(u32, u32, VectorRef)>,
@@ -335,6 +337,7 @@ impl SegmentWriter {
             vector_store_mode: VectorStoreMode::from_env(),
             doc_vector_fields: Vec::new(),
             vector_quantization: VectorQuantizationConfig::from_env().clone(),
+            vector_reassign_radius: vector_reassign_radius(),
             doc_vector_entries: Vec::new(),
             vector_seeds: HashMap::new(),
             vector_rebuild_trigger: VectorRebuildTrigger::from_env(),
@@ -377,6 +380,14 @@ impl SegmentWriter {
     /// Write a coarse kNN centroid for each indexed vector column (#380).
     pub fn with_knn_segment_summaries(mut self, enabled: bool) -> Self {
         self.knn_segment_summaries = enabled;
+        self
+    }
+
+    /// Override SPFresh LIRE `reassign_radius` for vector builds in this
+    /// writer (#986). Production writers fall back to
+    /// `KOSHA_VECTOR_REASSIGN_RADIUS` (or `ClusterIndexConfig`'s default).
+    pub fn with_vector_reassign_radius(mut self, radius: usize) -> Self {
+        self.vector_reassign_radius = Some(radius.clamp(1, 1024));
         self
     }
 
@@ -773,9 +784,11 @@ impl SegmentWriter {
             return None;
         }
         let len = vectors.len();
-        let index =
-            kosha_vector_spfresh::ClusterIndex::build_owned(vectors, vector_cluster_config(dim))
-                .ok()?;
+        let index = kosha_vector_spfresh::ClusterIndex::build_owned(
+            vectors,
+            vector_cluster_config_with(dim, self.vector_reassign_radius),
+        )
+        .ok()?;
         let base = self.field_lengths.len() as u32;
         let mut order = Vec::with_capacity(len + rest.len());
         let mut seeds = Vec::new();
@@ -1912,6 +1925,7 @@ impl SegmentWriter {
                     write_version,
                     metric,
                     self.vector_rebuild_trigger,
+                    self.vector_reassign_radius,
                     self.profile_vector_compaction,
                     out,
                 )
@@ -1953,6 +1967,7 @@ impl SegmentWriter {
         write_version: u32,
         metric: DistanceMetric,
         trigger: VectorRebuildTrigger,
+        reassign_radius: Option<usize>,
         profile_compaction: bool,
         idx_out: &mut impl Write,
     ) -> Result<(Vec<u8>, VectorIndexBuild), KoshaError> {
@@ -1971,7 +1986,7 @@ impl SegmentWriter {
                 kosha_vector_spfresh::normalize_in_place(v);
             }
         }
-        let mut config = vector_cluster_config(dim);
+        let mut config = vector_cluster_config_with(dim, reassign_radius);
         config.metric = spfresh_metric(metric);
         let seeded = match seeds {
             Some(seeds) if !seeds.is_empty() => {
@@ -4588,6 +4603,7 @@ mod vector_index_v2_tests {
                 4,
                 DistanceMetric::Cosine,
                 VectorRebuildTrigger::default(),
+                None,
                 false,
                 &mut std::io::sink(),
             )
@@ -4600,6 +4616,7 @@ mod vector_index_v2_tests {
                 5,
                 DistanceMetric::Cosine,
                 VectorRebuildTrigger::default(),
+                None,
                 false,
                 &mut idx,
             )
@@ -6506,8 +6523,18 @@ impl DocVectors {
     }
 
     /// Entry indices of `field`'s vectors of `doc_seqs` (ascending), and
-    /// the runs they are read in.
+    /// the runs they are read in (for remote/span-cached reads).
     fn field_vector_runs(&self, field: &str, doc_seqs: &[u32]) -> VectorRuns {
+        self.field_vector_runs_with(field, doc_seqs, Self::COALESCE_GAP, Self::MAX_RUN_BYTES)
+    }
+
+    fn field_vector_runs_with(
+        &self,
+        field: &str,
+        doc_seqs: &[u32],
+        coalesce_gap: u64,
+        max_run_bytes: u64,
+    ) -> VectorRuns {
         let mut plan = VectorRuns::default();
         let Some(field_idx) = self.fields.iter().position(|name| name == field) else {
             return plan;
@@ -6533,8 +6560,8 @@ impl DocVectors {
             let mut run_end = run_start + 1;
             while run_end < plan.wanted.len()
                 && self.offsets[plan.wanted[run_end]]
-                    <= end_of(plan.wanted[run_end - 1]) + Self::COALESCE_GAP
-                && end_of(plan.wanted[run_end]) - first <= Self::MAX_RUN_BYTES
+                    <= end_of(plan.wanted[run_end - 1]) + coalesce_gap
+                && end_of(plan.wanted[run_end]) - first <= max_run_bytes
             {
                 run_end += 1;
             }
@@ -6543,6 +6570,195 @@ impl DocVectors {
             run_start = run_end;
         }
         plan
+    }
+
+    /// Score `field`'s vectors for `doc_seqs` (ascending) against `query`
+    /// directly from a whole local `doc_vectors.bin`, returning `(top_k,
+    /// vectors_scored)` (#986).
+    ///
+    /// Uses a tighter local coalesce gap ([`Self::LOCAL_COALESCE_GAP`]),
+    /// aligned zero-copy reads into `Vec<f32>` via `bytemuck`, a fused
+    /// single-pass unit-query cosine kernel, and `rayon` parallelism across
+    /// runs on Unix (`FileExt::read_exact_at`).
+    pub fn score_field_vectors_topk(
+        &self,
+        field: &str,
+        doc_seqs: &[u32],
+        query: &[f32],
+        k: usize,
+    ) -> Result<(Vec<(u32, f64)>, usize), KoshaError> {
+        self.score_field_vectors_topk_with_metric(field, doc_seqs, query, k, DistanceMetric::Cosine)
+    }
+
+    pub fn score_field_vectors_topk_with_metric(
+        &self,
+        field: &str,
+        doc_seqs: &[u32],
+        query: &[f32],
+        k: usize,
+        metric: DistanceMetric,
+    ) -> Result<(Vec<(u32, f64)>, usize), KoshaError> {
+        let plan = self.field_vector_runs_with(
+            field,
+            doc_seqs,
+            Self::LOCAL_COALESCE_GAP,
+            Self::LOCAL_MAX_RUN_BYTES,
+        );
+        if plan.wanted.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        let unit_q = (metric == DistanceMetric::Cosine)
+            .then(|| unit_query_vector(query))
+            .flatten();
+        let q_dim = query.len();
+        let file = fs::File::open(self.segment_dir.join(DOC_VECTORS_FILE))?;
+
+        let eval = |v: &[f32]| -> f64 {
+            match metric {
+                DistanceMetric::Cosine => match unit_q.as_deref() {
+                    Some(uq) => cosine_against_unit_query(uq, v),
+                    None => 0.0,
+                },
+                DistanceMetric::EuclideanSquared => {
+                    -(kosha_vector_spfresh::l2_squared(query, v) as f64)
+                }
+                DistanceMetric::DotProduct => kosha_vector_spfresh::dot(query, v) as f64,
+            }
+        };
+
+        let score_buf = |run_start: usize,
+                         run_end: usize,
+                         span_start: u64,
+                         buf_f32: &[f32],
+                         scratch: &mut Vec<f32>,
+                         out: &mut Vec<(u32, f64)>|
+         -> usize {
+            let bytes = bytemuck::cast_slice::<f32, u8>(buf_f32);
+            let mut count = 0usize;
+            for &i in &plan.wanted[run_start..run_end] {
+                let dim = self.entries[i].2 as usize;
+                if dim != q_dim {
+                    continue;
+                }
+                count += 1;
+                let doc_seq = self.entries[i].0;
+                let at = (self.offsets[i] - span_start) as usize;
+                let sim = if cfg!(target_endian = "little") && at.is_multiple_of(4) {
+                    let f32_at = at / 4;
+                    eval(&buf_f32[f32_at..f32_at + dim])
+                } else {
+                    scratch.clear();
+                    scratch.extend(
+                        bytes[at..at + dim * 4]
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|b| f32::from_le_bytes(*b)),
+                    );
+                    eval(scratch)
+                };
+                out.push((doc_seq, sim));
+            }
+            count
+        };
+
+        #[cfg(unix)]
+        {
+            use rayon::prelude::*;
+            use std::os::unix::fs::FileExt;
+
+            if plan.runs.len() >= 2 && plan.wanted.len() >= 64 {
+                type RunTopK = (Vec<(u32, f64)>, usize);
+                let per_run: Result<Vec<RunTopK>, KoshaError> = plan
+                    .runs
+                    .par_iter()
+                    .zip(plan.ranges.par_iter())
+                    .map(|(&(run_start, run_end), &(span_start, span_end))| {
+                        let span_len = (span_end - span_start) as usize;
+                        let mut buf_f32 = vec![0.0f32; span_len.div_ceil(4)];
+                        let byte_buf =
+                            &mut bytemuck::cast_slice_mut::<f32, u8>(&mut buf_f32)[..span_len];
+                        file.read_exact_at(byte_buf, span_start)?;
+                        let mut scratch = Vec::new();
+                        let mut local = Vec::with_capacity(run_end - run_start);
+                        let count = score_buf(
+                            run_start,
+                            run_end,
+                            span_start,
+                            &buf_f32,
+                            &mut scratch,
+                            &mut local,
+                        );
+                        Ok((top_k_by_score_then_id(local, k), count))
+                    })
+                    .collect();
+                let per_run = per_run?;
+                let mut total_scored = 0usize;
+                let mut merged = Vec::with_capacity(per_run.len().saturating_mul(k.min(256)));
+                for (hits, count) in per_run {
+                    total_scored += count;
+                    merged.extend(hits);
+                }
+                return Ok((top_k_by_score_then_id(merged, k), total_scored));
+            }
+
+            let mut buf_f32: Vec<f32> = Vec::new();
+            let mut scratch: Vec<f32> = Vec::new();
+            let mut scored: Vec<(u32, f64)> = Vec::with_capacity(plan.wanted.len());
+            let mut total_scored = 0usize;
+            for (&(run_start, run_end), &(span_start, span_end)) in
+                plan.runs.iter().zip(&plan.ranges)
+            {
+                let span_len = (span_end - span_start) as usize;
+                let needed_f32 = span_len.div_ceil(4);
+                if buf_f32.len() < needed_f32 {
+                    buf_f32.resize(needed_f32, 0.0);
+                }
+                let byte_buf = &mut bytemuck::cast_slice_mut::<f32, u8>(&mut buf_f32[..needed_f32])
+                    [..span_len];
+                file.read_exact_at(byte_buf, span_start)?;
+                total_scored += score_buf(
+                    run_start,
+                    run_end,
+                    span_start,
+                    &buf_f32[..needed_f32],
+                    &mut scratch,
+                    &mut scored,
+                );
+            }
+            Ok((top_k_by_score_then_id(scored, k), total_scored))
+        }
+
+        #[cfg(not(unix))]
+        {
+            let mut file = file;
+            let mut buf_f32: Vec<f32> = Vec::new();
+            let mut scratch: Vec<f32> = Vec::new();
+            let mut scored: Vec<(u32, f64)> = Vec::with_capacity(plan.wanted.len());
+            let mut total_scored = 0usize;
+            for (&(run_start, run_end), &(span_start, span_end)) in
+                plan.runs.iter().zip(&plan.ranges)
+            {
+                let span_len = (span_end - span_start) as usize;
+                let needed_f32 = span_len.div_ceil(4);
+                if buf_f32.len() < needed_f32 {
+                    buf_f32.resize(needed_f32, 0.0);
+                }
+                file.seek(SeekFrom::Start(span_start))?;
+                let byte_buf = &mut bytemuck::cast_slice_mut::<f32, u8>(&mut buf_f32[..needed_f32])
+                    [..span_len];
+                file.read_exact(byte_buf)?;
+                total_scored += score_buf(
+                    run_start,
+                    run_end,
+                    span_start,
+                    &buf_f32[..needed_f32],
+                    &mut scratch,
+                    &mut scored,
+                );
+            }
+            Ok((top_k_by_score_then_id(scored, k), total_scored))
+        }
     }
 
     /// Decode every run of `plan`, reading its bytes into the buffer with
@@ -6579,12 +6795,22 @@ impl DocVectors {
     /// over: reading 64 KiB costs about what one more seek does.
     pub const COALESCE_GAP: u64 = 64 * 1024;
 
+    /// Tighter gap cap for whole local-file exact kNN (#986): at 1,536-d
+    /// (6 KiB/vector) and 20% selectivity the average gap is 24 KiB, so a
+    /// 64 KiB gap reads 100% of `doc_vectors.bin`. On local NVMe/page cache,
+    /// skipping gaps over 8 KiB with `pread` avoids reading rejected vectors.
+    pub const LOCAL_COALESCE_GAP: u64 = 8 * 1024;
+
     /// Most bytes one run reads at once. Without a cap a dense candidate
     /// set (every document of a one-matter segment) is a single run the
     /// size of the whole file — a 2 GB buffer for one segment's exact kNN.
     /// 8 MiB is ~2,700 768-dim vectors per read: still a few large
     /// sequential reads, at a bounded heap cost per scoring thread.
     pub const MAX_RUN_BYTES: u64 = 8 * 1024 * 1024;
+
+    /// Per-run ceiling for parallel local-file exact kNN (#986), keeping
+    /// chunks fine-grained enough for rayon work-stealing across cores.
+    pub const LOCAL_MAX_RUN_BYTES: u64 = 512 * 1024;
 
     pub fn len(&self) -> usize {
         self.entries.len()
@@ -6601,13 +6827,56 @@ pub fn segment_uses_doc_vectors(segment_dir: &Path) -> bool {
     SegmentReader::read_footer(segment_dir).is_ok_and(|footer| footer.doc_vectors)
 }
 
+/// Pre-normalize a query vector once for repeated cosine comparisons (#986).
+/// Returns `None` for zero-norm or non-finite queries (which have similarity `0.0`).
+fn unit_query_vector(query: &[f32]) -> Option<Vec<f32>> {
+    let n = kosha_vector_spfresh::dot(query, query).sqrt();
+    if n == 0.0 || !n.is_finite() {
+        return None;
+    }
+    let inv = 1.0 / n;
+    Some(query.iter().map(|&x| x * inv).collect())
+}
+
+/// Fused single-pass 8-lane cosine similarity between a pre-normalized query
+/// vector and a raw document vector (#986).
+fn cosine_against_unit_query(unit_q: &[f32], v: &[f32]) -> f64 {
+    debug_assert_eq!(unit_q.len(), v.len());
+    let mut dot_acc = [0.0f32; 8];
+    let mut norm_acc = [0.0f32; 8];
+    let (cq, rq) = unit_q.as_chunks::<8>();
+    let (cv, rv) = v.as_chunks::<8>();
+    for (xq, xv) in cq.iter().zip(cv.iter()) {
+        for l in 0..8 {
+            dot_acc[l] += xq[l] * xv[l];
+            norm_acc[l] += xv[l] * xv[l];
+        }
+    }
+    let mut d = ((dot_acc[0] + dot_acc[1]) + (dot_acc[2] + dot_acc[3]))
+        + ((dot_acc[4] + dot_acc[5]) + (dot_acc[6] + dot_acc[7]));
+    let mut nv2 = ((norm_acc[0] + norm_acc[1]) + (norm_acc[2] + norm_acc[3]))
+        + ((norm_acc[4] + norm_acc[5]) + (norm_acc[6] + norm_acc[7]));
+    for (&x, &y) in rq.iter().zip(rv.iter()) {
+        d += x * y;
+        nv2 += y * y;
+    }
+    let nv = nv2.sqrt();
+    if nv == 0.0 {
+        return 0.0;
+    }
+    (d / nv).clamp(-1.0, 1.0) as f64
+}
+
 /// The clustering config every vector column's index is built with.
-fn vector_cluster_config(dim: usize) -> kosha_vector_spfresh::ClusterIndexConfig {
+fn vector_cluster_config_with(
+    dim: usize,
+    reassign_radius: Option<usize>,
+) -> kosha_vector_spfresh::ClusterIndexConfig {
     let mut config = kosha_vector_spfresh::ClusterIndexConfig::new(dim);
     if !vector_build_refine() {
         config.build_refine_rounds = 0;
     }
-    if let Some(radius) = vector_reassign_radius() {
+    if let Some(radius) = reassign_radius.or_else(vector_reassign_radius) {
         config.reassign_radius = radius;
     }
     config
@@ -14030,6 +14299,28 @@ impl SegmentReader {
         let metric = self
             .vector_field_metric(field)
             .unwrap_or(DistanceMetric::Cosine);
+        if whole {
+            return match dv
+                .score_field_vectors_topk_with_metric(field, candidates, query, k, metric)
+            {
+                Ok((hits, vectors_scored)) => Some(ExactKnnResult {
+                    hits,
+                    vectors_scored,
+                    postings_hydrated: 0,
+                    source: ExactKnnSource::Sidecar,
+                }),
+                Err(e) => {
+                    eprintln!(
+                        "WARN: exact kNN could not read {DOC_VECTORS_FILE} of {} (whole file): {e} — scoring from vector postings instead",
+                        self.segment_dir.display(),
+                    );
+                    None
+                }
+            };
+        }
+        let unit_q = (metric == DistanceMetric::Cosine)
+            .then(|| unit_query_vector(query))
+            .flatten();
         let mut scored: Vec<(u32, f64)> = Vec::with_capacity(candidates.len());
         // A stray vector of another dimension was never indexed (see
         // `SegmentWriter::unindexed_vectors`), so it is not a candidate on
@@ -14037,9 +14328,10 @@ impl SegmentReader {
         let score = |doc_seq: u32, v: &[f32]| {
             if v.len() == query.len() {
                 let s = match metric {
-                    DistanceMetric::Cosine => {
-                        kosha_vector_spfresh::cosine_similarity(query, v) as f64
-                    }
+                    DistanceMetric::Cosine => match unit_q.as_deref() {
+                        Some(uq) => cosine_against_unit_query(uq, v),
+                        None => 0.0,
+                    },
                     DistanceMetric::EuclideanSquared => {
                         -(kosha_vector_spfresh::l2_squared(query, v) as f64)
                     }
@@ -14048,36 +14340,32 @@ impl SegmentReader {
                 scored.push((doc_seq, s));
             }
         };
-        let visited = if whole {
-            dv.visit_field_vectors(field, candidates, score)
-        } else {
-            let ranges = dv.field_vector_ranges(field, candidates);
-            let mut spans = span_cache::SpanIndex::load(&self.segment_dir, DOC_VECTORS_FILE);
-            let _held = if let Some(fetch) = fetch {
-                let missing: Vec<(u64, u64)> = ranges
-                    .iter()
-                    .copied()
-                    .filter(|&(start, end)| !spans.covers(start, end))
-                    .collect();
-                if !missing.is_empty() {
-                    // Held until the vectors below are read: the reloaded
-                    // index sees what the fetch left only in memory.
-                    let _held = fetch(&self.segment_dir, DOC_VECTORS_FILE, &missing);
-                    spans = span_cache::SpanIndex::load(&self.segment_dir, DOC_VECTORS_FILE);
-                    Some(_held)
-                } else {
-                    None
-                }
+        let ranges = dv.field_vector_ranges(field, candidates);
+        let mut spans = span_cache::SpanIndex::load(&self.segment_dir, DOC_VECTORS_FILE);
+        let _held = if let Some(fetch) = fetch {
+            let missing: Vec<(u64, u64)> = ranges
+                .iter()
+                .copied()
+                .filter(|&(start, end)| !spans.covers(start, end))
+                .collect();
+            if !missing.is_empty() {
+                // Held until the vectors below are read: the reloaded
+                // index sees what the fetch left only in memory.
+                let _held = fetch(&self.segment_dir, DOC_VECTORS_FILE, &missing);
+                spans = span_cache::SpanIndex::load(&self.segment_dir, DOC_VECTORS_FILE);
+                Some(_held)
             } else {
                 None
-            };
-            dv.visit_field_vectors_cached(&spans, field, candidates, score)
+            }
+        } else {
+            None
         };
+        let visited = dv.visit_field_vectors_cached(&spans, field, candidates, score);
         match visited {
             Ok(_) => {
                 let vectors_scored = scored.len();
                 Some(ExactKnnResult {
-                    hits: top_k_by_score(scored, k),
+                    hits: top_k_by_score_then_id(scored, k),
                     vectors_scored,
                     postings_hydrated: 0,
                     source: ExactKnnSource::Sidecar,
@@ -14085,9 +14373,8 @@ impl SegmentReader {
             }
             Err(e) => {
                 eprintln!(
-                    "WARN: exact kNN could not read {DOC_VECTORS_FILE} of {} ({}): {e} — scoring from vector postings instead",
+                    "WARN: exact kNN could not read {DOC_VECTORS_FILE} of {} (cached ranges): {e} — scoring from vector postings instead",
                     self.segment_dir.display(),
-                    if whole { "whole file" } else { "cached ranges" },
                 );
                 None
             }
@@ -19077,6 +19364,90 @@ mod doc_vectors_tests {
             .expect("segment has vectors")
             .unwrap();
         assert!(hits.iter().any(|&(seq, _)| seq == 2), "{hits:?}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn score_field_vectors_topk_matches_brute_force_across_parallel_runs() {
+        let dir = scratch("score-topk");
+        // 300 docs × 512-d (2 KiB/vec = 600 KiB total); taking every 5th doc
+        // creates 8 KiB gaps and multiple local runs exercising the parallel path.
+        let dim = 512usize;
+        let docs_count = 300usize;
+        let mut raw_vecs = Vec::with_capacity(docs_count);
+        let mut docs = Vec::with_capacity(docs_count);
+        for i in 0..docs_count {
+            let v: Vec<f32> = (0..dim)
+                .map(|j| (((i * 31 + j * 17 + (i % 7) * 13) % 1009) as f32 - 504.0) / 504.0)
+                .collect();
+            raw_vecs.push(v.clone());
+            docs.push((format!("d{i}"), vec![vector_field("emb", &v)]));
+        }
+        let doc_refs: Vec<(&str, Vec<Field>)> = docs
+            .iter()
+            .map(|(id, f)| (id.as_str(), f.clone()))
+            .collect();
+        write(&dir, VectorStoreMode::Sidecar, doc_refs);
+
+        let dv = DocVectors::open(dir.join(DOC_VECTORS_FILE)).unwrap();
+        let query: Vec<f32> = (0..dim).map(|j| ((j % 19) as f32 - 9.0) / 9.0).collect();
+        let candidates: Vec<u32> = (0..docs_count as u32).filter(|i| i % 5 == 0).collect();
+        assert!(candidates.len() >= 60);
+
+        let (got, scored) = dv
+            .score_field_vectors_topk("emb", &candidates, &query, 10)
+            .unwrap();
+        assert_eq!(scored, candidates.len());
+        assert_eq!(got.len(), 10);
+
+        let expected: Vec<(u32, f64)> = candidates
+            .iter()
+            .map(|&i| {
+                (
+                    i,
+                    kosha_vector_spfresh::cosine_similarity(&query, &raw_vecs[i as usize]) as f64,
+                )
+            })
+            .collect();
+        let expected = top_k_by_score_then_id(expected, 10);
+        for ((g_id, g_s), (e_id, e_s)) in got.iter().zip(&expected) {
+            assert_eq!(g_id, e_id);
+            assert!((g_s - e_s).abs() < 1e-5, "got {g_s} vs expected {e_s}");
+        }
+
+        // Dense subset (all 300 docs -> >512 KiB -> >=2 runs -> rayon par_iter path).
+        let all_candidates: Vec<u32> = (0..docs_count as u32).collect();
+        let (got_all, scored_all) = dv
+            .score_field_vectors_topk("emb", &all_candidates, &query, 10)
+            .unwrap();
+        assert_eq!(scored_all, docs_count);
+        let expected_all = top_k_by_score_then_id(
+            all_candidates
+                .iter()
+                .map(|&i| {
+                    (
+                        i,
+                        kosha_vector_spfresh::cosine_similarity(&query, &raw_vecs[i as usize])
+                            as f64,
+                    )
+                })
+                .collect(),
+            10,
+        );
+        for ((g_id, g_s), (e_id, e_s)) in got_all.iter().zip(&expected_all) {
+            assert_eq!(g_id, e_id);
+            assert!((g_s - e_s).abs() < 1e-5, "got {g_s} vs expected {e_s}");
+        }
+
+        // Zero-norm query yields 0.0 similarity without NaN.
+        let zero = vec![0.0f32; dim];
+        let (got_zero, scored_zero) = dv
+            .score_field_vectors_topk("emb", &candidates, &zero, 5)
+            .unwrap();
+        assert_eq!(scored_zero, candidates.len());
+        assert_eq!(got_zero.len(), 5);
+        assert!(got_zero.iter().all(|(_, s)| *s == 0.0));
+
         fs::remove_dir_all(dir).unwrap();
     }
 

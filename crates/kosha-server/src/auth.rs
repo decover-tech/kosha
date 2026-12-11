@@ -146,10 +146,39 @@ pub fn parse_env_key_specs(
                         })?;
                     principal.expires_at = Some(secs);
                 }
+                "filter_b64" => {
+                    use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+                    use base64::Engine as _;
+                    let raw_bytes = URL_SAFE_NO_PAD
+                        .decode(value.trim_end_matches('='))
+                        .or_else(|_| STANDARD.decode(value))
+                        .map_err(|_| format!("{}: 'filter_b64' must be valid base64 JSON", at()))?;
+                    let json_val: serde_json::Value = serde_json::from_slice(&raw_bytes)
+                        .map_err(|e| format!("{}: invalid 'filter_b64' JSON: {e}", at()))?;
+                    let clause: kosha_core::FilterClause = serde_json::from_value(json_val.clone())
+                        .map_err(|e| format!("{}: invalid 'filter_b64' FilterClause: {e}", at()))?;
+                    principal.mandatory_filter = Some(Arc::new(clause));
+                    principal.mandatory_filter_json = Some(Arc::new(json_val));
+                }
+                "excluded_fields" => {
+                    let mut fields: Vec<String> = items()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    if fields.is_empty() {
+                        return Err(format!(
+                            "{}: 'excluded_fields' must list at least one field joined by '+'",
+                            at()
+                        ));
+                    }
+                    fields.sort_unstable();
+                    fields.dedup();
+                    principal.excluded_fields = Some(Arc::from(fields));
+                }
                 _ => {
                     return Err(format!(
-                        "{}: unknown attribute '{name}' (expected scopes, namespaces or \
-                         expires_at)",
+                        "{}: unknown attribute '{name}' (expected scopes, namespaces, \
+                         expires_at, filter_b64 or excluded_fields)",
                         at()
                     ))
                 }
@@ -163,8 +192,8 @@ pub fn parse_env_key_specs(
     Ok(map)
 }
 
-/// Who a request authenticated as, and what its key may do (#346).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Who a request authenticated as, and what its key may do (#346, #991).
+#[derive(Debug, Clone)]
 pub struct Principal {
     pub tenant: String,
     pub scopes: Scopes,
@@ -177,7 +206,27 @@ pub struct Principal {
     /// The key's registry id (its hash), for the audit log; `None` for env
     /// keys and `KOSHA_AUTH=disabled`.
     pub key_id: Option<String>,
+    /// Optional mandatory DLS filter enforced on every search/read/delete (#991).
+    pub mandatory_filter: Option<Arc<kosha_core::FilterClause>>,
+    /// Canonical JSON representation of `mandatory_filter` for `authority()` (#991).
+    pub mandatory_filter_json: Option<Arc<serde_json::Value>>,
+    /// Optional FLS fields barred from responses, highlights, sort, and aggs (#991).
+    pub excluded_fields: Option<Arc<[String]>>,
 }
+
+impl PartialEq for Principal {
+    fn eq(&self, other: &Self) -> bool {
+        self.tenant == other.tenant
+            && self.scopes == other.scopes
+            && self.namespaces == other.namespaces
+            && self.expires_at == other.expires_at
+            && self.key_id == other.key_id
+            && self.mandatory_filter_json == other.mandatory_filter_json
+            && self.excluded_fields == other.excluded_fields
+    }
+}
+
+impl Eq for Principal {}
 
 impl Principal {
     /// Everything within `tenant`: what every key could do before #346,
@@ -189,12 +238,25 @@ impl Principal {
             namespaces: None,
             expires_at: None,
             key_id: None,
+            mandatory_filter: None,
+            mandatory_filter_json: None,
+            excluded_fields: None,
         }
     }
 
-    /// True when no scope or namespace check can ever reject this key.
+    /// True when no scope, namespace, or DLS/FLS check can ever reject this key.
     pub fn unrestricted(&self) -> bool {
-        self.scopes == Scopes::ALL && self.namespaces.is_none()
+        self.scopes == Scopes::ALL && self.namespaces.is_none() && !self.has_dls_or_fls()
+    }
+
+    /// Whether this principal carries document-level or field-level security
+    /// restrictions (#991).
+    pub fn has_dls_or_fls(&self) -> bool {
+        self.mandatory_filter.is_some()
+            || self
+                .excluded_fields
+                .as_deref()
+                .is_some_and(|fields| !fields.is_empty())
     }
 
     /// What this key may grant through the self-service key routes.
@@ -204,6 +266,8 @@ impl Principal {
             scopes: self.scopes,
             namespaces: self.namespaces.as_deref().map(<[String]>::to_vec),
             expires_at: self.expires_at,
+            mandatory_filter: self.mandatory_filter_json.as_deref().cloned(),
+            excluded_fields: self.excluded_fields.as_deref().map(<[String]>::to_vec),
         }
     }
 
@@ -238,6 +302,22 @@ struct DbKey {
 
 impl DbKey {
     fn new(record: ApiKeyRecord) -> (String, Self) {
+        // Fail closed on an unparseable stored DLS filter: mark the key with
+        // an impossible filter rather than silently dropping DLS.
+        let (mandatory_filter, mandatory_filter_json) = match record.mandatory_filter {
+            Some(val) => {
+                let clause = serde_json::from_value::<kosha_core::FilterClause>(val.clone())
+                    .unwrap_or_else(|_| kosha_core::FilterClause::Ids {
+                        ids: kosha_core::IdsFilter { values: Vec::new() },
+                    });
+                (Some(Arc::new(clause)), Some(Arc::new(val)))
+            }
+            None => (None, None),
+        };
+        let excluded_fields = record
+            .excluded_fields
+            .filter(|f| !f.is_empty())
+            .map(Arc::from);
         (
             record.key_hash.clone(),
             Self {
@@ -247,6 +327,9 @@ impl DbKey {
                     namespaces: record.namespaces.map(Arc::from),
                     expires_at: record.expires_at,
                     key_id: Some(record.key_hash),
+                    mandatory_filter,
+                    mandatory_filter_json,
+                    excluded_fields,
                 },
                 expires_at: record.expires_at,
                 last_used: AtomicI64::new(0),
@@ -302,6 +385,8 @@ pub struct KeyStore {
     /// The automatic plaintext scrub's progress on this pod.
     #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
     scrub: Mutex<ScrubState>,
+    /// Optional data-plane JWT verifier (`KOSHA_JWT_HS256_SECRET` / `KOSHA_JWT_PUBLIC_KEY`, #991).
+    jwt: Option<crate::jwt_auth::JwtVerifier>,
     /// Orders registry changes against refreshes; see [`Self::registry_guard`].
     registry: Mutex<()>,
     #[cfg(feature = "postgres")]
@@ -333,12 +418,22 @@ impl KeyStore {
             max_snapshot_age: None,
             stale_warned_at: AtomicI64::new(0),
             scrub: Mutex::new(ScrubState::default()),
+            jwt: None,
             registry: Mutex::new(()),
             #[cfg(feature = "postgres")]
             database_url: None,
             #[cfg(feature = "postgres")]
             pg: Mutex::new(None),
         }
+    }
+
+    /// Attach a data-plane JWT verifier (`KOSHA_JWT_*`, #991).
+    pub(crate) fn set_jwt_verifier(&mut self, verifier: Option<crate::jwt_auth::JwtVerifier>) {
+        self.jwt = verifier;
+    }
+
+    pub(crate) fn has_jwt_verifier(&self) -> bool {
+        self.jwt.is_some()
     }
 
     /// Who a key authenticates as.
@@ -358,17 +453,26 @@ impl KeyStore {
             }
             return Ok(principal.clone());
         }
-        let db = self.db.read().unwrap();
-        let found = db.get(&hash_api_key(key)).ok_or(Rejected::Unknown)?;
-        if found.expires_at.is_some_and(|at| now >= at) {
-            return Err(Rejected::Expired);
+        {
+            let db = self.db.read().unwrap();
+            if let Some(found) = db.get(&hash_api_key(key)) {
+                if found.expires_at.is_some_and(|at| now >= at) {
+                    return Err(Rejected::Expired);
+                }
+                // An operator admin credential is never a tenant key.
+                if is_operator_tenant_id(&found.principal.tenant) {
+                    return Err(Rejected::Unknown);
+                }
+                found.last_used.fetch_max(now, Ordering::Relaxed);
+                return Ok(found.principal.clone());
+            }
         }
-        // An operator admin credential is never a tenant key.
-        if is_operator_tenant_id(&found.principal.tenant) {
-            return Err(Rejected::Unknown);
+        if let Some(ref jwt) = self.jwt {
+            if key.bytes().filter(|&b| b == b'.').count() == 2 {
+                return jwt.verify_at(key, now);
+            }
         }
-        found.last_used.fetch_max(now, Ordering::Relaxed);
-        Ok(found.principal.clone())
+        Err(Rejected::Unknown)
     }
 
     /// The operator a named admin credential (#346) belongs to.
@@ -923,6 +1027,17 @@ pub fn init_global() {
     }
     #[allow(unused_mut)]
     let mut store = KeyStore::with_env_keys(env);
+    let jwt_verifier = match crate::jwt_auth::JwtVerifier::from_env() {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("FATAL: invalid JWT configuration: {e}. Refusing to start.");
+            std::process::exit(1);
+        }
+    };
+    if jwt_verifier.is_some() {
+        println!("api keys: data-plane JWT authentication enabled (KOSHA_JWT_*)");
+    }
+    store.set_jwt_verifier(jwt_verifier);
 
     let database_url = std::env::var("DATABASE_URL").ok().filter(|u| !u.is_empty());
     #[cfg(feature = "postgres")]
@@ -992,7 +1107,7 @@ pub fn init_global() {
     // A switched-off bootstrap key is not a configured credential.
     let service_keys = (bootstrap_enabled && env_nonempty("KOSHA_ADMIN_API_KEY"))
         || env_nonempty("KOSHA_INTERNAL_API_KEY");
-    if store.len() == 0 && !service_keys {
+    if store.len() == 0 && !service_keys && !store.has_jwt_verifier() {
         eprintln!(
             "FATAL: no API keys configured (postgres kosha.api_keys empty or unreachable; \
              KOSHA_API_KEY, KOSHA_API_KEYS, KOSHA_ADMIN_API_KEY and KOSHA_INTERNAL_API_KEY \
@@ -1442,6 +1557,8 @@ mod tests {
             description: String::new(),
             scopes: Scopes::ALL,
             namespaces: None,
+            mandatory_filter: None,
+            excluded_fields: None,
             expires_at: None,
             last_used_at: None,
             created_at: 0,

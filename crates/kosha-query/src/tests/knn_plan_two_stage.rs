@@ -691,7 +691,7 @@ fn searches_are_identical_with_the_i8_stage_on_and_off() {
                 })
                 .collect();
             for (q, vector) in queries(&corpus, &mut rng, 14).into_iter().enumerate() {
-                for (num_candidates, k) in [(1usize, 1usize), (3, 10), (20, 10), (100_000, 25)] {
+                for (num_candidates, k) in [(1usize, 1usize), (3, 10), (20, 10), (10_000, 25)] {
                     for shape in 0..7 {
                         let mut query = mk_query("", k);
                         let mut knn = kosha_core::KnnQuery {

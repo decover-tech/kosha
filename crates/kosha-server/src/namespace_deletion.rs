@@ -789,7 +789,7 @@ impl AppState {
                 {
                     errors.push(format!("deleting the tenant's synonym sets failed: {e}"));
                 } else {
-                    if self.control_plane_kind == "in-memory" {
+                    if self.control_plane_kind != "postgres" {
                         crate::synonyms::remove_local_tenant(&self.data_dir, tenant);
                     }
                     self.synonym_cache.invalidate_tenant(tenant);
@@ -1629,6 +1629,8 @@ mod tests {
             description: String::new(),
             scopes: kosha_control::Scopes::ALL,
             namespaces: None,
+            mandatory_filter: None,
+            excluded_fields: None,
             expires_at: None,
             last_used_at: None,
             created_at: 0,

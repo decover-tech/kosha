@@ -16,6 +16,8 @@ use kosha_core::{ControlStore, KoshaError, Manifest, NamespaceId};
 
 mod deletion;
 mod export;
+mod file_store;
+pub use file_store::FileControlStore;
 
 mod namespace_rename;
 pub use namespace_rename::{rekey_manifest_references, NamespaceRename, RenameOutcome};

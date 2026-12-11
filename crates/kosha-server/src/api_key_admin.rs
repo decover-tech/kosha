@@ -132,13 +132,61 @@ fn parse_create(req: &serde_json::Value, now: i64) -> Result<NewApiKey, Rejectio
         .and_then(|v| v.as_str())
         .unwrap_or("");
     let (scopes, namespaces) = parse_grant(req)?;
+    let (mandatory_filter, excluded_fields) = parse_dls_fls(req)?;
     Ok(NewApiKey {
         tenant_id: tenant_id.to_string(),
         description: description.to_string(),
         scopes: scopes.unwrap_or(Scopes::ALL),
         namespaces,
         expires_at: parse_expiry(req, now)?,
+        mandatory_filter,
+        excluded_fields,
     })
+}
+
+/// Parse optional `mandatory_filter` (validated `FilterClause`) and
+/// `excluded_fields` (array of non-empty field names) from a key creation body (#991).
+pub(crate) fn parse_dls_fls(
+    req: &serde_json::Value,
+) -> Result<(Option<serde_json::Value>, Option<Vec<String>>), Rejection> {
+    let mandatory_filter = match req.get("mandatory_filter") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(val) => {
+            serde_json::from_value::<kosha_core::FilterClause>(val.clone())
+                .map_err(|e| bad_request(format!("invalid 'mandatory_filter': {e}")))?;
+            Some(val.clone())
+        }
+    };
+    let excluded_fields = match req.get("excluded_fields") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::Array(items)) => {
+            let mut fields: Vec<String> = items
+                .iter()
+                .map(|v| {
+                    v.as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| {
+                    bad_request("'excluded_fields' must be an array of non-empty strings")
+                })?;
+            fields.sort_unstable();
+            fields.dedup();
+            if fields.is_empty() {
+                None
+            } else {
+                Some(fields)
+            }
+        }
+        Some(_) => {
+            return Err(bad_request(
+                "'excluded_fields' must be an array of non-empty strings",
+            ))
+        }
+    };
+    Ok((mandatory_filter, excluded_fields))
 }
 
 /// A create request's `scopes` and `namespaces`, validated; `None` for
@@ -255,6 +303,8 @@ pub(crate) fn record_json(record: &ApiKeyRecord, now: i64) -> serde_json::Value 
         "expired": record.expires_at.is_some_and(|at| now >= at),
         "last_used_at": record.last_used_at,
         "created_at": record.created_at,
+        "mandatory_filter": record.mandatory_filter,
+        "excluded_fields": record.excluded_fields,
     })
 }
 
@@ -389,6 +439,8 @@ mod tests {
                 description: String::new(),
                 scopes: Scopes::ALL,
                 namespaces: None,
+                mandatory_filter: None,
+                excluded_fields: None,
                 expires_at: None,
             }))
         );
@@ -413,6 +465,8 @@ mod tests {
                 description: "ci".into(),
                 scopes: Scopes::of(&[Scope::Read, Scope::Write]),
                 namespaces: Some(vec!["docs".into(), "wiki".into()]),
+                mandatory_filter: None,
+                excluded_fields: None,
                 expires_at: Some(NOW + 3600),
             }))
         );
@@ -551,6 +605,8 @@ mod tests {
             description: "ci".into(),
             scopes: Scopes::of(&[Scope::Read]),
             namespaces: Some(vec!["docs".into()]),
+            mandatory_filter: None,
+            excluded_fields: None,
             expires_at: Some(NOW - 1),
             last_used_at: Some(NOW - 50),
             created_at: NOW - 100,

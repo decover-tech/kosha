@@ -22,7 +22,8 @@
 //! only when its tenant already has as large a share as anyone.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Condvar, Mutex};
+use std::sync::Mutex;
+use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
 use crate::metrics::QueueShed;
@@ -103,8 +104,16 @@ impl Scheduler {
 
     /// Hand free permits to waiters, round robin across tenants. Returns
     /// whether any permit was granted.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn dispatch(&mut self) -> bool {
-        let mut any = false;
+        let mut granted = Vec::new();
+        self.dispatch_into(&mut granted);
+        !granted.is_empty()
+    }
+
+    /// Hand free permits to waiters, round robin across tenants, pushing each
+    /// newly granted ticket onto `out` for targeted wakeup (#988).
+    fn dispatch_into(&mut self, out: &mut Vec<u64>) {
         while self.permits > 0 {
             let Some(tenant) = self.ring.front().cloned() else {
                 break;
@@ -124,7 +133,7 @@ impl Scheduler {
             queue.deficit -= 1;
             self.permits -= 1;
             self.granted.insert(ticket);
-            any = true;
+            out.push(ticket);
             if queue.tickets.is_empty() {
                 self.queues.remove(&tenant);
                 self.ring.pop_front();
@@ -132,14 +141,20 @@ impl Scheduler {
                 self.ring.rotate_left(1);
             }
         }
-        any
     }
 
     /// Make room in a full queue for an arrival from `tenant`: shed the
     /// newest waiter of the tenant with the most waiters, if that tenant
     /// would still have at least as many waiting as `tenant` afterwards.
     /// Returns whether a place was freed.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn evict_for(&mut self, tenant: &str) -> bool {
+        self.evict_for_ticket(tenant).is_some()
+    }
+
+    /// Like [`Self::evict_for`], returning the evicted ticket for targeted
+    /// wakeup (#988).
+    fn evict_for_ticket(&mut self, tenant: &str) -> Option<u64> {
         let mine = self.tenant_waiters(tenant);
         // Ties go to the tenant earliest in the ring, so the choice does
         // not depend on hash order.
@@ -150,23 +165,17 @@ impl Scheduler {
                 longest = Some((name, len));
             }
         }
-        let Some((name, len)) = longest else {
-            return false;
-        };
+        let (name, len) = longest?;
         // `len - 1 >= mine + 1`: otherwise the two would only swap places.
         if name == tenant || len < mine + 2 {
-            return false;
+            return None;
         }
         let name = name.clone();
-        let Some(queue) = self.queues.get_mut(&name) else {
-            return false;
-        };
-        let Some(ticket) = queue.tickets.pop_back() else {
-            return false;
-        };
+        let queue = self.queues.get_mut(&name)?;
+        let ticket = queue.tickets.pop_back()?;
         self.waiters -= 1;
         self.evicted.insert(ticket);
-        true
+        Some(ticket)
     }
 
     /// Whether `ticket` was shed by [`Self::evict_for`].
@@ -203,19 +212,34 @@ impl Scheduler {
     }
 
     /// Return a permit and hand it on. Returns whether it was granted.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn release(&mut self) -> bool {
         self.permits += 1;
         self.dispatch()
     }
+
+    /// Return a permit and hand it on, pushing any newly granted tickets onto
+    /// `out` for targeted wakeup (#988).
+    fn release_into(&mut self, out: &mut Vec<u64>) {
+        self.permits += 1;
+        self.dispatch_into(out);
+    }
+}
+
+struct FairState {
+    scheduler: Scheduler,
+    /// Per-ticket waiter threads for O(1) targeted wakeups (`Thread::unpark`),
+    /// avoiding `Condvar::notify_all` thundering-herd wakeups under high
+    /// concurrency (#988).
+    wakers: HashMap<u64, Thread>,
 }
 
 /// A counting semaphore whose waiters are served fairly across tenants.
 /// See the module doc.
 pub(crate) struct FairSemaphore {
-    state: Mutex<Scheduler>,
+    state: Mutex<FairState>,
     /// Permits in all (free + held), for the shed log line.
     permits: usize,
-    cv: Condvar,
     /// Max requests waiting in all. `0` = unbounded.
     max_waiters: usize,
     /// Max requests one tenant may have waiting. `0` = only `max_waiters`.
@@ -232,9 +256,11 @@ impl FairSemaphore {
         wait_timeout: Option<Duration>,
     ) -> Self {
         Self {
-            state: Mutex::new(Scheduler::new(permits)),
+            state: Mutex::new(FairState {
+                scheduler: Scheduler::new(permits),
+                wakers: HashMap::new(),
+            }),
             permits,
-            cv: Condvar::new(),
             max_waiters,
             max_waiters_per_tenant,
             wait_timeout,
@@ -249,55 +275,85 @@ impl FairSemaphore {
         tenant: &str,
         weight: u32,
     ) -> Result<FairPermit<'_>, QueueShed> {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.try_take() {
-            return Ok(FairPermit { sem: self });
-        }
-        // Fast-fail on a saturated queue: waiting only to time out later
-        // would burn the client's deadline for nothing.
-        if self.max_waiters_per_tenant > 0
-            && st.tenant_waiters(tenant) >= self.max_waiters_per_tenant
-        {
-            return Err(QueueShed::TenantFull);
-        }
-        if self.max_waiters > 0 && st.waiters >= self.max_waiters {
-            // Full: take a place from the tenant holding the most of the
-            // queue, unless this tenant already holds as much.
-            if !st.evict_for(tenant) {
-                return Err(QueueShed::Full);
-            }
-            self.cv.notify_all();
-        }
-        let ticket = st.enqueue(tenant, weight);
-        if st.dispatch() {
-            self.cv.notify_all();
-        }
-        let deadline = self.wait_timeout.map(|t| Instant::now() + t);
-        loop {
-            if st.claim(ticket) {
+        let (ticket, to_wake) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.scheduler.try_take() {
                 return Ok(FairPermit { sem: self });
             }
-            if st.take_evicted(ticket) {
-                return Err(QueueShed::Full);
+            // Fast-fail on a saturated queue: waiting only to time out later
+            // would burn the client's deadline for nothing.
+            if self.max_waiters_per_tenant > 0
+                && st.scheduler.tenant_waiters(tenant) >= self.max_waiters_per_tenant
+            {
+                return Err(QueueShed::TenantFull);
             }
-            match deadline {
-                None => st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner()),
-                Some(d) => {
-                    let now = Instant::now();
-                    if now >= d {
-                        return if st.cancel(tenant, ticket) {
-                            Ok(FairPermit { sem: self })
-                        } else {
-                            Err(QueueShed::Timeout)
-                        };
-                    }
-                    st = self
-                        .cv
-                        .wait_timeout(st, d - now)
-                        .unwrap_or_else(|e| e.into_inner())
-                        .0;
+            let mut to_wake: Vec<Thread> = Vec::new();
+            if self.max_waiters > 0 && st.scheduler.waiters >= self.max_waiters {
+                // Full: take a place from the tenant holding the most of the
+                // queue, unless this tenant already holds as much.
+                let Some(evicted) = st.scheduler.evict_for_ticket(tenant) else {
+                    return Err(QueueShed::Full);
+                };
+                if let Some(t) = st.wakers.remove(&evicted) {
+                    to_wake.push(t);
                 }
             }
+            let ticket = st.scheduler.enqueue(tenant, weight);
+            let mut granted = Vec::new();
+            st.scheduler.dispatch_into(&mut granted);
+            for t_id in granted {
+                if t_id != ticket {
+                    if let Some(t) = st.wakers.remove(&t_id) {
+                        to_wake.push(t);
+                    }
+                }
+            }
+            if st.scheduler.claim(ticket) {
+                drop(st);
+                for t in to_wake {
+                    t.unpark();
+                }
+                return Ok(FairPermit { sem: self });
+            }
+            st.wakers.insert(ticket, thread::current());
+            (ticket, to_wake)
+        };
+        for t in to_wake {
+            t.unpark();
+        }
+
+        let deadline = self.wait_timeout.map(|t| Instant::now() + t);
+        loop {
+            match deadline {
+                None => thread::park(),
+                Some(d) => {
+                    let now = Instant::now();
+                    if now < d {
+                        thread::park_timeout(d - now);
+                    }
+                }
+            }
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.scheduler.claim(ticket) {
+                st.wakers.remove(&ticket);
+                return Ok(FairPermit { sem: self });
+            }
+            if st.scheduler.take_evicted(ticket) {
+                st.wakers.remove(&ticket);
+                return Err(QueueShed::Full);
+            }
+            if let Some(d) = deadline {
+                if Instant::now() >= d {
+                    st.wakers.remove(&ticket);
+                    return if st.scheduler.cancel(tenant, ticket) {
+                        Ok(FairPermit { sem: self })
+                    } else {
+                        Err(QueueShed::Timeout)
+                    };
+                }
+            }
+            // Ensure our waker stays registered across any spurious wakeups.
+            st.wakers.entry(ticket).or_insert_with(thread::current);
         }
     }
 
@@ -313,9 +369,9 @@ impl FairSemaphore {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         ShedSnapshot {
             permits: self.permits,
-            in_use: self.permits.saturating_sub(st.permits),
-            waiters: st.waiters,
-            tenant_waiters: st.tenant_waiters(tenant),
+            in_use: self.permits.saturating_sub(st.scheduler.permits),
+            waiters: st.scheduler.waiters,
+            tenant_waiters: st.scheduler.tenant_waiters(tenant),
         }
     }
 
@@ -326,7 +382,11 @@ impl FairSemaphore {
 
     /// Requests waiting for a permit right now (`kosha_search_queue_depth`).
     pub(crate) fn waiters(&self) -> usize {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).waiters
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .scheduler
+            .waiters
     }
 }
 
@@ -346,9 +406,17 @@ pub(crate) struct FairPermit<'a> {
 
 impl Drop for FairPermit<'_> {
     fn drop(&mut self) {
-        let mut st = self.sem.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.release() {
-            self.sem.cv.notify_all();
+        let to_wake: Vec<Thread> = {
+            let mut st = self.sem.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut granted = Vec::new();
+            st.scheduler.release_into(&mut granted);
+            granted
+                .into_iter()
+                .filter_map(|ticket| st.wakers.remove(&ticket))
+                .collect()
+        };
+        for t in to_wake {
+            t.unpark();
         }
     }
 }
@@ -650,5 +718,29 @@ mod tests {
         assert_eq!(sem.wait_timeout(), Some(Duration::from_millis(1)));
         drop(held);
         assert_eq!(sem.shed_snapshot("b").in_use, 0);
+    }
+
+    #[test]
+    fn targeted_wakeups_complete_under_32_thread_contention_without_leaking_wakers() {
+        let sem = Arc::new(FairSemaphore::new(4, 128, 0, Some(Duration::from_secs(5))));
+        let handles: Vec<_> = (0..32)
+            .map(|i| {
+                let s = Arc::clone(&sem);
+                std::thread::spawn(move || {
+                    let tenant = format!("t{}", i % 4);
+                    for _ in 0..20 {
+                        let _permit = s.try_acquire(&tenant, 1).expect("acquired within timeout");
+                        std::thread::yield_now();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(sem.waiters(), 0);
+        let st = sem.state.lock().unwrap();
+        assert!(st.wakers.is_empty(), "all wakers cleaned up");
+        assert_eq!(st.scheduler.permits, 4);
     }
 }

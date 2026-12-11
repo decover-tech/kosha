@@ -318,6 +318,8 @@ const MIGRATIONS: &[Migration] = &[
         "020_ip_allowlists_org_scope.sql",
         "migration 020_ip_allowlists_org_scope failed"
     ),
+    // Per-key document- and field-level security policies (#991).
+    migration!("021_api_key_dls_fls.sql", "migration 021 failed"),
 ];
 
 /// The migrator's own bookkeeping: one row per embedded migration file

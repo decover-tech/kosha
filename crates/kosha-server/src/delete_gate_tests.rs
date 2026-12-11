@@ -731,6 +731,8 @@ fn schema_and_internal_shard_writes_are_refused_mid_delete() {
         skip_backpressure: false,
         replay_safe: false,
         condition: None,
+        if_exists: false,
+        remove_fields: Vec::new(),
     };
     let r = shard_forward::handle_internal_shard_write(
         &HashMap::new(),

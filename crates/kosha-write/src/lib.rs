@@ -1183,6 +1183,110 @@ pub struct Indexer {
     /// How long versioned delete tombstones are retained before compaction
     /// prunes them (`KOSHA_VERSIONED_TOMBSTONE_GRACE`, #948).
     versioned_tombstone_grace: Duration,
+    /// Optional server-level segment format defaults (#985): sized posting
+    /// shards, i8 vector quantization, and zstd doc_store compression.
+    /// `None` in library unit tests (`Indexer::new`) so unit tests keep exact
+    /// legacy segment defaults unless opted in.
+    segment_format_defaults: Option<SegmentFormatDefaults>,
+}
+
+/// Server-level defaults for newly written segments (#985).
+///
+/// Avoids 256-file posting shard sprawl (`sized` layout -> 1–4 shards for
+/// small/medium segments), eliminates 2× uncompressed float32 vector
+/// duplication (`i8` quantized `vector.idx` rescored against the single
+/// full-precision `doc_vectors.bin`), and compresses `doc_store.bin` with
+/// zstd — while honoring any explicit `KOSHA_POSTING_SHARD_LAYOUT`,
+/// `KOSHA_VECTOR_QUANTIZATION`, or `KOSHA_DOC_STORE_COMPRESSION` override.
+#[derive(Debug, Clone)]
+pub struct SegmentFormatDefaults {
+    pub sized_posting_shards: bool,
+    pub vector_quantization: kosha_segment::VectorQuantizationConfig,
+    pub doc_store_zstd: Option<kosha_segment::DocStoreZstdConfig>,
+    pub vector_reassign_radius: Option<usize>,
+}
+
+impl SegmentFormatDefaults {
+    /// Build production server defaults from the current environment, falling
+    /// back to `sized` posting shards, `i8` vector postings (or `f32` when
+    /// `KOSHA_VECTOR_STORE=inline`), and `zstd` doc-store compression whenever
+    /// the corresponding env var is unset.
+    pub fn server_defaults_from_env() -> Self {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
+        let sized_posting_shards = !matches!(
+            get("KOSHA_POSTING_SHARD_LAYOUT")
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("fixed")
+        );
+
+        let inline_vectors = matches!(
+            get("KOSHA_VECTOR_STORE")
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("inline")
+        );
+        let raw_q = get("KOSHA_VECTOR_QUANTIZATION");
+        let raw_q_fields = get("KOSHA_VECTOR_QUANTIZATION_FIELDS");
+        let default_q = match raw_q.as_deref().map(str::trim) {
+            None | Some("") => {
+                if inline_vectors {
+                    Some("f32")
+                } else {
+                    Some("i8")
+                }
+            }
+            other => other,
+        };
+        let vector_quantization =
+            kosha_segment::VectorQuantizationConfig::parse(default_q, raw_q_fields.as_deref());
+
+        let doc_store_zstd = match get("KOSHA_DOC_STORE_COMPRESSION")
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("none") | Some("off") | Some("raw") | Some("auto") => None,
+            _ => Some(kosha_segment::DocStoreZstdConfig::from_env()),
+        };
+
+        let vector_reassign_radius = match get("KOSHA_VECTOR_REASSIGN_RADIUS")
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            Some(raw) => raw.parse::<usize>().ok().filter(|r| (1..=1024).contains(r)),
+            None => Some(32),
+        };
+
+        Self {
+            sized_posting_shards,
+            vector_quantization,
+            doc_store_zstd,
+            vector_reassign_radius,
+        }
+    }
+
+    fn apply_to(&self, writer: SegmentWriter) -> SegmentWriter {
+        let mut writer = writer
+            .with_sized_posting_shards(self.sized_posting_shards)
+            .with_vector_quantization(self.vector_quantization.clone());
+        if let Some(radius) = self.vector_reassign_radius {
+            writer = writer.with_vector_reassign_radius(radius);
+        }
+        match self.doc_store_zstd {
+            Some(cfg) => writer.with_doc_store_zstd(Some(cfg)),
+            None => writer,
+        }
+    }
 }
 
 impl Indexer {
@@ -1280,6 +1384,7 @@ impl Indexer {
             deletes_loads: std::sync::atomic::AtomicU64::new(0),
             default_total_fields_limit: default_total_fields_limit_from_env(),
             versioned_tombstone_grace: versioned_tombstone_grace_from_env(),
+            segment_format_defaults: None,
         };
 
         // Recover un-flushed documents from WAL on startup: each namespace's
@@ -1395,6 +1500,21 @@ impl Indexer {
     pub fn with_versioned_tombstone_grace(mut self, grace: Duration) -> Self {
         self.versioned_tombstone_grace = grace;
         self
+    }
+
+    /// Apply server-level segment format defaults (`sized` posting shards,
+    /// `i8` vector postings, `zstd` doc store) to every segment written by
+    /// this indexer (#985).
+    pub fn with_segment_format_defaults(mut self, defaults: SegmentFormatDefaults) -> Self {
+        self.segment_format_defaults = Some(defaults);
+        self
+    }
+
+    fn apply_segment_format(&self, writer: SegmentWriter) -> SegmentWriter {
+        match &self.segment_format_defaults {
+            Some(defaults) => defaults.apply_to(writer),
+            None => writer,
+        }
     }
 
     /// Configured versioned delete tombstone retention grace period (#948).
@@ -1787,6 +1907,7 @@ impl Indexer {
             &self.data_dir,
             self.wal_enabled,
             self.wal.stripe_for(namespace),
+            self.segment_format_defaults.as_ref(),
         )?;
         // First compute every match; read failure must not leave a partial
         // deletion in memory that the caller was told failed.
@@ -3473,6 +3594,191 @@ impl Indexer {
         self.upsert_documents(namespace, documents, true)
     }
 
+    /// Atomic partial replacement with `if_exists` and field removal (#983).
+    ///
+    /// Evaluated entirely under the namespace writer + compaction + mutation
+    /// locks so concurrent deletes can never be resurrected by a racing patch.
+    /// When `if_exists` is `true`, documents that do not exist (neither in the
+    /// write buffer, nor in any live un-tombstoned segment, nor applied earlier
+    /// in the same batch) are skipped and reported with status `"skipped"`;
+    /// when every item is skipped, no WAL entry, segment, or manifest version
+    /// is written.
+    pub fn replace_documents_with_options(
+        &self,
+        namespace: NamespaceId,
+        items: Vec<(Document, Vec<String>)>,
+        if_exists: bool,
+    ) -> Result<(usize, Vec<kosha_core::WriteItemResult>), KoshaError> {
+        if items.is_empty() {
+            return Ok((0, Vec::new()));
+        }
+
+        let handle = self.ns_handle(&namespace);
+        let (_writes, _compact, _mutation, snapshot) = loop {
+            self.ensure_id_index(&namespace, &handle)?;
+            let writes = Self::lock_writes(&handle);
+            Self::refuse_sharded_root(&handle, &namespace)?;
+            if self.needs_recovery_hydration(&namespace) {
+                self.flush_namespace(&namespace)?;
+            }
+            let compact = handle.compact.lock().unwrap();
+            let mutation = handle.mutation.lock().unwrap();
+            let state = handle.state.lock().unwrap();
+            if state.id_index.is_some() {
+                let snapshot = state.clone();
+                drop(state);
+                break (writes, compact, mutation, snapshot);
+            }
+        };
+
+        let mut locations: Vec<(SegmentId, u32)> = Vec::new();
+        let mut collected_locs: HashSet<DocumentId> = HashSet::new();
+        let mut in_batch: HashMap<DocumentId, Vec<kosha_core::Field>> = HashMap::new();
+        let mut applied_order: Vec<DocumentId> = Vec::new();
+        let mut results: Vec<kosha_core::WriteItemResult> = Vec::with_capacity(items.len());
+
+        for (doc, remove_fields) in items {
+            let doc_id = doc.id.clone();
+            let base_fields = if let Some(prev) = in_batch.get(&doc_id) {
+                Some(prev.clone())
+            } else {
+                let latest_loc = if collected_locs.insert(doc_id.clone()) {
+                    let from = locations.len();
+                    locations.extend(
+                        Self::live_upsert_locations(&snapshot, &doc_id)
+                            .map(|(seg, seq)| (seg.clone(), seq)),
+                    );
+                    locations[from..].last().cloned()
+                } else {
+                    None
+                };
+                let buffered = snapshot
+                    .buffer
+                    .as_ref()
+                    .and_then(|b| b.documents.iter().rev().find(|d| d.id == doc_id));
+                if let Some(buffered) = buffered {
+                    Some(buffered.fields.clone())
+                } else if let Some((seg, seq)) = latest_loc {
+                    let path = snapshot
+                        .manifest
+                        .segment_dir(&self.data_dir, &namespace, &seg);
+                    let reader = kosha_segment::SegmentReader::open_with_options(path, false)?;
+                    Some(
+                        reader
+                            .doc_record_full(seq)?
+                            .ok_or_else(|| {
+                                KoshaError::NotFound("replacement document missing".into())
+                            })?
+                            .fields,
+                    )
+                } else {
+                    None
+                }
+            };
+
+            let merged_fields = match base_fields {
+                Some(base) => merge_fields_with_removals(base, doc.fields, &remove_fields),
+                None if if_exists => {
+                    results.push(kosha_core::WriteItemResult {
+                        id: doc_id.0,
+                        status: kosha_core::WriteDecision::Skipped.as_str().into(),
+                    });
+                    continue;
+                }
+                None => merge_fields_with_removals(Vec::new(), doc.fields, &remove_fields),
+            };
+
+            if !in_batch.contains_key(&doc_id) {
+                applied_order.push(doc_id.clone());
+            }
+            in_batch.insert(doc_id.clone(), merged_fields);
+            results.push(kosha_core::WriteItemResult {
+                id: doc_id.0,
+                status: kosha_core::WriteDecision::Applied.as_str().into(),
+            });
+        }
+
+        let replacements: Vec<Document> = applied_order
+            .into_iter()
+            .filter_map(|id| in_batch.remove(&id).map(|fields| Document { id, fields }))
+            .collect();
+
+        if replacements.is_empty() {
+            return Ok((0, results));
+        }
+
+        self.check_vector_dims(&namespace, &handle, &replacements)?;
+        self.check_total_fields_limit(&namespace, &handle, &replacements)?;
+
+        let count = replacements.len();
+        let sequence = if self.wal_enabled {
+            self.wal.append(&namespace, &replacements)?
+        } else {
+            snapshot.wal_sequence
+        };
+        let seg_id = SegmentId(format!(
+            "{}-upsert-{}",
+            namespace.0.replace('/', "_"),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let time_field = snapshot.manifest.effective_time_field().to_string();
+        let mut writer = self.apply_segment_format(
+            SegmentWriter::new(
+                seg_id.clone(),
+                self.data_dir.join(&namespace.0).join(&seg_id.0),
+            )
+            .with_analysis(&snapshot.manifest.analysis_config())
+            .with_time_field(&time_field),
+        );
+        for doc in &replacements {
+            writer.add_document(doc.id.clone(), doc.fields.clone());
+        }
+        let params = snapshot
+            .buffer
+            .as_ref()
+            .map(|b| b.bm25_params.clone())
+            .unwrap_or_else(|| self.bm25_params.clone());
+        let footer = writer.finalize(params)?;
+        let origin = self.wal.origin_for(&namespace).to_owned();
+        let mut state = handle.state.lock().unwrap();
+        let ids: HashSet<_> = replacements.iter().map(|doc| &doc.id).collect();
+        if let Some(buffer) = state.buffer.as_mut() {
+            buffer.retain(|doc, _| !ids.contains(&doc.id));
+        }
+        for id in &ids {
+            state.manifest.versioned_tombstones.remove(&id.0);
+            state.recovered_versioned_tombstones.remove(*id);
+        }
+        state.tail_epoch += 1;
+        for (segment, seq) in locations {
+            state.tombstones.entry(segment).or_default().insert(seq);
+        }
+        Self::remember_flushed_ids_in(&mut state, &seg_id, &replacements);
+        state.unpublished_flushes.push(UnpublishedFlush {
+            segment: seg_id.clone(),
+            origin: origin.clone(),
+            seqs: vec![
+                if self.wal_enabled {
+                    sequence
+                } else {
+                    NOT_IN_WAL
+                };
+                replacements.len()
+            ],
+        });
+        let entry = ManifestEntry::from_footer(&footer, &time_field);
+        state.manifest.segments.push(entry);
+        state.manifest.remember_segment_footer(footer);
+        state.manifest.version += 1;
+        state.manifest.tombstones = state.tombstones.clone();
+        state.wal_sequence = state.wal_sequence.max(sequence);
+        if state.buffer.as_ref().is_none_or(|b| b.documents.is_empty()) {
+            state.manifest.record_wal_checkpoint(origin, sequence);
+        }
+        state.known = true;
+        Ok((count, results))
+    }
+
     /// Estimate the complete documents a partial replacement would write.
     /// This is a read-only preflight so a namespace-level quota can check
     /// all shards before the first shard is written.
@@ -3481,21 +3787,44 @@ impl Indexer {
         namespace: &NamespaceId,
         documents: Vec<Document>,
     ) -> Result<u64, KoshaError> {
+        let items = documents.into_iter().map(|d| (d, Vec::new())).collect();
+        self.merged_replacement_bytes_with_options(namespace, items, false)
+    }
+
+    /// Variant of [`Self::merged_replacement_bytes`] honoring `remove_fields`
+    /// and `if_exists` (#983).
+    pub fn merged_replacement_bytes_with_options(
+        &self,
+        namespace: &NamespaceId,
+        items: Vec<(Document, Vec<String>)>,
+        if_exists: bool,
+    ) -> Result<u64, KoshaError> {
         let handle = self.ns_handle(namespace);
-        // Usually catches the index up before `compact` is taken; the call
-        // under it is then a no-op.
         self.ensure_id_index(namespace, &handle)?;
         let _compact = handle.compact.lock().unwrap();
         let _mutation = handle.mutation.lock().unwrap();
         self.ensure_id_index(namespace, &handle)?;
         let snapshot = handle.state.lock().unwrap().clone();
-        dedupe_documents_last_wins(documents)
+        items
             .into_iter()
-            .try_fold(0u64, |bytes, mut doc| {
+            .try_fold(0u64, |bytes, (mut doc, remove_fields)| {
                 let latest = Self::live_upsert_locations(&snapshot, &doc.id)
                     .next_back()
                     .filter(|_| !snapshot.recovered_deletes.contains_key(&doc.id));
-                self.merge_replacement(namespace, &snapshot, &mut doc, latest)?;
+                let has_buffered = snapshot
+                    .buffer
+                    .as_ref()
+                    .is_some_and(|b| b.documents.iter().any(|d| d.id == doc.id));
+                if if_exists && !has_buffered && latest.is_none() {
+                    return Ok(bytes);
+                }
+                self.merge_replacement_with_removals(
+                    namespace,
+                    &snapshot,
+                    &mut doc,
+                    latest,
+                    &remove_fields,
+                )?;
                 Ok(bytes.saturating_add(approx_document_bytes(&doc)))
             })
     }
@@ -3524,6 +3853,17 @@ impl Indexer {
         doc: &mut Document,
         latest: Option<(&SegmentId, u32)>,
     ) -> Result<(), KoshaError> {
+        self.merge_replacement_with_removals(namespace, snapshot, doc, latest, &[])
+    }
+
+    fn merge_replacement_with_removals(
+        &self,
+        namespace: &NamespaceId,
+        snapshot: &NamespaceState,
+        doc: &mut Document,
+        latest: Option<(&SegmentId, u32)>,
+        remove_fields: &[String],
+    ) -> Result<(), KoshaError> {
         let buffered = snapshot
             .buffer
             .as_ref()
@@ -3540,9 +3880,17 @@ impl Indexer {
                 .ok_or_else(|| KoshaError::NotFound("replacement document missing".into()))?
                 .fields
         } else {
+            if !remove_fields.is_empty() {
+                doc.fields = merge_fields_with_removals(
+                    Vec::new(),
+                    std::mem::take(&mut doc.fields),
+                    remove_fields,
+                );
+            }
             return Ok(());
         };
-        doc.fields = merge_fields(fields, std::mem::take(&mut doc.fields));
+        doc.fields =
+            merge_fields_with_removals(fields, std::mem::take(&mut doc.fields), remove_fields);
         Ok(())
     }
 
@@ -3627,12 +3975,14 @@ impl Indexer {
             uuid::Uuid::new_v4().simple()
         ));
         let time_field = snapshot.manifest.effective_time_field().to_string();
-        let mut writer = SegmentWriter::new(
-            seg_id.clone(),
-            self.data_dir.join(&namespace.0).join(&seg_id.0),
-        )
-        .with_analysis(&snapshot.manifest.analysis_config())
-        .with_time_field(&time_field);
+        let mut writer = self.apply_segment_format(
+            SegmentWriter::new(
+                seg_id.clone(),
+                self.data_dir.join(&namespace.0).join(&seg_id.0),
+            )
+            .with_analysis(&snapshot.manifest.analysis_config())
+            .with_time_field(&time_field),
+        );
         for doc in &replacements {
             writer.add_document(doc.id.clone(), doc.fields.clone());
         }
@@ -4208,6 +4558,7 @@ impl Indexer {
                 &ns_dir,
                 handle,
                 self.segment_builds.as_ref(),
+                self.segment_format_defaults.as_ref(),
                 docs,
                 seg_id,
                 bm25_params,
@@ -4223,11 +4574,13 @@ impl Indexer {
                         let analysis = &analysis;
                         let time_field = &time_field;
                         let builds = self.segment_builds.as_ref();
+                        let seg_fmt = self.segment_format_defaults.as_ref();
                         scope.spawn(move || {
                             Self::write_flush_chunk(
                                 ns_dir,
                                 handle,
                                 builds,
+                                seg_fmt,
                                 docs,
                                 seg_id,
                                 bm25_params,
@@ -4382,6 +4735,7 @@ impl Indexer {
         ns_dir: &Path,
         handle: &NamespaceHandle,
         builds: Option<&WriterSlots>,
+        segment_format: Option<&SegmentFormatDefaults>,
         docs: Arc<Vec<Document>>,
         seg_id: SegmentId,
         bm25_params: Bm25Params,
@@ -4391,9 +4745,13 @@ impl Indexer {
         let _permit = handle.writer_slots.acquire();
         let _build = builds.map(WriterSlots::acquire);
         let seg_dir = ns_dir.join(seg_id.0.as_str());
-        let mut writer = SegmentWriter::new(seg_id.clone(), seg_dir)
+        let writer = SegmentWriter::new(seg_id.clone(), seg_dir)
             .with_analysis(analysis)
             .with_time_field(time_field);
+        let mut writer = match segment_format {
+            Some(fmt) => fmt.apply_to(writer),
+            None => writer,
+        };
         for doc in docs.iter() {
             writer.add_document(doc.id.clone(), doc.fields.clone());
         }
@@ -4569,6 +4927,7 @@ impl Indexer {
         data_dir: &Path,
         wal_enabled: bool,
         wal: &crate::wal::WalWriter,
+        segment_format: Option<&SegmentFormatDefaults>,
     ) -> Result<(), KoshaError> {
         if state.buffer.as_ref().is_none_or(|b| b.documents.is_empty()) {
             return Ok(());
@@ -4616,9 +4975,13 @@ impl Indexer {
         } else {
             (docs, seqs)
         };
-        let mut writer = SegmentWriter::new(seg_id.clone(), seg_dir)
+        let writer = SegmentWriter::new(seg_id.clone(), seg_dir)
             .with_analysis(&state.manifest.analysis_config())
             .with_time_field(&time_field);
+        let mut writer = match segment_format {
+            Some(fmt) => fmt.apply_to(writer),
+            None => writer,
+        };
         for doc in &docs {
             writer.add_document(doc.id.clone(), doc.fields.clone());
         }
@@ -5071,12 +5434,14 @@ impl Indexer {
                 }
             }
         }
-        let mut writer = kosha_segment::SegmentWriter::new(seg_id.clone(), seg_dir)
-            .with_analysis(&analysis)
-            .with_time_field(&time_field)
-            .inherit_doc_store_compression(any_input_compressed)
-            .inherit_inverted_prefix_index(any_input_blocked)
-            .with_vector_radius_reference(true);
+        let mut writer = self.apply_segment_format(
+            kosha_segment::SegmentWriter::new(seg_id.clone(), seg_dir)
+                .with_analysis(&analysis)
+                .with_time_field(&time_field)
+                .inherit_doc_store_compression(any_input_compressed)
+                .inherit_inverted_prefix_index(any_input_blocked)
+                .with_vector_radius_reference(true),
+        );
         for (field, metric) in &input_vector_metrics {
             writer = writer.with_distance_metric(field.clone(), *metric);
         }
@@ -6144,6 +6509,7 @@ impl Indexer {
                 &self.data_dir,
                 self.wal_enabled,
                 self.wal.stripe_for(ns),
+                self.segment_format_defaults.as_ref(),
             )?;
             if state.known {
                 let mut m = state.manifest.clone();
@@ -7767,6 +8133,17 @@ fn merge_fields(
         }
     }
     base
+}
+
+fn merge_fields_with_removals(
+    mut base: Vec<kosha_core::Field>,
+    patch: Vec<kosha_core::Field>,
+    remove_fields: &[String],
+) -> Vec<kosha_core::Field> {
+    if !remove_fields.is_empty() {
+        base.retain(|candidate| !remove_fields.iter().any(|r| r == &candidate.name));
+    }
+    merge_fields(base, patch)
 }
 
 /// One flush chunk's segment id, documents and `finalize` outcome.
@@ -14781,6 +15158,212 @@ mod tests {
             idx.versioned_tombstones_for(&ns, std::slice::from_ref(&id))
                 .is_empty(),
             "stale pre-upsert versioned tombstone must not resurface after unconditional delete"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_documents_if_exists_skips_missing_and_removes_fields() {
+        let dir = std::env::temp_dir().join(format!(
+            "kosha-replace-if-exists-983-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let idx = Indexer::new(dir.clone());
+        let ns = NamespaceId("replace-983".into());
+
+        // 1. Seed one flushed doc and one buffered doc.
+        idx.index_documents(
+            ns.clone(),
+            vec![Document {
+                id: DocumentId("d1".into()),
+                fields: vec![
+                    Field::keyword("tag", "alpha"),
+                    Field::keyword("keep", "yes"),
+                    Field::text("body", "flushed document"),
+                ],
+            }],
+        )
+        .unwrap();
+        idx.flush_namespace(&ns).unwrap();
+        idx.index_documents(
+            ns.clone(),
+            vec![Document {
+                id: DocumentId("d2".into()),
+                fields: vec![
+                    Field::keyword("tag", "beta"),
+                    Field::text("body", "buffered document"),
+                ],
+            }],
+        )
+        .unwrap();
+        let ver_before_skip = idx.manifest_version(&ns).unwrap();
+
+        // 2. Patch ONLY missing doc with if_exists=true: must not write or bump version.
+        let (written, results) = idx
+            .replace_documents_with_options(
+                ns.clone(),
+                vec![(
+                    Document {
+                        id: DocumentId("ghost".into()),
+                        fields: vec![Field::keyword("tag", "phantom")],
+                    },
+                    Vec::new(),
+                )],
+                true,
+            )
+            .unwrap();
+        assert_eq!(written, 0);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, "ghost");
+        assert_eq!(results[0].status, "skipped");
+        assert_eq!(idx.manifest_version(&ns).unwrap(), ver_before_skip);
+        assert!(idx
+            .existing_ids(&ns, &[DocumentId("ghost".into())])
+            .unwrap()
+            .is_empty());
+
+        // 3. Mixed batch: update flushed d1 (removing `tag`), update buffered d2, skip `ghost`.
+        let (written, results) = idx
+            .replace_documents_with_options(
+                ns.clone(),
+                vec![
+                    (
+                        Document {
+                            id: DocumentId("d1".into()),
+                            fields: vec![Field::keyword("status", "reviewed")],
+                        },
+                        vec!["tag".into()],
+                    ),
+                    (
+                        Document {
+                            id: DocumentId("ghost".into()),
+                            fields: vec![Field::keyword("status", "nope")],
+                        },
+                        Vec::new(),
+                    ),
+                    (
+                        Document {
+                            id: DocumentId("d2".into()),
+                            fields: vec![],
+                        },
+                        vec!["tag".into()],
+                    ),
+                ],
+                true,
+            )
+            .unwrap();
+        assert_eq!(written, 2);
+        assert_eq!(
+            results
+                .iter()
+                .map(|r| (r.id.as_str(), r.status.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("d1", "applied"), ("ghost", "skipped"), ("d2", "applied")]
+        );
+        assert!(idx
+            .existing_ids(&ns, &[DocumentId("ghost".into())])
+            .unwrap()
+            .is_empty());
+
+        let fields = idx
+            .latest_fields_for(
+                &ns,
+                &[DocumentId("d1".into()), DocumentId("d2".into())],
+                None,
+            )
+            .unwrap();
+        let d1_names: Vec<&str> = fields[&DocumentId("d1".into())]
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect();
+        assert!(
+            !d1_names.contains(&"tag"),
+            "tag should be removed: {d1_names:?}"
+        );
+        assert!(d1_names.contains(&"keep"));
+        assert!(d1_names.contains(&"status"));
+        let d2_names: Vec<&str> = fields[&DocumentId("d2".into())]
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect();
+        assert!(
+            !d2_names.contains(&"tag"),
+            "tag should be removed on d2: {d2_names:?}"
+        );
+        assert!(d2_names.contains(&"body"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn segment_format_defaults_shrink_vectors_doc_store_and_posting_shards() {
+        let dir = std::env::temp_dir().join(format!(
+            "kosha-seg-format-985-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let defaults = SegmentFormatDefaults::from_lookup(|_| None);
+        assert!(defaults.sized_posting_shards);
+        assert_eq!(
+            defaults.vector_quantization.default,
+            kosha_core::VectorQuantization::I8
+        );
+        assert!(defaults.doc_store_zstd.is_some());
+
+        let idx = Indexer::new(dir.clone()).with_segment_format_defaults(defaults);
+        let ns = NamespaceId("fmt-985".into());
+        let dim = 64;
+        let docs: Vec<Document> = (0..120)
+            .map(|i| {
+                let mut v = vec![0.0f32; dim];
+                v[i % dim] = 1.0;
+                v[(i + 7) % dim] = 0.5;
+                let vec_str = serde_json::to_string(&v).unwrap();
+                Document {
+                    id: DocumentId(format!("d{i}")),
+                    fields: vec![
+                        Field::text(
+                            "content",
+                            format!("indemnification legal clause {i} fiduciary duty contract"),
+                        ),
+                        Field {
+                            name: "vector".into(),
+                            field_type: kosha_core::FieldType::Vector,
+                            value: vec_str,
+                        },
+                    ],
+                }
+            })
+            .collect();
+        idx.index_documents(ns.clone(), docs).unwrap();
+        idx.flush_namespace(&ns).unwrap();
+
+        let manifest = idx.manifest_shared(&ns).unwrap();
+        assert_eq!(manifest.segments.len(), 1);
+        let seg_dir = manifest.segment_dir(&dir, &ns, &manifest.segments[0].segment_id);
+        let reader = kosha_segment::SegmentReader::open(seg_dir.clone()).unwrap();
+        let footer = reader.footer();
+        assert!(
+            footer.doc_store_compression.is_some(),
+            "doc_store.bin should be zstd compressed"
+        );
+        assert!(
+            footer.posting_blob_shards.is_some_and(|s| s <= 4),
+            "sized posting shards should avoid 256-file sprawl, got {:?}",
+            footer.posting_blob_shards
+        );
+        assert_eq!(
+            footer.vector_fields.as_ref().unwrap()[0].quantization,
+            kosha_core::VectorQuantization::I8
+        );
+
+        let posting_files = std::fs::read_dir(&seg_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with("postings-"))
+            .count();
+        assert!(
+            posting_files <= 4,
+            "expected <= 4 posting shard files, found {posting_files}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

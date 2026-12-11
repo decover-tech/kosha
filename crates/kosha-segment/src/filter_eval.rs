@@ -187,13 +187,34 @@ pub fn evaluate_filter_columns(
             // term is tested once (list terms on their elements) and its
             // documents taken from the term's bitmap. A numeric field is a
             // client error, as `kosha_core::check_filter` reports it.
+            // Case-sensitive non-empty prefixes narrow directly via the sorted
+            // dictionary ordinal range (and separately scan JSON list entries),
+            // matching `mark_globbed` (#987).
             let mut set = DocSet::empty(doc_count);
             match string_column(source, &prefix.field)? {
                 Some(column) => {
                     if let FilterColumn::String(c) = &*column {
-                        for ord in 0..c.term_count() as u32 {
-                            if kosha_core::docset::prefix_matches(prefix, c.term(ord)) {
-                                c.for_each_doc(ord, |doc| set.insert(doc));
+                        if !prefix.case_insensitive && !prefix.value.is_empty() {
+                            let literal = prefix.value.as_str();
+                            for ord in c.ordinal_range(Some((literal, true)), None) {
+                                let term = c.term(ord);
+                                if !term.starts_with(literal) {
+                                    break;
+                                }
+                                if kosha_core::docset::prefix_matches(prefix, term) {
+                                    c.for_each_doc(ord, |doc| set.insert(doc));
+                                }
+                            }
+                            for &ord in &c.list_index().lists {
+                                if kosha_core::docset::prefix_matches(prefix, c.term(ord)) {
+                                    c.for_each_doc(ord, |doc| set.insert(doc));
+                                }
+                            }
+                        } else {
+                            for ord in 0..c.term_count() as u32 {
+                                if kosha_core::docset::prefix_matches(prefix, c.term(ord)) {
+                                    c.for_each_doc(ord, |doc| set.insert(doc));
+                                }
                             }
                         }
                     }

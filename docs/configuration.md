@@ -71,7 +71,8 @@ Key ids are never logged.
 | `KOSHA_S3_SSE_KMS_KEY_ID` | KMS key (key id, key ARN or `alias/...`) for objects with no per-tenant key. Requires `aws:kms`. Unset with `aws:kms` means the AWS-managed `aws/s3` key | unset | key id |
 | `KOSHA_S3_SSE_BUCKET_KEY` | `true` or `false`: S3 Bucket Keys, which cut KMS request cost. Requires `aws:kms`. Unset sends no header, so the bucket's setting applies | unset | flag |
 | `KOSHA_S3_TENANT_KMS_KEYS` | Per-tenant KMS keys (BYOK) as `tenant=key-id,tenant2=key-id2`. Requires `aws:kms`. A tenant not listed uses `KOSHA_S3_SSE_KMS_KEY_ID` | unset | map |
-| `KOSHA_S3_TENANT_KMS_KEYS_FILE` | The same map as a JSON file, `{"tenant": "key-id"}` (for example a mounted Secret). Set at most one of this and `KOSHA_S3_TENANT_KMS_KEYS` | unset | path |
+| `KOSHA_S3_TENANT_KMS_KEYS_FILE` | The same map as a JSON file, `{"tenant": "key-id"}` (for example a mounted Secret). Hot-reloads automatically when the file's mtime or size changes without a pod restart, keeping the last valid map on parse errors (#990). Set at most one of this and `KOSHA_S3_TENANT_KMS_KEYS` | unset | path |
+| `KOSHA_LOCAL_ENCRYPTION_KEY` | 32-byte AES-256-GCM key (64 hex characters or standard base64) used to encrypt local WAL batches (`KWE1`) and WAL metadata (`KWM1`) at rest (#990). Malformed values fail startup closed | unset (plaintext local WAL) | key |
 
 **Which key an object uses.** Every object under a namespace is
 `{namespace}/{segment}/{file}`, and a tenant-scoped namespace is `{tenant}/{name}` (branches
@@ -191,8 +192,8 @@ Peers share cold segments through hydration leases when the binary has **s3** an
 
 | Variable | Purpose | Default | Units |
 | --- | --- | --- | --- |
-| `KOSHA_MAX_CONCURRENT_SEARCHES` | Searches that run at once | `8` | searches |
-| `KOSHA_SEARCH_QUEUE_DEPTH` | Searches that may wait for a slot; beyond it requests are shed. A full queue is shared fairly: an arrival from a tenant holding less of it takes the place of the newest waiter of the tenant holding the most, which is shed instead | 4 × `KOSHA_MAX_CONCURRENT_SEARCHES` (`32`) | searches |
+| `KOSHA_MAX_CONCURRENT_SEARCHES` | Searches that run at once | `32` | searches |
+| `KOSHA_SEARCH_QUEUE_DEPTH` | Searches that may wait for a slot; beyond it requests are shed. A full queue is shared fairly: an arrival from a tenant holding less of it takes the place of the newest waiter of the tenant holding the most, which is shed instead | 4 × `KOSHA_MAX_CONCURRENT_SEARCHES` (`128`) | searches |
 | `KOSHA_SEARCH_QUEUE_TIMEOUT_MS` | How long a queued search waits for a slot; `0` waits without a deadline | `10000` | milliseconds |
 | `KOSHA_SEARCH_QUEUE_DEPTH_PER_TENANT` | Searches one tenant may have waiting for a slot; beyond it that tenant's searches are shed while other tenants still queue. Waiters are served round robin across tenants (#341, `fair_admission.rs`). `0`: only `KOSHA_SEARCH_QUEUE_DEPTH` applies | `0` | searches |
 | `KOSHA_SEARCH_THREADS_PER_QUERY` | Research knob (#698): run each search's per-segment work (hydration and scoring) on a private pool of this many threads instead of the shared rayon pool, to measure fan-out overhead against throughput. Pair it with a larger `KOSHA_MAX_CONCURRENT_SEARCHES`, since each running search then uses at most this many cores. `0`: the shared pool (one search may use every core) | `0` | threads |
@@ -243,6 +244,8 @@ with `reason` `tenant_queue_full`, whether or not a limits file is set.
 | `KOSHA_TENANT_LIMITS_FILE` | JSON file of plans and per-tenant overrides (format below). A file that cannot be read or parsed at startup stops the pod | unset (no limits) | path |
 | `KOSHA_TENANT_DEFAULT_PLAN` | Plan for tenants without one of their own; overrides the file's `default_plan`. Requires `KOSHA_TENANT_LIMITS_FILE` | file's `default_plan` | plan name |
 | `KOSHA_TENANT_LIMITS_RELOAD_SECS` | How often the file is re-read. A reload that fails keeps the previous limits. `0` never reloads | `30` | seconds |
+| `KOSHA_DEFAULT_TENANT_CONCURRENT_QUERIES` | Built-in per-tenant concurrent search cap layered underneath billing plans and `KOSHA_TENANT_LIMITS_FILE` (#989). `0` disables | `32` | searches |
+| `KOSHA_DEFAULT_TENANT_QPS` | Built-in per-tenant query-rate cap layered underneath billing plans and `KOSHA_TENANT_LIMITS_FILE` (#989). `0` disables | `2000` | queries/sec |
 
 The file:
 
@@ -298,6 +301,10 @@ Read once in `crates/kosha-query/src/lib.rs`.
 | `KOSHA_RANGE_PRUNE_SKIPS_BM25_STATS` | Skip hydrating and opening range-pruned segments solely for namespace-wide BM25 `df` statistics (#702); set to `0`/`off` to force cross-history `df` | `on` | flag |
 | `KOSHA_EXACT_TOTAL_HITS` | Default for `exact_total_hits` when a request omits it | off | flag |
 | `KOSHA_TOTAL_HITS_CAP` | Default `total_hits` cap (`relation: gte` above it). `0` is treated as `1` | `10000` | hits |
+| `KOSHA_MAX_RESULTS` | Hard cap on `max_results` and `from + max_results` (HTTP 400 above it, #989). `0` disables | `10000` | hits |
+| `KOSHA_MAX_KNN_K` | Hard cap on `knn.k` (HTTP 400 above it, #989). `0` disables | `10000` | hits |
+| `KOSHA_MAX_KNN_NUM_CANDIDATES` | Hard cap on `knn.num_candidates` (HTTP 400 above it, #989). `0` disables | `10000` | postings |
+| `KOSHA_MAX_AGG_BUCKETS` | Hard cap on `terms.size` and `composite.size` (HTTP 400 above it, #989). `0` disables | `10000` | buckets |
 | `KOSHA_REGEX_MAX_LEN` | Maximum byte length accepted for a `regex` filter pattern (#813); patterns longer than this return HTTP 400 | `1024` | bytes |
 | `KOSHA_TWO_TIER_QUERY` | Set to `exact` to try head-only certification on eligible v8 BM25 queries (#387); when off or uncertified, read full postings | off | enum |
 
@@ -322,6 +329,7 @@ Read once in `crates/kosha-query/src/lib.rs`.
 | `KOSHA_SHARD_GROW` | Enable online shard-count growth (`N -> N'` where `N' > N`, shrinking stays refused) via `POST /v1/namespaces/{ns}/shards` (sharding v2 P4-1). Off by default. | `off` | `off` \| `on` |
 | `KOSHA_KNN_EXACT_THRESHOLD` | A filtered kNN with at most this many filter-passing documents namespace-wide scores every passing document's vector exactly instead of probing (#252). `0` disables exact filtered kNN | `50000` | documents |
 | `KOSHA_KNN_EXACT_FRACTION` | A segment where at most this fraction of documents pass the filter is searched exactly too (#252) | `0.01` | fraction |
+| `KOSHA_KNN_EXACT_MAX_BYTES` | Maximum exact-vector bytes (`passing * dim * 4`) a filtered kNN query brute-force scans before switching to SPFresh ANN probing (#986). `0` disables the byte cap | `16777216` (16 MiB) | bytes |
 | `KOSHA_KNN_EXACT_COST_MODEL` | Experimental (#465): pick exact or probed per segment by estimated bytes read instead of `KOSHA_KNN_EXACT_THRESHOLD` / `KOSHA_KNN_EXACT_FRACTION` (a threshold of `0` still disables exact) | off | `1` / `true` / `on` |
 | `KOSHA_KNN_COST_POSTING_OVERHEAD_BYTES` | Cost model's fixed cost of one posting fetch, in bytes of sequential read | `4096` | bytes |
 | `KOSHA_KNN_GLOBAL_RESCORE` | Experimental (#381). `1`, `true` or `on`: an unfiltered kNN collects every segment's candidates with their error bounds, computes the `k`-th lower bound across the namespace, and rescores only the quantized candidates whose upper bound reaches it, reading f32 vectors from `doc_vectors.bin` locally or by ranged read. Candidates with no readable exact vector keep their estimate and their segment is counted in `knn_degraded_segments` (the default path fails such a segment instead). Filtered, `limit_per` and late-interaction kNN keep the default path. A failed ranged read of `doc_vectors.bin` is never retried as the whole file. (Every kNN hydrates the `doc_vectors.bin` header of each segment whose queried column is quantized, with the scoring files, by range.) | off | flag |
@@ -784,9 +792,14 @@ far, and its invoices. `GET /v1/admin/billing/accounts` and
 | `KOSHA_TLS_CERT_PATH` | PEM certificate chain. With `KOSHA_TLS_KEY_PATH`, the listener serves HTTPS only. Setting just one of the two is a startup error | unset (HTTP) | path |
 | `KOSHA_TLS_KEY_PATH` | PEM private key (PKCS#8, PKCS#1 or SEC1) for `KOSHA_TLS_CERT_PATH` | unset | path |
 | `KOSHA_TLS_CLIENT_CA_PATH` | PEM CA bundle for client certificates (mTLS, #343). A presented certificate must chain to it or the handshake fails, and `/internal/*` answers 403 on a connection that presented none. Other routes still accept clients without a certificate. Needs `KOSHA_TLS_CERT_PATH`/`KOSHA_TLS_KEY_PATH`, or the server refuses to start | unset (no client certificates) | path |
+| `KOSHA_ENV` | Deployment environment profile (#991). Setting `production` (or `prod`) enforces fail-closed startup checks: `KOSHA_AUTH=disabled` and `KOSHA_LEGACY_ROUTES=on` are refused, `KOSHA_INTERNAL_TLS=required` is mandatory, `KOSHA_ADMIN_API_KEY` requires `KOSHA_ADMIN_BOOTSTRAP_KEY=disabled`, `KOSHA_DELETION_PURGE_INTERVAL_MS` cannot be disabled, and `KOSHA_S3_BUCKET` requires `KOSHA_S3_SSE=AES256` or `aws:kms` | unset | string |
 | `KOSHA_AUTH` | `disabled` (or `off`, `false`, `0`, `none`) turns authentication off; every request becomes tenant `dev`. Local development only | enabled | flag |
 | `KOSHA_API_KEY` | One tenant API key, mapped to tenant `default` | unset | string |
-| `KOSHA_API_KEYS` | Comma-separated `key=tenant` pairs. An entry may add `;`-separated attributes (#346): `scopes=read+write` (`+`-separated subset of `read`, `write`, `admin`), `namespaces=docs+wiki` (the only namespaces the key may touch) and `expires_at=<unix seconds>`, e.g. `sk-ci=acme;scopes=read;namespaces=docs`. An entry without attributes has every scope, every namespace and no expiry, as before. A malformed attribute is a startup error that names the entry by position and tenant, never by key | unset | list |
+| `KOSHA_API_KEYS` | Comma-separated `key=tenant` pairs. An entry may add `;`-separated attributes (#346, #991): `scopes=read+write` (`+`-separated subset of `read`, `write`, `admin`), `namespaces=docs+wiki` (the only namespaces the key may touch), `expires_at=<unix seconds>`, `filter_b64=<base64url JSON FilterClause>` (mandatory document-level security filter), and `excluded_fields=f1+f2` (field-level security exclusions), e.g. `sk-ci=acme;scopes=read;namespaces=docs;excluded_fields=ssn`. An entry without attributes has every scope, every namespace and no expiry, as before. A malformed attribute is a startup error that names the entry by position and tenant, never by key | unset | list |
+| `KOSHA_JWT_HS256_SECRET` | Shared HMAC-SHA256 secret for verifying data-plane bearer JWTs (#991). Tokens must include `tenant` and `exp`, and may carry `scopes`, `namespaces`, `mandatory_filter`/`dls_filter`, and `excluded_fields`/`fls_exclude` claims. `alg=none` and `_operator/` tenants are rejected | unset | secret |
+| `KOSHA_JWT_PUBLIC_KEY` | Public JWK JSON object (`RS256` or `ES256`) for verifying asymmetric data-plane bearer JWTs (#991) | unset | JSON JWK |
+| `KOSHA_JWT_ISSUER` | Required `iss` claim when verifying data-plane JWTs (#991) | unset | string |
+| `KOSHA_JWT_AUDIENCE` | Required `aud` claim (string or array containing it) when verifying data-plane JWTs (#991) | unset | string |
 | `KOSHA_API_KEY_AUTO_SCRUB` | `off` (or `disabled`, `false`, `0`) stops the server removing, by itself, the plaintext that API keys created before hashed keys still hold in `kosha.api_keys` (#346). On, every server with Postgres runs a scrub round on each key refresh; it rewrites those rows `KOSHA_API_KEY_SCRUB_GRACE_SECS` after the last sign of a server build from before hashed keys (one that could still read the plaintext). Off, run `kosha admin scrub-plaintext-api-keys` by hand once every pod is upgraded. Any other value is a startup error | `on` | `on` \| `off` |
 | `KOSHA_API_KEY_SCRUB_GRACE_SECS` | How long the automatic scrub waits after the database last showed a sign of a pre-hashed-keys server: the first start of a server with the automatic scrub, or a key row such a server inserted. Longer than your slowest rolling deploy; `0` scrubs on the next round | `86400` | seconds |
 | `KOSHA_ADMIN_API_KEY` | Key for `/v1/admin/*` and global `/stats`. Unset disables those routes | unset | string |
@@ -1165,7 +1178,7 @@ See "Deleting a namespace" in the README for what a pass removes and when.
 
 | Variable | Purpose | Default | Units |
 | --- | --- | --- | --- |
-| `KOSHA_DELETION_PURGE_INTERVAL_MS` | How often this pod (any role) reads the deletion records it has not handled and removes the deleted namespaces' and tenants' cached copies from its memory and local disk. The first pass runs at boot and reads every record. Unset or `0`: off, and cached copies leave only by eviction | unset (off) | milliseconds |
+| `KOSHA_DELETION_PURGE_INTERVAL_MS` | How often this pod (any role) reads the deletion records it has not handled and removes the deleted namespaces' and tenants' cached copies from its memory and local disk. The first pass runs at boot and reads every record. Default on at 60 s (#990); `0` or `off` disables | `60000` | milliseconds |
 | `KOSHA_DELETION_RESUME_INTERVAL_MS` | How often a writer pod (`ingest` or `standalone`) retries the storage reclaim of pending deletion records (namespaces, branches and tenants; namespaces first), starting at boot. A record that stays pending waits twice as long before each further try, up to one hour. A namespace or branch retry takes the namespace's writer lease first and is skipped while another writer holds it; with `KOSHA_WRITER_LEASE=off` there is no such guard, so do not set this where two writer pods can overlap. A tenant retry deletes whatever keys and namespaces the tenant id has when it runs. Records of `migrate-namespace` sources are finished by that tool, not retried. Ignored on `query` and `indexer` pods. Unset or `0`: off | unset (off) | milliseconds |
 | `KOSHA_DELETION_REQUIRE_ACKS` | `on`: a deletion recorded on this pod completes only once every live pod that runs the purge has acknowledged that it removed its cached copies (`acks_required` on the record). Needs `KOSHA_DELETION_PURGE_INTERVAL_MS` on this pod. Set it on the writer pods; every pod with the purge on registers and acknowledges regardless | `off` | switch |
 | `KOSHA_POD_LIVENESS_MS` | A pod whose last heartbeat (one per purge pass) is older than this is not waited for: the bound on how long a pod that died can hold a record pending. Must be at least three purge intervals | `300000` (5 min) | milliseconds |

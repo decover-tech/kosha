@@ -128,6 +128,7 @@ fn encode(
         write_version,
         DistanceMetric::Cosine,
         trigger,
+        None,
         true,
         &mut idx,
     )

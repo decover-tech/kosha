@@ -349,6 +349,10 @@ These apply to every request, whatever the tenant's plan.
 | Limit | Value | When exceeded | Source |
 | --- | --- | --- | --- |
 | Request body | 64 MiB | 413 `payload_too_large`, not retryable, before the body is read when `Content-Length` is sent | `crates/kosha-server/src/auth.rs` (`max_body_bytes`), override `KOSHA_MAX_BODY_BYTES` |
+| `max_results` and `from + max_results` | 10,000 | 400 `invalid_argument`, not retryable | `crates/kosha-core/src/lib.rs` (`DEFAULT_MAX_RESULTS`), override `KOSHA_MAX_RESULTS` (`0` disables) |
+| `knn.k` | 10,000 | 400 `invalid_argument`, not retryable | `crates/kosha-core/src/lib.rs` (`DEFAULT_MAX_KNN_K`), override `KOSHA_MAX_KNN_K` (`0` disables) |
+| `knn.num_candidates` | 10,000 | 400 `invalid_argument`, not retryable | `crates/kosha-core/src/lib.rs` (`DEFAULT_MAX_KNN_NUM_CANDIDATES`), override `KOSHA_MAX_KNN_NUM_CANDIDATES` (`0` disables) |
+| `terms` and `composite` bucket size | 10,000 | 400 `invalid_argument`, not retryable | `crates/kosha-core/src/lib.rs` (`DEFAULT_MAX_AGG_BUCKETS`), override `KOSHA_MAX_AGG_BUCKETS` (`0` disables) |
 | Histogram buckets per aggregation | 10,000 | 400 | `crates/kosha-core/src/histogram.rs` (`MAX_HISTOGRAM_BUCKETS`), no override |
 | Server-side embedding dimensions | 4096 | schema rejected (400) | `crates/kosha-core/src/analysis.rs` (`MAX_EMBEDDING_DIMS`), no override |
 | Shards per namespace | 256 | 400 | `crates/kosha-core/src/sharding.rs` (`MAX_SHARDS`), no override |
@@ -360,8 +364,8 @@ These apply to every request, whatever the tenant's plan.
 | New namespace or branch name | 120 bytes of UTF-8 | 400 `invalid_argument`, not retryable, when the namespace or branch is created (explicitly or by a first write). An existing longer name stays reachable | `crates/kosha-core/src/tenancy.rs` (`MAX_NAMESPACE_NAME_BYTES`), no override |
 | New API key's tenant id | 80 bytes of UTF-8 | 400 `invalid_argument`, not retryable, when the key is registered. Existing keys are not re-checked | `crates/kosha-core/src/tenancy.rs` (`MAX_TENANT_ID_BYTES`), no override |
 
-Aggregations nest one level deep: a bucket aggregation may hold metric
-sub-aggregations only. `terms` and `composite` sizes are not capped.
+Aggregations may nest bucket sub-aggregations up to `MAX_AGG_DEPTH`.
+`terms` and `composite` bucket sizes are bounded by the row above.
 
 Namespace and branch names are one path component: not empty, not `.` or
 `..`, with no `/`, `\` or control characters, and not of the form
@@ -409,7 +413,7 @@ whose shard applied it, 429 for one whose shard refused it.
 | --- | --- | --- | --- |
 | Open HTTP connections | 1024 | 503 `unavailable`, retryable, with `Retry-After` (below), connection closed | `crates/kosha-server/src/http.rs` (`Config::new`), override `KOSHA_HTTP_MAX_CONNECTIONS` |
 | Requests in flight | 256 | 503 `unavailable`, retryable, with `Retry-After` (below) | `crates/kosha-server/src/http.rs` (`Config::new`), override `KOSHA_HTTP_MAX_INFLIGHT` |
-| Concurrent searches | 8 | queued up to the search queue depth (below), then 429 `overloaded`, retryable | `crates/kosha-server/src/main.rs` (search admission), override `KOSHA_MAX_CONCURRENT_SEARCHES` |
+| Concurrent searches | 32 | queued up to the search queue depth (below), then 429 `overloaded`, retryable | `crates/kosha-server/src/main.rs` (search admission), override `KOSHA_MAX_CONCURRENT_SEARCHES` |
 | Search queue wait | 10,000 ms | 429 `overloaded`, retryable | `crates/kosha-server/src/main.rs` (search admission), override `KOSHA_SEARCH_QUEUE_TIMEOUT_MS` |
 | Search run time | 30,000 ms | 429 `overloaded`, retryable, at the next stage boundary | `crates/kosha-server/src/main.rs` (`Searcher::with_search_deadline`), override `KOSHA_SEARCH_DEADLINE_MS` (`0` disables) |
 | Request body read timeout | 300 s | 408 `request_timeout`, retryable | `crates/kosha-server/src/main.rs` (`io_timeout_secs`), override `KOSHA_HTTP_IO_TIMEOUT_SECS` |
@@ -418,19 +422,24 @@ whose shard applied it, 429 for one whose shard refused it.
 | Publication lag per namespace | 30 s: oldest unpublished change, or the projected upload time of the segments not yet in S3 at the namespace's measured upload rate | index and replace get 429 `overloaded` (`details.reason: "publication_backlog"`), retryable, with `Retry-After` (below), until the publication catches up | `crates/kosha-server/src/publish_lag.rs` (`DEFAULT_MAX_PUBLICATION_LAG_MS`), override `KOSHA_MAX_PUBLICATION_LAG_MS` (`0` disables) |
 | Connection and in-flight shed `Retry-After` | 1 s | sent with the 503 | `crates/kosha-server/src/api_error.rs` (`DEFAULT_RETRY_AFTER`, which `busy` in `http.rs` uses because it sets no delay of its own), no override |
 | Unindexed backlog and publication lag `Retry-After` | 1 s | sent with the 429 | `crates/kosha-server/src/unindexed.rs` (`BACKPRESSURE_RETRY_AFTER_SECS`), no override |
+| Default per-tenant concurrent queries | 32 | 429 `tenant_concurrency_exceeded`, retryable, with `Retry-After` | `crates/kosha-server/src/tenant_limits.rs` (`DEFAULT_TENANT_CONCURRENT_QUERIES`), override `KOSHA_DEFAULT_TENANT_CONCURRENT_QUERIES` (`0` disables) |
+| Default per-tenant QPS | 2,000 | 429 `tenant_qps_exceeded`, retryable, with `Retry-After` | `crates/kosha-server/src/tenant_limits.rs` (`DEFAULT_TENANT_QPS`), override `KOSHA_DEFAULT_TENANT_QPS` (`0` disables) |
 
 Memory admission (`KOSHA_SEGMENT_LIVE_MAX_BYTES`, `KOSHA_ADMISSION_TIMEOUT_MS`)
 and the per-search hydration ceiling (`KOSHA_HYDRATE_REQUEST_MAX_BYTES`) also
 shed searches with 429. See "Backpressure and memory admission" and
 "Hydration" in [configuration.md](configuration.md).
 
-### Per-tenant limits (opt-in)
+### Per-tenant limits
 
-Without `KOSHA_TENANT_LIMITS_FILE`, or a billing plan with `limits`, **no
-tenant is limited**. No plan is built in. Each limit is enforced per pod.
-Query limits apply on the pod that serves the search, and write limits on
-the ingest pod. A tenant's effective QPS therefore grows with the number of
-query replicas. Admin and internal credentials are never limited.
+By default, every tenant is bounded by the built-in fallback concurrency and
+QPS limits in the table above (layered underneath billing-plan quotas and
+`KOSHA_TENANT_LIMITS_FILE`, and disableable via `0`). All other quotas below
+remain opt-in until configured in `KOSHA_TENANT_LIMITS_FILE` or a billing
+plan. Each limit is enforced per pod. Query limits apply on the pod that
+serves the search, and write limits on the ingest pod. A tenant's effective
+QPS therefore grows with the number of query replicas. Admin and internal
+credentials are never limited.
 
 | Field | Limits | Refusal |
 | --- | --- | --- |

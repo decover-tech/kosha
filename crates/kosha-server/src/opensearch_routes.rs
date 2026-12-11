@@ -1917,6 +1917,9 @@ mod tests {
             namespaces: Some(vec!["app-logs".into()].into()),
             expires_at: None,
             key_id: Some("k-grafana".into()),
+            mandatory_filter: None,
+            mandatory_filter_json: None,
+            excluded_fields: None,
         };
         crate::authz::with_principal(Some(restricted), || {
             let m = crate::response_body_json(
@@ -2177,6 +2180,9 @@ mod tests {
             namespaces: Some(vec!["logs-2026-01".into()].into()),
             expires_at: None,
             key_id: Some("k-jan-only".into()),
+            mandatory_filter: None,
+            mandatory_filter_json: None,
+            excluded_fields: None,
         };
         crate::authz::with_principal(Some(restricted), || {
             for path in [

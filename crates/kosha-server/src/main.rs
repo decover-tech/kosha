@@ -52,6 +52,7 @@ mod boot_restore_tests;
 mod branching;
 mod cache_reads;
 mod compaction_sched;
+mod local_crypto;
 mod opensearch_byquery;
 mod opensearch_docs;
 mod opensearch_indices;
@@ -89,6 +90,7 @@ mod embedding;
 mod embedding_server_tests;
 mod exports;
 mod fair_admission;
+mod fd_limit;
 mod http;
 mod http_routes;
 #[cfg(feature = "s3")]
@@ -98,6 +100,7 @@ mod id_index_fetch_tests;
 mod ingest_stats;
 mod internal_tls;
 mod ip_allowlist;
+mod jwt_auth;
 #[cfg(all(test, feature = "s3"))]
 mod lazy_deletes_tests;
 mod mailer;
@@ -195,9 +198,11 @@ use http_routes::{
 #[cfg(feature = "s3")]
 use hydration_budget::{HydrationBudget, RequestHydration};
 use kosha_cache::Cache;
+#[cfg(test)]
+use kosha_core::IndexRequest;
 #[cfg(feature = "s3")]
 use kosha_core::{segment_may_contain_terms, TermBloomMode};
-use kosha_core::{ControlStore, IndexRequest, IndexResponse, KoshaError, NamespaceId, SearchQuery};
+use kosha_core::{ControlStore, IndexResponse, KoshaError, NamespaceId, SearchQuery};
 use kosha_core::{LocalStorage, StorageBackend};
 use kosha_query::DocStoreHydrator;
 #[cfg(feature = "s3")]
@@ -481,7 +486,7 @@ struct AppState {
     consistency_fallbacks: publish_lag::ThrottledWarn,
     publication_refusals: publish_lag::ThrottledWarn,
     /// Ceiling on concurrent `/search` executions
-    /// (`KOSHA_MAX_CONCURRENT_SEARCHES`, default 8). Complements the
+    /// (`KOSHA_MAX_CONCURRENT_SEARCHES`, default 32). Complements the
     /// searcher's own live-bytes admission gate (`kosha_query::MemoryLedger`):
     /// the ledger bounds pinned *segment* memory, while this bounds the
     /// per-request working memory the ledger can't see (candidate vectors,
@@ -2211,6 +2216,14 @@ pub(crate) fn server_error(context: &str, error: &KoshaError) -> String {
     match error {
         KoshaError::StorageUnavailable { .. } => storage_unavailable(context, error),
         KoshaError::ControlPlane(_) => control_store_unavailable(&format!("{context}: {error}")),
+        KoshaError::Io(io) if fd_limit::is_fd_exhausted(io) => {
+            ApiError::new(ErrorCode::Unavailable, format!("{context}: {error}"))
+                .redact(format!(
+                    "{context}: server file descriptor limit reached; retry"
+                ))
+                .detail("reason", "fd_exhausted")
+                .into_raw()
+        }
         _ => api_error(ErrorCode::Internal, &format!("{context}: {error}")),
     }
 }
@@ -2383,9 +2396,17 @@ fn wal_stores_from_env(
         "" | "local" => {
             let stripes = wal_stripes_from_env();
             let roll_bytes = kosha_write::wal::local_wal_roll_bytes_from_env();
-            println!(
-                "WAL: local (KOSHA_WAL_MODE=local, stripes={stripes}, roll_bytes={roll_bytes}); acked writes are not S3-durable until flushed"
-            );
+            let local_key = local_crypto::LocalEncryptionKey::from_env()
+                .unwrap_or_else(|e| fatal(&format!("local WAL encryption: {e}")));
+            if local_key.is_some() {
+                println!(
+                    "WAL: local encrypted (AES-256-GCM, KOSHA_LOCAL_ENCRYPTION_KEY configured, stripes={stripes}, roll_bytes={roll_bytes}); acked writes are not S3-durable until flushed"
+                );
+            } else {
+                println!(
+                    "WAL: local (KOSHA_WAL_MODE=local, stripes={stripes}, roll_bytes={roll_bytes}); acked writes are not S3-durable until flushed"
+                );
+            }
             let mut stores: Vec<Arc<dyn kosha_write::wal::WalStore>> = Vec::with_capacity(stripes);
             for stripe in 0..stripes {
                 let dir = if stripe == 0 {
@@ -2393,9 +2414,14 @@ fn wal_stores_from_env(
                 } else {
                     data_dir.join("_wal").join(format!("s{stripe}"))
                 };
-                stores.push(Arc::new(kosha_write::wal::LocalWalStore::append_only(
-                    dir, roll_bytes,
-                )));
+                let local: Arc<dyn kosha_write::wal::WalStore> = Arc::new(
+                    kosha_write::wal::LocalWalStore::append_only(dir, roll_bytes),
+                );
+                let store: Arc<dyn kosha_write::wal::WalStore> = match &local_key {
+                    Some(key) => Arc::new(local_crypto::EncryptedWalStore::new(local, key.clone())),
+                    None => local,
+                };
+                stores.push(store);
             }
             Some(stores)
         }
@@ -2733,7 +2759,10 @@ impl AppState {
             .with_max_concurrent_flush_writers(max_concurrent_flush_writers)
             .with_min_docs_per_flush_writer(min_docs_per_flush_writer)
             .with_buffered_upserts(buffered_upserts)
-            .with_compaction_policy(kosha_write::CompactionPolicy::from_env());
+            .with_compaction_policy(kosha_write::CompactionPolicy::from_env())
+            .with_segment_format_defaults(
+                kosha_write::SegmentFormatDefaults::server_defaults_from_env(),
+            );
         #[cfg(test)]
         let indexer = match options.versioned_tombstone_grace {
             Some(grace) => indexer.with_versioned_tombstone_grace(grace),
@@ -2813,8 +2842,7 @@ impl AppState {
             searcher
         };
 
-        // ── Control plane: in-memory or Postgres ─────────────────────────
-        #[cfg_attr(not(feature = "postgres"), allow(unused_mut))]
+        // ── Control plane: local file or Postgres ────────────────────────
         let mut control_plane_kind: &'static str = "in-memory";
         let mut control_store: Box<dyn ControlStore> = if let Some(store) = options.control_store {
             store
@@ -2881,10 +2909,26 @@ impl AppState {
                 Box::new(kosha_control::Controller::new())
             }
         } else {
-            println!("control plane: in-memory (no DATABASE_URL)");
-            Box::new(kosha_control::Controller::new())
+            let state_path = data_dir.join("_control").join("state.json");
+            match kosha_control::FileControlStore::open(&state_path) {
+                Ok(store) => {
+                    control_plane_kind = "local";
+                    println!(
+                        "control plane: local ({}; no DATABASE_URL)",
+                        state_path.display()
+                    );
+                    Box::new(store)
+                }
+                Err(e) => {
+                    eprintln!(
+                        "FATAL: failed to open local control store at {}: {e}",
+                        state_path.display()
+                    );
+                    std::process::exit(1);
+                }
+            }
         };
-        if control_plane_kind == "in-memory" {
+        if control_plane_kind != "postgres" {
             synonyms::restore_local_synonyms(&data_dir, control_store.as_mut());
         }
 
@@ -3467,7 +3511,7 @@ impl AppState {
                 let permits = std::env::var("KOSHA_MAX_CONCURRENT_SEARCHES")
                     .ok()
                     .and_then(|v| v.parse().ok())
-                    .unwrap_or(8);
+                    .unwrap_or(32);
                 // Queue bound + wait cap: overload must shed, not pile up.
                 // Default queue depth is 4x the permits — enough to ride out
                 // a burst, far short of the two-minute queues that formed on
@@ -10773,11 +10817,8 @@ fn redact_database_url(url: &str) -> String {
 
 // ─── Main ───────────────────────────────────────────────────────────────────
 
-/// The empty probe query boot warmup and the manifest refresher hydrate
-/// with: no terms, filters or kNN, so only the scoring scaffolding
-/// (`footer.json`, `inverted.idx`, `doc_store.offsets`) is fetched.
-#[cfg(any(feature = "s3", test))]
-fn warmup_probe_query() -> kosha_core::SearchQuery {
+/// Empty search query template used by boot warmup and internal DLS lookups.
+fn empty_search_query() -> kosha_core::SearchQuery {
     kosha_core::SearchQuery {
         sparse_knn: None,
         query_text: String::new(),
@@ -10810,6 +10851,80 @@ fn warmup_probe_query() -> kosha_core::SearchQuery {
     }
 }
 
+/// The empty probe query boot warmup and the manifest refresher hydrate
+/// with: no terms, filters or kNN, so only the scoring scaffolding
+/// (`footer.json`, `inverted.idx`, `doc_store.offsets`) is fetched.
+#[cfg(any(feature = "s3", test))]
+fn warmup_probe_query() -> kosha_core::SearchQuery {
+    empty_search_query()
+}
+
+/// Enforce production security invariants when `KOSHA_ENV=production` (or
+/// `prod`) is set (#991). Fails closed before opening listeners or loading
+/// keys so insecure defaults cannot slip into production deployments.
+pub(crate) fn check_production_hardening_from(
+    var: impl Fn(&str) -> Option<String>,
+) -> Result<(), String> {
+    let env_val = var("KOSHA_ENV").unwrap_or_default();
+    if !matches!(
+        env_val.trim().to_ascii_lowercase().as_str(),
+        "production" | "prod"
+    ) {
+        return Ok(());
+    }
+    let mut errors = Vec::new();
+    let norm = |name: &str| {
+        var(name)
+            .map(|v| v.trim().to_ascii_lowercase())
+            .filter(|v| !v.is_empty())
+    };
+    if norm("KOSHA_AUTH").as_deref() == Some("disabled") {
+        errors.push("KOSHA_AUTH=disabled is forbidden under KOSHA_ENV=production");
+    }
+    if norm("KOSHA_INTERNAL_TLS").as_deref() != Some("required") {
+        errors.push("KOSHA_INTERNAL_TLS=required must be set under KOSHA_ENV=production");
+    }
+    if norm("KOSHA_ADMIN_API_KEY").is_some()
+        && norm("KOSHA_ADMIN_BOOTSTRAP_KEY").as_deref() != Some("disabled")
+    {
+        errors.push(
+            "KOSHA_ADMIN_API_KEY requires KOSHA_ADMIN_BOOTSTRAP_KEY=disabled under KOSHA_ENV=production",
+        );
+    }
+    if matches!(
+        norm("KOSHA_LEGACY_ROUTES").as_deref(),
+        Some("on" | "1" | "true")
+    ) {
+        errors.push("KOSHA_LEGACY_ROUTES=on is forbidden under KOSHA_ENV=production");
+    }
+    if matches!(
+        norm("KOSHA_DELETION_PURGE_INTERVAL_MS").as_deref(),
+        Some("0" | "off" | "false")
+    ) {
+        errors
+            .push("KOSHA_DELETION_PURGE_INTERVAL_MS cannot be disabled under KOSHA_ENV=production");
+    }
+    if norm("KOSHA_S3_BUCKET").is_some()
+        && !matches!(norm("KOSHA_S3_SSE").as_deref(), Some("aes256" | "aws:kms"))
+    {
+        errors.push(
+            "KOSHA_S3_SSE=AES256 or KOSHA_S3_SSE=aws:kms is required when KOSHA_S3_BUCKET is set under KOSHA_ENV=production",
+        );
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "KOSHA_ENV=production startup hardening check failed:\n  - {}",
+            errors.join("\n  - ")
+        ))
+    }
+}
+
+fn check_production_hardening() -> Result<(), String> {
+    check_production_hardening_from(|name| std::env::var(name).ok())
+}
+
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("migrate-namespace") {
         std::process::exit(namespace_migrate::main(std::env::args().skip(2)));
@@ -10833,6 +10948,11 @@ fn main() {
         }
     }
 
+    // Enforce production hardening profile before opening sockets or loading
+    // keys (#991).
+    if let Err(message) = check_production_hardening() {
+        fatal(&message);
+    }
     // TLS to Postgres (#343): under KOSHA_INTERNAL_TLS=required a
     // DATABASE_URL that does not force TLS stops the pod here, before the
     // first connection (the API-key load just below).
@@ -10847,6 +10967,12 @@ fn main() {
     // Freed memory goes back to the OS while idle, not only on the next
     // allocation (#785).
     println!("{}", memory::enable_background_purge());
+    // Raise soft RLIMIT_NOFILE before opening WAL/segments/listeners (#982).
+    let (fd_info, fd_warn) = fd_limit::raise_nofile_limit();
+    println!("{fd_info}");
+    if let Some(warn) = fd_warn {
+        eprintln!("WARN: {warn}");
+    }
 
     // Before anything else reads the environment: a pod whose KOSHA_ROLE
     // contradicts the rest of its configuration exits here (#254).
@@ -14541,6 +14667,65 @@ fn handle_exists(body: &[u8], state: &AppState) -> String {
         Err(e) => return api_error(ErrorCode::InvalidArgument, &format!("invalid JSON: {e}")),
     };
 
+    // Document-level security (#991): never leak existence of documents outside
+    // the principal's mandatory filter.
+    if let Some(mandatory) = authz::current_principal().and_then(|p| p.mandatory_filter) {
+        if request.ids.is_empty() {
+            return json_ok(&serde_json::json!({
+                "namespace": request.namespace.0,
+                "existing": Vec::<String>::new(),
+                "missing": Vec::<String>::new(),
+            }));
+        }
+        let view = match state.search_view(&request.namespace, unindexed::Consistency::Strong, None)
+        {
+            Ok(Some(v)) => v,
+            Ok(None) => return namespace_not_found(&request.namespace.0),
+            Err(resp) => return resp,
+        };
+        let mut existing = std::collections::HashSet::new();
+        for chunk in request.ids.chunks(kosha_core::DEFAULT_MAX_RESULTS.max(1)) {
+            let ids_clause = kosha_core::FilterClause::Ids {
+                ids: kosha_core::IdsFilter {
+                    values: chunk.to_vec(),
+                },
+            };
+            let filter = kosha_core::merge_mandatory_filter(Some(ids_clause), (*mandatory).clone());
+            let mut q = empty_search_query();
+            q.max_results = chunk.len();
+            q.filter = Some(filter);
+            q.source_includes = Some(Vec::new());
+            q.no_cache = Some(true);
+            match state.searcher.search(
+                &request.namespace,
+                &view.search,
+                &q,
+                Some(&view.search.tombstones),
+            ) {
+                Ok(res) => {
+                    for hit in res.results {
+                        existing.insert(hit.doc_id);
+                    }
+                }
+                Err(e) => return server_error("exists error", &e),
+            }
+        }
+        let mut present = Vec::new();
+        let mut missing = Vec::new();
+        for id in &request.ids {
+            if existing.contains(&kosha_core::DocumentId(id.clone())) {
+                present.push(id.clone());
+            } else {
+                missing.push(id.clone());
+            }
+        }
+        return json_ok(&serde_json::json!({
+            "namespace": request.namespace.0,
+            "existing": present,
+            "missing": missing,
+        }));
+    }
+
     let ids: Vec<kosha_core::DocumentId> = request
         .ids
         .iter()
@@ -14953,25 +15138,324 @@ fn lookup_existing_ids(
 
 // ─── POST /replace ──────────────────────────────────────────────────────────
 
-fn handle_replace(body: &[u8], state: &AppState) -> String {
-    let request: IndexRequest = match serde_json::from_slice(body) {
-        Ok(request) => request,
-        Err(error) => {
-            return api_error(
-                ErrorCode::InvalidArgument,
-                &format!("invalid JSON: {error}"),
-            )
+#[derive(Debug, serde::Deserialize)]
+struct WireReplaceField {
+    name: String,
+    #[serde(default)]
+    field_type: Option<kosha_core::FieldType>,
+    #[serde(default)]
+    value: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct WireReplaceDoc {
+    id: kosha_core::DocumentId,
+    #[serde(default)]
+    fields: Vec<WireReplaceField>,
+    #[serde(default)]
+    remove_fields: Vec<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct WireReplaceRequest {
+    namespace: NamespaceId,
+    documents: Vec<WireReplaceDoc>,
+    #[serde(default)]
+    condition: Option<kosha_core::WriteCondition>,
+    #[serde(default)]
+    disable_backpressure: bool,
+    /// When `true`, skip documents whose `id` does not currently exist rather
+    /// than creating a new document (#983).
+    #[serde(default)]
+    if_exists: bool,
+    /// Request-level field names to remove from every document in the batch (#983).
+    #[serde(default)]
+    remove_fields: Vec<String>,
+}
+
+struct ParsedReplaceRequest {
+    namespace: NamespaceId,
+    items: Vec<(kosha_core::Document, Vec<String>)>,
+    condition: Option<kosha_core::WriteCondition>,
+    disable_backpressure: bool,
+    if_exists: bool,
+    has_removals: bool,
+}
+
+fn parse_replace_request(body: &[u8]) -> Result<ParsedReplaceRequest, String> {
+    let raw: WireReplaceRequest = serde_json::from_slice(body).map_err(|error| {
+        api_error(
+            ErrorCode::InvalidArgument,
+            &format!("invalid JSON: {error}"),
+        )
+    })?;
+    if raw.if_exists && raw.condition.as_ref().is_some_and(|c| c.not_exists) {
+        return Err(api_error(
+            ErrorCode::InvalidArgument,
+            "if_exists cannot be combined with condition.not_exists",
+        ));
+    }
+    let mut items = Vec::with_capacity(raw.documents.len());
+    let mut has_removals = !raw.remove_fields.is_empty();
+    for doc in raw.documents {
+        let mut fields = Vec::with_capacity(doc.fields.len());
+        let mut removals = raw.remove_fields.clone();
+        removals.extend(doc.remove_fields);
+        for field in doc.fields {
+            match field.value {
+                None => {
+                    if field.name.is_empty() {
+                        return Err(api_error(
+                            ErrorCode::InvalidArgument,
+                            "field name cannot be empty",
+                        ));
+                    }
+                    removals.push(field.name);
+                }
+                Some(value) => {
+                    let Some(field_type) = field.field_type else {
+                        return Err(api_error(
+                            ErrorCode::InvalidArgument,
+                            &format!(
+                                "document '{}' field '{}' requires field_type when value is non-null",
+                                doc.id.0, field.name
+                            ),
+                        ));
+                    };
+                    fields.push(kosha_core::Field {
+                        name: field.name,
+                        field_type,
+                        value,
+                    });
+                }
+            }
         }
+        if !removals.is_empty() {
+            has_removals = true;
+        }
+        items.push((kosha_core::Document { id: doc.id, fields }, removals));
+    }
+    Ok(ParsedReplaceRequest {
+        namespace: raw.namespace,
+        items,
+        condition: raw.condition,
+        disable_backpressure: raw.disable_backpressure,
+        if_exists: raw.if_exists,
+        has_removals,
+    })
+}
+
+fn reconcile_replace_results(
+    base: &mut [kosha_core::WriteItemResult],
+    kept_indices: &[usize],
+    atomic_results: &[kosha_core::WriteItemResult],
+) {
+    for (&orig_idx, atomic) in kept_indices.iter().zip(atomic_results.iter()) {
+        if atomic.status != kosha_core::WriteDecision::Applied.as_str() {
+            if let Some(slot) = base.get_mut(orig_idx) {
+                slot.status = atomic.status.clone();
+            }
+        }
+    }
+}
+
+/// Execute `/replace` with `if_exists` and/or per-doc `remove_fields` on a
+/// single target (unsharded namespace or one shard) (#983).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_replace_in_target(
+    state: &AppState,
+    root: &NamespaceId,
+    target: &NamespaceId,
+    is_shard: bool,
+    mut items: Vec<(kosha_core::Document, Vec<String>)>,
+    if_exists: bool,
+    condition: Option<&kosha_core::WriteCondition>,
+    mode: WriteMode,
+) -> Result<(usize, Vec<kosha_core::WriteItemResult>), String> {
+    if let Some(response) = read_only_rejection(state, root) {
+        return Err(response);
+    }
+    let cond_mu = condition.map(|_| conditional_write_mutex(target));
+    let _cond_guard = cond_mu
+        .as_ref()
+        .map(|m| m.lock().unwrap_or_else(|p| p.into_inner()));
+
+    let mut cond_results: Option<Vec<kosha_core::WriteItemResult>> = None;
+    let mut kept_indices: Vec<usize> = (0..items.len()).collect();
+
+    if let Some(cond) = condition {
+        cond.validate()
+            .map_err(|e| api_error(ErrorCode::InvalidArgument, &e))?;
+        let mut docs_only: Vec<kosha_core::Document> =
+            items.iter().map(|(d, _)| d.clone()).collect();
+        let mut results = apply_condition_in(state, target, is_shard, cond, true, &mut docs_only)?;
+        let mut kept_items = Vec::with_capacity(docs_only.len());
+        let mut next_indices = Vec::with_capacity(docs_only.len());
+        for (idx, (res, item)) in results.iter_mut().zip(items).enumerate() {
+            if res.status == kosha_core::WriteDecision::Applied.as_str() {
+                kept_items.push(item);
+                next_indices.push(idx);
+            }
+        }
+        items = kept_items;
+        kept_indices = next_indices;
+        cond_results = Some(results);
+        if items.is_empty() {
+            return Ok((0, cond_results.unwrap_or_default()));
+        }
+    }
+
+    let mut docs_for_checks: Vec<kosha_core::Document> =
+        items.iter().map(|(d, _)| d.clone()).collect();
+    if let Some(shards) = state.indexer.shard_count(root) {
+        pin_sharded_vector_dims(state, root, shards, &docs_for_checks)?;
+    }
+    check_document_write(state, root, &docs_for_checks)?;
+    let logical_bytes = usage::documents_logical_bytes(&docs_for_checks);
+    embed_documents(state, root, &mut docs_for_checks)?;
+    check_embedded_dims(state, root, &docs_for_checks)?;
+    let vector_dimensions = state
+        .usage
+        .as_ref()
+        .map_or(0, |_| usage::documents_vector_dimensions(&docs_for_checks));
+    for ((doc, _), embedded) in items.iter_mut().zip(docs_for_checks) {
+        *doc = embedded;
+    }
+
+    let (written, atomic_results) = if let Some((tenant, limits)) = write_limits(state, root) {
+        if let Some(max) = limits.bytes_per_namespace {
+            state.tenant_limits.with_storage_admission(&tenant, || {
+                let docs_ref: Vec<kosha_core::Document> =
+                    items.iter().map(|(d, _)| d.clone()).collect();
+                check_namespace_storage(state, root, &tenant, max, &docs_ref, true)?;
+                replace_into_with_options(state, target, items, if_exists, mode)
+                    .map_err(|f| f.render(mode))
+            })?
+        } else {
+            replace_into_with_options(state, target, items, if_exists, mode)
+                .map_err(|f| f.render(mode))?
+        }
+    } else {
+        replace_into_with_options(state, target, items, if_exists, mode)
+            .map_err(|f| f.render(mode))?
     };
-    if let Err(response) = check_field_values(&request.documents) {
+
+    if written > 0 {
+        state.metrics.record_indexed(written as u64);
+        if let Some(meter) = state.usage.as_ref() {
+            meter.record_write(root, logical_bytes, written as u64, vector_dimensions);
+        }
+    }
+
+    let final_results = match cond_results {
+        Some(mut results) => {
+            reconcile_replace_results(&mut results, &kept_indices, &atomic_results);
+            results
+        }
+        None => atomic_results,
+    };
+    Ok((written, final_results))
+}
+
+fn replace_with_options_sharded(
+    state: &AppState,
+    root: &NamespaceId,
+    shards: u32,
+    items: Vec<(kosha_core::Document, Vec<String>)>,
+    if_exists: bool,
+    condition: Option<&kosha_core::WriteCondition>,
+    mode: WriteMode,
+) -> Result<(usize, Vec<kosha_core::WriteItemResult>), WriteError> {
+    if let Some(cond) = condition {
+        cond.validate()
+            .map_err(|e| api_error(ErrorCode::InvalidArgument, &e))?;
+    }
+    if let Some(response) = read_only_rejection(state, root) {
+        return Err(response.into());
+    }
+    let total_docs = items.len();
+    type ShardReplaceItem = (usize, kosha_core::Document, Vec<String>);
+    let mut grouped: std::collections::BTreeMap<u32, Vec<ShardReplaceItem>> = Default::default();
+    for (idx, (doc, removals)) in items.into_iter().enumerate() {
+        let shard = kosha_core::sharding::shard_for_document(&doc.id.0, shards);
+        grouped.entry(shard).or_default().push((idx, doc, removals));
+    }
+    let groups: Vec<(NamespaceId, Vec<ShardReplaceItem>)> = grouped
+        .into_iter()
+        .map(|(s, docs)| (kosha_core::sharding::shard_namespace(root, s), docs))
+        .collect();
+    if let Some(response) = sharded_write_backpressure(state, groups.iter().map(|(s, _)| s), mode) {
+        return Err(response.into());
+    }
+    let shard_names: Vec<NamespaceId> = groups.iter().map(|(s, _)| s.clone()).collect();
+    let per_shard = fan_out_shards(groups, |(shard_ns, shard_items)| {
+        let indices: Vec<usize> = shard_items.iter().map(|(i, _, _)| *i).collect();
+        let docs: Vec<kosha_core::Document> =
+            shard_items.iter().map(|(_, d, _)| d.clone()).collect();
+        let removals: Vec<Vec<String>> = shard_items.iter().map(|(_, _, r)| r.clone()).collect();
+        if let shard_forward::ForwardOutcome::Forwarded(res) =
+            shard_forward::try_forward_replace_with_options(
+                state, root, &shard_ns, &docs, &removals, if_exists, mode, condition,
+            )
+        {
+            let (count, item_results) =
+                res.map_err(|response| forwarded_refusal(root, response, mode.replay_safe))?;
+            let paired: Vec<(usize, kosha_core::WriteItemResult)> =
+                indices.into_iter().zip(item_results).collect();
+            return Ok::<(usize, Vec<(usize, kosha_core::WriteItemResult)>), String>((
+                count, paired,
+            ));
+        }
+        let paired_items: Vec<(kosha_core::Document, Vec<String>)> =
+            docs.into_iter().zip(removals).collect();
+        let (count, item_results) = apply_replace_in_target(
+            state,
+            root,
+            &shard_ns,
+            true,
+            paired_items,
+            if_exists,
+            condition,
+            mode,
+        )?;
+        let paired: Vec<(usize, kosha_core::WriteItemResult)> =
+            indices.into_iter().zip(item_results).collect();
+        Ok::<(usize, Vec<(usize, kosha_core::WriteItemResult)>), String>((count, paired))
+    });
+    let results = shard_names
+        .into_iter()
+        .zip(per_shard)
+        .map(|(shard, result)| {
+            let result = result.map(|(count, items)| ShardWrite { count, items });
+            (shard, result.map_err(WriteFailure::from))
+        })
+        .collect();
+    let mut total_written = 0usize;
+    let mut paired = Vec::with_capacity(total_docs);
+    for written in collect_shard_writes(shards, mode, results)? {
+        total_written += written.count;
+        paired.extend(written.items);
+    }
+    paired.sort_by_key(|(idx, _)| *idx);
+    let ordered = paired.into_iter().map(|(_, item)| item).collect();
+    Ok((total_written, ordered))
+}
+
+fn handle_replace(body: &[u8], state: &AppState) -> String {
+    let parsed = match parse_replace_request(body) {
+        Ok(parsed) => parsed,
+        Err(response) => return response,
+    };
+    let mut documents: Vec<kosha_core::Document> =
+        parsed.items.iter().map(|(d, _)| d.clone()).collect();
+    if let Err(response) = check_field_values(&documents) {
         return response;
     }
-    let namespace = request.namespace;
-    let mut documents = request.documents;
     if let Err(e) = normalize_base64_vectors(&mut documents) {
         return api_error(ErrorCode::InvalidArgument, &e);
     }
-    let mut mode = write_mode(request.disable_backpressure, request.condition.as_ref());
+    let namespace = parsed.namespace;
+    let mut mode = write_mode(parsed.disable_backpressure, parsed.condition.as_ref());
     // The root's delete gate (`delete_gate`), held across the routing (the
     // shard count is read below), the vector-dims pin, any condition check
     // and the fan-out: a write routed before a DELETE cannot land after it.
@@ -14981,8 +15465,52 @@ fn handle_replace(body: &[u8], state: &AppState) -> String {
         Err(response) => return response,
     };
     mode.entered = Some(_gate.token());
+
+    if parsed.if_exists || parsed.has_removals {
+        let items: Vec<(kosha_core::Document, Vec<String>)> = documents
+            .into_iter()
+            .zip(parsed.items.into_iter().map(|(_, r)| r))
+            .collect();
+        let report_results = parsed.condition.is_some() || parsed.if_exists;
+        if let Some(shards) = state.indexer.shard_count(&namespace) {
+            return match replace_with_options_sharded(
+                state,
+                &namespace,
+                shards,
+                items,
+                parsed.if_exists,
+                parsed.condition.as_ref(),
+                mode,
+            ) {
+                Ok((count, results)) => json_ok(&IndexResponse {
+                    indexed_count: count,
+                    namespace,
+                    results: report_results.then_some(results),
+                }),
+                Err(error) => error.into_response(),
+            };
+        }
+        return match apply_replace_in_target(
+            state,
+            &namespace,
+            &namespace,
+            false,
+            items,
+            parsed.if_exists,
+            parsed.condition.as_ref(),
+            mode,
+        ) {
+            Ok((count, results)) => json_ok(&IndexResponse {
+                indexed_count: count,
+                namespace,
+                results: report_results.then_some(results),
+            }),
+            Err(response) => response,
+        };
+    }
+
     if let (Some(ref condition), Some(shards)) =
-        (&request.condition, state.indexer.shard_count(&namespace))
+        (&parsed.condition, state.indexer.shard_count(&namespace))
     {
         return match write_conditional_sharded(
             state, &namespace, shards, condition, documents, true, mode,
@@ -14995,14 +15523,14 @@ fn handle_replace(body: &[u8], state: &AppState) -> String {
             Err(error) => error.into_response(),
         };
     }
-    let conditional_mu = request
+    let conditional_mu = parsed
         .condition
         .as_ref()
         .map(|_| conditional_write_mutex(&namespace));
     let _conditional = conditional_mu
         .as_ref()
         .map(|m| m.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
-    let results = match request.condition {
+    let results = match parsed.condition {
         Some(ref condition) => {
             match apply_condition(state, &namespace, condition, true, &mut documents) {
                 Ok(results) => Some(results),
@@ -15049,6 +15577,55 @@ fn handle_replace(body: &[u8], state: &AppState) -> String {
         }),
         Err(error) => error.into_response(),
     }
+}
+
+/// `POST /replace` with atomic `if_exists` and/or per-doc `remove_fields` for
+/// one (unsharded or shard) namespace (#983).
+fn replace_into_with_options(
+    state: &AppState,
+    namespace: &NamespaceId,
+    items: Vec<(kosha_core::Document, Vec<String>)>,
+    if_exists: bool,
+    mode: WriteMode,
+) -> Result<(usize, Vec<kosha_core::WriteItemResult>), WriteFailure> {
+    let namespace = namespace.clone();
+    let _gate = state.ensure_writable_within(&namespace, mode.entered)?;
+    if let Some(response) = state
+        .unindexed_backpressure(&namespace)
+        .filter(|_| !mode.skip_backpressure)
+    {
+        return Err(response.into());
+    }
+
+    hydrate_replacement_segments(state, &namespace)?;
+
+    let (count, results) = {
+        let indexer = &state.indexer;
+        match indexer.replace_documents_with_options(namespace.clone(), items, if_exists) {
+            Ok(outcome) => outcome,
+            Err(KoshaError::InvalidQuery(message)) => {
+                return Err(api_error(ErrorCode::InvalidArgument, &message).into())
+            }
+            Err(error) => {
+                return Err(write_failure(
+                    state,
+                    &namespace,
+                    "replacement error",
+                    &error,
+                    WriteStage::Append,
+                ))
+            }
+        }
+    };
+    if count == 0 {
+        return Ok((0, results));
+    }
+    state.ensure_namespace_registered(&namespace);
+    if let Err(e) = state.publish_namespace(&namespace) {
+        return Err(write_publication_failure("publication failed", &e));
+    }
+
+    Ok((count, results))
 }
 
 /// `POST /replace` for one (unsharded or shard) namespace. `Err` carries a
@@ -15551,6 +16128,35 @@ fn handle_delete(body: &[u8], state: &AppState) -> String {
         Ok(t) => t,
         Err(e) => return api_error(ErrorCode::InvalidArgument, &e),
     };
+    // Document-level security (#991): scope deletes to the principal's
+    // mandatory filter so a restricted credential cannot delete hidden rows.
+    let target =
+        if let Some(mandatory) = authz::current_principal().and_then(|p| p.mandatory_filter) {
+            match target {
+                DeleteTarget::Filter(filter) => DeleteTarget::Filter(
+                    kosha_core::merge_mandatory_filter(Some(filter), (*mandatory).clone()),
+                ),
+                DeleteTarget::Ids(ids) => {
+                    let ids_clause = kosha_core::FilterClause::Ids {
+                        ids: kosha_core::IdsFilter {
+                            values: ids.into_iter().map(|id| id.0).collect(),
+                        },
+                    };
+                    DeleteTarget::Filter(kosha_core::merge_mandatory_filter(
+                        Some(ids_clause),
+                        (*mandatory).clone(),
+                    ))
+                }
+                DeleteTarget::Versioned { .. } => {
+                    return api_error(
+                        ErrorCode::PermissionDenied,
+                        "versioned deletes are not permitted with a document-level security filter",
+                    );
+                }
+            }
+        } else {
+            target
+        };
 
     match target {
         DeleteTarget::Filter(filter) => {
@@ -16171,6 +16777,29 @@ fn search_post_in(
     if let Err(e) = query.validate() {
         return search_error_response(&e);
     }
+    // Enforce document- and field-level security (#991) BEFORE result-cache
+    // keying so restricted and unrestricted principals never share cache rows.
+    if let Some(principal) = authz::current_principal() {
+        if let Some(excluded) = principal.excluded_fields.as_deref() {
+            for spec in &compute {
+                if kosha_core::field_is_excluded(&spec.field, excluded) {
+                    return api_error(
+                        ErrorCode::PermissionDenied,
+                        &format!(
+                            "compute field '{}' is excluded by this credential's field-level security policy",
+                            spec.field
+                        ),
+                    );
+                }
+            }
+        }
+        if let Err(msg) = query.apply_dls_fls(
+            principal.mandatory_filter.as_deref(),
+            principal.excluded_fields.as_deref(),
+        ) {
+            return api_error(ErrorCode::PermissionDenied, &msg);
+        }
+    }
     // `knn.query_text` becomes `knn.vector` here (#209), before the cache
     // key and the searcher see the query.
     let subqueries = match &mut query.rank_by {
@@ -16328,8 +16957,10 @@ fn search_post_in(
                 // A kNN-degraded answer is never inserted (see `cacheable`
                 // below), but a hit must not claim a degraded body warm
                 // either way.
+                let total_ms = t_request.elapsed().as_secs_f64() * 1e3;
                 let timings = dashboard::SearchTimings {
-                    total_ms: t_request.elapsed().as_secs_f64() * 1e3,
+                    total_ms,
+                    exec_ms: total_ms,
                     cached: true,
                     fully_cached: !degraded,
                     ..Default::default()
@@ -16680,10 +17311,13 @@ fn search_post_in(
                     state.rerankers.record(&call);
                 }
             }
+            let total_ms = t_request.elapsed().as_secs_f64() * 1e3;
             let timings = dashboard::SearchTimings {
-                total_ms: t_request.elapsed().as_secs_f64() * 1e3,
+                total_ms,
+                exec_ms: (total_ms - queue_ms).max(0.0),
                 hydrate_ms,
                 queue_ms,
+                queue_wait_ms: queue_ms,
                 admit_ms: phases.admit_wall_ms,
                 bm25_stats_ms: phases.bm25_stats_ms,
                 score_ms: phases.score_wall_ms,
@@ -16740,12 +17374,12 @@ fn search_post_in(
                 if want_timings {
                     return with_search_timings(body, &timings);
                 }
-                return json_ok(&body);
+                return with_queue_wait_header(json_ok(&body), timings.queue_ms);
             }
             if want_timings {
                 return with_search_timings(response_body_json(&resp), &timings);
             }
-            resp
+            with_queue_wait_header(resp, timings.queue_ms)
         }
         Err(e) => {
             // A search failure (segment file IO error after eviction, or
@@ -16954,7 +17588,28 @@ fn with_search_timings(mut body: serde_json::Value, timings: &dashboard::SearchT
     if let Some(obj) = body.as_object_mut() {
         obj.insert("timings".into(), serde_json::json!(timings));
     }
-    json_ok(&body)
+    let resp = json_ok(&body);
+    insert_http_header(
+        resp,
+        "x-kosha-queue-wait-ms",
+        &format!("{:.2}", timings.queue_ms),
+    )
+}
+
+fn with_queue_wait_header(resp: String, queue_ms: f64) -> String {
+    if queue_ms > 0.0 {
+        insert_http_header(resp, "x-kosha-queue-wait-ms", &format!("{queue_ms:.2}"))
+    } else {
+        resp
+    }
+}
+
+fn insert_http_header(resp: String, name: &str, value: &str) -> String {
+    if let Some((head, body)) = resp.split_once("\r\n\r\n") {
+        format!("{head}\r\n{name}: {value}\r\n\r\n{body}")
+    } else {
+        resp
+    }
 }
 
 /// Whole-response cache for `POST /search` — see the cache block in
@@ -17228,7 +17883,7 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
         (Err(e), _) | (_, Err(e)) => return api_error(ErrorCode::InvalidArgument, &e),
     };
 
-    let query = SearchQuery {
+    let mut query = SearchQuery {
         sparse_knn: None,
         query_text,
         max_results,
@@ -17271,6 +17926,15 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
     if let Err(e) = query.validate() {
         return search_error_response(&e);
     }
+    if let Some(principal) = authz::current_principal() {
+        if let Err(msg) = query.apply_dls_fls(
+            principal.mandatory_filter.as_deref(),
+            principal.excluded_fields.as_deref(),
+        ) {
+            return api_error(ErrorCode::PermissionDenied, &msg);
+        }
+    }
+    let query = query;
     let consistency = match params.get("consistency") {
         None => state.default_consistency(),
         Some(raw) => match unindexed::Consistency::parse(raw) {
@@ -18609,7 +19273,7 @@ pub(crate) fn handle_complete_with_ns(
         Ok(v) => v,
         Err(e) => return api_error(ErrorCode::InvalidArgument, &e),
     };
-    let req: kosha_core::CompleteRequest = match serde_json::from_value(body_val) {
+    let mut req: kosha_core::CompleteRequest = match serde_json::from_value(body_val) {
         Ok(r) => r,
         Err(e) => {
             return api_error(
@@ -18620,6 +19284,37 @@ pub(crate) fn handle_complete_with_ns(
     };
     if let Err(e) = req.validate() {
         return api_error(ErrorCode::InvalidQuery, &e);
+    }
+    // Enforce DLS/FLS on `/complete` (#991).
+    if let Some(principal) = authz::current_principal() {
+        if let Some(excluded) = principal.excluded_fields.as_deref() {
+            if kosha_core::field_is_excluded(&req.field, excluded) {
+                return api_error(
+                    ErrorCode::PermissionDenied,
+                    &format!(
+                        "field '{}' is excluded by this credential's field-level security policy",
+                        req.field
+                    ),
+                );
+            }
+            if let Some(ref wf) = req.weight_field {
+                if kosha_core::field_is_excluded(wf, excluded) {
+                    return api_error(
+                        ErrorCode::PermissionDenied,
+                        &format!(
+                            "weight_field '{}' is excluded by this credential's field-level security policy",
+                            wf
+                        ),
+                    );
+                }
+            }
+        }
+        if let Some(mandatory) = principal.mandatory_filter.as_deref() {
+            req.filter = Some(kosha_core::merge_mandatory_filter(
+                req.filter.take(),
+                mandatory.clone(),
+            ));
+        }
     }
     let ns = NamespaceId(scoped_ns);
     let view = match state.search_view(&ns, consistency, max_staleness) {
@@ -21856,6 +22551,12 @@ fn search_error_response(e: &KoshaError) -> String {
                 .into_raw()
         }
         KoshaError::StorageUnavailable { .. } => storage_unavailable("search error", e),
+        KoshaError::Io(io) if fd_limit::is_fd_exhausted(io) => {
+            ApiError::new(ErrorCode::Unavailable, format!("search error: {e}"))
+                .redact("search error: server file descriptor limit reached; retry")
+                .detail("reason", "fd_exhausted")
+                .into_raw()
+        }
         KoshaError::NotFound(_) => api_error(ErrorCode::NotFound, &e.to_string()),
         KoshaError::UnsupportedFeature(_) => api_error(ErrorCode::NotImplemented, &e.to_string()),
         // Internal I/O, serde and segment text (local paths among it) goes
@@ -27471,6 +28172,8 @@ mod tests {
             description: String::new(),
             scopes: kosha_control::Scopes::ALL,
             namespaces: None,
+            mandatory_filter: None,
+            excluded_fields: None,
             expires_at: None,
             last_used_at: None,
             created_at: 0,
@@ -27651,6 +28354,8 @@ mod tests {
             description: String::new(),
             scopes: kosha_control::Scopes::ALL,
             namespaces: None,
+            mandatory_filter: None,
+            excluded_fields: None,
             expires_at,
             last_used_at: None,
             created_at: 0,
@@ -40517,7 +41222,12 @@ mod tests {
     #[test]
     fn without_limits_config_nothing_is_limited() {
         let state = test_state();
-        assert!(!state.tenant_limits.enabled());
+        // #989: built-in fallback QPS/concurrency caps are active by default,
+        // while namespace/doc/write quotas remain unset so normal traffic passes.
+        assert_eq!(
+            state.tenant_limits.limits("acme"),
+            tenant_limits::default_fallback_limits()
+        );
         for i in 0..30 {
             let created = as_tenant(
                 &state,
@@ -40781,6 +41491,148 @@ mod internal_tls_tests {
             "ingest should rebase on demand when requested version is ahead"
         );
         assert_eq!(tail.manifest_version, v1 + 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_replace_if_exists_and_null_field_removal() {
+        let dir =
+            std::env::temp_dir().join(format!("kosha-http-replace-983-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = AppState::new(dir.clone());
+        let ns = "dev/replace-983";
+
+        // Index one document.
+        let idx_body = serde_json::json!({
+            "namespace": ns,
+            "documents": [{
+                "id": "doc-1",
+                "fields": [
+                    {"name": "tag", "field_type": "Keyword", "value": "secret"},
+                    {"name": "title", "field_type": "Text", "value": "hello world"}
+                ]
+            }]
+        });
+        let r = handle_index(&serde_json::to_vec(&idx_body).unwrap(), &state);
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+
+        // Replace with if_exists=true: doc-1 updated + `tag` removed via value:null; ghost skipped.
+        let rep_body = serde_json::json!({
+            "namespace": ns,
+            "if_exists": true,
+            "documents": [
+                {
+                    "id": "doc-1",
+                    "fields": [
+                        {"name": "tag", "value": null},
+                        {"name": "state", "field_type": "Keyword", "value": "clean"}
+                    ]
+                },
+                {
+                    "id": "ghost-1",
+                    "fields": [
+                        {"name": "state", "field_type": "Keyword", "value": "phantom"}
+                    ]
+                }
+            ]
+        });
+        let r = handle_replace(&serde_json::to_vec(&rep_body).unwrap(), &state);
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        let body: serde_json::Value =
+            serde_json::from_str(r.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["indexed_count"], 1);
+        assert_eq!(body["results"][0]["id"], "doc-1");
+        assert_eq!(body["results"][0]["status"], "applied");
+        assert_eq!(body["results"][1]["id"], "ghost-1");
+        assert_eq!(body["results"][1]["status"], "skipped");
+
+        // Confirm ghost-1 was NOT created.
+        let ex_body = serde_json::json!({"namespace": ns, "ids": ["doc-1", "ghost-1"]});
+        let r = handle_exists(&serde_json::to_vec(&ex_body).unwrap(), &state);
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        let ex: serde_json::Value =
+            serde_json::from_str(r.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(ex["existing"], serde_json::json!(["doc-1"]));
+
+        // Confirm `tag` no longer matches filter search, while `state=clean` matches doc-1.
+        let q_removed = serde_json::json!({
+            "namespace": ns,
+            "query_text": "",
+            "filter": {"term": {"tag": "secret"}}
+        });
+        let r = handle_search_post(&serde_json::to_vec(&q_removed).unwrap(), &state);
+        let j: serde_json::Value =
+            serde_json::from_str(r.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(j["results"].as_array().unwrap().len(), 0);
+
+        let q_state = serde_json::json!({
+            "namespace": ns,
+            "query_text": "",
+            "filter": {"term": {"state": "clean"}}
+        });
+        let r = handle_search_post(&serde_json::to_vec(&q_state).unwrap(), &state);
+        let j: serde_json::Value =
+            serde_json::from_str(r.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(j["results"].as_array().unwrap().len(), 1);
+        assert_eq!(j["results"][0]["doc_id"], "doc-1");
+
+        // Contradictory if_exists + condition.not_exists -> 400.
+        let bad = serde_json::json!({
+            "namespace": ns,
+            "if_exists": true,
+            "condition": {"not_exists": true},
+            "documents": [{"id": "doc-1", "fields": []}]
+        });
+        let r = handle_replace(&serde_json::to_vec(&bad).unwrap(), &state);
+        assert!(r.starts_with("HTTP/1.1 400"), "{r}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn standalone_local_control_store_survives_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "kosha-standalone-restart-984-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ns = "dev/survive-984";
+
+        // Boot 1: index + flush + verify searchable.
+        {
+            let state = AppState::new(dir.clone());
+            let idx_body = serde_json::json!({
+                "namespace": ns,
+                "documents": [{
+                    "id": "d1",
+                    "fields": [
+                        {"name": "content", "field_type": "Text", "value": "fiduciary duty contract"}
+                    ]
+                }]
+            });
+            let r = handle_index(&serde_json::to_vec(&idx_body).unwrap(), &state);
+            assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+            let fl_body = serde_json::json!({"namespace": ns});
+            let r = handle_flush(&serde_json::to_vec(&fl_body).unwrap(), &state);
+            assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        }
+
+        // Boot 2: fresh AppState on the same KOSHA_DATA_DIR (no DATABASE_URL).
+        {
+            let state = AppState::new(dir.clone());
+            let q_body = serde_json::json!({
+                "namespace": ns,
+                "query_text": "fiduciary",
+                "fields": ["content"]
+            });
+            let r = handle_search_post(&serde_json::to_vec(&q_body).unwrap(), &state);
+            assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+            let j: serde_json::Value =
+                serde_json::from_str(r.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(j["results"].as_array().unwrap().len(), 1);
+            assert_eq!(j["results"][0]["doc_id"], "d1");
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
