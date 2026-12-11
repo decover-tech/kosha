@@ -31790,7 +31790,7 @@ mod corpus_stats_tests {
             },
         ] {
             for text in ["alpha", "kappa", "beta gamma", "theta iota kappa"] {
-                let mut q = query(text, 100_000);
+                let mut q = query(text, 10_000);
                 q.bm25_params = params.clone();
                 q.operator = Some(kosha_core::QueryOperator::Or);
                 let analysis = QueryAnalysis::new(&q);

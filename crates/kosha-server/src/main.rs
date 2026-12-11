@@ -40735,7 +40735,12 @@ mod tests {
     #[test]
     fn without_limits_config_nothing_is_limited() {
         let state = test_state();
-        assert!(!state.tenant_limits.enabled());
+        // #989: built-in fallback QPS/concurrency caps are active by default,
+        // while namespace/doc/write quotas remain unset so normal traffic passes.
+        assert_eq!(
+            state.tenant_limits.limits("acme"),
+            tenant_limits::default_fallback_limits()
+        );
         for i in 0..30 {
             let created = as_tenant(
                 &state,

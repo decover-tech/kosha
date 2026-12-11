@@ -37,6 +37,15 @@ fn node_with_local_shards() -> (FakeS3, kosha_core::Manifest, AppState, PathBuf)
     (s3, manifest, state, seg)
 }
 
+fn shard_for(seg: &Path, term: &str) -> String {
+    let footer = SegmentReader::read_footer(seg).unwrap();
+    let shards = footer
+        .posting_blob_shards
+        .unwrap_or(kosha_segment::POSTING_BLOB_SHARDS as u32) as usize;
+    let raw = [kosha_segment::posting_blob_file_for_term(term)];
+    kosha_segment::segment_posting_blob_files(&raw, shards)[0].clone()
+}
+
 fn ensure(state: &AppState, manifest: &kosha_core::Manifest, seg: &Path) -> HydrationOutcome {
     let terms = vec!["alpha".to_string()];
     let files = vec![kosha_segment::posting_blob_file_for_term("alpha")];
@@ -53,7 +62,7 @@ fn ensure(state: &AppState, manifest: &kosha_core::Manifest, seg: &Path) -> Hydr
 #[test]
 fn a_presence_miss_with_local_shards_does_not_read_the_term_table() {
     let (s3, manifest, state, seg) = node_with_local_shards();
-    let shard = kosha_segment::posting_blob_file_for_term("alpha");
+    let shard = shard_for(&seg, "alpha");
     assert!(seg.join(&shard).is_file(), "the shard is whole and local");
 
     let outcome = ensure(&state, &manifest, &seg);
@@ -83,7 +92,7 @@ fn a_presence_miss_with_local_shards_does_not_read_the_term_table() {
 #[test]
 fn a_missing_shard_still_plans_from_the_term_table() {
     let (_s3, manifest, state, seg) = node_with_local_shards();
-    fs::remove_file(seg.join(kosha_segment::posting_blob_file_for_term("alpha"))).unwrap();
+    fs::remove_file(seg.join(shard_for(&seg, "alpha"))).unwrap();
 
     let outcome = ensure(&state, &manifest, &seg);
     assert!(
@@ -137,7 +146,7 @@ fn shards_local_and_ranged_presence_agree_after_a_failed_span_write() {
         .unwrap()
         .to_string_lossy()
         .into_owned();
-    let shard = kosha_segment::posting_blob_file_for_term("alpha");
+    let shard = shard_for(&seg, "alpha");
     let cache = state.posting_blob_presence.lock().unwrap();
     let hits = posting_blob_cache_lookup(&cache, NS, manifest.version, state.presence_generation());
     assert!(
@@ -282,7 +291,7 @@ fn blocked_whole_local_segment_hits_presence_cache_on_repeats() {
 
     // Call #1: misses presence, verifies whole inverted.idx + shard on NVMe
     // with zero S3 GETs, and records both into `posting_blob_presence`.
-    let alpha_shard = kosha_segment::posting_blob_file_for_term("alpha");
+    let alpha_shard = shard_for(&seg, "alpha");
     assert!(seg.join("inverted.idx").is_file());
     assert!(seg.join(&alpha_shard).is_file());
     let o1 = run(&["alpha"]);

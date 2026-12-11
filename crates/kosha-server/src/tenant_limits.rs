@@ -665,6 +665,11 @@ fn default_tenant_limits_from_lookup(get: impl Fn(&str) -> Option<String>) -> Op
     }
 }
 
+#[cfg(test)]
+pub(crate) fn default_fallback_limits() -> Option<TenantLimits> {
+    default_tenant_limits_from_lookup(|name| std::env::var(name).ok())
+}
+
 /// Enforces each tenant's [`TenantLimits`] on this pod. See the module doc.
 pub(crate) struct TenantLimiter {
     provider: Option<Arc<dyn LimitsProvider>>,
