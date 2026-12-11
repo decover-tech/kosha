@@ -662,6 +662,8 @@ fn booting_twice_on_one_database_creates_every_table_once() {
             description: "kept".to_string(),
             scopes: kosha_control::Scopes::ALL,
             namespaces: None,
+            mandatory_filter: None,
+            excluded_fields: None,
             expires_at: None,
         })
         .unwrap();
@@ -981,6 +983,8 @@ fn postgres_records_namespace_and_tenant_deletions() {
         description: description.to_string(),
         scopes: kosha_control::Scopes::ALL,
         namespaces: None,
+        mandatory_filter: None,
+        excluded_fields: None,
         expires_at: None,
     };
     let key = store

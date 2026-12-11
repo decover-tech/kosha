@@ -313,6 +313,7 @@ const MIGRATIONS: &[Migration] = &[
     migration!("018_org_network_policies.sql", "migration 018 failed"),
     // Pinned query pool membership and per-replica readiness (#808).
     migration!("019_pinned_pool.sql", "migration 019 failed"),
+    migration!("020_api_key_dls_fls.sql", "migration 020 failed"),
 ];
 
 /// The migrator's own bookkeeping: one row per embedded migration file

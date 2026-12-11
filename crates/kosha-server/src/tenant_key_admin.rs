@@ -42,7 +42,7 @@
 
 use crate::api_error::api_error_status;
 use crate::api_key_admin::{
-    bad_request, parse_expiry, parse_grant, parse_key_ref, parse_overlap, Rejection,
+    bad_request, parse_dls_fls, parse_expiry, parse_grant, parse_key_ref, parse_overlap, Rejection,
 };
 use kosha_control::{KeyAuthority, Scopes};
 
@@ -58,6 +58,8 @@ pub(crate) struct KeyRequest {
     pub namespaces: Option<Vec<String>>,
     /// Unix seconds.
     pub expires_at: Option<i64>,
+    pub mandatory_filter: Option<serde_json::Value>,
+    pub excluded_fields: Option<Vec<String>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -146,11 +148,14 @@ fn parse(method: &str, sub: &str, body: &[u8], now: i64) -> Result<Action, Rejec
                 )));
             }
             let (scopes, namespaces) = parse_grant(&req)?;
+            let (mandatory_filter, excluded_fields) = parse_dls_fls(&req)?;
             Ok(Action::Create(KeyRequest {
                 description: description.to_string(),
                 scopes,
                 namespaces,
                 expires_at: parse_expiry(&req, now)?,
+                mandatory_filter,
+                excluded_fields,
             }))
         }
         ("POST", "/rotate") => {
@@ -217,11 +222,13 @@ mod core {
         actor: &str,
     ) -> Result<IssuedApiKey, Rejection> {
         let new = authority
-            .grant(
+            .grant_with_policy(
                 request.description,
                 request.scopes,
                 request.namespaces,
                 request.expires_at,
+                request.mandatory_filter,
+                request.excluded_fields,
             )
             .map_err(|e| (403, e))?;
         let _registry = keys.registry_guard();
@@ -407,6 +414,8 @@ mod tests {
             description: String::new(),
             scopes: None,
             namespaces: None,
+            mandatory_filter: None,
+            excluded_fields: None,
             expires_at: None,
         });
         assert_eq!(post("", "{}"), Ok(expected));
@@ -422,6 +431,8 @@ mod tests {
                 description: "ci".into(),
                 scopes: Some(Scopes::of(&[Scope::Read])),
                 namespaces: Some(vec!["docs".into()]),
+                mandatory_filter: None,
+                excluded_fields: None,
                 expires_at: Some(NOW + 60),
             }))
         );

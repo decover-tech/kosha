@@ -465,6 +465,8 @@ fn dispatch(
                         description: key.description.clone(),
                         scopes: kosha_control::Scopes::ALL,
                         namespaces: None,
+                        mandatory_filter: None,
+                        excluded_fields: None,
                         expires_at: None,
                         last_used_at: None,
                         created_at: crate::auth::unix_now(),

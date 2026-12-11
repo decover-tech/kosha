@@ -204,6 +204,8 @@ fn privatelink_proxy_v2_and_org_policy_end_to_end() {
         description: "privatelink-key".into(),
         scopes: kosha_control::Scopes::ALL,
         namespaces: None,
+        mandatory_filter: None,
+        excluded_fields: None,
         expires_at: None,
         last_used_at: None,
         created_at: auth::unix_now(),

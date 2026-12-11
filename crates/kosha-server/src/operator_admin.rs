@@ -553,6 +553,8 @@ mod tests {
             description: "on call".into(),
             scopes: kosha_control::Scopes::NONE,
             namespaces: None,
+            mandatory_filter: None,
+            excluded_fields: None,
             expires_at: Some(NOW - 1),
             last_used_at: Some(NOW - 5),
             created_at: NOW - 10,

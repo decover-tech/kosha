@@ -305,6 +305,31 @@ pub fn authorize(
             principal.scopes.names().join(", ")
         ));
     }
+    // DLS/FLS-restricted credentials cannot dump raw namespaces via exports or
+    // run unchecked document mutations that could bypass row/field visibility (#991).
+    if principal.has_dls_or_fls() {
+        let bare = path.split('?').next().unwrap_or(path);
+        if crate::exports::parse_route(method, path).is_some() {
+            return Err(
+                "this credential carries document-level or field-level security restrictions \
+                 and cannot use raw namespace exports"
+                    .into(),
+            );
+        }
+        if bare == "/replace"
+            || bare.ends_with("/replace")
+            || bare.ends_with("/update")
+            || bare.ends_with("/_bulk")
+            || bare.contains("/_update")
+            || bare.contains("/_update_by_query")
+        {
+            return Err(
+                "this credential carries document-level or field-level security restrictions \
+                 and cannot run raw document update/replace/bulk routes"
+                    .into(),
+            );
+        }
+    }
     let Some(allowed) = principal.namespaces.as_deref() else {
         return Ok(());
     };
@@ -341,6 +366,9 @@ mod tests {
             namespaces: namespaces.map(|ns| ns.iter().map(|n| n.to_string()).collect()),
             expires_at: None,
             key_id: None,
+            mandatory_filter: None,
+            mandatory_filter_json: None,
+            excluded_fields: None,
         }
     }
 

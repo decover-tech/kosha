@@ -1559,6 +1559,8 @@ impl Ctx<'_> {
             description: created.listed.description.clone(),
             scopes,
             namespaces: None,
+            mandatory_filter: None,
+            excluded_fields: None,
             expires_at,
             last_used_at: None,
             created_at: crate::auth::unix_now(),

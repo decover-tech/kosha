@@ -146,11 +146,24 @@ pub(crate) fn search_multi(
         Ok(c) => c.unwrap_or_else(|| state.default_consistency()),
         Err(e) => return Err(bad_request(e)),
     };
-    let orig_query: SearchQuery = serde_json::from_value(Value::Object(request.clone()))
+    let mut orig_query: SearchQuery = serde_json::from_value(Value::Object(request.clone()))
         .map_err(|e| bad_request(format!("invalid search query: {e}")))?;
     orig_query
         .validate()
         .map_err(|e| bad_request(e.to_string()))?;
+    if let Some(principal) = crate::authz::current_principal() {
+        orig_query
+            .apply_dls_fls(
+                principal.mandatory_filter.as_deref(),
+                principal.excluded_fields.as_deref(),
+            )
+            .map_err(|msg| OsError {
+                status: 403,
+                kind: "security_exception",
+                reason: msg,
+            })?;
+    }
+    let orig_query = orig_query;
 
     if targets.is_empty() {
         let aggs = finish_aggregations(&orig_query, HashMap::new())

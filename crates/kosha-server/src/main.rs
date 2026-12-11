@@ -100,6 +100,7 @@ mod id_index_fetch_tests;
 mod ingest_stats;
 mod internal_tls;
 mod ip_allowlist;
+mod jwt_auth;
 #[cfg(all(test, feature = "s3"))]
 mod lazy_deletes_tests;
 mod mailer;
@@ -10813,11 +10814,8 @@ fn redact_database_url(url: &str) -> String {
 
 // ─── Main ───────────────────────────────────────────────────────────────────
 
-/// The empty probe query boot warmup and the manifest refresher hydrate
-/// with: no terms, filters or kNN, so only the scoring scaffolding
-/// (`footer.json`, `inverted.idx`, `doc_store.offsets`) is fetched.
-#[cfg(any(feature = "s3", test))]
-fn warmup_probe_query() -> kosha_core::SearchQuery {
+/// Empty search query template used by boot warmup and internal DLS lookups.
+fn empty_search_query() -> kosha_core::SearchQuery {
     kosha_core::SearchQuery {
         sparse_knn: None,
         query_text: String::new(),
@@ -10850,6 +10848,80 @@ fn warmup_probe_query() -> kosha_core::SearchQuery {
     }
 }
 
+/// The empty probe query boot warmup and the manifest refresher hydrate
+/// with: no terms, filters or kNN, so only the scoring scaffolding
+/// (`footer.json`, `inverted.idx`, `doc_store.offsets`) is fetched.
+#[cfg(any(feature = "s3", test))]
+fn warmup_probe_query() -> kosha_core::SearchQuery {
+    empty_search_query()
+}
+
+/// Enforce production security invariants when `KOSHA_ENV=production` (or
+/// `prod`) is set (#991). Fails closed before opening listeners or loading
+/// keys so insecure defaults cannot slip into production deployments.
+pub(crate) fn check_production_hardening_from(
+    var: impl Fn(&str) -> Option<String>,
+) -> Result<(), String> {
+    let env_val = var("KOSHA_ENV").unwrap_or_default();
+    if !matches!(
+        env_val.trim().to_ascii_lowercase().as_str(),
+        "production" | "prod"
+    ) {
+        return Ok(());
+    }
+    let mut errors = Vec::new();
+    let norm = |name: &str| {
+        var(name)
+            .map(|v| v.trim().to_ascii_lowercase())
+            .filter(|v| !v.is_empty())
+    };
+    if norm("KOSHA_AUTH").as_deref() == Some("disabled") {
+        errors.push("KOSHA_AUTH=disabled is forbidden under KOSHA_ENV=production");
+    }
+    if norm("KOSHA_INTERNAL_TLS").as_deref() != Some("required") {
+        errors.push("KOSHA_INTERNAL_TLS=required must be set under KOSHA_ENV=production");
+    }
+    if norm("KOSHA_ADMIN_API_KEY").is_some()
+        && norm("KOSHA_ADMIN_BOOTSTRAP_KEY").as_deref() != Some("disabled")
+    {
+        errors.push(
+            "KOSHA_ADMIN_API_KEY requires KOSHA_ADMIN_BOOTSTRAP_KEY=disabled under KOSHA_ENV=production",
+        );
+    }
+    if matches!(
+        norm("KOSHA_LEGACY_ROUTES").as_deref(),
+        Some("on" | "1" | "true")
+    ) {
+        errors.push("KOSHA_LEGACY_ROUTES=on is forbidden under KOSHA_ENV=production");
+    }
+    if matches!(
+        norm("KOSHA_DELETION_PURGE_INTERVAL_MS").as_deref(),
+        Some("0" | "off" | "false")
+    ) {
+        errors
+            .push("KOSHA_DELETION_PURGE_INTERVAL_MS cannot be disabled under KOSHA_ENV=production");
+    }
+    if norm("KOSHA_S3_BUCKET").is_some()
+        && !matches!(norm("KOSHA_S3_SSE").as_deref(), Some("aes256" | "aws:kms"))
+    {
+        errors.push(
+            "KOSHA_S3_SSE=AES256 or KOSHA_S3_SSE=aws:kms is required when KOSHA_S3_BUCKET is set under KOSHA_ENV=production",
+        );
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "KOSHA_ENV=production startup hardening check failed:\n  - {}",
+            errors.join("\n  - ")
+        ))
+    }
+}
+
+fn check_production_hardening() -> Result<(), String> {
+    check_production_hardening_from(|name| std::env::var(name).ok())
+}
+
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("migrate-namespace") {
         std::process::exit(namespace_migrate::main(std::env::args().skip(2)));
@@ -10873,6 +10945,11 @@ fn main() {
         }
     }
 
+    // Enforce production hardening profile before opening sockets or loading
+    // keys (#991).
+    if let Err(message) = check_production_hardening() {
+        fatal(&message);
+    }
     // TLS to Postgres (#343): under KOSHA_INTERNAL_TLS=required a
     // DATABASE_URL that does not force TLS stops the pod here, before the
     // first connection (the API-key load just below).
@@ -14585,6 +14662,65 @@ fn handle_exists(body: &[u8], state: &AppState) -> String {
         Err(e) => return api_error(ErrorCode::InvalidArgument, &format!("invalid JSON: {e}")),
     };
 
+    // Document-level security (#991): never leak existence of documents outside
+    // the principal's mandatory filter.
+    if let Some(mandatory) = authz::current_principal().and_then(|p| p.mandatory_filter) {
+        if request.ids.is_empty() {
+            return json_ok(&serde_json::json!({
+                "namespace": request.namespace.0,
+                "existing": Vec::<String>::new(),
+                "missing": Vec::<String>::new(),
+            }));
+        }
+        let view = match state.search_view(&request.namespace, unindexed::Consistency::Strong, None)
+        {
+            Ok(Some(v)) => v,
+            Ok(None) => return namespace_not_found(&request.namespace.0),
+            Err(resp) => return resp,
+        };
+        let mut existing = std::collections::HashSet::new();
+        for chunk in request.ids.chunks(kosha_core::DEFAULT_MAX_RESULTS.max(1)) {
+            let ids_clause = kosha_core::FilterClause::Ids {
+                ids: kosha_core::IdsFilter {
+                    values: chunk.to_vec(),
+                },
+            };
+            let filter = kosha_core::merge_mandatory_filter(Some(ids_clause), (*mandatory).clone());
+            let mut q = empty_search_query();
+            q.max_results = chunk.len();
+            q.filter = Some(filter);
+            q.source_includes = Some(Vec::new());
+            q.no_cache = Some(true);
+            match state.searcher.search(
+                &request.namespace,
+                &view.search,
+                &q,
+                Some(&view.search.tombstones),
+            ) {
+                Ok(res) => {
+                    for hit in res.results {
+                        existing.insert(hit.doc_id);
+                    }
+                }
+                Err(e) => return server_error("exists error", &e),
+            }
+        }
+        let mut present = Vec::new();
+        let mut missing = Vec::new();
+        for id in &request.ids {
+            if existing.contains(&kosha_core::DocumentId(id.clone())) {
+                present.push(id.clone());
+            } else {
+                missing.push(id.clone());
+            }
+        }
+        return json_ok(&serde_json::json!({
+            "namespace": request.namespace.0,
+            "existing": present,
+            "missing": missing,
+        }));
+    }
+
     let ids: Vec<kosha_core::DocumentId> = request
         .ids
         .iter()
@@ -15987,6 +16123,35 @@ fn handle_delete(body: &[u8], state: &AppState) -> String {
         Ok(t) => t,
         Err(e) => return api_error(ErrorCode::InvalidArgument, &e),
     };
+    // Document-level security (#991): scope deletes to the principal's
+    // mandatory filter so a restricted credential cannot delete hidden rows.
+    let target =
+        if let Some(mandatory) = authz::current_principal().and_then(|p| p.mandatory_filter) {
+            match target {
+                DeleteTarget::Filter(filter) => DeleteTarget::Filter(
+                    kosha_core::merge_mandatory_filter(Some(filter), (*mandatory).clone()),
+                ),
+                DeleteTarget::Ids(ids) => {
+                    let ids_clause = kosha_core::FilterClause::Ids {
+                        ids: kosha_core::IdsFilter {
+                            values: ids.into_iter().map(|id| id.0).collect(),
+                        },
+                    };
+                    DeleteTarget::Filter(kosha_core::merge_mandatory_filter(
+                        Some(ids_clause),
+                        (*mandatory).clone(),
+                    ))
+                }
+                DeleteTarget::Versioned { .. } => {
+                    return api_error(
+                        ErrorCode::PermissionDenied,
+                        "versioned deletes are not permitted with a document-level security filter",
+                    );
+                }
+            }
+        } else {
+            target
+        };
 
     match target {
         DeleteTarget::Filter(filter) => {
@@ -16606,6 +16771,29 @@ fn search_post_in(
     // result cache (the searcher checks again for non-HTTP callers).
     if let Err(e) = query.validate() {
         return search_error_response(&e);
+    }
+    // Enforce document- and field-level security (#991) BEFORE result-cache
+    // keying so restricted and unrestricted principals never share cache rows.
+    if let Some(principal) = authz::current_principal() {
+        if let Some(excluded) = principal.excluded_fields.as_deref() {
+            for spec in &compute {
+                if kosha_core::field_is_excluded(&spec.field, excluded) {
+                    return api_error(
+                        ErrorCode::PermissionDenied,
+                        &format!(
+                            "compute field '{}' is excluded by this credential's field-level security policy",
+                            spec.field
+                        ),
+                    );
+                }
+            }
+        }
+        if let Err(msg) = query.apply_dls_fls(
+            principal.mandatory_filter.as_deref(),
+            principal.excluded_fields.as_deref(),
+        ) {
+            return api_error(ErrorCode::PermissionDenied, &msg);
+        }
     }
     // `knn.query_text` becomes `knn.vector` here (#209), before the cache
     // key and the searcher see the query.
@@ -17690,7 +17878,7 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
         (Err(e), _) | (_, Err(e)) => return api_error(ErrorCode::InvalidArgument, &e),
     };
 
-    let query = SearchQuery {
+    let mut query = SearchQuery {
         sparse_knn: None,
         query_text,
         max_results,
@@ -17733,6 +17921,15 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
     if let Err(e) = query.validate() {
         return search_error_response(&e);
     }
+    if let Some(principal) = authz::current_principal() {
+        if let Err(msg) = query.apply_dls_fls(
+            principal.mandatory_filter.as_deref(),
+            principal.excluded_fields.as_deref(),
+        ) {
+            return api_error(ErrorCode::PermissionDenied, &msg);
+        }
+    }
+    let query = query;
     let consistency = match params.get("consistency") {
         None => state.default_consistency(),
         Some(raw) => match unindexed::Consistency::parse(raw) {
@@ -19059,7 +19256,7 @@ pub(crate) fn handle_complete_with_ns(
         Ok(v) => v,
         Err(e) => return api_error(ErrorCode::InvalidArgument, &e),
     };
-    let req: kosha_core::CompleteRequest = match serde_json::from_value(body_val) {
+    let mut req: kosha_core::CompleteRequest = match serde_json::from_value(body_val) {
         Ok(r) => r,
         Err(e) => {
             return api_error(
@@ -19070,6 +19267,37 @@ pub(crate) fn handle_complete_with_ns(
     };
     if let Err(e) = req.validate() {
         return api_error(ErrorCode::InvalidQuery, &e);
+    }
+    // Enforce DLS/FLS on `/complete` (#991).
+    if let Some(principal) = authz::current_principal() {
+        if let Some(excluded) = principal.excluded_fields.as_deref() {
+            if kosha_core::field_is_excluded(&req.field, excluded) {
+                return api_error(
+                    ErrorCode::PermissionDenied,
+                    &format!(
+                        "field '{}' is excluded by this credential's field-level security policy",
+                        req.field
+                    ),
+                );
+            }
+            if let Some(ref wf) = req.weight_field {
+                if kosha_core::field_is_excluded(wf, excluded) {
+                    return api_error(
+                        ErrorCode::PermissionDenied,
+                        &format!(
+                            "weight_field '{}' is excluded by this credential's field-level security policy",
+                            wf
+                        ),
+                    );
+                }
+            }
+        }
+        if let Some(mandatory) = principal.mandatory_filter.as_deref() {
+            req.filter = Some(kosha_core::merge_mandatory_filter(
+                req.filter.take(),
+                mandatory.clone(),
+            ));
+        }
     }
     let ns = NamespaceId(scoped_ns);
     let view = match state.search_view(&ns, consistency, max_staleness) {
@@ -27457,6 +27685,8 @@ mod tests {
             description: String::new(),
             scopes: kosha_control::Scopes::ALL,
             namespaces: None,
+            mandatory_filter: None,
+            excluded_fields: None,
             expires_at: None,
             last_used_at: None,
             created_at: 0,
@@ -27637,6 +27867,8 @@ mod tests {
             description: String::new(),
             scopes: kosha_control::Scopes::ALL,
             namespaces: None,
+            mandatory_filter: None,
+            excluded_fields: None,
             expires_at,
             last_used_at: None,
             created_at: 0,

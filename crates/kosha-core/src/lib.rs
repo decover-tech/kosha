@@ -7648,6 +7648,211 @@ impl SearchQuery {
     }
 }
 
+/// Combine an optional request filter with a mandatory document-level security
+/// (DLS) filter using logical AND (`bool.must`) (#991).
+pub fn merge_mandatory_filter(
+    existing: Option<FilterClause>,
+    mandatory: FilterClause,
+) -> FilterClause {
+    match existing {
+        None => mandatory,
+        Some(existing) => FilterClause::Bool {
+            bool: BoolFilter {
+                must: vec![existing, mandatory],
+                must_not: Vec::new(),
+                should: Vec::new(),
+                minimum_should_match: 0,
+            },
+        },
+    }
+}
+
+/// Whether `field` (or its base field when `.keyword`/`.raw` is used) is
+/// barred by a principal's field-level security (FLS) `excluded_fields` list (#991).
+pub fn field_is_excluded(field: &str, excluded: &[String]) -> bool {
+    let base = base_field_name(field);
+    excluded.iter().any(|pat| {
+        field_pattern_matches(pat, field)
+            || field_pattern_matches(pat, base)
+            || field_pattern_matches(base_field_name(pat), base)
+    })
+}
+
+fn agg_references_excluded_field<'a>(agg: &'a Aggregation, excluded: &[String]) -> Option<&'a str> {
+    let direct: Vec<&str> = match agg {
+        Aggregation::Terms { terms, .. } => vec![terms.field.as_str()],
+        Aggregation::Cardinality { cardinality } => vec![cardinality.field.as_str()],
+        Aggregation::Composite { composite, .. } => composite
+            .sources
+            .iter()
+            .flat_map(|s| s.source.values().map(|t| t.terms.field.as_str()))
+            .collect(),
+        Aggregation::Min { min } => vec![min.field.as_str()],
+        Aggregation::Max { max } => vec![max.field.as_str()],
+        Aggregation::Sum { sum } => vec![sum.field.as_str()],
+        Aggregation::Avg { avg } => vec![avg.field.as_str()],
+        Aggregation::ValueCount { value_count } => vec![value_count.field.as_str()],
+        Aggregation::Percentiles { percentiles } => vec![percentiles.field.as_str()],
+        Aggregation::Stats { stats } => vec![stats.field.as_str()],
+        Aggregation::ExtendedStats { extended_stats } => vec![extended_stats.field.as_str()],
+        Aggregation::Histogram { histogram, .. } => vec![histogram.field.as_str()],
+        Aggregation::DateHistogram { date_histogram, .. } => vec![date_histogram.field.as_str()],
+        Aggregation::Nested { nested, .. } => vec![nested.path.as_str()],
+        Aggregation::Filters { .. } | Aggregation::ReverseNested { .. } => Vec::new(),
+    };
+    if let Some(hit) = direct.into_iter().find(|f| field_is_excluded(f, excluded)) {
+        return Some(hit);
+    }
+    if let Some(subs) = agg.sub_aggregations() {
+        for sub in subs.values() {
+            if let Some(hit) = agg_references_excluded_field(sub, excluded) {
+                return Some(hit);
+            }
+        }
+    }
+    None
+}
+
+impl SearchQuery {
+    /// Enforce document-level security (`mandatory_filter`) and field-level
+    /// security (`excluded_fields`) on this search query (#991).
+    ///
+    /// Must be called BEFORE caching (`canonical_query_for_cache`) and before
+    /// execution so results for restricted callers cannot bypass filters, leak
+    /// excluded fields via `_source`/highlights/aggregations/sort/collapse, or
+    /// collide in the result cache with unrestricted callers.
+    pub fn apply_dls_fls(
+        &mut self,
+        mandatory_filter: Option<&FilterClause>,
+        excluded_fields: Option<&[String]>,
+    ) -> Result<(), String> {
+        if let Some(excluded) = excluded_fields.filter(|e| !e.is_empty()) {
+            let check_filter = |f: &FilterClause| -> Result<(), String> {
+                let mut forbidden: Option<String> = None;
+                f.for_each_field(&mut |field| {
+                    if forbidden.is_none() && field_is_excluded(field, excluded) {
+                        forbidden = Some(field.to_string());
+                    }
+                });
+                f.for_each_token_field(&mut |field| {
+                    if forbidden.is_none() && field_is_excluded(field, excluded) {
+                        forbidden = Some(field.to_string());
+                    }
+                });
+                if let Some(field) = forbidden {
+                    return Err(format!("filter references excluded field '{field}'"));
+                }
+                Ok(())
+            };
+            if let Some(ref f) = self.filter {
+                check_filter(f)?;
+            }
+            if let Some(RankBy::Fusion(ref fusion)) = self.rank_by {
+                for sub in &fusion.rrf.queries {
+                    if let Some(ref f) = sub.filter {
+                        check_filter(f)?;
+                    }
+                    if let Some(ref knn) = sub.knn {
+                        if field_is_excluded(&knn.field, excluded) {
+                            return Err(format!(
+                                "knn subquery references excluded field '{}'",
+                                knn.field
+                            ));
+                        }
+                    }
+                    for field in &sub.fields {
+                        let base = field.split('^').next().unwrap_or(field);
+                        if field_is_excluded(base, excluded) {
+                            return Err(format!("subquery references excluded field '{base}'"));
+                        }
+                    }
+                }
+            }
+            for field in &self.fields {
+                let base = field.split('^').next().unwrap_or(field);
+                if field_is_excluded(base, excluded) {
+                    return Err(format!("query references excluded field '{base}'"));
+                }
+            }
+            if let Some(ref knn) = self.knn {
+                if field_is_excluded(&knn.field, excluded) {
+                    return Err(format!("knn references excluded field '{}'", knn.field));
+                }
+            }
+            if let Some(ref sparse) = self.sparse_knn {
+                if field_is_excluded(&sparse.field, excluded) {
+                    return Err(format!(
+                        "sparse_knn references excluded field '{}'",
+                        sparse.field
+                    ));
+                }
+            }
+            if let Some(ref rerank) = self.rerank {
+                if field_is_excluded(&rerank.field, excluded) {
+                    return Err(format!(
+                        "rerank references excluded field '{}'",
+                        rerank.field
+                    ));
+                }
+            }
+            for agg in self.aggs.values() {
+                if let Some(field) = agg_references_excluded_field(agg, excluded) {
+                    return Err(format!("aggregation references excluded field '{field}'"));
+                }
+            }
+            if let Some(ref c) = self.collapse {
+                if field_is_excluded(&c.field, excluded) {
+                    return Err(format!("collapse references excluded field '{}'", c.field));
+                }
+            }
+            if let Some(ref lp) = self.limit_per {
+                if field_is_excluded(&lp.field, excluded) {
+                    return Err(format!(
+                        "limit_per references excluded field '{}'",
+                        lp.field
+                    ));
+                }
+            }
+            for spec in &self.sort {
+                for field in spec.fields.keys() {
+                    if field != "_score" && field != "_id" && field_is_excluded(field, excluded) {
+                        return Err(format!("sort references excluded field '{field}'"));
+                    }
+                }
+                if let Some(ref geo) = spec.geo_distance {
+                    if field_is_excluded(&geo.field, excluded) {
+                        return Err(format!(
+                            "geo_distance sort references excluded field '{}'",
+                            geo.field
+                        ));
+                    }
+                }
+            }
+            let target = self.source_excludes.get_or_insert_with(Vec::new);
+            for field in excluded {
+                if !target.iter().any(|existing| existing == field) {
+                    target.push(field.clone());
+                }
+            }
+            if let Some(ref mut hl) = self.highlight {
+                hl.fields.retain(|f| !field_is_excluded(&f.name, excluded));
+            }
+        }
+        if let Some(mandatory) = mandatory_filter {
+            self.filter = Some(merge_mandatory_filter(
+                self.filter.take(),
+                mandatory.clone(),
+            ));
+            if let Some(RankBy::Fusion(ref mut fusion)) = self.rank_by {
+                for sub in &mut fusion.rrf.queries {
+                    sub.filter = Some(merge_mandatory_filter(sub.filter.take(), mandatory.clone()));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Whether `field` matches a `_source` pattern, where `*` matches any run
 /// of characters.
 pub fn field_pattern_matches(pattern: &str, field: &str) -> bool {

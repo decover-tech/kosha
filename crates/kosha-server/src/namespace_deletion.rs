@@ -1629,6 +1629,8 @@ mod tests {
             description: String::new(),
             scopes: kosha_control::Scopes::ALL,
             namespaces: None,
+            mandatory_filter: None,
+            excluded_fields: None,
             expires_at: None,
             last_used_at: None,
             created_at: 0,
