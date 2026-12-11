@@ -244,6 +244,8 @@ with `reason` `tenant_queue_full`, whether or not a limits file is set.
 | `KOSHA_TENANT_LIMITS_FILE` | JSON file of plans and per-tenant overrides (format below). A file that cannot be read or parsed at startup stops the pod | unset (no limits) | path |
 | `KOSHA_TENANT_DEFAULT_PLAN` | Plan for tenants without one of their own; overrides the file's `default_plan`. Requires `KOSHA_TENANT_LIMITS_FILE` | file's `default_plan` | plan name |
 | `KOSHA_TENANT_LIMITS_RELOAD_SECS` | How often the file is re-read. A reload that fails keeps the previous limits. `0` never reloads | `30` | seconds |
+| `KOSHA_DEFAULT_TENANT_CONCURRENT_QUERIES` | Built-in per-tenant concurrent search cap layered underneath billing plans and `KOSHA_TENANT_LIMITS_FILE` (#989). `0` disables | `32` | searches |
+| `KOSHA_DEFAULT_TENANT_QPS` | Built-in per-tenant query-rate cap layered underneath billing plans and `KOSHA_TENANT_LIMITS_FILE` (#989). `0` disables | `2000` | queries/sec |
 
 The file:
 
@@ -299,6 +301,10 @@ Read once in `crates/kosha-query/src/lib.rs`.
 | `KOSHA_RANGE_PRUNE_SKIPS_BM25_STATS` | Skip hydrating and opening range-pruned segments solely for namespace-wide BM25 `df` statistics (#702); set to `0`/`off` to force cross-history `df` | `on` | flag |
 | `KOSHA_EXACT_TOTAL_HITS` | Default for `exact_total_hits` when a request omits it | off | flag |
 | `KOSHA_TOTAL_HITS_CAP` | Default `total_hits` cap (`relation: gte` above it). `0` is treated as `1` | `10000` | hits |
+| `KOSHA_MAX_RESULTS` | Hard cap on `max_results` and `from + max_results` (HTTP 400 above it, #989). `0` disables | `10000` | hits |
+| `KOSHA_MAX_KNN_K` | Hard cap on `knn.k` (HTTP 400 above it, #989). `0` disables | `10000` | hits |
+| `KOSHA_MAX_KNN_NUM_CANDIDATES` | Hard cap on `knn.num_candidates` (HTTP 400 above it, #989). `0` disables | `10000` | postings |
+| `KOSHA_MAX_AGG_BUCKETS` | Hard cap on `terms.size` and `composite.size` (HTTP 400 above it, #989). `0` disables | `10000` | buckets |
 | `KOSHA_TWO_TIER_QUERY` | Set to `exact` to try head-only certification on eligible v8 BM25 queries (#387); when off or uncertified, read full postings | off | enum |
 
 ## kNN / vector search

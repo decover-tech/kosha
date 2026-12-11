@@ -32137,7 +32137,7 @@ mod rrf_tests {
             // Far above the corpus size: the vector probe is exhaustive, so
             // the vector retriever's list is exact and the tests below
             // compare fusion, not ANN recall.
-            num_candidates: 100_000,
+            num_candidates: 10_000,
             filter: None,
             vectors: None,
             scoring: None,
@@ -34357,7 +34357,7 @@ mod limit_per_tests {
             k,
             // Exhaustive probe: the tests compare diversification, not
             // ANN recall.
-            num_candidates: 100_000,
+            num_candidates: 10_000,
             filter: None,
             scoring: None,
             vectors: None,
@@ -35264,7 +35264,7 @@ mod rank_by_tests {
             field: "emb".into(),
             vector: unit(0.0),
             k: 15,
-            num_candidates: 100_000,
+            num_candidates: 10_000,
             filter: None,
             scoring: None,
             vectors: None,
@@ -39997,7 +39997,7 @@ mod filtered_knn_tests {
         let corpus = corpus(&dir, 2, 1_000, VectorStoreMode::Sidecar);
         let query = Lcg(11).vector();
         let mut q = knn_query(query, 10, Some(term("s5")));
-        q.knn.as_mut().unwrap().num_candidates = 100_000;
+        q.knn.as_mut().unwrap().num_candidates = 10_000;
         let exact = Searcher::new(dir.clone())
             .search(&corpus.ns, &corpus.manifest, &q, None)
             .unwrap();
@@ -40143,7 +40143,7 @@ mod filtered_knn_tests {
             ] {
                 let label = format!("query {q} {path}");
                 let mut request = knn_query(query.clone(), 10, filter);
-                request.knn.as_mut().unwrap().num_candidates = 100_000;
+                request.knn.as_mut().unwrap().num_candidates = 10_000;
                 let run = |dir: &Path| {
                     let searcher = Searcher::new(dir.to_path_buf());
                     let searcher = match exact_policy {

@@ -3152,6 +3152,54 @@ fn reject_unsupported_percentiles_options(body: &serde_json::Value) -> Result<()
 /// Maximum nesting depth of bucket sub-aggregations (#706).
 pub const MAX_AGG_DEPTH: usize = 4;
 
+/// Default hard cap on `terms.size` and `composite.size` (#989).
+/// Override with `KOSHA_MAX_AGG_BUCKETS` (`0` disables).
+pub const DEFAULT_MAX_AGG_BUCKETS: usize = 10_000;
+
+/// Default hard cap on `max_results` and `from + max_results` (#989).
+/// Override with `KOSHA_MAX_RESULTS` (`0` disables).
+pub const DEFAULT_MAX_RESULTS: usize = 10_000;
+
+/// Default hard cap on `knn.k` (#989).
+/// Override with `KOSHA_MAX_KNN_K` (`0` disables).
+pub const DEFAULT_MAX_KNN_K: usize = 10_000;
+
+/// Default hard cap on `knn.num_candidates` (#989).
+/// Override with `KOSHA_MAX_KNN_NUM_CANDIDATES` (`0` disables).
+pub const DEFAULT_MAX_KNN_NUM_CANDIDATES: usize = 10_000;
+
+fn env_cap_usize(var: &str, default: usize) -> usize {
+    std::env::var(var)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(default)
+}
+
+pub fn max_agg_buckets_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| env_cap_usize("KOSHA_MAX_AGG_BUCKETS", DEFAULT_MAX_AGG_BUCKETS))
+}
+
+pub fn max_results_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| env_cap_usize("KOSHA_MAX_RESULTS", DEFAULT_MAX_RESULTS))
+}
+
+pub fn max_knn_k_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| env_cap_usize("KOSHA_MAX_KNN_K", DEFAULT_MAX_KNN_K))
+}
+
+pub fn max_knn_num_candidates_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        env_cap_usize(
+            "KOSHA_MAX_KNN_NUM_CANDIDATES",
+            DEFAULT_MAX_KNN_NUM_CANDIDATES,
+        )
+    })
+}
+
 /// Aggregation type keys `Aggregation` accepts, as reported in parse errors.
 const AGGREGATION_KEYS: [&str; 16] = [
     "terms",
@@ -3271,7 +3319,24 @@ impl Aggregation {
             }
         }
         let in_nested = in_nested || matches!(self, Aggregation::Nested { .. });
+        let max_buckets = max_agg_buckets_cap();
         match self {
+            Aggregation::Terms { terms, .. } => {
+                if max_buckets > 0 && terms.size > max_buckets {
+                    return Err(in_agg(format!(
+                        "`terms.size` ({}) exceeds maximum of {max_buckets}",
+                        terms.size
+                    )));
+                }
+            }
+            Aggregation::Composite { composite, .. } => {
+                if max_buckets > 0 && composite.size > max_buckets {
+                    return Err(in_agg(format!(
+                        "`composite.size` ({}) exceeds maximum of {max_buckets}",
+                        composite.size
+                    )));
+                }
+            }
             Aggregation::Histogram { histogram, .. } => histogram.validate().map_err(in_agg)?,
             Aggregation::DateHistogram { date_histogram, .. } => {
                 date_histogram.validate().map_err(in_agg)?
@@ -6118,6 +6183,17 @@ impl KnnQuery {
 
     /// Shape checks that need no segment. An `Err` is a client error.
     pub fn validate(&self) -> Result<(), String> {
+        let max_k = max_knn_k_cap();
+        if max_k > 0 && self.k > max_k {
+            return Err(format!("knn.k ({}) exceeds maximum of {max_k}", self.k));
+        }
+        let max_nc = max_knn_num_candidates_cap();
+        if max_nc > 0 && self.num_candidates > max_nc {
+            return Err(format!(
+                "knn.num_candidates ({}) exceeds maximum of {max_nc}",
+                self.num_candidates
+            ));
+        }
         if let Some(ref text) = self.query_text {
             // Exactly one of vector / vectors / query_text.
             if !self.vector.is_empty() || self.vectors.is_some() {
@@ -6855,6 +6931,22 @@ impl SearchQuery {
     /// Request-level checks that do not need any segment: currently the
     /// BM25 parameter ranges. An `Err` is a client error (HTTP 400).
     pub fn validate(&self) -> Result<(), KoshaError> {
+        let max_res = max_results_cap();
+        if max_res > 0 {
+            if self.max_results > max_res {
+                return Err(KoshaError::InvalidQuery(format!(
+                    "max_results ({}) exceeds maximum of {max_res}",
+                    self.max_results
+                )));
+            }
+            let window = self.from.saturating_add(self.max_results);
+            if window > max_res {
+                return Err(KoshaError::InvalidQuery(format!(
+                    "from + max_results ({window}) exceeds maximum of {max_res}; \
+                     use search_after for deep pagination"
+                )));
+            }
+        }
         self.bm25_params
             .validate()
             .map_err(KoshaError::InvalidQuery)?;
@@ -10689,5 +10781,53 @@ mod id_and_uuid_tests {
         ] {
             assert_eq!(canonical_uuid(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn hard_query_caps_reject_unbounded_sizes_and_accept_boundaries() {
+        // max_results boundary
+        let ok: SearchQuery =
+            serde_json::from_str(r#"{"query_text":"a","max_results":10000}"#).unwrap();
+        assert!(ok.validate().is_ok());
+
+        let bad_max: SearchQuery =
+            serde_json::from_str(r#"{"query_text":"a","max_results":10001}"#).unwrap();
+        assert!(bad_max.validate().is_err());
+
+        let bad_window: SearchQuery =
+            serde_json::from_str(r#"{"query_text":"a","from":9995,"max_results":10}"#).unwrap();
+        assert!(bad_window.validate().is_err());
+
+        // knn.k and knn.num_candidates boundaries
+        let ok_knn: SearchQuery = serde_json::from_str(
+            r#"{"query_text":"","knn":{"field":"v","vector":[1.0,0.0],"k":10000,"num_candidates":10000}}"#,
+        )
+        .unwrap();
+        assert!(ok_knn.validate().is_ok());
+
+        let bad_k: SearchQuery = serde_json::from_str(
+            r#"{"query_text":"","knn":{"field":"v","vector":[1.0,0.0],"k":10001,"num_candidates":100}}"#,
+        )
+        .unwrap();
+        assert!(bad_k.validate().is_err());
+
+        let bad_nc: SearchQuery = serde_json::from_str(
+            r#"{"query_text":"","knn":{"field":"v","vector":[1.0,0.0],"k":10,"num_candidates":10001}}"#,
+        )
+        .unwrap();
+        assert!(bad_nc.validate().is_err());
+
+        // terms.size and composite.size boundaries
+        let bad_terms: SearchQuery = serde_json::from_str(
+            r#"{"query_text":"","aggs":{"t":{"terms":{"field":"k","size":10001}}}}"#,
+        )
+        .unwrap();
+        assert!(bad_terms.validate().is_err());
+
+        let bad_comp: SearchQuery = serde_json::from_str(
+            r#"{"query_text":"","aggs":{"c":{"composite":{"size":10001,"sources":[{"a":{"terms":{"field":"k"}}}]}}}}"#,
+        )
+        .unwrap();
+        assert!(bad_comp.validate().is_err());
     }
 }

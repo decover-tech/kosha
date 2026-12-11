@@ -572,6 +572,99 @@ impl Drop for QueryGuard {
     }
 }
 
+/// Default per-tenant concurrent-query cap applied when no plan or limits
+/// file specifies `concurrent_queries` (#989). Override with
+/// `KOSHA_DEFAULT_TENANT_CONCURRENT_QUERIES` (`0` disables).
+pub(crate) const DEFAULT_TENANT_CONCURRENT_QUERIES: u32 = 32;
+
+/// Default per-tenant QPS cap applied when no plan or limits file specifies
+/// `qps` (#989). Override with `KOSHA_DEFAULT_TENANT_QPS` (`0` disables).
+pub(crate) const DEFAULT_TENANT_QPS: u64 = 2_000;
+
+/// Built-in cell-wide fallback limits layered underneath billing plans and
+/// `KOSHA_TENANT_LIMITS_FILE` (#989).
+struct FallbackLimitsProvider {
+    defaults: TenantLimits,
+}
+
+impl LimitsProvider for FallbackLimitsProvider {
+    fn limits(&self, _tenant: &str) -> Option<TenantLimits> {
+        Some(self.defaults)
+    }
+
+    fn default_limits(&self) -> Option<TenantLimits> {
+        Some(self.defaults)
+    }
+
+    fn tenant_overrides(&self, _tenant: &str) -> Option<TenantLimits> {
+        None
+    }
+}
+
+/// Wraps an operator limits provider (`ConfigLimitsProvider`) with built-in
+/// fallback defaults underneath it, keeping explicit file defaults and
+/// per-tenant entries at higher precedence (#989).
+struct WithFallbackLimits {
+    fallback: TenantLimits,
+    inner: Arc<dyn LimitsProvider>,
+}
+
+impl LimitsProvider for WithFallbackLimits {
+    fn limits(&self, tenant: &str) -> Option<TenantLimits> {
+        Some(match self.inner.limits(tenant) {
+            Some(over) => self.fallback.overlay(&over),
+            None => self.fallback,
+        })
+    }
+
+    fn default_limits(&self) -> Option<TenantLimits> {
+        Some(match self.inner.default_limits() {
+            Some(over) => self.fallback.overlay(&over),
+            None => self.fallback,
+        })
+    }
+
+    fn tenant_overrides(&self, tenant: &str) -> Option<TenantLimits> {
+        self.inner.tenant_overrides(tenant)
+    }
+}
+
+fn default_tenant_limits_from_lookup(get: impl Fn(&str) -> Option<String>) -> Option<TenantLimits> {
+    let concurrent_queries = match get("KOSHA_DEFAULT_TENANT_CONCURRENT_QUERIES")
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        Some(raw) => match raw.parse::<u32>() {
+            Ok(0) => None,
+            Ok(v) => Some(v),
+            Err(_) => Some(DEFAULT_TENANT_CONCURRENT_QUERIES),
+        },
+        None => Some(DEFAULT_TENANT_CONCURRENT_QUERIES),
+    };
+    let qps = match get("KOSHA_DEFAULT_TENANT_QPS")
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        Some(raw) => match raw.parse::<f64>() {
+            Ok(v) if v.is_finite() && v == 0.0 => None,
+            Ok(v) if v.is_finite() && v > 0.0 => Some(v),
+            _ => Some(DEFAULT_TENANT_QPS as f64),
+        },
+        None => Some(DEFAULT_TENANT_QPS as f64),
+    };
+    if concurrent_queries.is_none() && qps.is_none() {
+        None
+    } else {
+        Some(TenantLimits {
+            qps,
+            concurrent_queries,
+            ..Default::default()
+        })
+    }
+}
+
 /// Enforces each tenant's [`TenantLimits`] on this pod. See the module doc.
 pub(crate) struct TenantLimiter {
     provider: Option<Arc<dyn LimitsProvider>>,
@@ -602,12 +695,14 @@ impl TenantLimiter {
         }
     }
 
-    /// From `KOSHA_TENANT_LIMITS_FILE`, `KOSHA_TENANT_DEFAULT_PLAN` and
-    /// `KOSHA_TENANT_LIMITS_RELOAD_SECS`. No file: disabled. A file that
-    /// cannot be read or parsed is an error, so a typo cannot silently turn
-    /// limits off.
+    /// From `KOSHA_TENANT_LIMITS_FILE`, `KOSHA_TENANT_DEFAULT_PLAN`,
+    /// `KOSHA_TENANT_LIMITS_RELOAD_SECS`, plus built-in per-tenant fallback
+    /// caps (`KOSHA_DEFAULT_TENANT_CONCURRENT_QUERIES` and
+    /// `KOSHA_DEFAULT_TENANT_QPS`, #989). A file that cannot be read or parsed
+    /// is an error, so a typo cannot silently turn limits off.
     pub(crate) fn from_env() -> Result<Self, String> {
         let var = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+        let fallback = default_tenant_limits_from_lookup(|name| std::env::var(name).ok());
         let default_plan = var("KOSHA_TENANT_DEFAULT_PLAN");
         let Some(path) = var("KOSHA_TENANT_LIMITS_FILE") else {
             if default_plan.is_some() {
@@ -617,7 +712,10 @@ impl TenantLimiter {
                         .into(),
                 );
             }
-            return Ok(Self::disabled());
+            return Ok(match fallback {
+                Some(defaults) => Self::new(Arc::new(FallbackLimitsProvider { defaults })),
+                None => Self::disabled(),
+            });
         };
         let provider = Arc::new(ConfigLimitsProvider::load(
             PathBuf::from(path.trim()),
@@ -636,7 +734,14 @@ impl TenantLimiter {
                 .as_ref()
                 .map_or(String::new(), |p| p.display().to_string())
         );
-        Ok(Self::new(provider))
+        let effective: Arc<dyn LimitsProvider> = match fallback {
+            Some(fallback) => Arc::new(WithFallbackLimits {
+                fallback,
+                inner: provider,
+            }),
+            None => provider,
+        };
+        Ok(Self::new(effective))
     }
 
     /// `self` with `plans` as the defaults underneath it (#349): a tenant's
@@ -1085,5 +1190,52 @@ mod tests {
         assert!(provider.reload().is_err());
         assert_eq!(provider.limits("t").unwrap().qps, Some(5.0));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_tenant_fallback_caps_apply_underneath_plans_and_can_be_disabled() {
+        let defaults = default_tenant_limits_from_lookup(|_| None).expect("default caps");
+        assert_eq!(
+            defaults.concurrent_queries,
+            Some(DEFAULT_TENANT_CONCURRENT_QUERIES)
+        );
+        assert_eq!(defaults.qps, Some(DEFAULT_TENANT_QPS as f64));
+
+        // Explicit `0` disables either or both fallback limits.
+        let disabled = default_tenant_limits_from_lookup(|k| match k {
+            "KOSHA_DEFAULT_TENANT_CONCURRENT_QUERIES" | "KOSHA_DEFAULT_TENANT_QPS" => {
+                Some("0".into())
+            }
+            _ => None,
+        });
+        assert!(disabled.is_none());
+
+        // Fallback enforces concurrency when no file is present.
+        let limiter = TenantLimiter::new(Arc::new(FallbackLimitsProvider {
+            defaults: TenantLimits {
+                concurrent_queries: Some(2),
+                qps: Some(100.0),
+                ..Default::default()
+            },
+        }));
+        let _g1 = limiter.admit_query("acme").unwrap();
+        let _g2 = limiter.admit_query("acme").unwrap();
+        let err = limiter.admit_query("acme").err().expect("3rd rejected");
+        assert_eq!(err.reason, RejectReason::TenantConcurrency);
+
+        // Billing plans override the built-in fallback layer.
+        struct PlanProvider;
+        impl LimitsProvider for PlanProvider {
+            fn limits(&self, _tenant: &str) -> Option<TenantLimits> {
+                Some(TenantLimits {
+                    concurrent_queries: Some(5),
+                    ..Default::default()
+                })
+            }
+        }
+        let layered = limiter.with_plan_defaults(Arc::new(PlanProvider));
+        let eff = layered.limits("acme").unwrap();
+        assert_eq!(eff.concurrent_queries, Some(5));
+        assert_eq!(eff.qps, Some(100.0));
     }
 }
