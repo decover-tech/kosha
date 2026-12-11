@@ -52,6 +52,7 @@ mod boot_restore_tests;
 mod branching;
 mod cache_reads;
 mod compaction_sched;
+mod local_crypto;
 mod opensearch_byquery;
 mod opensearch_docs;
 mod opensearch_indices;
@@ -2392,9 +2393,17 @@ fn wal_stores_from_env(
         "" | "local" => {
             let stripes = wal_stripes_from_env();
             let roll_bytes = kosha_write::wal::local_wal_roll_bytes_from_env();
-            println!(
-                "WAL: local (KOSHA_WAL_MODE=local, stripes={stripes}, roll_bytes={roll_bytes}); acked writes are not S3-durable until flushed"
-            );
+            let local_key = local_crypto::LocalEncryptionKey::from_env()
+                .unwrap_or_else(|e| fatal(&format!("local WAL encryption: {e}")));
+            if local_key.is_some() {
+                println!(
+                    "WAL: local encrypted (AES-256-GCM, KOSHA_LOCAL_ENCRYPTION_KEY configured, stripes={stripes}, roll_bytes={roll_bytes}); acked writes are not S3-durable until flushed"
+                );
+            } else {
+                println!(
+                    "WAL: local (KOSHA_WAL_MODE=local, stripes={stripes}, roll_bytes={roll_bytes}); acked writes are not S3-durable until flushed"
+                );
+            }
             let mut stores: Vec<Arc<dyn kosha_write::wal::WalStore>> = Vec::with_capacity(stripes);
             for stripe in 0..stripes {
                 let dir = if stripe == 0 {
@@ -2402,9 +2411,14 @@ fn wal_stores_from_env(
                 } else {
                     data_dir.join("_wal").join(format!("s{stripe}"))
                 };
-                stores.push(Arc::new(kosha_write::wal::LocalWalStore::append_only(
-                    dir, roll_bytes,
-                )));
+                let local: Arc<dyn kosha_write::wal::WalStore> = Arc::new(
+                    kosha_write::wal::LocalWalStore::append_only(dir, roll_bytes),
+                );
+                let store: Arc<dyn kosha_write::wal::WalStore> = match &local_key {
+                    Some(key) => Arc::new(local_crypto::EncryptedWalStore::new(local, key.clone())),
+                    None => local,
+                };
+                stores.push(store);
             }
             Some(stores)
         }

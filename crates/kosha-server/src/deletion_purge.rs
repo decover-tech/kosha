@@ -169,6 +169,11 @@ pub(crate) struct PurgeSettings {
     pub confirm_deletes: bool,
 }
 
+/// Default `KOSHA_DELETION_PURGE_INTERVAL_MS` (#990): enabled on every pod
+/// at 60 s so deleted namespaces and tenants are purged from local caches
+/// without requiring opt-in. Set `0` or `off` to disable explicitly.
+pub(crate) const DEFAULT_PURGE_INTERVAL: Duration = Duration::from_secs(60);
+
 /// Default `KOSHA_POD_LIVENESS_MS`.
 const DEFAULT_LIVENESS: Duration = Duration::from_secs(5 * 60);
 
@@ -183,7 +188,7 @@ fn parse_switch(name: &str, raw: Option<&str>) -> Result<bool, String> {
 impl Default for PurgeSettings {
     fn default() -> Self {
         Self {
-            interval: None,
+            interval: Some(DEFAULT_PURGE_INTERVAL),
             resume_interval: None,
             require_acks: false,
             liveness: DEFAULT_LIVENESS,
@@ -245,10 +250,27 @@ impl PurgeSettings {
 
     pub(crate) fn parse(purge: Option<&str>, resume: Option<&str>) -> Result<Self, String> {
         Ok(Self {
-            interval: parse_interval("KOSHA_DELETION_PURGE_INTERVAL_MS", purge)?,
+            interval: parse_purge_interval(purge)?,
             resume_interval: parse_interval("KOSHA_DELETION_RESUME_INTERVAL_MS", resume)?,
             ..Self::default()
         })
+    }
+}
+
+/// Unset or empty defaults to [`DEFAULT_PURGE_INTERVAL`] (60 s, #990).
+/// `0`, `off`, or `false` disables it explicitly; anything else that is not a
+/// whole number of milliseconds is an error so typos fail closed.
+fn parse_purge_interval(raw: Option<&str>) -> Result<Option<Duration>, String> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(Some(DEFAULT_PURGE_INTERVAL)),
+        Some(v) if v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => Ok(None),
+        Some(raw) => match raw.parse::<u64>() {
+            Ok(0) => Ok(None),
+            Ok(ms) => Ok(Some(Duration::from_millis(ms))),
+            Err(_) => Err(format!(
+                "KOSHA_DELETION_PURGE_INTERVAL_MS={raw:?} is not a number of milliseconds (0 or off turns it off)"
+            )),
+        },
     }
 }
 

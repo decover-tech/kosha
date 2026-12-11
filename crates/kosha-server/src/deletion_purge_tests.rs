@@ -185,10 +185,21 @@ fn intervals_are_opt_in_and_a_typo_is_refused() {
         PurgeSettings::parse(None, None).unwrap(),
         PurgeSettings::default()
     );
-    assert_eq!(PurgeSettings::default().interval, None);
     assert_eq!(
-        PurgeSettings::parse(Some(" 0 "), Some("")).unwrap(),
-        PurgeSettings::default()
+        PurgeSettings::default().interval,
+        Some(DEFAULT_PURGE_INTERVAL)
+    );
+    assert_eq!(
+        PurgeSettings::parse(Some(" 0 "), Some(""))
+            .unwrap()
+            .interval,
+        None
+    );
+    assert_eq!(
+        PurgeSettings::parse(Some("off"), Some(""))
+            .unwrap()
+            .interval,
+        None
     );
     let set = PurgeSettings::parse(Some("250"), Some("60000")).unwrap();
     assert_eq!(set.interval, Some(Duration::from_millis(250)));
@@ -1077,6 +1088,7 @@ fn a_dead_pod_holds_a_record_only_for_the_liveness_window() {
 #[test]
 fn requiring_acks_needs_the_purge_and_a_wide_enough_window() {
     let mut settings = PurgeSettings {
+        interval: None,
         require_acks: true,
         ..PurgeSettings::default()
     };
