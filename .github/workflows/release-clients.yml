@@ -67,7 +67,14 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Whole-tree secret scan of the commit being shipped (a few seconds). The
+  # deploy/publish jobs below wait for it and stop if it fails.
+  secret-scan:
+    name: Secret scan
+    uses: ./.github/workflows/secrets.yml
+
   npm:
+    needs: secret-scan
     name: npm @decover/kosha
     if: >-
       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/clients/typescript/v')) ||
@@ -133,6 +140,7 @@ jobs:
           gh release create "$TAG" --title "TypeScript SDK $VERSION" --notes-file "$RUNNER_TEMP/notes.md" $flag
 
   go:
+    needs: secret-scan
     name: go module
     if: >-
       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/clients/go/v')) ||
@@ -192,6 +200,7 @@ jobs:
           gh release create "$TAG" --title "Go SDK $VERSION" --notes-file "$RUNNER_TEMP/notes.md" $flag
 
   pypi:
+    needs: secret-scan
     name: PyPI kosha-client
     if: >-
       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/clients/python/v')) ||
@@ -363,6 +372,7 @@ jobs:
           tags: ${{ env.TAGS }}
 
   crates:
+    needs: secret-scan
     name: crates.io kosha-client
     if: >-
       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/clients/rust/v')) ||
@@ -420,6 +430,7 @@ jobs:
             --notes "Published \`kosha-client\` v$VERSION to crates.io. See \`clients/rust/CHANGELOG.md\`."
 
   maven:
+    needs: secret-scan
     name: Maven Central com.decoverai:kosha-client
     if: >-
       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/clients/java/v')) ||
@@ -473,6 +484,7 @@ jobs:
             --notes "Published \`com.decoverai:kosha-client\` v$VERSION to Maven Central. See \`clients/java/CHANGELOG.md\`."
 
   rubygems:
+    needs: secret-scan
     name: RubyGems kosha-client
     if: >-
       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/clients/ruby/v')) ||
@@ -521,6 +533,7 @@ jobs:
             --notes "Published \`kosha-client\` v$VERSION to RubyGems. See \`clients/ruby/CHANGELOG.md\`."
 
   nuget:
+    needs: secret-scan
     name: NuGet Decover.Kosha
     if: >-
       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/clients/dotnet/v')) ||
@@ -569,6 +582,7 @@ jobs:
             --notes "Published \`Decover.Kosha\` v$VERSION to NuGet. See \`clients/dotnet/CHANGELOG.md\`."
 
   packagist:
+    needs: secret-scan
     name: Packagist decover/kosha
     if: >-
       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/clients/php/v')) ||

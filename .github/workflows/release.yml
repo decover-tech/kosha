@@ -82,6 +82,12 @@ env:
   ECR_REPOSITORY: decover/kosha
 
 jobs:
+  # Whole-tree secret scan of the commit being shipped (a few seconds). The
+  # deploy/publish jobs below wait for it and stop if it fails.
+  secret-scan:
+    name: Secret scan
+    uses: ./.github/workflows/secrets.yml
+
   build-amd64:
     name: build (linux/amd64)
     runs-on: ${{ vars.KOSHA_RUNNER || 'tachyon-ubuntu-24.04-4x' }}
@@ -309,12 +315,12 @@ jobs:
   # the job that triggers on push/tag. See .github/actions/deploy-eks.
   deploy-staging:
     name: Deploy to EKS (staging)
-    needs: merge
+    needs: [merge, secret-scan]
     # always(): build-arm64 is skipped on pushes to main, and a job whose
     # `if` has no status function gets an implicit success(), which is false
     # when any upstream job (not just `merge`) was skipped. Without it this
     # job was silently skipped on every push to main.
-    if: always() && needs.merge.result == 'success' && github.ref == 'refs/heads/main'
+    if: ${{ needs.secret-scan.result == 'success' && (always() && needs.merge.result == 'success' && github.ref == 'refs/heads/main') }}
     runs-on: nonprod-runner-kosha
     environment: staging
     permissions:
@@ -343,9 +349,9 @@ jobs:
 
   deploy-production:
     name: Deploy to EKS (production)
-    needs: merge
+    needs: [merge, secret-scan]
     # always(): see deploy-staging.
-    if: always() && needs.merge.result == 'success' && startsWith(github.ref, 'refs/tags/v')
+    if: ${{ needs.secret-scan.result == 'success' && (always() && needs.merge.result == 'success' && startsWith(github.ref, 'refs/tags/v')) }}
     runs-on: prod-runner-kosha
     environment: production
     permissions:
@@ -383,9 +389,9 @@ jobs:
   # build that was not released.
   deploy-production-saas:
     name: Deploy to EKS (production, SaaS cell)
-    needs: merge
+    needs: [merge, secret-scan]
     # always(): see deploy-staging.
-    if: always() && needs.merge.result == 'success' && startsWith(github.ref, 'refs/tags/v')
+    if: ${{ needs.secret-scan.result == 'success' && (always() && needs.merge.result == 'success' && startsWith(github.ref, 'refs/tags/v')) }}
     runs-on: prod-runner-kosha
     environment: production-saas
     permissions:
@@ -426,8 +432,8 @@ jobs:
   # releases do not fail before that environment exists.
   deploy-4pc:
     name: Deploy to EKS (4pc)
-    needs: merge
-    if: always() && needs.merge.result == 'success' && startsWith(github.ref, 'refs/tags/v') && vars.DEPLOY_4PC == 'true'
+    needs: [merge, secret-scan]
+    if: ${{ needs.secret-scan.result == 'success' && (always() && needs.merge.result == 'success' && startsWith(github.ref, 'refs/tags/v') && vars.DEPLOY_4PC == 'true') }}
     runs-on: ubuntu-24.04
     environment: 4pc
     permissions:
@@ -490,6 +496,7 @@ jobs:
   # `decoverai/kosha-mcp:main`). Tagged `clients/python/v*` releases publish
   # `:<version>` and `:latest` via release-clients.yml.
   mcp-image-main:
+    needs: secret-scan
     name: Docker Hub decoverai/kosha-mcp:main
     if: github.ref == 'refs/heads/main'
     runs-on: ${{ vars.KOSHA_RUNNER || 'tachyon-ubuntu-24.04-4x' }}
