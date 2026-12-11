@@ -1,0 +1,118 @@
+# GCS integration stack (#816): ingest + query pods backed by fake-gcs-server
+# (native GCS JSON API v1) + Postgres.
+#
+#   docker compose -f scripts/integration/docker-compose.gcs.yml up --build -d
+#   python3 scripts/integration/run.py \
+#     --ingest http://localhost:8080 --query http://localhost:8081 \
+#     --restart-cmd scripts/integration/compose_gcs_restart.sh \
+#     --out gcs-integration-report.json
+
+name: kosha-gcs
+
+x-kosha-gcs-env: &kosha-gcs-env
+  KOSHA_API_KEY: sk-kosha-dev
+  KOSHA_API_KEYS: sk-tenant-a=tenant-a,sk-tenant-b=tenant-b
+  KOSHA_ADMIN_API_KEY: sk-kosha-admin-dev
+  KOSHA_LEGACY_ROUTES: "off"
+  KOSHA_LEGACY_ROUTES_TENANTS: tenant-a
+  KOSHA_INTERNAL_API_KEY: sk-kosha-internal-dev
+  KOSHA_HTTP_PORT: "8080"
+  KOSHA_DATA_DIR: /var/lib/kosha/data
+  KOSHA_OBJECT_STORE: gcs
+  KOSHA_GCS_BUCKET: kosha-dev
+  KOSHA_S3_PREFIX: kosha/
+  KOSHA_GCS_ENDPOINT: http://fake-gcs:4443
+  KOSHA_EXPORTS: "on"
+  DATABASE_URL: postgres://kosha:kosha-dev@postgres:5432/kosha
+  KOSHA_FLUSH_THRESHOLD: "1000000"
+  KOSHA_MAX_CONCURRENT_FLUSH_WRITERS: "1"
+  KOSHA_FLUSH_MAX_AGE_MS: "0"
+  KOSHA_COMPACTION_INTERVAL_MS: "0"
+  KOSHA_MANIFEST_REFRESH_MS: "200"
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: kosha
+      POSTGRES_PASSWORD: kosha-dev
+      POSTGRES_DB: kosha
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg-gcs-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U kosha"]
+      interval: 2s
+      timeout: 2s
+      retries: 10
+
+  fake-gcs:
+    image: fsouza/fake-gcs-server:1.52.3
+    command:
+      - -scheme
+      - http
+      - -port
+      - "4443"
+      - -external-url
+      - http://fake-gcs:4443
+      - -backend
+      - memory
+    ports:
+      - "4443:4443"
+
+  create-gcs-bucket:
+    image: curlimages/curl:8.11.1
+    depends_on:
+      - fake-gcs
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        until curl -sf -X POST -H 'Content-Type: application/json' \
+          -d '{"name":"kosha-dev"}' http://fake-gcs:4443/storage/v1/b \
+          || curl -sf http://fake-gcs:4443/storage/v1/b/kosha-dev; do
+          echo 'waiting for fake-gcs-server...'; sleep 1;
+        done
+        echo 'GCS bucket kosha-dev ready'
+
+  kosha-ingest:
+    build: ../..
+    image: kosha:latest
+    depends_on:
+      create-gcs-bucket:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+    environment:
+      <<: *kosha-gcs-env
+      KOSHA_ROLE: ingest
+      KOSHA_WAL_MODE: s3
+      KOSHA_WAL_WRITER_ID: gcs-integration-ingest
+      KOSHA_WRITER_LEASE_TTL_MS: "5000"
+    volumes:
+      - ingest-gcs-data:/var/lib/kosha/data
+    ports:
+      - "8080:8080"
+
+  kosha-query:
+    build: ../..
+    image: kosha:latest
+    depends_on:
+      kosha-ingest:
+        condition: service_started
+      postgres:
+        condition: service_healthy
+    environment:
+      <<: *kosha-gcs-env
+      KOSHA_ROLE: query
+      KOSHA_INGEST_HOST: http://kosha-ingest:8080
+    volumes:
+      - query-gcs-data:/var/lib/kosha/data
+    ports:
+      - "8081:8080"
+
+volumes:
+  pg-gcs-data:
+  ingest-gcs-data:
+  query-gcs-data:

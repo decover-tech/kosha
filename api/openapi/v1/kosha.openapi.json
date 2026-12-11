@@ -1123,14 +1123,14 @@
       "v1FieldSchema": {
         "properties": {
           "analyzer": {
-            "description": "Analyzer, then token filters. Analyzers: \"standard\" (legacy tokenizer),\n\"standard@2\" (Unicode UAX #29), \"keyword\", \"lowercase\", \"whitespace\",\n\"path_hierarchy\", \"cjk\", or a language analyzer.\nFilters: \"lowercase\", \"asciifolding\", \"stop\", \"stem\", \"stop_<lang>\",\n\"stem_<lang>\", \"max_token_length:N\", \"edge_ngram[:MIN:MAX[:preserve_original]]\"\n(index-time only, #945), \"synonym:<set>\" (query-time only, #947).\nEmpty = \"standard\".",
+            "description": "Analyzer, then token filters. Analyzers: \"standard\" (legacy tokenizer),\n\"standard@2\" (Unicode UAX #29), \"keyword\", \"lowercase\", \"whitespace\",\n\"path_hierarchy\", \"cjk\", \"chinese\", \"japanese\", \"korean\" (dictionary-backed\nCJK tokenizers, #814; require server built with `cjk` feature), or a\nlanguage analyzer.\nFilters: \"lowercase\", \"asciifolding\", \"stop\", \"stem\", \"stop_<lang>\",\n\"stem_<lang>\", \"max_token_length:N\", \"edge_ngram[:MIN:MAX[:preserve_original]]\"\n(index-time only, #945), \"synonym:<set>\" (query-time only, #947).\nEmpty = \"standard\".",
             "items": {
               "type": "string"
             },
             "type": "array"
           },
           "embedding": {
-            "description": "Vector fields only (issue #209): the embedding model the server uses to\nembed `knn.query_text` and text-valued documents for this field.",
+            "description": "Vector fields only (#209, #815): optional server-side embedding model\n(`provider`, `model`, `dims`) and/or per-field `distance_metric`\n(`cosine`, `euclidean_squared`, `dot_product`; immutable once created).",
             "type": "object"
           },
           "field_type": {
@@ -1484,11 +1484,12 @@
             "type": "string"
           },
           "scoring": {
-            "description": "\"cosine\" (default), \"late_interaction\" or \"euclidean_squared\".",
+            "description": "\"cosine\" (default), \"late_interaction\", \"euclidean_squared\" or \"dot_product\".",
             "enum": [
               "cosine",
               "late_interaction",
-              "euclidean_squared"
+              "euclidean_squared",
+              "dot_product"
             ],
             "type": "string"
           },
@@ -1905,6 +1906,10 @@
             },
             "type": "array"
           },
+          "embedding": {
+            "description": "Namespace-wide default vector embedding settings (#815), e.g.\n`{\"distance_metric\": \"euclidean_squared\"}`. Distance metrics are\nimmutable once set on a namespace (`cosine`, `euclidean_squared`,\n`dot_product`).",
+            "type": "object"
+          },
           "fields": {
             "additionalProperties": {
               "$ref": "#/components/schemas/v1FieldSchema"
@@ -2222,6 +2227,11 @@
           "computed": {
             "description": "The request's `compute` values for this hit (#824); null when the hit\nhas no vector of that name and width.",
             "type": "object"
+          },
+          "distance": {
+            "description": "Raw vector distance for native non-cosine kNN queries (#815), e.g.\nsquared L2 distance `||q - v||^2` when the vector field uses\n`euclidean_squared` (mapped to `_distance` on OpenSearch routes).",
+            "format": "double",
+            "type": "number"
           },
           "doc_id": {
             "type": "string"
@@ -2783,7 +2793,7 @@
   "info": {
     "description": "The public Kosha HTTP/JSON API. The OpenAPI document is the wire contract; proto3 canonical JSON is not (see docs/api/versioning.md). Every request carries a tenant API key (`Authorization: Bearer <key>` or `X-Api-Key: <key>`), and every namespace in a path is relative to that key's tenant.",
     "title": "Kosha API",
-    "version": "1.15.0"
+    "version": "1.16.0"
   },
   "openapi": "3.0.3",
   "paths": {

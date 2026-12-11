@@ -1358,6 +1358,10 @@ impl Ctx<'_> {
 
     fn org_route(&self, org: &str, rest: &[&str]) -> Answer {
         let me = self.signed_in()?;
+        if let Err(denied) = crate::ip_allowlist::check_org(&self.state.orgs, org, self.req.headers)
+        {
+            return Err(http::Response::from_raw(denied));
+        }
         identity::session_may_act_in(self.store, &me.session, org).map_err(|e| org_error(&e))?;
         let actor = me.actor();
         let store = self.store;

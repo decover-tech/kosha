@@ -41,8 +41,8 @@ use std::time::Instant;
 
 use cap::Cap;
 use kosha_core::{
-    Bm25Params, DocumentId, Field, KnnQuery, Manifest, ManifestEntry, NamespaceId, SearchQuery,
-    SegmentId,
+    Bm25Params, DistanceMetric, DocumentId, Field, KnnQuery, Manifest, ManifestEntry, NamespaceId,
+    SearchQuery, SegmentId,
 };
 use kosha_query::Searcher;
 use kosha_segment::{SegmentReader, SegmentWriter};
@@ -129,13 +129,15 @@ fn build_corpus(
     docs: usize,
     dim: usize,
     centres: &[Vec<f32>],
+    metric: DistanceMetric,
 ) -> Manifest {
     let _ = std::fs::remove_dir_all(root);
     let mut entries = Vec::with_capacity(segs);
     for s in 0..segs {
         let seg_id = SegmentId(format!("s{s}"));
         let seg_dir = root.join(&ns.0).join(&seg_id.0);
-        let mut w = SegmentWriter::new(seg_id.clone(), seg_dir);
+        let mut w =
+            SegmentWriter::new(seg_id.clone(), seg_dir).with_default_distance_metric(metric);
         let mut rng = Lcg(0x5EED + s as u64);
         for d in 0..docs {
             let mut words = Vec::with_capacity(WORDS_PER_DOC);
@@ -295,14 +297,22 @@ fn main() {
     let dim = env_usize("KOSHA_BENCH_DIM", 128);
     let k = env_usize("KOSHA_BENCH_K", 10);
     let clusters = env_usize("KOSHA_BENCH_CLUSTERS", 0);
+    let metric = std::env::var("KOSHA_BENCH_METRIC")
+        .ok()
+        .as_deref()
+        .and_then(DistanceMetric::parse)
+        .unwrap_or(DistanceMetric::Cosine);
     let centres = centres(clusters, dim);
 
     let root = std::env::temp_dir().join("kosha-bench-knn-open-search");
     let ns = NamespaceId("bench".into());
 
-    eprintln!("building corpus: {segs} segs × {docs} docs, dim {dim} …");
+    eprintln!(
+        "building corpus: {segs} segs × {docs} docs, dim {dim}, metric {} …",
+        metric.as_str()
+    );
     let t_build = Instant::now();
-    let manifest = build_corpus(&root, &ns, segs, docs, dim, &centres);
+    let manifest = build_corpus(&root, &ns, segs, docs, dim, &centres, metric);
     let build_ms = t_build.elapsed().as_secs_f64() * 1e3;
 
     // Cold open (vectors + HNSW build-or-load) + exact resident bytes while

@@ -22,8 +22,9 @@ WAL and hot-reloading tenant KMS keys, and data-plane DLS/FLS + JWT auth +
 
 ### Upgrade notes
 
-- **New Postgres migration `020_api_key_dls_fls.sql`** adds nullable
-  `mandatory_filter JSONB` and `excluded_fields TEXT[]` columns to
+- **New Postgres migrations `020_ip_allowlists_org_scope.sql` &
+  `021_api_key_dls_fls.sql`** add org-scoped IP allowlists (`#812`) and
+  nullable `mandatory_filter JSONB` and `excluded_fields TEXT[]` columns to
   `kosha.api_keys` (`#991`). Applied automatically at boot or via
   `make db-migrate`.
 - **Storage format defaults (`#985`, `#986`)**: `kosha-server` now defaults
@@ -93,8 +94,15 @@ WAL and hot-reloading tenant KMS keys, and data-plane DLS/FLS + JWT auth +
   JWT authentication (`KOSHA_JWT_*`), and `KOSHA_ENV=production` startup
   hardening checks (`#991`).
 
-### Features & ecosystem merged since 0.8.0 (`#941`–`#980`)
+### Features & ecosystem merged since 0.8.0 (`#941`–`#981`)
 
+- Phase Z multi-cloud & engine expansion (`#812`–`#816`, `#981`):
+  - Multi-cloud `ObjectStore` trait and native GCS JSON API v1 backend (`#816`).
+  - Native Euclidean (`euclidean_squared`) and dot-product vector distance
+    metrics (`#815`).
+  - Lindera CJK tokenizers behind the `cjk` feature (`#814`).
+  - Complete regex filter syntax and prefix scan (`#813`).
+  - Per-org and per-key IP allowlists (`#812`).
 - Geo bounding-box/polygon filters, `_geo_distance` sort, and segment pruning
   (`#944`).
 - Type-ahead `match_bool_prefix`, `edge_ngram`, and `/complete` API (`#945`).

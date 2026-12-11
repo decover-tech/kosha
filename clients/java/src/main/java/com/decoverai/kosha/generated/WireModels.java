@@ -497,6 +497,32 @@ public final class WireModels {
 
     @JsonIgnoreProperties(ignoreUnknown = true)
     @JsonInclude(JsonInclude.Include.NON_NULL)
+    public static class KoshaServicePatchNamespaceMetadataBody {
+        @JsonProperty("pinning")
+        public @Nullable V1NamespacePinning pinning;
+
+        public KoshaServicePatchNamespaceMetadataBody() {}
+
+        public KoshaServicePatchNamespaceMetadataBody withPinning(@Nullable V1NamespacePinning pinning) {
+            this.pinning = pinning;
+            return this;
+        }
+
+        @Override
+        public boolean equals(@Nullable Object o) {
+            if (this == o) return true;
+            if (!(o instanceof KoshaServicePatchNamespaceMetadataBody other)) return false;
+            return Objects.equals(pinning, other.pinning);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(pinning);
+        }
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    @JsonInclude(JsonInclude.Include.NON_NULL)
     public static class KoshaServicePutNamespaceMetadataBody {
         @JsonProperty("pinning")
         public @Nullable V1NamespacePinning pinning;
@@ -2607,7 +2633,9 @@ public final class WireModels {
         /**
          * Analyzer, then token filters. Analyzers: "standard" (legacy tokenizer),
          * "standard@2" (Unicode UAX #29), "keyword", "lowercase", "whitespace",
-         * "path_hierarchy", "cjk", or a language analyzer.
+         * "path_hierarchy", "cjk", "chinese", "japanese", "korean" (dictionary-backed
+         * CJK tokenizers, #814; require server built with `cjk` feature), or a
+         * language analyzer.
          * Filters: "lowercase", "asciifolding", "stop", "stem", "stop_&lt;lang&gt;",
          * "stem_&lt;lang&gt;", "max_token_length:N", "edge_ngram[:MIN:MAX[:preserve_original]]"
          * (index-time only, #945), "synonym:&lt;set&gt;" (query-time only, #947).
@@ -2617,8 +2645,9 @@ public final class WireModels {
         public @Nullable List<String> analyzer;
 
         /**
-         * Vector fields only (issue #209): the embedding model the server uses to
-         * embed `knn.query_text` and text-valued documents for this field.
+         * Vector fields only (#209, #815): optional server-side embedding model
+         * (`provider`, `model`, `dims`) and/or per-field `distance_metric`
+         * (`cosine`, `euclidean_squared`, `dot_product`; immutable once created).
          */
         @JsonProperty("embedding")
         public @Nullable Map<String, Object> embedding;
@@ -3497,7 +3526,7 @@ public final class WireModels {
         public @Nullable String queryText;
 
         /**
-         * "cosine" (default), "late_interaction" or "euclidean_squared".
+         * "cosine" (default), "late_interaction", "euclidean_squared" or "dot_product".
          */
         @JsonProperty("scoring")
         public @Nullable String scoring;
@@ -4340,16 +4369,44 @@ public final class WireModels {
     public static class V1NamespacePinning {
         /**
          * "pinned" when this deployment runs a pinned query pool
-         * (`KOSHA_PINNED_POOL_URL`), "unconfigured" otherwise. Output only.
+         * (`KOSHA_PINNED_POOL_URL` or live pinned members), "unconfigured" otherwise.
+         * Output only.
          */
         @JsonProperty("pool")
         public @Nullable String pool;
+
+        /**
+         * Number of assigned pinned replicas currently ready at the latest manifest.
+         * Output only.
+         */
+        @JsonProperty("ready_replicas")
+        public @Nullable Long readyReplicas;
+
+        /**
+         * Per-replica readiness and QPS state for each assigned pinned pod.
+         * Output only.
+         */
+        @JsonProperty("replica_states")
+        public @Nullable List<V1PinnedReplicaStatus> replicaStates;
 
         /**
          * Dedicated query replicas, 1 to 16. 0 unpins.
          */
         @JsonProperty("replicas")
         public @Nullable Long replicas;
+
+        /**
+         * Overall pinning readiness: "ready", "warming", "degraded", or
+         * "unconfigured". Output only.
+         */
+        @JsonProperty("status")
+        public @Nullable String status;
+
+        /**
+         * Observed average queries per second per reserved replica. Output only.
+         */
+        @JsonProperty("utilization")
+        public @Nullable Double utilization;
 
         public V1NamespacePinning() {}
 
@@ -4358,8 +4415,28 @@ public final class WireModels {
             return this;
         }
 
+        public V1NamespacePinning withReadyReplicas(@Nullable Long readyReplicas) {
+            this.readyReplicas = readyReplicas;
+            return this;
+        }
+
+        public V1NamespacePinning withReplicaStates(@Nullable List<V1PinnedReplicaStatus> replicaStates) {
+            this.replicaStates = replicaStates;
+            return this;
+        }
+
         public V1NamespacePinning withReplicas(@Nullable Long replicas) {
             this.replicas = replicas;
+            return this;
+        }
+
+        public V1NamespacePinning withStatus(@Nullable String status) {
+            this.status = status;
+            return this;
+        }
+
+        public V1NamespacePinning withUtilization(@Nullable Double utilization) {
+            this.utilization = utilization;
             return this;
         }
 
@@ -4367,12 +4444,12 @@ public final class WireModels {
         public boolean equals(@Nullable Object o) {
             if (this == o) return true;
             if (!(o instanceof V1NamespacePinning other)) return false;
-            return Objects.equals(pool, other.pool) && Objects.equals(replicas, other.replicas);
+            return Objects.equals(pool, other.pool) && Objects.equals(readyReplicas, other.readyReplicas) && Objects.equals(replicaStates, other.replicaStates) && Objects.equals(replicas, other.replicas) && Objects.equals(status, other.status) && Objects.equals(utilization, other.utilization);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(pool, replicas);
+            return Objects.hash(pool, readyReplicas, replicaStates, replicas, status, utilization);
         }
     }
 
@@ -4413,6 +4490,15 @@ public final class WireModels {
          */
         @JsonProperty("default_stopwords")
         public @Nullable List<String> defaultStopwords;
+
+        /**
+         * Namespace-wide default vector embedding settings (#815), e.g.
+         * `{"distance_metric": "euclidean_squared"}`. Distance metrics are
+         * immutable once set on a namespace (`cosine`, `euclidean_squared`,
+         * `dot_product`).
+         */
+        @JsonProperty("embedding")
+        public @Nullable Map<String, Object> embedding;
 
         @JsonProperty("fields")
         public @Nullable Map<String, V1FieldSchema> fields;
@@ -4459,6 +4545,11 @@ public final class WireModels {
             return this;
         }
 
+        public V1NamespaceSchema withEmbedding(@Nullable Map<String, Object> embedding) {
+            this.embedding = embedding;
+            return this;
+        }
+
         public V1NamespaceSchema withFields(@Nullable Map<String, V1FieldSchema> fields) {
             this.fields = fields;
             return this;
@@ -4478,12 +4569,108 @@ public final class WireModels {
         public boolean equals(@Nullable Object o) {
             if (this == o) return true;
             if (!(o instanceof V1NamespaceSchema other)) return false;
-            return Objects.equals(defaultAnalyzer, other.defaultAnalyzer) && Objects.equals(defaultOperator, other.defaultOperator) && Objects.equals(defaultSearchAnalyzer, other.defaultSearchAnalyzer) && Objects.equals(defaultSearchStopwords, other.defaultSearchStopwords) && Objects.equals(defaultStopwords, other.defaultStopwords) && Objects.equals(fields, other.fields) && Objects.equals(honoursIndexed, other.honoursIndexed) && Objects.equals(readOnly, other.readOnly);
+            return Objects.equals(defaultAnalyzer, other.defaultAnalyzer) && Objects.equals(defaultOperator, other.defaultOperator) && Objects.equals(defaultSearchAnalyzer, other.defaultSearchAnalyzer) && Objects.equals(defaultSearchStopwords, other.defaultSearchStopwords) && Objects.equals(defaultStopwords, other.defaultStopwords) && Objects.equals(embedding, other.embedding) && Objects.equals(fields, other.fields) && Objects.equals(honoursIndexed, other.honoursIndexed) && Objects.equals(readOnly, other.readOnly);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(defaultAnalyzer, defaultOperator, defaultSearchAnalyzer, defaultSearchStopwords, defaultStopwords, fields, honoursIndexed, readOnly);
+            return Objects.hash(defaultAnalyzer, defaultOperator, defaultSearchAnalyzer, defaultSearchStopwords, defaultStopwords, embedding, fields, honoursIndexed, readOnly);
+        }
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public static class V1PatchNamespaceMetadataResponse {
+        @JsonProperty("namespace")
+        public @Nullable String namespace;
+
+        @JsonProperty("pinning")
+        public @Nullable V1NamespacePinning pinning;
+
+        public V1PatchNamespaceMetadataResponse() {}
+
+        public V1PatchNamespaceMetadataResponse withNamespace(@Nullable String namespace) {
+            this.namespace = namespace;
+            return this;
+        }
+
+        public V1PatchNamespaceMetadataResponse withPinning(@Nullable V1NamespacePinning pinning) {
+            this.pinning = pinning;
+            return this;
+        }
+
+        @Override
+        public boolean equals(@Nullable Object o) {
+            if (this == o) return true;
+            if (!(o instanceof V1PatchNamespaceMetadataResponse other)) return false;
+            return Objects.equals(namespace, other.namespace) && Objects.equals(pinning, other.pinning);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(namespace, pinning);
+        }
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public static class V1PinnedReplicaStatus {
+        /**
+         * Manifest version currently local on this pod.
+         */
+        @JsonProperty("manifest_version")
+        public @Nullable String manifestVersion;
+
+        /**
+         * Pinned query pod identifier.
+         */
+        @JsonProperty("member_id")
+        public @Nullable String memberId;
+
+        /**
+         * Observed queries per second handled by this replica.
+         */
+        @JsonProperty("qps")
+        public @Nullable Double qps;
+
+        /**
+         * True once every live segment of the namespace is fully local on this pod.
+         */
+        @JsonProperty("ready")
+        public @Nullable Boolean ready;
+
+        public V1PinnedReplicaStatus() {}
+
+        public V1PinnedReplicaStatus withManifestVersion(@Nullable String manifestVersion) {
+            this.manifestVersion = manifestVersion;
+            return this;
+        }
+
+        public V1PinnedReplicaStatus withMemberId(@Nullable String memberId) {
+            this.memberId = memberId;
+            return this;
+        }
+
+        public V1PinnedReplicaStatus withQps(@Nullable Double qps) {
+            this.qps = qps;
+            return this;
+        }
+
+        public V1PinnedReplicaStatus withReady(@Nullable Boolean ready) {
+            this.ready = ready;
+            return this;
+        }
+
+        @Override
+        public boolean equals(@Nullable Object o) {
+            if (this == o) return true;
+            if (!(o instanceof V1PinnedReplicaStatus other)) return false;
+            return Objects.equals(manifestVersion, other.manifestVersion) && Objects.equals(memberId, other.memberId) && Objects.equals(qps, other.qps) && Objects.equals(ready, other.ready);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(manifestVersion, memberId, qps, ready);
         }
     }
 
@@ -5183,6 +5370,14 @@ public final class WireModels {
         @JsonProperty("computed")
         public @Nullable Map<String, Object> computed;
 
+        /**
+         * Raw vector distance for native non-cosine kNN queries (#815), e.g.
+         * squared L2 distance `||q - v||^2` when the vector field uses
+         * `euclidean_squared` (mapped to `_distance` on OpenSearch routes).
+         */
+        @JsonProperty("distance")
+        public @Nullable Double distance;
+
         @JsonProperty("doc_id")
         public @Nullable String docId;
 
@@ -5237,6 +5432,11 @@ public final class WireModels {
             return this;
         }
 
+        public V1ScoredDocument withDistance(@Nullable Double distance) {
+            this.distance = distance;
+            return this;
+        }
+
         public V1ScoredDocument withDocId(@Nullable String docId) {
             this.docId = docId;
             return this;
@@ -5286,12 +5486,12 @@ public final class WireModels {
         public boolean equals(@Nullable Object o) {
             if (this == o) return true;
             if (!(o instanceof V1ScoredDocument other)) return false;
-            return Objects.equals(computed, other.computed) && Objects.equals(docId, other.docId) && Objects.equals(fields, other.fields) && Objects.equals(fusedScore, other.fusedScore) && Objects.equals(highlight, other.highlight) && Objects.equals(highlights, other.highlights) && Objects.equals(rankDetails, other.rankDetails) && Objects.equals(rerankScore, other.rerankScore) && Objects.equals(score, other.score) && Objects.equals(sort, other.sort);
+            return Objects.equals(computed, other.computed) && Objects.equals(distance, other.distance) && Objects.equals(docId, other.docId) && Objects.equals(fields, other.fields) && Objects.equals(fusedScore, other.fusedScore) && Objects.equals(highlight, other.highlight) && Objects.equals(highlights, other.highlights) && Objects.equals(rankDetails, other.rankDetails) && Objects.equals(rerankScore, other.rerankScore) && Objects.equals(score, other.score) && Objects.equals(sort, other.sort);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(computed, docId, fields, fusedScore, highlight, highlights, rankDetails, rerankScore, score, sort);
+            return Objects.hash(computed, distance, docId, fields, fusedScore, highlight, highlights, rankDetails, rerankScore, score, sort);
         }
     }
 
@@ -6469,6 +6669,7 @@ public final class WireModels {
     public static final String V1_ERROR_RESPONSE_CODE_UNAUTHENTICATED = "unauthenticated";
     public static final String V1_ERROR_RESPONSE_CODE_PAYMENT_REQUIRED = "payment_required";
     public static final String V1_ERROR_RESPONSE_CODE_PERMISSION_DENIED = "permission_denied";
+    public static final String V1_ERROR_RESPONSE_CODE_PRIVATE_NETWORK_REQUIRED = "private_network_required";
     public static final String V1_ERROR_RESPONSE_CODE_IP_NOT_ALLOWED = "ip_not_allowed";
     public static final String V1_ERROR_RESPONSE_CODE_NAMESPACE_QUOTA_EXCEEDED = "namespace_quota_exceeded";
     public static final String V1_ERROR_RESPONSE_CODE_DOC_QUOTA_EXCEEDED = "doc_quota_exceeded";
@@ -6503,6 +6704,7 @@ public final class WireModels {
     public static final String V1_KNN_QUERY_SCORING_COSINE = "cosine";
     public static final String V1_KNN_QUERY_SCORING_LATE_INTERACTION = "late_interaction";
     public static final String V1_KNN_QUERY_SCORING_EUCLIDEAN_SQUARED = "euclidean_squared";
+    public static final String V1_KNN_QUERY_SCORING_DOT_PRODUCT = "dot_product";
     public static final String V1_MATCH_BOOL_PREFIX_QUERY_OPERATOR_AND = "and";
     public static final String V1_MATCH_BOOL_PREFIX_QUERY_OPERATOR_OR = "or";
     public static final String V1_NAMESPACE_SCHEMA_DEFAULT_OPERATOR_AND = "and";

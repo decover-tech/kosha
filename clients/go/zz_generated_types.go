@@ -113,6 +113,7 @@ const (
 // Defines values for V1KnnQueryScoring.
 const (
 	V1KnnQueryScoringCosine           V1KnnQueryScoring = "cosine"
+	V1KnnQueryScoringDotProduct       V1KnnQueryScoring = "dot_product"
 	V1KnnQueryScoringEuclideanSquared V1KnnQueryScoring = "euclidean_squared"
 	V1KnnQueryScoringLateInteraction  V1KnnQueryScoring = "late_interaction"
 )
@@ -862,15 +863,18 @@ type V1FieldFieldType string
 type V1FieldSchema struct {
 	// Analyzer Analyzer, then token filters. Analyzers: "standard" (legacy tokenizer),
 	// "standard@2" (Unicode UAX #29), "keyword", "lowercase", "whitespace",
-	// "path_hierarchy", "cjk", or a language analyzer.
+	// "path_hierarchy", "cjk", "chinese", "japanese", "korean" (dictionary-backed
+	// CJK tokenizers, #814; require server built with `cjk` feature), or a
+	// language analyzer.
 	// Filters: "lowercase", "asciifolding", "stop", "stem", "stop_<lang>",
 	// "stem_<lang>", "max_token_length:N", "edge_ngram[:MIN:MAX[:preserve_original]]"
 	// (index-time only, #945), "synonym:<set>" (query-time only, #947).
 	// Empty = "standard".
 	Analyzer *[]string `json:"analyzer,omitempty"`
 
-	// Embedding Vector fields only (issue #209): the embedding model the server uses to
-	// embed `knn.query_text` and text-valued documents for this field.
+	// Embedding Vector fields only (#209, #815): optional server-side embedding model
+	// (`provider`, `model`, `dims`) and/or per-field `distance_metric`
+	// (`cosine`, `euclidean_squared`, `dot_product`; immutable once created).
 	Embedding *map[string]interface{} `json:"embedding,omitempty"`
 
 	// FieldType Alias of `type`.
@@ -1068,7 +1072,7 @@ type V1KnnQuery struct {
 	// QueryText Text the server embeds into `vector`.
 	QueryText *string `json:"query_text,omitempty"`
 
-	// Scoring "cosine" (default), "late_interaction" or "euclidean_squared".
+	// Scoring "cosine" (default), "late_interaction", "euclidean_squared" or "dot_product".
 	Scoring *V1KnnQueryScoring `json:"scoring,omitempty"`
 
 	// Vector The query vector. Omit it and set `query_text` to have the server
@@ -1080,7 +1084,7 @@ type V1KnnQuery struct {
 	Vectors interface{} `json:"vectors,omitempty"`
 }
 
-// V1KnnQueryScoring "cosine" (default), "late_interaction" or "euclidean_squared".
+// V1KnnQueryScoring "cosine" (default), "late_interaction", "euclidean_squared" or "dot_product".
 type V1KnnQueryScoring string
 
 // V1LimitPer defines model for v1LimitPer.
@@ -1288,8 +1292,14 @@ type V1NamespaceSchema struct {
 
 	// DefaultStopwords Stopword list for `default_analyzer`'s "stop" filter (built-in English
 	// list if empty).
-	DefaultStopwords *[]string                 `json:"default_stopwords,omitempty"`
-	Fields           *map[string]V1FieldSchema `json:"fields,omitempty"`
+	DefaultStopwords *[]string `json:"default_stopwords,omitempty"`
+
+	// Embedding Namespace-wide default vector embedding settings (#815), e.g.
+	// `{"distance_metric": "euclidean_squared"}`. Distance metrics are
+	// immutable once set on a namespace (`cosine`, `euclidean_squared`,
+	// `dot_product`).
+	Embedding *map[string]interface{}   `json:"embedding,omitempty"`
+	Fields    *map[string]V1FieldSchema `json:"fields,omitempty"`
 
 	// HonoursIndexed Set by the server on schemas set from API 1.4.0: their fields'
 	// `indexed: false` makes a field store-only. A stored schema without it
@@ -1471,8 +1481,13 @@ type V1ScoredDocument struct {
 	// Computed The request's `compute` values for this hit (#824); null when the hit
 	// has no vector of that name and width.
 	Computed *map[string]interface{} `json:"computed,omitempty"`
-	DocId    *string                 `json:"doc_id,omitempty"`
-	Fields   *[]V1Field              `json:"fields,omitempty"`
+
+	// Distance Raw vector distance for native non-cosine kNN queries (#815), e.g.
+	// squared L2 distance `||q - v||^2` when the vector field uses
+	// `euclidean_squared` (mapped to `_distance` on OpenSearch routes).
+	Distance *float64   `json:"distance,omitempty"`
+	DocId    *string    `json:"doc_id,omitempty"`
+	Fields   *[]V1Field `json:"fields,omitempty"`
 
 	// FusedScore Reranked requests only: the first-stage (fused) score, and the
 	// provider's score (= score; unset when the rerank degraded).

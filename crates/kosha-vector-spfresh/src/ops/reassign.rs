@@ -12,7 +12,7 @@ use std::collections::HashSet;
 
 use crate::centroid_probe::nearest_active_postings;
 use crate::ops::split::split_posting;
-use crate::point::{cosine_distance, dot, elkan_cutoff};
+use crate::point::{dot, elkan_cutoff_for, metric_distance, DistanceMetric};
 use crate::posting::PostingId;
 use crate::ClusterIndex;
 
@@ -41,7 +41,9 @@ pub(crate) fn run_reassign(
                 .clone()
         })
         .collect();
-    let neighbors = nearest_active_postings(&index.postings, &touched_centroids, touched, radius);
+    let metric = index.config.metric;
+    let neighbors =
+        nearest_active_postings(&index.postings, &touched_centroids, touched, radius, metric);
 
     // The scope any candidate is allowed to move within. Re-verifying
     // within this scope, never a full index scan, keeps reassignment local.
@@ -53,6 +55,7 @@ pub(crate) fn run_reassign(
     // tombstones entries in place and appends to destinations, so `entry_idx`
     // stays stable and avoids an O(N) scan per candidate.
     let mut candidates: Vec<(PostingId, usize, u32)> = Vec::new();
+    let non_negative_metric = metric != DistanceMetric::DotProduct;
 
     // Condition 1 (Eq. 1): members of a touched posting whose *old* centroid
     // is no worse than the new one they just landed under — a nearby
@@ -64,15 +67,18 @@ pub(crate) fn run_reassign(
             if e.deleted {
                 continue;
             }
-            let d_self = cosine_distance(&posting.centroid, &e.vector);
-            // Cosine distance is >= 0, so a member already at 0.0 from its own
-            // centroid can never strictly improve (`d < best_dist`) below.
-            if d_self <= 0.0 || (d_self < cutoff && dot(&e.vector, &e.vector).is_normal()) {
+            let d_self = metric_distance(metric, &posting.centroid, &e.vector);
+            let elkan_skip = cutoff > 0.0
+                && d_self < cutoff
+                && (metric != DistanceMetric::Cosine || dot(&e.vector, &e.vector).is_normal());
+            // For non-negative metrics (Cosine, EuclideanSquared), a member at
+            // 0.0 from its own centroid can never strictly improve below.
+            if (non_negative_metric && d_self <= 0.0) || elkan_skip {
                 continue;
             }
             let d_old = old_centroids
                 .iter()
-                .map(|c| cosine_distance(c, &e.vector))
+                .map(|c| metric_distance(metric, c, &e.vector))
                 .fold(f32::INFINITY, f32::min);
             if d_old <= d_self {
                 candidates.push((pid, entry_idx, e.id));
@@ -91,13 +97,16 @@ pub(crate) fn run_reassign(
             if e.deleted {
                 continue;
             }
-            let d_self = cosine_distance(&posting.centroid, &e.vector);
-            if d_self <= 0.0 || (d_self < cutoff && dot(&e.vector, &e.vector).is_normal()) {
+            let d_self = metric_distance(metric, &posting.centroid, &e.vector);
+            let elkan_skip = cutoff > 0.0
+                && d_self < cutoff
+                && (metric != DistanceMetric::Cosine || dot(&e.vector, &e.vector).is_normal());
+            if (non_negative_metric && d_self <= 0.0) || elkan_skip {
                 continue;
             }
             let d_touched = touched_centroids
                 .iter()
-                .map(|c| cosine_distance(c, &e.vector))
+                .map(|c| metric_distance(metric, c, &e.vector))
                 .fold(f32::INFINITY, f32::min);
             if d_touched < d_self {
                 candidates.push((pid, entry_idx, e.id));
@@ -120,13 +129,13 @@ pub(crate) fn run_reassign(
         };
 
         let mut best_pid = cur_pid;
-        let mut best_dist = cosine_distance(&posting.centroid, &entry.vector);
+        let mut best_dist = metric_distance(metric, &posting.centroid, &entry.vector);
         for &pid in &scope {
             if pid == cur_pid {
                 continue;
             }
             if let Some(p) = index.postings[pid].as_ref() {
-                let d = cosine_distance(&p.centroid, &entry.vector);
+                let d = metric_distance(metric, &p.centroid, &entry.vector);
                 if d < best_dist {
                     best_dist = d;
                     best_pid = pid;
@@ -202,24 +211,29 @@ pub(crate) fn run_reassign(
 }
 
 fn reassign_cutoff(index: &ClusterIndex, pid: PostingId, others: &[PostingId]) -> f32 {
-    if !index.config.enable_elkan_pruning {
+    let metric = index.config.metric;
+    if !index.config.enable_elkan_pruning || metric == DistanceMetric::DotProduct {
         return 0.0;
     }
     let own = &index.postings[pid].as_ref().unwrap().centroid;
-    if !dot(own, own).is_normal() {
+    if metric == DistanceMetric::Cosine && !dot(own, own).is_normal() {
         return 0.0;
     }
-    let mut nearest = 2.0f32;
+    let mut nearest = match metric {
+        DistanceMetric::Cosine => 2.0f32,
+        DistanceMetric::EuclideanSquared => f32::INFINITY,
+        DistanceMetric::DotProduct => return 0.0,
+    };
     for &q in others {
         if q != pid {
             let other = &index.postings[q].as_ref().unwrap().centroid;
-            if !dot(other, other).is_normal() {
+            if metric == DistanceMetric::Cosine && !dot(other, other).is_normal() {
                 return 0.0;
             }
-            nearest = nearest.min(cosine_distance(own, other));
+            nearest = nearest.min(metric_distance(metric, own, other));
         }
     }
-    elkan_cutoff(nearest, index.config.dim)
+    elkan_cutoff_for(metric, nearest, index.config.dim)
 }
 
 #[cfg(test)]

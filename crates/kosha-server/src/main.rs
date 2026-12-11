@@ -112,6 +112,8 @@ mod migrate;
 mod namespace_deletion;
 #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
 mod namespace_migrate;
+#[cfg(feature = "s3")]
+mod object_store;
 mod operator_admin;
 mod org_admin;
 #[cfg(all(test, feature = "s3"))]
@@ -2438,7 +2440,7 @@ fn wal_stores_from_env(
             #[cfg(feature = "s3")]
             {
                 let Some(s3) = s3 else {
-                    fatal("KOSHA_WAL_MODE=s3 needs S3 storage (set KOSHA_S3_BUCKET)");
+                    fatal("KOSHA_WAL_MODE=s3 needs object storage (set KOSHA_S3_BUCKET or KOSHA_GCS_BUCKET)");
                 };
                 let writer = std::env::var("KOSHA_WAL_WRITER_ID")
                     .ok()
@@ -2461,15 +2463,16 @@ fn wal_stores_from_env(
                     if stripe == 0 {
                         if let Err(e) = store.verify_conditional_put() {
                             fatal(&format!(
-                                "KOSHA_WAL_MODE=s3: the object store must honor If-None-Match: * on \
-                                 PutObject so one writer owns each WAL key ({e})"
+                                "KOSHA_WAL_MODE=s3: the object store must honor conditional create-if-absent \
+                                 (If-None-Match: * on S3 / ifGenerationMatch=0 on GCS) so one writer owns each WAL key ({e})"
                             ));
                         }
                     }
                     stores.push(Arc::new(store));
                 }
+                let backend_label = if s3.is_gcs() { "gcs" } else { "s3" };
                 println!(
-                    "WAL: s3 (bucket={} prefix={} writer={writer} stripes={stripes}, timeout {timeout:?}); writes are acked after the S3 PUT",
+                    "WAL: {backend_label} (bucket={} prefix={} writer={writer} stripes={stripes}, timeout {timeout:?}); writes are acked after the object-store PUT",
                     s3.bucket(),
                     s3.prefix(),
                 );
@@ -10960,6 +10963,7 @@ fn main() {
     // pod exits instead of serving unauthenticated traffic.
     auth::init_global();
     private_network::global();
+    ip_allowlist::validate_trusted_proxies_env();
     // Freed memory goes back to the OS while idle, not only on the next
     // allocation (#785).
     println!("{}", memory::enable_background_purge());
@@ -11454,25 +11458,6 @@ fn dispatch_request(state: &AppState, request: http::Request) -> http::Response 
             authentication = Err(denied);
         }
     }
-    // Client IP allowlists (#812) bind tenant keys, not admin credentials.
-    if let (Some(principal), None) = (&tenant_key, &acting_for) {
-        if let Err(response) = ip_allowlist::check(
-            &state.orgs,
-            &principal.tenant,
-            principal.key_id.as_deref(),
-            &headers,
-        ) {
-            let response = http::Response::from_raw(response);
-            log_request(
-                &request_line,
-                &principal.tenant,
-                body.len(),
-                &response,
-                started,
-            );
-            return response;
-        }
-    }
     // The key's grant, for the handlers that narrow their answer to it
     // (namespace listing, `/v1/api-keys`): `authz::current_principal`.
     let response = authz::with_principal(tenant_key, || {
@@ -11562,21 +11547,34 @@ fn request_caller(
                 ))
             }
             Ok(principal) => {
-                // Before authorization, so the key's allow-list is checked
-                // against the namespace the request will actually reach.
-                if let Some(aliased) =
-                    pre_utf8_namespace_alias(request_line, &principal.tenant, state)
-                {
-                    *request_line = aliased;
-                }
-                let (method, path) = parse_method_and_path(request_line).unwrap_or(("", ""));
-                match authz::authorize(&principal, method, path, body) {
-                    Ok(()) => {
-                        let tenant = principal.tenant.clone();
-                        tenant_key = Some(principal);
-                        Ok(tenant)
+                // Client IP allowlists (#812): enforced in auth middleware
+                // ahead of namespace alias resolution and scope authorization,
+                // so a disallowed IP always receives 403 ip_not_allowed on
+                // every route class without leaking key scopes.
+                if let Err(denied) = ip_allowlist::check(
+                    &state.orgs,
+                    &principal.tenant,
+                    principal.key_id.as_deref(),
+                    headers,
+                ) {
+                    Err(denied)
+                } else {
+                    // Before authorization, so the key's allow-list is checked
+                    // against the namespace the request will actually reach.
+                    if let Some(aliased) =
+                        pre_utf8_namespace_alias(request_line, &principal.tenant, state)
+                    {
+                        *request_line = aliased;
                     }
-                    Err(message) => Err(api_error(ErrorCode::PermissionDenied, &message)),
+                    let (method, path) = parse_method_and_path(request_line).unwrap_or(("", ""));
+                    match authz::authorize(&principal, method, path, body) {
+                        Ok(()) => {
+                            let tenant = principal.tenant.clone();
+                            tenant_key = Some(principal);
+                            Ok(tenant)
+                        }
+                        Err(message) => Err(api_error(ErrorCode::PermissionDenied, &message)),
+                    }
                 }
             }
         }
@@ -13139,7 +13137,7 @@ fn bare_namespace(request_line: &str, method: &str) -> Option<String> {
 
 /// Canonical schema field type names (`FieldSchema.type` in
 /// `proto/kosha/v1/kosha.proto`), by their historical enum number.
-const SCHEMA_FIELD_TYPES: [&str; 9] = [
+const SCHEMA_FIELD_TYPES: [&str; 10] = [
     "FIELD_TYPE_UNSPECIFIED",
     "FIELD_TYPE_TEXT",
     "FIELD_TYPE_KEYWORD",
@@ -13149,6 +13147,7 @@ const SCHEMA_FIELD_TYPES: [&str; 9] = [
     "FIELD_TYPE_BOOLEAN",
     "FIELD_TYPE_VECTOR",
     "FIELD_TYPE_SPARSE_VECTOR",
+    "FIELD_TYPE_GEO_POINT",
 ];
 
 fn parse_schema_field_type(value: &serde_json::Value) -> Option<&'static str> {
@@ -13198,7 +13197,7 @@ fn validate_embedding_schema_field_types(schema: &serde_json::Value) -> Result<(
 /// field's `stopwords`)
 /// and embedding declarations pass through unchanged.
 fn parse_namespace_schema(value: &serde_json::Value) -> Result<serde_json::Value, String> {
-    const EXTENSIONS: [&str; 7] = [
+    const EXTENSIONS: [&str; 8] = [
         "default_analyzer",
         "default_stopwords",
         "default_search_analyzer",
@@ -13206,6 +13205,7 @@ fn parse_namespace_schema(value: &serde_json::Value) -> Result<serde_json::Value
         "default_operator",
         "dynamic_mapping",
         "total_fields_limit",
+        "embedding",
     ];
     let obj = value
         .as_object()
@@ -13364,8 +13364,13 @@ fn handle_create_namespace(body: &[u8], tenant: &str, state: &AppState) -> Strin
             }
         },
     };
-    let typed_schema: kosha_core::NamespaceSchema =
-        serde_json::from_value(schema.clone()).unwrap_or_default();
+    let typed_schema: kosha_core::NamespaceSchema = match serde_json::from_value(schema.clone()) {
+        Ok(s) => s,
+        Err(e) => return api_error(ErrorCode::InvalidArgument, &format!("invalid schema: {e}")),
+    };
+    if let Err(e) = typed_schema.resolve() {
+        return api_error(ErrorCode::InvalidArgument, &format!("invalid schema: {e}"));
+    }
     if let Err(e) = check_embedding_models(state, &typed_schema, None) {
         return api_error(ErrorCode::InvalidArgument, &e);
     }
@@ -13424,7 +13429,7 @@ fn handle_create_namespace(body: &[u8], tenant: &str, state: &AppState) -> Strin
     drop(guard);
     let mut manifest = manifest;
     if typed_schema != kosha_core::NamespaceSchema::default() {
-        match state.indexer.set_schema(&id, typed_schema) {
+        match state.indexer.set_initial_schema(&id, typed_schema) {
             Ok(true) => {
                 if let Err(e) = state.publish_namespace(&id) {
                     return server_error("schema publication failed", &e);
@@ -18461,6 +18466,18 @@ fn handle_put_schema_with_ns(
     if let Err(e) = schema.validate_embeddings() {
         return api_error(ErrorCode::InvalidArgument, &format!("invalid schema: {e}"));
     }
+    // Distance metric is fixed at namespace creation (#815): changing it on an
+    // existing namespace is always a 400 (never online and never a 409).
+    if let Some(existing_manifest) = state.indexer.manifest_shared(&ns) {
+        let old_schema = existing_manifest
+            .schema
+            .as_ref()
+            .cloned()
+            .unwrap_or_default();
+        if let Some(conflict) = old_schema.distance_metric_conflict(&schema) {
+            return api_error(ErrorCode::InvalidArgument, &conflict);
+        }
+    }
     // Model pinning (#209): a field's embedding model cannot change while
     // vectors of the old one are indexed. Checked on every shard before
     // any manifest changes, so a refused change leaves none half-applied.
@@ -22541,6 +22558,7 @@ fn search_error_response(e: &KoshaError) -> String {
                 .into_raw()
         }
         KoshaError::NotFound(_) => api_error(ErrorCode::NotFound, &e.to_string()),
+        KoshaError::UnsupportedFeature(_) => api_error(ErrorCode::NotImplemented, &e.to_string()),
         // Internal I/O, serde and segment text (local paths among it) goes
         // to the log keyed by request id, never to the caller (ADR-350 §b).
         KoshaError::SegmentNotFound(_)
@@ -23687,6 +23705,7 @@ mod tests {
                 "body": {"type": "text", "indexed": true, "analyzer": ["standard"]},
                 "sku": {"type": "FIELD_TYPE_KEYWORD", "stored": true},
                 "qty": {"field_type": 3},
+                "location": {"type": "geo_point"},
             }}}),
         );
         assert_eq!(status_of(&with_schema), 200, "{with_schema}");
@@ -23696,10 +23715,11 @@ mod tests {
                 "body": {"type": "FIELD_TYPE_TEXT", "indexed": true, "stored": false, "analyzer": ["standard"]},
                 "sku": {"type": "FIELD_TYPE_KEYWORD", "indexed": true, "stored": true, "analyzer": []},
                 "qty": {"type": "FIELD_TYPE_INTEGER", "indexed": true, "stored": false, "analyzer": []},
+                "location": {"type": "FIELD_TYPE_GEO_POINT", "indexed": true, "stored": false, "analyzer": []},
             }, "honours_indexed": true})
         );
         for bad_schema in [
-            serde_json::json!({"fields": {"x": {"type": "geo_point"}}}),
+            serde_json::json!({"fields": {"x": {"type": "geo_shape"}}}),
             serde_json::json!({"fields": {"x": {"type": 99}}}),
             serde_json::json!({"fields": {"x": {"typo": true}}}),
             serde_json::json!({"fields": {"x": {"indexed": "yes"}}}),
@@ -25616,6 +25636,16 @@ mod tests {
         );
         assert!(numeric.starts_with("HTTP/1.1 400"), "{numeric}");
         assert!(numeric.contains("numeric field"), "{numeric}");
+        let regex_numeric = handle_search_post(
+            br#"{"namespace":"prefix-delete","query_text":"hello",
+                 "filter":{"regex":{"field":"page","value":"^1"}}}"#,
+            &state,
+        );
+        assert!(regex_numeric.starts_with("HTTP/1.1 400"), "{regex_numeric}");
+        assert!(
+            regex_numeric.contains("regex filter on `page`"),
+            "{regex_numeric}"
+        );
 
         for filter in [
             r#"{"prefix": {"path": 7}}"#,
@@ -25661,6 +25691,242 @@ mod tests {
         let rest = total(&state);
         assert!(rest.contains("\"total_hits\":1"), "{rest}");
         assert!(rest.contains("\"a2\""), "{rest}");
+    }
+
+    #[test]
+    fn regex_filter_spans_segments_and_unindexed_tail_and_rejects_store_only_and_bad_patterns() {
+        let state = AppState::new(test_dir());
+        let create = handle_create_namespace(
+            br#"{
+                "namespace": "regex-tail",
+                "schema": {
+                    "fields": {
+                        "path": {"type": "Keyword", "indexed": true},
+                        "raw_note": {"type": "Text", "indexed": false, "stored": true}
+                    }
+                }
+            }"#,
+            "default",
+            &state,
+        );
+        assert!(create.starts_with("HTTP/1.1 200"), "{create}");
+
+        let ns = NamespaceId(tenant_namespace("default", "regex-tail"));
+        // Batch 1 -> flushed into a segment.
+        state
+            .indexer
+            .index_documents(
+                ns.clone(),
+                vec![
+                    Document {
+                        id: DocumentId("s1".into()),
+                        fields: vec![
+                            Field::text("body", "rust compiler"),
+                            Field::keyword("path", "src/core/lib.rs"),
+                            Field::text("raw_note", "secret1"),
+                        ],
+                    },
+                    Document {
+                        id: DocumentId("s2".into()),
+                        fields: vec![
+                            Field::text("body", "rust guide"),
+                            Field::keyword("path", "docs/readme.md"),
+                            Field::text("raw_note", "secret2"),
+                        ],
+                    },
+                ],
+            )
+            .unwrap();
+        state.indexer.flush_namespace(&ns).unwrap();
+
+        // Batch 2 -> stays in the unindexed tail (not flushed).
+        state
+            .indexer
+            .index_documents(
+                ns.clone(),
+                vec![
+                    Document {
+                        id: DocumentId("t1".into()),
+                        fields: vec![
+                            Field::text("body", "rust server"),
+                            Field::keyword("path", "src/server/main.rs"),
+                            Field::text("raw_note", "secret3"),
+                        ],
+                    },
+                    Document {
+                        id: DocumentId("t2".into()),
+                        fields: vec![
+                            Field::text("body", "python sdk"),
+                            Field::keyword("path", "clients/python/app.py"),
+                            Field::text("raw_note", "secret4"),
+                        ],
+                    },
+                ],
+            )
+            .unwrap();
+
+        // Filter-only strong search (exercises inline tail + flushed segment).
+        let r = handle_search_post_with_ns(
+            "regex-tail",
+            "default",
+            br#"{"query_text":"","consistency":"strong","no_cache":true,
+                 "filter":{"regex":{"field":"path","value":"^src/.*\\.rs$","case_insensitive":false}}}"#,
+            &state,
+        );
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        let body: serde_json::Value =
+            serde_json::from_str(r.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let mut hit_ids: Vec<&str> = body["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["doc_id"].as_str().unwrap())
+            .collect();
+        hit_ids.sort();
+        assert_eq!(hit_ids, vec!["s1", "t1"]);
+
+        // Lexical + regex strong search (exercises transient tail segment + flushed segment).
+        let r = handle_search_post_with_ns(
+            "regex-tail",
+            "default",
+            br#"{"query_text":"rust","consistency":"strong","no_cache":true,
+                 "filter":{"regex":{"field":"path","value":"\\.(RS|MD)$","case_insensitive":true}}}"#,
+            &state,
+        );
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        let body: serde_json::Value =
+            serde_json::from_str(r.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let mut hit_ids: Vec<&str> = body["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["doc_id"].as_str().unwrap())
+            .collect();
+        hit_ids.sort();
+        assert_eq!(hit_ids, vec!["s1", "s2", "t1"]);
+
+        // Store-only field (indexed: false -> no filter column) returns 400.
+        let r = handle_search_post_with_ns(
+            "regex-tail",
+            "default",
+            br#"{"query_text":"","filter":{"regex":{"field":"raw_note","value":"^secret"}}}"#,
+            &state,
+        );
+        assert!(r.starts_with("HTTP/1.1 400"), "{r}");
+        assert!(r.contains("raw_note"), "{r}");
+
+        // Invalid pattern, look-around, backreference, and oversize pattern return 400 naming field.
+        let long_pat = "a".repeat(kosha_core::MAX_REGEX_PATTERN_BYTES + 1);
+        for bad_pat in ["(", "a(?=b)", r"(a)\1", &long_pat] {
+            let req = serde_json::json!({
+                "query_text": "",
+                "filter": {"regex": {"field": "path", "value": bad_pat, "case_insensitive": false}}
+            });
+            let r = handle_search_post_with_ns(
+                "default",
+                "regex-tail",
+                req.to_string().as_bytes(),
+                &state,
+            );
+            assert!(r.starts_with("HTTP/1.1 400"), "{bad_pat}: {r}");
+            assert!(r.contains("path"), "{bad_pat}: {r}");
+        }
+
+        // Delete by regex works across flushed segments and tail.
+        let del = handle_delete_with_ns(
+            "regex-tail",
+            "default",
+            br#"{"filter":{"regex":{"field":"path","value":"^src/.*\\.rs$"}}}"#,
+            &state,
+        );
+        assert!(del.starts_with("HTTP/1.1 200"), "{del}");
+        let after = handle_search_post_with_ns(
+            "regex-tail",
+            "default",
+            br#"{"query_text":"","consistency":"strong","no_cache":true,"filter":{"match_all":{}}}"#,
+            &state,
+        );
+        assert!(after.starts_with("HTTP/1.1 200"), "{after}");
+        let body: serde_json::Value =
+            serde_json::from_str(after.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let mut remaining: Vec<&str> = body["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["doc_id"].as_str().unwrap())
+            .collect();
+        remaining.sort();
+        assert_eq!(remaining, vec!["s2", "t2"]);
+    }
+
+    #[test]
+    fn cjk_schema_validation_unknown_dictionary_and_search_highlighting() {
+        let state = AppState::new(test_dir());
+        let create = handle_create_namespace(br#"{"namespace":"cjk-http"}"#, "default", &state);
+        assert!(create.starts_with("HTTP/1.1 200"), "{create}");
+
+        // Unknown dictionary feature -> clear 400 at schema update.
+        let bad = handle_put_schema_with_ns(
+            "cjk-http",
+            "default",
+            br#"{"fields":{"body":{"type":"Text","analyzer":["japanese:unidic"]}}}"#,
+            &state,
+        );
+        assert!(bad.starts_with("HTTP/1.1 400"), "{bad}");
+        assert!(bad.contains("unknown dictionary"), "{bad}");
+
+        let put_ja = handle_put_schema_with_ns(
+            "cjk-http",
+            "default",
+            br#"{"fields":{"body":{"type":"Text","analyzer":["japanese"]}}}"#,
+            &state,
+        );
+        if !cfg!(feature = "cjk") {
+            assert!(put_ja.starts_with("HTTP/1.1 400"), "{put_ja}");
+            assert!(put_ja.contains("cjk"), "{put_ja}");
+            let err_resp = search_error_response(&KoshaError::UnsupportedFeature(
+                "tokenizer \"japanese\" requires cjk".into(),
+            ));
+            assert!(err_resp.starts_with("HTTP/1.1 501"), "{err_resp}");
+            assert!(err_resp.contains("japanese"), "{err_resp}");
+            return;
+        }
+
+        assert!(put_ja.starts_with("HTTP/1.1 200"), "{put_ja}");
+        let idx = handle_index_with_ns(
+            "cjk-http",
+            "default",
+            r#"{"documents":[
+                {"id":"1","fields":[{"name":"body","field_type":"Text","value":"東京都に住んでいる"}]},
+                {"id":"2","fields":[{"name":"body","field_type":"Text","value":"関東の京都へ行く"}]}
+            ]}"#
+            .as_bytes(),
+            &state,
+        );
+        assert!(idx.starts_with("HTTP/1.1 200"), "{idx}");
+        let flush = handle_flush_with_ns("cjk-http", "default", b"", &state);
+        assert!(flush.starts_with("HTTP/1.1 200"), "{flush}");
+
+        let search = handle_search_post_with_ns(
+            "cjk-http",
+            "default",
+            r#"{"query_text":"東京","fields":["body"],"highlight":{"pre_tags":["<mark>"],"post_tags":["</mark>"],"fields":{"body":{}}}}"#
+                .as_bytes(),
+            &state,
+        );
+        assert!(search.starts_with("HTTP/1.1 200"), "{search}");
+        let body: serde_json::Value =
+            serde_json::from_str(search.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let results = body["results"].as_array().unwrap();
+        assert_eq!(results.len(), 1, "{search}");
+        assert_eq!(results[0]["doc_id"], "1");
+        assert!(
+            results[0]["highlight"]["body"][0]
+                .as_str()
+                .unwrap()
+                .contains("<mark>東京</mark>"),
+            "{search}"
+        );
     }
 
     /// Finding 37: Elasticsearch-style callers send JSON booleans in `term`
@@ -26887,6 +27153,227 @@ mod tests {
         assert!(routed.starts_with("HTTP/1.1 200"), "{routed}");
         let missing = handle_debug_recall("nope", "test", br#"{"field":"emb"}"#, &state);
         assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
+    }
+
+    /// #815 end-to-end HTTP test: creating a namespace with
+    /// `embedding.distance_metric = "euclidean_squared"`, rejecting metric
+    /// changes with 400 (both empty and non-empty namespaces, and from default
+    /// cosine), returning `score = 1 / (1 + d²)` + `distance = d²` (and
+    /// `_score` / `_distance` via OpenSearch `/_search`), and verifying indexed
+    /// recall >= 0.95 via `_debug/recall`.
+    #[test]
+    fn euclidean_distance_metric_http_end_to_end_recall_and_immutability() {
+        let state = test_state();
+        let headers = HashMap::new();
+
+        // 1. Invalid metric at creation -> 400 (and namespace not created).
+        let bad_create = route(
+            "POST /v1/namespaces HTTP/1.1\r\n",
+            &headers,
+            br#"{"namespace":"badl2","schema":{"embedding":{"distance_metric":"euclidean"}}}"#,
+            "test",
+            &state,
+        );
+        assert!(bad_create.starts_with("HTTP/1.1 400"), "{bad_create}");
+        assert!(state
+            .indexer
+            .manifest_version(&NamespaceId("test/badl2".into()))
+            .is_none());
+
+        // 2. Default namespace (cosine) cannot switch to euclidean_squared -> 400.
+        let cos_create = route(
+            "POST /v1/namespaces HTTP/1.1\r\n",
+            &headers,
+            br#"{"namespace":"cosfixed"}"#,
+            "test",
+            &state,
+        );
+        assert!(cos_create.starts_with("HTTP/1.1 200"), "{cos_create}");
+        let flip_cos = route(
+            "POST /v1/namespaces/cosfixed/schema HTTP/1.1\r\n",
+            &headers,
+            br#"{"embedding":{"distance_metric":"euclidean_squared"}}"#,
+            "test",
+            &state,
+        );
+        assert!(flip_cos.starts_with("HTTP/1.1 400"), "{flip_cos}");
+        assert!(
+            response_body_json(&flip_cos)["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("distance_metric"),
+            "{flip_cos}"
+        );
+
+        // 3. Create euclidean_squared namespace; changing metric while empty -> 400.
+        let l2_create = route(
+            "POST /v1/namespaces HTTP/1.1\r\n",
+            &headers,
+            br#"{"namespace":"euclidns","schema":{"embedding":{"distance_metric":"euclidean_squared"},"fields":{"emb":{"type":"vector"}}}}"#,
+            "test",
+            &state,
+        );
+        assert!(l2_create.starts_with("HTTP/1.1 200"), "{l2_create}");
+
+        for attempt in [
+            r#"{"embedding":{"distance_metric":"cosine"}}"#,
+            r#"{"embedding":{"distance_metric":"dot_product"}}"#,
+            r#"{"fields":{"emb":{"type":"vector"}}}"#,
+        ] {
+            let resp = route(
+                "POST /v1/namespaces/euclidns/schema HTTP/1.1\r\n",
+                &headers,
+                attempt.as_bytes(),
+                "test",
+                &state,
+            );
+            assert!(
+                resp.starts_with("HTTP/1.1 400"),
+                "changing metric ({attempt}) must be 400, got: {resp}"
+            );
+        }
+
+        // Non-metric schema evolution keeping the same distance_metric succeeds.
+        let add_field = route(
+            "POST /v1/namespaces/euclidns/schema HTTP/1.1\r\n",
+            &headers,
+            br#"{"embedding":{"distance_metric":"euclidean_squared"},"fields":{"emb":{"type":"vector"},"tag":{"type":"keyword"}}}"#,
+            "test",
+            &state,
+        );
+        assert!(add_field.starts_with("HTTP/1.1 200"), "{add_field}");
+
+        // 4. Ingest 240 varying-norm clustered docs across 2 flushed segments.
+        let ns = NamespaceId("test/euclidns".into());
+        let mut rng: u64 = 0xD00D_8150;
+        let mut next = || -> f32 {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((rng >> 40) as f32 / (1u64 << 23) as f32) * 2.0 - 1.0
+        };
+        let dim = 16usize;
+        let centers: Vec<Vec<f32>> = (0..8)
+            .map(|c| {
+                let s = 0.5 + c as f32 * 1.2;
+                (0..dim).map(|_| next() * s).collect()
+            })
+            .collect();
+        for batch in 0..2usize {
+            let mut docs = Vec::with_capacity(120);
+            for i in 0..120usize {
+                let idx = batch * 120 + i;
+                let v: Vec<f32> = if idx == 0 {
+                    // Exact match at [1, 0, ...]
+                    let mut v = vec![0.0f32; dim];
+                    v[0] = 1.0;
+                    v
+                } else if idx == 1 {
+                    // Same direction, 10x norm: cosine tie, far in L2 (d² = 81).
+                    let mut v = vec![0.0f32; dim];
+                    v[0] = 10.0;
+                    v
+                } else if idx == 2 {
+                    // Slightly tilted near [1, 0, ...]: d² = 0.0125.
+                    let mut v = vec![0.0f32; dim];
+                    v[0] = 1.05;
+                    v[1] = 0.1;
+                    v
+                } else {
+                    centers[idx % centers.len()]
+                        .iter()
+                        .map(|x| x + next() * 0.25)
+                        .collect()
+                };
+                docs.push(Document {
+                    id: DocumentId(format!("d{idx}")),
+                    fields: vec![
+                        Field::keyword("tag", if idx % 2 == 0 { "even" } else { "odd" }),
+                        Field::vector("emb", v),
+                    ],
+                });
+            }
+            state.indexer.index_documents(ns.clone(), docs).unwrap();
+            state.indexer.flush_namespace(&ns).unwrap();
+            state.publish_namespace(&ns).unwrap();
+        }
+
+        // Changing metric AFTER docs are indexed is still 400 (NOT 409).
+        let flip_after = route(
+            "POST /v1/namespaces/euclidns/schema HTTP/1.1\r\n",
+            &headers,
+            br#"{"embedding":{"distance_metric":"cosine"},"fields":{"emb":{"type":"vector"}}}"#,
+            "test",
+            &state,
+        );
+        assert!(
+            flip_after.starts_with("HTTP/1.1 400"),
+            "changing metric after indexing must be 400 (not 409): {flip_after}"
+        );
+
+        // 5. Native search returns `_score = 1 / (1 + d²)` and `distance = d²`,
+        // ranking d0 (d²=0) then d2 (d²=0.0125) ahead of collinear d1 (d²=81).
+        let mut qv = vec![0.0f32; dim];
+        qv[0] = 1.0;
+        let search_body = serde_json::json!({
+            "query_text": "",
+            "knn": {"field": "emb", "vector": qv, "k": 5, "num_candidates": 64}
+        });
+        let search_resp = route(
+            "POST /v1/namespaces/euclidns/search HTTP/1.1\r\n",
+            &headers,
+            search_body.to_string().as_bytes(),
+            "test",
+            &state,
+        );
+        assert!(search_resp.starts_with("HTTP/1.1 200"), "{search_resp}");
+        let sv = response_body_json(&search_resp);
+        assert_eq!(sv["results"][0]["doc_id"], "d0", "{sv}");
+        assert_eq!(sv["results"][1]["doc_id"], "d2", "{sv}");
+        assert!((sv["results"][0]["score"].as_f64().unwrap() - 1.0).abs() < 1e-4);
+        assert!((sv["results"][0]["distance"].as_f64().unwrap() - 0.0).abs() < 1e-4);
+        let d2_tilted = sv["results"][1]["distance"].as_f64().unwrap();
+        assert!((d2_tilted - 0.0125).abs() < 1e-4, "{sv}");
+        assert!(
+            (sv["results"][1]["score"].as_f64().unwrap() - 1.0 / (1.0 + d2_tilted)).abs() < 1e-4
+        );
+
+        // 6. OpenSearch `/_search` exposes `_score = 1 / (1 + d²)` and `_distance = d²`.
+        let os_body = serde_json::json!({
+            "size": 3,
+            "query": {"knn": {"emb": {"vector": qv, "k": 3}}}
+        });
+        let os_resp = route(
+            "POST /opensearch/euclidns/_search HTTP/1.1\r\n",
+            &headers,
+            os_body.to_string().as_bytes(),
+            "test",
+            &state,
+        );
+        assert!(os_resp.starts_with("HTTP/1.1 200"), "{os_resp}");
+        let osv = response_body_json(&os_resp);
+        let os_hits = osv["hits"]["hits"].as_array().unwrap();
+        assert_eq!(os_hits[0]["_id"], "d0", "{osv}");
+        assert!((os_hits[0]["_score"].as_f64().unwrap() - 1.0).abs() < 1e-4);
+        assert!((os_hits[0]["_distance"].as_f64().unwrap() - 0.0).abs() < 1e-4);
+        assert_eq!(os_hits[1]["_id"], "d2", "{osv}");
+        assert!((os_hits[1]["_distance"].as_f64().unwrap() - 0.0125).abs() < 1e-4);
+
+        // 7. `_debug/recall` over sampled vectors achieves >= 0.95 recall.
+        let recall_resp = route(
+            "POST /v1/namespaces/euclidns/_debug/recall HTTP/1.1\r\n",
+            &headers,
+            br#"{"field":"emb","num":20,"top_k":10,"num_candidates":64}"#,
+            "test",
+            &state,
+        );
+        assert!(recall_resp.starts_with("HTTP/1.1 200"), "{recall_resp}");
+        let rv = response_body_json(&recall_resp);
+        let avg_recall = rv["avg_recall"].as_f64().unwrap();
+        assert!(
+            avg_recall >= 0.95,
+            "expected euclidean recall >= 0.95 via _debug/recall, got {avg_recall} ({rv})"
+        );
     }
 
     #[test]

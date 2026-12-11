@@ -29,6 +29,8 @@ fn action(method: &str, bare: &str) -> &'static str {
     match (method, first) {
         (_, "gc") => "admin.segment_gc",
         (_, "compact-namespace") => "admin.compaction",
+        (_, "tenants") if bare.ends_with("/ip-allowlist") => "tenant.ip_allowlist.updated",
+        (_, "api-keys") if bare.ends_with("/ip-allowlist") => "api_key.ip_allowlist.updated",
         (_, "tenants" | "deletions") => "admin.tenant_deletion",
         (_, "billing") => "admin.billing",
         (_, "usage") => "admin.usage",

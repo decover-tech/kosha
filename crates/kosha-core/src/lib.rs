@@ -32,9 +32,9 @@ pub mod sharding;
 pub mod split;
 pub mod tenancy;
 pub use analysis::{
-    AnalysisConfig, AnalyzerSpec, DynamicMappingMode, EmbeddingSpec, FieldSchema, NamespaceSchema,
-    Pinning, RetentionPolicy, SegmentAnalysis, TimePartitionConfig, TokenFilterSpec, TokenizerKind,
-    MAX_PINNED_REPLICAS,
+    AnalysisConfig, AnalyzerSpec, DistanceMetric, DynamicMappingMode, EmbeddingSpec, FieldSchema,
+    NamespaceEmbeddingSpec, NamespaceSchema, Pinning, RetentionPolicy, SegmentAnalysis,
+    TimePartitionConfig, TokenFilterSpec, TokenizerKind, MAX_PINNED_REPLICAS,
 };
 pub use docset::{check_filter, evaluate_filter, DocSet};
 pub use fields::{FieldBoost, FieldIndex, FieldStats, ALL_FIELD};
@@ -1880,11 +1880,22 @@ impl GlobFilter {
         pattern: impl Into<String>,
         case_insensitive: bool,
     ) -> Result<Self, String> {
+        Self::regex_with_max_len(field, pattern, case_insensitive, regex_max_len())
+    }
+
+    /// Like [`Self::regex`] with an explicit byte-length cap (for tests and
+    /// custom limits).
+    pub fn regex_with_max_len(
+        field: impl Into<String>,
+        pattern: impl Into<String>,
+        case_insensitive: bool,
+        max_len: usize,
+    ) -> Result<Self, String> {
         let field = field.into();
         let pattern = pattern.into();
-        if pattern.len() > MAX_REGEX_PATTERN_BYTES {
+        if pattern.len() > max_len {
             return Err(format!(
-                "regex `{field}`: pattern longer than {MAX_REGEX_PATTERN_BYTES} bytes"
+                "regex `{field}`: pattern longer than {max_len} bytes"
             ));
         }
         let matcher = regex::RegexBuilder::new(&pattern)
@@ -1952,38 +1963,124 @@ impl<'de> Deserialize<'de> for RegexFilter {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let value = serde_json::Value::deserialize(deserializer)?;
         let (field, pattern, case_insensitive) =
-            parse_field_pattern(&value, "regex", "^src/.*\\.rs$")
-                .map_err(serde::de::Error::custom)?;
+            parse_regex_clause(&value).map_err(serde::de::Error::custom)?;
         GlobFilter::regex(field, pattern, case_insensitive)
             .map(RegexFilter)
             .map_err(serde::de::Error::custom)
     }
 }
 
-/// The longest `regex` pattern accepted.
+/// Parses either wire shape for `regex` (#813):
+/// - Explicit form: `{"field": "path", "value": "^src/.*\\.rs$", "case_insensitive": false}`
+/// - Shorthand / longhand form (matching `prefix`/`glob`):
+///   `{"path": "^src/.*\\.rs$"}` or `{"path": {"value": "^src/.*\\.rs$", "case_insensitive": true}}`.
+fn parse_regex_clause(value: &serde_json::Value) -> Result<(String, String, bool), String> {
+    if let Some(obj) = value.as_object() {
+        if obj.len() >= 2 && obj.contains_key("field") && obj.contains_key("value") {
+            let field = obj
+                .get("field")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "regex `field` must be a non-empty string".to_string())?;
+            let pattern = obj
+                .get("value")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| format!("regex `{field}`.value must be a string"))?;
+            let mut case_insensitive = false;
+            for (k, v) in obj {
+                match k.as_str() {
+                    "field" | "value" => {}
+                    "case_insensitive" => {
+                        case_insensitive = v.as_bool().ok_or_else(|| {
+                            format!("regex `{field}`.case_insensitive must be a boolean, got {v}")
+                        })?;
+                    }
+                    other => {
+                        return Err(format!(
+                            "unknown regex option `{other}` for field `{field}`, \
+                             expected: field, value, case_insensitive"
+                        ));
+                    }
+                }
+            }
+            return Ok((field.to_string(), pattern.to_string(), case_insensitive));
+        }
+    }
+    parse_field_pattern(value, "regex", "^src/.*\\.rs$")
+}
+
+/// Default longest `regex` pattern accepted (overridable via `KOSHA_REGEX_MAX_LEN`).
 pub const MAX_REGEX_PATTERN_BYTES: usize = 1024;
 /// The compiled-program size limit of a `regex` filter.
 const REGEX_SIZE_LIMIT: usize = 1 << 20;
 
-/// The text every match of a `^`-anchored, case-sensitive regex starts
+/// Configured maximum `regex` pattern length in bytes (`KOSHA_REGEX_MAX_LEN`,
+/// default [`MAX_REGEX_PATTERN_BYTES`]).
+pub fn regex_max_len() -> usize {
+    static MAX_LEN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX_LEN.get_or_init(|| {
+        std::env::var("KOSHA_REGEX_MAX_LEN")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(MAX_REGEX_PATTERN_BYTES)
+    })
+}
+
+/// Whether `pattern` contains an unescaped `|` at group depth 0 (outside any
+/// `(...)` or `[...]`). A top-level alternation can start matches from either
+/// branch, so a single anchored literal prefix cannot be read off the start.
+fn has_top_level_alternation(pattern: &str) -> bool {
+    let mut chars = pattern.chars();
+    let mut depth = 0usize;
+    let mut in_class = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                let _ = chars.next();
+            }
+            '[' if !in_class => in_class = true,
+            ']' if in_class => in_class = false,
+            '(' if !in_class => depth += 1,
+            ')' if !in_class => depth = depth.saturating_sub(1),
+            '|' if !in_class && depth == 0 => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The text every match of a `^`- or `\A`-anchored, case-sensitive regex starts
 /// with; empty when there is none to use.
 fn regex_literal_prefix(pattern: &str) -> String {
-    let Some(rest) = pattern.strip_prefix('^') else {
+    let rest = if let Some(r) = pattern.strip_prefix('^') {
+        r
+    } else if let Some(r) = pattern.strip_prefix(r"\A") {
+        r
+    } else {
         return String::new();
     };
-    if pattern.contains('|') {
+    if has_top_level_alternation(rest) {
         return String::new();
     }
     let mut prefix = String::new();
-    for c in rest.chars() {
+    let mut chars = rest.chars().peekable();
+    while let Some(c) = chars.next() {
         match c {
-            // The character before a quantifier may be absent (`c+*`,
-            // `c{0}`), so it is not part of the prefix.
+            // A quantifier may make the preceding literal optional (`c?`,
+            // `c*`, `c{0}`, or chained `c+*`), so pop it and stop.
             '?' | '*' | '{' | '+' => {
                 prefix.pop();
                 break;
             }
-            '.' | '^' | '$' | '(' | ')' | '[' | ']' | '}' | '|' | '\\' => break,
+            '.' | '^' | '$' | '(' | ')' | '[' | ']' | '}' | '|' => break,
+            '\\' => match chars.next() {
+                // Escaped ASCII punctuation/metacharacter is a single literal char.
+                Some(esc) if esc.is_ascii_punctuation() => prefix.push(esc),
+                // Character classes (\d, \w, \s, \p, ...), hex/unicode escapes,
+                // or assertions stop prefix extraction cleanly.
+                _ => break,
+            },
             c => prefix.push(c),
         }
     }
@@ -2395,8 +2492,9 @@ impl<'de> Deserialize<'de> for FilterClause {
                         " — scored full-text matching is not part of the \
                          filter language; use the query text instead. To \
                          filter on indexed tokens use `contains_tokens` or \
-                         `contains_token_sequence`; for a keyword prefix or \
-                         path pattern, use `prefix` or `glob`"
+                         `contains_token_sequence`; for a keyword prefix, \
+                         path pattern, or regular expression, use `prefix`, \
+                         `glob`, or `regex`"
                     }
                     "span_near" | "span_term" | "span_or" | "intervals" => {
                         " — positional queries are the `spans` clause, e.g. \
@@ -4445,6 +4543,11 @@ pub struct VectorFieldMeta {
     /// every footer written before #464 omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub radius_reference: Option<VectorRadiusReference>,
+    /// Distance metric this column was clustered and encoded under (#815).
+    /// Omitted for `cosine` so existing cosine footers stay byte-identical;
+    /// legacy footers without this field deserialize as `cosine`.
+    #[serde(default, skip_serializing_if = "DistanceMetric::is_cosine")]
+    pub distance_metric: DistanceMetric,
 }
 
 /// Median and p90 posting radius (cosine distance) of a vector index
@@ -6150,14 +6253,15 @@ pub enum KnnScoring {
     /// of token vectors, and the score is the sum over query tokens of the
     /// best cosine similarity against any of the document's tokens.
     LateInteraction,
-    /// Squared Euclidean distance on the raw vectors (#815): candidates
-    /// come from the cosine index and are rescored exactly from
-    /// `doc_vectors.bin`, `_score = 1 / (1 + d²)`.
+    /// Squared Euclidean distance on the raw vectors (#815): `_score = 1 / (1 + d²)`,
+    /// raw squared distance returned in `distance` (`_distance` in OpenSearch).
     EuclideanSquared,
+    /// Raw inner (dot) product on unnormalized vectors (#815).
+    DotProduct,
 }
 
 impl KnnQuery {
-    /// Whether this query is ranked by Euclidean distance (#815).
+    /// Whether this query explicitly asks for Euclidean scoring (#815).
     pub fn is_euclidean(&self) -> bool {
         self.scoring == Some(KnnScoring::EuclideanSquared)
     }
@@ -6166,7 +6270,9 @@ impl KnnQuery {
     pub fn is_late_interaction(&self) -> bool {
         match self.scoring {
             Some(KnnScoring::LateInteraction) => true,
-            Some(KnnScoring::Cosine | KnnScoring::EuclideanSquared) => false,
+            Some(KnnScoring::Cosine | KnnScoring::EuclideanSquared | KnnScoring::DotProduct) => {
+                false
+            }
             None => self.vectors.is_some(),
         }
     }
@@ -7956,6 +8062,11 @@ pub struct ScoredDocument {
     /// hit lacks the field).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sort: Option<Vec<serde_json::Value>>,
+    /// Raw vector distance for kNN hits (#815): squared L2 distance `d²` for
+    /// `euclidean_squared`, `1 - cos` for `cosine`, `-dot` for `dot_product`.
+    /// Omitted on non-kNN hits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distance: Option<f64>,
 }
 
 /// Whether `SearchResult.total_hits` is the exact match count or a capped
@@ -8478,6 +8589,10 @@ pub enum KoshaError {
         /// `details.outcome` (`not_applied` / `unknown`).
         maybe_applied: bool,
     },
+    /// The segment or request requires a compile-time Cargo feature (such as
+    /// `cjk` for Lindera Chinese/Japanese/Korean tokenizers, #814) that is not
+    /// enabled in this binary. Surfaces loudly (HTTP 501 `not_implemented`).
+    UnsupportedFeature(String),
 }
 
 impl std::fmt::Display for KoshaError {
@@ -8503,6 +8618,7 @@ impl std::fmt::Display for KoshaError {
             Self::StorageUnavailable { message, .. } => {
                 write!(f, "object store unavailable: {message}")
             }
+            Self::UnsupportedFeature(msg) => write!(f, "unsupported feature: {msg}"),
         }
     }
 }
@@ -10903,6 +11019,73 @@ mod euclidean_knn_tests {
         }))
         .unwrap();
         assert!(bag.validate().is_err());
+    }
+
+    #[test]
+    fn footer_distance_metric_round_trips_and_legacy_defaults_to_cosine() {
+        // Legacy footer without `distance_metric` parses as cosine and omits it on write.
+        let legacy: VectorFieldMeta =
+            serde_json::from_str(r#"{"name": "emb", "dim": 8, "count": 10, "slot": 0}"#).unwrap();
+        assert_eq!(legacy.distance_metric, DistanceMetric::Cosine);
+        let serialized_legacy = serde_json::to_string(&legacy).unwrap();
+        assert!(
+            !serialized_legacy.contains("distance_metric"),
+            "cosine must omit distance_metric for byte-identical legacy footers: {serialized_legacy}"
+        );
+
+        // Non-cosine metrics round-trip faithfully.
+        for (metric, expected_str) in [
+            (DistanceMetric::EuclideanSquared, "euclidean_squared"),
+            (DistanceMetric::DotProduct, "dot_product"),
+        ] {
+            let mut meta = legacy.clone();
+            meta.distance_metric = metric;
+            let json = serde_json::to_string(&meta).unwrap();
+            assert!(json.contains(expected_str), "{json}");
+            let back: VectorFieldMeta = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, meta);
+        }
+    }
+
+    #[test]
+    fn schema_distance_metric_validation_and_conflict() {
+        let euclid: NamespaceSchema = serde_json::from_value(serde_json::json!({
+            "embedding": {"distance_metric": "euclidean_squared"},
+            "fields": {"emb": {"type": "vector"}}
+        }))
+        .unwrap();
+        let cfg = euclid.resolve().unwrap();
+        assert_eq!(
+            cfg.distance_metric_for("emb"),
+            DistanceMetric::EuclideanSquared
+        );
+        assert_eq!(
+            cfg.distance_metric_for("other"),
+            DistanceMetric::EuclideanSquared
+        );
+
+        let cosine = NamespaceSchema::default();
+        assert!(cosine.distance_metric_conflict(&euclid).is_some());
+        assert!(euclid.distance_metric_conflict(&cosine).is_some());
+        assert!(euclid.distance_metric_conflict(&euclid).is_none());
+
+        // Per-field metric-only spec works without model/dims, and invalid metric fails.
+        let per_field: NamespaceSchema = serde_json::from_value(serde_json::json!({
+            "fields": {
+                "emb": {"type": "vector", "embedding": {"distance_metric": "dot_product"}}
+            }
+        }))
+        .unwrap();
+        let cfg = per_field.resolve().unwrap();
+        assert_eq!(cfg.distance_metric_for("emb"), DistanceMetric::DotProduct);
+        assert_eq!(cfg.distance_metric_for("other"), DistanceMetric::Cosine);
+        assert!(per_field.embedded_fields().next().is_none());
+
+        let bad: NamespaceSchema = serde_json::from_value(serde_json::json!({
+            "embedding": {"distance_metric": "euclidean"}
+        }))
+        .unwrap();
+        assert!(bad.resolve().is_err());
     }
 }
 

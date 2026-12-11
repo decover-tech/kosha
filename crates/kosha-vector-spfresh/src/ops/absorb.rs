@@ -25,7 +25,7 @@ use std::collections::BTreeSet;
 
 use crate::centroid_index::CentroidIndex;
 use crate::error::VectorIndexError;
-use crate::point::{cosine_distance, mean_vector};
+use crate::point::{mean_vector, metric_distance};
 use crate::posting::{Posting, PostingEntry, PostingId};
 use crate::{ClusterIndex, PostingSnapshot};
 
@@ -101,10 +101,12 @@ pub(crate) fn absorb(
             }
             continue;
         }
+        let metric = index.config.metric;
         let near =
             centroids
                 .get_or_insert_with(|| {
                     CentroidIndex::build(
+                        metric,
                         index.postings.iter().enumerate().filter_map(|(pid, p)| {
                             p.as_ref().map(|p| (pid, p.centroid.as_slice()))
                         }),
@@ -120,9 +122,9 @@ pub(crate) fn absorb(
                 .copied()
                 .map(|pid| {
                     let c = &index.postings[pid].as_ref().unwrap().centroid;
-                    (pid, cosine_distance(c, &vector))
+                    (pid, metric_distance(metric, c, &vector))
                 })
-                .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
+                .min_by(|a, b| a.1.total_cmp(&b.1))
                 .map(|(pid, _)| pid)
                 .expect("a lookup over a non-empty index returns a posting");
             push(index, target, id, vector);

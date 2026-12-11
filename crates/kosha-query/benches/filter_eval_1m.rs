@@ -278,7 +278,52 @@ fn main() {
         top_hits_ms[0] / top_hits_ms[1]
     );
     bench_geo_segment_pruning(&work, docs, iters);
+    bench_regex_1m_dictionary(&work, docs, iters.max(25));
     let _ = std::fs::remove_dir_all(&work);
+}
+
+fn percentile_ms(sorted: &[f64], p: f64) -> f64 {
+    let idx = ((sorted.len() as f64 - 1.0) * p).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+fn bench_regex_1m_dictionary(work: &std::path::Path, docs: usize, iters: usize) {
+    let seg_dir = work.join("v2").join("bench").join("s0");
+    let reader = SegmentReader::open(seg_dir).unwrap();
+    let cases = [
+        (
+            "regex  with literal prefix (^doc-0123.*)",
+            clause(
+                serde_json::json!({"regex": {"field": "documentId", "value": "^doc-0123.*", "case_insensitive": false}}),
+            ),
+        ),
+        (
+            "regex  without literal prefix (.*0123.*)",
+            clause(
+                serde_json::json!({"regex": {"field": "documentId", "value": ".*0123.*", "case_insensitive": false}}),
+            ),
+        ),
+    ];
+    println!("\n  regex filter over {docs}-distinct-value dictionary (v2 columnar, {iters} iters)");
+    println!(
+        "  {:<46} {:>10} {:>10} {:>10}",
+        "case", "matches", "p50 ms", "p99 ms"
+    );
+    for (label, c) in &cases {
+        let matches = reader.evaluate_filter(c).unwrap().count();
+        let mut samples = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t = Instant::now();
+            black_box(reader.evaluate_filter(c).unwrap());
+            samples.push(t.elapsed().as_secs_f64() * 1e3);
+        }
+        samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "  {label:<46} {matches:>10} {:>10.3} {:>10.3}",
+            percentile_ms(&samples, 0.50),
+            percentile_ms(&samples, 0.99)
+        );
+    }
 }
 
 fn bench_geo_segment_pruning(work: &std::path::Path, total_docs: usize, iters: usize) {

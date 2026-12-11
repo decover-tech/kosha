@@ -5399,6 +5399,10 @@ impl Indexer {
         // unreadable one is decided by the open below, as before.
         let mut any_input_compressed = false;
         let mut any_input_blocked = false;
+        let mut input_vector_metrics: std::collections::BTreeMap<
+            String,
+            kosha_core::DistanceMetric,
+        > = std::collections::BTreeMap::new();
         for entry in &plan.inputs {
             if dead_inputs.contains(&entry.segment_id) {
                 continue;
@@ -5412,6 +5416,22 @@ impl Indexer {
                 if footer.inverted_prefix_index {
                     any_input_blocked = true;
                 }
+                if let Some(ref vector_fields) = footer.vector_fields {
+                    for vf in vector_fields {
+                        if let Some(&prev) = input_vector_metrics.get(&vf.name) {
+                            if prev != vf.distance_metric {
+                                return Err(KoshaError::InvalidQuery(format!(
+                                    "compaction refused: vector field '{}' has mixed distance metrics ({} vs {})",
+                                    vf.name,
+                                    prev.as_str(),
+                                    vf.distance_metric.as_str()
+                                )));
+                            }
+                        } else {
+                            input_vector_metrics.insert(vf.name.clone(), vf.distance_metric);
+                        }
+                    }
+                }
             }
         }
         let mut writer = self.apply_segment_format(
@@ -5422,6 +5442,9 @@ impl Indexer {
                 .inherit_inverted_prefix_index(any_input_blocked)
                 .with_vector_radius_reference(true),
         );
+        for (field, metric) in &input_vector_metrics {
+            writer = writer.with_distance_metric(field.clone(), *metric);
+        }
         let mut any_docs = false;
         let old_segment_ids = plan.input_ids();
         let seed_vectors = vector_index
@@ -6066,11 +6089,43 @@ impl Indexer {
         namespace: &NamespaceId,
         schema: kosha_core::NamespaceSchema,
     ) -> Result<bool, KoshaError> {
+        self.set_schema_inner(namespace, schema, false)
+    }
+
+    /// Sets the initial schema of a newly created namespace (allows choosing
+    /// any valid `embedding.distance_metric`, which is fixed from creation
+    /// onward, #815).
+    pub fn set_initial_schema(
+        &self,
+        namespace: &NamespaceId,
+        schema: kosha_core::NamespaceSchema,
+    ) -> Result<bool, KoshaError> {
+        self.set_schema_inner(namespace, schema, true)
+    }
+
+    fn set_schema_inner(
+        &self,
+        namespace: &NamespaceId,
+        schema: kosha_core::NamespaceSchema,
+        is_creation: bool,
+    ) -> Result<bool, KoshaError> {
         schema
             .resolve()
             .map_err(|e| KoshaError::InvalidQuery(format!("invalid schema: {e}")))?;
         let handle = self.ns_handle(namespace);
         let _mutation = handle.mutation.lock().unwrap();
+        let (existing_known, current) = {
+            let st = handle.state.lock().unwrap();
+            (st.known, st.manifest.schema.clone())
+        };
+        // Distance metric is fixed at namespace creation (#815): any change on
+        // an existing namespace is a 400 (even with zero documents).
+        if !is_creation && existing_known {
+            let old_schema = current.as_ref().cloned().unwrap_or_default();
+            if let Some(conflict) = old_schema.distance_metric_conflict(&schema) {
+                return Err(KoshaError::InvalidQuery(conflict));
+            }
+        }
         // Backstop for callers that skipped `embedding_conflict` (the HTTP
         // layer checks first and answers 409); re-checked here, where no
         // flush can land in between.
@@ -6080,7 +6135,6 @@ impl Indexer {
         // Schema evolution rules (#347), re-checked here for the same
         // reason: every route that sets a schema comes through this.
         let existing = self.schema_existing_data_in(namespace, &handle);
-        let current = handle.state.lock().unwrap().manifest.schema.clone();
         if let Err(refused) =
             kosha_core::schema_evolution::check(current.as_ref(), &schema, &existing)
         {
@@ -8704,7 +8758,7 @@ mod tests {
 
         fetcher.serving.store(true, Ordering::SeqCst);
         let found = idx.existing_ids(&ns, &ids(&["a", "b", "x"])).unwrap();
-        assert_eq!(found, ids(&["a", "b"]).into_iter().collect());
+        assert_eq!(found, ids(&["a", "b"]).into_iter().collect::<HashSet<_>>());
         assert_eq!(fetcher.calls.load(Ordering::SeqCst), 2);
         // Built and local: no more fetches.
         idx.existing_ids(&ns, &ids(&["a"])).unwrap();
@@ -12474,7 +12528,7 @@ mod tests {
             segment_ids(&local)
                 .union(&HashSet::from([other.clone()]))
                 .cloned()
-                .collect()
+                .collect::<HashSet<_>>()
         );
         assert_eq!(rebased.tombstones[&s1], HashSet::from([0, 1]));
         assert_eq!(rebased.tombstones[&other], HashSet::from([2]));
@@ -13481,7 +13535,7 @@ mod tests {
             segment_ids(&local.1)
                 .union(&HashSet::from([other]))
                 .cloned()
-                .collect()
+                .collect::<HashSet<_>>()
         );
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -15310,6 +15364,99 @@ mod tests {
         assert!(
             posting_files <= 4,
             "expected <= 4 posting shard files, found {posting_files}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compaction_preserves_euclidean_metric_and_rejects_mixed_metrics() {
+        let dir =
+            std::env::temp_dir().join(format!("kosha-euclid-compact-{}", uuid::Uuid::new_v4()));
+        let ns = NamespaceId("euclid".into());
+        let idx = Indexer::new(dir.clone()).with_flush_threshold(100);
+        let schema: kosha_core::NamespaceSchema = serde_json::from_value(serde_json::json!({
+            "embedding": {"distance_metric": "euclidean_squared"},
+            "fields": {"emb": {"type": "vector"}}
+        }))
+        .unwrap();
+        idx.set_initial_schema(&ns, schema).unwrap();
+
+        // Write two segments under euclidean_squared.
+        for batch in 0..2u32 {
+            let docs: Vec<Document> = (0..10u32)
+                .map(|i| {
+                    let scale = 1.0 + (batch * 10 + i) as f32;
+                    Document {
+                        id: DocumentId(format!("b{batch}-d{i}")),
+                        fields: vec![Field::vector("emb", vec![scale, 0.0, 0.0, 0.0])],
+                    }
+                })
+                .collect();
+            idx.index_documents(ns.clone(), docs).unwrap();
+            idx.flush_namespace(&ns).unwrap();
+        }
+        let manifest_before = idx.manifest(&ns).unwrap();
+        assert_eq!(manifest_before.segments.len(), 2);
+
+        // Compaction merges both segments and preserves `euclidean_squared` in footer.
+        let merged = idx
+            .compact_namespace_with_options(&ns, CompactOptions::full())
+            .unwrap();
+        let merged_id = merged
+            .output
+            .expect("compaction should produce a merged segment");
+        let merged_footer =
+            kosha_segment::SegmentReader::read_footer(&dir.join(&ns.0).join(&merged_id.0)).unwrap();
+        assert_eq!(
+            merged_footer.vector_fields.as_ref().unwrap()[0].distance_metric,
+            kosha_core::DistanceMetric::EuclideanSquared
+        );
+
+        // Now inject a cosine segment alongside the euclidean segment and verify
+        // compaction refuses the mixed-metric merge.
+        let mixed_ns = NamespaceId("mixed".into());
+        let s_euclid = SegmentId("seg-euclid".into());
+        let mut w1 = kosha_segment::SegmentWriter::new(
+            s_euclid.clone(),
+            dir.join(&mixed_ns.0).join(&s_euclid.0),
+        )
+        .with_default_distance_metric(kosha_core::DistanceMetric::EuclideanSquared);
+        w1.add_document(
+            DocumentId("e1".into()),
+            vec![Field::vector("emb", vec![1.0, 0.0, 0.0, 0.0])],
+        );
+        w1.finalize(kosha_core::Bm25Params::default()).unwrap();
+
+        let s_cos = SegmentId("seg-cosine".into());
+        let mut w2 =
+            kosha_segment::SegmentWriter::new(s_cos.clone(), dir.join(&mixed_ns.0).join(&s_cos.0))
+                .with_default_distance_metric(kosha_core::DistanceMetric::Cosine);
+        w2.add_document(
+            DocumentId("c1".into()),
+            vec![Field::vector("emb", vec![2.0, 0.0, 0.0, 0.0])],
+        );
+        w2.finalize(kosha_core::Bm25Params::default()).unwrap();
+
+        let mut mixed_manifest = kosha_core::Manifest::empty(1);
+        mixed_manifest.segments.push(kosha_core::ManifestEntry {
+            segment_id: s_euclid,
+            doc_count: 1,
+            time_bounds: None,
+            inverted_prefix_index: false,
+        });
+        mixed_manifest.segments.push(kosha_core::ManifestEntry {
+            segment_id: s_cos,
+            doc_count: 1,
+            time_bounds: None,
+            inverted_prefix_index: false,
+        });
+        idx.restore_manifest(mixed_ns.clone(), mixed_manifest);
+        let err = idx
+            .compact_namespace_with_options(&mixed_ns, CompactOptions::full())
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("mixed distance metrics"),
+            "expected mixed distance metrics refusal, got: {err}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

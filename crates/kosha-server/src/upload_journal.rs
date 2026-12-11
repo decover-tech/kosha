@@ -496,7 +496,7 @@ mod tests {
         journal.record(&all[4..7], || unreachable!());
         journal.record(&all[7..], || unreachable!());
         let (read, tail) = confirmed(load(&dir, STORE));
-        assert_eq!(read, all.iter().cloned().collect());
+        assert_eq!(read, all.iter().cloned().collect::<HashSet<_>>());
         assert_eq!(tail, 0);
         // A rewrite drops what it is not given.
         UploadJournal::create(&dir, STORE, &boot).unwrap();
@@ -561,7 +561,7 @@ mod tests {
         let mut zeroed = bytes[..first_end].to_vec();
         zeroed.extend(std::iter::repeat_n(0u8, 64));
         let (read, tail) = confirmed(parse(&zeroed, STORE));
-        assert_eq!(read, all[..1].iter().cloned().collect());
+        assert_eq!(read, all[..1].iter().cloned().collect::<HashSet<_>>());
         assert_eq!(tail, 64);
 
         for flip in first_end..second_end {
@@ -570,7 +570,7 @@ mod tests {
             let (read, _) = confirmed(parse(&flipped, STORE));
             assert_eq!(
                 read,
-                all[..1].iter().cloned().collect(),
+                all[..1].iter().cloned().collect::<HashSet<_>>(),
                 "a flipped byte at {flip} ends the journal at the record it hits"
             );
         }

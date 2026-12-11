@@ -72,6 +72,8 @@ pub enum Permission {
     /// Start a self-service checkout or open the billing portal for one of
     /// the organization's tenants (#349).
     ManageBilling,
+    /// Configure the organization's client IP allowlist (#812).
+    ManageIpAllowlist,
 }
 
 impl Role {
@@ -102,6 +104,7 @@ impl Role {
             | Permission::ManageApiKeys
             | Permission::ManageSso
             | Permission::ManageNetworkPolicy
+            | Permission::ManageIpAllowlist
             | Permission::ManageBilling => matches!(self, Role::Owner | Role::Admin),
         }
     }
@@ -308,12 +311,16 @@ pub trait OrgTx {
     fn insert_tenant(&mut self, tenant: &TenantLink) -> Result<(), OrgError>;
     fn tenants(&mut self, org_id: &str) -> Result<Vec<TenantLink>, OrgError>;
     fn insert_api_key(&mut self, key: &ApiKey) -> Result<(), OrgError>;
-    /// The client IP allowlist (#812) of a tenant (`scope` "tenant") or an
-    /// API key (`scope` "key", by key hash); empty: every address.
+    /// The client IP allowlist (#812) of an organization (`scope` "org"),
+    /// a tenant (`scope` "tenant"), or an API key (`scope` "key", by key
+    /// hash); empty: every address.
     fn ip_allowlist(&mut self, scope: &str, id: &str) -> Result<Vec<String>, OrgError>;
     /// Replace an allowlist; an empty list removes it.
     fn put_ip_allowlist(&mut self, scope: &str, id: &str, cidrs: &[String])
         -> Result<(), OrgError>;
+    /// Resolve an API key's hash to its owning tenant, when present in the
+    /// key store, so key-scoped allowlist audit rows attach to the right org.
+    fn api_key_tenant(&mut self, key_hash: &str) -> Result<Option<String>, OrgError>;
     /// Private networking policy (#807) for an organization; default when unset.
     fn org_network_policy(&mut self, org_id: &str) -> Result<OrgNetworkPolicy, OrgError>;
     /// Persist an organization's private networking policy (#807).
@@ -1186,6 +1193,50 @@ pub fn list_audit(
     })
 }
 
+/// Read an organization's client IP allowlist (#812). Any org member (or
+/// the operator) may inspect it.
+pub fn get_org_ip_allowlist(
+    store: &dyn OrgStore,
+    actor: &Actor,
+    org_id: &str,
+) -> Result<Vec<String>, OrgError> {
+    run(store, |tx| {
+        require_org(tx, org_id, false)?;
+        authorize(tx, actor, org_id, Permission::View)?;
+        tx.ip_allowlist("org", org_id)
+    })
+}
+
+/// Replace an organization's client IP allowlist (#812) and record an audit
+/// event in the same transaction. Owners, admins, and the operator may update
+/// it. `cidrs` must already be validated and canonicalized by the caller.
+pub fn set_org_ip_allowlist(
+    store: &dyn OrgStore,
+    actor: &Actor,
+    org_id: &str,
+    cidrs: &[String],
+    force: bool,
+) -> Result<(), OrgError> {
+    run(store, |tx| {
+        require_org(tx, org_id, false)?;
+        authorize(tx, actor, org_id, Permission::ManageIpAllowlist)?;
+        tx.put_ip_allowlist("org", org_id, cidrs)?;
+        audit(
+            tx,
+            actor,
+            Some(org_id),
+            "org.ip_allowlist.updated",
+            "organization",
+            org_id,
+            serde_json::json!({
+                "scope": "org",
+                "cidrs": cidrs,
+                "force": force,
+            }),
+        )
+    })
+}
+
 // ── Organization private networking policy (#807) ───────────────────────────
 
 /// Maximum number of allowlisted AWS VPC endpoint IDs per organization.
@@ -1562,6 +1613,14 @@ impl OrgTx for MemoryState {
         Ok(())
     }
 
+    fn api_key_tenant(&mut self, key_hash: &str) -> Result<Option<String>, OrgError> {
+        Ok(self
+            .api_keys
+            .iter()
+            .find(|k| crate::hash_api_key(&k.api_key) == key_hash)
+            .map(|k| k.tenant_id.clone()))
+    }
+
     fn org_network_policy(&mut self, org_id: &str) -> Result<OrgNetworkPolicy, OrgError> {
         Ok(self
             .network_policies
@@ -1685,18 +1744,19 @@ mod tests {
                 ManageApiKeys,
                 ManageSso,
                 ManageBilling,
+                ManageIpAllowlist,
             ]
             .map(|p| role.allows(p))
         };
-        assert_eq!(allowed(Role::Owner), [true; 9]);
-        assert_eq!(allowed(Role::Admin), [true; 9]);
+        assert_eq!(allowed(Role::Owner), [true; 10]);
+        assert_eq!(allowed(Role::Admin), [true; 10]);
         assert_eq!(
             allowed(Role::Member),
-            [true, true, false, false, false, false, false, false, false]
+            [true, true, false, false, false, false, false, false, false, false]
         );
         assert_eq!(
             allowed(Role::ReadOnly),
-            [true, false, false, false, false, false, false, false, false]
+            [true, false, false, false, false, false, false, false, false, false]
         );
     }
 

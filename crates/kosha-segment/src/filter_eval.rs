@@ -97,8 +97,20 @@ pub fn check_filter_columns(
             }
             Ok(())
         }
-        FilterClause::Glob { glob }
-        | FilterClause::Regex {
+        FilterClause::Glob { glob } => {
+            if string_column(source, &glob.field)?.is_some() {
+                return Ok(());
+            }
+            for kind in [FilterColumnKind::Integer, FilterColumnKind::Float] {
+                if resolve_column(source, &glob.field, kind)?.is_some() {
+                    return Err(KoshaError::InvalidQuery(
+                        kosha_core::docset::glob_on_numeric_error(&glob.field),
+                    ));
+                }
+            }
+            Ok(())
+        }
+        FilterClause::Regex {
             regex: kosha_core::RegexFilter(glob),
         } => {
             if string_column(source, &glob.field)?.is_some() {
@@ -107,7 +119,7 @@ pub fn check_filter_columns(
             for kind in [FilterColumnKind::Integer, FilterColumnKind::Float] {
                 if resolve_column(source, &glob.field, kind)?.is_some() {
                     return Err(KoshaError::InvalidQuery(
-                        kosha_core::docset::glob_on_numeric_error(&glob.field),
+                        kosha_core::docset::regex_on_numeric_error(&glob.field),
                     ));
                 }
             }
@@ -219,14 +231,7 @@ pub fn evaluate_filter_columns(
             }
             set
         }
-        FilterClause::Glob { glob }
-        | FilterClause::Regex {
-            regex: kosha_core::RegexFilter(glob),
-        } => {
-            // Every match starts with the glob's literal prefix, so only
-            // the dictionary range holding it is tested (all of it when
-            // there is no prefix). List terms sort by their JSON text, so
-            // they are tested separately, on their elements.
+        FilterClause::Glob { glob } => {
             let mut set = DocSet::empty(doc_count);
             match string_column(source, &glob.field)? {
                 Some(column) => {
@@ -239,6 +244,28 @@ pub fn evaluate_filter_columns(
                         if resolve_column(source, &glob.field, kind)?.is_some() {
                             return Err(KoshaError::InvalidQuery(
                                 kosha_core::docset::glob_on_numeric_error(&glob.field),
+                            ));
+                        }
+                    }
+                }
+            }
+            set
+        }
+        FilterClause::Regex {
+            regex: kosha_core::RegexFilter(glob),
+        } => {
+            let mut set = DocSet::empty(doc_count);
+            match string_column(source, &glob.field)? {
+                Some(column) => {
+                    if let FilterColumn::String(c) = &*column {
+                        mark_globbed(&mut set, c, glob);
+                    }
+                }
+                None => {
+                    for kind in [FilterColumnKind::Integer, FilterColumnKind::Float] {
+                        if resolve_column(source, &glob.field, kind)?.is_some() {
+                            return Err(KoshaError::InvalidQuery(
+                                kosha_core::docset::regex_on_numeric_error(&glob.field),
                             ));
                         }
                     }
@@ -329,7 +356,18 @@ pub fn evaluate_filter_columns(
 
 /// An empty list is "no value", as in OpenSearch.
 fn mark_globbed(set: &mut DocSet, column: &StringColumn, glob: &kosha_core::GlobFilter) {
+    let _ = mark_globbed_counted(set, column, glob);
+}
+
+/// Like [`mark_globbed`], returning the number of distinct dictionary entries
+/// inspected (scalar prefix-narrowed range plus `[`-prefixed JSON list range).
+pub fn mark_globbed_counted(
+    set: &mut DocSet,
+    column: &StringColumn,
+    glob: &kosha_core::GlobFilter,
+) -> usize {
     let literal = glob.literal_prefix();
+    let mut inspected = 0usize;
     let range = if literal.is_empty() {
         0..column.term_count() as u32
     } else {
@@ -340,17 +378,24 @@ fn mark_globbed(set: &mut DocSet, column: &StringColumn, glob: &kosha_core::Glob
         if !term.starts_with(literal) {
             break;
         }
+        inspected += 1;
         if kosha_core::docset::glob_matches(glob, term) {
             column.for_each_doc(ord, |doc| set.insert(doc));
         }
     }
-    if !literal.is_empty() {
-        for &ord in &column.list_index().lists {
-            if kosha_core::docset::glob_matches(glob, column.term(ord)) {
+    if !literal.is_empty() && !literal.starts_with('[') {
+        // List terms are stored as JSON arrays `[...]` sorted in the `'['`
+        // prefix range; scanning only that contiguous range avoids forcing a
+        // full-dictionary `list_index()` pass on a cold high-cardinality column.
+        for ord in column.json_list_ordinal_range() {
+            let term = column.term(ord);
+            inspected += 1;
+            if kosha_core::docset::glob_matches(glob, term) {
                 column.for_each_doc(ord, |doc| set.insert(doc));
             }
         }
     }
+    inspected
 }
 
 fn mark_string_exists(set: &mut DocSet, column: &StringColumn) {
@@ -1291,5 +1336,143 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir_v1);
         let _ = std::fs::remove_dir_all(&dir_v2);
+    }
+
+    #[test]
+    fn regex_literal_prefix_narrowing_is_counted_and_matches_brute_force_on_columnar() {
+        // 1. Counted dictionary scan narrowing on a 10,000-distinct-value column.
+        let entries: Vec<(u32, String)> = (0..10_000u32)
+            .map(|i| {
+                let dir = match i % 100 {
+                    0 => "src/api",
+                    1 => "src/core",
+                    _ => "pkg/other",
+                };
+                (i, format!("{dir}/mod_{i:05}.rs"))
+            })
+            .collect();
+        let col = StringColumn::from_entries(&entries).unwrap();
+        assert_eq!(col.term_count(), 10_000);
+
+        let prefixed = kosha_core::GlobFilter::regex("path", r"^src/api/.*\.rs$", false).unwrap();
+        assert_eq!(prefixed.literal_prefix(), "src/api/");
+        let mut prefixed_set = DocSet::empty(10_000);
+        let inspected_prefixed = mark_globbed_counted(&mut prefixed_set, &col, &prefixed);
+        assert_eq!(prefixed_set.count(), 100);
+        assert_eq!(
+            inspected_prefixed, 100,
+            "prefix scan should inspect only the 100 matching-prefix entries, not all 10,000"
+        );
+
+        let unprefixed = kosha_core::GlobFilter::regex("path", r"src/api/.*\.rs$", false).unwrap();
+        assert_eq!(unprefixed.literal_prefix(), "");
+        let mut unprefixed_set = DocSet::empty(10_000);
+        let inspected_unprefixed = mark_globbed_counted(&mut unprefixed_set, &col, &unprefixed);
+        assert_eq!(prefixed_set, unprefixed_set);
+        assert_eq!(inspected_unprefixed, 10_000);
+
+        // 2. Randomized property test on v2 + v3 columnar segments (scalars + JSON lists)
+        //    verifying exact agreement with brute-force regex over stored values.
+        let mut state = 0x517c_c1b7_u32;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        let alphabet = ['a', 'b', 'c', 'A', '/', '.', 'é'];
+        let mut scalar_vals = Vec::with_capacity(500);
+        let mut list_vals: Vec<Vec<String>> = Vec::with_capacity(500);
+        for _ in 0..500 {
+            let len = next() % 7;
+            let s: String = (0..len)
+                .map(|_| alphabet[(next() % alphabet.len() as u32) as usize])
+                .collect();
+            scalar_vals.push(s);
+            let n = (next() % 3) as usize;
+            let elems: Vec<String> = (0..n)
+                .map(|_| {
+                    let l = 1 + (next() % 5);
+                    (0..l)
+                        .map(|_| alphabet[(next() % alphabet.len() as u32) as usize])
+                        .collect()
+                })
+                .collect();
+            list_vals.push(elems);
+        }
+
+        for ver in [2u32, 3u32] {
+            let dir = temp_dir(&format!("regex-prop-v{ver}"));
+            let mut w = SegmentWriter::new(SegmentId("s0".into()), dir.clone())
+                .with_filters_write_version(ver);
+            for i in 0..500 {
+                let mut fields = vec![
+                    Field::text("t", "x"),
+                    Field::keyword("path", scalar_vals[i].clone()),
+                ];
+                if !list_vals[i].is_empty() {
+                    fields.push(Field::keyword(
+                        "tags",
+                        serde_json::to_string(&list_vals[i]).unwrap(),
+                    ));
+                }
+                w.add_document(DocumentId(format!("d{i}")), fields);
+            }
+            w.finalize(Bm25Params::default()).unwrap();
+            let reader = SegmentReader::open(dir.clone()).unwrap();
+
+            for (pattern, ci) in [
+                ("^a", false),
+                (r"^a/(b|c)", false),
+                (r"\.a$", false),
+                ("a|é", false),
+                ("^A.*", true),
+                ("CAFÉ|é", true),
+                ("^[ab]+/", false),
+                ("^$", false),
+            ] {
+                let re = kosha_core::GlobFilter::regex("path", pattern, ci).unwrap();
+                let scalar_clause = FilterClause::Regex {
+                    regex: kosha_core::RegexFilter(re.clone()),
+                };
+                let want_scalar: Vec<u32> = scalar_vals
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, v)| re.is_match(v))
+                    .map(|(i, _)| i as u32)
+                    .collect();
+                let got_scalar: Vec<u32> = reader
+                    .evaluate_filter(&scalar_clause)
+                    .unwrap()
+                    .iter()
+                    .collect();
+                assert_eq!(
+                    got_scalar, want_scalar,
+                    "v{ver} scalar mismatch for {pattern:?} ci={ci}"
+                );
+
+                let list_clause = FilterClause::Regex {
+                    regex: kosha_core::RegexFilter(
+                        kosha_core::GlobFilter::regex("tags", pattern, ci).unwrap(),
+                    ),
+                };
+                let want_list: Vec<u32> = list_vals
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, elems)| elems.iter().any(|e| re.is_match(e)))
+                    .map(|(i, _)| i as u32)
+                    .collect();
+                let got_list: Vec<u32> = reader
+                    .evaluate_filter(&list_clause)
+                    .unwrap()
+                    .iter()
+                    .collect();
+                assert_eq!(
+                    got_list, want_list,
+                    "v{ver} list mismatch for {pattern:?} ci={ci}"
+                );
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

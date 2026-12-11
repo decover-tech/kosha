@@ -17,6 +17,8 @@ regexes = [
   '''^sk-bench$''',
   # Sequential-hex placeholder in crates/kosha-control/tests/postgres_api_keys.rs.
   '''^0123456789ab$''',
+  # Runtime-generated RSA key PEM format template in crates/kosha-server/src/object_store/conformance_tests.rs.
+  '''^-----BEGIN PRIVATE KEY-----\\n\{b64\}\\n-----END PRIVATE KEY-----$''',
 ]
 paths = [
   # Generated API types: identifiers such as ApiKeyAuthScopes, not values.

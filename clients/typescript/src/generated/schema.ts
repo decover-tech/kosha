@@ -1371,7 +1371,9 @@ export interface components {
             /**
              * @description Analyzer, then token filters. Analyzers: "standard" (legacy tokenizer),
              *     "standard@2" (Unicode UAX #29), "keyword", "lowercase", "whitespace",
-             *     "path_hierarchy", "cjk", or a language analyzer.
+             *     "path_hierarchy", "cjk", "chinese", "japanese", "korean" (dictionary-backed
+             *     CJK tokenizers, #814; require server built with `cjk` feature), or a
+             *     language analyzer.
              *     Filters: "lowercase", "asciifolding", "stop", "stem", "stop_<lang>",
              *     "stem_<lang>", "max_token_length:N", "edge_ngram[:MIN:MAX[:preserve_original]]"
              *     (index-time only, #945), "synonym:<set>" (query-time only, #947).
@@ -1379,8 +1381,9 @@ export interface components {
              */
             analyzer?: string[];
             /**
-             * @description Vector fields only (issue #209): the embedding model the server uses to
-             *     embed `knn.query_text` and text-valued documents for this field.
+             * @description Vector fields only (#209, #815): optional server-side embedding model
+             *     (`provider`, `model`, `dims`) and/or per-field `distance_metric`
+             *     (`cosine`, `euclidean_squared`, `dot_product`; immutable once created).
              */
             embedding?: Record<string, unknown>;
             /** @description Alias of `type`. */
@@ -1570,10 +1573,10 @@ export interface components {
             /** @description Text the server embeds into `vector`. */
             query_text?: string;
             /**
-             * @description "cosine" (default), "late_interaction" or "euclidean_squared".
+             * @description "cosine" (default), "late_interaction", "euclidean_squared" or "dot_product".
              * @enum {string}
              */
-            scoring?: "cosine" | "late_interaction" | "euclidean_squared";
+            scoring?: "cosine" | "late_interaction" | "euclidean_squared" | "dot_product";
             /**
              * @description The query vector. Omit it and set `query_text` to have the server
              *     embed the text with the field's schema model (#209).
@@ -1797,6 +1800,13 @@ export interface components {
              *     list if empty).
              */
             default_stopwords?: string[];
+            /**
+             * @description Namespace-wide default vector embedding settings (#815), e.g.
+             *     `{"distance_metric": "euclidean_squared"}`. Distance metrics are
+             *     immutable once set on a namespace (`cosine`, `euclidean_squared`,
+             *     `dot_product`).
+             */
+            embedding?: Record<string, unknown>;
             fields?: {
                 [key: string]: components["schemas"]["v1FieldSchema"];
             };
@@ -1976,6 +1986,13 @@ export interface components {
              *     has no vector of that name and width.
              */
             computed?: Record<string, unknown>;
+            /**
+             * Format: double
+             * @description Raw vector distance for native non-cosine kNN queries (#815), e.g.
+             *     squared L2 distance `||q - v||^2` when the vector field uses
+             *     `euclidean_squared` (mapped to `_distance` on OpenSearch routes).
+             */
+            distance?: number;
             doc_id?: string;
             fields?: components["schemas"]["v1Field"][];
             /**

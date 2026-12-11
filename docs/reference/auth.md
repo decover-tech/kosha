@@ -93,6 +93,11 @@ Manage keys with the admin credential (`kosha admin ...` wraps these):
 | `POST /v1/admin/api-keys/rotate` | `{"key_id", "overlap_secs": 86400}`. Issues a replacement with the same tenant, scopes and namespaces; the old key keeps working for the overlap (default one day), so clients switch without downtime |
 | `POST /v1/admin/api-keys/scrub-plaintext` | Removes, now, the plaintext that keys created before this feature still hold in the database (the server also does it by itself; see **Upgrading** below) |
 | `GET /v1/admin/api-keys/plaintext-count` | Read-only: `{"plaintext_rows": N, "scrub_due": true}`, the rows `scrub-plaintext` would rewrite. The server logs the state at startup (`api keys: N row(s) still hold a plaintext key; the automatic scrub removes it at unix time T`) |
+| `GET/POST /v1/admin/orgs/{org}/ip-allowlist` | Read or replace an organization's CIDR allowlist (`{"cidrs": [...], "force": false}`); org owners/admins (`X-Kosha-Actor`) or operator |
+| `GET/POST /v1/admin/tenants/{tenant}/ip-allowlist` | Read or replace a tenant's CIDR allowlist (operator-only); narrows the org allowlist when both are set |
+| `GET/POST /v1/admin/api-keys/{key_id}/ip-allowlist` | Read or replace an API key's CIDR allowlist (operator-only); narrows org and tenant allowlists, preserved across key rotation |
+
+Client IP allowlists (#812) support IPv4 and IPv6 CIDRs (including IPv4-mapped IPv6 clients). An empty list allows all addresses. Lists are enforced in auth middleware before scope authorization or route handlers (`403 ip_not_allowed`), while `/healthz`, `/readyz`, and `/metrics` remain unaffected. Client IP comes from the TCP peer, or the right-most untrusted `X-Forwarded-For` hop when the peer matches `KOSHA_TRUSTED_PROXIES` (malformed headers fail closed). Setting a list that excludes the caller's own address returns `400` unless `"force": true` is passed. Updates take effect across pods within `KOSHA_IP_ALLOWLIST_CACHE_SECS` (default 10s) without restart and are recorded in the organization audit log.
 
 Keys are stored as SHA-256 hashes; a key's `key_id` is that hash. Creating,
 rotating and revoking a key are recorded in the audit log, in the same

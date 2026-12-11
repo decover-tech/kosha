@@ -298,6 +298,18 @@ async fn rotate(
         },
     )
     .await?;
+    // Carry any per-key IP allowlist (#812) onto the replacement key so
+    // rotating a restricted key never silently widens its network scope.
+    sqlx::query(
+        "INSERT INTO kosha.ip_allowlists (scope, id, cidrs, updated_at) \
+         SELECT 'key', $1, cidrs, now() FROM kosha.ip_allowlists \
+         WHERE scope = 'key' AND id = $2 \
+         ON CONFLICT (scope, id) DO UPDATE SET cidrs = EXCLUDED.cidrs, updated_at = now()",
+    )
+    .bind(&new.record.key_hash)
+    .bind(key_hash)
+    .execute(&mut **tx)
+    .await?;
     let (old_expires_at,): (i64,) = sqlx::query_as(&retire)
         .bind(key_hash)
         .bind(overlap_secs as f64)

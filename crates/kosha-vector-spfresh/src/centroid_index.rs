@@ -21,7 +21,7 @@
 //! centroids exactly as cosine distance does (a zero centroid scores 0,
 //! cosine distance 1 — "maximally distant" in both).
 
-use crate::point::{dot, normalize_in_place};
+use crate::point::{dot, l2_squared, normalize_in_place, DistanceMetric};
 use crate::posting::PostingId;
 
 /// Below this many postings a lookup scans every centroid.
@@ -39,29 +39,38 @@ fn probe_cells(cells: usize) -> usize {
 
 #[derive(Debug)]
 pub(crate) struct CentroidIndex {
+    metric: DistanceMetric,
     /// Posting id of each indexed centroid, by position.
     ids: Vec<PostingId>,
-    /// Unit-normalized centroid of each position.
+    /// Unit-normalized centroids for `Cosine`, raw centroids for
+    /// `EuclideanSquared` and `DotProduct`.
     units: Vec<Vec<f32>>,
     /// Positions in each coarse cell; empty when the index is exact.
     cells: Vec<Vec<u32>>,
-    /// Unit-normalized centroid of each coarse cell.
+    /// Representative centroid of each coarse cell (unit-normalized for
+    /// `Cosine`, arithmetic mean for `EuclideanSquared` / `DotProduct`).
     cell_units: Vec<Vec<f32>>,
 }
 
 impl CentroidIndex {
-    /// Indexes `(posting id, centroid)` pairs. Deterministic: same input
-    /// order, same index.
-    pub(crate) fn build<'a>(centroids: impl Iterator<Item = (PostingId, &'a [f32])>) -> Self {
+    /// Indexes `(posting id, centroid)` pairs under `metric`. Deterministic:
+    /// same input order, same index.
+    pub(crate) fn build<'a>(
+        metric: DistanceMetric,
+        centroids: impl Iterator<Item = (PostingId, &'a [f32])>,
+    ) -> Self {
         let mut ids = Vec::new();
         let mut units = Vec::new();
         for (pid, c) in centroids {
             let mut u = c.to_vec();
-            normalize_in_place(&mut u);
+            if metric == DistanceMetric::Cosine {
+                normalize_in_place(&mut u);
+            }
             ids.push(pid);
             units.push(u);
         }
         let mut index = Self {
+            metric,
             ids,
             units,
             cells: Vec::new(),
@@ -94,7 +103,7 @@ impl CentroidIndex {
         let mut assign = vec![0u32; p];
         for _ in 0..COARSE_ITERS {
             for (i, u) in self.units.iter().enumerate() {
-                assign[i] = nearest_of(&cell_units, u) as u32;
+                assign[i] = nearest_of(self.metric, &cell_units, u) as u32;
             }
             let mut sums = vec![vec![0.0f32; dim]; k];
             let mut counts = vec![0usize; k];
@@ -108,13 +117,20 @@ impl CentroidIndex {
             for (c, mut sum) in sums.into_iter().enumerate() {
                 // An empty cell keeps its previous centre.
                 if counts[c] > 0 {
-                    normalize_in_place(&mut sum);
+                    if self.metric == DistanceMetric::Cosine {
+                        normalize_in_place(&mut sum);
+                    } else {
+                        let inv = 1.0 / counts[c] as f32;
+                        for x in &mut sum {
+                            *x *= inv;
+                        }
+                    }
                     cell_units[c] = sum;
                 }
             }
         }
         for (i, u) in self.units.iter().enumerate() {
-            assign[i] = nearest_of(&cell_units, u) as u32;
+            assign[i] = nearest_of(self.metric, &cell_units, u) as u32;
         }
         let mut cells = vec![Vec::new(); k];
         for (i, &c) in assign.iter().enumerate() {
@@ -138,16 +154,17 @@ impl CentroidIndex {
         if limit == 0 || self.ids.is_empty() {
             return Vec::new();
         }
+        let metric = self.metric;
         let scored: Vec<(u32, f32)> = if self.is_exact() {
             (0..self.units.len() as u32)
-                .map(|i| (i, dot(query, &self.units[i as usize])))
+                .map(|i| (i, score_centroid(metric, query, &self.units[i as usize])))
                 .collect()
         } else {
             let mut cells: Vec<(usize, f32)> = self
                 .cell_units
                 .iter()
                 .enumerate()
-                .map(|(c, u)| (c, dot(query, u)))
+                .map(|(c, u)| (c, score_centroid(metric, query, u)))
                 .collect();
             cells.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
             let min_cells = probe_cells(self.cells.len());
@@ -157,7 +174,7 @@ impl CentroidIndex {
                     break;
                 }
                 for &i in &self.cells[c] {
-                    scored.push((i, dot(query, &self.units[i as usize])));
+                    scored.push((i, score_centroid(metric, query, &self.units[i as usize])));
                 }
             }
             scored
@@ -169,12 +186,21 @@ impl CentroidIndex {
     }
 }
 
+/// Higher-is-better score of `query` against a stored centroid `c` (unit-norm
+/// for `Cosine`, raw for `EuclideanSquared` / `DotProduct`).
+fn score_centroid(metric: DistanceMetric, query: &[f32], c: &[f32]) -> f32 {
+    match metric {
+        DistanceMetric::Cosine | DistanceMetric::DotProduct => dot(query, c),
+        DistanceMetric::EuclideanSquared => -l2_squared(query, c),
+    }
+}
+
 /// Position of the highest-scoring (nearest) centre; lowest index on ties.
-fn nearest_of(centres: &[Vec<f32>], u: &[f32]) -> usize {
+fn nearest_of(metric: DistanceMetric, centres: &[Vec<f32>], u: &[f32]) -> usize {
     let mut best = 0;
     let mut best_score = f32::NEG_INFINITY;
     for (c, cu) in centres.iter().enumerate() {
-        let s = dot(u, cu);
+        let s = score_centroid(metric, u, cu);
         if s > best_score {
             best_score = s;
             best = c;
@@ -234,7 +260,10 @@ mod tests {
     #[test]
     fn small_index_is_an_exact_scan() {
         let cs = random_centroids(EXACT_BELOW - 1, 16, 1);
-        let idx = CentroidIndex::build(cs.iter().enumerate().map(|(i, c)| (i, c.as_slice())));
+        let idx = CentroidIndex::build(
+            DistanceMetric::Cosine,
+            cs.iter().enumerate().map(|(i, c)| (i, c.as_slice())),
+        );
         assert!(idx.is_exact());
         let qs = random_centroids(50, 16, 2);
         for q in &qs {
@@ -253,7 +282,10 @@ mod tests {
     #[test]
     fn coarse_lookup_finds_the_exact_nearest_almost_always() {
         let cs = random_centroids(2_000, 32, 3);
-        let idx = CentroidIndex::build(cs.iter().enumerate().map(|(i, c)| (i, c.as_slice())));
+        let idx = CentroidIndex::build(
+            DistanceMetric::Cosine,
+            cs.iter().enumerate().map(|(i, c)| (i, c.as_slice())),
+        );
         assert!(!idx.is_exact());
         assert_eq!(idx.len(), 2_000);
         let qs = random_centroids(500, 32, 4);
@@ -276,6 +308,7 @@ mod tests {
         let cs = random_centroids(300, 8, 5);
         // Sparse posting ids (slab slots with holes).
         let idx = CentroidIndex::build(
+            DistanceMetric::Cosine,
             cs.iter()
                 .enumerate()
                 .map(|(i, c)| (i * 3 + 1, c.as_slice())),
@@ -284,7 +317,7 @@ mod tests {
         assert_eq!(got.len(), 300);
         assert_eq!(got[0], 7 * 3 + 1);
         assert!(idx.nearest(&cs[0], 0).is_empty());
-        let empty = CentroidIndex::build(std::iter::empty());
+        let empty = CentroidIndex::build(DistanceMetric::Cosine, std::iter::empty());
         assert!(empty.nearest(&cs[0], 3).is_empty());
     }
 }

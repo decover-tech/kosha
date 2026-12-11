@@ -429,7 +429,7 @@ impl SegmentObjects for LocalObjects {
 
 /// `CopySource` header value: `{bucket}/{key}`, percent-encoded except for
 /// unreserved characters and `/`.
-#[cfg_attr(not(feature = "s3"), allow(dead_code))]
+#[cfg(test)]
 fn copy_source(bucket: &str, key: &str) -> String {
     let mut out = String::with_capacity(bucket.len() + key.len() + 1);
     for byte in format!("{bucket}/{key}").bytes() {
@@ -443,7 +443,7 @@ fn copy_source(bucket: &str, key: &str) -> String {
 }
 
 /// Byte ranges for an `UploadPartCopy` of `size` bytes in `part`-byte parts.
-#[cfg_attr(not(feature = "s3"), allow(dead_code))]
+#[cfg(test)]
 fn part_ranges(size: u64, part: u64) -> Vec<(u64, u64)> {
     let mut ranges = Vec::new();
     let mut start = 0;
@@ -458,15 +458,10 @@ fn part_ranges(size: u64, part: u64) -> Vec<(u64, u64)> {
 #[cfg(feature = "s3")]
 mod s3_objects {
     use super::*;
-    use crate::s3_storage::{ApplySse, ObjectSse, S3Storage};
+    use crate::s3_storage::S3Storage;
 
-    /// `CopyObject` handles objects up to 5 GiB; larger ones are copied in
-    /// parts with `UploadPartCopy`.
-    const SINGLE_COPY_MAX: u64 = 5 * 1024 * 1024 * 1024;
-    const COPY_PART_BYTES: u64 = 1024 * 1024 * 1024;
-
-    /// Segments in the S3 bucket. Copies are server-side: no object bytes
-    /// pass through this process.
+    /// Segments in the object store (S3 or GCS). Copies are server-side: no
+    /// object bytes pass through this process.
     pub(crate) struct S3Objects<'a> {
         s3: &'a S3Storage,
         rt: tokio::runtime::Runtime,
@@ -481,107 +476,13 @@ mod s3_objects {
                 .map_err(|e| format!("tokio runtime: {e}"))?;
             Ok(Self { s3, rt })
         }
-
-        async fn multipart_copy(
-            client: &aws_sdk_s3::Client,
-            bucket: &str,
-            key: &str,
-            source: &str,
-            size: u64,
-            sse: Option<&ObjectSse>,
-        ) -> Result<(), String> {
-            use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart};
-            // Parts copied with UploadPartCopy inherit the upload's SSE.
-            let upload = client
-                .create_multipart_upload()
-                .bucket(bucket)
-                .key(key)
-                .apply_sse(sse)
-                .send()
-                .await
-                .map_err(|e| {
-                    format!(
-                        "create_multipart_upload {key}: {}",
-                        crate::s3_storage::log_s3_error("create_multipart_upload", key, &e)
-                    )
-                })?;
-            let upload_id = upload
-                .upload_id()
-                .ok_or_else(|| format!("create_multipart_upload {key}: no upload id"))?
-                .to_owned();
-            let mut parts = Vec::new();
-            let mut failure = None;
-            for (index, (start, end)) in part_ranges(size, COPY_PART_BYTES).into_iter().enumerate()
-            {
-                let number = index as i32 + 1;
-                match client
-                    .upload_part_copy()
-                    .bucket(bucket)
-                    .key(key)
-                    .upload_id(&upload_id)
-                    .part_number(number)
-                    .copy_source(source)
-                    .copy_source_range(format!("bytes={start}-{end}"))
-                    .send()
-                    .await
-                {
-                    Ok(out) => parts.push(
-                        CompletedPart::builder()
-                            .set_e_tag(
-                                out.copy_part_result()
-                                    .and_then(|r| r.e_tag())
-                                    .map(Into::into),
-                            )
-                            .part_number(number)
-                            .build(),
-                    ),
-                    Err(e) => {
-                        failure = Some(format!(
-                            "upload_part_copy {key} part {number}: {}",
-                            crate::s3_storage::log_s3_error("upload_part_copy", key, &e)
-                        ));
-                        break;
-                    }
-                }
-            }
-            if failure.is_none() {
-                let done = client
-                    .complete_multipart_upload()
-                    .bucket(bucket)
-                    .key(key)
-                    .upload_id(&upload_id)
-                    .multipart_upload(
-                        CompletedMultipartUpload::builder()
-                            .set_parts(Some(parts))
-                            .build(),
-                    )
-                    .send()
-                    .await;
-                match done {
-                    Ok(_) => return Ok(()),
-                    Err(e) => {
-                        failure = Some(format!(
-                            "complete_multipart_upload {key}: {}",
-                            crate::s3_storage::log_s3_error("complete_multipart_upload", key, &e)
-                        ))
-                    }
-                }
-            }
-            let _ = client
-                .abort_multipart_upload()
-                .bucket(bucket)
-                .key(key)
-                .upload_id(&upload_id)
-                .send()
-                .await;
-            Err(failure.unwrap_or_default())
-        }
     }
 
     impl SegmentObjects for S3Objects<'_> {
         fn describe(&self) -> String {
+            let scheme = if self.s3.is_gcs() { "gs" } else { "s3" };
             format!(
-                "s3://{}/{}",
+                "{scheme}://{}/{}",
                 self.s3.bucket(),
                 self.s3.prefix().trim_end_matches('/')
             )
@@ -594,79 +495,31 @@ mod s3_objects {
         }
 
         fn copy(&self, from: &str, to: &str, size: u64) -> Result<(), String> {
-            let client = self.s3.client().clone();
-            let bucket = self.s3.bucket().to_owned();
-            let source = copy_source(&bucket, &self.s3.s3_key(from));
-            let key = self.s3.s3_key(to);
-            // A copy is a write (#343): without SSE headers CopyObject falls
-            // back to the bucket default rather than keeping the source's
-            // encryption. Resolve from the destination path, so a namespace
-            // moved into `<tenant>/...` lands under that tenant's KMS key.
+            let store = self.s3.store();
+            let src_key = self.s3.s3_key(from);
+            let dst_key = self.s3.s3_key(to);
+            // A copy is a write (#343): apply destination encryption settings
+            // (S3 SSE / GCS CMEK), resolved from the destination path so a
+            // namespace moved into `<tenant>/...` lands under that tenant's key.
             let sse = self.s3.sse_for_path(to).map_err(|e| e.to_string())?;
             self.rt.block_on(async move {
-                if size > SINGLE_COPY_MAX {
-                    return Self::multipart_copy(
-                        &client,
-                        &bucket,
-                        &key,
-                        &source,
-                        size,
-                        sse.as_ref(),
-                    )
-                    .await;
-                }
-                client
-                    .copy_object()
-                    .bucket(&bucket)
-                    .key(&key)
-                    .copy_source(&source)
-                    .apply_sse(sse.as_ref())
-                    .send()
+                store
+                    .copy(&src_key, &dst_key, size, sse)
                     .await
-                    .map(|_| ())
-                    .map_err(|e| {
-                        format!(
-                            "copy_object {source} -> {key}: {}",
-                            crate::s3_storage::log_s3_error("copy_object", &key, &e)
-                        )
-                    })
+                    .map_err(|e| e.to_string())
             })
         }
 
         fn delete(&self, paths: &[String]) -> Result<usize, String> {
-            use aws_sdk_s3::types::{Delete, ObjectIdentifier};
-            let client = self.s3.client().clone();
-            let gcs = self.s3.is_gcs();
-            let bucket = self.s3.bucket().to_owned();
+            let store = self.s3.store();
             let keys: Vec<String> = paths.iter().map(|p| self.s3.s3_key(p)).collect();
+            let total = keys.len();
             self.rt.block_on(async move {
-                let mut deleted = 0;
-                for batch in keys.chunks(1000) {
-                    let objects = batch
-                        .iter()
-                        .map(|key| ObjectIdentifier::builder().key(key).build())
-                        .collect::<Result<Vec<_>, _>>()
-                        .map_err(|e| format!("delete batch: {e}"))?;
-                    let delete = Delete::builder()
-                        .set_objects(Some(objects))
-                        .quiet(true)
-                        .build()
-                        .map_err(|e| format!("delete batch: {e}"))?;
-                    let out = crate::s3_storage::send_delete(&client, &bucket, delete, gcs)
-                        .await
-                        .map_err(|e| format!("delete_objects: {}", e))?;
-                    if let Some(err) = out.errors().first() {
-                        return Err(format!(
-                            "delete_objects: {} of {} failed, first {}: {}",
-                            out.errors().len(),
-                            batch.len(),
-                            err.key().unwrap_or("?"),
-                            err.message().unwrap_or("unknown error")
-                        ));
-                    }
-                    deleted += batch.len();
-                }
-                Ok(deleted)
+                store
+                    .delete_batch(&keys)
+                    .await
+                    .map(|()| total)
+                    .map_err(|e| e.to_string())
             })
         }
     }
