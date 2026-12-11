@@ -8,6 +8,113 @@ A `v*` tag publishes `decoverai/kosha:X.Y.Z`, `:X.Y` and `:latest`
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-10
+
+Everything merged to `main` since 0.8.0 plus the full set of reliability,
+performance, and security improvements from the 4-way legal eDiscovery
+benchmark (`#982`–`#991`). Highlights include: automatic `RLIMIT_NOFILE`
+raising and standalone control-plane persistence, atomic `if_exists` partial
+patches, sized posting shards / `i8` vector postings / zstd `doc_store` by
+default, 3.7×–48.7× query/kNN/aggregation speedups, targeted fair-semaphore
+admission at 32 permits, default-on query/tenant safety caps, encrypted local
+WAL and hot-reloading tenant KMS keys, and data-plane DLS/FLS + JWT auth +
+`KOSHA_ENV=production` fail-closed hardening.
+
+### Upgrade notes
+
+- **New Postgres migration `020_api_key_dls_fls.sql`** adds nullable
+  `mandatory_filter JSONB` and `excluded_fields TEXT[]` columns to
+  `kosha.api_keys` (`#991`). Applied automatically at boot or via
+  `make db-migrate`.
+- **Storage format defaults (`#985`, `#986`)**: `kosha-server` now defaults
+  to `KOSHA_POSTING_SHARD_LAYOUT=sized`, `KOSHA_VECTOR_QUANTIZATION=i8`,
+  `KOSHA_DOC_STORE_COMPRESSION=zstd`, and `KOSHA_VECTOR_REASSIGN_RADIUS=32`.
+  Every previous value remains selectable via environment variable.
+- **Safety defaults (`#989`, `#990`)**:
+  - `KOSHA_MAX_RESULTS`, `KOSHA_MAX_KNN_K`, `KOSHA_MAX_KNN_NUM_CANDIDATES`,
+    and `KOSHA_MAX_AGG_BUCKETS` default to `10000` (`0` disables).
+  - Built-in per-tenant fallback caps default to `32` concurrent queries and
+    `2000` QPS (`KOSHA_DEFAULT_TENANT_CONCURRENT_QUERIES`,
+    `KOSHA_DEFAULT_TENANT_QPS`; `0` disables), layered below billing plans
+    and `KOSHA_TENANT_LIMITS_FILE`.
+  - `KOSHA_DELETION_PURGE_INTERVAL_MS` defaults to `60000` ms (`0`/`off`
+    disables).
+  - `KOSHA_MAX_CONCURRENT_SEARCHES` defaults to `32` (`#988`).
+- **Production hardening profile (`#991`)**: Set `KOSHA_ENV=production` to
+  refuse startup unless auth is enabled, `KOSHA_INTERNAL_TLS=required`,
+  legacy routes are off, bootstrap admin key is disabled when configured,
+  deletion purge is active, and S3 SSE (`AES256`/`aws:kms`) is set when
+  `KOSHA_S3_BUCKET` is used.
+
+### Reliability & durability (`#982`–`#984`)
+
+- Automatically raise soft `RLIMIT_NOFILE` at startup (`KOSHA_NOFILE_TARGET`,
+  default `65536`) and classify `EMFILE`/`ENFILE` as retryable HTTP `503`
+  with `Retry-After: 1` (`#982`).
+- Add atomic `if_exists: true` (skip missing documents without creating
+  partial stubs) and `value: null` field removal on `POST /replace` (`#983`).
+- Persist standalone local control-plane manifests atomically in
+  `$KOSHA_DATA_DIR/_control/state.json` (with `fsync` + atomic rename and
+  recovery fallback) so namespaces survive process restarts without
+  `DATABASE_URL` (`#984`).
+
+### Performance & storage (`#985`–`#988`, `#979`)
+
+- Default `kosha-server` to sized posting shards, `i8` quantized vector
+  postings, and `zstd` compressed `doc_store` — cutting segment file count
+  by 92% (`1,658 -> 136`) and disk footprint by 39% (`654 -> 398 MiB`) while
+  improving ingest throughput by 39% (`#985`).
+- Cap filtered exact kNN scans by read budget (`KOSHA_KNN_EXACT_MAX_BYTES`,
+  default 16 MiB), parallelize fused sidecar vector scoring via `rayon` +
+  `pread`, and default `vector_reassign_radius=32` — speeding up 20%-filtered
+  kNN p95 by 37.8× (`77.55 -> 2.05 ms`) at `1.000` Recall@10 (`#986`).
+- Accelerate composite + metric aggregations (`68.21 -> 1.40 ms`, 48.7×),
+  document collapse (`12.86 -> 1.59 ms`, 8.1×), wildcard/prefix filters
+  (`9.87 -> 0.96 ms`, 10.3×), hybrid RRF (`13.93 -> 2.07 ms`, 6.7×), and
+  sorted filter top-k (`6.04 -> 2.03 ms`, 3.0×) (`#987`).
+- Replace `Condvar::notify_all()` with targeted per-ticket `Thread::unpark()`
+  wakeups in `FairSemaphore`, raise default `KOSHA_MAX_CONCURRENT_SEARCHES`
+  to `32`, and expose `exec_ms`/`queue_wait_ms` + `x-kosha-queue-wait-ms`
+  — nearly doubling BM25 C32 throughput (`1,071 -> 2,081 QPS`, p99
+  `103.9 -> 43.9 ms`) (`#988`).
+- Absorb loose vectors during compaction without extra centroid copies and
+  stream multivec files (`#979`).
+
+### Security & access control (`#989`–`#991`)
+
+- Enforce default query cardinality caps (`max_results`, `knn.k`,
+  `knn.num_candidates`, `aggs` buckets) and built-in per-tenant fallback
+  QPS/concurrency quotas (`#989`).
+- Default deletion purge ON (60 s), hot-reload `KOSHA_S3_TENANT_KMS_KEYS_FILE`
+  without restart, and support AES-256-GCM local WAL encryption via
+  `KOSHA_LOCAL_ENCRYPTION_KEY` (`#990`).
+- Add data-plane Document-Level Security (`mandatory_filter`) and Field-Level
+  Security (`excluded_fields`) across API keys and JWTs, HS256/RS256/ES256
+  JWT authentication (`KOSHA_JWT_*`), and `KOSHA_ENV=production` startup
+  hardening checks (`#991`).
+
+### Features & ecosystem merged since 0.8.0 (`#941`–`#980`)
+
+- Geo bounding-box/polygon filters, `_geo_distance` sort, and segment pruning
+  (`#944`).
+- Type-ahead `match_bool_prefix`, `edge_ngram`, and `/complete` API (`#945`).
+- Sinhala analyzer, Tamil stopwords, and multi-language query fixes (`#946`).
+- Tenant-scoped query-time synonym sets and `search_analyzer` (`#947`).
+- Version-checked deletes and versioned tombstones (`#948`).
+- Bundled `multilingual-e5-small@1` ONNX embedder and XLM-R `<pad>` token
+  support (`#949`, `#950`).
+- `kosha migrate` engine with Elasticsearch/OpenSearch, Turbopuffer, LanceDB,
+  Qdrant, Pinecone, Weaviate, Meilisearch, Typesense, and file/object-store
+  connectors plus unified `kosha migrate verify` parity/recall verifier
+  (`#961`–`#968`, `#972`, `#976`).
+- Phase W SDK expansion (TS/Go GA, AI adapters, Java/Ruby/.NET/PHP SDKs;
+  `#758`–`#765`, `#977`) and Phase Y PrivateLink & namespace pinning
+  (`#807`, `#808`, `#978`).
+- MCP server `grep` tool, tool titles, root docs redirect, and automated MCP
+  Registry publishing (`#956`, `#957`, `#960`, `#970`, `#971`, `#974`).
+- Grafana Logs/time-series panel fixes (`#941`) and migration 018
+  `organizations(id)` foreign-key fix (`#980`).
+
 ## [0.8.0] - 2026-12-08
 
 Everything merged to `main` since 0.7.0. It includes the four `0.7.x` hotfixes
