@@ -40,7 +40,14 @@ on:
         type: string
 
 jobs:
+  # Whole-tree secret scan of the commit being shipped (a few seconds). The
+  # deploy/publish jobs below wait for it and stop if it fails.
+  secret-scan:
+    name: Secret scan
+    uses: ./.github/workflows/secrets.yml
+
   deploy:
+    needs: secret-scan
     name: Deploy to EKS (${{ inputs.environment }})
     # 4pc is another AWS account: GitHub-hosted, as in release.yml's deploy-4pc.
     runs-on: ${{ inputs.overlay == '4pc' && 'ubuntu-24.04' || (inputs.environment == 'production' && 'prod-runner-kosha' || 'nonprod-runner-kosha') }}

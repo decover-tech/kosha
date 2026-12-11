@@ -34,7 +34,14 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Whole-tree secret scan of the commit being shipped (a few seconds). The
+  # deploy/publish jobs below wait for it and stop if it fails.
+  secret-scan:
+    name: Secret scan
+    uses: ./.github/workflows/secrets.yml
+
   publish:
+    needs: secret-scan
     name: Publish server.json
     if: github.event_name == 'workflow_dispatch' || !contains(github.ref_name, '-')
     runs-on: ubuntu-latest

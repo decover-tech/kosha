@@ -20,6 +20,12 @@ permissions:
   contents: read
 
 jobs:
+  # Whole-tree secret scan of the commit being shipped (a few seconds). The
+  # deploy/publish jobs below wait for it and stop if it fails.
+  secret-scan:
+    name: Secret scan
+    uses: ./.github/workflows/secrets.yml
+
   build:
     name: Build Redoc
     runs-on: ${{ vars.KOSHA_RUNNER_SMALL || 'tachyon-ubuntu-24.04-2x' }}
@@ -47,7 +53,7 @@ jobs:
 
   deploy:
     name: Deploy to GitHub Pages
-    needs: build
+    needs: [build, secret-scan]
     if: vars.API_DOCS_PAGES == 'true'
     runs-on: ubuntu-latest
     permissions:
