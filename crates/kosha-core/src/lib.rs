@@ -813,6 +813,30 @@ impl<'de> Deserialize<'de> for DocumentId {
     }
 }
 
+impl DocumentId {
+    /// The id a JSON value names (#825): a string as it is, a non-negative
+    /// integer as its decimal string, so `1` and `"1"` name the same
+    /// document wherever an id is accepted. `None` for anything else
+    /// (a negative or fractional number, `null`, an array or object).
+    pub fn from_json(value: &serde_json::Value) -> Option<DocumentId> {
+        match value {
+            serde_json::Value::String(id) => Some(DocumentId(id.clone())),
+            serde_json::Value::Number(n) => n.as_u64().map(|id| DocumentId(id.to_string())),
+            _ => None,
+        }
+    }
+}
+
+/// `deserialize_with` for a list of document ids (#825): each may be a
+/// string or a non-negative integer, as [`DocumentId`] accepts, and comes
+/// back as the id's string form.
+pub fn deserialize_document_ids<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+    let ids = Vec::<DocumentId>::deserialize(deserializer)?;
+    Ok(ids.into_iter().map(|id| id.0).collect())
+}
+
 /// Canonical form of a UUID field value (#825): lowercase, hyphenated.
 /// Accepts any case, with or without hyphens or surrounding braces.
 pub fn canonical_uuid(value: &str) -> Option<String> {
@@ -838,6 +862,89 @@ pub fn canonical_uuid(value: &str) -> Option<String> {
     ))
 }
 
+/// The largest `Uint` field value (#825) a write accepts: integer filter
+/// columns hold `i64`, so a larger value could be stored but never
+/// filtered, sorted or aggregated on.
+pub const MAX_UINT_FIELD_VALUE: u64 = i64::MAX as u64;
+
+/// The value of a `Uint` field (#825): decimal digits, optionally with
+/// surrounding whitespace and a leading `+`, from 0 to `u64::MAX`. No
+/// sign, fraction, exponent or empty value.
+pub fn parse_uint(value: &str) -> Option<u64> {
+    let trimmed = value.trim();
+    let digits = trimmed.strip_prefix('+').unwrap_or(trimmed);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// Canonical form of a `Bytes` field value (#825): standard, padded
+/// base64 (RFC 4648 section 4). Accepts the standard or the URL-safe
+/// alphabet, padded or not, with surrounding whitespace; `None` when the
+/// value is not base64.
+pub fn canonical_bytes(value: &str) -> Option<String> {
+    use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD};
+    use base64::engine::DecodePaddingMode;
+    use base64::Engine as _;
+    const LENIENT: GeneralPurposeConfig =
+        GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent);
+    const STANDARD_LENIENT: GeneralPurpose =
+        GeneralPurpose::new(&base64::alphabet::STANDARD, LENIENT);
+    const URL_SAFE_LENIENT: GeneralPurpose =
+        GeneralPurpose::new(&base64::alphabet::URL_SAFE, LENIENT);
+    let trimmed = value.trim();
+    let bytes = STANDARD_LENIENT
+        .decode(trimmed)
+        .or_else(|_| URL_SAFE_LENIENT.decode(trimmed))
+        .ok()?;
+    Some(STANDARD.encode(bytes))
+}
+
+/// Bring a written field to the form it is stored in (#825), before
+/// anything reads it: a `Uuid` becomes a canonical lowercase hyphenated
+/// `Keyword`, a `Uint` a canonical decimal `Integer` (refused above
+/// [`MAX_UINT_FIELD_VALUE`]), and a `Bytes` value canonical padded
+/// base64. Other fields are left as they are. The error names the field
+/// and its value; the caller adds the document.
+pub fn normalize_written_field(field: &mut Field) -> Result<(), String> {
+    match field.field_type {
+        FieldType::Uuid => {
+            field.value = canonical_uuid(&field.value).ok_or_else(|| {
+                format!(
+                    "uuid field {:?}: {:?} is not a UUID",
+                    field.name, field.value
+                )
+            })?;
+            field.field_type = FieldType::Keyword;
+        }
+        FieldType::Uint => {
+            let value = parse_uint(&field.value).ok_or_else(|| {
+                format!(
+                    "uint field {:?}: {:?} is not an unsigned integer",
+                    field.name, field.value
+                )
+            })?;
+            if value > MAX_UINT_FIELD_VALUE {
+                return Err(format!(
+                    "uint field {:?}: {value} is above {MAX_UINT_FIELD_VALUE}, the largest \
+                     value an integer filter column holds; store identifiers such as \
+                     64-bit hashes as a Keyword",
+                    field.name
+                ));
+            }
+            field.value = value.to_string();
+            field.field_type = FieldType::Integer;
+        }
+        FieldType::Bytes => {
+            field.value = canonical_bytes(&field.value)
+                .ok_or_else(|| format!("bytes field {:?}: the value is not base64", field.name))?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 // ─── Document model ────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -861,6 +968,16 @@ pub enum FieldType {
     /// hyphenated form and stored as a `Keyword`. Filters compare it as a
     /// keyword, so `term`/`terms` must use that canonical form.
     Uuid,
+    /// An unsigned integer (#825). Accepted on writes only: validated (0 to
+    /// [`MAX_UINT_FIELD_VALUE`]), canonicalized to its decimal digits and
+    /// stored as an `Integer`, so filters, sorts and aggregations treat it
+    /// as one.
+    Uint,
+    /// Arbitrary bytes (#825), sent as base64 and stored as canonical padded
+    /// base64. Stored only: never tokenized and never in a filter column,
+    /// so it is returned with the document but no filter, sort or
+    /// aggregation sees it.
+    Bytes,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2586,6 +2703,9 @@ fn default_minimum_should_match() -> usize {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IdsFilter {
+    /// Document ids; on the wire each may also be a non-negative integer
+    /// (#825), which names the same document as its decimal string.
+    #[serde(deserialize_with = "deserialize_document_ids")]
     pub values: Vec<String>,
 }
 
@@ -8289,6 +8409,8 @@ pub fn fields_equal(a: &[Field], b: &[Field]) -> bool {
             FieldType::GeoPoint => 7,
             FieldType::SparseVector => 8,
             FieldType::Uuid => 9,
+            FieldType::Uint => 10,
+            FieldType::Bytes => 11,
         };
         (f.name.as_str(), ty, f.value.as_str())
     }
@@ -11168,6 +11290,148 @@ mod id_and_uuid_tests {
             "123e-4567e89b-12d3-a456-426614174000",
         ] {
             assert_eq!(canonical_uuid(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn uints_parse_the_whole_u64_range() {
+        assert_eq!(parse_uint("0"), Some(0));
+        assert_eq!(parse_uint(" +007 "), Some(7));
+        assert_eq!(parse_uint("9223372036854775807"), Some(i64::MAX as u64));
+        assert_eq!(parse_uint("9223372036854775808"), Some(1 << 63));
+        assert_eq!(parse_uint("18446744073709551615"), Some(u64::MAX));
+        for bad in [
+            "",
+            "+",
+            "-1",
+            "-0",
+            "1.0",
+            "1e3",
+            "0x10",
+            "1 2",
+            "++1",
+            "18446744073709551616",
+        ] {
+            assert_eq!(parse_uint(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn bytes_canonicalize_to_padded_standard_base64_and_round_trip() {
+        use base64::Engine as _;
+        let raw: Vec<u8> = (0..=255u8).collect();
+        let canonical = base64::engine::general_purpose::STANDARD.encode(&raw);
+        let url_safe_unpadded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&raw);
+        assert_ne!(canonical, url_safe_unpadded);
+        for form in [
+            canonical.clone(),
+            format!(" {canonical}\n"),
+            canonical.trim_end_matches('=').to_string(),
+            url_safe_unpadded,
+        ] {
+            let got = canonical_bytes(&form).unwrap();
+            assert_eq!(got, canonical, "{form}");
+            let back = base64::engine::general_purpose::STANDARD
+                .decode(&got)
+                .unwrap();
+            assert_eq!(back, raw);
+        }
+        assert_eq!(canonical_bytes("").as_deref(), Some(""));
+        assert_eq!(canonical_bytes("AQ").as_deref(), Some("AQ=="));
+        // Not base64: a stray character, a mix of the two alphabets, a
+        // length no encoding produces, padding in the middle.
+        for bad in ["AQ$=", "+-==", "A", "AQ==AQ==", "QQ=Q"] {
+            assert_eq!(canonical_bytes(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn written_fields_normalize_to_their_stored_form() {
+        let field = |field_type: FieldType, value: &str| Field {
+            name: "f".into(),
+            field_type,
+            value: value.into(),
+        };
+        let normalized = |mut f: Field| normalize_written_field(&mut f).map(|()| f);
+
+        let uint = normalized(field(FieldType::Uint, "+0042")).unwrap();
+        assert_eq!(
+            (uint.field_type, uint.value.as_str()),
+            (FieldType::Integer, "42")
+        );
+        let max = normalized(field(FieldType::Uint, "9223372036854775807")).unwrap();
+        assert_eq!(max.value, i64::MAX.to_string());
+        let err = normalized(field(FieldType::Uint, "18446744073709551615")).unwrap_err();
+        assert!(
+            err.contains("\"f\"") && err.contains("9223372036854775807"),
+            "{err}"
+        );
+        let err = normalized(field(FieldType::Uint, "-1")).unwrap_err();
+        assert!(err.contains("not an unsigned integer"), "{err}");
+
+        let uuid = normalized(field(FieldType::Uuid, "123E4567E89B12D3A456426614174000")).unwrap();
+        assert_eq!(uuid.field_type, FieldType::Keyword);
+        assert_eq!(uuid.value, "123e4567-e89b-12d3-a456-426614174000");
+        assert!(normalized(field(FieldType::Uuid, "nope")).is_err());
+
+        let bytes = normalized(field(FieldType::Bytes, "AQI")).unwrap();
+        assert_eq!(
+            (bytes.field_type, bytes.value.as_str()),
+            (FieldType::Bytes, "AQI=")
+        );
+        let err = normalized(field(FieldType::Bytes, "not base64!")).unwrap_err();
+        assert!(err.contains("bytes field"), "{err}");
+
+        let text = normalized(field(FieldType::Text, " As Sent ")).unwrap();
+        assert_eq!(
+            (text.field_type, text.value.as_str()),
+            (FieldType::Text, " As Sent ")
+        );
+    }
+
+    #[test]
+    fn ids_accept_strings_and_non_negative_integers() {
+        use serde_json::json;
+        // `1` and `"1"` are one id, on documents and in id lists alike.
+        assert_eq!(
+            DocumentId::from_json(&json!(1)),
+            Some(DocumentId("1".into()))
+        );
+        assert_eq!(
+            DocumentId::from_json(&json!("1")),
+            Some(DocumentId("1".into()))
+        );
+        assert_eq!(
+            DocumentId::from_json(&json!(u64::MAX)),
+            Some(DocumentId(u64::MAX.to_string()))
+        );
+        for bad in [
+            json!(-1),
+            json!(1.5),
+            json!(null),
+            json!([1]),
+            json!({"id": 1}),
+        ] {
+            assert_eq!(DocumentId::from_json(&bad), None, "{bad}");
+        }
+        let doc: DocumentId = serde_json::from_value(json!(u64::MAX)).unwrap();
+        assert_eq!(doc.0, "18446744073709551615");
+
+        let ids: FilterClause =
+            serde_json::from_value(json!({"ids": {"values": [1, "b", u64::MAX]}})).unwrap();
+        let FilterClause::Ids { ids } = ids else {
+            panic!("expected an ids clause");
+        };
+        assert_eq!(ids.values, ["1", "b", "18446744073709551615"]);
+        // Serialized back, the ids are strings, as before.
+        assert_eq!(
+            serde_json::to_value(&ids).unwrap(),
+            json!({"values": ["1", "b", "18446744073709551615"]})
+        );
+        for bad in [json!([-1]), json!([1.5]), json!([null])] {
+            let err = serde_json::from_value::<FilterClause>(json!({"ids": {"values": bad}}))
+                .unwrap_err();
+            assert!(err.to_string().contains("document id"), "{err}");
         }
     }
 

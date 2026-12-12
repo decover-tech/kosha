@@ -1016,6 +1016,8 @@ module Kosha
     V1_FIELD_FIELD_TYPE_VECTOR = "Vector"
     V1_FIELD_FIELD_TYPE_GEO_POINT = "GeoPoint"
     V1_FIELD_FIELD_TYPE_UUID = "Uuid"
+    V1_FIELD_FIELD_TYPE_UINT = "Uint"
+    V1_FIELD_FIELD_TYPE_BYTES = "Bytes"
     V1_KNN_QUERY_SCORING_COSINE = "cosine"
     V1_KNN_QUERY_SCORING_LATE_INTERACTION = "late_interaction"
     V1_KNN_QUERY_SCORING_EUCLIDEAN_SQUARED = "euclidean_squared"
@@ -1059,7 +1061,7 @@ module Kosha
       "v1DeletionRecord.scope" => ["namespace", "tenant", "branch", "migrated"].freeze,
       "v1DeletionRecord.state" => ["pending", "completed"].freeze,
       "v1ErrorResponse.code" => ["invalid_argument", "invalid_query", "unauthenticated", "payment_required", "permission_denied", "private_network_required", "ip_not_allowed", "namespace_quota_exceeded", "doc_quota_exceeded", "vector_dims_exceeded", "not_found", "namespace_not_found", "method_not_allowed", "request_timeout", "already_exists", "conflict", "write_conflict", "legacy_route_disabled", "payload_too_large", "tenant_qps_exceeded", "tenant_concurrency_exceeded", "tenant_write_rate_exceeded", "tenant_queue_full", "overloaded", "internal", "not_implemented", "upstream_error", "unavailable"].freeze,
-      "v1Field.field_type" => ["Text", "Keyword", "Integer", "Float", "Date", "Boolean", "Vector", "GeoPoint", "Uuid"].freeze,
+      "v1Field.field_type" => ["Text", "Keyword", "Integer", "Float", "Date", "Boolean", "Vector", "GeoPoint", "Uuid", "Uint", "Bytes"].freeze,
       "v1KnnQuery.scoring" => ["cosine", "late_interaction", "euclidean_squared", "dot_product"].freeze,
       "v1MatchBoolPrefixQuery.operator" => ["and", "or"].freeze,
       "v1NamespaceSchema.default_operator" => ["and", "or"].freeze,

@@ -129,6 +129,8 @@ pub fn field_type_to_proto_str(ft: FieldType) -> &'static str {
         FieldType::GeoPoint => "FIELD_TYPE_GEO_POINT",
         FieldType::SparseVector => "FIELD_TYPE_SPARSE_VECTOR",
         FieldType::Uuid => "FIELD_TYPE_UUID",
+        FieldType::Uint => "FIELD_TYPE_UINT",
+        FieldType::Bytes => "FIELD_TYPE_BYTES",
     }
 }
 
@@ -149,6 +151,8 @@ pub fn parse_schema_field_type(v: &Value) -> Option<FieldType> {
             Some(FieldType::SparseVector)
         }
         "FIELD_TYPE_UUID" | "UUID" => Some(FieldType::Uuid),
+        "FIELD_TYPE_UINT" | "UINT" => Some(FieldType::Uint),
+        "FIELD_TYPE_BYTES" | "BYTES" => Some(FieldType::Bytes),
         _ => None,
     }
 }
@@ -413,9 +417,10 @@ pub fn json_value_to_fields(
                     field_type: FieldType::SparseVector,
                     value: value_as_string(other),
                 },
-                FieldType::Uuid => Field {
+                // Validated and normalized by the server on write (#825).
+                FieldType::Uuid | FieldType::Uint | FieldType::Bytes => Field {
                     name: name.to_string(),
-                    field_type: FieldType::Uuid,
+                    field_type: target_type,
                     value: value_as_string(other),
                 },
             };

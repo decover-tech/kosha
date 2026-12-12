@@ -100,12 +100,14 @@ const (
 // Defines values for V1FieldFieldType.
 const (
 	V1FieldFieldTypeBoolean  V1FieldFieldType = "Boolean"
+	V1FieldFieldTypeBytes    V1FieldFieldType = "Bytes"
 	V1FieldFieldTypeDate     V1FieldFieldType = "Date"
 	V1FieldFieldTypeFloat    V1FieldFieldType = "Float"
 	V1FieldFieldTypeGeoPoint V1FieldFieldType = "GeoPoint"
 	V1FieldFieldTypeInteger  V1FieldFieldType = "Integer"
 	V1FieldFieldTypeKeyword  V1FieldFieldType = "Keyword"
 	V1FieldFieldTypeText     V1FieldFieldType = "Text"
+	V1FieldFieldTypeUint     V1FieldFieldType = "Uint"
 	V1FieldFieldTypeUuid     V1FieldFieldType = "Uuid"
 	V1FieldFieldTypeVector   V1FieldFieldType = "Vector"
 )
@@ -843,8 +845,10 @@ type V1Field struct {
 	// FieldType The value's type, PascalCase: "Text", "Keyword", "Integer", "Float",
 	// "Date", "Boolean", "Vector" (value: a JSON array of numbers), or
 	// "GeoPoint" (value: "lat,lon", {"lat": .., "lon": ..} or GeoJSON
-	// [lon, lat]), or, on writes, "Uuid" (#825: canonicalized and stored as
-	// a "Keyword").
+	// [lon, lat]), or "Bytes" (#825: base64, stored as canonical padded
+	// base64 and returned, never indexed), or, on writes, "Uuid" (#825:
+	// canonicalized and stored as a "Keyword") or "Uint" (#825: a decimal
+	// integer from 0 to 9223372036854775807, stored as an "Integer").
 	FieldType V1FieldFieldType `json:"field_type"`
 	Name      string           `json:"name"`
 
@@ -855,8 +859,10 @@ type V1Field struct {
 // V1FieldFieldType The value's type, PascalCase: "Text", "Keyword", "Integer", "Float",
 // "Date", "Boolean", "Vector" (value: a JSON array of numbers), or
 // "GeoPoint" (value: "lat,lon", {"lat": .., "lon": ..} or GeoJSON
-// [lon, lat]), or, on writes, "Uuid" (#825: canonicalized and stored as
-// a "Keyword").
+// [lon, lat]), or "Bytes" (#825: base64, stored as canonical padded
+// base64 and returned, never indexed), or, on writes, "Uuid" (#825:
+// canonicalized and stored as a "Keyword") or "Uint" (#825: a decimal
+// integer from 0 to 9223372036854775807, stored as an "Integer").
 type V1FieldFieldType string
 
 // V1FieldSchema defines model for v1FieldSchema.

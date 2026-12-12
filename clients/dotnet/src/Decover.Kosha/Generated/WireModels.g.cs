@@ -1212,8 +1212,10 @@ public sealed class V1Field
     /// The value's type, PascalCase: "Text", "Keyword", "Integer", "Float",
     /// "Date", "Boolean", "Vector" (value: a JSON array of numbers), or
     /// "GeoPoint" (value: "lat,lon", {"lat": .., "lon": ..} or GeoJSON
-    /// [lon, lat]), or, on writes, "Uuid" (#825: canonicalized and stored as
-    /// a "Keyword").
+    /// [lon, lat]), or "Bytes" (#825: base64, stored as canonical padded
+    /// base64 and returned, never indexed), or, on writes, "Uuid" (#825:
+    /// canonicalized and stored as a "Keyword") or "Uint" (#825: a decimal
+    /// integer from 0 to 9223372036854775807, stored as an "Integer").
     /// </summary>
     [JsonPropertyName("field_type")]
     public string FieldType { get; set; } = string.Empty;
@@ -3210,6 +3212,8 @@ public static class WireEnums
     public const string V1FieldFieldTypeVector = "Vector";
     public const string V1FieldFieldTypeGeoPoint = "GeoPoint";
     public const string V1FieldFieldTypeUuid = "Uuid";
+    public const string V1FieldFieldTypeUint = "Uint";
+    public const string V1FieldFieldTypeBytes = "Bytes";
     public const string V1KnnQueryScoringCosine = "cosine";
     public const string V1KnnQueryScoringLateInteraction = "late_interaction";
     public const string V1KnnQueryScoringEuclideanSquared = "euclidean_squared";

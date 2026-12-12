@@ -23,6 +23,8 @@ use crate::AppState;
 #[serde(deny_unknown_fields)]
 struct UpdateRequest {
     namespace: NamespaceId,
+    /// Strings or non-negative integers (#825).
+    #[serde(deserialize_with = "kosha_core::deserialize_document_ids")]
     ids: Vec<String>,
     #[serde(default)]
     script: Option<ScriptSpec>,
@@ -154,6 +156,13 @@ fn typed_fields(source: &Map<String, Value>, types: &HashMap<String, FieldType>)
                     // type: it is stored as Text.
                     Some(FieldType::Keyword) if serde_json::from_str::<Value>(s).is_err() => {
                         FieldType::Keyword
+                    }
+                    // Still stored only (#825) while the value is the
+                    // canonical base64 a read returns; otherwise it is text.
+                    Some(FieldType::Bytes)
+                        if kosha_core::canonical_bytes(s).as_deref() == Some(s.as_str()) =>
+                    {
+                        FieldType::Bytes
                     }
                     _ => FieldType::Text,
                 },

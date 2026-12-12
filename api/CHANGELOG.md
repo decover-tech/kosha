@@ -7,6 +7,23 @@ independent of the server's crate version; see `docs/api/versioning.md`.
 
 Sections: Added, Changed, Deprecated, Removed.
 
+## [1.17.0]
+
+### Added
+
+- `Uint` and `Bytes` field types (#825). `field_type: "Uint"` takes a decimal
+  integer from 0 to 9223372036854775807 (larger values, signs and fractions
+  are rejected with 400) and is stored as a canonical `Integer`, so `term`,
+  `terms`, `range`, sorts and aggregations treat it as one. `field_type:
+  "Bytes"` takes base64 (standard or URL-safe alphabet, padded or not; other
+  values are rejected with 400), is stored and returned as standard padded
+  base64, and is never indexed: no filter, sort or aggregation sees it.
+- Non-negative integer document ids on every route that takes ids (#825):
+  `columns.id` on writes, the `ids` filter clause, `ids` and `items[].id` on
+  `/delete`, `ids` on `/exists` and on `/update`. As on documents, an integer
+  names the same document as its decimal string (`1` and `"1"`; in
+  `columns.id` they are duplicates).
+
 ## [1.16.0]
 
 ### Added

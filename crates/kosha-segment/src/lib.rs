@@ -991,7 +991,9 @@ impl SegmentWriter {
                         }
                     }
                 }
-                FieldType::Integer => {
+                // A `Uint` is an `Integer` by the time it is written (#825);
+                // one handed over directly is indexed as the same column.
+                FieldType::Integer | FieldType::Uint => {
                     if let Ok(v) = field.value.parse::<i64>() {
                         self.filter_integer
                             .entry(field.name.clone())
@@ -999,6 +1001,8 @@ impl SegmentWriter {
                             .push((doc_seq, v));
                     }
                 }
+                // Stored only (#825): no filter column, nothing to tokenize.
+                FieldType::Bytes => {}
                 FieldType::Float => {
                     if let Ok(v) = field.value.parse::<f64>() {
                         self.filter_float
@@ -16458,6 +16462,9 @@ fn parse_one_doc_record(cursor: &mut &[u8], doc_seq: u32) -> Result<DocRecord, K
             6 => FieldType::Vector,
             7 => FieldType::GeoPoint,
             8 => FieldType::SparseVector,
+            9 => FieldType::Uuid,
+            10 => FieldType::Uint,
+            11 => FieldType::Bytes,
             _ => FieldType::Text,
         };
         let val_len = u64_of(cursor);
@@ -21338,6 +21345,63 @@ mod filter_column_format_tests {
             .collect();
         assert_eq!(tag, vec![(0, "a"), (1, "x"), (2, "c"), (2, "b")]);
         assert_eq!(store.integer_fields["n"], vec![(4, 40), (5, 50)]);
+    }
+
+    /// #825: a `Bytes` field is stored with its type and value but gets no
+    /// filter column in any format, and a `Uint` handed to the writer
+    /// directly lands in the integer column, as the normalized `Integer`
+    /// it becomes on the write path would.
+    #[test]
+    fn bytes_are_stored_only_and_uints_are_integer_columns() {
+        let docs = vec![
+            (
+                DocumentId("a".into()),
+                vec![
+                    Field::keyword("tag", "x"),
+                    Field {
+                        name: "blob".into(),
+                        field_type: FieldType::Bytes,
+                        value: "AAEC/w==".into(),
+                    },
+                    Field {
+                        name: "n".into(),
+                        field_type: FieldType::Uint,
+                        value: i64::MAX.to_string(),
+                    },
+                ],
+            ),
+            (DocumentId("b".into()), vec![Field::integer("n", 7)]),
+        ];
+        for version in [1, 2, 3] {
+            let dir = temp_dir(&format!("bytes-uint-{version}"));
+            let footer = write(&dir, version, &docs);
+            if let Some(columns) = &footer.filter_columns {
+                assert!(
+                    columns.iter().all(|c| c.name != "blob"),
+                    "v{version}: {columns:?}"
+                );
+            }
+            let r = SegmentReader::open(dir.clone()).unwrap();
+            let store = r.try_filter_store().unwrap();
+            assert!(
+                !store.string_fields.contains_key("blob")
+                    && !store.integer_fields.contains_key("blob")
+                    && !store.float_fields.contains_key("blob"),
+                "v{version}"
+            );
+            assert_eq!(
+                store.integer_fields["n"],
+                vec![(0, i64::MAX), (1, 7)],
+                "v{version}"
+            );
+            let record = r.doc_record_full(0).unwrap().unwrap();
+            let blob = record.fields.iter().find(|f| f.name == "blob").unwrap();
+            assert_eq!(blob.field_type, FieldType::Bytes, "v{version}");
+            assert_eq!(blob.value, "AAEC/w==", "v{version}");
+            let n = record.fields.iter().find(|f| f.name == "n").unwrap();
+            assert_eq!(n.field_type, FieldType::Uint, "v{version}");
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

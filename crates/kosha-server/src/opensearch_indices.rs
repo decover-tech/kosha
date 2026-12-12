@@ -807,7 +807,8 @@ fn es_type_for_field_type(name: &str, ft: FieldType) -> &'static str {
     match ft {
         FieldType::Text => "text",
         FieldType::Keyword | FieldType::Uuid => "keyword",
-        FieldType::Integer => "long",
+        FieldType::Integer | FieldType::Uint => "long",
+        FieldType::Bytes => "binary",
         FieldType::Float => "double",
         FieldType::Date => "date",
         FieldType::Boolean => "boolean",

@@ -11,7 +11,7 @@ namespace Decover\Kosha\Generated;
  */
 final class WireModels
 {
-    public const OPENAPI_VERSION = '1.16.0';
+    public const OPENAPI_VERSION = '1.17.0';
 
     // Wire enum string constants from the OpenAPI specification.
     public const KOSHA_SERVICE_COMPLETE_BODY_CONSISTENCY_STRONG = 'strong';
@@ -72,6 +72,8 @@ final class WireModels
     public const V1_FIELD_FIELD_TYPE_VECTOR = 'Vector';
     public const V1_FIELD_FIELD_TYPE_GEO_POINT = 'GeoPoint';
     public const V1_FIELD_FIELD_TYPE_UUID = 'Uuid';
+    public const V1_FIELD_FIELD_TYPE_UINT = 'Uint';
+    public const V1_FIELD_FIELD_TYPE_BYTES = 'Bytes';
     public const V1_KNN_QUERY_SCORING_COSINE = 'cosine';
     public const V1_KNN_QUERY_SCORING_LATE_INTERACTION = 'late_interaction';
     public const V1_KNN_QUERY_SCORING_EUCLIDEAN_SQUARED = 'euclidean_squared';
@@ -810,7 +812,7 @@ final class WireModels
         'v1DeletionRecord.scope' => ['namespace', 'tenant', 'branch', 'migrated'],
         'v1DeletionRecord.state' => ['pending', 'completed'],
         'v1ErrorResponse.code' => ['invalid_argument', 'invalid_query', 'unauthenticated', 'payment_required', 'permission_denied', 'private_network_required', 'ip_not_allowed', 'namespace_quota_exceeded', 'doc_quota_exceeded', 'vector_dims_exceeded', 'not_found', 'namespace_not_found', 'method_not_allowed', 'request_timeout', 'already_exists', 'conflict', 'write_conflict', 'legacy_route_disabled', 'payload_too_large', 'tenant_qps_exceeded', 'tenant_concurrency_exceeded', 'tenant_write_rate_exceeded', 'tenant_queue_full', 'overloaded', 'internal', 'not_implemented', 'upstream_error', 'unavailable'],
-        'v1Field.field_type' => ['Text', 'Keyword', 'Integer', 'Float', 'Date', 'Boolean', 'Vector', 'GeoPoint', 'Uuid'],
+        'v1Field.field_type' => ['Text', 'Keyword', 'Integer', 'Float', 'Date', 'Boolean', 'Vector', 'GeoPoint', 'Uuid', 'Uint', 'Bytes'],
         'v1KnnQuery.scoring' => ['cosine', 'late_interaction', 'euclidean_squared', 'dot_product'],
         'v1MatchBoolPrefixQuery.operator' => ['and', 'or'],
         'v1NamespaceSchema.default_operator' => ['and', 'or'],

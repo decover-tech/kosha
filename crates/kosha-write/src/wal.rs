@@ -3205,13 +3205,15 @@ fn field_type_code(field_type: FieldType) -> u8 {
         FieldType::Text => 0,
         // Normalized to `Keyword` at ingest; recorded as one regardless.
         FieldType::Keyword | FieldType::Uuid => 1,
-        FieldType::Integer => 2,
+        // Likewise normalized to `Integer` (#825).
+        FieldType::Integer | FieldType::Uint => 2,
         FieldType::Float => 3,
         FieldType::Date => 4,
         FieldType::Boolean => 5,
         FieldType::Vector => 6,
         FieldType::GeoPoint => 7,
         FieldType::SparseVector => 8,
+        FieldType::Bytes => 9,
     }
 }
 
@@ -3226,6 +3228,7 @@ fn field_type_from_code(code: u8) -> Result<FieldType, KoshaError> {
         6 => FieldType::Vector,
         7 => FieldType::GeoPoint,
         8 => FieldType::SparseVector,
+        9 => FieldType::Bytes,
         _ => return Err(invalid("unknown WAL field type")),
     })
 }
@@ -3995,6 +3998,22 @@ mod tests {
         let field = &decoded.documents[0].fields[0];
         assert_eq!(field.field_type, FieldType::GeoPoint);
         assert_eq!(field.value, "52.52,13.405");
+    }
+
+    #[test]
+    fn bytes_replay_with_their_type() {
+        // #825: a stored-only `Bytes` field keeps its type through the WAL,
+        // so a replayed document is still not indexed.
+        let mut record = record("ns", "b");
+        record.documents[0].fields = vec![Field {
+            name: "blob".into(),
+            field_type: FieldType::Bytes,
+            value: "AAEC/w==".into(),
+        }];
+        let decoded = decode_record(&encode_record(&record)).unwrap();
+        let field = &decoded.documents[0].fields[0];
+        assert_eq!(field.field_type, FieldType::Bytes);
+        assert_eq!(field.value, "AAEC/w==");
     }
 
     #[test]
