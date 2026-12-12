@@ -17,7 +17,7 @@ option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_swagger) = {
     // The contract revision (ADR-350 §a): 1.MINOR.PATCH now that v1 is GA
     // (0.9.x and 0.10.x were pre-GA). Independent of the crate version; kept
     // equal to `api_error::API_VERSION` by a test.
-    version: "1.16.0"
+    version: "1.17.0"
     description:
       "The public Kosha HTTP/JSON API. The OpenAPI document is the wire contract; "
       "proto3 canonical JSON is not (see docs/api/versioning.md). Every request carries "
@@ -4709,8 +4709,10 @@ message Field {
   // The value's type, PascalCase: "Text", "Keyword", "Integer", "Float",
   // "Date", "Boolean", "Vector" (value: a JSON array of numbers), or
   // "GeoPoint" (value: "lat,lon", {"lat": .., "lon": ..} or GeoJSON
-  // [lon, lat]), or, on writes, "Uuid" (#825: canonicalized and stored as
-  // a "Keyword").
+  // [lon, lat]), or "Bytes" (#825: base64, stored as canonical padded
+  // base64 and returned, never indexed), or, on writes, "Uuid" (#825:
+  // canonicalized and stored as a "Keyword") or "Uint" (#825: a decimal
+  // integer from 0 to 9223372036854775807, stored as an "Integer").
   string field_type = 2 [
     (google.api.field_behavior) = REQUIRED,
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
@@ -4723,7 +4725,9 @@ message Field {
         "Boolean",
         "Vector",
         "GeoPoint",
-        "Uuid"
+        "Uuid",
+        "Uint",
+        "Bytes"
       ]
     }
   ];

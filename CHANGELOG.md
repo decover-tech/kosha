@@ -8,6 +8,15 @@ A `v*` tag publishes `decoverai/kosha:X.Y.Z`, `:X.Y` and `:latest`
 
 ## [Unreleased]
 
+### Added
+
+- `Uint` and stored-only `Bytes` field types, and non-negative integer
+  document ids on every route that takes ids (#825). See `api/CHANGELOG.md`
+  1.17.0. `Bytes` is written to the WAL and doc store under a new field type
+  code, which servers older than this release cannot read (WAL replay fails;
+  the doc store reads the field back as `Text`): upgrade every pod before
+  writing `Bytes` fields, and do not roll back past this release afterwards.
+
 ## [0.9.0] - 2026-12-10
 
 Everything merged to `main` since 0.8.0 plus the full set of reliability,

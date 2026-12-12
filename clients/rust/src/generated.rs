@@ -683,8 +683,10 @@ pub struct V1Field {
     /// The value's type, PascalCase: "Text", "Keyword", "Integer", "Float",
     /// "Date", "Boolean", "Vector" (value: a JSON array of numbers), or
     /// "GeoPoint" (value: "lat,lon", {"lat": .., "lon": ..} or GeoJSON
-    /// [lon, lat]), or, on writes, "Uuid" (#825: canonicalized and stored as
-    /// a "Keyword").
+    /// [lon, lat]), or "Bytes" (#825: base64, stored as canonical padded
+    /// base64 and returned, never indexed), or, on writes, "Uuid" (#825:
+    /// canonicalized and stored as a "Keyword") or "Uint" (#825: a decimal
+    /// integer from 0 to 9223372036854775807, stored as an "Integer").
     pub field_type: String,
     pub name: String,
     /// Every value is sent as a string.
@@ -1816,6 +1818,8 @@ pub const V1_FIELD_FIELD_TYPE_BOOLEAN: &str = "Boolean";
 pub const V1_FIELD_FIELD_TYPE_VECTOR: &str = "Vector";
 pub const V1_FIELD_FIELD_TYPE_GEO_POINT: &str = "GeoPoint";
 pub const V1_FIELD_FIELD_TYPE_UUID: &str = "Uuid";
+pub const V1_FIELD_FIELD_TYPE_UINT: &str = "Uint";
+pub const V1_FIELD_FIELD_TYPE_BYTES: &str = "Bytes";
 pub const V1_KNN_QUERY_SCORING_COSINE: &str = "cosine";
 pub const V1_KNN_QUERY_SCORING_LATE_INTERACTION: &str = "late_interaction";
 pub const V1_KNN_QUERY_SCORING_EUCLIDEAN_SQUARED: &str = "euclidean_squared";

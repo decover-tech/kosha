@@ -2582,8 +2582,10 @@ public final class WireModels {
          * The value's type, PascalCase: "Text", "Keyword", "Integer", "Float",
          * "Date", "Boolean", "Vector" (value: a JSON array of numbers), or
          * "GeoPoint" (value: "lat,lon", {"lat": .., "lon": ..} or GeoJSON
-         * [lon, lat]), or, on writes, "Uuid" (#825: canonicalized and stored as
-         * a "Keyword").
+         * [lon, lat]), or "Bytes" (#825: base64, stored as canonical padded
+         * base64 and returned, never indexed), or, on writes, "Uuid" (#825:
+         * canonicalized and stored as a "Keyword") or "Uint" (#825: a decimal
+         * integer from 0 to 9223372036854775807, stored as an "Integer").
          */
         @JsonProperty("field_type")
         public @Nullable String fieldType;
@@ -6701,6 +6703,8 @@ public final class WireModels {
     public static final String V1_FIELD_FIELD_TYPE_VECTOR = "Vector";
     public static final String V1_FIELD_FIELD_TYPE_GEO_POINT = "GeoPoint";
     public static final String V1_FIELD_FIELD_TYPE_UUID = "Uuid";
+    public static final String V1_FIELD_FIELD_TYPE_UINT = "Uint";
+    public static final String V1_FIELD_FIELD_TYPE_BYTES = "Bytes";
     public static final String V1_KNN_QUERY_SCORING_COSINE = "cosine";
     public static final String V1_KNN_QUERY_SCORING_LATE_INTERACTION = "late_interaction";
     public static final String V1_KNN_QUERY_SCORING_EUCLIDEAN_SQUARED = "euclidean_squared";

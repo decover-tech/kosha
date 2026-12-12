@@ -297,7 +297,8 @@ fn build_inline_filter_store(
                             .push((doc_seq, kosha_core::rank::canonical_geo(lat, lon)));
                     }
                 }
-                FieldType::Integer => {
+                // As in `kosha_segment::SegmentWriter` (#825).
+                FieldType::Integer | FieldType::Uint => {
                     if let Ok(v) = field.value.parse::<i64>() {
                         store
                             .integer_fields
@@ -326,7 +327,8 @@ fn build_inline_filter_store(
                             .push((doc_seq, field.value.clone()));
                     }
                 }
-                FieldType::Vector | FieldType::SparseVector => {}
+                // `Bytes` is stored only (#825): no filter column here either.
+                FieldType::Vector | FieldType::SparseVector | FieldType::Bytes => {}
             }
         }
     }
@@ -483,7 +485,9 @@ fn inline_sort_val(hit: &kosha_core::ScoredDocument, field: &str, desc: bool) ->
             continue;
         }
         match f.field_type {
-            kosha_core::FieldType::Integer | kosha_core::FieldType::Float => {
+            kosha_core::FieldType::Integer
+            | kosha_core::FieldType::Uint
+            | kosha_core::FieldType::Float => {
                 let val = f
                     .value
                     .parse::<f64>()
@@ -493,7 +497,10 @@ fn inline_sort_val(hit: &kosha_core::ScoredDocument, field: &str, desc: bool) ->
                     .unwrap_or_else(|| InlineSortVal::Str(f.value.clone()));
                 offer(val);
             }
-            kosha_core::FieldType::Vector | kosha_core::FieldType::SparseVector => {}
+            // Segments give `Bytes` (#825) no column, so nothing sorts by it.
+            kosha_core::FieldType::Vector
+            | kosha_core::FieldType::SparseVector
+            | kosha_core::FieldType::Bytes => {}
             _ => {
                 if f.value.starts_with('[') {
                     if let Some(elements) = kosha_core::list_elements(&f.value) {

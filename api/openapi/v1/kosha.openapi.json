@@ -1091,7 +1091,7 @@
       "v1Field": {
         "properties": {
           "field_type": {
-            "description": "The value's type, PascalCase: \"Text\", \"Keyword\", \"Integer\", \"Float\",\n\"Date\", \"Boolean\", \"Vector\" (value: a JSON array of numbers), or\n\"GeoPoint\" (value: \"lat,lon\", {\"lat\": .., \"lon\": ..} or GeoJSON\n[lon, lat]), or, on writes, \"Uuid\" (#825: canonicalized and stored as\na \"Keyword\").",
+            "description": "The value's type, PascalCase: \"Text\", \"Keyword\", \"Integer\", \"Float\",\n\"Date\", \"Boolean\", \"Vector\" (value: a JSON array of numbers), or\n\"GeoPoint\" (value: \"lat,lon\", {\"lat\": .., \"lon\": ..} or GeoJSON\n[lon, lat]), or \"Bytes\" (#825: base64, stored as canonical padded\nbase64 and returned, never indexed), or, on writes, \"Uuid\" (#825:\ncanonicalized and stored as a \"Keyword\") or \"Uint\" (#825: a decimal\ninteger from 0 to 9223372036854775807, stored as an \"Integer\").",
             "enum": [
               "Text",
               "Keyword",
@@ -1101,7 +1101,9 @@
               "Boolean",
               "Vector",
               "GeoPoint",
-              "Uuid"
+              "Uuid",
+              "Uint",
+              "Bytes"
             ],
             "type": "string"
           },
@@ -2793,7 +2795,7 @@
   "info": {
     "description": "The public Kosha HTTP/JSON API. The OpenAPI document is the wire contract; proto3 canonical JSON is not (see docs/api/versioning.md). Every request carries a tenant API key (`Authorization: Bearer <key>` or `X-Api-Key: <key>`), and every namespace in a path is relative to that key's tenant.",
     "title": "Kosha API",
-    "version": "1.16.0"
+    "version": "1.17.0"
   },
   "openapi": "3.0.3",
   "paths": {

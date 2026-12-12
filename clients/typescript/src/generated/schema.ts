@@ -1358,11 +1358,13 @@ export interface components {
              * @description The value's type, PascalCase: "Text", "Keyword", "Integer", "Float",
              *     "Date", "Boolean", "Vector" (value: a JSON array of numbers), or
              *     "GeoPoint" (value: "lat,lon", {"lat": .., "lon": ..} or GeoJSON
-             *     [lon, lat]), or, on writes, "Uuid" (#825: canonicalized and stored as
-             *     a "Keyword").
+             *     [lon, lat]), or "Bytes" (#825: base64, stored as canonical padded
+             *     base64 and returned, never indexed), or, on writes, "Uuid" (#825:
+             *     canonicalized and stored as a "Keyword") or "Uint" (#825: a decimal
+             *     integer from 0 to 9223372036854775807, stored as an "Integer").
              * @enum {string}
              */
-            field_type: "Text" | "Keyword" | "Integer" | "Float" | "Date" | "Boolean" | "Vector" | "GeoPoint" | "Uuid";
+            field_type: "Text" | "Keyword" | "Integer" | "Float" | "Date" | "Boolean" | "Vector" | "GeoPoint" | "Uuid" | "Uint" | "Bytes";
             name: string;
             /** @description Every value is sent as a string. */
             value: string;

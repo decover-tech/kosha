@@ -13590,20 +13590,14 @@ fn check_field_values(documents: &[kosha_core::Document]) -> Result<(), String> 
 
 // ─── POST /index ────────────────────────────────────────────────────────────
 
-/// Base64 vector values (#822) become JSON arrays, and UUID fields (#825)
-/// canonical `Keyword`s, before anything reads them.
+/// Base64 vector values (#822) become JSON arrays, and `Uuid`, `Uint` and
+/// `Bytes` fields (#825) their stored forms (`kosha_core::normalize_written_field`),
+/// before anything reads them.
 fn normalize_base64_vectors(documents: &mut [kosha_core::Document]) -> Result<(), String> {
     for doc in documents {
         for field in &mut doc.fields {
-            if field.field_type == kosha_core::FieldType::Uuid {
-                field.value = kosha_core::canonical_uuid(&field.value).ok_or_else(|| {
-                    format!(
-                        "document {:?}: uuid field {:?}: {:?} is not a UUID",
-                        doc.id.0, field.name, field.value
-                    )
-                })?;
-                field.field_type = kosha_core::FieldType::Keyword;
-            }
+            kosha_core::normalize_written_field(field)
+                .map_err(|e| format!("document {:?}: {e}", doc.id.0))?;
             if field.field_type == kosha_core::FieldType::Vector {
                 kosha_core::normalize_vector_value(&mut field.value).map_err(|e| {
                     format!(
@@ -14658,6 +14652,8 @@ fn index_into_with(
 #[derive(serde::Deserialize)]
 struct ExistsRequest {
     namespace: NamespaceId,
+    /// Strings or non-negative integers (#825).
+    #[serde(deserialize_with = "kosha_core::deserialize_document_ids")]
     ids: Vec<String>,
 }
 
@@ -16046,18 +16042,15 @@ fn parse_delete_target(body_val: &serde_json::Value) -> Result<DeleteTarget, Str
                 .ok_or_else(|| format!("items[{i}] must be an object"))?;
             let id = obj
                 .get("id")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
+                .and_then(kosha_core::DocumentId::from_json)
+                .filter(|id| !id.0.is_empty())
                 .ok_or_else(|| format!("items[{i}]: missing non-empty 'id'"))?;
             let ver_val = obj
                 .get("version")
                 .or_else(|| obj.get(cond_field))
                 .ok_or_else(|| format!("items[{i}]: missing 'version'"))?;
             let version = parse_delete_version(ver_val, &format!("items[{i}]"))?;
-            items.push(kosha_core::VersionedDeleteItem {
-                id: kosha_core::DocumentId(id.to_owned()),
-                version,
-            });
+            items.push(kosha_core::VersionedDeleteItem { id, version });
         }
         return Ok(DeleteTarget::Versioned { condition, items });
     }
@@ -16071,11 +16064,14 @@ fn parse_delete_target(body_val: &serde_json::Value) -> Result<DeleteTarget, Str
         }
         let mut ids = Vec::with_capacity(arr.len());
         for (i, entry) in arr.iter().enumerate() {
-            let id = entry
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| format!("ids[{i}] must be a non-empty string"))?;
-            ids.push(kosha_core::DocumentId(id.to_owned()));
+            // A non-negative integer names the same document as its
+            // decimal string (#825).
+            let id = kosha_core::DocumentId::from_json(entry)
+                .filter(|id| !id.0.is_empty())
+                .ok_or_else(|| {
+                    format!("ids[{i}] must be a non-empty string or a non-negative integer")
+                })?;
+            ids.push(id);
         }
         if condition_val.is_some() || versions_val.is_some() {
             let condition: kosha_core::WriteCondition = match condition_val {
@@ -18323,13 +18319,19 @@ fn columns_to_documents(mut body: serde_json::Value) -> Result<serde_json::Value
     let rows = ids.len();
     let mut seen = std::collections::HashSet::with_capacity(rows);
     for id in ids {
-        match id.as_str() {
-            Some(id) if !id.is_empty() => {
-                if !seen.insert(id) {
-                    return Err(format!("duplicate id {id:?} in `columns`"));
+        // `1` and `"1"` are one id (#825), so they are duplicates here too.
+        match kosha_core::DocumentId::from_json(id) {
+            Some(id) if !id.0.is_empty() => {
+                if !seen.insert(id.0.clone()) {
+                    return Err(format!("duplicate id {:?} in `columns`", id.0));
                 }
             }
-            _ => return Err("every `columns.id` must be a non-empty string".into()),
+            _ => {
+                return Err(
+                    "every `columns.id` must be a non-empty string or a non-negative integer"
+                        .into(),
+                )
+            }
         }
     }
     let mut fields = Vec::new();
@@ -36518,6 +36520,17 @@ mod tests {
         // Row bodies pass through untouched.
         let row = serde_json::json!({"documents": []});
         assert_eq!(columns_to_documents(row.clone()).unwrap(), row);
+        // Numeric ids (#825) pass through as sent; the document parser reads
+        // them as their decimal strings.
+        let numeric =
+            columns_to_documents(serde_json::json!({"columns": {"id": [1, u64::MAX]}})).unwrap();
+        assert_eq!(
+            numeric,
+            serde_json::json!({"documents": [
+                {"id": 1, "fields": []},
+                {"id": u64::MAX, "fields": []}
+            ]})
+        );
         for (bad, why) in [
             (
                 serde_json::json!({"columns": {"id": ["a"], "t": ["x", "y"]}, "types": {"t": "Text"}}),
@@ -36536,8 +36549,12 @@ mod tests {
                 "`id` array",
             ),
             (
-                serde_json::json!({"columns": {"id": [1]}}),
-                "non-empty string",
+                serde_json::json!({"columns": {"id": [-1]}}),
+                "non-empty string or a non-negative integer",
+            ),
+            (
+                serde_json::json!({"columns": {"id": [1, "1"]}}),
+                "duplicate id \"1\"",
             ),
             (
                 serde_json::json!({"columns": {"id": ["a"]}, "types": {"t": "Text"}}),
@@ -37236,6 +37253,166 @@ mod tests {
         assert_eq!(hits["results"][0]["doc_id"], "1", "{hits}");
         let hits = search("123e4567-e89b-12d3-a456-426614174001");
         assert_eq!(hits["results"][0]["doc_id"], u64::MAX.to_string(), "{hits}");
+    }
+
+    /// #825: `Uint` values are validated and stored as `Integer`s, so
+    /// `term`, `terms` and `range` match them in a segment and in the
+    /// unflushed tail alike; `Bytes` values are stored as canonical base64,
+    /// come back with their documents and are never filterable.
+    #[test]
+    fn uint_and_bytes_fields_are_normalized_and_stored() {
+        let state = test_state();
+        let ns = "tenant/uint-bytes";
+        let index = |id: &str, n: &str, blob: &str| {
+            let body = serde_json::json!({
+                "namespace": ns,
+                "documents": [{ "id": id, "fields": [
+                    { "name": "text", "field_type": "Text", "value": "alpha" },
+                    { "name": "n", "field_type": "Uint", "value": n },
+                    { "name": "blob", "field_type": "Bytes", "value": blob },
+                ]}],
+            });
+            handle_index(body.to_string().as_bytes(), &state)
+        };
+        // In a segment: flushed before the tail is written.
+        let ok = index("seg-max", "9223372036854775807", "AAEC_w");
+        assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+        assert!(index("seg-7", "+007", "AA").starts_with("HTTP/1.1 200"));
+        flush_and_publish_namespace(&state, &NamespaceId(ns.into())).unwrap();
+        // In the tail: written after the flush and left there.
+        assert!(index("tail-0", "0", "AQ==").starts_with("HTTP/1.1 200"));
+        assert!(index("tail-7", "7", "AQ").starts_with("HTTP/1.1 200"));
+        // Refused, saying why: above i64::MAX, negative, not base64.
+        for (n, blob, why) in [
+            (
+                "9223372036854775808",
+                "AQ==",
+                "9223372036854775807, the largest",
+            ),
+            ("-1", "AQ==", "is not an unsigned integer"),
+            ("1", "not base64!", "the value is not base64"),
+        ] {
+            let bad = index("bad", n, blob);
+            assert!(
+                bad.starts_with("HTTP/1.1 400") && bad.contains(why),
+                "{bad}"
+            );
+        }
+        let search = |filter: serde_json::Value| {
+            let body = serde_json::json!({
+                "namespace": ns,
+                "query_text": "alpha",
+                "consistency": "strong",
+                "no_cache": true,
+                "filter": filter,
+            });
+            let body = response_body_json(&handle_search_post(body.to_string().as_bytes(), &state));
+            let mut ids: Vec<String> = body["results"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{body}"))
+                .iter()
+                .map(|hit| hit["doc_id"].as_str().unwrap().to_string())
+                .collect();
+            ids.sort();
+            (ids, body)
+        };
+        let (ids, _) = search(serde_json::json!({ "term": { "n": "7" } }));
+        assert_eq!(ids, ["seg-7", "tail-7"]);
+        let (ids, _) =
+            search(serde_json::json!({ "terms": { "n": ["0", "9223372036854775807"] } }));
+        assert_eq!(ids, ["seg-max", "tail-0"]);
+        let (ids, _) = search(serde_json::json!({
+            "range": { "n": { "gt": "0", "lt": "9223372036854775807" } }
+        }));
+        assert_eq!(ids, ["seg-7", "tail-7"]);
+        // Bytes have no filter column, in a segment or the tail ...
+        let (ids, _) = search(serde_json::json!({ "exists": { "field": "blob" } }));
+        assert!(ids.is_empty(), "{ids:?}");
+        let (ids, _) = search(serde_json::json!({ "term": { "blob": "AQ==" } }));
+        assert!(ids.is_empty(), "{ids:?}");
+        // ... but come back, canonical, with their documents.
+        let (ids, body) = search(serde_json::json!({ "match_all": {} }));
+        assert_eq!(ids, ["seg-7", "seg-max", "tail-0", "tail-7"]);
+        for hit in body["results"].as_array().unwrap() {
+            let field = |name: &str| {
+                hit["fields"]
+                    .as_array()
+                    .and_then(|fields| fields.iter().find(|f| f["name"] == name))
+                    .cloned()
+                    .unwrap_or_else(|| panic!("no {name}: {hit}"))
+            };
+            let (n, blob) = match hit["doc_id"].as_str().unwrap() {
+                "seg-max" => ("9223372036854775807", "AAEC/w=="),
+                "seg-7" => ("7", "AA=="),
+                "tail-0" => ("0", "AQ=="),
+                _ => ("7", "AQ=="),
+            };
+            assert_eq!(field("n")["field_type"], "Integer", "{hit}");
+            assert_eq!(field("n")["value"], n, "{hit}");
+            assert_eq!(field("blob")["field_type"], "Bytes", "{hit}");
+            assert_eq!(field("blob")["value"], blob, "{hit}");
+        }
+    }
+
+    /// #825: wherever a document id is accepted, a non-negative integer
+    /// names the same document as its decimal string.
+    #[test]
+    fn numeric_ids_are_accepted_wherever_ids_are() {
+        use serde_json::json;
+        let state = test_state();
+        let ns = "tenant/numeric-ids";
+        for id in [json!(1), json!("2"), json!(u64::MAX)] {
+            let body = json!({
+                "namespace": ns,
+                "documents": [{ "id": id, "fields": [
+                    { "name": "text", "field_type": "Text", "value": "alpha" },
+                ]}],
+            });
+            let ok = handle_index(body.to_string().as_bytes(), &state);
+            assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+        }
+        flush_and_publish_namespace(&state, &NamespaceId(ns.into())).unwrap();
+        let exists = |ids: serde_json::Value| {
+            let body = json!({ "namespace": ns, "ids": ids });
+            handle_exists(body.to_string().as_bytes(), &state)
+        };
+        let found = response_body_json(&exists(json!(["1", 2, u64::MAX, 3])));
+        assert_eq!(
+            found["existing"],
+            json!(["1", "2", u64::MAX.to_string()]),
+            "{found}"
+        );
+        assert_eq!(found["missing"], json!(["3"]), "{found}");
+        let refused = exists(json!([-1]));
+        assert!(refused.starts_with("HTTP/1.1 400"), "{refused}");
+
+        let body = json!({
+            "namespace": ns,
+            "query_text": "alpha",
+            "no_cache": true,
+            "filter": { "ids": { "values": [1, "2"] } },
+        });
+        let hits = response_body_json(&handle_search_post(body.to_string().as_bytes(), &state));
+        let mut ids: Vec<&str> = hits["results"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{hits}"))
+            .iter()
+            .map(|hit| hit["doc_id"].as_str().unwrap())
+            .collect();
+        ids.sort();
+        assert_eq!(ids, ["1", "2"]);
+
+        let delete = |body: serde_json::Value| handle_delete(body.to_string().as_bytes(), &state);
+        let bad = delete(json!({ "namespace": ns, "ids": [1.5] }));
+        assert!(
+            bad.starts_with("HTTP/1.1 400") && bad.contains("non-negative integer"),
+            "{bad}"
+        );
+        let ok = delete(json!({ "namespace": ns, "ids": [1, u64::MAX] }));
+        assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+        flush_and_publish_namespace(&state, &NamespaceId(ns.into())).unwrap();
+        let found = response_body_json(&exists(json!([1, 2, u64::MAX])));
+        assert_eq!(found["existing"], json!(["2"]), "{found}");
     }
 
     #[test]
