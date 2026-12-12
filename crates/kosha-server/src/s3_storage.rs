@@ -2353,6 +2353,22 @@ impl S3Storage {
         })
     }
 
+    /// Delete a batch of objects from remote storage using native bulk delete
+    /// (S3 `DeleteObjects`, 1,000 keys per call), surfacing failures.
+    pub fn delete_batch_remote(&self, paths: &[String]) -> Result<(), KoshaError> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let store = self.store();
+        let keys: Vec<String> = paths.iter().map(|p| self.s3_key(p)).collect();
+        self.rt.block_on(async move {
+            store
+                .delete_batch(&keys)
+                .await
+                .map_err(crate::object_store::ObjectStoreError::into_kosha_error)
+        })
+    }
+
     /// Delete current objects under a logical directory, recursively.
     /// Refuses an empty path (the whole bucket prefix).
     pub fn delete_prefix(&self, path: &str) -> Result<usize, KoshaError> {
@@ -4327,6 +4343,9 @@ impl StorageBackend for S3GcStore<'_> {
     }
     fn delete(&self, path: &str) -> Result<(), KoshaError> {
         self.0.delete_remote(path)
+    }
+    fn delete_batch(&self, paths: &[String]) -> Result<(), KoshaError> {
+        self.0.delete_batch_remote(paths)
     }
     fn list(&self, path: &str) -> Result<Vec<String>, KoshaError> {
         Ok(self
