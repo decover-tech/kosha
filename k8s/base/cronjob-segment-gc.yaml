@@ -85,8 +85,8 @@ spec:
                   case "${DRY_RUN}" in true|false) ;; *) echo "DRY_RUN must be true or false"; exit 2;; esac
                   URL="${KOSHA_GC_INGEST_SCHEME}://kosha-ingest-service.${POD_NAMESPACE}.svc.cluster.local:8080/v1/admin/gc"
                   # No namespace: every namespace the control plane knows.
-                  # The handler deletes object by object; --max-time is
-                  # generous for a first run over a large backlog.
+                  # The handler deletes in batches of up to 1,000 objects per
+                  # S3 call; --max-time stays generous for a large initial backlog.
                   curl -sS --fail-with-body --max-time 6600 \
                     -H "Authorization: Bearer ${KOSHA_ADMIN_API_KEY}" \
                     -H "Content-Type: application/json" \

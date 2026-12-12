@@ -9,6 +9,25 @@ metadata:
 spec:
   template:
     spec:
+      # Spread indexers away from kosha-query pods (and across nodes) so
+      # 16 GiB compaction spikes don't co-locate with 32 GiB query pods.
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: kosha
+                    role: query
+                topologyKey: kubernetes.io/hostname
+            - weight: 50
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: kosha
+                    role: indexer
+                topologyKey: kubernetes.io/hostname
       securityContext:
         fsGroup: 10001
         fsGroupChangePolicy: OnRootMismatch

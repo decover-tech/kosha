@@ -556,6 +556,16 @@ fn plan_namespace_full(
     (candidates, skipped, stale, restamp)
 }
 
+/// Target object count per GC delete wave. Matches S3's `DeleteObjects`
+/// maximum of 1,000 keys per request so a large backlog of retired segments
+/// deletes in ~1/1000th the API calls while still flushing `_COMMIT` markers
+/// before any segment data files in each wave.
+const DELETE_WAVE_OBJECTS: usize = 1000;
+
+fn is_commit_path(path: &str) -> bool {
+    path.rsplit('/').next() == Some(COMMIT_FILE)
+}
+
 /// Run GC over one namespace.
 ///
 /// `load_manifest` reads the namespace's *current* committed manifest; it is
@@ -602,33 +612,68 @@ pub fn collect_namespace(
     }
 
     let mut gone: HashSet<(SegmentId, Option<String>)> = stale.iter().map(|o| o.key()).collect();
-    for candidate in &report.candidates {
-        let mut deleted_all = true;
-        for path in &candidate.objects {
-            match storage.delete(path) {
-                Ok(()) => report.objects_deleted += 1,
-                Err(e) => {
-                    deleted_all = false;
-                    report.aborted = Some(format!("delete {path} failed: {e}"));
-                    break;
+    let mut idx = 0;
+    while idx < report.candidates.len() {
+        let wave_start = idx;
+        let mut wave_objects = 0usize;
+        while idx < report.candidates.len() {
+            let n = report.candidates[idx].objects.len();
+            if idx > wave_start && wave_objects + n > DELETE_WAVE_OBJECTS {
+                break;
+            }
+            wave_objects += n;
+            idx += 1;
+        }
+        let wave = &report.candidates[wave_start..idx];
+
+        // Delete `_COMMIT` markers first so a crash or mid-wave error can
+        // never leave a half-deleted segment looking durable.
+        let mut commits: Vec<String> = Vec::new();
+        let mut rest: Vec<String> = Vec::new();
+        for candidate in wave {
+            for path in &candidate.objects {
+                if is_commit_path(path) {
+                    commits.push(path.clone());
+                } else {
+                    rest.push(path.clone());
                 }
             }
         }
-        if !deleted_all {
-            break;
+        if !commits.is_empty() {
+            if let Err(e) = storage.delete_batch(&commits) {
+                report.aborted = Some(format!(
+                    "batch delete of {} _COMMIT marker(s) failed: {e}",
+                    commits.len()
+                ));
+                break;
+            }
+            report.objects_deleted += commits.len();
         }
-        report.bytes_reclaimed += candidate.bytes;
-        let segment = SegmentId(candidate.segment_id.clone());
-        match candidate.kind {
-            CandidateKind::Segment => {
-                report.segments_deleted += 1;
-                gone.insert((segment, None));
+        if !rest.is_empty() {
+            if let Err(e) = storage.delete_batch(&rest) {
+                report.aborted = Some(format!(
+                    "batch delete of {} object(s) failed: {e}",
+                    rest.len()
+                ));
+                break;
             }
-            CandidateKind::DeletionVector => {
-                report.deletion_vectors_deleted += 1;
-                gone.insert((segment, candidate.deletion_generation.clone()));
+            report.objects_deleted += rest.len();
+        }
+
+        for candidate in wave {
+            report.bytes_reclaimed += candidate.bytes;
+            let segment = SegmentId(candidate.segment_id.clone());
+            match candidate.kind {
+                CandidateKind::Segment => {
+                    report.segments_deleted += 1;
+                    gone.insert((segment, None));
+                }
+                CandidateKind::DeletionVector => {
+                    report.deletion_vectors_deleted += 1;
+                    gone.insert((segment, candidate.deletion_generation.clone()));
+                }
+                CandidateKind::DeletionSnapshot => {}
             }
-            CandidateKind::DeletionSnapshot => {}
         }
     }
 
@@ -1038,5 +1083,186 @@ mod tests {
         let final_cur = current.lock().unwrap().clone();
         root_manifest.version = final_cur.version;
         assert!(final_cur.retired.is_empty());
+    }
+
+    #[test]
+    fn batch_gc_deletes_commits_before_data_in_waves_and_handles_failure() {
+        #[derive(Debug, Default)]
+        struct BatchMemStore {
+            files: std::sync::Mutex<HashMap<String, (Vec<u8>, u64)>>,
+            batches: std::sync::Mutex<Vec<Vec<String>>>,
+            fail_on_batch: std::sync::atomic::AtomicUsize,
+            batch_calls: std::sync::atomic::AtomicUsize,
+        }
+        impl StorageBackend for BatchMemStore {
+            fn write(&self, key: &str, data: &[u8]) -> Result<(), KoshaError> {
+                self.files
+                    .lock()
+                    .unwrap()
+                    .insert(key.to_string(), (data.to_vec(), 1_000));
+                Ok(())
+            }
+            fn read(&self, key: &str) -> Result<Vec<u8>, KoshaError> {
+                self.files
+                    .lock()
+                    .unwrap()
+                    .get(key)
+                    .map(|(d, _)| d.clone())
+                    .ok_or_else(|| KoshaError::NotFound(key.into()))
+            }
+            fn exists(&self, key: &str) -> bool {
+                self.files.lock().unwrap().contains_key(key)
+            }
+            fn create_dir_all(&self, _path: &str) -> Result<(), KoshaError> {
+                Ok(())
+            }
+            fn delete(&self, _key: &str) -> Result<(), KoshaError> {
+                panic!("GC should use delete_batch rather than single-object delete");
+            }
+            fn delete_batch(&self, paths: &[String]) -> Result<(), KoshaError> {
+                let n = self
+                    .batch_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 1;
+                let fail_at = self.fail_on_batch.load(std::sync::atomic::Ordering::SeqCst);
+                if fail_at != 0 && n == fail_at {
+                    return Err(KoshaError::Io(std::io::Error::other("injected S3 error")));
+                }
+                self.batches.lock().unwrap().push(paths.to_vec());
+                let mut files = self.files.lock().unwrap();
+                for p in paths {
+                    files.remove(p);
+                }
+                Ok(())
+            }
+            fn list(&self, prefix: &str) -> Result<Vec<String>, KoshaError> {
+                Ok(self
+                    .files
+                    .lock()
+                    .unwrap()
+                    .keys()
+                    .filter(|k| k.starts_with(prefix))
+                    .cloned()
+                    .collect())
+            }
+            fn list_objects(&self, prefix: &str) -> Result<Vec<ObjectMeta>, KoshaError> {
+                Ok(self
+                    .files
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(k, _)| k.starts_with(prefix))
+                    .map(|(k, (d, ts))| ObjectMeta {
+                        path: k.clone(),
+                        size: d.len() as u64,
+                        last_modified_ms: *ts,
+                    })
+                    .collect())
+            }
+        }
+
+        // Create 4 retired segments (each 3 files: _COMMIT + 2 data files = 12 objects).
+        // All 4 fit inside one 1,000-object wave → exactly 2 batch calls:
+        //   batch 1: all 4 _COMMIT markers
+        //   batch 2: all 8 data files
+        let ns = NamespaceId("acme/ns".into());
+        let store = BatchMemStore::default();
+        let mut retired = Vec::new();
+        for i in 1..=4 {
+            let seg = SegmentId(format!("acme_ns-w-{i:06}"));
+            for f in ["_COMMIT", "footer.json", "postings-00.bin"] {
+                store
+                    .write(&format!("acme/ns/{}/{f}", seg.0), b"payload")
+                    .unwrap();
+            }
+            retired.push(RetiredObject {
+                segment_id: seg,
+                deletion_generation: None,
+                retired_at_ms: 1_000,
+                retired_in_version: 2,
+                held_by_branch: false,
+            });
+        }
+        let current = std::sync::Mutex::new(Manifest {
+            version: 3,
+            retired,
+            ..Default::default()
+        });
+        let cfg = GcConfig {
+            dry_run: false,
+            grace_ms: 1_000,
+            orphan_grace_ms: 1_000,
+            now_ms: 10_000,
+            referenced_elsewhere: None,
+        };
+        let rep = collect_namespace(
+            &store,
+            &ns,
+            &[],
+            &mut || Ok(Some(current.lock().unwrap().clone())),
+            &mut |_, m| {
+                *current.lock().unwrap() = m;
+                Ok(())
+            },
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(rep.aborted, None);
+        assert_eq!(rep.segments_deleted, 4);
+        assert_eq!(rep.objects_deleted, 12);
+        assert_eq!(rep.records_pruned, 4);
+        assert!(current.lock().unwrap().retired.is_empty());
+
+        let batches = store.batches.lock().unwrap().clone();
+        assert_eq!(batches.len(), 2, "expected 1 _COMMIT batch + 1 data batch");
+        assert_eq!(batches[0].len(), 4);
+        assert!(batches[0].iter().all(|p| p.ends_with("/_COMMIT")));
+        assert_eq!(batches[1].len(), 8);
+        assert!(batches[1].iter().all(|p| !p.ends_with("/_COMMIT")));
+
+        // Verify failure mid-wave (data batch fails after _COMMIT batch succeeds)
+        // aborts without marking segments deleted or pruning retirement records.
+        let store2 = BatchMemStore::default();
+        store2
+            .fail_on_batch
+            .store(2, std::sync::atomic::Ordering::SeqCst);
+        let seg = SegmentId("acme_ns-w-000099".into());
+        for f in ["_COMMIT", "footer.json"] {
+            store2
+                .write(&format!("acme/ns/{}/{f}", seg.0), b"x")
+                .unwrap();
+        }
+        let m2 = std::sync::Mutex::new(Manifest {
+            version: 10,
+            retired: vec![RetiredObject {
+                segment_id: seg.clone(),
+                deletion_generation: None,
+                retired_at_ms: 1_000,
+                retired_in_version: 9,
+                held_by_branch: false,
+            }],
+            ..Default::default()
+        });
+        let rep2 = collect_namespace(
+            &store2,
+            &ns,
+            &[],
+            &mut || Ok(Some(m2.lock().unwrap().clone())),
+            &mut |_, m| {
+                *m2.lock().unwrap() = m;
+                Ok(())
+            },
+            &cfg,
+        )
+        .unwrap();
+        assert!(rep2
+            .aborted
+            .as_deref()
+            .unwrap()
+            .contains("injected S3 error"));
+        assert_eq!(rep2.segments_deleted, 0);
+        assert_eq!(rep2.objects_deleted, 1); // _COMMIT deleted, data batch failed
+        assert_eq!(rep2.records_pruned, 0);
+        assert_eq!(m2.lock().unwrap().retired.len(), 1);
     }
 }
