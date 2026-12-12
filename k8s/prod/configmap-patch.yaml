@@ -31,6 +31,9 @@ metadata:
   name: kosha-config
   namespace: kosha
 data:
+  # Match KOSHA_DATA_DIR explicitly so pods do not emit the startup warning
+  # ("KOSHA_CACHE_DIR=/var/cache/kosha differs from KOSHA_DATA_DIR").
+  KOSHA_CACHE_DIR: /var/cache/kosha/data
   KOSHA_LEGACY_ROUTES: "off"
   KOSHA_KNN_PROBE_RADIUS_ALPHA: "0"
   KOSHA_DELETION_RESUME_INTERVAL_MS: "60000"

@@ -3973,6 +3973,16 @@ pub trait StorageBackend: std::fmt::Debug + Send + Sync {
     fn write(&self, path: &str, data: &[u8]) -> Result<(), KoshaError>;
     fn exists(&self, path: &str) -> bool;
     fn delete(&self, path: &str) -> Result<(), KoshaError>;
+    /// Delete a batch of objects. Backends that support native bulk delete
+    /// (such as S3 `DeleteObjects`, up to 1,000 keys per call) override this
+    /// for high-throughput segment GC; the default falls back to sequential
+    /// [`StorageBackend::delete`] calls.
+    fn delete_batch(&self, paths: &[String]) -> Result<(), KoshaError> {
+        for path in paths {
+            self.delete(path)?;
+        }
+        Ok(())
+    }
     fn list(&self, path: &str) -> Result<Vec<String>, KoshaError>;
     fn create_dir_all(&self, path: &str) -> Result<(), KoshaError>;
 
