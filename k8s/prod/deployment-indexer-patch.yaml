@@ -9,6 +9,15 @@ metadata:
 spec:
   template:
     spec:
+      # Dedicated 64 GiB r6i.2xlarge pool (decover-tech/infra#179). Only deploy
+      # once the kosha-query EKS node group is active and Ready.
+      nodeSelector:
+        workload: kosha-query
+      tolerations:
+        - key: workload
+          operator: Equal
+          value: kosha-query
+          effect: NoSchedule
       # Spread indexers away from kosha-query pods (and across nodes) so
       # 16 GiB compaction spikes don't co-locate with 32 GiB query pods.
       affinity:

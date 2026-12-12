@@ -37,6 +37,15 @@ spec:
   template:
     spec:
       terminationGracePeriodSeconds: 75
+      # Dedicated 64 GiB r6i.2xlarge pool (decover-tech/infra#179). Only deploy
+      # once the kosha-query EKS node group is active and Ready.
+      nodeSelector:
+        workload: kosha-query
+      tolerations:
+        - key: workload
+          operator: Equal
+          value: kosha-query
+          effect: NoSchedule
       # The image runs as uid 10001; a fresh EBS volume's root is root-owned.
       securityContext:
         fsGroup: 10001
