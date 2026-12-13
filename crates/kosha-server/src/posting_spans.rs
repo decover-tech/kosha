@@ -45,6 +45,7 @@ use kosha_core::KoshaError;
 use kosha_segment::span_cache::{self, SpanHolds, SpanIndex};
 use rayon::prelude::*;
 
+use crate::cold_read_plan::RangeReadPlan;
 use crate::doc_spans::{RangeFetcher, ReadMode, SpanConfig};
 use crate::span_writes::SpanWriteQueue;
 
@@ -134,8 +135,6 @@ pub type TermSpanResolver<'a> =
 struct Pending {
     seg: usize,
     file: String,
-    start: u64,
-    len: u64,
 }
 
 impl PostingSpanHydrator {
@@ -259,7 +258,10 @@ impl PostingSpanHydrator {
             let mut by_file: HashMap<&str, Vec<(u64, u64)>> = HashMap::new();
             let mut indexes: HashMap<String, SpanIndex> = HashMap::new();
             for span in &spans {
-                let end = span.start + span.len;
+                let Some(end) = span.start.checked_add(span.len).filter(|_| span.len > 0) else {
+                    plan.missing = Some(format!("{rel}/inverted.idx"));
+                    return plan;
+                };
                 let whole_local = std::fs::metadata(seg.join(&span.file))
                     .is_ok_and(|m| m.is_file() && m.len() >= end && m.len() > 0);
                 let index = indexes
@@ -279,13 +281,11 @@ impl PostingSpanHydrator {
             let mut files: Vec<_> = by_file.into_iter().collect();
             files.sort_by(|a, b| a.0.cmp(b.0));
             for (file, ranges) in files {
-                for (s, e) in span_cache::coalesce_capped(ranges, coalesce_gap, MAX_RANGE_BYTES) {
+                for (s, e) in ranges {
                     plan.reqs.push((format!("{rel}/{file}"), s, e - s));
                     plan.pending.push(Pending {
                         seg: i,
                         file: file.to_string(),
-                        start: s,
-                        len: e - s,
                     });
                 }
             }
@@ -317,7 +317,7 @@ impl PostingSpanHydrator {
         }
 
         out.rounds = 1;
-        let results = fetcher.fetch(&reqs);
+        let results = RangeReadPlan::new(&reqs, coalesce_gap, MAX_RANGE_BYTES).execute(fetcher);
         // Per (segment, shard): GETs and bytes, whether any range failed, and
         // the byte ranges whose writes were cached (queued, inline, or already
         // on disk — not dropped to a request-only hold). Tracking cached ranges
@@ -325,52 +325,57 @@ impl PostingSpanHydrator {
         // `SpanIndex::load` after the fetch.
         let mut shard_gets: HashMap<(usize, String), (u64, u64)> = HashMap::new();
         let mut failed: HashSet<(usize, String)> = HashSet::new();
+        let mut shed_files = HashSet::new();
         let mut cached_ranges: HashMap<(usize, String), Vec<(u64, u64)>> = HashMap::new();
-        for (p, result) in pending.into_iter().zip(results) {
-            out.gets += 1;
-            let key = (p.seg, p.file.clone());
-            let heat = shard_gets.entry(key.clone()).or_default();
-            heat.0 += 1;
-            match result {
-                Ok(bytes) if bytes.len() as u64 == p.len => {
-                    out.bytes += p.len;
-                    heat.1 += p.len;
+        for fetched in results {
+            let read = fetched.read;
+            let p = &pending[read.consumers[0]];
+            let keys: HashSet<_> = read
+                .consumers
+                .iter()
+                .map(|&i| (pending[i].seg, pending[i].file.clone()))
+                .collect();
+            let attempted = u64::from(fetched.attempted);
+            out.gets += attempted;
+            let heat = shard_gets.entry((p.seg, p.file.clone())).or_default();
+            heat.0 += attempted;
+            match fetched.result {
+                Ok(bytes) if bytes.len() as u64 == read.len => {
+                    out.bytes += read.len;
+                    heat.1 += read.len;
                     let failures_before = writes.failures();
                     let hold = writes.persist(
                         &segments[p.seg],
                         rels[p.seg].as_deref().unwrap_or_default(),
                         &p.file,
-                        p.start,
+                        read.start,
                         bytes,
                     );
                     if let Some(hold) = hold {
                         out.held.extend([hold]);
                     } else if writes.failures() == failures_before {
-                        cached_ranges
-                            .entry(key)
-                            .or_default()
-                            .push((p.start, p.start + p.len));
+                        for key in keys {
+                            cached_ranges
+                                .entry(key)
+                                .or_default()
+                                .push((read.start, read.start + read.len));
+                        }
                     }
                 }
                 Ok(bytes) => {
-                    eprintln!(
-                        "WARN: ranged read of {}/{} at {} returned {} bytes, expected {}; \
-                         fetching the whole shard",
-                        segments[p.seg].display(),
-                        p.file,
-                        p.start,
-                        bytes.len(),
-                        p.len
-                    );
                     out.bytes += bytes.len() as u64;
-                    out.fallback_error
-                        .get_or_insert_with(|| format!("returned {} bytes", bytes.len()));
-                    failed.insert(key);
+                    out.fallback_error.get_or_insert_with(|| {
+                        format!("returned {} bytes, expected {}", bytes.len(), read.len)
+                    });
+                    failed.extend(keys);
                 }
-                Err(KoshaError::Overloaded(_)) => out.shed = true,
+                Err(KoshaError::Overloaded(_)) => {
+                    out.shed = true;
+                    shed_files.insert(segments[p.seg].join(&p.file));
+                }
                 Err(e) => {
                     out.fallback_error.get_or_insert_with(|| e.to_string());
-                    failed.insert(key);
+                    failed.extend(keys);
                 }
             }
         }
@@ -399,8 +404,12 @@ impl PostingSpanHydrator {
         }
         let mut failed: Vec<_> = failed.into_iter().collect();
         failed.sort();
+        let mut fallback_files = HashSet::new();
         for (i, file) in failed {
-            out.whole_fallback.push((segments[i].clone(), file));
+            let path = segments[i].join(&file);
+            if !shed_files.contains(&path) && fallback_files.insert(path) {
+                out.whole_fallback.push((segments[i].clone(), file));
+            }
         }
 
         // Promotion bookkeeping, per shard.
@@ -410,6 +419,9 @@ impl PostingSpanHydrator {
         shards.sort_by(|a, b| a.0.cmp(&b.0));
         for ((i, file), (gets, bytes)) in shards {
             let shard = segments[i].join(&file);
+            if shed_files.contains(&shard) {
+                continue;
+            }
             let h = heat.entry(shard.clone()).or_default();
             h.gets += gets;
             h.bytes += bytes;
@@ -486,19 +498,16 @@ pub fn fetch_file_spans(
     // for every vector posting of a column, or every candidate vector of a
     // one-matter segment (~2 GB on staging), and as one coalesced range
     // that was a single GET held in memory whole.
-    let merged = span_cache::coalesce_capped(need, coalesce_gap, MAX_RANGE_BYTES);
-    if merged.is_empty() {
-        return out;
-    }
-    let reqs: Vec<(String, u64, u64)> = merged
+    let reqs: Vec<(String, u64, u64)> = need
         .iter()
-        .map(|&(s, e)| (format!("{rel}/{file}"), s, e - s))
+        .map(|&(s, e)| (format!("{rel}/{file}"), s, e.saturating_sub(s)))
         .collect();
-    let results = fetcher.fetch(&reqs);
-    for ((s, e), result) in merged.into_iter().zip(results) {
-        out.gets += 1;
-        match result {
-            Ok(bytes) if bytes.len() as u64 == e - s => {
+    for fetched in RangeReadPlan::new(&reqs, coalesce_gap, MAX_RANGE_BYTES).execute(fetcher) {
+        let s = fetched.read.start;
+        let len = fetched.read.len;
+        out.gets += u64::from(fetched.attempted);
+        match fetched.result {
+            Ok(bytes) if bytes.len() as u64 == len => {
                 out.bytes += bytes.len() as u64;
                 out.held
                     .extend(writes.persist(segment_dir, rel, file, s, bytes));
@@ -506,7 +515,7 @@ pub fn fetch_file_spans(
             Ok(bytes) => {
                 out.bytes += bytes.len() as u64;
                 out.error.get_or_insert_with(|| {
-                    format!("returned {} bytes, expected {}", bytes.len(), e - s)
+                    format!("returned {} bytes, expected {}", bytes.len(), len)
                 });
                 out.failed = true;
             }
@@ -1341,6 +1350,59 @@ mod tests {
         assert!(o.whole_fallback.is_empty(), "{:?}", o.whole_fallback);
         assert_eq!(o.rounds, 1);
         assert_eq!(o.confirmed.len(), terms.len() * f.segs.len());
+    }
+
+    #[test]
+    fn duplicate_segment_consumers_share_posting_reads_and_confirmations() {
+        let f = fixture("duplicate-posting-consumers", 1, 1000, false);
+        let store = Store::new(f.remote.clone());
+        let cache = Cache::new(f.data.clone());
+        let postings = PostingSpanHydrator::new(f.data.clone(), default_config());
+        f.scaffold(&store, false);
+        let terms = vec!["w0".to_string()];
+        let segments = vec![f.segs[0].clone(), f.segs[0].clone()];
+        let before = store.snapshot();
+        let writes = writes();
+        let out = postings.hydrate(&segments, &terms, &store, &writes);
+        assert_eq!(out.gets, 1);
+        assert_eq!(store.snapshot().1 - before.1, 1);
+        assert_eq!(out.confirmed.len(), 2, "each logical consumer is confirmed");
+        assert!(out.whole_fallback.is_empty());
+        assert!(!out.shed);
+        writes.drain(&cache);
+        let warm = postings.hydrate(&segments, &terms, &store, &writes);
+        assert_eq!(warm.gets, 0);
+        assert_eq!(warm.confirmed.len(), 2);
+    }
+
+    #[test]
+    fn shared_shed_postings_never_promote_or_fall_back() {
+        struct Shed;
+        impl RangeFetcher for Shed {
+            fn fetch(&self, ranges: &[(String, u64, u64)]) -> Vec<Result<Vec<u8>, KoshaError>> {
+                ranges
+                    .iter()
+                    .map(|_| Err(KoshaError::Overloaded("test".into())))
+                    .collect()
+            }
+        }
+        let f = fixture("shed-shared-postings", 1, 1000, false);
+        let store = Store::new(f.remote.clone());
+        f.scaffold(&store, false);
+        let postings = PostingSpanHydrator::new(
+            f.data.clone(),
+            SpanConfig {
+                promote_after_gets: 1,
+                ..default_config()
+            },
+        );
+        let segments = vec![f.segs[0].clone(), f.segs[0].clone()];
+        let out = postings.hydrate(&segments, &["w0".to_string()], &Shed, &writes());
+        assert_eq!(out.gets, 1);
+        assert!(out.shed);
+        assert!(out.promote.is_empty());
+        assert!(out.whole_fallback.is_empty());
+        assert!(out.confirmed.is_empty());
     }
 
     /// Scale report, not a CI test: `KOSHA_BENCH_SEGS` segments of
