@@ -14,8 +14,8 @@ docker volume prune --all --force >/dev/null
 docker network prune --force >/dev/null
 
 # Old cargo-chef layers retain large Rust archives. Keep recent reusable layers
-# while reclaiming unused cache and dangling images before the next build.
-docker builder prune --force --keep-storage 10GB
-docker image prune --force
+# while reclaiming unused cache and images before the next build.
+docker builder prune --all --force --keep-storage 10GB
+docker image prune --all --force
 df -h .
 docker system df
