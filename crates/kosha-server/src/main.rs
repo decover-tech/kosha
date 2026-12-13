@@ -17877,7 +17877,7 @@ fn result_cache_budget() -> usize {
 // ─── GET /search (query params, simple queries) ─────────────────────────────
 
 fn handle_search_get(request_line: &str, state: &AppState) -> String {
-    observe_search(state, |obs| search_get(request_line, state, obs))
+    query_pool::run_search(|| observe_search(state, |obs| search_get(request_line, state, obs)))
 }
 
 fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> String {

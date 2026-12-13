@@ -127,3 +127,56 @@ The backend repo's Tilt setup builds and deploys `kosha` into the local k8s
 cluster as `kosha-service` (`:8080` HTTP, `:50051` gRPC). See
 [docs/local-development.md](local-development.md) — including how the
 OpenSearch → Kosha swap will work once the read/write path lands.
+
+### Search CPU scheduling experiments
+
+`KOSHA_SEARCH_THREADS_PER_QUERY=2` enables shared two-worker search lanes.
+The total search-lane worker count is bounded by the process's available CPU
+parallelism, rather than growing with HTTP handler count. Other server pools
+(indexing, global Rayon, and I/O) are separate; this is not a process-wide CPU
+quota. `0` retains the global-pool baseline. Requests share lanes and existing
+HTTP admission limits still apply; the scheduler does not promise tenant fairness.
+
+`KOSHA_SEARCH_SEGMENT_BATCH_SIZE=4` groups segment work into larger Rayon tasks.
+The default is `1`; this is task batching, not SIMD or a new scoring algorithm.
+The ordered global-WAND scoring queue retains its existing scheduling so its
+highest-bound-first pruning is preserved.
+
+Compare `(threads, batch)` settings `(0, 1)`, `(1, 1)`, `(2, 1)`, `(2, 4)`,
+and `(4, 4)` on the same server and corpus. Restart between settings (both
+variables are read once), disable result caching, warm the working set, and
+include concurrent clients and mixed small/large namespaces. Record server
+CPU seconds divided by completed queries, throughput, p50/p99, error rates,
+and worker count. Check returned IDs and scores against the baseline.
+Do not select defaults from single-client latency alone.
+
+For a local segment-batching microbenchmark, build once:
+
+```sh
+cargo bench -p kosha-query --bench search_latency --no-run
+```
+
+Run the executable Cargo prints (replace `<bench-executable>` below):
+
+```sh
+RAYON_NUM_THREADS=2 KOSHA_SEARCH_SEGMENT_BATCH_SIZE=1 <bench-executable> --bench broad_query_multiseg --warm-up-time 1 --measurement-time 2 --save-baseline batch1
+RAYON_NUM_THREADS=2 KOSHA_SEARCH_SEGMENT_BATCH_SIZE=4 <bench-executable> --bench broad_query_multiseg --warm-up-time 1 --measurement-time 2 --baseline batch1
+```
+
+Run sequentially without concurrent builds or tests. This measures warm query
+latency, not HTTP scheduler throughput or CPU per query; the standalone query
+benchmark uses `RAYON_NUM_THREADS`, not the server's
+`KOSHA_SEARCH_THREADS_PER_QUERY` setting.
+
+Initial local check (2026-12-12, release build, two Rayon workers,
+53 segments × 1,000 documents, 30 samples, 1 s warmup / 2 s measurement):
+
+| Warm BM25 path | Batch 1 estimate | Batch 4 estimate |
+| --- | ---: | ---: |
+| Global WAND floor | 1.895 ms | 2.019 ms |
+| Per-segment WAND floor | 1.999 ms | 1.963 ms |
+
+Criterion reported a regression for the global-floor path and an improvement
+for the per-segment path. This short local comparison is mixed evidence;
+it does not establish production CPU/query or concurrent-throughput gains.
+Both production defaults remain unchanged pending those measurements.

@@ -32,6 +32,21 @@ use kosha_segment::{
     ShortlistHydrationLimit, VectorFieldStatus, SCORING_BLOCK_LEN,
 };
 
+/// Minimum contiguous segments per Rayon task. This changes scheduling only:
+/// readers, scoring, result ordering, and error propagation are unchanged.
+/// Keep one as the baseline until workload-specific CPU/latency measurements
+/// justify batching. Cap the grain size to limit oversized tasks.
+fn segment_batch_size() -> usize {
+    static SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(|| {
+        std::env::var("KOSHA_SEARCH_SEGMENT_BATCH_SIZE")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(1)
+            .clamp(1, 64)
+    })
+}
+
 /// One segment of a materialize page, as handed to a [`DocStoreHydrator`]:
 /// the documents of the page that live in this segment and are not yet
 /// readable from local disk ([`SegmentReader::doc_is_local`]).
@@ -9189,6 +9204,7 @@ impl Searcher {
         )> = manifest
             .segments
             .par_iter()
+            .with_min_len(segment_batch_size())
             .filter(|entry| pruned.is_empty() || !pruned.contains(&entry.segment_id))
             .filter_map(|entry| {
                 let seg_dir = manifest.segment_dir(&self.data_dir, namespace, &entry.segment_id);
@@ -9396,6 +9412,7 @@ impl Searcher {
         let per_segment: Vec<SegmentInfo<'_>> = manifest
             .segments
             .par_iter()
+            .with_min_len(segment_batch_size())
             .filter(|entry| pruned.is_empty() || !pruned.contains(&entry.segment_id))
             .filter_map(|entry| {
                 let seg_dir = manifest.segment_dir(&self.data_dir, namespace, &entry.segment_id);
@@ -10000,6 +10017,7 @@ impl Searcher {
                 let totals: Option<Vec<SegmentTotals>> = manifest
                     .segments
                     .par_iter()
+                    .with_min_len(segment_batch_size())
                     .map(|entry| {
                         let footer = manifest.footer_or_read(&entry.segment_id, || {
                             SegmentReader::read_footer(&seg_dir(entry)).ok()
@@ -10074,6 +10092,7 @@ impl Searcher {
             let per_segment: Option<Vec<Vec<u64>>> = manifest
                 .segments
                 .par_iter()
+                .with_min_len(segment_batch_size())
                 .map(|entry| {
                     let dir = seg_dir(entry);
                     let footer = manifest.footer_or_read(&entry.segment_id, || {
@@ -10267,6 +10286,7 @@ impl Searcher {
                 let shapes: Vec<Option<SegmentShape>> = manifest
                     .segments
                     .par_iter()
+                    .with_min_len(segment_batch_size())
                     .map(|entry| {
                         let footer = manifest.footer_or_read(&entry.segment_id, || {
                             SegmentReader::read_footer(&seg_dir(entry)).ok()
@@ -10340,6 +10360,7 @@ impl Searcher {
             let per_segment: Vec<(Vec<TermCeiling>, bool)> = manifest
                 .segments
                 .par_iter()
+                .with_min_len(segment_batch_size())
                 .map(|entry| {
                     let unknown = || (vec![TermCeiling::Unknown; missing.len()], true);
                     let dir = seg_dir(entry);
@@ -13673,6 +13694,7 @@ impl Searcher {
             manifest
                 .segments
                 .par_iter()
+                .with_min_len(segment_batch_size())
                 .map(eval_segment)
                 .collect::<Result<Vec<_>, _>>()?
         } else {
@@ -14996,6 +15018,7 @@ impl Searcher {
             None => manifest
                 .segments
                 .par_iter()
+                .with_min_len(segment_batch_size())
                 .map(|entry| score_one(entry, None))
                 .collect::<Result<Vec<Option<SegmentOutput>>, KoshaError>>()?,
         }

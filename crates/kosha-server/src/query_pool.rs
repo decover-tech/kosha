@@ -1,94 +1,207 @@
-//! Research knob (#698): cap how many threads one search may use.
+//! Bounded shared search pools (#698).
 //!
-//! By default a search's per-segment work (`par_iter` over the manifest in
-//! hydration and scoring) runs on rayon's global pool, so one query can
-//! keep every core busy for its few milliseconds. That is good for latency
-//! at low load. The 10M BM25 bench measured about 242 server CPU-ms per
-//! query for about 12 ms of wall time, though, and throughput at saturation
-//! is cores divided by CPU per query. `KOSHA_SEARCH_THREADS_PER_QUERY=N`
-//! runs each search inside a private N-thread pool (one per handler thread,
-//! built once), so the fan-out, work-stealing and idle-spin overhead of the
-//! shared pool can be measured against a narrower fan-out. Unset or `0`
-//! keeps today's behavior exactly.
+//! `KOSHA_SEARCH_THREADS_PER_QUERY=N` limits a search to one N-worker
+//! lane. All HTTP handlers share the lanes; their combined worker count
+//! never exceeds available parallelism. This avoids the old handler-local
+//! pools multiplying threads with connection count. Zero preserves the
+//! global Rayon pool for controlled baseline comparisons.
 //!
-//! A search hops onto the pool's threads, which do not carry the handler
-//! thread's request id or authenticated principal, so both are carried
-//! across explicitly.
+//! Lanes share capacity between requests, not tenant admission policy:
+//! existing HTTP admission limits still apply. Nested searches stay on the
+//! current lane. Request context is restored even on panic or nested work.
 
-use std::cell::RefCell;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
-fn threads_per_query() -> usize {
-    static N: OnceLock<usize> = OnceLock::new();
-    *N.get_or_init(|| {
-        std::env::var("KOSHA_SEARCH_THREADS_PER_QUERY")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(0)
-    })
+struct Lane {
+    pool: rayon::ThreadPool,
+    active: AtomicUsize,
 }
 
-thread_local! {
-    static POOL: RefCell<Option<rayon::ThreadPool>> = const { RefCell::new(None) };
+struct SearchPools {
+    lanes: Vec<Lane>,
+    next: AtomicUsize,
 }
 
-/// Run one search (`f`) with at most `KOSHA_SEARCH_THREADS_PER_QUERY`
-/// threads, or inline on the global pool when the knob is off.
-pub(crate) fn run_search<R: Send>(f: impl FnOnce() -> R + Send) -> R {
-    run_search_with(threads_per_query(), f)
-}
-
-fn run_search_with<R: Send>(n: usize, f: impl FnOnce() -> R + Send) -> R {
-    if n == 0 {
-        return f();
+impl SearchPools {
+    fn new(requested: usize, budget: usize) -> Result<Self, rayon::ThreadPoolBuildError> {
+        let budget = budget.max(1);
+        let width = requested.max(1).min(budget);
+        let lanes = (0..(budget / width).max(1))
+            .map(|lane| {
+                Ok(Lane {
+                    pool: rayon::ThreadPoolBuilder::new()
+                        .num_threads(width)
+                        .thread_name(move |worker| format!("kosha-query-{lane}-{worker}"))
+                        .build()?,
+                    active: AtomicUsize::new(0),
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
+            lanes,
+            next: AtomicUsize::new(0),
+        })
     }
-    let rid = crate::api_error::current_request_id();
-    let principal = crate::authz::current_principal();
-    let job = move || {
-        crate::api_error::begin_request(Some(&rid));
-        crate::authz::with_principal(principal, f)
-    };
-    POOL.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        if slot.is_none() {
-            match rayon::ThreadPoolBuilder::new()
-                .num_threads(n)
-                .thread_name(|i| format!("kosha-query-{i}"))
-                .build()
-            {
-                Ok(pool) => *slot = Some(pool),
-                Err(e) => eprintln!("WARN: KOSHA_SEARCH_THREADS_PER_QUERY pool not built ({e}); using the global pool"),
+
+    fn run<R: Send>(&self, f: impl FnOnce() -> R + Send) -> R {
+        // Reentrant calls must not bounce between lanes while their caller
+        // waits. Pool membership also covers nested Rayon worker tasks.
+        if self
+            .lanes
+            .iter()
+            .any(|lane| lane.pool.current_thread_index().is_some())
+        {
+            return f();
+        }
+        let start = self.next.fetch_add(1, Ordering::Relaxed) % self.lanes.len();
+        let lane = (0..self.lanes.len())
+            .map(|offset| &self.lanes[(start + offset) % self.lanes.len()])
+            .min_by_key(|lane| lane.active.load(Ordering::Relaxed))
+            .unwrap();
+        // A load-balancing hint, not a semaphore: no blocking lock is held
+        // during install and a panic always releases the accounting.
+        lane.active.fetch_add(1, Ordering::Relaxed);
+        struct Active<'a>(&'a AtomicUsize);
+        impl Drop for Active<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Relaxed);
             }
         }
-        match slot.as_ref() {
-            Some(pool) => pool.install(job),
-            None => job(),
+        let _active = Active(&lane.active);
+        let rid = crate::api_error::current_request_id();
+        let principal = crate::authz::current_principal();
+        lane.pool.install(move || {
+            struct RequestId(String);
+            impl Drop for RequestId {
+                fn drop(&mut self) {
+                    crate::api_error::begin_request(Some(&self.0));
+                }
+            }
+            let _previous = RequestId(crate::api_error::current_request_id());
+            crate::api_error::begin_request(Some(&rid));
+            crate::authz::with_principal(principal, f)
+        })
+    }
+}
+
+pub(crate) fn run_search<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    static POOLS: OnceLock<Option<SearchPools>> = OnceLock::new();
+    let pools = POOLS.get_or_init(|| {
+        let requested = std::env::var("KOSHA_SEARCH_THREADS_PER_QUERY")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        if requested == 0 {
+            return None;
         }
-    })
+        let budget = std::thread::available_parallelism().map_or(1, usize::from);
+        match SearchPools::new(requested, budget) {
+            Ok(pools) => Some(pools),
+            Err(error) => {
+                eprintln!(
+                    "WARN: bounded search pools unavailable: {error}; using global Rayon pool"
+                );
+                None
+            }
+        }
+    });
+    match pools {
+        Some(pools) => pools.run(f),
+        None => f(),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rayon::prelude::*;
 
     #[test]
-    fn off_runs_inline_on_the_caller_thread() {
-        let caller = std::thread::current().id();
-        assert_eq!(run_search_with(0, || std::thread::current().id()), caller);
+    fn bounds_workers_across_concurrent_callers() {
+        let pools = SearchPools::new(2, 5).unwrap();
+        assert_eq!(pools.lanes.len(), 2);
+        let workers = std::sync::Mutex::new(std::collections::HashSet::new());
+        std::thread::scope(|scope| {
+            for _ in 0..16 {
+                scope.spawn(|| {
+                    pools.run(|| {
+                        (0..128).into_par_iter().for_each(|_| {
+                            workers.lock().unwrap().insert(std::thread::current().id());
+                        });
+                    })
+                });
+            }
+        });
+        assert!(workers.lock().unwrap().len() <= 4);
+        assert!(pools
+            .lanes
+            .iter()
+            .all(|lane| lane.active.load(Ordering::Relaxed) == 0));
     }
 
     #[test]
-    fn on_caps_the_fan_out_and_keeps_the_request_id() {
-        let rid = crate::api_error::begin_request(Some("rid-698"));
-        let (threads, seen) = run_search_with(1, || {
-            (
-                rayon::current_num_threads(),
-                crate::api_error::current_request_id(),
-            )
+    fn shared_lane_keeps_concurrent_tenant_contexts_separate() {
+        let pools = SearchPools::new(1, 1).unwrap();
+        std::thread::scope(|scope| {
+            for tenant in ["alpha", "beta", "gamma", "delta"] {
+                let pools = &pools;
+                scope.spawn(move || {
+                    let principal = crate::auth::Principal {
+                        tenant: tenant.into(),
+                        scopes: kosha_control::Scopes::of(&[kosha_control::Scope::Read]),
+                        namespaces: None,
+                        expires_at: None,
+                        key_id: None,
+                        mandatory_filter: None,
+                        mandatory_filter_json: None,
+                        excluded_fields: None,
+                    };
+                    crate::api_error::begin_request(Some(tenant));
+                    crate::authz::with_principal(Some(principal), || {
+                        for _ in 0..32 {
+                            pools.run(|| {
+                                assert_eq!(
+                                    crate::authz::current_principal().unwrap().tenant,
+                                    tenant
+                                );
+                                assert_eq!(crate::api_error::current_request_id(), tenant);
+                            });
+                        }
+                    });
+                    assert!(crate::authz::current_principal().is_none());
+                });
+            }
         });
-        assert_eq!(threads, 1);
-        assert_eq!(seen, rid);
-        // A second search on the same handler thread reuses its pool.
-        assert_eq!(run_search_with(1, rayon::current_num_threads), 1);
+        pools.run(|| assert!(crate::authz::current_principal().is_none()));
+    }
+
+    #[test]
+    fn caps_width_and_handles_single_cpu() {
+        let pools = SearchPools::new(100, 1).unwrap();
+        assert_eq!(pools.lanes.len(), 1);
+        assert_eq!(pools.run(rayon::current_num_threads), 1);
+    }
+
+    #[test]
+    fn nested_search_keeps_context_and_panic_releases_lane() {
+        let pools = SearchPools::new(1, 2).unwrap();
+        let rid = crate::api_error::begin_request(Some("bounded-search-test"));
+        pools.run(|| {
+            let worker = std::thread::current().id();
+            pools.run(|| {
+                assert_eq!(std::thread::current().id(), worker);
+                assert_eq!(crate::api_error::current_request_id(), rid);
+            });
+        });
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pools.run(|| panic!("request failed"));
+        }));
+        assert!(panic.is_err());
+        assert!(pools
+            .lanes
+            .iter()
+            .all(|lane| lane.active.load(Ordering::Relaxed) == 0));
+        pools.run(|| assert_eq!(crate::api_error::current_request_id(), rid));
     }
 }
