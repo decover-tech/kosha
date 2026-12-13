@@ -162,6 +162,11 @@ pub struct GcRequest {
     /// Override `KOSHA_GC_ORPHAN_GRACE` for this run.
     #[serde(default)]
     pub orphan_grace_seconds: Option<u64>,
+    /// Omit per-object `candidates` paths from each namespace report while
+    /// preserving the top-level `candidates` count and all reclaimed totals.
+    /// Prevents multi-GB JSON responses on large backlogs.
+    #[serde(default)]
+    pub summary_only: bool,
 }
 
 fn default_dry_run() -> bool {
@@ -191,9 +196,12 @@ mod tests {
         let req: GcRequest = serde_json::from_str("{}").unwrap();
         assert!(req.dry_run);
         assert!(req.namespace.is_none());
+        assert!(!req.summary_only);
         let req: GcRequest =
-            serde_json::from_str(r#"{"namespace":"t/ns","dry_run":false}"#).unwrap();
+            serde_json::from_str(r#"{"namespace":"t/ns","dry_run":false,"summary_only":true}"#)
+                .unwrap();
         assert!(!req.dry_run);
+        assert!(req.summary_only);
         assert!(serde_json::from_str::<GcRequest>(r#"{"dryrun":false}"#).is_err());
     }
 }

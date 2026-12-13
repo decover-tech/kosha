@@ -645,6 +645,12 @@ pub struct RequestHydration {
     /// Shed because a fetch waited out the pod's in-flight budget, rather
     /// than because the request went over its own ceiling.
     shed_waiting: AtomicBool,
+    /// Set whenever a fetch for this request timed out waiting for the pod's
+    /// in-flight byte budget — even if the request had already crossed its
+    /// per-request ceiling first. Already-admitted multi-part downloads finish
+    /// after a ceiling shed so retries converge monotonically, but still abort
+    /// once the pod's in-flight budget itself expires.
+    budget_expired: AtomicBool,
     /// Logical paths whose fetch for this request failed transiently in
     /// the object store (`KoshaError::StorageUnavailable`): what they left
     /// absent surfaces later as an I/O error, which is then the store's
@@ -677,6 +683,7 @@ impl RequestHydration {
             ceiling,
             shed: AtomicBool::new(false),
             shed_waiting: AtomicBool::new(false),
+            budget_expired: AtomicBool::new(false),
             storage_failures: Mutex::new(Vec::new()),
             wait_micros: AtomicU64::new(0),
             budget_expiries: AtomicU64::new(0),
@@ -720,13 +727,20 @@ impl RequestHydration {
     /// Charge `bytes` to this request, returning whether it may proceed.
     /// Once over the ceiling the request stays shed: every subsequent fetch
     /// short-circuits, so an oversized hydration stops at the ceiling
-    /// instead of at the end of its file list.
+    /// instead of at the end of its file list. Rejected charges do not inflate
+    /// `fetched_bytes`.
     pub fn charge(&self, bytes: u64) -> bool {
         if self.shed.load(Ordering::Relaxed) {
             return false;
         }
-        let total = self.fetched_bytes.fetch_add(bytes, Ordering::Relaxed) + bytes;
-        if total > self.ceiling {
+        let admitted = self
+            .fetched_bytes
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                let next = cur.checked_add(bytes)?;
+                (next <= self.ceiling).then_some(next)
+            })
+            .is_ok();
+        if !admitted {
             self.shed.store(true, Ordering::Relaxed);
             return false;
         }
@@ -759,6 +773,7 @@ impl RequestHydration {
         if self.ceiling == u64::MAX {
             return;
         }
+        self.budget_expired.store(true, Ordering::Relaxed);
         // A request already shed keeps its first cause for the log line.
         if !self.shed.swap(true, Ordering::Relaxed) {
             self.shed_waiting.store(true, Ordering::Relaxed);
@@ -817,6 +832,13 @@ impl RequestHydration {
 
     pub fn is_shed(&self) -> bool {
         self.shed.load(Ordering::Relaxed)
+    }
+
+    /// True once a fetch for this request timed out waiting on the pod's
+    /// in-flight byte budget (`HydrationBudget`), distinct from merely hitting
+    /// the per-request byte ceiling (`KOSHA_HYDRATE_REQUEST_MAX_BYTES`).
+    pub fn is_budget_expired(&self) -> bool {
+        self.budget_expired.load(Ordering::Relaxed)
     }
 
     /// Record that the fetch of `path` for this request failed
@@ -1412,18 +1434,39 @@ mod tests {
     fn shed_reason_keeps_the_first_cause() {
         let over = RequestHydration::new(1_000);
         assert!(!over.charge(2_000));
+        assert_eq!(
+            over.fetched_bytes(),
+            0,
+            "a rejected charge must not inflate fetched_bytes"
+        );
+        assert!(!over.is_budget_expired());
         over.mark_shed();
+        assert!(
+            over.is_budget_expired(),
+            "mark_shed still records budget expiry after a ceiling shed"
+        );
         assert!(over
             .shed_reason()
             .contains("KOSHA_HYDRATE_REQUEST_MAX_BYTES"));
 
         let waited = RequestHydration::new(1_000);
         waited.mark_shed();
+        assert!(waited.is_budget_expired());
         let reason = waited.shed_reason();
         assert!(reason.contains("KOSHA_HYDRATE_BYTE_BUDGET"), "{reason}");
         assert!(
             reason.contains("KOSHA_HYDRATE_TENANT_MAX_INFLIGHT_BYTES"),
             "{reason}"
         );
+    }
+
+    #[test]
+    fn rejected_charge_does_not_inflate_fetched_bytes() {
+        let req = RequestHydration::new(1_000);
+        assert!(req.charge(700));
+        assert!(!req.charge(400));
+        assert!(req.is_shed());
+        assert!(!req.is_budget_expired());
+        assert_eq!(req.fetched_bytes(), 700);
     }
 }

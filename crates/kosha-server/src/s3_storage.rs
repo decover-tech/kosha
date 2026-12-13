@@ -3305,8 +3305,15 @@ async fn download_parts(
     }
     let result = async {
         if !background {
+            // This file's full `total` bytes were already admitted inside the
+            // request ceiling by `request.charge(total)` above. Let it finish
+            // landing on disk even if a *later* concurrent file crosses the
+            // ceiling so retries make monotonic forward progress instead of
+            // aborting every in-flight multi-part download (livelock). Still
+            // abort immediately if the pod's in-flight budget itself expires.
             first_permit =
-                wait_for_budget(budget.as_ref(), request, "hydration of", path, first.len).await?;
+                wait_for_budget_admitted(budget.as_ref(), request, "hydration of", path, first.len)
+                    .await?;
         }
         let etag = first.etag.clone();
         let generation = first.generation;
@@ -3436,13 +3443,18 @@ impl Part {
         let _permit = match self.permit.take() {
             Some(permit) => Some(permit),
             None => {
-                if self.request.is_shed() {
+                // `Part` is only spawned for a file whose full size was
+                // already admitted by `request.charge(total)`. Let already-
+                // admitted multi-part files complete after a ceiling shed so
+                // their bytes land on disk instead of being discarded and
+                // refunded; still abort if the pod's in-flight budget expires.
+                if self.request.is_budget_expired() {
                     return Err(KoshaError::Overloaded(format!(
-                        "hydration of {} skipped: request already shed",
+                        "hydration of {} skipped: request budget wait expired",
                         self.path
                     )));
                 }
-                wait_for_budget(
+                wait_for_budget_admitted(
                     self.budget.as_ref(),
                     &self.request,
                     "hydration of",
@@ -3629,6 +3641,32 @@ async fn wait_for_budget(
     path: &str,
     bytes: u64,
 ) -> Result<Option<BudgetPermit>, KoshaError> {
+    wait_for_budget_inner(budget, request, what, path, bytes, true).await
+}
+
+/// Like [`wait_for_budget`] for a whole-file download whose full size was
+/// already admitted within the request's byte ceiling (`request.charge(total)`):
+/// skips only when the pod's in-flight budget itself expired (`is_budget_expired`),
+/// letting already-admitted files finish landing on disk when a subsequent
+/// concurrent file trips `KOSHA_HYDRATE_REQUEST_MAX_BYTES`.
+async fn wait_for_budget_admitted(
+    budget: Option<&Arc<HydrationBudget>>,
+    request: &RequestHydration,
+    what: &str,
+    path: &str,
+    bytes: u64,
+) -> Result<Option<BudgetPermit>, KoshaError> {
+    wait_for_budget_inner(budget, request, what, path, bytes, false).await
+}
+
+async fn wait_for_budget_inner(
+    budget: Option<&Arc<HydrationBudget>>,
+    request: &RequestHydration,
+    what: &str,
+    path: &str,
+    bytes: u64,
+    abort_on_ceiling: bool,
+) -> Result<Option<BudgetPermit>, KoshaError> {
     let Some(budget) = budget else {
         return Ok(None);
     };
@@ -3643,11 +3681,15 @@ async fn wait_for_budget(
         .await;
     let waited = t_wait.elapsed();
     request.record_wait(waited);
+    let aborted = if abort_on_ceiling {
+        request.is_shed()
+    } else {
+        request.is_budget_expired()
+    };
     match permit {
-        // Shed while it waited (another of its fetches expired or crossed
-        // the ceiling): the response will be a 429, so streaming this
-        // object would only take budget other requests are waiting on.
-        Ok(permit) if request.is_shed() => {
+        // Shed while it waited: hand the permit back at once for requests
+        // still being served.
+        Ok(permit) if aborted => {
             drop(permit);
             Err(KoshaError::Overloaded(format!(
                 "{what} {path} skipped: request shed while waiting for in-flight budget"
@@ -4790,6 +4832,117 @@ mod tests {
         assert!(!dest.exists());
         assert!(files_in(&dir).is_empty(), "{:?}", files_in(&dir));
         assert_eq!(request.fetched_bytes(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression test for the mega-matter hydration livelock: when concurrent
+    /// multi-part downloads race into `KOSHA_HYDRATE_REQUEST_MAX_BYTES`, the
+    /// files whose full size was ALREADY admitted by `request.charge(total)`
+    /// finish streaming and land on disk instead of aborting at part 2 and
+    /// refunding (which otherwise yielded `fetched=0, shed=N` on every retry).
+    #[test]
+    fn admitted_multipart_downloads_finish_after_ceiling_shed() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = scratch_dir("ceiling-progress");
+        let budget = Arc::new(HydrationBudget::with_tenant_cap(
+            20,
+            20,
+            std::time::Duration::from_secs(5),
+        ));
+        // Ceiling fits 2 of the 4 40-byte multi-part files (10-byte parts).
+        let request = Arc::new(RequestHydration::new(100));
+        let sources: Vec<Arc<MemSource>> = (0..4)
+            .map(|_| MemSource::with(40, |s| s.delay = std::time::Duration::from_millis(5)))
+            .collect();
+        let outcomes = rt.block_on(async {
+            let mut set = tokio::task::JoinSet::new();
+            for (i, src) in sources.iter().enumerate() {
+                let source: Arc<dyn PartSource> = Arc::new(Arc::clone(src));
+                let dest = dir.join(format!("f{i}.bin"));
+                let path = format!("acme/seg/f{i}.bin");
+                let budget = Some(Arc::clone(&budget));
+                let request = Arc::clone(&request);
+                set.spawn(async move {
+                    let res = download_to(source, &path, &dest, 10, budget, &request).await;
+                    (i, dest, res)
+                });
+            }
+            let mut out = Vec::new();
+            while let Some(res) = set.join_next().await {
+                out.push(res.unwrap());
+            }
+            out
+        });
+
+        let mut landed = 0usize;
+        let mut shed = 0usize;
+        for (i, dest, res) in outcomes {
+            match res {
+                Ok(stats) => {
+                    landed += 1;
+                    assert_eq!(stats.bytes, 40);
+                    assert_eq!(std::fs::read(&dest).unwrap(), sources[i].data);
+                }
+                Err(KoshaError::Overloaded(_)) => {
+                    shed += 1;
+                    assert!(!dest.exists());
+                }
+                Err(other) => panic!("unexpected error for f{i}: {other:?}"),
+            }
+        }
+        assert!(request.is_shed(), "ceiling must have been crossed");
+        assert!(!request.is_budget_expired());
+        assert_eq!(
+            landed, 2,
+            "both admitted multi-part files must land on disk"
+        );
+        assert_eq!(shed, 2, "only the 2 over-ceiling files should be shed");
+        assert_eq!(
+            request.fetched_bytes(),
+            80,
+            "fetched_bytes must equal landed bytes without phantom rejected charges"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Even after a multi-part file is admitted by `request.charge(total)`,
+    /// an in-flight budget timeout (`request.mark_shed()`) still aborts later
+    /// parts immediately and refunds the charge.
+    #[test]
+    fn admitted_multipart_download_aborts_when_budget_expires() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = scratch_dir("budget-expiry-abort");
+        let budget = Arc::new(HydrationBudget::with_tenant_cap(
+            10,
+            10,
+            std::time::Duration::from_secs(5),
+        ));
+        let request = Arc::new(RequestHydration::new(1_000));
+        let source = MemSource::with(40, |_| {});
+        let dest = dir.join("f.bin");
+        let res =
+            rt.block_on(async {
+                let holder = budget.acquire("acme", 10).await.unwrap();
+                let dl = tokio::spawn({
+                    let source: Arc<dyn PartSource> = Arc::new(Arc::clone(&source));
+                    let dest = dest.clone();
+                    let budget = Some(Arc::clone(&budget));
+                    let request = Arc::clone(&request);
+                    async move {
+                        download_to(source, "acme/seg/f.bin", &dest, 10, budget, &request).await
+                    }
+                });
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                request.mark_shed();
+                drop(holder);
+                dl.await.unwrap()
+            });
+        assert!(
+            matches!(res, Err(KoshaError::Overloaded(_))),
+            "budget expiry must abort admitted download: {res:?}"
+        );
+        assert!(!dest.exists());
+        assert_eq!(request.fetched_bytes(), 0, "aborted charge refunded");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
