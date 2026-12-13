@@ -15889,6 +15889,52 @@ impl SegmentReader {
         Ok(serde_json::from_str(&json)?)
     }
 
+    /// Rewrite a legacy row-oriented `filters.bin` segment in place to v2
+    /// columnar filter files (`filters-NNN.col` + `filters.toc` + updated
+    /// `footer.json`). Idempotent: returns `Ok(None)` when `footer.filter_columns`
+    /// is already populated.
+    ///
+    /// Returns the written filenames in safe reader upload order (`filters-*.col`,
+    /// then `filters.toc`, then `footer.json`). Leaves `filters.bin` untouched so
+    /// concurrent readers pinned to an older manifest version stay unaffected.
+    pub fn rewrite_filters_to_columnar(
+        segment_dir: &Path,
+    ) -> Result<Option<Vec<String>>, KoshaError> {
+        let mut footer = Self::read_footer(segment_dir)?;
+        if footer.filter_columns.is_some() {
+            return Ok(None);
+        }
+        let store = Self::read_filters_any(segment_dir, &footer)?;
+        let doc_count = footer.doc_count;
+        let mut written_files: Vec<String> = Vec::new();
+        let metas = filter_columns::build_columns(
+            doc_count,
+            &store.string_fields,
+            &store.integer_fields,
+            &store.float_fields,
+            |meta, bytes| {
+                let name = meta.file_name();
+                atomic_write(&segment_dir.join(&name), bytes)?;
+                written_files.push(name);
+                Ok(())
+            },
+        )?;
+        let toc = filter_columns::FiltersToc {
+            doc_count,
+            columns: metas,
+        };
+        atomic_write(
+            &segment_dir.join(kosha_core::FILTERS_TOC_FILE),
+            &toc.encode(),
+        )?;
+        written_files.push(kosha_core::FILTERS_TOC_FILE.to_string());
+        footer.filter_columns = Some(toc.columns);
+        let json = serde_json::to_string_pretty(&footer)?;
+        atomic_write(&segment_dir.join("footer.json"), json.as_bytes())?;
+        written_files.push("footer.json".to_string());
+        Ok(Some(written_files))
+    }
+
     /// Rebuild `filter_blooms` from `filters.bin` and rewrite `footer.json` only.
     ///
     /// Used to unlock segment pruning on segments written before blooms existed.
@@ -21547,6 +21593,44 @@ mod filter_column_format_tests {
             SegmentReader::rewrite_filter_blooms(&dir),
             Err(KoshaError::NotFound(_))
         ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rewrite_filters_to_columnar_converts_v1_segment_in_place() {
+        let dir = temp_dir("rewrite-filters-columnar");
+        let v1_footer = write(&dir, 1, &docs());
+        assert!(v1_footer.filter_columns.is_none());
+        let expected = sorted(
+            &SegmentReader::open(dir.clone())
+                .unwrap()
+                .try_filter_store()
+                .unwrap(),
+        );
+
+        let written = SegmentReader::rewrite_filters_to_columnar(&dir)
+            .unwrap()
+            .expect("v1 segment converts to columnar");
+        assert_eq!(written.last().map(String::as_str), Some("footer.json"));
+        assert!(written.iter().any(|f| f == FILTERS_TOC_FILE));
+        assert!(written
+            .iter()
+            .any(|f| f.starts_with("filters-") && f.ends_with(".col")));
+        assert!(
+            dir.join(kosha_core::FILTERS_BIN_FILE).is_file(),
+            "legacy filters.bin stays intact for concurrent readers"
+        );
+
+        let v2_footer = SegmentReader::read_footer(&dir).unwrap();
+        assert!(v2_footer.filter_columns.is_some());
+        let reader = SegmentReader::open(dir.clone()).unwrap();
+        assert!(reader.has_filter_columns());
+        assert_eq!(sorted(&reader.try_filter_store().unwrap()), expected);
+
+        // Idempotent when already columnar.
+        assert!(SegmentReader::rewrite_filters_to_columnar(&dir)
+            .unwrap()
+            .is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 

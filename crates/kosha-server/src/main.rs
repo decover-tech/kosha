@@ -7517,19 +7517,25 @@ impl AppState {
 
         // Stream peer-owned files concurrently with a bounded worker pool so a
         // stalled peer never blocks up to 10 s × N files serially. Any failed
-        // peer fetch falls back to S3.
-        if !peer_fetches.is_empty() {
+        // peer fetch falls back to S3. Skip peer polling once the request has
+        // already shed (e.g. crossed `KOSHA_HYDRATE_REQUEST_MAX_BYTES` in the
+        // S3 batch above): waiting 10 s per file for a peer that also shed can
+        // otherwise hang a doomed 429 request for minutes.
+        if !peer_fetches.is_empty() && !request.is_shed() {
             let next = std::sync::atomic::AtomicUsize::new(0);
             let fallbacks: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
             let workers = concurrency.clamp(1, 16).min(peer_fetches.len());
             std::thread::scope(|scope| {
                 for _ in 0..workers {
                     scope.spawn(|| loop {
+                        if request.is_shed() {
+                            break;
+                        }
                         let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let Some((peer_addr, path, size)) = peer_fetches.get(i) else {
                             break;
                         };
-                        match self.fetch_from_peer(peer_addr, path) {
+                        match self.fetch_from_peer_for_request(peer_addr, path, Some(request)) {
                             Ok(bytes) => {
                                 self.metrics
                                     .record_lease(metrics::LeaseOutcome::StreamedFromPeer);
@@ -7540,6 +7546,9 @@ impl AppState {
                                 // ceiling just because another replica happened
                                 // to own the lease.
                                 request.charge(bytes);
+                            }
+                            Err(KoshaError::Overloaded(_)) => {
+                                break;
                             }
                             Err(e) => {
                                 self.metrics.record_lease(metrics::LeaseOutcome::Timeout);
@@ -7554,7 +7563,7 @@ impl AppState {
                 }
             });
             let fallback_files = fallbacks.into_inner().unwrap();
-            if !fallback_files.is_empty() {
+            if !fallback_files.is_empty() && !request.is_shed() {
                 self.hydrate_from_s3_budgeted(s3, &fallback_files, concurrency, request);
             }
         }
@@ -7572,8 +7581,18 @@ impl AppState {
     /// when we ask. Gives up well before a caller would consider the whole
     /// request stuck — any error here is meant to be handled by falling
     /// back to fetching straight from S3, not by failing the request.
-    #[cfg(all(feature = "s3", feature = "postgres"))]
+    #[cfg(all(test, feature = "s3", feature = "postgres"))]
     fn fetch_from_peer(&self, peer_addr: &str, logical_path: &str) -> Result<u64, KoshaError> {
+        self.fetch_from_peer_for_request(peer_addr, logical_path, None)
+    }
+
+    #[cfg(all(feature = "s3", feature = "postgres"))]
+    fn fetch_from_peer_for_request(
+        &self,
+        peer_addr: &str,
+        logical_path: &str,
+        request: Option<&RequestHydration>,
+    ) -> Result<u64, KoshaError> {
         let Some(ref client) = self.peer_http_client else {
             return Err(KoshaError::NotFound(
                 "no peer HTTP client configured".into(),
@@ -7587,6 +7606,11 @@ impl AppState {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let mut delay = Duration::from_millis(100);
         loop {
+            if request.is_some_and(|r| r.is_shed()) {
+                return Err(KoshaError::Overloaded(format!(
+                    "peer fetch of {logical_path} skipped: request already shed"
+                )));
+            }
             let mut req = client.get(&url);
             if let Some(ref key) = self.internal_auth_key {
                 req = req.bearer_auth(key);
@@ -7598,6 +7622,11 @@ impl AppState {
                     });
                 }
                 Ok(resp) if resp.status().as_u16() == 404 => {
+                    if request.is_some_and(|r| r.is_shed()) {
+                        return Err(KoshaError::Overloaded(format!(
+                            "peer fetch of {logical_path} stopped: request shed while waiting"
+                        )));
+                    }
                     if std::time::Instant::now() >= deadline {
                         return Err(KoshaError::NotFound(format!(
                             "peer {peer_addr} never produced {logical_path} within budget"
@@ -8191,7 +8220,11 @@ impl AppState {
                 )
             })
             .collect();
-        let (posting_files, posting_terms) = if scoring_needs.inverted {
+        // If the scoring-set round already shed the request, stop here rather
+        // than running dictionary planning (which logs `cannot plan dictionary
+        // blocks` for every unhydrated `inverted.prefix`), late-interaction,
+        // or best-effort stats hydration on a doomed 429 request.
+        let (posting_files, posting_terms) = if scoring_needs.inverted && !request.is_shed() {
             let posting_files = posting_blob_files_for_segments(
                 query,
                 &query_analysis,
@@ -8225,41 +8258,44 @@ impl AppState {
         // Late interaction (#205) reads the queried field's bag store and
         // token index, which only some segments have (their footers say
         // which); single-vector kNN never fetches them.
-        if let Some(li_field) = late_interaction_knn_field(query) {
-            let scoring: std::collections::HashSet<&PathBuf> = to_hydrate.iter().collect();
-            let mut by_file: std::collections::BTreeMap<String, Vec<PathBuf>> = Default::default();
-            for (entry, seg_path) in manifest.segments.iter().zip(&all_seg_paths) {
-                if !scoring.contains(seg_path) {
-                    continue;
+        if !request.is_shed() {
+            if let Some(li_field) = late_interaction_knn_field(query) {
+                let scoring: std::collections::HashSet<&PathBuf> = to_hydrate.iter().collect();
+                let mut by_file: std::collections::BTreeMap<String, Vec<PathBuf>> =
+                    Default::default();
+                for (entry, seg_path) in manifest.segments.iter().zip(&all_seg_paths) {
+                    if !scoring.contains(seg_path) {
+                        continue;
+                    }
+                    let Some(i) = segment_footer(entry)
+                        .and_then(|f| f.multi_vectors.iter().position(|m| m.name == li_field))
+                    else {
+                        continue;
+                    };
+                    for file in [
+                        kosha_segment::multivec::bags_file(i),
+                        kosha_segment::multivec::ivf_file(i),
+                    ] {
+                        by_file.entry(file).or_default().push(seg_path.clone());
+                    }
                 }
-                let Some(i) = segment_footer(entry)
-                    .and_then(|f| f.multi_vectors.iter().position(|m| m.name == li_field))
-                else {
-                    continue;
-                };
-                for file in [
-                    kosha_segment::multivec::bags_file(i),
-                    kosha_segment::multivec::ivf_file(i),
-                ] {
-                    by_file.entry(file).or_default().push(seg_path.clone());
+                for (file, paths) in by_file {
+                    let (files, bytes) = self.ensure_files_local(&paths, &file, request);
+                    outcome.files_fetched += files;
+                    outcome.bytes_fetched += bytes;
+                    // Still missing: the search must not run (and the verdict
+                    // must not be cached) without them.
+                    outcome.missing.extend(
+                        paths
+                            .iter()
+                            .filter(|p| !file_present_nonempty(&p.join(&file)))
+                            .filter_map(|p| p.strip_prefix(&self.data_dir).ok())
+                            .map(|p| p.to_string_lossy().into_owned()),
+                    );
                 }
-            }
-            for (file, paths) in by_file {
-                let (files, bytes) = self.ensure_files_local(&paths, &file, request);
-                outcome.files_fetched += files;
-                outcome.bytes_fetched += bytes;
-                // Still missing: the search must not run (and the verdict
-                // must not be cached) without them.
-                outcome.missing.extend(
-                    paths
-                        .iter()
-                        .filter(|p| !file_present_nonempty(&p.join(&file)))
-                        .filter_map(|p| p.strip_prefix(&self.data_dir).ok())
-                        .map(|p| p.to_string_lossy().into_owned()),
-                );
             }
         }
-        if !stats_only.is_empty() {
+        if !stats_only.is_empty() && !request.is_shed() {
             // Best effort: whatever is still missing afterwards doesn't fail
             // the search. The searcher then can't read that segment's `df`
             // and scores the whole search with per-segment statistics
@@ -20007,6 +20043,13 @@ fn handle_backfill_offset_tables(body: &[u8], tenant: &str, state: &AppState) ->
     if inverted_prefix_mode {
         return handle_backfill_inverted_prefix(&req, ns, &manifest, state);
     }
+    let filter_columns_mode = req
+        .get("mode")
+        .and_then(|v| v.as_str())
+        .is_some_and(|m| m.eq_ignore_ascii_case("filter_columns"));
+    if filter_columns_mode {
+        return handle_backfill_filter_columns(&req, ns, &manifest, state);
+    }
     let total = manifest.segments.len();
 
     // The work runs on a background thread: hydrating + parsing a legacy
@@ -20452,6 +20495,297 @@ fn handle_backfill_inverted_prefix(
     }))
 }
 
+/// In-place v1 (`filters.bin`) -> v2 columnar (`filters.toc` + `filters-NNN.col`)
+/// backfill for existing segments (`POST /v1/admin/backfill-offset-tables` with
+/// `{"namespace": "...", "mode": "filter_columns"}`).
+///
+/// Expands sharded namespaces automatically across all `_shard-XXXX` shards,
+/// downloads only `footer.json` and `filters.bin` per segment, rewrites them in
+/// place with [`SegmentReader::rewrite_filters_to_columnar`], uploads
+/// `filters-*.col` -> `filters.toc` -> `footer.json` + `_COMMIT` in safe reader
+/// order (leaving `filters.bin` intact for older manifest readers), and
+/// publishes updated manifests with `footer_crc32` so query pods switch to
+/// per-column hydration automatically.
+fn handle_backfill_filter_columns(
+    req: &serde_json::Value,
+    ns: NamespaceId,
+    root_manifest: &kosha_core::Manifest,
+    state: &AppState,
+) -> String {
+    let concurrency = req
+        .get("concurrency")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(8)
+        .clamp(1, 32) as usize;
+    let wait = req.get("wait").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    let targets: Vec<NamespaceId> = match state.indexer.shard_count(&ns) {
+        Some(shards) => {
+            let mut v = kosha_core::sharding::shard_namespaces(&ns, shards);
+            if !root_manifest.segments.is_empty() {
+                v.insert(0, ns.clone());
+            }
+            v
+        }
+        None => vec![ns.clone()],
+    };
+    let total_segments: usize = targets
+        .iter()
+        .filter_map(|t| state.indexer.manifest_cloned(t))
+        .map(|m| m.segments.len())
+        .sum();
+
+    let ns_name = ns.0.clone();
+    let job_key = format!("fc:{ns_name}");
+    {
+        let mut jobs = state.backfill_jobs.lock().unwrap();
+        if !jobs.insert(job_key.clone()) {
+            return json_ok(&serde_json::json!({
+                "namespace": ns_name,
+                "mode": "filter_columns",
+                "status": "already_running",
+                "shards": targets.len(),
+                "segments": total_segments,
+            }));
+        }
+    }
+
+    let shards_count = targets.len();
+    let run_ns_name = ns_name.clone();
+    let run_job_key = job_key.clone();
+    let run = move |state: &AppState| -> (usize, usize, usize, usize) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let converted = AtomicUsize::new(0);
+        let skipped = AtomicUsize::new(0);
+        let failed = AtomicUsize::new(0);
+        let mut published_shards = 0usize;
+
+        for shard_ns in &targets {
+            let Some(manifest) = state.indexer.manifest_cloned(shard_ns) else {
+                continue;
+            };
+            let shard_total = manifest.segments.len();
+            if shard_total == 0 {
+                continue;
+            }
+            let next_idx = AtomicUsize::new(0);
+            let updated_footers: Mutex<Vec<(kosha_core::Footer, u32)>> = Mutex::new(Vec::new());
+            let worker_count = concurrency.min(shard_total);
+
+            std::thread::scope(|scope| {
+                for _ in 0..worker_count {
+                    scope.spawn(|| loop {
+                        let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if i >= shard_total {
+                            break;
+                        }
+                        let entry = &manifest.segments[i];
+                        if manifest.is_inherited_segment(shard_ns, &entry.segment_id)
+                            || manifest
+                                .segment_footer(&entry.segment_id)
+                                .is_some_and(|f| f.filter_columns.is_some())
+                        {
+                            skipped.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        let seg_path =
+                            manifest.segment_dir(&state.data_dir, shard_ns, &entry.segment_id);
+
+                        #[cfg(feature = "s3")]
+                        let already_in_s3 = state
+                            .s3_storage
+                            .as_ref()
+                            .map(|s3| {
+                                let rel = manifest.segment_rel_dir(shard_ns, &entry.segment_id);
+                                s3.list_with_sizes(&rel)
+                                    .map(|files| {
+                                        files
+                                            .iter()
+                                            .any(|(n, _)| n == kosha_core::FILTERS_TOC_FILE)
+                                    })
+                                    .unwrap_or(false)
+                            })
+                            .unwrap_or(false);
+                        #[cfg(not(feature = "s3"))]
+                        let already_in_s3 =
+                            seg_path.join(kosha_core::FILTERS_TOC_FILE).is_file();
+
+                        if already_in_s3 {
+                            #[cfg(feature = "s3")]
+                            {
+                                let req = RequestHydration::unlimited();
+                                state.ensure_files_local(
+                                    std::slice::from_ref(&seg_path),
+                                    "footer.json",
+                                    &req,
+                                );
+                            }
+                            if let (Ok(footer), Ok(bytes)) = (
+                                SegmentReader::read_footer(&seg_path),
+                                std::fs::read(seg_path.join("footer.json")),
+                            ) {
+                                if footer.filter_columns.is_some() {
+                                    updated_footers
+                                        .lock()
+                                        .unwrap()
+                                        .push((footer, crc32fast::hash(&bytes)));
+                                    skipped.fetch_add(1, Ordering::Relaxed);
+                                    continue;
+                                }
+                            }
+                        }
+
+                        #[cfg(feature = "s3")]
+                        {
+                            let req = RequestHydration::unlimited();
+                            state.ensure_files_local(
+                                std::slice::from_ref(&seg_path),
+                                "footer.json",
+                                &req,
+                            );
+                            state.ensure_files_local(
+                                std::slice::from_ref(&seg_path),
+                                kosha_core::FILTERS_BIN_FILE,
+                                &req,
+                            );
+                        }
+
+                        match SegmentReader::rewrite_filters_to_columnar(&seg_path) {
+                            Ok(None) => {
+                                if let (Ok(footer), Ok(bytes)) = (
+                                    SegmentReader::read_footer(&seg_path),
+                                    std::fs::read(seg_path.join("footer.json")),
+                                ) {
+                                    updated_footers
+                                        .lock()
+                                        .unwrap()
+                                        .push((footer, crc32fast::hash(&bytes)));
+                                }
+                                skipped.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Ok(Some(written_files)) => {
+                                // Safe reader upload order: `filters-*.col` first,
+                                // then `filters.toc`, then `footer.json` + `_COMMIT`.
+                                #[cfg(feature = "s3")]
+                                {
+                                    let file_refs: Vec<&str> =
+                                        written_files.iter().map(String::as_str).collect();
+                                    if let Err(e) = state.sync_files_to_s3(&seg_path, &file_refs) {
+                                        failed.fetch_add(1, Ordering::Relaxed);
+                                        eprintln!(
+                                            "WARN: backfill-filter-columns: ns={} segment={} S3 sync failed: {e}",
+                                            shard_ns.0, entry.segment_id.0
+                                        );
+                                        continue;
+                                    }
+                                    if let Ok(rel) = seg_path.strip_prefix(&state.data_dir) {
+                                        let rel = rel.to_string_lossy();
+                                        for name in &written_files {
+                                            state.cache.note_external_write(&format!("{rel}/{name}"));
+                                        }
+                                    }
+                                }
+                                #[cfg(not(feature = "s3"))]
+                                let _ = &written_files;
+                                match (
+                                    SegmentReader::read_footer(&seg_path),
+                                    std::fs::read(seg_path.join("footer.json")),
+                                ) {
+                                    (Ok(footer), Ok(bytes)) => {
+                                        updated_footers
+                                            .lock()
+                                            .unwrap()
+                                            .push((footer, crc32fast::hash(&bytes)));
+                                        let n = converted.fetch_add(1, Ordering::Relaxed) + 1;
+                                        println!(
+                                            "backfill-filter-columns progress: ns={} segment={} ({n}/{total_segments}) ok",
+                                            shard_ns.0, entry.segment_id.0
+                                        );
+                                    }
+                                    _ => {
+                                        failed.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                failed.fetch_add(1, Ordering::Relaxed);
+                                eprintln!(
+                                    "WARN: backfill-filter-columns failed: ns={} segment={}: {e}",
+                                    shard_ns.0, entry.segment_id.0
+                                );
+                            }
+                        }
+                    });
+                }
+            });
+
+            let footers = updated_footers.into_inner().unwrap();
+            if !footers.is_empty() && state.indexer.replace_segment_footers(shard_ns, footers) > 0 {
+                let fenced = !matches!(state.role, role::Role::Indexer);
+                let publish_res = {
+                    let lock = state.publication_lock(shard_ns);
+                    let _guard = lock.lock().unwrap();
+                    state.publish_locked(shard_ns, fenced, Duration::ZERO, |_| Ok(()))
+                };
+                match publish_res {
+                    Ok(()) => published_shards += 1,
+                    Err(e) => {
+                        eprintln!(
+                            "WARN: backfill-filter-columns: manifest publish failed for {}: {e}",
+                            shard_ns.0
+                        );
+                    }
+                }
+            }
+        }
+
+        let done = converted.load(Ordering::Relaxed);
+        let skip = skipped.load(Ordering::Relaxed);
+        let fail = failed.load(Ordering::Relaxed);
+        println!(
+            "backfill-filter-columns complete: ns={} converted={done} skipped={skip} failed={fail} published_shards={published_shards} total={total_segments}",
+            run_ns_name
+        );
+        state.backfill_jobs.lock().unwrap().remove(&run_job_key);
+        (done, skip, fail, published_shards)
+    };
+
+    if wait {
+        let (done, skip, fail, published_shards) = run(state);
+        return json_ok(&serde_json::json!({
+            "namespace": ns_name,
+            "mode": "filter_columns",
+            "status": "completed",
+            "shards": shards_count,
+            "segments": total_segments,
+            "converted": done,
+            "skipped": skip,
+            "failed": fail,
+            "published_shards": published_shards,
+        }));
+    }
+
+    let Some(job_state) = state.self_ref.upgrade() else {
+        state.backfill_jobs.lock().unwrap().remove(&job_key);
+        return api_error(
+            ErrorCode::Internal,
+            "server not initialized for background jobs",
+        );
+    };
+    std::thread::spawn(move || {
+        run(&job_state);
+    });
+
+    json_ok(&serde_json::json!({
+        "namespace": ns_name,
+        "mode": "filter_columns",
+        "status": "started",
+        "shards": shards_count,
+        "segments": total_segments,
+        "concurrency": concurrency,
+    }))
+}
+
 /// POST /v1/admin/gc — garbage-collect superseded segments and deletion
 /// generations from the object store (#239).
 ///
@@ -20511,18 +20845,29 @@ fn handle_segment_gc(body: &[u8], state: &AppState) -> String {
         now_ms: unix_millis(),
         referenced_elsewhere: None,
     };
-    let reports = state.run_segment_gc(&namespaces, &config);
+    let mut reports = state.run_segment_gc(&namespaces, &config);
     let sum = |f: fn(&kosha_core::gc::NamespaceGcReport) -> u64| reports.iter().map(f).sum::<u64>();
+    let total_candidates = sum(|r| r.candidates.len() as u64);
+    let reclaimable_bytes = sum(|r| r.reclaimable_bytes);
+    let segments_deleted = sum(|r| r.segments_deleted as u64);
+    let deletion_vectors_deleted = sum(|r| r.deletion_vectors_deleted as u64);
+    let bytes_reclaimed = sum(|r| r.bytes_reclaimed);
+    let aborted_namespaces = reports.iter().filter(|r| r.aborted.is_some()).count();
+    if req.summary_only {
+        for r in &mut reports {
+            r.candidates.clear();
+        }
+    }
     json_ok(&serde_json::json!({
         "dry_run": req.dry_run,
         "grace_seconds": grace.as_secs(),
         "orphan_grace_seconds": orphan_grace.as_secs(),
-        "candidates": sum(|r| r.candidates.len() as u64),
-        "reclaimable_bytes": sum(|r| r.reclaimable_bytes),
-        "segments_deleted": sum(|r| r.segments_deleted as u64),
-        "deletion_vectors_deleted": sum(|r| r.deletion_vectors_deleted as u64),
-        "bytes_reclaimed": sum(|r| r.bytes_reclaimed),
-        "aborted_namespaces": reports.iter().filter(|r| r.aborted.is_some()).count(),
+        "candidates": total_candidates,
+        "reclaimable_bytes": reclaimable_bytes,
+        "segments_deleted": segments_deleted,
+        "deletion_vectors_deleted": deletion_vectors_deleted,
+        "bytes_reclaimed": bytes_reclaimed,
+        "aborted_namespaces": aborted_namespaces,
         "namespaces": reports,
         "stats": state.gc_stats.to_json(
             state.indexer.retired_segment_count(),

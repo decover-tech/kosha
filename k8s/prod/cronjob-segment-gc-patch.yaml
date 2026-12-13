@@ -1,0 +1,20 @@
+# Production daily S3 segment GC: enabled in real delete mode with summary-only
+# responses so kubelet logs stay compact even after large compaction waves.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: kosha-segment-gc
+  namespace: kosha
+spec:
+  suspend: false
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          containers:
+            - name: gc
+              env:
+                - name: DRY_RUN
+                  value: "false"
+                - name: SUMMARY_ONLY
+                  value: "true"

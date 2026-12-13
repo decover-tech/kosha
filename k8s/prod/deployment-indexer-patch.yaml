@@ -53,6 +53,11 @@ spec:
               value: "64"
             - name: KOSHA_UPLOAD_CONCURRENCY
               value: "64"
+            # Columnar filter index (#244): compacted segments emit per-column
+            # filters-NNN.col + filters.toc so query pods hydrate only the
+            # columns each query filters on instead of monolithic filters.bin.
+            - name: KOSHA_FILTERS_WRITE_VERSION
+              value: "2"
             # Bound scratch disk on the 100Gi EBS volume so hydrated inputs or
             # published outputs can never accumulate to ENOSPC.
             - name: KOSHA_CACHE_MAX_BYTES

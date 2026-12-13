@@ -85,8 +85,16 @@ spec:
               value: "1"
             - name: KOSHA_WARMUP_BUDGET_BYTES
               value: "12G"
+            # Allow a single cold mega-matter query (e.g. 200M-chunk sharded
+            # namespace with 776 segments: ~9.3 GiB text/filter scoring set or
+            # ~19.6 GiB kNN vector.offsets) to hydrate cleanly on the 64 GiB
+            # r6i.2xlarge pool while staying well below the 64 GiB disk cache.
             - name: KOSHA_HYDRATE_REQUEST_MAX_BYTES
-              value: "8589934592"
+              value: "25769803776"
+            # Double the default 1 GiB process-wide in-flight hydration byte
+            # budget on 12.5 Gbps r6i.2xlarge nodes (bodies stream to disk).
+            - name: KOSHA_HYDRATE_BYTE_BUDGET
+              value: "2147483648"
             # In-flight searches get 60 s to finish after SIGTERM.
             - name: KOSHA_HTTP_SHUTDOWN_GRACE_SECS
               value: "60"
@@ -97,7 +105,7 @@ spec:
               ephemeral-storage: "10Gi"
             limits:
               cpu: "4"
-              memory: "32Gi"
+              memory: "40Gi"
               ephemeral-storage: "40Gi"
       volumes:
         # Per-pod EBS volume instead of emptyDir: a full cache cannot fill the

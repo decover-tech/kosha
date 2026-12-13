@@ -72,6 +72,10 @@ spec:
               value: "900000"
             - name: KOSHA_UPLOAD_CONCURRENCY
               value: "64"
+            # Columnar filter index (#244): queries hydrate filters.toc + only
+            # the referenced columns instead of a monolithic 300+ MB filters.bin.
+            - name: KOSHA_FILTERS_WRITE_VERSION
+              value: "2"
           # Sized for an i4i.2xlarge (8 vCPU, 64 GiB) ingest node. Ingest
           # keeps an in-memory id index per namespace (~200-280 B per
           # document); a ~62M-document namespace did not fit in 28Gi (#785).
