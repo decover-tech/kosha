@@ -38,6 +38,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use kosha_core::snapshot::{ReadSnapshot, ReadToken};
 use kosha_core::{KoshaError, Manifest, ManifestEntry, NamespaceId, SegmentId};
 use kosha_write::UnindexedTail;
 
@@ -818,7 +819,24 @@ impl TailSegment {
 }
 
 /// What one search runs over.
+pub struct PinnedSnapshot {
+    pub coverage: ReadSnapshot,
+    // Keep each original shard manifest alive, not just the merged manifest:
+    // indexer reclamation tracks these original Arcs through weak references.
+    pub _manifest: Arc<Manifest>,
+}
+
+impl PinnedSnapshot {
+    fn new(namespace: &NamespaceId, manifest: &Arc<Manifest>) -> Self {
+        Self {
+            coverage: ReadSnapshot::from_manifest(namespace.clone(), manifest),
+            _manifest: Arc::clone(manifest),
+        }
+    }
+}
+
 pub struct SearchView {
+    pub snapshots: Vec<PinnedSnapshot>,
     /// The manifest snapshot: hydration, caches and the result-cache key.
     pub base: Arc<Manifest>,
     /// What the searcher scores: `base`, or `base` plus the tail.
@@ -1181,7 +1199,7 @@ impl AppState {
             return Ok(None);
         };
         let Some(shards) = root.shards.filter(|&n| n > 1) else {
-            return self.namespace_view(namespace, consistency, allow_inline);
+            return self.namespace_view(namespace, consistency, allow_inline, None);
         };
         let shard_ids = kosha_core::sharding::shard_namespaces(namespace, shards);
         for shard in &shard_ids {
@@ -1189,8 +1207,18 @@ impl AppState {
                 .map_err(|e| crate::search_error_response(&e))?;
         }
         if consistency == Consistency::Eventual {
-            let merged = self.sharded_view(namespace, root);
+            let bases: Vec<_> = shard_ids
+                .iter()
+                .map(|ns| self.indexer.manifest_shared(ns))
+                .collect();
+            let snapshots = shard_ids
+                .iter()
+                .zip(&bases)
+                .filter_map(|(ns, base)| base.as_ref().map(|base| PinnedSnapshot::new(ns, base)))
+                .collect();
+            let merged = self.sharded_view_from(namespace, root, bases);
             return Ok(Some(SearchView {
+                snapshots,
                 search: Arc::clone(&merged),
                 base: merged,
                 tails: Vec::new(),
@@ -1204,9 +1232,11 @@ impl AppState {
         let mut searched: Vec<Option<Arc<Manifest>>> = Vec::with_capacity(shard_ids.len());
         let mut tails = Vec::new();
         let mut fallback = None;
+        let mut snapshots = Vec::new();
         for shard in &shard_ids {
-            match self.namespace_view(shard, consistency, allow_inline)? {
+            match self.namespace_view(shard, consistency, allow_inline, None)? {
                 Some(view) => {
+                    snapshots.extend(view.snapshots);
                     bases.push(Some(view.base));
                     searched.push(Some(view.search));
                     tails.extend(view.tails);
@@ -1233,11 +1263,51 @@ impl AppState {
             ))
         };
         Ok(Some(SearchView {
+            snapshots,
             base,
             search,
             tails,
             fallback,
         }))
+    }
+
+    /// Read at least the acknowledged position in `token`. Unlike legacy
+    /// strong reads, this path cannot return a publication fallback.
+    pub fn search_view_after(
+        &self,
+        namespace: &NamespaceId,
+        token: &ReadToken,
+        query: Option<&kosha_core::SearchQuery>,
+    ) -> Result<Option<SearchView>, String> {
+        token
+            .validate_for(namespace)
+            .map_err(|msg| crate::api_error(crate::ErrorCode::InvalidArgument, msg))?;
+        self.validate_read_token_incarnation(token)?;
+        self.ensure_query_manifest_fresh(namespace, Some(Duration::ZERO))
+            .map_err(|e| crate::search_error_response(&e))?;
+        let allow_inline =
+            inline_tail_scan_max_docs() > 0 && query.is_some_and(query_can_inline_tail);
+        let view =
+            self.namespace_view(namespace, Consistency::Strong, allow_inline, Some(token))?;
+        // Also fence a remote delete/recreate that raced acquisition.
+        self.validate_read_token_incarnation(token)?;
+        Ok(view)
+    }
+
+    fn validate_read_token_incarnation(&self, token: &ReadToken) -> Result<(), String> {
+        let retired = self
+            .controller
+            .lock()
+            .unwrap()
+            .retired_version(&token.namespace)
+            .map_err(|e| crate::search_error_response(&e))?;
+        if token.is_retired(retired) {
+            return Err(crate::api_error(
+                crate::ErrorCode::Conflict,
+                "read token refers to a deleted namespace incarnation",
+            ));
+        }
+        Ok(())
     }
 
     /// [`Self::search_view`] of one ordinary (or shard) namespace, whose
@@ -1247,8 +1317,10 @@ impl AppState {
         namespace: &NamespaceId,
         consistency: Consistency,
         allow_inline: bool,
+        required: Option<&ReadToken>,
     ) -> Result<Option<SearchView>, String> {
         let plain = |base: Arc<Manifest>| SearchView {
+            snapshots: vec![PinnedSnapshot::new(namespace, &base)],
             search: Arc::clone(&base),
             base,
             tails: Vec::new(),
@@ -1272,6 +1344,17 @@ impl AppState {
             let Some(base) = self.indexer.manifest_shared(namespace) else {
                 return Ok(None);
             };
+            if let Some(token) = required {
+                if base.shards.is_some_and(|n| n > 1) {
+                    return Err(crate::api_error(
+                        crate::ErrorCode::InvalidArgument,
+                        "read_after currently requires an unsharded namespace",
+                    ));
+                }
+                if ReadSnapshot::from_manifest(namespace.clone(), &base).covers(token) {
+                    return Ok(Some(plain(base)));
+                }
+            }
             let cached = if allow_inline {
                 self.unindexed
                     .inline_tails
@@ -1323,10 +1406,30 @@ impl AppState {
                 }
                 continue;
             }
+            let mut snapshot = ReadSnapshot::from_manifest(namespace.clone(), &base);
+            if let Some(frontier) = &tail.wal_frontier {
+                for (origin, sequence) in frontier {
+                    let covered = snapshot.wal_checkpoints.entry(origin.clone()).or_default();
+                    *covered = (*covered).max(*sequence);
+                }
+            }
+            snapshot.tail_fingerprint = Some(tail.fingerprint.clone());
+            if required.is_some_and(|token| !snapshot.covers(token)) {
+                last_mismatch = Some((tail.manifest_version, base.version));
+                // Publication can advance without changing the cached tail's
+                // data. Refresh both sides before retrying its coverage proof.
+                if self.ingest_host.is_some() {
+                    self.refresh_query_namespace(namespace, false)
+                        .map_err(|e| crate::search_error_response(&e))?;
+                }
+                continue;
+            }
             if tail.not_modified {
                 match cached {
                     Some(cached) if cached.fingerprint == tail.fingerprint => {
-                        return self.view_with_tail(namespace, base, cached).map(Some);
+                        return self
+                            .view_with_tail(namespace, base, cached, snapshot)
+                            .map(Some);
                     }
                     // Evicted meanwhile: ask again for the full tail.
                     _ => continue,
@@ -1334,11 +1437,15 @@ impl AppState {
             }
             if tail.is_empty() {
                 self.drop_cached_tail(namespace);
-                return Ok(Some(plain(base)));
+                let mut view = plain(base);
+                view.snapshots[0].coverage = snapshot;
+                return Ok(Some(view));
             }
             if allow_inline && tail.documents.len() <= inline_tail_scan_max_docs() {
                 let inline = self.install_inline_tail(namespace, tail);
-                return self.view_with_tail(namespace, base, inline).map(Some);
+                return self
+                    .view_with_tail(namespace, base, inline, snapshot)
+                    .map(Some);
             }
             let built = self.install_tail(namespace, &base, tail).map_err(|e| {
                 crate::server_error(
@@ -1349,7 +1456,17 @@ impl AppState {
                     &e,
                 )
             })?;
-            return self.view_with_tail(namespace, base, built).map(Some);
+            return self
+                .view_with_tail(namespace, base, built, snapshot)
+                .map(Some);
+        }
+        if required.is_some() {
+            return Err(crate::ApiError::new(
+                crate::ErrorCode::Unavailable,
+                "read_after coverage is not available before the publication wait deadline",
+            )
+            .detail("reason", "read_snapshot_unavailable")
+            .into_raw());
         }
         let (writer, local) = last_mismatch.unwrap_or_default();
         // The writer and this node still disagree on the manifest version:
@@ -1386,11 +1503,16 @@ impl AppState {
         namespace: &NamespaceId,
         base: Arc<Manifest>,
         tail: Arc<TailSegment>,
+        snapshot: ReadSnapshot,
     ) -> Result<SearchView, String> {
         let search = tail
             .manifest_over(&base, &self.data_dir, namespace)
             .map_err(|e| crate::search_error_response(&e))?;
         Ok(SearchView {
+            snapshots: vec![PinnedSnapshot {
+                coverage: snapshot,
+                _manifest: Arc::clone(&base),
+            }],
             base,
             search,
             tails: vec![tail],

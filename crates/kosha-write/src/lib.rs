@@ -252,6 +252,9 @@ struct NamespaceState {
     /// Distinguishes "unknown namespace" from "empty namespace".
     known: bool,
     wal_sequence: u64,
+    // Only successfully applied native writes from this writer's WAL origin.
+    // Replay may advance wal_sequence using another origin; it is not proof.
+    native_applied_sequence: u64,
     /// LSNs of writes queued in the WAL whose documents are not in the
     /// buffer yet (#785). `index_documents` releases `writes` while its
     /// group commit is in flight, so concurrent writers share one PUT;
@@ -449,6 +452,10 @@ impl PublishedBase {
 /// Served by the ingest pod as `GET /internal/namespaces/{ns}/unindexed`.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct UnindexedTail {
+    /// Coverage captured under the same lock as the documents/deletes. None
+    /// identifies an older writer that cannot prove token coverage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wal_frontier: Option<std::collections::BTreeMap<String, u64>>,
     /// The local manifest version the tail applies on top of.
     pub manifest_version: u64,
     /// That manifest's `wal_checkpoint`: every WAL record after it is in
@@ -583,6 +590,7 @@ impl NamespaceState {
             id_index_catching_up: false,
             known: false,
             wal_sequence: 0,
+            native_applied_sequence: 0,
             inflight: BTreeSet::new(),
             flushing_ids: HashSet::new(),
             flushing_docs: Vec::new(),
@@ -3532,6 +3540,9 @@ impl Indexer {
                 state.rate_window_docs = 0;
             }
         }
+        if self.wal_enabled && seq != NOT_IN_WAL {
+            state.native_applied_sequence = state.native_applied_sequence.max(seq);
+        }
         let threshold = self.effective_doc_threshold(state);
         state.known = true;
         state.tail_epoch += 1;
@@ -3772,6 +3783,9 @@ impl Indexer {
         state.manifest.version += 1;
         state.manifest.tombstones = state.tombstones.clone();
         state.wal_sequence = state.wal_sequence.max(sequence);
+        if self.wal_enabled {
+            state.native_applied_sequence = state.native_applied_sequence.max(sequence);
+        }
         if state.buffer.as_ref().is_none_or(|b| b.documents.is_empty()) {
             state.manifest.record_wal_checkpoint(origin, sequence);
         }
@@ -6928,6 +6942,35 @@ impl Indexer {
             .saturating_add(recovered_bytes)
     }
 
+    /// Whether native writes can return WAL-backed read tokens.
+    pub fn supports_read_tokens(&self) -> bool {
+        self.wal_enabled
+    }
+
+    /// Capture a lower bound after a successful native write. Callers retain
+    /// their namespace delete gate until the token has been captured.
+    pub fn read_token(&self, namespace: &NamespaceId) -> Option<kosha_core::snapshot::ReadToken> {
+        if !self.wal_enabled {
+            return None;
+        }
+        let handle = self.namespaces.read().unwrap().get(namespace).cloned()?;
+        let state = handle.state.lock().unwrap();
+        if !state.known {
+            return None;
+        }
+        let origin = self.wal.origin_for(namespace).to_owned();
+        let sequence = state
+            .native_applied_sequence
+            .max(state.manifest.wal_checkpoint_for(&origin));
+        Some(kosha_core::snapshot::ReadToken {
+            version: 1,
+            namespace: namespace.clone(),
+            manifest_version: state.manifest.version,
+            wal_origin: origin,
+            wal_sequence: sequence,
+        })
+    }
+
     /// The namespace's unindexed tail (#255): every acknowledged write that
     /// is not in a segment of the current local manifest, with the indexed
     /// copies it supersedes. See [`UnindexedTail`].
@@ -6957,7 +7000,19 @@ impl Indexer {
                 if !state.known {
                     return Ok(None);
                 }
+                let mut frontier = kosha_core::snapshot::ReadSnapshot::from_manifest(
+                    namespace.clone(),
+                    &state.manifest,
+                )
+                .wal_checkpoints;
+                if self.wal_enabled {
+                    let origin = self.wal.origin_for(namespace).to_owned();
+                    let applied = state.native_applied_sequence;
+                    let covered = frontier.entry(origin).or_default();
+                    *covered = (*covered).max(applied);
+                }
                 let mut tail = UnindexedTail {
+                    wal_frontier: Some(frontier),
                     manifest_version: state.manifest.version,
                     wal_checkpoint: state.manifest.wal_checkpoint,
                     fingerprint: format!(
@@ -9295,6 +9350,90 @@ mod tests {
             .existing_ids(&ns, &[DocumentId("buffered".into())])
             .unwrap()
             .contains(&DocumentId("buffered".into())));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn read_snapshot_covers_buffered_and_materialized_upserts_after_restart() {
+        for buffered in [false, true] {
+            let dir = std::env::temp_dir()
+                .join(format!("kosha-snapshot-upsert-{}", uuid::Uuid::new_v4()));
+            let ns = NamespaceId("ns".into());
+            let doc = |text: &str| Document {
+                id: DocumentId("a".into()),
+                fields: vec![Field::text("text", text)],
+            };
+            let idx = Indexer::new(dir.clone()).with_buffered_upserts(buffered);
+            idx.index_documents(ns.clone(), vec![doc("before")])
+                .unwrap();
+            idx.flush_namespace(&ns).unwrap();
+            let before = idx.read_token(&ns).unwrap();
+            idx.index_documents(ns.clone(), vec![doc("after")]).unwrap();
+            let after = idx.read_token(&ns).unwrap();
+            assert!(after.wal_sequence > before.wal_sequence);
+            let tail = idx.unindexed_tail(&ns, None, None).unwrap().unwrap();
+            assert!(tail.wal_frontier.unwrap()[&after.wal_origin] >= after.wal_sequence);
+            idx.flush_namespace(&ns).unwrap();
+            let manifest = idx.manifest(&ns).unwrap();
+            idx.acknowledge_manifest(&ns, &manifest).unwrap();
+            drop(idx);
+            let restarted = Indexer::new(dir.clone());
+            restarted.restore_manifest(ns.clone(), manifest);
+            let current = restarted.manifest(&ns).unwrap();
+            assert!(
+                kosha_core::snapshot::ReadSnapshot::from_manifest(ns.clone(), &current)
+                    .covers(&after)
+            );
+            assert_eq!(live_records(&dir, &ns, &current).len(), 1);
+            drop(restarted);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn read_snapshot_does_not_relabel_replay_or_inflight_sequences() {
+        let dir = std::env::temp_dir().join(format!("kosha-snapshot-{}", uuid::Uuid::new_v4()));
+        let idx = Indexer::new(dir.clone()).with_flush_threshold(100);
+        let ns = NamespaceId("ns".into());
+        let doc = |id: &str| Document {
+            id: DocumentId(id.into()),
+            fields: vec![Field::text("text", "hello")],
+        };
+        idx.index_wal_records(
+            &ns,
+            "previous-writer",
+            vec![(
+                100,
+                kosha_core::WalRecord::new(ns.clone(), vec![doc("old")]),
+            )],
+        )
+        .unwrap();
+        idx.index_documents(ns.clone(), vec![doc("new")]).unwrap();
+        let token = idx.read_token(&ns).unwrap();
+        assert!(token.wal_sequence > 0 && token.wal_sequence < 100);
+        let handle = idx.ns_handle(&ns);
+        {
+            let mut state = handle.state.lock().unwrap();
+            state.wal_sequence = 1000;
+            state.inflight.insert(1000);
+        }
+        let tail = idx.unindexed_tail(&ns, None, None).unwrap().unwrap();
+        assert_eq!(
+            tail.wal_frontier.as_ref().unwrap()[&token.wal_origin],
+            token.wal_sequence
+        );
+        assert_eq!(tail.wal_frontier.as_ref().unwrap()["previous-writer"], 100);
+        assert_eq!(idx.read_token(&ns).unwrap(), token);
+        handle.state.lock().unwrap().inflight.clear();
+        idx.flush_namespace(&ns).unwrap();
+        let manifest = idx.manifest(&ns).unwrap();
+        assert!(
+            kosha_core::snapshot::ReadSnapshot::from_manifest(ns.clone(), &manifest).covers(&token)
+        );
+        idx.drop_namespace(&ns, manifest.version + 1, || {})
+            .unwrap();
+        assert!(idx.read_token(&ns).is_none());
+        drop(idx);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

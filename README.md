@@ -143,6 +143,9 @@ Multi-tenant cells install from [`k8s/saas`](k8s/saas). A single-customer stack 
 
 BM25 (including phrases, fuzzy, per-field boosts, and block-max WAND), filtered kNN, hybrid reciprocal rank fusion, filters, highlighting, a bounded set of aggregations, compaction, and a Postgres control plane. The tables, request shapes, and limits are [docs/reference/features.md](docs/reference/features.md).
 
+For opt-in read-your-writes tokens and pinned-view coverage, see
+[read snapshots](docs/read-snapshots.md).
+
 ### What is not supported yet
 
 - A full Elasticsearch Query DSL. `script_score`, `query_string`, nested documents, and a lot of the rest are rejected by the Python client rather than silently dropped. The matrix is [docs/compat/opensearch.md](docs/compat/opensearch.md).

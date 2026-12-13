@@ -113,6 +113,10 @@ pub struct KoshaServiceIndexDocumentsBody {
     /// The documents, one per row. Required unless `columns` is given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub documents: Option<Vec<V1Document>>,
+    /// Opt in to a lower-bound token. Requires a local unsharded WAL-backed
+    /// writer; unsupported deployment modes are rejected before writing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_read_token: Option<bool>,
     /// The field type of every non-`id` column in `columns`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub types: Option<BTreeMap<String, String>>,
@@ -279,6 +283,8 @@ pub struct KoshaServiceSearchBody {
     /// `window_size` hits. See README "Score modifiers".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rank_by: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_after: Option<V1ReadToken>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rerank: Option<V1Rerank>,
     /// Keyset pagination: the `sort` values of the last hit of the previous
@@ -919,6 +925,8 @@ pub struct V1IndexDocumentsResponse {
     pub indexed_count: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_token: Option<V1ReadToken>,
     /// A conditional write only (#729): each document, in request order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub results: Option<Vec<V1WriteItemResult>>,
@@ -1332,6 +1340,22 @@ pub struct V1ReadDocumentResponse {
     pub truncated: Option<bool>,
 }
 
+/// Lower bound for a subsequent POST search, not an exact historical snapshot
+/// or authorization capability. Pass back unchanged as read_after.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct V1ReadToken {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_version: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wal_origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wal_sequence: Option<i64>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct V1ReplaceDocumentsResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1533,6 +1557,8 @@ pub struct V1SearchRequest {
     /// `window_size` hits. See README "Score modifiers".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rank_by: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_after: Option<V1ReadToken>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rerank: Option<V1Rerank>,
     /// Keyset pagination: the `sort` values of the last hit of the previous

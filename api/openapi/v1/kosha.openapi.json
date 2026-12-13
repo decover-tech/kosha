@@ -174,6 +174,10 @@
             },
             "type": "array"
           },
+          "return_read_token": {
+            "description": "Opt in to a lower-bound token. Requires a local unsharded WAL-backed\nwriter; unsupported deployment modes are rejected before writing.",
+            "type": "boolean"
+          },
           "types": {
             "additionalProperties": {
               "type": "string"
@@ -429,6 +433,9 @@
           "rank_by": {
             "description": "Score modifiers: field-value boosts and linear / exp / gauss decays\nover Integer, Float, Date and GeoPoint fields, applied to the best\n`window_size` hits. See README \"Score modifiers\".",
             "type": "object"
+          },
+          "read_after": {
+            "$ref": "#/components/schemas/v1ReadToken"
           },
           "rerank": {
             "$ref": "#/components/schemas/v1Rerank"
@@ -1449,6 +1456,9 @@
           "namespace": {
             "type": "string"
           },
+          "read_token": {
+            "$ref": "#/components/schemas/v1ReadToken"
+          },
           "results": {
             "description": "A conditional write only (#729): each document, in request order.",
             "items": {
@@ -2118,6 +2128,30 @@
         },
         "type": "object"
       },
+      "v1ReadToken": {
+        "description": "Lower bound for a subsequent POST search, not an exact historical snapshot\nor authorization capability. Pass back unchanged as read_after.",
+        "properties": {
+          "manifest_version": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "namespace": {
+            "type": "string"
+          },
+          "version": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "wal_origin": {
+            "type": "string"
+          },
+          "wal_sequence": {
+            "format": "uint64",
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
       "v1ReplaceDocumentsResponse": {
         "properties": {
           "indexed_count": {
@@ -2395,6 +2429,9 @@
           "rank_by": {
             "description": "Score modifiers: field-value boosts and linear / exp / gauss decays\nover Integer, Float, Date and GeoPoint fields, applied to the best\n`window_size` hits. See README \"Score modifiers\".",
             "type": "object"
+          },
+          "read_after": {
+            "$ref": "#/components/schemas/v1ReadToken"
           },
           "rerank": {
             "$ref": "#/components/schemas/v1Rerank"
@@ -2795,7 +2832,7 @@
   "info": {
     "description": "The public Kosha HTTP/JSON API. The OpenAPI document is the wire contract; proto3 canonical JSON is not (see docs/api/versioning.md). Every request carries a tenant API key (`Authorization: Bearer <key>` or `X-Api-Key: <key>`), and every namespace in a path is relative to that key's tenant.",
     "title": "Kosha API",
-    "version": "1.17.0"
+    "version": "1.18.0"
   },
   "openapi": "3.0.3",
   "paths": {

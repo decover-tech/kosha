@@ -11,7 +11,7 @@ namespace Decover\Kosha\Generated;
  */
 final class WireModels
 {
-    public const OPENAPI_VERSION = '1.17.0';
+    public const OPENAPI_VERSION = '1.18.0';
 
     // Wire enum string constants from the OpenAPI specification.
     public const KOSHA_SERVICE_COMPLETE_BODY_CONSISTENCY_STRONG = 'strong';
@@ -151,6 +151,7 @@ final class WireModels
             'condition' => ['type' => 'v1WriteCondition', 'required' => false],
             'disable_backpressure' => ['type' => 'boolean', 'required' => false],
             'documents' => ['type' => 'list<v1Document>', 'required' => false],
+            'return_read_token' => ['type' => 'boolean', 'required' => false],
             'types' => ['type' => 'map<string, string>', 'required' => false],
         ],
         'KoshaServiceMultiSearchBody' => [
@@ -210,6 +211,7 @@ final class WireModels
             'query_text' => ['type' => 'string', 'required' => true],
             'rank' => ['type' => 'v1Rank', 'required' => false],
             'rank_by' => ['type' => 'object', 'required' => false],
+            'read_after' => ['type' => 'v1ReadToken', 'required' => false],
             'rerank' => ['type' => 'v1Rerank', 'required' => false],
             'search_after' => ['type' => 'list<string>', 'required' => false],
             'sort' => ['type' => 'list<object>', 'required' => false],
@@ -468,6 +470,7 @@ final class WireModels
         'v1IndexDocumentsResponse' => [
             'indexed_count' => ['type' => 'integer', 'required' => false],
             'namespace' => ['type' => 'string', 'required' => false],
+            'read_token' => ['type' => 'v1ReadToken', 'required' => false],
             'results' => ['type' => 'list<v1WriteItemResult>', 'required' => false],
         ],
         'v1KnnQuery' => [
@@ -636,6 +639,13 @@ final class WireModels
             'total_pages' => ['type' => 'integer', 'required' => false],
             'truncated' => ['type' => 'boolean', 'required' => false],
         ],
+        'v1ReadToken' => [
+            'manifest_version' => ['type' => 'integer', 'required' => false],
+            'namespace' => ['type' => 'string', 'required' => false],
+            'version' => ['type' => 'integer', 'required' => false],
+            'wal_origin' => ['type' => 'string', 'required' => false],
+            'wal_sequence' => ['type' => 'integer', 'required' => false],
+        ],
         'v1ReplaceDocumentsResponse' => [
             'indexed_count' => ['type' => 'integer', 'required' => false],
             'namespace' => ['type' => 'string', 'required' => false],
@@ -703,6 +713,7 @@ final class WireModels
             'query_text' => ['type' => 'string', 'required' => true],
             'rank' => ['type' => 'v1Rank', 'required' => false],
             'rank_by' => ['type' => 'object', 'required' => false],
+            'read_after' => ['type' => 'v1ReadToken', 'required' => false],
             'rerank' => ['type' => 'v1Rerank', 'required' => false],
             'search_after' => ['type' => 'list<string>', 'required' => false],
             'sort' => ['type' => 'list<object>', 'required' => false],

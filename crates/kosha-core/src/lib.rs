@@ -10,6 +10,7 @@ pub mod geo;
 pub mod prefix;
 pub mod rank;
 pub mod schema_evolution;
+pub mod snapshot;
 pub mod stopwords;
 pub mod synonyms;
 use std::collections::HashMap;
@@ -8291,6 +8292,9 @@ pub struct IndexRequest {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexResponse {
+    /// Opt-in lower-bound token for native local unsharded writes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_token: Option<snapshot::ReadToken>,
     pub indexed_count: usize,
     pub namespace: NamespaceId,
     /// Per document, in request order, when the request had a `condition`.
