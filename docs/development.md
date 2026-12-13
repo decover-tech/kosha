@@ -128,19 +128,33 @@ cluster as `kosha-service` (`:8080` HTTP, `:50051` gRPC). See
 [docs/local-development.md](local-development.md) — including how the
 OpenSearch → Kosha swap will work once the read/write path lands.
 
-### Search CPU scheduling experiments
+### Search CPU scheduling and batching
 
-`KOSHA_SEARCH_THREADS_PER_QUERY=2` enables shared two-worker search lanes.
+`KOSHA_SEARCH_THREADS_PER_QUERY=2` (the default) uses shared two-worker search lanes.
 The total search-lane worker count is bounded by the process's available CPU
 parallelism, rather than growing with HTTP handler count. Other server pools
 (indexing, global Rayon, and I/O) are separate; this is not a process-wide CPU
 quota. `0` retains the global-pool baseline. Requests share lanes and existing
 HTTP admission limits still apply; the scheduler does not promise tenant fairness.
+Initial hydration and HTTP admission happen before entering a lane. Waiting
+requests cannot occupy scoring workers; reranking and response construction also
+run outside the lanes.
 
-`KOSHA_SEARCH_SEGMENT_BATCH_SIZE=4` groups segment work into larger Rayon tasks.
-The default is `1`; this is task batching, not SIMD or a new scoring algorithm.
-The ordered global-WAND scoring queue retains its existing scheduling so its
-highest-bound-first pruning is preserved.
+`KOSHA_SEARCH_SEGMENT_BATCH_SIZE=0` (the default) adapts the task grain to
+segment count, current pool width, and active search count. Tiny namespaces
+and single-task map/scoring passes run inline. Explicit values 1–64 fix the
+grain. The global-WAND queue retains highest-bound-first ordering while
+reducing its worker count. BM25 also prepares term-invariant arithmetic once
+per list and scores single-term posting blocks in compact batches; this does
+not change scoring arithmetic or require SIMD.
+
+HTTP admission defaults to min(available CPU parallelism, 32) runnable searches.
+`KOSHA_MAX_CONCURRENT_SEARCHES` still overrides it, independently of lane width;
+I/O-heavy workloads may benefit from higher admission concurrency. To restore
+the previous scheduling policy set threads=0, batch=1, and max searches=32.
+
+See [the HTTP benchmark](../scripts/bench/query_cpu/README.md) for a reproducible
+before/after CPU/query comparison, raw measurements, and limitations.
 
 Compare `(threads, batch)` settings `(0, 1)`, `(1, 1)`, `(2, 1)`, `(2, 4)`,
 and `(4, 4)` on the same server and corpus. Restart between settings (both
