@@ -185,24 +185,27 @@ ANN structure when a segment is opened.
   floored at `KOSHA_KNN_BUDGET_FRACTION` (5%) of the namespace's centroids and
   capped by `KOSHA_KNN_BUDGET_MAX_CAP`. Filtered kNN widens it by the filter's
   selectivity, or scores passing documents exactly when few pass (#252).
-- **Namespace centroid routing** (#253, experimental and off by default).
-  With `KOSHA_KNN_NAMESPACE_CENTROIDS=1`, the indexer maintains a separate
-  directory of the existing segment centroids and posting IDs when it
-  observes a committed flush or publishes a compaction. A standalone
-  server maintains it directly when publishing a manifest.
-  Changes remove retired segments and read offsets only for new segments.
-  Eligible queries look up the global top `num_candidates` postings in the
-  directory instead of applying the percentage floor, so posting reads are
-  bounded by the request. Missing or stale directories and searches that
-  may need to refill (for example, filtered kNN) use the default planner.
-  This does not change the segment layout or eliminate segment opens.
-  In `tests/namespace_centroid_routing.rs` (kosha-query) going from 10 to
-  1,000 segments keeps probes at 10 with recall@10 1.0000 on both paths.
-  On the 10M bench it is measured with `knn_sweep=routing` (benchmark.yml),
-  which compares the default planner against routed queries at
-  `num_candidates` 100, 1,000, 2,000 and 5,700 (the default planner's
-  probe count there); `phase_centroids_mean` in the sweep table shows the
-  centroids each query scored.
+- **Namespace centroid routing** (#253). Query consumption defaults on,
+  including across shards. Existing valid format-1 directories remain usable.
+  `KOSHA_KNN_NAMESPACE_CENTROIDS=0` restores per-segment planning;
+  `KOSHA_SHARDED_KNN_CENTROIDS=0` disables cross-shard routing separately.
+  Directory production remains opt-in with `KOSHA_KNN_NAMESPACE_CENTROIDS=1`
+  on the indexer or standalone server. Production reads offsets only for new
+  segments, but parses, serializes and uploads the full directory on each
+  publication. Enable producers gradually while measuring ingest cost; safe
+  background production needs distributed publication/deletion fencing.
+  Eligible unfiltered cosine queries skip centroid cells using conservative
+  bounds while preserving the ordinary percentage floor and boundary ties.
+  Snapshots are validated once on load; malformed membership, posting IDs,
+  dimensions, radii or cell bounds fall back to per-segment planning. Missing
+  or stale snapshots, legacy columns, filters and transient tails also retain
+  the existing fallback. Missing/invalid directories are negative-cached for
+  30 seconds across manifest changes (subject to cache eviction), avoiding
+  repeated optional metadata reads; newly available directories can take that
+  long to become active. The segment layout and segment opens are unchanged.
+  Routing tests compare recall and probe counts at equal effective budgets.
+  No elapsed-time improvement is claimed: `knn_sweep=routing` in benchmark.yml
+  compares the paths; measure centroid scores, CPU, latency and recall together.
 - **Radius-aware ranking.** Postings are ranked by the triangle-inequality
   lower bound `max(0, distance(query, centroid) - radius)` instead of raw
   centroid distance, so a posting with an unremarkable centroid but a close

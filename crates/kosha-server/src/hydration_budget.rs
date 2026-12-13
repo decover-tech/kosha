@@ -733,13 +733,21 @@ impl RequestHydration {
         if self.shed.load(Ordering::Relaxed) {
             return false;
         }
-        let admitted = self
-            .fetched_bytes
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                let next = cur.checked_add(bytes)?;
-                (next <= self.ceiling).then_some(next)
-            })
-            .is_ok();
+        let mut current = self.fetched_bytes.load(Ordering::Relaxed);
+        let admitted = loop {
+            let Some(next) = current.checked_add(bytes).filter(|&n| n <= self.ceiling) else {
+                break false;
+            };
+            match self.fetched_bytes.compare_exchange_weak(
+                current,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break true,
+                Err(actual) => current = actual,
+            }
+        };
         if !admitted {
             self.shed.store(true, Ordering::Relaxed);
             return false;

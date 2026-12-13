@@ -4627,6 +4627,7 @@ mod tests {
         ignore_range: bool,
         delay: std::time::Duration,
         gets: std::sync::atomic::AtomicUsize,
+        requested_offsets: std::sync::Mutex<Vec<u64>>,
         /// Parts starting here fail once, then succeed.
         fail_once: std::sync::Mutex<Vec<u64>>,
         /// Parts starting here always fail.
@@ -4642,6 +4643,7 @@ mod tests {
                 ignore_range: false,
                 delay: std::time::Duration::ZERO,
                 gets: Default::default(),
+                requested_offsets: Default::default(),
                 fail_once: Default::default(),
                 fail_always: None,
                 replaced: false,
@@ -4666,6 +4668,7 @@ mod tests {
             let this = Arc::clone(self);
             Box::pin(async move {
                 this.gets.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                this.requested_offsets.lock().unwrap().push(start);
                 assert!(
                     start == 0 || if_match.as_deref() == Some("v1"),
                     "later parts are conditional"
@@ -4828,7 +4831,16 @@ mod tests {
             "{:?}",
             result.err()
         );
-        assert_eq!(source.gets(), 3, "one GET per part, none retried");
+        // The first failed conditional GET cancels remaining tasks; a sibling
+        // may not have started yet. Assert no offset was retried, not scheduling.
+        let mut offsets = source.requested_offsets.lock().unwrap().clone();
+        offsets.sort_unstable();
+        assert!(offsets.contains(&0) && offsets.iter().any(|&offset| offset > 0));
+        assert!(
+            offsets.windows(2).all(|pair| pair[0] != pair[1]),
+            "{offsets:?}"
+        );
+        assert!(offsets.iter().all(|offset| [0, 10, 20].contains(offset)));
         assert!(!dest.exists());
         assert!(files_in(&dir).is_empty(), "{:?}", files_in(&dir));
         assert_eq!(request.fetched_bytes(), 0);

@@ -3389,7 +3389,7 @@ impl AppState {
             wal_round_bytes,
             #[cfg(test)]
             wal_round_hook: Mutex::new(None),
-            namespace_centroids_enabled: kosha_segment::namespace_centroids::enabled(),
+            namespace_centroids_enabled: kosha_segment::namespace_centroids::maintenance_enabled(),
             // `None` when `KOSHA_ADMIN_BOOTSTRAP_KEY` switches it off (#346).
             admin_auth_key: auth::bootstrap_admin_key(),
             orgs: org_admin::OrgBackend::from_env(),

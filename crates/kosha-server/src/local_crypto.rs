@@ -39,9 +39,7 @@ impl std::fmt::Debug for LocalEncryptionKey {
 
 impl Drop for LocalEncryptionKey {
     fn drop(&mut self) {
-        for b in &mut self.0 {
-            *b = 0;
-        }
+        self.0.fill(0);
         compiler_fence(Ordering::SeqCst);
     }
 }

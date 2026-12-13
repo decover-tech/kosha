@@ -235,6 +235,8 @@ jobs:
     runs-on: ${{ vars.KOSHA_RUNNER || 'tachyon-ubuntu-24.04-4x' }}
     steps:
       - uses: actions/checkout@v4
+      - name: Reset Docker and bound retained build cache
+        run: scripts/ci/docker_reset.sh
       - run: docker build -t kosha:ci .
       # The README's 60-second quickstart, commands read from README.md,
       # against the image just built and this checkout's Python client. The

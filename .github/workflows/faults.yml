@@ -51,6 +51,7 @@ jobs:
         run: $COMPOSE up --build -d
 
       - name: Wait for both pods
+        id: stack_ready
         run: |
           for port in 8080 8081; do
             for i in $(seq 1 90); do
@@ -64,7 +65,9 @@ jobs:
         run: python3 scripts/faults/run_faults.py --out faults-report.json
 
       - name: Soak smoke (5 minutes)
-        if: ${{ !cancelled() }}
+        # Keep collecting soak evidence after a scenario failure, but never
+        # start a network workload when self-tests/startup/readiness failed.
+        if: ${{ !cancelled() && steps.stack_ready.outcome == 'success' }}
         run: |
           python3 scripts/soak/soak.py --smoke \
             --write-url http://localhost:8080 --query-url http://localhost:8081 \

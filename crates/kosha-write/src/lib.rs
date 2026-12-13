@@ -7412,7 +7412,7 @@ impl Indexer {
             .into_iter()
             .flatten()
             .filter_map(|bytes| Some((bytes, serde_json::from_slice::<Snapshot>(bytes).ok()?)))
-            .filter(|(_, s)| s.directory.is_supported())
+            .filter(|(_, s)| s.directory.validate().is_ok())
             .max_by_key(|(_, s)| s.version);
         let ids = || {
             manifest
@@ -7465,6 +7465,9 @@ impl Indexer {
             snapshot.directory.insert_segment(&id.0, columns);
         }
         snapshot.version = manifest.version;
+        snapshot.directory.validate().map_err(|reason| {
+            KoshaError::CorruptSegment(format!("invalid namespace centroid metadata: {reason}"))
+        })?;
         let bytes = serde_json::to_vec(&snapshot)?;
         std::fs::create_dir_all(path.parent().unwrap())?;
         kosha_core::atomic_write(&path, &bytes)?;

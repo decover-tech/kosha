@@ -7011,12 +7011,8 @@ fn knn_segment_prune_from_env() -> bool {
 }
 
 fn sharded_knn_centroids_from_env() -> bool {
-    matches!(
-        std::env::var("KOSHA_SHARDED_KNN_CENTROIDS")
-            .ok()
-            .as_deref()
-            .map(str::trim),
-        Some("1") | Some("true") | Some("on")
+    kosha_segment::namespace_centroids::enabled_value(
+        std::env::var("KOSHA_SHARDED_KNN_CENTROIDS").ok().as_deref(),
     )
 }
 
@@ -8310,7 +8306,7 @@ pub struct Searcher {
     knn_segment_nprobe: usize,
     knn_namespace_centroids: bool,
     /// Load and merge per-shard namespace centroid snapshots on sharded
-    /// namespaces (sharding v2 P1-4). Default from `KOSHA_SHARDED_KNN_CENTROIDS`, off.
+    /// namespaces (sharding v2 P1-4). Default from `KOSHA_SHARDED_KNN_CENTROIDS`, on.
     sharded_knn_centroids: bool,
     namespace_centroids: Mutex<NamespaceCentroidCache>,
     namespace_centroid_source: Option<Box<NamespaceCentroidSource>>,
@@ -8334,7 +8330,9 @@ type NamespaceCentroidSource = dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync;
 
 const NAMESPACE_CENTROID_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const NAMESPACE_CENTROID_CACHE_ENTRIES: usize = 64;
-const NAMESPACE_CENTROID_MISS_TTL: Duration = Duration::from_secs(1);
+// Production is optional. Avoid retrying a missing/invalid directory on every
+// manifest publication; baseline planning remains available during this delay.
+const NAMESPACE_CENTROID_MISS_TTL: Duration = Duration::from_secs(30);
 
 struct CachedNamespaceCentroids {
     key: CorpusKey,
@@ -8355,7 +8353,9 @@ impl NamespaceCentroidCache {
         key: &CorpusKey,
         matches: impl Fn(&NamespaceCentroidSnapshot) -> bool,
     ) -> Option<Option<Arc<NamespaceCentroidSnapshot>>> {
-        let index = self.entries.iter().position(|entry| &entry.key == key)?;
+        let index = self.entries.iter().position(|entry| {
+            &entry.key == key || (entry.key.0 == key.0 && entry.snapshot.is_none())
+        })?;
         let entry = self.entries.remove(index)?;
         let hit = match &entry.snapshot {
             Some(snapshot) if matches(snapshot) => Some(Arc::clone(snapshot)),
@@ -8847,7 +8847,7 @@ impl Searcher {
     }
 
     /// Enable or disable per-shard namespace centroid planning on sharded
-    /// namespaces (sharding v2 P1-4, `KOSHA_SHARDED_KNN_CENTROIDS`, default off).
+    /// namespaces (sharding v2 P1-4, `KOSHA_SHARDED_KNN_CENTROIDS`, default on).
     pub fn with_sharded_knn_centroids(mut self, on: bool) -> Self {
         self.sharded_knn_centroids = on;
         self
@@ -8886,8 +8886,19 @@ impl Searcher {
         let path = format!("{}/{FILE_NAME}", namespace.0);
         let decode = |bytes: Vec<u8>| {
             serde_json::from_slice::<NamespaceCentroidSnapshot>(&bytes)
+                .map_err(|error| {
+                    eprintln!("WARN: malformed namespace centroid snapshot for {}: {error}; using per-segment planning", namespace.0);
+                })
                 .ok()
                 .filter(matches)
+                .filter(|snapshot| {
+                    if let Err(reason) = snapshot.directory.validate() {
+                        eprintln!("WARN: invalid namespace centroid snapshot for {}: {reason}; using per-segment planning", namespace.0);
+                        false
+                    } else {
+                        true
+                    }
+                })
         };
         let snapshot = std::fs::read(self.data_dir.join(&path))
             .ok()
@@ -10039,7 +10050,8 @@ impl Searcher {
                 .max(requested)
                 .min(total_eligible_postings)
             } else {
-                requested
+                effective_knn_budget(requested, total_eligible_postings)
+                    .min(total_eligible_postings)
             };
 
             if lookup_limit > 0 {
@@ -10138,9 +10150,20 @@ impl Searcher {
                         for (seg, posting, score) in hits {
                             selected.entry(seg).or_default().push((posting, score));
                         }
+                        // Retain every boundary-tied segment until the same
+                        // manifest-order water filling as the baseline planner
+                        // assigns its share of the global probe budget.
+                        let tie_counts: Vec<_> = probed.iter().map(|info| {
+                            count_below_and_tied(
+                                selected.get(&info.segment_id.0).into_iter().flatten().map(|(_, score)| *score),
+                                cutoff,
+                            )
+                        }).collect();
+                        let caps = per_segment_tie_caps(&tie_counts, lookup_limit);
                         plan.rankings = probed
                             .iter()
-                            .map(|info| {
+                            .zip(caps)
+                            .map(|(info, cap)| {
                                 let id = info.segment_id;
                                 let postings = info.centroids.unwrap();
                                 let candidates =
@@ -10151,7 +10174,7 @@ impl Searcher {
                                         postings,
                                         candidates,
                                         cutoff,
-                                        lookup_limit,
+                                        cap,
                                     ),
                                 )
                             })
@@ -20980,6 +21003,64 @@ mod tests {
         cache.entries.front_mut().unwrap().loaded_at -= NAMESPACE_CENTROID_MISS_TTL;
         assert!(cache.get(&key("a"), |_| true).is_none());
         assert_eq!(cache.bytes, bytes);
+    }
+
+    #[test]
+    fn namespace_centroid_missing_source_is_retried_only_after_expiry() {
+        let root = tempfile::tempdir().unwrap();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let source_reads = Arc::clone(&reads);
+        let searcher =
+            Searcher::new(root.path().into()).with_namespace_centroid_source(move |_| {
+                source_reads.fetch_add(1, Ordering::Relaxed);
+                None
+            });
+        let ns = NamespaceId("missing".into());
+        for version in 1..10 {
+            assert!(searcher
+                .load_centroid_snapshot(&ns, version, &["segment"])
+                .is_none());
+        }
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        searcher
+            .namespace_centroids
+            .lock()
+            .unwrap()
+            .entries
+            .front_mut()
+            .unwrap()
+            .loaded_at -= NAMESPACE_CENTROID_MISS_TTL;
+        assert!(searcher
+            .load_centroid_snapshot(&ns, 10, &["segment"])
+            .is_none());
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn namespace_centroid_negative_cache_survives_manifest_changes_but_positive_does_not() {
+        let mut cache = NamespaceCentroidCache::default();
+        let first = ("a".to_owned(), 1, 10, false);
+        let newer = ("a".to_owned(), 2, 20, false);
+        cache.insert(first.clone(), None, 100);
+        assert!(matches!(
+            cache.get(&newer, |_| panic!("negative cache has no snapshot")),
+            Some(None)
+        ));
+        cache.entries.front_mut().unwrap().loaded_at -= NAMESPACE_CENTROID_MISS_TTL;
+        assert!(cache.get(&newer, |_| true).is_none());
+        assert_eq!(cache.bytes, 0);
+        let snapshot = Arc::new(NamespaceCentroidSnapshot {
+            version: 1,
+            directory: Default::default(),
+        });
+        cache.insert(first.clone(), Some(snapshot), 100);
+        assert!(cache.get(&newer, |_| true).is_none());
+        assert!(matches!(
+            cache.get(&first, |s| s.version == 1),
+            Some(Some(_))
+        ));
+        assert!(cache.get(&first, |_| false).is_none());
+        assert_eq!(cache.bytes, 0);
     }
 
     /// #195: each requested field is marked up with its own tags; a
