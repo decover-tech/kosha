@@ -948,3 +948,54 @@ fn a_doc_id_repeated_in_a_batch_meters_only_its_last_copy() {
     ];
     assert_eq!(usage::documents_vector_dimensions(&documents), 2 + 6);
 }
+
+#[test]
+fn owned_segment_bytes_uses_persisted_manifest_size_bytes() {
+    let dir = test_dir();
+    let state = AppState::new(dir.clone());
+    let ns = NamespaceId("acme/docs".into());
+
+    // 1. Flushed namespace populates ManifestEntry::size_bytes in the committed manifest.
+    ok(call(
+        &state,
+        "acme",
+        "POST /v1/namespaces/docs/documents",
+        serde_json::json!({"documents": [doc("d1", "persisted segment size test")]}),
+    ));
+    ok(call(
+        &state,
+        "acme",
+        "POST /v1/namespaces/docs/flush",
+        serde_json::json!({}),
+    ));
+    let committed = state
+        .controller
+        .lock()
+        .unwrap()
+        .manifest_cloned(&ns)
+        .expect("committed manifest");
+    assert_eq!(committed.segments.len(), 1);
+    let expected = local_dir_bytes(&state.data_dir.join("acme/docs")).unwrap();
+    assert_eq!(committed.segments[0].size_bytes, Some(expected));
+    assert_eq!(
+        usage::owned_segment_bytes(&state, &ns, &committed, true),
+        Some(expected)
+    );
+
+    // 2. Even when local files are absent (e.g. cold pod), owned_segment_bytes
+    //    sums persisted ManifestEntry::size_bytes directly without listing S3.
+    let synthetic = kosha_core::Manifest {
+        version: 2,
+        segments: vec![
+            kosha_core::ManifestEntry::new(kosha_core::SegmentId("missing-1".into()), 5)
+                .with_size_bytes(Some(12_345)),
+            kosha_core::ManifestEntry::new(kosha_core::SegmentId("missing-2".into()), 7)
+                .with_size_bytes(Some(67_890)),
+        ],
+        ..Default::default()
+    };
+    assert_eq!(
+        usage::owned_segment_bytes(&state, &ns, &synthetic, true),
+        Some(12_345 + 67_890)
+    );
+}

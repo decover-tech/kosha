@@ -194,6 +194,7 @@ fn build_corpus(root: &Path, docs: usize, blocked_v9: bool) -> Manifest {
         manifest.segments.push(ManifestEntry {
             segment_id: id,
             doc_count: footer.doc_count,
+            size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: blocked_v9,
         });

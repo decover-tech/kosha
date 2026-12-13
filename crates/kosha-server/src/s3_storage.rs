@@ -6174,6 +6174,7 @@ mod error_path_tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("keep".into()),
                 doc_count: 1,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],

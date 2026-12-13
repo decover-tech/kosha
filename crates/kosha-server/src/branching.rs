@@ -1403,6 +1403,7 @@ mod tests {
             manifest.segments.push(kosha_core::ManifestEntry {
                 segment_id: kosha_core::SegmentId(format!("acme_big-{i:06}")),
                 doc_count: 25_000,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             });

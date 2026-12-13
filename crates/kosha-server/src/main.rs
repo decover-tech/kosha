@@ -21432,6 +21432,14 @@ impl CompactionStorage for AppState {
             ns_cache.retain(|id, _| live_ids.contains(id));
             ns_cache.clone()
         };
+        // Seed from persisted ManifestEntry::size_bytes so a freshly started
+        // indexer pod skips cold S3 LIST calls for segments that already record
+        // their byte size in the manifest.
+        for entry in &manifest.segments {
+            if let Some(bytes) = entry.size_bytes.filter(|&b| b > 0) {
+                remote.entry(entry.segment_id.clone()).or_insert(bytes);
+            }
+        }
 
         #[cfg(feature = "s3")]
         if let Some(ref s3) = self.s3_storage {
@@ -22075,6 +22083,7 @@ fn manifest_from_footers(footers: Vec<kosha_core::Footer>) -> kosha_core::Manife
         segments.push(kosha_core::ManifestEntry {
             segment_id: footer.segment_id.clone(),
             doc_count: footer.doc_count,
+            size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
         });
@@ -22214,6 +22223,18 @@ fn handle_import_namespace(body: &[u8], _tenant: &str, state: &AppState) -> Stri
         }
 
         let mut manifest = manifest_from_footers(footers);
+        // Best-effort: record S3 segment sizes on imported ManifestEntries so
+        // dashboards and usage metering know byte sizes immediately without
+        // waiting for a future compaction or S3 listing.
+        if let Ok(sizes) = s3.segment_sizes(&ns.0, |_| true) {
+            for entry in &mut manifest.segments {
+                if let Some(&bytes) = sizes.get(&entry.segment_id.0) {
+                    if bytes > 0 {
+                        entry.size_bytes = Some(bytes);
+                    }
+                }
+            }
+        }
         // Footers carry each segment's analysis, so search needs nothing
         // else; keep a schema this node already knows for future writes.
         manifest.schema = state
@@ -25731,6 +25752,7 @@ mod tests {
             segments: vec![kosha_core::ManifestEntry {
                 segment_id: kosha_core::SegmentId(segment.into()),
                 doc_count: 1,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -29969,18 +29991,21 @@ mod tests {
                 kosha_core::ManifestEntry {
                     segment_id: kosha_core::SegmentId("seg-1".into()),
                     doc_count: 10,
+                    size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
                 },
                 kosha_core::ManifestEntry {
                     segment_id: kosha_core::SegmentId("seg-2".into()),
                     doc_count: 10,
+                    size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
                 },
                 kosha_core::ManifestEntry {
                     segment_id: kosha_core::SegmentId("seg-3".into()),
                     doc_count: 10,
+                    size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
                 },
@@ -32664,6 +32689,7 @@ mod tests {
             segments: vec![kosha_core::ManifestEntry {
                 segment_id: kosha_core::SegmentId("seg-1".into()),
                 doc_count: 10,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -33091,6 +33117,7 @@ mod tests {
             segments: vec![kosha_core::ManifestEntry {
                 segment_id: kosha_core::SegmentId("seg".into()),
                 doc_count: 2000,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -33152,6 +33179,7 @@ mod tests {
             segments: vec![kosha_core::ManifestEntry {
                 segment_id: kosha_core::SegmentId("seg-1".into()),
                 doc_count: 10,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],

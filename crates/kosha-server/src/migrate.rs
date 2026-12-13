@@ -842,6 +842,7 @@ mod tests {
             segments: vec![kosha_core::ManifestEntry {
                 segment_id: kosha_core::SegmentId(segment.into()),
                 doc_count: 1,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],

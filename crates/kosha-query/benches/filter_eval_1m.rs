@@ -182,6 +182,7 @@ fn main() {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s0".into()),
                 doc_count: docs as u32,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -357,6 +358,7 @@ fn bench_geo_segment_pruning(work: &std::path::Path, total_docs: usize, iters: u
         entries.push(ManifestEntry {
             segment_id: SegmentId(seg_id),
             doc_count: per_seg as u32,
+            size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
         });
