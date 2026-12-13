@@ -64,16 +64,17 @@ spec:
             periodSeconds: 5
             failureThreshold: 2
           env:
-            # Parsed-segment cache (RAM). See the stage patch for why
-            # SC 16 + C 4 = W 20.
+            # Parsed-segment cache (RAM) sized for 64 GiB r6i.2xlarge nodes so
+            # 776-segment mega-matters (Haven Health) stay resident without
+            # LRU thrashing. Preserves SC (32) + C (4) <= W (40) <= limit (52).
             - name: KOSHA_SEGMENT_CACHE_MAX_BYTES
-              value: "17179869184"
+              value: "34359738368"
             # Disk cache on the pod's EBS volume (100Gi, below).
             - name: KOSHA_CACHE_MAX_BYTES
               value: "68719476736"
             # Live-bytes admission watermark (RAM): queue/429 instead of OOM.
             - name: KOSHA_SEGMENT_LIVE_MAX_BYTES
-              value: "21474836480"
+              value: "42949672960"
             - name: KOSHA_VECTOR_POSTINGS_CACHE_MAX_BYTES
               value: "4294967296"
             # No KOSHA_WARMUP_NAMESPACES on purpose: Decover keeps every
@@ -95,17 +96,21 @@ spec:
             # budget on 12.5 Gbps r6i.2xlarge nodes (bodies stream to disk).
             - name: KOSHA_HYDRATE_BYTE_BUDGET
               value: "2147483648"
+            # Align server-side search deadline with Decover's 60 s query
+            # timeout so cold mega-matter hydration/scoring is not shed at 30 s.
+            - name: KOSHA_SEARCH_DEADLINE_MS
+              value: "55000"
             # In-flight searches get 60 s to finish after SIGTERM.
             - name: KOSHA_HTTP_SHUTDOWN_GRACE_SECS
               value: "60"
           resources:
             requests:
-              cpu: "2"
+              cpu: "4"
               memory: "16Gi"
               ephemeral-storage: "10Gi"
             limits:
-              cpu: "4"
-              memory: "40Gi"
+              cpu: "7"
+              memory: "52Gi"
               ephemeral-storage: "40Gi"
       volumes:
         # Per-pod EBS volume instead of emptyDir: a full cache cannot fill the

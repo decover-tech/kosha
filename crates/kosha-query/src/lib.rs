@@ -7422,6 +7422,76 @@ struct KnnRankedPostings {
     exact_centroids: usize,
 }
 
+/// Counts `(strictly_below, tied_at_cutoff)` for one segment's posting scores
+/// against `cutoff`.
+fn count_below_and_tied(scores: impl IntoIterator<Item = f32>, cutoff: f32) -> (usize, usize) {
+    let mut below = 0usize;
+    let mut tied = 0usize;
+    for s in scores {
+        if s < cutoff {
+            below += 1;
+        } else if s == cutoff {
+            tied += 1;
+        }
+    }
+    (below, tied)
+}
+
+/// Computes per-segment `max_probes` caps so the global count of postings with
+/// `score <= cutoff` across all segments never exceeds `budget` even when many
+/// centroids tie at `score == cutoff` (e.g. duplicate or placeholder vectors).
+///
+/// Fast path: when `sum(strict + tied) <= budget` (no tie overflow), every
+/// segment keeps `budget` unchanged. On overflow, every segment keeps 100% of
+/// its strictly-better postings (`score < cutoff`) plus a deterministic
+/// water-filled share of `budget - total_strict` tied postings. Segments with
+/// zero tied postings keep `budget` so pruned/unpruned plans stay identical.
+fn per_segment_tie_caps(counts: &[(usize, usize)], budget: usize) -> Vec<usize> {
+    let total_strict: usize = counts.iter().map(|&(s, _)| s).sum();
+    let total_tied: usize = counts.iter().map(|&(_, t)| t).sum();
+    if total_strict.saturating_add(total_tied) <= budget {
+        return vec![budget; counts.len()];
+    }
+    let mut remaining = budget.saturating_sub(total_strict);
+    let mut tie_alloc = vec![0usize; counts.len()];
+    let mut active: Vec<usize> = counts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &(_, t))| (t > 0).then_some(i))
+        .collect();
+    while remaining > 0 && !active.is_empty() {
+        if remaining < active.len() {
+            for &idx in &active[..remaining] {
+                tie_alloc[idx] += 1;
+            }
+            break;
+        }
+        let share = remaining / active.len();
+        let mut next_active = Vec::with_capacity(active.len());
+        for &idx in &active {
+            let room = counts[idx].1 - tie_alloc[idx];
+            let give = share.min(room);
+            tie_alloc[idx] += give;
+            remaining -= give;
+            if tie_alloc[idx] < counts[idx].1 {
+                next_active.push(idx);
+            }
+        }
+        active = next_active;
+    }
+    counts
+        .iter()
+        .enumerate()
+        .map(|(i, &(strict, tied))| {
+            if tied == 0 {
+                budget
+            } else {
+                strict.saturating_add(tie_alloc[i])
+            }
+        })
+        .collect()
+}
+
 /// Picks the global probe cutoff over `sources`' postings and ranks each
 /// source's postings inside it. `budget` is the query's probe budget (the
 /// cutoff is its `budget`-th smallest score, and no segment gets more
@@ -7533,6 +7603,14 @@ fn knn_rank_postings_of<S: KnnPlanSource>(
     let scored = all.len();
     let (cutoff, rule) =
         knn_budget_cutoff_of(&mut all, cutoff_total.unwrap_or(scored), budget, relative);
+    let tie_counts: Vec<(usize, usize)> = scores
+        .iter()
+        .map(|s| match s {
+            Some(v) => count_below_and_tied(v.iter().copied(), cutoff),
+            None => (0, 0),
+        })
+        .collect();
+    let seg_caps = per_segment_tie_caps(&tie_counts, budget);
     // Hand every probed segment its postings inside the cutoff, ranked
     // (#436). The scores are the ones the cutoff was just picked from, so
     // the segment's ranking and the cutoff cannot drift apart, and the
@@ -7541,8 +7619,9 @@ fn knn_rank_postings_of<S: KnnPlanSource>(
     // all of them.
     let rankings = scores
         .into_iter()
-        .map(|scores| {
-            scores.map(|scores| kosha_segment::KnnSegmentRanking::new(scores, cutoff, budget))
+        .zip(seg_caps)
+        .map(|(scores, cap)| {
+            scores.map(|scores| kosha_segment::KnnSegmentRanking::new(scores, cutoff, cap))
         })
         .collect();
     KnnRankedPostings {
@@ -7666,20 +7745,29 @@ fn knn_rank_postings_two_stage<S: KnnPlanSource>(
         return None;
     }
     let (cutoff, rule) = knn_budget_cutoff_of(&mut all, cutoff_total, budget, relative);
+    let tie_counts: Vec<(usize, usize)> = stage2
+        .iter()
+        .map(|stage| match stage {
+            Stage2::Exact(scores) => count_below_and_tied(scores.iter().copied(), cutoff),
+            Stage2::Candidates(candidates, _) => {
+                count_below_and_tied(candidates.iter().map(|&(_, s)| s), cutoff)
+            }
+        })
+        .collect();
+    let seg_caps = per_segment_tie_caps(&tie_counts, budget);
     let rankings = sources
         .par_iter()
         .zip(stage2)
-        .map(|(source, stage)| {
+        .zip(seg_caps)
+        .map(|((source, stage), cap)| {
             Some(match stage {
-                Stage2::Exact(scores) => {
-                    kosha_segment::KnnSegmentRanking::new(scores, cutoff, budget)
-                }
+                Stage2::Exact(scores) => kosha_segment::KnnSegmentRanking::new(scores, cutoff, cap),
                 Stage2::Candidates(candidates, _) => {
                     kosha_segment::KnnSegmentRanking::from_candidates(
                         source.postings(),
                         &candidates,
                         cutoff,
-                        budget,
+                        cap,
                     )
                 }
             })
@@ -8937,6 +9025,10 @@ impl Searcher {
     /// skip opening `inverted.idx` and/or `doc_store.offsets` when not needed.
     /// On a cache hit where a later query requires a previously skipped file,
     /// that file is loaded on demand into the same cached [`SegmentReader`].
+    pub fn invalidate_segment(&self, namespace: &str, segment_id: &str) {
+        let _ = self.segment_cache.remove_segment(namespace, segment_id);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn open_segment_lazy(
         &self,
@@ -8952,16 +9044,23 @@ impl Searcher {
     ) -> Result<Arc<TrackedSegment>, KoshaError> {
         let key = (namespace.to_string(), segment_id.to_string(), load_vectors);
         if let Some(cached) = self.segment_cache.get(&key) {
-            if load_inverted {
-                cached.ensure_inverted_loaded()?;
+            let footer_stale = footer.as_ref().is_some_and(|expected| {
+                cached.footer().vector_fields != expected.vector_fields
+                    || cached.footer().filter_columns != expected.filter_columns
+            });
+            if !footer_stale {
+                if load_inverted {
+                    cached.ensure_inverted_loaded()?;
+                }
+                if load_doc_store {
+                    cached.ensure_doc_store_loaded()?;
+                }
+                if let Some(stats) = stats {
+                    stats.cached.fetch_add(1, Ordering::Relaxed);
+                }
+                return Ok(cached);
             }
-            if load_doc_store {
-                cached.ensure_doc_store_loaded()?;
-            }
-            if let Some(stats) = stats {
-                stats.cached.fetch_add(1, Ordering::Relaxed);
-            }
-            return Ok(cached);
+            let _ = self.segment_cache.remove_segment(namespace, segment_id);
         }
         let t_open = Instant::now();
         let approx_bytes = approx_segment_bytes(&seg_dir, load_vectors);
@@ -9818,16 +9917,29 @@ impl Searcher {
         }
         let all_cosine = first_metric.is_none_or(|m| m == DistanceMetric::Cosine);
         let selectivity = restricted.then(|| {
-            let (passing, docs) = probed
+            let (passing, denom) = probed
                 .iter()
-                .filter_map(|info| info.passing)
+                .filter_map(|info| {
+                    let (passing, docs) = info.passing?;
+                    // Sparse vector columns (e.g. only 0.02%–5% of docs carry a
+                    // vector): measure filter selectivity against indexed
+                    // vectors rather than total `doc_count`, so a filter that
+                    // selects all vector-bearing docs (`__hasVector=true`) is
+                    // not falsely widened 8x.
+                    let vec_docs: usize = info
+                        .reader
+                        .as_ref()
+                        .and_then(|r| r.vector_field_count(&knn.field))
+                        .map_or(docs as usize, |c| (c as usize).min(docs as usize));
+                    Some((passing.min(vec_docs), vec_docs))
+                })
                 .fold((0u64, 0u64), |(p, d), (passing, docs)| {
                     (p + passing as u64, d + docs as u64)
                 });
-            if docs == 0 {
+            if denom == 0 {
                 1.0
             } else {
-                passing as f64 / docs as f64
+                (passing as f64 / denom as f64).min(1.0)
             }
         });
         let alpha = kosha_segment::knn_probe_radius_alpha();
@@ -44269,5 +44381,82 @@ mod unseen_bm25_pruning_tests {
             .map(|r| r.doc_id.0.as_str())
             .collect();
         assert_eq!(ids_mixed, vec!["mixed-1"]);
+    }
+
+    #[test]
+    fn per_segment_tie_caps_enforces_global_budget_under_massive_ties() {
+        // Simulates 100 segments where 95% of postings tie at `score == cutoff`
+        // (e.g. placeholder vectors): global admitted postings must equal `budget`,
+        // never `budget * num_segments`.
+        struct MockSource(Vec<f32>);
+        impl KnnPlanSource for MockSource {
+            fn postings(&self) -> usize {
+                self.0.len()
+            }
+            fn scores(&self) -> Option<Vec<f32>> {
+                Some(self.0.clone())
+            }
+            fn score_bounds(&self) -> Option<kosha_segment::KnnCentroidScoreBounds> {
+                // Exact tight bounds to exercise the two-stage path too.
+                Some(kosha_segment::KnnCentroidScoreBounds {
+                    lower: self.0.clone(),
+                    upper: self.0.clone(),
+                })
+            }
+            fn scores_for(&self, postings: &[u32]) -> Option<Vec<f32>> {
+                Some(postings.iter().map(|&i| self.0[i as usize]).collect())
+            }
+            fn score_floor(&self) -> Option<f32> {
+                self.0.iter().copied().reduce(f32::min)
+            }
+        }
+
+        let mut sources = Vec::new();
+        for seg in 0..50usize {
+            let mut s = Vec::with_capacity(200);
+            // 4 strictly closer real postings per segment (200 total),
+            // 196 tied placeholder postings at 0.97 per segment (9,800 total).
+            for r in 0..4usize {
+                s.push(0.10 + (seg as f32) * 0.001 + (r as f32) * 0.0001);
+            }
+            s.resize(200, 0.97);
+            sources.push(MockSource(s));
+        }
+
+        // Budget = 500 > 200 real postings, so cutoff lands on the tie 0.97.
+        let single = knn_rank_postings(&sources, 500, None, false);
+        let two_stage = knn_rank_postings(&sources, 500, None, true);
+        let pruned = knn_rank_postings_with(&sources, 500, None, true, true);
+
+        let budgeted_of = |plan: &KnnRankedPostings| -> Vec<Vec<u32>> {
+            plan.rankings
+                .iter()
+                .map(|r| r.as_ref().unwrap().budgeted().to_vec())
+                .collect()
+        };
+        let total_single: usize = single
+            .rankings
+            .iter()
+            .flatten()
+            .map(|r| r.budgeted().len())
+            .sum();
+        assert_eq!(
+            total_single, 500,
+            "global admitted postings must equal budget"
+        );
+        assert_eq!(single.cutoff, two_stage.cutoff);
+        assert_eq!(single.rule, two_stage.rule);
+        assert_eq!(
+            budgeted_of(&single),
+            budgeted_of(&two_stage),
+            "two-stage tie capping must match single-stage bit-for-bit"
+        );
+        assert_eq!(single.cutoff, pruned.cutoff);
+        assert_eq!(single.rule, pruned.rule);
+        assert_eq!(
+            budgeted_of(&single),
+            budgeted_of(&pruned),
+            "pruned tie capping must match unpruned bit-for-bit"
+        );
     }
 }
