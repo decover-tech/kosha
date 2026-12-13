@@ -179,6 +179,18 @@ impl FlushQueue {
         self.ready.notify_all();
     }
 
+    /// Whether `namespace` has an unexpired deferred retry waiting, so periodic
+    /// callers such as the idle-flush timer do not override its backoff.
+    pub(crate) fn is_deferred(&self, namespace: &NamespaceId) -> bool {
+        let now = Instant::now();
+        self.queue
+            .lock()
+            .unwrap()
+            .deferred
+            .get(namespace)
+            .is_some_and(|(_, at)| *at > now)
+    }
+
     /// The oldest queued namespace no worker is flushing, claimed for the
     /// caller, and the pass it needs; blocks until there is one. Pair with
     /// [`FlushQueue::done`].
@@ -398,7 +410,10 @@ mod tests {
         // A deferral merges with a waiting one: earlier time, larger pass.
         let later = Instant::now() + Duration::from_secs(3600);
         queue.defer(&a, Pass::Publish, later);
+        assert!(queue.is_deferred(&a));
+        assert!(!queue.is_deferred(&b));
         queue.defer(&a, Pass::Flush, Instant::now());
+        assert!(!queue.is_deferred(&a));
         assert_eq!(queue.pop(), (a.clone(), Pass::Flush));
         queue.done(&a);
         assert!(queue.idle());

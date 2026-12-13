@@ -1314,9 +1314,57 @@ impl S3Storage {
         Ok(headers)
     }
 
+    /// Resolve SSE headers for a batch of logical paths before entering
+    /// `self.rt.block_on(...)`: `tenant_kms_key_lookup` calls into the control
+    /// store (`PgStore::tenant_kms_key_id`), which runs its own Tokio
+    /// `block_on` and panics if invoked from inside `self.rt`.
+    ///
+    /// Deduplicates lookups per tenant within the batch so a multi-segment
+    /// upload makes one control-plane query per tenant instead of one per
+    /// segment or file.
+    fn resolve_sse_batch<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a str>,
+    ) -> Vec<Result<Option<ObjectSse>, KoshaError>> {
+        let mut by_tenant: std::collections::HashMap<Option<String>, Option<ObjectSse>> =
+            std::collections::HashMap::new();
+        let mut failed_tenants: std::collections::HashMap<Option<String>, String> =
+            std::collections::HashMap::new();
+        paths
+            .into_iter()
+            .map(|path| {
+                let tenant = sse::tenant_of_path(path).map(str::to_owned);
+                if let Some(sse) = by_tenant.get(&tenant) {
+                    return Ok(sse.clone());
+                }
+                if let Some(msg) = failed_tenants.get(&tenant) {
+                    return Err(KoshaError::ControlPlane(msg.clone()));
+                }
+                match self.sse_for_path(path) {
+                    Ok(sse) => {
+                        by_tenant.insert(tenant, sse.clone());
+                        Ok(sse)
+                    }
+                    Err(e) => {
+                        failed_tenants.insert(tenant, e.to_string());
+                        Err(e)
+                    }
+                }
+            })
+            .collect()
+    }
+
     #[cfg(feature = "postgres")]
     pub fn set_tenant_kms_key_store(&mut self, store: kosha_control::PgStore) {
         self.tenant_kms_key_lookup = Some(Box::new(move |tenant| store.tenant_kms_key_id(tenant)));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_tenant_kms_key_lookup_for_test(
+        &mut self,
+        lookup: impl Fn(&str) -> Result<Option<String>, KoshaError> + Send + Sync + 'static,
+    ) {
+        self.tenant_kms_key_lookup = Some(Box::new(lookup));
     }
 
     /// Whether the store is GCS (`KOSHA_OBJECT_STORE=gcs`).
@@ -1432,10 +1480,32 @@ impl S3Storage {
         let bytes = Arc::new(tokio::sync::Semaphore::new(0));
         let mut budget_kib: u64 = 0;
         let mut batch = UploadBatch::default();
+        // Resolve per-tenant SSE headers outside `self.rt.block_on(...)`:
+        // `PgStore::tenant_kms_key_id` drives its own Tokio runtime via
+        // `block_on` and panics if called from inside `self.rt`.
+        let commit_paths: Vec<String> = logical_dirs
+            .iter()
+            .map(|dir| {
+                dir.join(segment_commit::COMMIT_FILE)
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        let mut sse_by_dir = self
+            .resolve_sse_batch(commit_paths.iter().map(String::as_str))
+            .into_iter();
         self.rt.block_on(async {
-            for (i, logical_dir) in logical_dirs.iter().enumerate() {
-                let (mut files, commit_path, sse) = match self.list_segment_files(logical_dir) {
-                    Ok(listed) => listed,
+            for (i, (logical_dir, commit_path)) in logical_dirs.iter().zip(commit_paths).enumerate()
+            {
+                let sse = match sse_by_dir.next().expect("one sse entry per dir") {
+                    Ok(sse) => sse,
+                    Err(e) => {
+                        batch.first_error.get_or_insert(e);
+                        continue;
+                    }
+                };
+                let mut files = match self.list_segment_files(logical_dir) {
+                    Ok(files) => files,
                     Err(e) => {
                         batch.first_error.get_or_insert(e);
                         continue;
@@ -1606,14 +1676,13 @@ impl S3Storage {
     }
 
     /// The data files of one local segment directory as `(name, path,
-    /// size)`, sorted by name, with its `_COMMIT` path and SSE. A local
-    /// `_COMMIT` from an earlier attempt is rebuilt, never uploaded ahead
-    /// of the files it vouches for. In-progress atomic-write temps are
-    /// never segment data: writer temps are `.{name}.tmp.{pid}.{n}`,
-    /// hydration temps `{stem}.tmp.{pid}.{n}`. Deletion generations are
-    /// uploaded with the manifest that references them, not as segment
-    /// data, so GC can drop a superseded one without breaking this
-    /// segment's `_COMMIT`.
+    /// size)`, sorted by name. A local `_COMMIT` from an earlier attempt is
+    /// rebuilt, never uploaded ahead of the files it vouches for. In-progress
+    /// atomic-write temps are never segment data: writer temps are
+    /// `.{name}.tmp.{pid}.{n}`, hydration temps `{stem}.tmp.{pid}.{n}`.
+    /// Deletion generations are uploaded with the manifest that references
+    /// them, not as segment data, so GC can drop a superseded one without
+    /// breaking this segment's `_COMMIT`.
     fn list_segment_files(&self, logical_dir: &Path) -> Result<ListedSegment, KoshaError> {
         let local_dir = Path::new(&self.local.root).join(logical_dir);
         let mut files = Vec::new();
@@ -1636,12 +1705,7 @@ impl S3Storage {
             files.push((name, entry.path(), meta.len()));
         }
         files.sort_by(|a, b| a.0.cmp(&b.0));
-        let commit_path = logical_dir
-            .join(segment_commit::COMMIT_FILE)
-            .to_string_lossy()
-            .into_owned();
-        let sse = self.sse_for_path(&commit_path)?;
-        Ok((files, commit_path, sse))
+        Ok(files)
     }
 
     /// Upload local files (relative to the storage root) to the same paths
@@ -1658,6 +1722,11 @@ impl S3Storage {
         let count = Arc::new(tokio::sync::Semaphore::new(upload_concurrency()));
         let part_slots = Arc::new(tokio::sync::Semaphore::new(multipart_part_concurrency()));
         let mut first_error = None;
+        // Resolve SSE outside `self.rt.block_on(...)` so a control-plane KMS
+        // lookup (`PgStore::tenant_kms_key_id`) never nests `block_on`.
+        let mut sse_by_file = self
+            .resolve_sse_batch(logical_paths.iter().map(String::as_str))
+            .into_iter();
         self.rt.block_on(async {
             let mut tasks = tokio::task::JoinSet::new();
             let mut finish = |done: Result<(usize, Result<(), KoshaError>), _>| match done {
@@ -1671,7 +1740,7 @@ impl S3Storage {
                 }
             };
             for (i, logical_path) in logical_paths.iter().enumerate() {
-                let sse = match self.sse_for_path(logical_path) {
+                let sse = match sse_by_file.next().expect("one sse entry per file") {
                     Ok(sse) => sse,
                     Err(e) => {
                         finish(Ok((i, Err(e))));
@@ -3713,9 +3782,9 @@ async fn fetch_range_one(
 
 /// Files of one segment uploaded at once (`KOSHA_UPLOAD_CONCURRENCY`,
 /// default 16 — the same default hydration uses for downloads).
-/// One local segment directory ready to upload: its data files as `(name,
-/// path, size)` in name order, its `_COMMIT` path, and its SSE.
-type ListedSegment = (Vec<(String, PathBuf, u64)>, String, Option<ObjectSse>);
+/// One local segment directory's data files as `(name, path, size)` in name
+/// order.
+type ListedSegment = Vec<(String, PathBuf, u64)>;
 
 /// A segment of a [`S3Storage::sync_segment_dirs`] batch whose data files
 /// are still uploading.
@@ -5457,6 +5526,100 @@ mod sse_request_tests {
             Err(KoshaError::ControlPlane(_))
         ));
         assert!(capture.take().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Regression for kosha-saas 0.9.0/0.9.1 flush-worker panic:
+    /// `PgStore::tenant_kms_key_id` drives its own Tokio runtime via `block_on`.
+    /// Both `sync_segment_dirs` and `put_local_files` must resolve SSE outside
+    /// `self.rt.block_on(...)` so a Tokio-backed lookup never nests runtimes,
+    /// and deduplicate lookups per tenant within a batch.
+    #[test]
+    fn sync_segment_dirs_and_put_local_files_allow_tokio_block_on_in_kms_lookup() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const CONTROL_KEY: &str = "alias/control-plane-acme";
+        let root = temp_root("nested-rt-kms");
+        let seg1 = Path::new("acme/docs/seg-000001");
+        let seg2 = Path::new("acme/docs/seg-000002");
+        let seg_beta = Path::new("beta/docs/seg-000001");
+        for seg in [seg1, seg2, seg_beta] {
+            std::fs::create_dir_all(root.join(seg)).unwrap();
+            std::fs::write(root.join(seg).join("footer.json"), b"{}").unwrap();
+        }
+
+        let (mut storage, capture) = capture::storage(root.clone(), "", kms_config());
+        let pg_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let lookups_cb = Arc::clone(&lookups);
+        storage.tenant_kms_key_lookup = Some(Box::new(move |tenant| {
+            lookups_cb.fetch_add(1, Ordering::Relaxed);
+            let tenant = tenant.to_owned();
+            // Mirrors `PgStore::tenant_kms_key_id`: calling `block_on` on a
+            // separate Tokio runtime panics if invoked inside `S3Storage::rt`.
+            pg_rt.block_on(async move {
+                tokio::task::yield_now().await;
+                match tenant.as_str() {
+                    "acme" => Ok(Some(CONTROL_KEY.into())),
+                    "unavailable" => Err(KoshaError::ControlPlane("database unavailable".into())),
+                    _ => Ok(None),
+                }
+            })
+        }));
+
+        // 1. sync_segment_dirs across 2 segments of `acme` + 1 segment of `beta`.
+        let dirs = vec![
+            seg1.to_path_buf(),
+            seg2.to_path_buf(),
+            seg_beta.to_path_buf(),
+        ];
+        assert!(storage.sync_segment_dirs(&dirs, |_| {}).is_err());
+        assert_eq!(
+            lookups.load(Ordering::Relaxed),
+            2,
+            "deduplicated to one lookup per unique tenant (acme, beta)"
+        );
+        let requests = capture.take();
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        for req in &requests {
+            if req.uri.contains("/acme/") {
+                assert_kms(req, CONTROL_KEY);
+            } else {
+                assert_kms(req, DEFAULT_KEY);
+            }
+        }
+
+        // 2. put_local_files across 2 files of `acme` + 1 file of `unavailable`.
+        let dv1 = "acme/docs/seg-000001/deletions.g1.bin".to_string();
+        let dv2 = "acme/docs/seg-000002/deletions.g1.bin".to_string();
+        let dv_bad = "unavailable/docs/seg-000001/deletions.g1.bin".to_string();
+        std::fs::create_dir_all(root.join("unavailable/docs/seg-000001")).unwrap();
+        for p in [&dv1, &dv2, &dv_bad] {
+            std::fs::write(root.join(p), b"dv").unwrap();
+        }
+        lookups.store(0, Ordering::Relaxed);
+        let err = storage
+            .put_local_files(&[dv1, dv2, dv_bad], |_| {})
+            .unwrap_err();
+        assert!(matches!(err, KoshaError::ControlPlane(_)), "{err:?}");
+        assert_eq!(
+            lookups.load(Ordering::Relaxed),
+            2,
+            "deduplicated to one lookup per unique tenant (acme, unavailable)"
+        );
+        let requests = capture.take();
+        assert_eq!(
+            requests.len(),
+            2,
+            "acme files attempted, unavailable skipped"
+        );
+        for req in &requests {
+            assert_kms(req, CONTROL_KEY);
+        }
+
         let _ = std::fs::remove_dir_all(&root);
     }
 

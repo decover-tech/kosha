@@ -3872,6 +3872,11 @@ impl AppState {
         // A namespace another thread is publishing is retried after one
         // idle-flush check interval (at least 50 ms), not spun on.
         let retry = idle_flush_tick(flush_max_age_from_env().unwrap_or_default());
+        // A namespace whose writer lease is held by another pod (e.g. during
+        // a rollout handoff) is retried on a bounded backoff instead of every
+        // idle-flush tick, so takeover stays prompt without hammering Postgres.
+        let fenced_retry = (self.writer_leases.renew_interval() / 5)
+            .clamp(Duration::from_millis(200), Duration::from_secs(2));
         for worker in 0..workers {
             let state = Arc::clone(self);
             state.flush_queue.note_worker_started();
@@ -3880,40 +3885,80 @@ impl AppState {
                 .spawn(move || loop {
                     let (ns, pass) = state.flush_queue.pop();
                     match pass {
-                        bg_flush::Pass::Flush => match flush_local_only(&state, &ns) {
-                            Ok(()) => {
-                                // Release the flush slot immediately and hand off S3
-                                // publication as an independent Pass::Publish so segment
-                                // N+1 can build on CPU while segment N uploads to S3.
-                                let needs_publish = state.publication_behind(&ns);
-                                state.flush_queue.finish_flush(&ns, needs_publish);
-                            }
-                            Err(error) => {
-                                eprintln!("background Flush of namespace {} failed: {error}", ns.0);
-                                state.flush_queue.finish_flush(&ns, false);
-                            }
-                        },
-                        bg_flush::Pass::Publish => {
-                            let outcome = state
-                                .try_publish_namespace(&ns)
-                                .map_err(|e| publication_error("publication failed", &e));
+                        bg_flush::Pass::Flush => {
+                            // A panic in one namespace must not kill the
+                            // worker or leave `ns` stuck in `flushing` forever.
+                            let outcome =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    flush_local_only(&state, &ns)
+                                }));
                             match outcome {
-                                Ok(true) => {}
+                                Ok(Ok(())) => {
+                                    // Release the flush slot immediately and hand off S3
+                                    // publication as an independent Pass::Publish so segment
+                                    // N+1 can build on CPU while segment N uploads to S3.
+                                    let needs_publish = state.publication_behind(&ns);
+                                    state.flush_queue.finish_flush(&ns, needs_publish);
+                                }
+                                Ok(Err(error)) => {
+                                    eprintln!(
+                                        "background Flush of namespace {} failed: {error}",
+                                        ns.0
+                                    );
+                                    state.flush_queue.finish_flush(&ns, false);
+                                }
+                                Err(payload) => {
+                                    eprintln!(
+                                        "ERROR: background Flush of namespace {} panicked: {}",
+                                        ns.0,
+                                        panic_payload_message(payload.as_ref())
+                                    );
+                                    state.flush_queue.finish_flush(&ns, false);
+                                }
+                            }
+                        }
+                        bg_flush::Pass::Publish => {
+                            let outcome =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    state.try_publish_namespace(&ns)
+                                }));
+                            match outcome {
+                                Ok(Ok(true)) => {}
                                 // Another thread (a write, `/flush`, a compaction)
                                 // is publishing `ns`, maybe from a snapshot older
                                 // than this pass's segment: publish again after it,
                                 // without holding this worker (shared by every
                                 // namespace) meanwhile.
-                                Ok(false) => state.flush_queue.defer(
+                                Ok(Ok(false)) => state.flush_queue.defer(
                                     &ns,
                                     bg_flush::Pass::Publish,
                                     Instant::now() + retry,
                                 ),
-                                Err(error) => {
+                                Ok(Err(error @ KoshaError::Fenced { .. })) => {
+                                    eprintln!(
+                                        "WARN: background Publish of namespace {} deferred \
+                                         ({error}); retrying in {} ms",
+                                        ns.0,
+                                        fenced_retry.as_millis()
+                                    );
+                                    state.flush_queue.defer(
+                                        &ns,
+                                        bg_flush::Pass::Publish,
+                                        Instant::now() + fenced_retry,
+                                    );
+                                }
+                                Ok(Err(error)) => {
                                     eprintln!(
                                         "background Publish of namespace {} failed: {error}",
                                         ns.0
                                     )
+                                }
+                                Err(payload) => {
+                                    eprintln!(
+                                        "ERROR: background Publish of namespace {} panicked: {}",
+                                        ns.0,
+                                        panic_payload_message(payload.as_ref())
+                                    );
                                 }
                             }
                             state.flush_queue.done_pass(&ns, bg_flush::Pass::Publish);
@@ -5859,7 +5904,7 @@ impl AppState {
         let ahead = uploading_ahead.elapsed();
         let lock = self.publication_lock(ns);
         let _guard = if wait {
-            lock.lock().unwrap()
+            lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
         } else {
             match lock.try_lock() {
                 Ok(guard) => guard,
@@ -11235,18 +11280,28 @@ fn flush_buffered_until(state: &AppState, deadline: Instant) -> (usize, usize, u
                 done.insert(ns);
                 continue;
             }
-            match flush_and_publish_local(state, &ns, false) {
-                Ok(true) => flushed += 1,
+            // A panic flushing one namespace must not abort shutdown before
+            // `writer_leases.release_all` and `flush_usage_on_shutdown` run.
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                flush_and_publish_local(state, &ns, false)
+            })) {
+                Ok(Ok(true)) => flushed += 1,
                 // Another thread (a flush worker, a compaction) is
                 // publishing it: try again after it.
-                Ok(false) => {
+                Ok(Ok(false)) => {
                     busy = true;
                     continue;
                 }
-                Err(error) => eprintln!(
+                Ok(Err(error)) => eprintln!(
                     "WARN: shutdown: flush of namespace {} failed: {error}; its writes stay in \
                      the WAL",
                     ns.0
+                ),
+                Err(payload) => eprintln!(
+                    "ERROR: shutdown: flush of namespace {} panicked: {}; its writes stay in \
+                     the WAL",
+                    ns.0,
+                    panic_payload_message(payload.as_ref())
                 ),
             }
             done.insert(ns);
@@ -15929,10 +15984,11 @@ fn run_idle_flush_tick(
         if state.flush_queue.active() {
             if pending {
                 state.flush_queue.push(&ns);
-            } else {
+                flushed.push(ns);
+            } else if !state.flush_queue.is_deferred(&ns) {
                 state.flush_queue.push_publish(&ns);
+                flushed.push(ns);
             }
-            flushed.push(ns);
             continue;
         }
         match flush_and_publish(state, &ns, false) {
@@ -15956,6 +16012,14 @@ enum DeleteTarget {
         condition: kosha_core::WriteCondition,
         items: Vec<kosha_core::VersionedDeleteItem>,
     },
+}
+
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("unknown panic")
 }
 
 fn unix_now_ms() -> u64 {
@@ -28971,6 +29035,39 @@ mod tests {
         assert_eq!(published_segments(&state, "left"), 1);
         assert!(!state.publication_behind(&ns));
         assert!(since.is_empty());
+    }
+
+    #[test]
+    fn idle_flush_tick_respects_deferred_publish_retry() {
+        let state = test_state();
+        state.flush_queue.note_worker_started();
+        let ns = NamespaceId("deferred-pub".into());
+        index_one(&state, &ns.0, "d1");
+        state.indexer.flush_namespace(&ns).unwrap();
+        assert!(state.publication_behind(&ns));
+
+        let max_age = Duration::from_millis(1000);
+        let t0 = Instant::now();
+        let mut since = HashMap::new();
+        assert!(run_idle_flush_tick(&state, &mut since, max_age, t0).is_empty());
+
+        // Defer publish-only retry into the future: idle-flush must not re-enqueue it.
+        state.flush_queue.defer(
+            &ns,
+            bg_flush::Pass::Publish,
+            Instant::now() + Duration::from_secs(60),
+        );
+        assert!(
+            run_idle_flush_tick(&state, &mut since, max_age, t0 + max_age).is_empty(),
+            "active publish deferral should not be bypassed by idle-flush"
+        );
+
+        // New pending documents still enqueue a Flush despite a publish deferral.
+        index_one(&state, &ns.0, "d2");
+        assert_eq!(
+            run_idle_flush_tick(&state, &mut since, max_age, t0 + max_age),
+            vec![ns.clone()]
+        );
     }
 
     /// Publish wedge (12-03): a flush worker that pops a namespace another

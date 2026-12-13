@@ -8744,9 +8744,24 @@ impl std::fmt::Display for KoshaError {
             Self::ControlPlane(msg) => write!(f, "control plane unavailable: {msg}"),
             Self::ManifestCommitNotAttempted(msg) => write!(f, "manifest commit not attempted: {msg}"),
             Self::InvalidQuery(msg) => write!(f, "invalid query: {msg}"),
-            Self::Fenced { namespace, token, current } => write!(f,
-                "writer fenced for {}: presented fencing token {token}, current token {current}; \
-                 another writer owns this namespace", namespace.0),
+            Self::Fenced { namespace, token, current } => match (*token, *current) {
+                (0, 0) => write!(
+                    f,
+                    "writer fenced for {}: lease is held by another writer (this writer holds no lease)",
+                    namespace.0
+                ),
+                (token, 0) => write!(
+                    f,
+                    "writer fenced for {}: previously held fencing token {token}; lease is now held by another writer",
+                    namespace.0
+                ),
+                (token, current) => write!(
+                    f,
+                    "writer fenced for {}: presented fencing token {token}, current token {current}; \
+                     another writer owns this namespace",
+                    namespace.0
+                ),
+            },
             Self::StorageUnavailable { message, .. } => {
                 write!(f, "object store unavailable: {message}")
             }
@@ -11491,5 +11506,44 @@ mod id_and_uuid_tests {
         )
         .unwrap();
         assert!(bad_comp.validate().is_err());
+    }
+
+    #[test]
+    fn fenced_error_display_distinguishes_unacquired_and_stale_tokens() {
+        let ns = NamespaceId("t/idx".into());
+        let unacquired = KoshaError::Fenced {
+            namespace: ns.clone(),
+            token: 0,
+            current: 0,
+        }
+        .to_string();
+        assert!(unacquired.contains("holds no lease"), "{unacquired}");
+        assert!(!unacquired.contains("token 0"), "{unacquired}");
+
+        let lost_unknown_current = KoshaError::Fenced {
+            namespace: ns.clone(),
+            token: 2,
+            current: 0,
+        }
+        .to_string();
+        assert!(
+            lost_unknown_current.contains("previously held fencing token 2"),
+            "{lost_unknown_current}"
+        );
+        assert!(
+            !lost_unknown_current.contains("current token 0"),
+            "{lost_unknown_current}"
+        );
+
+        let stale = KoshaError::Fenced {
+            namespace: ns,
+            token: 2,
+            current: 5,
+        }
+        .to_string();
+        assert!(
+            stale.contains("presented fencing token 2, current token 5"),
+            "{stale}"
+        );
     }
 }

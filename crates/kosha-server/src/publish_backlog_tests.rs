@@ -346,3 +346,162 @@ fn an_upload_refused_for_its_own_erased_prefix_is_a_retryable_conflict() {
     assert!(response.starts_with("HTTP/1.1 409"), "{response}");
     assert!(response.contains("\"retryable\":true"), "{response}");
 }
+
+fn kms_storage_for_fake_s3(
+    s3: &FakeS3,
+    data_dir: &std::path::Path,
+    lookup: impl Fn(&str) -> Result<Option<String>, KoshaError> + Send + Sync + 'static,
+) -> s3_storage::S3Storage {
+    let sse = s3_storage::SseConfig::from_lookup(|name| match name {
+        "KOSHA_S3_SSE" => Some("aws:kms".into()),
+        "KOSHA_S3_SSE_KMS_KEY_ID" => Some("arn:aws:kms:us-east-1:111122223333:key/default".into()),
+        "KOSHA_S3_SSE_BUCKET_KEY" => Some("true".into()),
+        _ => None,
+    })
+    .unwrap();
+    let cfg = s3_storage::S3Config {
+        gcs: false,
+        bucket: "kosha-test".into(),
+        prefix: String::new(),
+        endpoint: Some(s3.endpoint().to_string()),
+        force_path_style: true,
+        access_key: Some("test".into()),
+        secret_key: Some("test".into()),
+        region: Some("us-east-1".into()),
+        sse,
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut storage = rt
+        .block_on(s3_storage::S3Storage::new(data_dir.to_path_buf(), cfg))
+        .unwrap();
+    storage.set_tenant_kms_key_lookup_for_test(lookup);
+    storage
+}
+
+/// Regression for kosha-saas 0.9.0/0.9.1: a flush worker that panics while
+/// publishing one namespace must not die or wedge the namespace's queue slot,
+/// and other namespaces must keep publishing normally.
+#[test]
+fn flush_workers_survive_panic_and_keep_publishing_other_namespaces() {
+    let s3 = FakeS3::start(temp_dir("panic-worker-bucket"));
+    let mut state = AppState::new(temp_dir("panic-worker-writer"));
+    let storage = kms_storage_for_fake_s3(&s3, &state.data_dir, |tenant| {
+        if tenant == "boom" {
+            panic!("injected publish panic");
+        }
+        Ok(None)
+    });
+    state.s3_storage = Some(storage);
+    let state = Arc::new(state);
+    state.spawn_flush_workers();
+
+    let boom = NamespaceId("boom/ns".into());
+    let ok = NamespaceId("ok/ns".into());
+    for ns in [&boom, &ok] {
+        drop(state.ensure_writable(ns).unwrap());
+        state
+            .indexer
+            .index_documents(
+                ns.clone(),
+                vec![Document {
+                    id: DocumentId("d1".into()),
+                    fields: vec![Field::text("text", "hello")],
+                }],
+            )
+            .unwrap();
+        state.indexer.flush_namespace(ns).unwrap();
+    }
+
+    // Trigger panics repeatedly (more than worker count) to verify workers
+    // stay alive and clear `publishing` on unwind.
+    for _ in 0..8 {
+        state.flush_queue.push_publish(&boom);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !state.flush_queue.idle() {
+            assert!(
+                Instant::now() < deadline,
+                "flush queue wedged after worker panic"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    // An unrelated namespace still publishes cleanly on the surviving workers.
+    state.flush_queue.push_publish(&ok);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state.publication_behind(&ok) || !state.flush_queue.idle() {
+        assert!(
+            Instant::now() < deadline,
+            "surviving flush workers did not publish ok/ns"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        state
+            .controller
+            .lock()
+            .unwrap()
+            .manifest_cloned(&ok)
+            .unwrap()
+            .segments
+            .len(),
+        1
+    );
+}
+
+/// Regression for kosha-saas 0.9.0 -> 0.9.1 rollout: a panic flushing one
+/// namespace during graceful shutdown must not abort `finish_shutdown` before
+/// other namespaces flush and `writer_leases.release_all` hands back leases.
+#[test]
+fn finish_shutdown_releases_writer_leases_even_when_a_flush_panics() {
+    let s3 = FakeS3::start(temp_dir("panic-shutdown-bucket"));
+    let mut state = AppState::new(temp_dir("panic-shutdown-writer"));
+    let storage = kms_storage_for_fake_s3(&s3, &state.data_dir, |tenant| {
+        if tenant == "boom" {
+            panic!("injected shutdown publish panic");
+        }
+        Ok(None)
+    });
+    state.s3_storage = Some(storage);
+
+    let boom = NamespaceId("boom/ns".into());
+    let ok = NamespaceId("ok/ns".into());
+    for ns in [&boom, &ok] {
+        drop(state.ensure_writable(ns).unwrap());
+        state
+            .indexer
+            .index_documents(
+                ns.clone(),
+                vec![Document {
+                    id: DocumentId("d1".into()),
+                    fields: vec![Field::text("text", "hello")],
+                }],
+            )
+            .unwrap();
+    }
+
+    let report = finish_shutdown(&state, Instant::now() + Duration::from_secs(10));
+    assert_eq!(report.flushed, 1, "ok/ns still flushed: {report:?}");
+    assert_eq!(
+        report.released, 2,
+        "both writer leases released despite boom/ns panicking: {report:?}"
+    );
+    assert!(
+        state.writer_leases.held_namespaces().is_empty(),
+        "no held leases left after shutdown"
+    );
+    assert_eq!(
+        state
+            .controller
+            .lock()
+            .unwrap()
+            .manifest_cloned(&ok)
+            .unwrap()
+            .segments
+            .len(),
+        1
+    );
+}
