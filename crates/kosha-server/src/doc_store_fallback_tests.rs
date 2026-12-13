@@ -172,6 +172,10 @@ impl FakeS3 {
         self.hold.1.notify_all();
     }
 
+    pub(super) fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
     /// An [`AppState`] in `dir` whose S3 is this bucket.
     pub(super) fn attach(&self, state: AppState) -> AppState {
         Self::attach_at(state, &self.endpoint)
