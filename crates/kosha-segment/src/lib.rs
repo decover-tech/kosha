@@ -3157,6 +3157,7 @@ const VECTOR_OFFSETS_HEADER_LEN: usize = 16;
 /// a pre-radius-aware sidecar (version 1 or 2) — that degrades ranking
 /// exactly to raw centroid distance, the pre-existing behavior, not a wrong
 /// answer.
+#[derive(Debug, Clone)]
 struct VectorPostingIndex {
     centroid: Vec<f32>,
     offset: u64,
@@ -3542,6 +3543,47 @@ pub fn vector_files_present(segment_dir: &Path, footer: &Footer) -> bool {
         .flatten()
         .all(|meta| present(&meta.idx_file()) && (!meta.offsets || present(&meta.offsets_file())))
         && (!footer.doc_vectors || present(DOC_VECTORS_FILE))
+}
+
+/// Whether `v` is the `e1 = [1.0, 0.0, ..., 0.0]` placeholder vector written
+/// by legacy Turbopuffer clients for rows that lack a real embedding.
+pub fn is_e1_placeholder(v: &[f32]) -> bool {
+    v.first().copied() == Some(1.0) && v[1..].iter().all(|&x| x == 0.0)
+}
+
+/// Result of inspecting `<offsets_file>` for placeholder-vector pruning via
+/// [`SegmentReader::plan_prune_placeholder_vectors`].
+#[derive(Debug, Clone)]
+pub struct PlaceholderPrunePlan {
+    pub field: String,
+    pub old_slot: u32,
+    pub new_slot: u32,
+    pub idx_file: String,
+    pub offsets_file: String,
+    pub version: u32,
+    pub dim: u32,
+    pub metric: DistanceMetric,
+    pub total_postings: usize,
+    pub pure_placeholder_postings: usize,
+    /// Byte spans `(start, end)` in `idx_file` of postings that are NOT pure
+    /// `e1` placeholder postings and must be inspected for real vectors.
+    pub candidate_ranges: Vec<(u64, u64)>,
+    candidates: Vec<VectorPostingIndex>,
+}
+
+/// Outcome of [`SegmentReader::apply_prune_placeholder_vectors`].
+#[derive(Debug, Clone)]
+pub struct PrunePlaceholderResult {
+    pub old_vectors: u32,
+    pub kept_vectors: u32,
+    pub old_postings: usize,
+    pub kept_postings: usize,
+    /// New immutable slot holding the pruned column, or `None` when zero real
+    /// vectors remained and the column was removed from `footer.vector_fields`.
+    pub new_slot: Option<u32>,
+    /// Files written under the segment directory, in safe upload order (new
+    /// slot files before `footer.json`).
+    pub written_files: Vec<String>,
 }
 
 /// Parses a v2 `vector.idx`'s header only — `(dim, total_count, version)`.
@@ -12357,6 +12399,14 @@ impl SegmentReader {
         )
     }
 
+    /// Number of indexed vectors recorded in `footer.json` for `field`, when
+    /// available (non-legacy segments). Used by filtered kNN selectivity
+    /// estimation so sparse vector columns (where most docs have no vector)
+    /// are not widened against total `doc_count`.
+    pub fn vector_field_count(&self, field: &str) -> Option<u32> {
+        self.vector_slot(field)?.meta.as_ref().map(|m| m.count)
+    }
+
     /// The segment's first vector column — what the field-less kNN methods
     /// below search. Single-column segments (and every legacy segment)
     /// have only that one.
@@ -15933,6 +15983,276 @@ impl SegmentReader {
         atomic_write(&segment_dir.join("footer.json"), json.as_bytes())?;
         written_files.push("footer.json".to_string());
         Ok(Some(written_files))
+    }
+
+    /// Inspects `<offsets_file>` (without downloading `vector.idx`) to plan
+    /// online removal of `e1 = [1.0, 0.0, ...]` placeholder vectors from
+    /// `field`'s clustered f32 vector column.
+    ///
+    /// Pure placeholder postings (`is_e1_placeholder(&p.centroid) && p.radius <= 1e-6`)
+    /// are dropped without reading a single byte of `vector.idx`. Only the
+    /// remaining candidate postings' byte spans are returned in
+    /// `candidate_ranges` so the server can fetch them via ranged GETs.
+    ///
+    /// Returns `Ok(None)` when the column is absent, non-f32, lacks an offsets
+    /// sidecar, or has zero pure-placeholder postings (unless `force` is true).
+    pub fn plan_prune_placeholder_vectors(
+        segment_dir: &Path,
+        field: &str,
+        force: bool,
+    ) -> Result<Option<PlaceholderPrunePlan>, KoshaError> {
+        let footer = Self::read_footer(segment_dir)?;
+        let Some(meta) = footer
+            .vector_fields
+            .iter()
+            .flatten()
+            .find(|m| m.name == field)
+        else {
+            return Ok(None);
+        };
+        if meta.quantization != VectorQuantization::F32 || !meta.offsets {
+            return Ok(None);
+        }
+        let offsets_file = meta.offsets_file();
+        let offsets_path = segment_dir.join(&offsets_file);
+        let data = fs::read(&offsets_path)?;
+        if data.len() < VECTOR_OFFSETS_HEADER_LEN
+            || data[0..4] != VECTOR_OFFSETS_MAGIC.to_le_bytes()
+        {
+            return Err(KoshaError::CorruptSegment(format!(
+                "{}: unreadable vector offsets header",
+                offsets_path.display()
+            )));
+        }
+        let mut cursor = &data[4..];
+        let version = read_u32_le(&mut cursor);
+        let dim = read_u32_le(&mut cursor);
+        let postings = parse_vector_offsets(&data, dim, version).ok_or_else(|| {
+            KoshaError::CorruptSegment(format!(
+                "{}: unreadable vector offsets body",
+                offsets_path.display()
+            ))
+        })?;
+
+        let mut pure_placeholder_postings = 0usize;
+        let mut candidates = Vec::new();
+        for p in postings {
+            if is_e1_placeholder(&p.centroid) && p.radius <= 1e-6 {
+                pure_placeholder_postings += 1;
+            } else {
+                candidates.push(p);
+            }
+        }
+        if pure_placeholder_postings == 0 && !force {
+            return Ok(None);
+        }
+        let candidate_ranges: Vec<(u64, u64)> = candidates
+            .iter()
+            .filter(|p| p.length > 0)
+            .map(|p| (p.offset, p.offset + u64::from(p.length)))
+            .collect();
+        let max_slot = footer
+            .vector_fields
+            .iter()
+            .flatten()
+            .map(|m| m.slot)
+            .max()
+            .unwrap_or(meta.slot);
+        let new_slot = max_slot
+            .checked_add(1)
+            .ok_or_else(|| KoshaError::InvalidQuery("vector slot overflow".into()))?;
+        let total_postings = pure_placeholder_postings + candidates.len();
+        Ok(Some(PlaceholderPrunePlan {
+            field: field.to_string(),
+            old_slot: meta.slot,
+            new_slot,
+            idx_file: meta.idx_file(),
+            offsets_file,
+            version,
+            dim,
+            metric: meta.distance_metric,
+            total_postings,
+            pure_placeholder_postings,
+            candidate_ranges,
+            candidates,
+        }))
+    }
+
+    /// Executes a [`PlaceholderPrunePlan`] by filtering any remaining `e1`
+    /// placeholder vectors out of each candidate posting, then writing the
+    /// pruned column to **immutable slot `plan.new_slot`** (`vector.<slot>.idx`
+    /// and `vector.<slot>.offsets`) so old slot files are never modified in
+    /// place under concurrent readers. When zero real vectors remain, `field`
+    /// is removed from `footer.vector_fields` (keeping `Some(remaining)`).
+    ///
+    /// Returns the files written in safe S3 upload order (data files before
+    /// `footer.json`).
+    pub fn apply_prune_placeholder_vectors<F>(
+        segment_dir: &Path,
+        plan: &PlaceholderPrunePlan,
+        fetch_range: F,
+    ) -> Result<PrunePlaceholderResult, KoshaError>
+    where
+        F: Fn(u64, u64) -> Result<Vec<u8>, KoshaError>,
+    {
+        let mut footer = Self::read_footer(segment_dir)?;
+        let Some(old_count) = footer
+            .vector_fields
+            .iter()
+            .flatten()
+            .find(|m| m.name == plan.field && m.slot == plan.old_slot)
+            .map(|m| m.count)
+        else {
+            return Err(KoshaError::InvalidQuery(format!(
+                "{}: vector field '{}' slot {} changed concurrently",
+                segment_dir.display(),
+                plan.field,
+                plan.old_slot
+            )));
+        };
+
+        let dim = plan.dim as usize;
+        let mut kept_snapshots: Vec<kosha_vector_spfresh::PostingSnapshot> = Vec::new();
+        let mut kept_vectors: u64 = 0;
+
+        for p in &plan.candidates {
+            if p.length == 0 {
+                continue;
+            }
+            let raw = fetch_range(p.offset, p.offset + u64::from(p.length))?;
+            if raw.len() != p.length as usize {
+                return Err(KoshaError::CorruptSegment(format!(
+                    "{}/{}: short posting range at {}: got {} bytes, expected {}",
+                    segment_dir.display(),
+                    plan.idx_file,
+                    p.offset,
+                    raw.len(),
+                    p.length
+                )));
+            }
+            let VectorPosting::F32 { ids, vectors, .. } =
+                decode_posting_entries(&raw, plan.dim, plan.version)
+            else {
+                return Err(KoshaError::CorruptSegment(format!(
+                    "{}/{}: expected f32 posting entries",
+                    segment_dir.display(),
+                    plan.idx_file
+                )));
+            };
+            let orig_len = ids.len();
+            let entries: Vec<(u32, Vec<f32>)> = ids
+                .into_iter()
+                .zip(vectors.chunks_exact(dim))
+                .filter(|(_, v)| !is_e1_placeholder(v))
+                .map(|(id, v)| (id, v.to_vec()))
+                .collect();
+            if entries.is_empty() {
+                continue;
+            }
+            kept_vectors += entries.len() as u64;
+            let (centroid, radius) = if entries.len() == orig_len {
+                (p.centroid.clone(), p.radius)
+            } else {
+                // Recompute centroid & radius for a mixed posting whose e1
+                // entries were removed.
+                let mut centroid = vec![0.0f32; dim];
+                for (_, v) in &entries {
+                    for (c, &x) in centroid.iter_mut().zip(v.iter()) {
+                        *c += x;
+                    }
+                }
+                let inv = 1.0 / entries.len() as f32;
+                for c in &mut centroid {
+                    *c *= inv;
+                }
+                if plan.metric == DistanceMetric::Cosine {
+                    let norm: f32 = centroid.iter().map(|&x| x * x).sum::<f32>().sqrt();
+                    if norm > 0.0 {
+                        for c in &mut centroid {
+                            *c /= norm;
+                        }
+                    }
+                }
+                let m = spfresh_metric(plan.metric);
+                let radius = entries
+                    .iter()
+                    .map(|(_, v)| kosha_vector_spfresh::metric_radius_distance(m, &centroid, v))
+                    .fold(0.0f32, f32::max);
+                (centroid, radius)
+            };
+            kept_snapshots.push(kosha_vector_spfresh::PostingSnapshot {
+                centroid,
+                entries,
+                radius,
+            });
+        }
+
+        let kept_vectors_u32 = u32::try_from(kept_vectors)
+            .map_err(|_| KoshaError::InvalidQuery("kept vector count exceeds u32".into()))?;
+        let kept_postings = kept_snapshots.len();
+        let mut written_files = Vec::new();
+
+        if kept_vectors_u32 == 0 {
+            if let Some(fields) = footer.vector_fields.as_mut() {
+                fields.retain(|m| m.name != plan.field);
+            }
+        } else {
+            let new_idx_file = kosha_core::vector_idx_file(plan.new_slot);
+            let new_offsets_file = kosha_core::vector_offsets_file(plan.new_slot);
+            let new_idx_path = segment_dir.join(&new_idx_file);
+            let new_offsets_path = segment_dir.join(&new_offsets_file);
+
+            let mut offsets = vector_file_header(
+                VECTOR_OFFSETS_MAGIC,
+                plan.version,
+                plan.dim,
+                kept_postings as u32,
+            );
+            kosha_core::atomic_write_with(&new_idx_path, |tmp| {
+                let mut out = std::io::BufWriter::new(fs::File::create(tmp)?);
+                let idx_header =
+                    vector_file_header(VECTOR_MAGIC, plan.version, plan.dim, kept_vectors_u32);
+                out.write_all(&idx_header)?;
+                let mut encoder = VectorPostingEncoder::new(plan.dim, plan.version, plan.metric);
+                let mut written = idx_header.len() as u64;
+                let mut body = Vec::new();
+                for snapshot in &kept_snapshots {
+                    body.clear();
+                    encoder.encode(snapshot, written, &mut body, &mut offsets);
+                    out.write_all(&body)?;
+                    written += body.len() as u64;
+                }
+                out.into_inner().map_err(|e| e.into_error())?.sync_all()
+            })?;
+            atomic_write(&new_offsets_path, &offsets)?;
+
+            let new_ref = radius_profile(&kept_snapshots, kept_vectors_u32 as usize);
+            if let Some(meta) = footer
+                .vector_fields
+                .iter_mut()
+                .flatten()
+                .find(|m| m.name == plan.field)
+            {
+                meta.slot = plan.new_slot;
+                meta.count = kept_vectors_u32;
+                meta.radius_reference = Some(new_ref);
+            }
+            written_files.push(new_idx_file);
+            written_files.push(new_offsets_file);
+        }
+
+        let json = serde_json::to_string_pretty(&footer)?;
+        atomic_write(&segment_dir.join("footer.json"), json.as_bytes())?;
+        written_files.push("footer.json".to_string());
+
+        Ok(PrunePlaceholderResult {
+            old_vectors: old_count,
+            kept_vectors: kept_vectors_u32,
+            old_postings: plan.total_postings,
+            kept_postings,
+            new_slot: (kept_vectors_u32 > 0).then_some(plan.new_slot),
+            written_files,
+        })
     }
 
     /// Rebuild `filter_blooms` from `filters.bin` and rewrite `footer.json` only.
@@ -21632,6 +21952,120 @@ mod filter_column_format_tests {
             .unwrap()
             .is_none());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_placeholder_vectors_drops_placeholders_into_next_slot_and_removes_empty() {
+        let dim = 8usize;
+        let mut e1 = vec![0.0f32; dim];
+        e1[0] = 1.0;
+        let e1_json = serde_json::to_string(&e1).unwrap();
+        let real_vec = |i: usize| -> Vec<f32> {
+            let mut v = vec![0.0f32; dim];
+            v[1 + (i % (dim - 1))] = 0.8;
+            v[1 + ((i + 1) % (dim - 1))] = 0.6;
+            v
+        };
+
+        // 1. Mixed segment: 300 e1 placeholder vectors + 30 real vectors.
+        let dir = temp_dir("prune-placeholders-mixed");
+        let mut writer = SegmentWriter::new(SegmentId("seg-mixed".into()), dir.clone());
+        for i in 0..330usize {
+            let vec_val = if i < 30 {
+                serde_json::to_string(&real_vec(i)).unwrap()
+            } else {
+                e1_json.clone()
+            };
+            writer.add_document(
+                DocumentId(format!("d{i}")),
+                vec![Field {
+                    name: "vector".into(),
+                    field_type: FieldType::Vector,
+                    value: vec_val,
+                }],
+            );
+        }
+        let before = writer.finalize(Bm25Params::default()).unwrap();
+        assert_eq!(before.vector_fields.as_ref().unwrap()[0].count, 330);
+        assert_eq!(before.vector_fields.as_ref().unwrap()[0].slot, 0);
+
+        let plan = SegmentReader::plan_prune_placeholder_vectors(&dir, "vector", false)
+            .unwrap()
+            .expect("mixed segment has pure placeholder postings to prune");
+        assert!(plan.pure_placeholder_postings > 0);
+        assert!(plan.candidate_ranges.len() < plan.total_postings);
+
+        let idx_bytes = fs::read(dir.join(&plan.idx_file)).unwrap();
+        let res = SegmentReader::apply_prune_placeholder_vectors(&dir, &plan, |s, e| {
+            Ok(idx_bytes[s as usize..e as usize].to_vec())
+        })
+        .unwrap();
+        assert_eq!(res.old_vectors, 330);
+        assert_eq!(res.kept_vectors, 30);
+        assert_eq!(res.new_slot, Some(1));
+        assert_eq!(
+            res.written_files,
+            vec!["vector.1.idx", "vector.1.offsets", "footer.json"]
+        );
+        // Old slot 0 files untouched for concurrent readers.
+        assert!(dir.join("vector.idx").is_file());
+        assert!(dir.join("vector.offsets").is_file());
+        assert!(dir.join("vector.1.idx").is_file());
+        assert!(dir.join("vector.1.offsets").is_file());
+
+        let after = SegmentReader::read_footer(&dir).unwrap();
+        let meta = &after.vector_fields.as_ref().unwrap()[0];
+        assert_eq!(meta.slot, 1);
+        assert_eq!(meta.count, 30);
+
+        // Reader opens new slot 1 and finds real vectors cleanly; no placeholders remain.
+        let reader = SegmentReader::open(dir.clone()).unwrap();
+        assert_eq!(reader.vector_field_count("vector"), Some(30));
+        let hits = reader.knn_search(&real_vec(0), 5, 100).unwrap().unwrap();
+        assert!(!hits.is_empty());
+        assert!(
+            hits.iter().all(|&(doc_seq, _)| doc_seq < 30),
+            "only real vectors must remain in pruned kNN index"
+        );
+        // Idempotent on second run.
+        assert!(
+            SegmentReader::plan_prune_placeholder_vectors(&dir, "vector", false)
+                .unwrap()
+                .is_none()
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        // 2. All-placeholder segment: removes the empty column from footer.vector_fields.
+        let dir_all = temp_dir("prune-placeholders-all");
+        let mut writer = SegmentWriter::new(SegmentId("seg-all".into()), dir_all.clone());
+        for i in 0..200usize {
+            writer.add_document(
+                DocumentId(format!("p{i}")),
+                vec![Field {
+                    name: "vector".into(),
+                    field_type: FieldType::Vector,
+                    value: e1_json.clone(),
+                }],
+            );
+        }
+        writer.finalize(Bm25Params::default()).unwrap();
+        let plan = SegmentReader::plan_prune_placeholder_vectors(&dir_all, "vector", false)
+            .unwrap()
+            .expect("all-placeholder segment must plan prune");
+        assert!(
+            plan.candidate_ranges.is_empty(),
+            "zero bytes of vector.idx need to be read when all postings are pure e1"
+        );
+        let res = SegmentReader::apply_prune_placeholder_vectors(&dir_all, &plan, |_, _| {
+            panic!("must not fetch any ranges for all-placeholder segment")
+        })
+        .unwrap();
+        assert_eq!(res.kept_vectors, 0);
+        assert_eq!(res.new_slot, None);
+        assert_eq!(res.written_files, vec!["footer.json"]);
+        let after = SegmentReader::read_footer(&dir_all).unwrap();
+        assert_eq!(after.vector_fields, Some(Vec::new()));
+        let _ = fs::remove_dir_all(&dir_all);
     }
 
     /// Compaction re-adds every stored document to a fresh writer, so

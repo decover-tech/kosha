@@ -7771,6 +7771,7 @@ impl AppState {
                 if let Ok(bytes) = std::fs::read(&path) {
                     if crc32fast::hash(&bytes) != expected {
                         let _ = std::fs::remove_file(&path);
+                        self.searcher.invalidate_segment(&ns.0, &entry.segment_id.0);
                     }
                 }
             }
@@ -20177,6 +20178,13 @@ fn handle_backfill_offset_tables(body: &[u8], tenant: &str, state: &AppState) ->
     if filter_columns_mode {
         return handle_backfill_filter_columns(&req, ns, &manifest, state);
     }
+    let prune_placeholders_mode = req
+        .get("mode")
+        .and_then(|v| v.as_str())
+        .is_some_and(|m| m.eq_ignore_ascii_case("prune_placeholder_vectors"));
+    if prune_placeholders_mode {
+        return handle_backfill_prune_placeholder_vectors(&req, ns, &manifest, state);
+    }
     let total = manifest.segments.len();
 
     // The work runs on a background thread: hydrating + parsing a legacy
@@ -20906,6 +20914,441 @@ fn handle_backfill_filter_columns(
     json_ok(&serde_json::json!({
         "namespace": ns_name,
         "mode": "filter_columns",
+        "status": "started",
+        "shards": shards_count,
+        "segments": total_segments,
+        "concurrency": concurrency,
+    }))
+}
+
+/// Online placeholder-vector pruning for existing segments
+/// (`POST /v1/admin/backfill-offset-tables` with
+/// `{"namespace": "...", "mode": "prune_placeholder_vectors"}`).
+///
+/// Expands sharded namespaces automatically across all `_shard-XXXX` shards,
+/// downloads only `footer.json` and `<offsets_file>` per segment, drops pure
+/// `e1 = [1.0, 0.0, ...]` placeholder postings without reading `vector.idx`,
+/// fetches only the remaining candidate posting byte spans via coalesced ranged
+/// GETs, writes the pruned vector column to an immutable `slot + 1` filename
+/// (`vector.<slot>.idx` + `vector.<slot>.offsets`) or removes the empty column
+/// from `footer.vector_fields`, uploads in safe reader order, and publishes
+/// updated manifests with `footer_crc32`.
+fn handle_backfill_prune_placeholder_vectors(
+    req: &serde_json::Value,
+    ns: NamespaceId,
+    root_manifest: &kosha_core::Manifest,
+    state: &AppState,
+) -> String {
+    let concurrency = req
+        .get("concurrency")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(8)
+        .clamp(1, 32) as usize;
+    let field = req
+        .get("field")
+        .and_then(|v| v.as_str())
+        .unwrap_or("vector")
+        .to_string();
+    let force = req.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+    let wait = req.get("wait").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    let targets: Vec<NamespaceId> = match state.indexer.shard_count(&ns) {
+        Some(shards) => {
+            let mut v = kosha_core::sharding::shard_namespaces(&ns, shards);
+            if !root_manifest.segments.is_empty() {
+                v.insert(0, ns.clone());
+            }
+            v
+        }
+        None => vec![ns.clone()],
+    };
+    let total_segments: usize = targets
+        .iter()
+        .filter_map(|t| state.indexer.manifest_cloned(t))
+        .map(|m| m.segments.len())
+        .sum();
+
+    let ns_name = ns.0.clone();
+    let job_key = format!("ppv:{ns_name}:{field}");
+    {
+        let mut jobs = state.backfill_jobs.lock().unwrap();
+        if !jobs.insert(job_key.clone()) {
+            return json_ok(&serde_json::json!({
+                "namespace": ns_name,
+                "mode": "prune_placeholder_vectors",
+                "field": field,
+                "status": "already_running",
+                "shards": targets.len(),
+                "segments": total_segments,
+            }));
+        }
+    }
+
+    let shards_count = targets.len();
+    let run_ns_name = ns_name.clone();
+    let run_job_key = job_key.clone();
+    let run_field = field.clone();
+    let run = move |state: &AppState| -> (usize, usize, usize, usize, u64, u64) {
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+        let converted = AtomicUsize::new(0);
+        let skipped = AtomicUsize::new(0);
+        let failed = AtomicUsize::new(0);
+        let vectors_before = AtomicU64::new(0);
+        let vectors_after = AtomicU64::new(0);
+        let mut published_shards = 0usize;
+
+        for shard_ns in &targets {
+            let Some(manifest) = state.indexer.manifest_cloned(shard_ns) else {
+                continue;
+            };
+            let shard_total = manifest.segments.len();
+            if shard_total == 0 {
+                continue;
+            }
+            let next_idx = AtomicUsize::new(0);
+            let updated_footers: Mutex<Vec<(kosha_core::Footer, u32)>> = Mutex::new(Vec::new());
+            let worker_count = concurrency.min(shard_total);
+
+            std::thread::scope(|scope| {
+                for _ in 0..worker_count {
+                    scope.spawn(|| loop {
+                        let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if i >= shard_total {
+                            break;
+                        }
+                        let entry = &manifest.segments[i];
+                        if manifest.is_inherited_segment(shard_ns, &entry.segment_id) {
+                            skipped.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        // Fast skip if manifest's cached footer already shows no
+                        // matching f32 vector field.
+                        if let Some(footer) = manifest.segment_footer(&entry.segment_id) {
+                            let has_col = footer.vector_fields.iter().flatten().any(|m| {
+                                m.name == run_field
+                                    && m.quantization == kosha_core::VectorQuantization::F32
+                                    && m.offsets
+                            });
+                            if !has_col {
+                                skipped.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            }
+                        }
+                        let seg_path =
+                            manifest.segment_dir(&state.data_dir, shard_ns, &entry.segment_id);
+                        #[cfg(feature = "s3")]
+                        let rel = manifest.segment_rel_dir(shard_ns, &entry.segment_id);
+
+                        #[cfg(feature = "s3")]
+                        {
+                            let req = RequestHydration::unlimited();
+                            state.ensure_files_local(
+                                std::slice::from_ref(&seg_path),
+                                "footer.json",
+                                &req,
+                            );
+                        }
+                        let Ok(footer) = SegmentReader::read_footer(&seg_path) else {
+                            failed.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        };
+                        let Some(offsets_file) = footer
+                            .vector_fields
+                            .iter()
+                            .flatten()
+                            .find(|m| {
+                                m.name == run_field
+                                    && m.quantization == kosha_core::VectorQuantization::F32
+                                    && m.offsets
+                            })
+                            .map(|m| m.offsets_file())
+                        else {
+                            skipped.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        };
+                        #[cfg(feature = "s3")]
+                        let offsets_was_local = seg_path.join(&offsets_file).is_file();
+                        #[cfg(feature = "s3")]
+                        if !offsets_was_local {
+                            let req = RequestHydration::unlimited();
+                            state.ensure_files_local(
+                                std::slice::from_ref(&seg_path),
+                                &offsets_file,
+                                &req,
+                            );
+                        }
+
+                        let plan = match SegmentReader::plan_prune_placeholder_vectors(
+                            &seg_path,
+                            &run_field,
+                            force,
+                        ) {
+                            Ok(Some(plan)) => plan,
+                            Ok(None) => {
+                                #[cfg(feature = "s3")]
+                                if !offsets_was_local {
+                                    let _ = std::fs::remove_file(seg_path.join(&offsets_file));
+                                }
+                                skipped.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            }
+                            Err(e) => {
+                                #[cfg(feature = "s3")]
+                                if !offsets_was_local {
+                                    let _ = std::fs::remove_file(seg_path.join(&offsets_file));
+                                }
+                                failed.fetch_add(1, Ordering::Relaxed);
+                                eprintln!(
+                                    "WARN: prune-placeholder-vectors plan failed: ns={} segment={}: {e}",
+                                    shard_ns.0, entry.segment_id.0
+                                );
+                                continue;
+                            }
+                        };
+
+                        // Fetch only candidate posting byte ranges (zero S3 GETs
+                        // when every posting in the segment is a pure placeholder).
+                        type FetchedSpan = ((u64, u64), Vec<u8>);
+                        let merged_ranges = kosha_segment::span_cache::coalesce_capped(
+                            plan.candidate_ranges.clone(),
+                            64 * 1024,
+                            posting_spans::MAX_RANGE_BYTES,
+                        );
+                        let fetched_spans: Result<Vec<FetchedSpan>, KoshaError> =
+                            if merged_ranges.is_empty() {
+                                Ok(Vec::new())
+                            } else if seg_path.join(&plan.idx_file).is_file() {
+                                use std::io::{Read, Seek, SeekFrom};
+                                (|| -> Result<Vec<FetchedSpan>, KoshaError> {
+                                    let mut f = std::fs::File::open(seg_path.join(&plan.idx_file))?;
+                                    let mut out = Vec::with_capacity(merged_ranges.len());
+                                    for &(s, e) in &merged_ranges {
+                                        let mut buf = vec![0u8; (e - s) as usize];
+                                        f.seek(SeekFrom::Start(s))?;
+                                        f.read_exact(&mut buf)?;
+                                        out.push(((s, e), buf));
+                                    }
+                                    Ok(out)
+                                })()
+                            } else {
+                                #[cfg(feature = "s3")]
+                                {
+                                    if let Some(ref s3) = state.s3_storage {
+                                        let reqs: Vec<(String, u64, u64)> = merged_ranges
+                                            .iter()
+                                            .map(|&(s, e)| {
+                                                (format!("{rel}/{}", plan.idx_file), s, e - s)
+                                            })
+                                            .collect();
+                                        let unlimited = RequestHydration::unlimited();
+                                        let results = s3.read_ranges(
+                                            &reqs,
+                                            state.ranged_get_concurrency,
+                                            Some(&state.hydration_budget),
+                                            &unlimited,
+                                        );
+                                        merged_ranges
+                                            .iter()
+                                            .copied()
+                                            .zip(results)
+                                            .map(|(span, res)| res.map(|bytes| (span, bytes)))
+                                            .collect()
+                                    } else {
+                                        Err(KoshaError::NotFound(format!(
+                                            "{}/{} missing locally without S3",
+                                            seg_path.display(),
+                                            plan.idx_file
+                                        )))
+                                    }
+                                }
+                                #[cfg(not(feature = "s3"))]
+                                {
+                                    Err(KoshaError::NotFound(format!(
+                                        "{}/{} missing locally",
+                                        seg_path.display(),
+                                        plan.idx_file
+                                    )))
+                                }
+                            };
+
+                        let fetched_spans = match fetched_spans {
+                            Ok(v) => v,
+                            Err(e) => {
+                                #[cfg(feature = "s3")]
+                                if !offsets_was_local {
+                                    let _ = std::fs::remove_file(seg_path.join(&offsets_file));
+                                }
+                                failed.fetch_add(1, Ordering::Relaxed);
+                                eprintln!(
+                                    "WARN: prune-placeholder-vectors range fetch failed: ns={} segment={}: {e}",
+                                    shard_ns.0, entry.segment_id.0
+                                );
+                                continue;
+                            }
+                        };
+
+                        let lookup_range = |start: u64, end: u64| -> Result<Vec<u8>, KoshaError> {
+                            for ((s, e), bytes) in &fetched_spans {
+                                if start >= *s && end <= *e {
+                                    let lo = (start - *s) as usize;
+                                    let hi = (end - *s) as usize;
+                                    return Ok(bytes[lo..hi].to_vec());
+                                }
+                            }
+                            Err(KoshaError::CorruptSegment(format!(
+                                "range {start}..{end} not covered by fetched spans"
+                            )))
+                        };
+
+                        let res = match SegmentReader::apply_prune_placeholder_vectors(
+                            &seg_path,
+                            &plan,
+                            lookup_range,
+                        ) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                #[cfg(feature = "s3")]
+                                if !offsets_was_local {
+                                    let _ = std::fs::remove_file(seg_path.join(&offsets_file));
+                                }
+                                failed.fetch_add(1, Ordering::Relaxed);
+                                eprintln!(
+                                    "WARN: prune-placeholder-vectors apply failed: ns={} segment={}: {e}",
+                                    shard_ns.0, entry.segment_id.0
+                                );
+                                continue;
+                            }
+                        };
+                        drop(fetched_spans);
+
+                        #[cfg(feature = "s3")]
+                        {
+                            let file_refs: Vec<&str> =
+                                res.written_files.iter().map(String::as_str).collect();
+                            if let Err(e) = state.sync_files_to_s3(&seg_path, &file_refs) {
+                                failed.fetch_add(1, Ordering::Relaxed);
+                                eprintln!(
+                                    "WARN: prune-placeholder-vectors S3 sync failed: ns={} segment={}: {e}",
+                                    shard_ns.0, entry.segment_id.0
+                                );
+                                continue;
+                            }
+                            // Remove downloaded/written temporary vector files on
+                            // the ingest pod so mega-matter backfills stay
+                            // bounded in disk usage (query pods hydrate from S3).
+                            if !offsets_was_local {
+                                let _ = std::fs::remove_file(seg_path.join(&offsets_file));
+                            }
+                            for name in &res.written_files {
+                                if name != "footer.json" {
+                                    let _ = std::fs::remove_file(seg_path.join(name));
+                                }
+                            }
+                            if let Ok(rel_dir) = seg_path.strip_prefix(&state.data_dir) {
+                                state.cache.note_external_write(&format!(
+                                    "{}/footer.json",
+                                    rel_dir.to_string_lossy()
+                                ));
+                            }
+                        }
+
+                        match (
+                            SegmentReader::read_footer(&seg_path),
+                            std::fs::read(seg_path.join("footer.json")),
+                        ) {
+                            (Ok(footer), Ok(bytes)) => {
+                                updated_footers
+                                    .lock()
+                                    .unwrap()
+                                    .push((footer, crc32fast::hash(&bytes)));
+                                vectors_before.fetch_add(u64::from(res.old_vectors), Ordering::Relaxed);
+                                vectors_after.fetch_add(u64::from(res.kept_vectors), Ordering::Relaxed);
+                                let n = converted.fetch_add(1, Ordering::Relaxed) + 1;
+                                println!(
+                                    "prune-placeholder-vectors progress: ns={} segment={} ({n}/{total_segments}) vectors={}->{} postings={}->{} slot={:?}",
+                                    shard_ns.0,
+                                    entry.segment_id.0,
+                                    res.old_vectors,
+                                    res.kept_vectors,
+                                    res.old_postings,
+                                    res.kept_postings,
+                                    res.new_slot,
+                                );
+                            }
+                            _ => {
+                                failed.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    });
+                }
+            });
+
+            let footers = updated_footers.into_inner().unwrap();
+            if !footers.is_empty() && state.indexer.replace_segment_footers(shard_ns, footers) > 0 {
+                let fenced = !matches!(state.role, role::Role::Indexer);
+                let publish_res = {
+                    let lock = state.publication_lock(shard_ns);
+                    let _guard = lock.lock().unwrap();
+                    state.publish_locked(shard_ns, fenced, Duration::ZERO, |_| Ok(()))
+                };
+                match publish_res {
+                    Ok(()) => published_shards += 1,
+                    Err(e) => {
+                        eprintln!(
+                            "WARN: prune-placeholder-vectors: manifest publish failed for {}: {e}",
+                            shard_ns.0
+                        );
+                    }
+                }
+            }
+        }
+
+        let done = converted.load(Ordering::Relaxed);
+        let skip = skipped.load(Ordering::Relaxed);
+        let fail = failed.load(Ordering::Relaxed);
+        let vb = vectors_before.load(Ordering::Relaxed);
+        let va = vectors_after.load(Ordering::Relaxed);
+        println!(
+            "prune-placeholder-vectors complete: ns={} field={} converted={done} skipped={skip} failed={fail} published_shards={published_shards} total={total_segments} vectors={vb}->{va}",
+            run_ns_name, run_field
+        );
+        state.backfill_jobs.lock().unwrap().remove(&run_job_key);
+        (done, skip, fail, published_shards, vb, va)
+    };
+
+    if wait {
+        let (done, skip, fail, published_shards, vb, va) = run(state);
+        return json_ok(&serde_json::json!({
+            "namespace": ns_name,
+            "mode": "prune_placeholder_vectors",
+            "field": field,
+            "status": "completed",
+            "shards": shards_count,
+            "segments": total_segments,
+            "converted": done,
+            "skipped": skip,
+            "failed": fail,
+            "published_shards": published_shards,
+            "vectors_before": vb,
+            "vectors_after": va,
+        }));
+    }
+
+    let Some(job_state) = state.self_ref.upgrade() else {
+        state.backfill_jobs.lock().unwrap().remove(&job_key);
+        return api_error(
+            ErrorCode::Internal,
+            "server not initialized for background jobs",
+        );
+    };
+    std::thread::spawn(move || {
+        run(&job_state);
+    });
+
+    json_ok(&serde_json::json!({
+        "namespace": ns_name,
+        "mode": "prune_placeholder_vectors",
+        "field": field,
         "status": "started",
         "shards": shards_count,
         "segments": total_segments,
