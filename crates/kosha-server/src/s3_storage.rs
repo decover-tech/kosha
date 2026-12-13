@@ -1949,21 +1949,18 @@ impl S3Storage {
         let local_root = self.local.root.clone();
         let prefix = self.prefix.clone();
         let store = self.store();
-        let limit = std::sync::Arc::new(tokio::sync::Semaphore::new(max_concurrent.max(1)));
         let budget = budget.cloned();
 
-        self.rt.block_on(async move {
-            let mut set = tokio::task::JoinSet::new();
-            for (idx, (path, offset, length)) in ranges.iter().enumerate() {
+        self.rt
+            .block_on(run_bounded_ranges(ranges.len(), max_concurrent, |idx| {
+                let (path, offset, length) = &ranges[idx];
                 let (store, prefix) = (Arc::clone(&store), prefix.clone());
                 let local_root = local_root.clone();
                 let path = path.clone();
                 let (offset, length) = (*offset, *length);
-                let limit = std::sync::Arc::clone(&limit);
                 let budget = budget.clone();
                 let request = Arc::clone(request);
-                set.spawn(async move {
-                    let _slot = limit.acquire_owned().await;
+                async move {
                     let result = fetch_range_one(
                         &store,
                         &prefix,
@@ -1975,25 +1972,9 @@ impl S3Storage {
                         &request,
                     )
                     .await;
-                    (idx, path, result)
-                });
-            }
-
-            let mut out: Vec<Result<Vec<u8>, KoshaError>> = (0..ranges.len())
-                .map(|_| Err(KoshaError::NotFound("ranged GET did not complete".into())))
-                .collect();
-            while let Some(joined) = set.join_next().await {
-                if let Ok((idx, path, result)) = joined {
-                    if let Err(ref e) = result {
-                        if !matches!(e, KoshaError::Overloaded(_)) {
-                            eprintln!("WARN: ranged GET of {path} failed: {e}");
-                        }
-                    }
-                    out[idx] = result;
+                    (path, result)
                 }
-            }
-            out
-        })
+            }))
     }
 
     /// Download a file from object storage to local cache.
@@ -2918,6 +2899,52 @@ fn body_timed_out(what: &str, deadline: std::time::Duration) -> KoshaError {
 /// shed request answers the same on every attempt.
 fn get_retryable(error: &KoshaError) -> bool {
     matches!(error, KoshaError::StorageUnavailable { .. })
+}
+
+/// Keep both queued tasks and active ranged GETs bounded. The result vector
+/// stays input-aligned, including when a fetch panics; request/process byte
+/// admission still belongs to fetch_range_one. Completed bytes are retained
+/// for the caller, so this is not a cap on the total returned batch size.
+async fn run_bounded_ranges<F, Fut>(
+    count: usize,
+    max_concurrent: usize,
+    mut fetch: F,
+) -> Vec<Result<Vec<u8>, KoshaError>>
+where
+    F: FnMut(usize) -> Fut,
+    Fut: std::future::Future<Output = (String, Result<Vec<u8>, KoshaError>)> + Send + 'static,
+{
+    let mut set = tokio::task::JoinSet::new();
+    let mut next = 0;
+    let mut out = (0..count)
+        .map(|_| Err(KoshaError::NotFound("ranged GET did not complete".into())))
+        .collect::<Vec<_>>();
+    let mut spawn_next = |set: &mut tokio::task::JoinSet<_>| {
+        if next < count {
+            let idx = next;
+            next += 1;
+            let future = fetch(idx);
+            set.spawn(async move {
+                let (path, result) = future.await;
+                (idx, path, result)
+            });
+        }
+    };
+    for _ in 0..max_concurrent.max(1).min(count) {
+        spawn_next(&mut set);
+    }
+    while let Some(joined) = set.join_next().await {
+        if let Ok((idx, path, result)) = joined {
+            if let Err(ref error) = result {
+                if !matches!(error, KoshaError::Overloaded(_)) {
+                    eprintln!("WARN: ranged GET of {path} failed: {error}");
+                }
+            }
+            out[idx] = result;
+        }
+        spawn_next(&mut set);
+    }
+    out
 }
 
 /// Fetch an object (or one `Range` of it) into memory with bounded retry.
@@ -4574,6 +4601,96 @@ pub(crate) fn sum_segment_sizes(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cold_range_queue_bounds_created_tasks_and_preserves_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let created = Arc::new(AtomicUsize::new(0));
+            let finished = Arc::new(AtomicUsize::new(0));
+            let gate = Arc::new(tokio::sync::Semaphore::new(0));
+            let first = Arc::new(tokio::sync::Notify::new());
+            let fetches = run_bounded_ranges(24, 3, |idx| {
+                let total = created.fetch_add(1, Ordering::SeqCst) + 1;
+                assert!(total - finished.load(Ordering::SeqCst) <= 3);
+                let (gate, first, finished) = (gate.clone(), first.clone(), finished.clone());
+                async move {
+                    let permit = gate.acquire().await.unwrap();
+                    permit.forget();
+                    if idx == 0 {
+                        first.notified().await;
+                    }
+                    finished.fetch_add(1, Ordering::SeqCst);
+                    let result = if idx == 2 {
+                        Err(KoshaError::Overloaded("injected".into()))
+                    } else {
+                        Ok(vec![idx as u8])
+                    };
+                    (format!("object-{idx}"), result)
+                }
+            });
+            let control = async {
+                while created.load(Ordering::SeqCst) < 3 {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(
+                    created.load(Ordering::SeqCst),
+                    3,
+                    "do not create a task for every queued range"
+                );
+                gate.add_permits(24);
+                while finished.load(Ordering::SeqCst) < 23 {
+                    tokio::task::yield_now().await;
+                }
+                first.notify_one();
+            };
+            let (results, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(fetches, control)
+            })
+            .await
+            .expect("bounded queue must keep making progress");
+            assert_eq!(results.len(), 24);
+            for (idx, result) in results.into_iter().enumerate() {
+                if idx == 2 {
+                    assert!(matches!(result, Err(KoshaError::Overloaded(_))));
+                } else {
+                    assert_eq!(result.unwrap(), [idx as u8]);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn cold_range_queue_handles_empty_zero_limit_and_panicked_fetch() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut created = 0;
+            let empty = run_bounded_ranges(0, 0, |_| {
+                created += 1;
+                std::future::ready((String::new(), Ok(Vec::new())))
+            })
+            .await;
+            assert!(empty.is_empty());
+            assert_eq!(created, 0, "empty batch must not create fetch tasks");
+            let results = run_bounded_ranges(4, 0, |idx| async move {
+                assert_ne!(idx, 1, "injected task panic");
+                (format!("object-{idx}"), Ok(vec![idx as u8]))
+            })
+            .await;
+            assert_eq!(results.len(), 4);
+            assert_eq!(results[0].as_ref().unwrap(), &[0]);
+            assert!(results[1].is_err());
+            assert_eq!(results[2].as_ref().unwrap(), &[2]);
+            assert_eq!(results[3].as_ref().unwrap(), &[3]);
+        });
+    }
+
     use super::*;
     use crate::object_store::content_range_total;
 

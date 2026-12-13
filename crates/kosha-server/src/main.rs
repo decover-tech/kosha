@@ -70,6 +70,7 @@ mod synonyms;
 // Self-service console (#345): sign-up, sessions, OAuth/SSO, `/console`.
 #[cfg(all(test, feature = "s3"))]
 mod cache_startup_tests;
+mod cold_read_plan;
 mod console;
 mod console_crypto;
 mod console_dns;
@@ -7449,6 +7450,8 @@ impl AppState {
         concurrency: usize,
         request: &Arc<RequestHydration>,
     ) {
+        let plan = cold_read_plan::WholeFileReadPlan::new(files);
+        let files = plan.files();
         if files.is_empty() {
             return;
         }

@@ -31,6 +31,7 @@ use kosha_core::KoshaError;
 use kosha_segment::span_cache::{self, SpanHolds, SpanIndex};
 use rayon::prelude::*;
 
+use crate::cold_read_plan::RangeReadPlan;
 use crate::doc_spans::{RangeFetcher, ReadMode, SpanConfig};
 use crate::hydration_budget::{HydrationBudget, RequestHydration};
 use crate::posting_spans::{self, PostingSpanHydrator, MAX_RANGE_BYTES};
@@ -102,8 +103,6 @@ pub type DictBlockResolver<'a> =
 
 struct Pending {
     seg: usize,
-    start: u64,
-    len: u64,
 }
 
 impl DictSpanHydrator {
@@ -196,7 +195,10 @@ impl DictSpanHydrator {
             let index = SpanIndex::load(seg, "inverted.idx");
             let mut needed: Vec<(u64, u64)> = Vec::new();
             for span in spans {
-                let end = span.offset + span.len;
+                let Some(end) = span.offset.checked_add(span.len).filter(|_| span.len > 0) else {
+                    plan.missing = Some(format!("{rel}/{}", kosha_segment::INVERTED_PREFIX_FILE));
+                    return plan;
+                };
                 if !index.covers(span.offset, end) {
                     needed.push((span.offset, end));
                 }
@@ -204,13 +206,9 @@ impl DictSpanHydrator {
             if needed.is_empty() {
                 return plan;
             }
-            for (s, e) in span_cache::coalesce_capped(needed, coalesce_gap, MAX_RANGE_BYTES) {
+            for (s, e) in needed {
                 plan.reqs.push((format!("{rel}/inverted.idx"), s, e - s));
-                plan.pending.push(Pending {
-                    seg: i,
-                    start: s,
-                    len: e - s,
-                });
+                plan.pending.push(Pending { seg: i });
             }
             plan
         };
@@ -236,22 +234,27 @@ impl DictSpanHydrator {
         }
 
         out.rounds = 1;
-        let results = fetcher.fetch(&reqs);
+        let results = RangeReadPlan::new(&reqs, coalesce_gap, MAX_RANGE_BYTES).execute(fetcher);
         let mut seg_gets: HashMap<usize, (u64, u64)> = HashMap::new();
         let mut failed: HashSet<usize> = HashSet::new();
-        for (p, result) in pending.into_iter().zip(results) {
-            out.gets += 1;
+        let mut shed_segments = HashSet::new();
+        for fetched in results {
+            let read = fetched.read;
+            let p = &pending[read.consumers[0]];
+            let affected = || read.consumers.iter().map(|&i| pending[i].seg);
+            let attempted = u64::from(fetched.attempted);
+            out.gets += attempted;
             let heat = seg_gets.entry(p.seg).or_default();
-            heat.0 += 1;
-            match result {
-                Ok(bytes) if bytes.len() as u64 == p.len => {
-                    out.bytes += p.len;
-                    heat.1 += p.len;
+            heat.0 += attempted;
+            match fetched.result {
+                Ok(bytes) if bytes.len() as u64 == read.len => {
+                    out.bytes += read.len;
+                    heat.1 += read.len;
                     let hold = writes.persist(
                         &segments[p.seg],
                         rels[p.seg].as_deref().unwrap_or_default(),
                         "inverted.idx",
-                        p.start,
+                        read.start,
                         bytes,
                     );
                     if let Some(hold) = hold {
@@ -259,31 +262,30 @@ impl DictSpanHydrator {
                     }
                 }
                 Ok(bytes) => {
-                    eprintln!(
-                        "WARN: ranged read of {}/inverted.idx at {} returned {} bytes, expected {}; \
-                         fetching whole inverted.idx",
-                        segments[p.seg].display(),
-                        p.start,
-                        bytes.len(),
-                        p.len
-                    );
                     out.bytes += bytes.len() as u64;
-                    out.fallback_error
-                        .get_or_insert_with(|| format!("returned {} bytes", bytes.len()));
-                    failed.insert(p.seg);
+                    out.fallback_error.get_or_insert_with(|| {
+                        format!("returned {} bytes, expected {}", bytes.len(), read.len)
+                    });
+                    failed.extend(affected());
                 }
-                Err(KoshaError::Overloaded(_)) => out.shed = true,
+                Err(KoshaError::Overloaded(_)) => {
+                    out.shed = true;
+                    shed_segments.insert(segments[p.seg].clone());
+                }
                 Err(e) => {
                     out.fallback_error.get_or_insert_with(|| e.to_string());
-                    failed.insert(p.seg);
+                    failed.extend(affected());
                 }
             }
         }
 
         let mut failed: Vec<usize> = failed.into_iter().collect();
         failed.sort_unstable();
+        let mut fallback_segments = HashSet::new();
         for i in failed {
-            out.whole_fallback.push(segments[i].clone());
+            if !shed_segments.contains(&segments[i]) && fallback_segments.insert(&segments[i]) {
+                out.whole_fallback.push(segments[i].clone());
+            }
         }
 
         let mut heat = self.heat.lock().unwrap();
@@ -291,6 +293,9 @@ impl DictSpanHydrator {
         let mut segs: Vec<_> = seg_gets.into_iter().collect();
         segs.sort_by_key(|(i, _)| *i);
         for (i, (gets, bytes)) in segs {
+            if shed_segments.contains(&segments[i]) {
+                continue;
+            }
             let file_path = segments[i].join("inverted.idx");
             let h = heat.entry(file_path.clone()).or_default();
             h.gets += gets;
@@ -457,7 +462,14 @@ pub fn hydrate_pipelined(
                 let index = SpanIndex::load(&input.seg, "inverted.idx");
                 let mut needed: Vec<(u64, u64)> = Vec::new();
                 for span in spans {
-                    let end = span.offset + span.len;
+                    let Some(end) = span.offset.checked_add(span.len).filter(|_| span.len > 0)
+                    else {
+                        return PlanStep::MissingPrefix(format!(
+                            "{}/{}",
+                            input.rel,
+                            kosha_segment::INVERTED_PREFIX_FILE
+                        ));
+                    };
                     if !index.covers(span.offset, end) {
                         needed.push((span.offset, end));
                     }
@@ -465,9 +477,14 @@ pub fn hydrate_pipelined(
                 if needed.is_empty() {
                     Vec::new()
                 } else {
-                    span_cache::coalesce_capped(needed, dict_coalesce_gap, MAX_RANGE_BYTES)
+                    let requests: Vec<_> = needed
                         .into_iter()
-                        .map(|(s, e)| (s, e - s))
+                        .map(|(s, e)| (format!("{}/inverted.idx", input.rel), s, e - s))
+                        .collect();
+                    RangeReadPlan::new(&requests, dict_coalesce_gap, MAX_RANGE_BYTES)
+                        .reads()
+                        .iter()
+                        .map(|r| (r.start, r.len))
                         .collect()
                 }
             }
@@ -666,7 +683,11 @@ pub fn hydrate_pipelined(
                     let mut by_file: HashMap<String, Vec<(u64, u64)>> = HashMap::new();
                     let mut indexes: HashMap<String, SpanIndex> = HashMap::new();
                     for span in spans {
-                        let end = span.start + span.len;
+                        let Some(end) = span.start.checked_add(span.len).filter(|_| span.len > 0)
+                        else {
+                            out.missing = Some(format!("{rel_for_plan}/inverted.idx"));
+                            return out;
+                        };
                         let whole_local = std::fs::metadata(seg_for_plan.join(&span.file))
                             .is_ok_and(|m| m.is_file() && m.len() >= end && m.len() > 0);
                         let index = indexes
@@ -689,15 +710,15 @@ pub fn hydrate_pipelined(
                     }
                     let mut files: Vec<_> = by_file.into_iter().collect();
                     files.sort_by(|a, b| a.0.cmp(&b.0));
+                    let mut requests = Vec::new();
                     for (file, ranges) in files {
-                        for (s, e) in span_cache::coalesce_capped(
-                            ranges,
-                            posting_coalesce_gap,
-                            MAX_RANGE_BYTES,
-                        ) {
-                            out.reqs.push((file.clone(), s, e - s));
-                        }
+                        requests.extend(ranges.into_iter().map(|(s, e)| (file.clone(), s, e - s)));
                     }
+                    out.reqs = RangeReadPlan::new(&requests, posting_coalesce_gap, MAX_RANGE_BYTES)
+                        .reads()
+                        .iter()
+                        .map(|r| (r.path.clone(), r.start, r.len))
+                        .collect();
                     out
                 })
                 .await;
@@ -848,11 +869,13 @@ pub fn hydrate_pipelined(
             out.dict_rounds = 1;
             out.dict_gets += r.dict_gets;
             out.dict_bytes += r.dict_bytes;
-            if let Some(promo) = dict_hydrator.record_heat(seg, r.dict_gets, r.dict_bytes) {
-                out.dict_promote.push(promo);
+            if !r.shed {
+                if let Some(promo) = dict_hydrator.record_heat(seg, r.dict_gets, r.dict_bytes) {
+                    out.dict_promote.push(promo);
+                }
             }
         }
-        if r.dict_fallback {
+        if r.dict_fallback && !r.shed {
             out.dict_whole_fallback.push(seg.clone());
             if out.dict_fallback_error.is_none() {
                 out.dict_fallback_error = r.dict_fallback_error;
@@ -863,13 +886,15 @@ pub fn hydrate_pipelined(
             out.posting_gets += r.posting_gets;
             out.posting_bytes += r.posting_bytes;
         }
-        for (file, gets, bytes) in r.shard_heat {
-            if let Some(promo) = posting_hydrator.record_heat(seg, &file, gets, bytes) {
-                out.posting_promote.push(promo);
+        if !r.shed {
+            for (file, gets, bytes) in r.shard_heat {
+                if let Some(promo) = posting_hydrator.record_heat(seg, &file, gets, bytes) {
+                    out.posting_promote.push(promo);
+                }
             }
-        }
-        for file in r.posting_failed {
-            out.posting_whole_fallback.push((seg.clone(), file));
+            for file in r.posting_failed {
+                out.posting_whole_fallback.push((seg.clone(), file));
+            }
         }
         if out.posting_fallback_error.is_none() {
             out.posting_fallback_error = r.posting_fallback_error;
