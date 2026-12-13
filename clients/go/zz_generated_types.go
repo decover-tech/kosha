@@ -307,6 +307,10 @@ type KoshaServiceIndexDocumentsBody struct {
 	// Documents The documents, one per row. Required unless `columns` is given.
 	Documents *[]V1Document `json:"documents,omitempty"`
 
+	// ReturnReadToken Opt in to a lower-bound token. Requires a local unsharded WAL-backed
+	// writer; unsupported deployment modes are rejected before writing.
+	ReturnReadToken *bool `json:"return_read_token,omitempty"`
+
 	// Types The field type of every non-`id` column in `columns`.
 	Types *map[string]string `json:"types,omitempty"`
 }
@@ -472,7 +476,11 @@ type KoshaServiceSearchBody struct {
 	// over Integer, Float, Date and GeoPoint fields, applied to the best
 	// `window_size` hits. See README "Score modifiers".
 	RankBy *map[string]interface{} `json:"rank_by,omitempty"`
-	Rerank *V1Rerank               `json:"rerank,omitempty"`
+
+	// ReadAfter Lower bound for a subsequent POST search, not an exact historical snapshot
+	// or authorization capability. Pass back unchanged as read_after.
+	ReadAfter *V1ReadToken `json:"read_after,omitempty"`
+	Rerank    *V1Rerank    `json:"rerank,omitempty"`
 
 	// SearchAfter Keyset pagination: the `sort` values of the last hit of the previous
 	// page, as strings.
@@ -1057,6 +1065,10 @@ type V1IndexDocumentsResponse struct {
 	IndexedCount *int64  `json:"indexed_count,omitempty"`
 	Namespace    *string `json:"namespace,omitempty"`
 
+	// ReadToken Lower bound for a subsequent POST search, not an exact historical snapshot
+	// or authorization capability. Pass back unchanged as read_after.
+	ReadToken *V1ReadToken `json:"read_token,omitempty"`
+
 	// Results A conditional write only (#729): each document, in request order.
 	Results *[]V1WriteItemResult `json:"results,omitempty"`
 }
@@ -1416,6 +1428,16 @@ type V1ReadDocumentResponse struct {
 	Truncated *bool `json:"truncated,omitempty"`
 }
 
+// V1ReadToken Lower bound for a subsequent POST search, not an exact historical snapshot
+// or authorization capability. Pass back unchanged as read_after.
+type V1ReadToken struct {
+	ManifestVersion *uint64 `json:"manifest_version,omitempty"`
+	Namespace       *string `json:"namespace,omitempty"`
+	Version         *int64  `json:"version,omitempty"`
+	WalOrigin       *string `json:"wal_origin,omitempty"`
+	WalSequence     *uint64 `json:"wal_sequence,omitempty"`
+}
+
 // V1ReplaceDocumentsResponse defines model for v1ReplaceDocumentsResponse.
 type V1ReplaceDocumentsResponse struct {
 	IndexedCount *int64  `json:"indexed_count,omitempty"`
@@ -1599,7 +1621,11 @@ type V1SearchRequest struct {
 	// over Integer, Float, Date and GeoPoint fields, applied to the best
 	// `window_size` hits. See README "Score modifiers".
 	RankBy *map[string]interface{} `json:"rank_by,omitempty"`
-	Rerank *V1Rerank               `json:"rerank,omitempty"`
+
+	// ReadAfter Lower bound for a subsequent POST search, not an exact historical snapshot
+	// or authorization capability. Pass back unchanged as read_after.
+	ReadAfter *V1ReadToken `json:"read_after,omitempty"`
+	Rerank    *V1Rerank    `json:"rerank,omitempty"`
 
 	// SearchAfter Keyset pagination: the `sort` values of the last hit of the previous
 	// page, as strings.

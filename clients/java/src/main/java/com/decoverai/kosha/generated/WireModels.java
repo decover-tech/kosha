@@ -398,6 +398,13 @@ public final class WireModels {
         public @Nullable List<V1Document> documents;
 
         /**
+         * Opt in to a lower-bound token. Requires a local unsharded WAL-backed
+         * writer; unsupported deployment modes are rejected before writing.
+         */
+        @JsonProperty("return_read_token")
+        public @Nullable Boolean returnReadToken;
+
+        /**
          * The field type of every non-`id` column in `columns`.
          */
         @JsonProperty("types")
@@ -425,6 +432,11 @@ public final class WireModels {
             return this;
         }
 
+        public KoshaServiceIndexDocumentsBody withReturnReadToken(@Nullable Boolean returnReadToken) {
+            this.returnReadToken = returnReadToken;
+            return this;
+        }
+
         public KoshaServiceIndexDocumentsBody withTypes(@Nullable Map<String, String> types) {
             this.types = types;
             return this;
@@ -434,12 +446,12 @@ public final class WireModels {
         public boolean equals(@Nullable Object o) {
             if (this == o) return true;
             if (!(o instanceof KoshaServiceIndexDocumentsBody other)) return false;
-            return Objects.equals(columns, other.columns) && Objects.equals(condition, other.condition) && Objects.equals(disableBackpressure, other.disableBackpressure) && Objects.equals(documents, other.documents) && Objects.equals(types, other.types);
+            return Objects.equals(columns, other.columns) && Objects.equals(condition, other.condition) && Objects.equals(disableBackpressure, other.disableBackpressure) && Objects.equals(documents, other.documents) && Objects.equals(returnReadToken, other.returnReadToken) && Objects.equals(types, other.types);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(columns, condition, disableBackpressure, documents, types);
+            return Objects.hash(columns, condition, disableBackpressure, documents, returnReadToken, types);
         }
     }
 
@@ -899,6 +911,9 @@ public final class WireModels {
         @JsonProperty("rank_by")
         public @Nullable Map<String, Object> rankBy;
 
+        @JsonProperty("read_after")
+        public @Nullable V1ReadToken readAfter;
+
         @JsonProperty("rerank")
         public @Nullable V1Rerank rerank;
 
@@ -1069,6 +1084,11 @@ public final class WireModels {
             return this;
         }
 
+        public KoshaServiceSearchBody withReadAfter(@Nullable V1ReadToken readAfter) {
+            this.readAfter = readAfter;
+            return this;
+        }
+
         public KoshaServiceSearchBody withRerank(@Nullable V1Rerank rerank) {
             this.rerank = rerank;
             return this;
@@ -1118,12 +1138,12 @@ public final class WireModels {
         public boolean equals(@Nullable Object o) {
             if (this == o) return true;
             if (!(o instanceof KoshaServiceSearchBody other)) return false;
-            return Objects.equals(aggs, other.aggs) && Objects.equals(bm25Params, other.bm25Params) && Objects.equals(collapse, other.collapse) && Objects.equals(compute, other.compute) && Objects.equals(consistency, other.consistency) && Objects.equals(exactTotalHits, other.exactTotalHits) && Objects.equals(explain, other.explain) && Objects.equals(fields, other.fields) && Objects.equals(filter, other.filter) && Objects.equals(from, other.from) && Objects.equals(fuzzy, other.fuzzy) && Objects.equals(highlight, other.highlight) && Objects.equals(knn, other.knn) && Objects.equals(limitPer, other.limitPer) && Objects.equals(matchBoolPrefix, other.matchBoolPrefix) && Objects.equals(matchPhrase, other.matchPhrase) && Objects.equals(maxResults, other.maxResults) && Objects.equals(maxStalenessSeconds, other.maxStalenessSeconds) && Objects.equals(mode, other.mode) && Objects.equals(noCache, other.noCache) && Objects.equals(operator, other.operator) && Objects.equals(queryText, other.queryText) && Objects.equals(rank, other.rank) && Objects.equals(rankBy, other.rankBy) && Objects.equals(rerank, other.rerank) && Objects.equals(searchAfter, other.searchAfter) && Objects.equals(sort, other.sort) && Objects.equals(sourceExcludes, other.sourceExcludes) && Objects.equals(sourceIncludes, other.sourceIncludes) && Objects.equals(sparseKnn, other.sparseKnn) && Objects.equals(timings, other.timings) && Objects.equals(totalHitsCap, other.totalHitsCap) && Objects.equals(wildcard, other.wildcard);
+            return Objects.equals(aggs, other.aggs) && Objects.equals(bm25Params, other.bm25Params) && Objects.equals(collapse, other.collapse) && Objects.equals(compute, other.compute) && Objects.equals(consistency, other.consistency) && Objects.equals(exactTotalHits, other.exactTotalHits) && Objects.equals(explain, other.explain) && Objects.equals(fields, other.fields) && Objects.equals(filter, other.filter) && Objects.equals(from, other.from) && Objects.equals(fuzzy, other.fuzzy) && Objects.equals(highlight, other.highlight) && Objects.equals(knn, other.knn) && Objects.equals(limitPer, other.limitPer) && Objects.equals(matchBoolPrefix, other.matchBoolPrefix) && Objects.equals(matchPhrase, other.matchPhrase) && Objects.equals(maxResults, other.maxResults) && Objects.equals(maxStalenessSeconds, other.maxStalenessSeconds) && Objects.equals(mode, other.mode) && Objects.equals(noCache, other.noCache) && Objects.equals(operator, other.operator) && Objects.equals(queryText, other.queryText) && Objects.equals(rank, other.rank) && Objects.equals(rankBy, other.rankBy) && Objects.equals(readAfter, other.readAfter) && Objects.equals(rerank, other.rerank) && Objects.equals(searchAfter, other.searchAfter) && Objects.equals(sort, other.sort) && Objects.equals(sourceExcludes, other.sourceExcludes) && Objects.equals(sourceIncludes, other.sourceIncludes) && Objects.equals(sparseKnn, other.sparseKnn) && Objects.equals(timings, other.timings) && Objects.equals(totalHitsCap, other.totalHitsCap) && Objects.equals(wildcard, other.wildcard);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(aggs, bm25Params, collapse, compute, consistency, exactTotalHits, explain, fields, filter, from, fuzzy, highlight, knn, limitPer, matchBoolPrefix, matchPhrase, maxResults, maxStalenessSeconds, mode, noCache, operator, queryText, rank, rankBy, rerank, searchAfter, sort, sourceExcludes, sourceIncludes, sparseKnn, timings, totalHitsCap, wildcard);
+            return Objects.hash(aggs, bm25Params, collapse, compute, consistency, exactTotalHits, explain, fields, filter, from, fuzzy, highlight, knn, limitPer, matchBoolPrefix, matchPhrase, maxResults, maxStalenessSeconds, mode, noCache, operator, queryText, rank, rankBy, readAfter, rerank, searchAfter, sort, sourceExcludes, sourceIncludes, sparseKnn, timings, totalHitsCap, wildcard);
         }
     }
 
@@ -3457,6 +3477,9 @@ public final class WireModels {
         @JsonProperty("namespace")
         public @Nullable String namespace;
 
+        @JsonProperty("read_token")
+        public @Nullable V1ReadToken readToken;
+
         /**
          * A conditional write only (#729): each document, in request order.
          */
@@ -3475,6 +3498,11 @@ public final class WireModels {
             return this;
         }
 
+        public V1IndexDocumentsResponse withReadToken(@Nullable V1ReadToken readToken) {
+            this.readToken = readToken;
+            return this;
+        }
+
         public V1IndexDocumentsResponse withResults(@Nullable List<V1WriteItemResult> results) {
             this.results = results;
             return this;
@@ -3484,12 +3512,12 @@ public final class WireModels {
         public boolean equals(@Nullable Object o) {
             if (this == o) return true;
             if (!(o instanceof V1IndexDocumentsResponse other)) return false;
-            return Objects.equals(indexedCount, other.indexedCount) && Objects.equals(namespace, other.namespace) && Objects.equals(results, other.results);
+            return Objects.equals(indexedCount, other.indexedCount) && Objects.equals(namespace, other.namespace) && Objects.equals(readToken, other.readToken) && Objects.equals(results, other.results);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(indexedCount, namespace, results);
+            return Objects.hash(indexedCount, namespace, readToken, results);
         }
     }
 
@@ -5075,6 +5103,68 @@ public final class WireModels {
         }
     }
 
+    /**
+     * Lower bound for a subsequent POST search, not an exact historical snapshot
+     * or authorization capability. Pass back unchanged as read_after.
+     */
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public static class V1ReadToken {
+        @JsonProperty("manifest_version")
+        public @Nullable Long manifestVersion;
+
+        @JsonProperty("namespace")
+        public @Nullable String namespace;
+
+        @JsonProperty("version")
+        public @Nullable Long version;
+
+        @JsonProperty("wal_origin")
+        public @Nullable String walOrigin;
+
+        @JsonProperty("wal_sequence")
+        public @Nullable Long walSequence;
+
+        public V1ReadToken() {}
+
+        public V1ReadToken withManifestVersion(@Nullable Long manifestVersion) {
+            this.manifestVersion = manifestVersion;
+            return this;
+        }
+
+        public V1ReadToken withNamespace(@Nullable String namespace) {
+            this.namespace = namespace;
+            return this;
+        }
+
+        public V1ReadToken withVersion(@Nullable Long version) {
+            this.version = version;
+            return this;
+        }
+
+        public V1ReadToken withWalOrigin(@Nullable String walOrigin) {
+            this.walOrigin = walOrigin;
+            return this;
+        }
+
+        public V1ReadToken withWalSequence(@Nullable Long walSequence) {
+            this.walSequence = walSequence;
+            return this;
+        }
+
+        @Override
+        public boolean equals(@Nullable Object o) {
+            if (this == o) return true;
+            if (!(o instanceof V1ReadToken other)) return false;
+            return Objects.equals(manifestVersion, other.manifestVersion) && Objects.equals(namespace, other.namespace) && Objects.equals(version, other.version) && Objects.equals(walOrigin, other.walOrigin) && Objects.equals(walSequence, other.walSequence);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(manifestVersion, namespace, version, walOrigin, walSequence);
+        }
+    }
+
     @JsonIgnoreProperties(ignoreUnknown = true)
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public static class V1ReplaceDocumentsResponse {
@@ -5643,6 +5733,9 @@ public final class WireModels {
         @JsonProperty("rank_by")
         public @Nullable Map<String, Object> rankBy;
 
+        @JsonProperty("read_after")
+        public @Nullable V1ReadToken readAfter;
+
         @JsonProperty("rerank")
         public @Nullable V1Rerank rerank;
 
@@ -5818,6 +5911,11 @@ public final class WireModels {
             return this;
         }
 
+        public V1SearchRequest withReadAfter(@Nullable V1ReadToken readAfter) {
+            this.readAfter = readAfter;
+            return this;
+        }
+
         public V1SearchRequest withRerank(@Nullable V1Rerank rerank) {
             this.rerank = rerank;
             return this;
@@ -5867,12 +5965,12 @@ public final class WireModels {
         public boolean equals(@Nullable Object o) {
             if (this == o) return true;
             if (!(o instanceof V1SearchRequest other)) return false;
-            return Objects.equals(aggs, other.aggs) && Objects.equals(bm25Params, other.bm25Params) && Objects.equals(collapse, other.collapse) && Objects.equals(compute, other.compute) && Objects.equals(consistency, other.consistency) && Objects.equals(exactTotalHits, other.exactTotalHits) && Objects.equals(explain, other.explain) && Objects.equals(fields, other.fields) && Objects.equals(filter, other.filter) && Objects.equals(from, other.from) && Objects.equals(fuzzy, other.fuzzy) && Objects.equals(highlight, other.highlight) && Objects.equals(knn, other.knn) && Objects.equals(limitPer, other.limitPer) && Objects.equals(matchBoolPrefix, other.matchBoolPrefix) && Objects.equals(matchPhrase, other.matchPhrase) && Objects.equals(maxResults, other.maxResults) && Objects.equals(maxStalenessSeconds, other.maxStalenessSeconds) && Objects.equals(mode, other.mode) && Objects.equals(namespace, other.namespace) && Objects.equals(noCache, other.noCache) && Objects.equals(operator, other.operator) && Objects.equals(queryText, other.queryText) && Objects.equals(rank, other.rank) && Objects.equals(rankBy, other.rankBy) && Objects.equals(rerank, other.rerank) && Objects.equals(searchAfter, other.searchAfter) && Objects.equals(sort, other.sort) && Objects.equals(sourceExcludes, other.sourceExcludes) && Objects.equals(sourceIncludes, other.sourceIncludes) && Objects.equals(sparseKnn, other.sparseKnn) && Objects.equals(timings, other.timings) && Objects.equals(totalHitsCap, other.totalHitsCap) && Objects.equals(wildcard, other.wildcard);
+            return Objects.equals(aggs, other.aggs) && Objects.equals(bm25Params, other.bm25Params) && Objects.equals(collapse, other.collapse) && Objects.equals(compute, other.compute) && Objects.equals(consistency, other.consistency) && Objects.equals(exactTotalHits, other.exactTotalHits) && Objects.equals(explain, other.explain) && Objects.equals(fields, other.fields) && Objects.equals(filter, other.filter) && Objects.equals(from, other.from) && Objects.equals(fuzzy, other.fuzzy) && Objects.equals(highlight, other.highlight) && Objects.equals(knn, other.knn) && Objects.equals(limitPer, other.limitPer) && Objects.equals(matchBoolPrefix, other.matchBoolPrefix) && Objects.equals(matchPhrase, other.matchPhrase) && Objects.equals(maxResults, other.maxResults) && Objects.equals(maxStalenessSeconds, other.maxStalenessSeconds) && Objects.equals(mode, other.mode) && Objects.equals(namespace, other.namespace) && Objects.equals(noCache, other.noCache) && Objects.equals(operator, other.operator) && Objects.equals(queryText, other.queryText) && Objects.equals(rank, other.rank) && Objects.equals(rankBy, other.rankBy) && Objects.equals(readAfter, other.readAfter) && Objects.equals(rerank, other.rerank) && Objects.equals(searchAfter, other.searchAfter) && Objects.equals(sort, other.sort) && Objects.equals(sourceExcludes, other.sourceExcludes) && Objects.equals(sourceIncludes, other.sourceIncludes) && Objects.equals(sparseKnn, other.sparseKnn) && Objects.equals(timings, other.timings) && Objects.equals(totalHitsCap, other.totalHitsCap) && Objects.equals(wildcard, other.wildcard);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(aggs, bm25Params, collapse, compute, consistency, exactTotalHits, explain, fields, filter, from, fuzzy, highlight, knn, limitPer, matchBoolPrefix, matchPhrase, maxResults, maxStalenessSeconds, mode, namespace, noCache, operator, queryText, rank, rankBy, rerank, searchAfter, sort, sourceExcludes, sourceIncludes, sparseKnn, timings, totalHitsCap, wildcard);
+            return Objects.hash(aggs, bm25Params, collapse, compute, consistency, exactTotalHits, explain, fields, filter, from, fuzzy, highlight, knn, limitPer, matchBoolPrefix, matchPhrase, maxResults, maxStalenessSeconds, mode, namespace, noCache, operator, queryText, rank, rankBy, readAfter, rerank, searchAfter, sort, sourceExcludes, sourceIncludes, sparseKnn, timings, totalHitsCap, wildcard);
         }
     }
 

@@ -7,6 +7,16 @@ independent of the server's crate version; see `docs/api/versioning.md`.
 
 Sections: Added, Changed, Deprecated, Removed.
 
+## [1.18.0]
+
+### Added
+
+- Opt-in `return_read_token` on native document writes and `read_token` in
+  their responses for local, unsharded WAL-backed writers. POST search accepts
+  `read_after` and requires explicit manifest/tail coverage of that position;
+  it fails instead of falling back to an older view. See
+  [read snapshots](../docs/read-snapshots.md) for scope and rollout behavior.
+
 ## [1.17.0]
 
 ### Added

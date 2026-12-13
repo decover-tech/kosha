@@ -846,6 +846,11 @@ export interface components {
             disable_backpressure?: boolean;
             /** @description The documents, one per row. Required unless `columns` is given. */
             documents?: components["schemas"]["v1Document"][];
+            /**
+             * @description Opt in to a lower-bound token. Requires a local unsharded WAL-backed
+             *     writer; unsupported deployment modes are rejected before writing.
+             */
+            return_read_token?: boolean;
             /** @description The field type of every non-`id` column in `columns`. */
             types?: {
                 [key: string]: string;
@@ -1016,6 +1021,7 @@ export interface components {
              *     `window_size` hits. See README "Score modifiers".
              */
             rank_by?: Record<string, unknown>;
+            read_after?: components["schemas"]["v1ReadToken"];
             rerank?: components["schemas"]["v1Rerank"];
             /**
              * @description Keyset pagination: the `sort` values of the last hit of the previous
@@ -1551,6 +1557,7 @@ export interface components {
             /** Format: int64 */
             indexed_count?: number;
             namespace?: string;
+            read_token?: components["schemas"]["v1ReadToken"];
             /** @description A conditional write only (#729): each document, in request order. */
             results?: components["schemas"]["v1WriteItemResult"][];
         };
@@ -1920,6 +1927,20 @@ export interface components {
             /** @description The cut was longer than `max_bytes`; read on from `byte_end`. */
             truncated?: boolean;
         };
+        /**
+         * @description Lower bound for a subsequent POST search, not an exact historical snapshot
+         *     or authorization capability. Pass back unchanged as read_after.
+         */
+        v1ReadToken: {
+            /** Format: uint64 */
+            manifest_version?: number;
+            namespace?: string;
+            /** Format: int64 */
+            version?: number;
+            wal_origin?: string;
+            /** Format: uint64 */
+            wal_sequence?: number;
+        };
         v1ReplaceDocumentsResponse: {
             /** Format: int64 */
             indexed_count?: number;
@@ -2126,6 +2147,7 @@ export interface components {
              *     `window_size` hits. See README "Score modifiers".
              */
             rank_by?: Record<string, unknown>;
+            read_after?: components["schemas"]["v1ReadToken"];
             rerank?: components["schemas"]["v1Rerank"];
             /**
              * @description Keyset pagination: the `sort` values of the last hit of the previous

@@ -139,12 +139,12 @@ module Kosha
       WIRE_KEYS = {}.freeze
     end
 
-    KoshaServiceIndexDocumentsBody = Struct.new(:columns, :condition, :disable_backpressure, :documents, :types, keyword_init: true) do
+    KoshaServiceIndexDocumentsBody = Struct.new(:columns, :condition, :disable_backpressure, :documents, :return_read_token, :types, keyword_init: true) do
       include ModelMethods
       const_set(:SCHEMA_NAME, "KoshaServiceIndexDocumentsBody")
-      const_set(:FIELDS, ["columns", "condition", "disable_backpressure", "documents", "types"].freeze)
+      const_set(:FIELDS, ["columns", "condition", "disable_backpressure", "documents", "return_read_token", "types"].freeze)
       const_set(:REQUIRED, [].freeze)
-      const_set(:WIRE_KEYS, {:columns => "columns", :condition => "condition", :disable_backpressure => "disable_backpressure", :documents => "documents", :types => "types"}.freeze)
+      const_set(:WIRE_KEYS, {:columns => "columns", :condition => "condition", :disable_backpressure => "disable_backpressure", :documents => "documents", :return_read_token => "return_read_token", :types => "types"}.freeze)
     end
 
     KoshaServiceMultiSearchBody = Struct.new(:consistency, :max_staleness_seconds, :queries, keyword_init: true) do
@@ -203,12 +203,12 @@ module Kosha
       const_set(:WIRE_KEYS, {:condition => "condition", :disable_backpressure => "disable_backpressure", :documents => "documents"}.freeze)
     end
 
-    KoshaServiceSearchBody = Struct.new(:aggs, :bm25_params, :collapse, :compute, :consistency, :exact_total_hits, :explain, :fields, :filter, :from, :fuzzy, :highlight, :knn, :limit_per, :match_bool_prefix, :match_phrase, :max_results, :max_staleness_seconds, :mode, :no_cache, :operator, :query_text, :rank, :rank_by, :rerank, :search_after, :sort, :source_excludes, :source_includes, :sparse_knn, :timings, :total_hits_cap, :wildcard, keyword_init: true) do
+    KoshaServiceSearchBody = Struct.new(:aggs, :bm25_params, :collapse, :compute, :consistency, :exact_total_hits, :explain, :fields, :filter, :from, :fuzzy, :highlight, :knn, :limit_per, :match_bool_prefix, :match_phrase, :max_results, :max_staleness_seconds, :mode, :no_cache, :operator, :query_text, :rank, :rank_by, :read_after, :rerank, :search_after, :sort, :source_excludes, :source_includes, :sparse_knn, :timings, :total_hits_cap, :wildcard, keyword_init: true) do
       include ModelMethods
       const_set(:SCHEMA_NAME, "KoshaServiceSearchBody")
-      const_set(:FIELDS, ["aggs", "bm25_params", "collapse", "compute", "consistency", "exact_total_hits", "explain", "fields", "filter", "from", "fuzzy", "highlight", "knn", "limit_per", "match_bool_prefix", "match_phrase", "max_results", "max_staleness_seconds", "mode", "no_cache", "operator", "query_text", "rank", "rank_by", "rerank", "search_after", "sort", "source_excludes", "source_includes", "sparse_knn", "timings", "total_hits_cap", "wildcard"].freeze)
+      const_set(:FIELDS, ["aggs", "bm25_params", "collapse", "compute", "consistency", "exact_total_hits", "explain", "fields", "filter", "from", "fuzzy", "highlight", "knn", "limit_per", "match_bool_prefix", "match_phrase", "max_results", "max_staleness_seconds", "mode", "no_cache", "operator", "query_text", "rank", "rank_by", "read_after", "rerank", "search_after", "sort", "source_excludes", "source_includes", "sparse_knn", "timings", "total_hits_cap", "wildcard"].freeze)
       const_set(:REQUIRED, ["query_text"].freeze)
-      const_set(:WIRE_KEYS, {:aggs => "aggs", :bm25_params => "bm25_params", :collapse => "collapse", :compute => "compute", :consistency => "consistency", :exact_total_hits => "exact_total_hits", :explain => "explain", :fields => "fields", :filter => "filter", :from => "from", :fuzzy => "fuzzy", :highlight => "highlight", :knn => "knn", :limit_per => "limit_per", :match_bool_prefix => "match_bool_prefix", :match_phrase => "match_phrase", :max_results => "max_results", :max_staleness_seconds => "max_staleness_seconds", :mode => "mode", :no_cache => "no_cache", :operator => "operator", :query_text => "query_text", :rank => "rank", :rank_by => "rank_by", :rerank => "rerank", :search_after => "search_after", :sort => "sort", :source_excludes => "source_excludes", :source_includes => "source_includes", :sparse_knn => "sparse_knn", :timings => "timings", :total_hits_cap => "total_hits_cap", :wildcard => "wildcard"}.freeze)
+      const_set(:WIRE_KEYS, {:aggs => "aggs", :bm25_params => "bm25_params", :collapse => "collapse", :compute => "compute", :consistency => "consistency", :exact_total_hits => "exact_total_hits", :explain => "explain", :fields => "fields", :filter => "filter", :from => "from", :fuzzy => "fuzzy", :highlight => "highlight", :knn => "knn", :limit_per => "limit_per", :match_bool_prefix => "match_bool_prefix", :match_phrase => "match_phrase", :max_results => "max_results", :max_staleness_seconds => "max_staleness_seconds", :mode => "mode", :no_cache => "no_cache", :operator => "operator", :query_text => "query_text", :rank => "rank", :rank_by => "rank_by", :read_after => "read_after", :rerank => "rerank", :search_after => "search_after", :sort => "sort", :source_excludes => "source_excludes", :source_includes => "source_includes", :sparse_knn => "sparse_knn", :timings => "timings", :total_hits_cap => "total_hits_cap", :wildcard => "wildcard"}.freeze)
     end
 
     KoshaServiceUpdateDocumentsBody = Struct.new(:doc, :doc_as_upsert, :ids, :script, :scripted_upsert, :upsert, keyword_init: true) do
@@ -561,12 +561,12 @@ module Kosha
       const_set(:WIRE_KEYS, {:status => "status"}.freeze)
     end
 
-    V1IndexDocumentsResponse = Struct.new(:indexed_count, :namespace, :results, keyword_init: true) do
+    V1IndexDocumentsResponse = Struct.new(:indexed_count, :namespace, :read_token, :results, keyword_init: true) do
       include ModelMethods
       const_set(:SCHEMA_NAME, "v1IndexDocumentsResponse")
-      const_set(:FIELDS, ["indexed_count", "namespace", "results"].freeze)
+      const_set(:FIELDS, ["indexed_count", "namespace", "read_token", "results"].freeze)
       const_set(:REQUIRED, [].freeze)
-      const_set(:WIRE_KEYS, {:indexed_count => "indexed_count", :namespace => "namespace", :results => "results"}.freeze)
+      const_set(:WIRE_KEYS, {:indexed_count => "indexed_count", :namespace => "namespace", :read_token => "read_token", :results => "results"}.freeze)
     end
 
     V1KnnQuery = Struct.new(:exact, :field, :filter, :k, :num_candidates, :query_text, :scoring, :vector, :vectors, keyword_init: true) do
@@ -790,6 +790,16 @@ module Kosha
       const_set(:WIRE_KEYS, {:byte_end => "byte_end", :byte_start => "byte_start", :end_line => "end_line", :field => "field", :id => "id", :page => "page", :start_line => "start_line", :text => "text", :total_bytes => "total_bytes", :total_lines => "total_lines", :total_pages => "total_pages", :truncated => "truncated"}.freeze)
     end
 
+    # Lower bound for a subsequent POST search, not an exact historical snapshot
+    # or authorization capability. Pass back unchanged as read_after.
+    V1ReadToken = Struct.new(:manifest_version, :namespace, :version, :wal_origin, :wal_sequence, keyword_init: true) do
+      include ModelMethods
+      const_set(:SCHEMA_NAME, "v1ReadToken")
+      const_set(:FIELDS, ["manifest_version", "namespace", "version", "wal_origin", "wal_sequence"].freeze)
+      const_set(:REQUIRED, [].freeze)
+      const_set(:WIRE_KEYS, {:manifest_version => "manifest_version", :namespace => "namespace", :version => "version", :wal_origin => "wal_origin", :wal_sequence => "wal_sequence"}.freeze)
+    end
+
     V1ReplaceDocumentsResponse = Struct.new(:indexed_count, :namespace, :results, keyword_init: true) do
       include ModelMethods
       const_set(:SCHEMA_NAME, "v1ReplaceDocumentsResponse")
@@ -848,12 +858,12 @@ module Kosha
       const_set(:WIRE_KEYS, {:computed => "computed", :distance => "distance", :doc_id => "doc_id", :fields => "fields", :fused_score => "fused_score", :highlight => "highlight", :highlights => "highlights", :rank_details => "rank_details", :rerank_score => "rerank_score", :score => "score", :sort => "sort"}.freeze)
     end
 
-    V1SearchRequest = Struct.new(:aggs, :bm25_params, :collapse, :compute, :consistency, :exact_total_hits, :explain, :fields, :filter, :from, :fuzzy, :highlight, :knn, :limit_per, :match_bool_prefix, :match_phrase, :max_results, :max_staleness_seconds, :mode, :namespace, :no_cache, :operator, :query_text, :rank, :rank_by, :rerank, :search_after, :sort, :source_excludes, :source_includes, :sparse_knn, :timings, :total_hits_cap, :wildcard, keyword_init: true) do
+    V1SearchRequest = Struct.new(:aggs, :bm25_params, :collapse, :compute, :consistency, :exact_total_hits, :explain, :fields, :filter, :from, :fuzzy, :highlight, :knn, :limit_per, :match_bool_prefix, :match_phrase, :max_results, :max_staleness_seconds, :mode, :namespace, :no_cache, :operator, :query_text, :rank, :rank_by, :read_after, :rerank, :search_after, :sort, :source_excludes, :source_includes, :sparse_knn, :timings, :total_hits_cap, :wildcard, keyword_init: true) do
       include ModelMethods
       const_set(:SCHEMA_NAME, "v1SearchRequest")
-      const_set(:FIELDS, ["aggs", "bm25_params", "collapse", "compute", "consistency", "exact_total_hits", "explain", "fields", "filter", "from", "fuzzy", "highlight", "knn", "limit_per", "match_bool_prefix", "match_phrase", "max_results", "max_staleness_seconds", "mode", "namespace", "no_cache", "operator", "query_text", "rank", "rank_by", "rerank", "search_after", "sort", "source_excludes", "source_includes", "sparse_knn", "timings", "total_hits_cap", "wildcard"].freeze)
+      const_set(:FIELDS, ["aggs", "bm25_params", "collapse", "compute", "consistency", "exact_total_hits", "explain", "fields", "filter", "from", "fuzzy", "highlight", "knn", "limit_per", "match_bool_prefix", "match_phrase", "max_results", "max_staleness_seconds", "mode", "namespace", "no_cache", "operator", "query_text", "rank", "rank_by", "read_after", "rerank", "search_after", "sort", "source_excludes", "source_includes", "sparse_knn", "timings", "total_hits_cap", "wildcard"].freeze)
       const_set(:REQUIRED, ["query_text"].freeze)
-      const_set(:WIRE_KEYS, {:aggs => "aggs", :bm25_params => "bm25_params", :collapse => "collapse", :compute => "compute", :consistency => "consistency", :exact_total_hits => "exact_total_hits", :explain => "explain", :fields => "fields", :filter => "filter", :from => "from", :fuzzy => "fuzzy", :highlight => "highlight", :knn => "knn", :limit_per => "limit_per", :match_bool_prefix => "match_bool_prefix", :match_phrase => "match_phrase", :max_results => "max_results", :max_staleness_seconds => "max_staleness_seconds", :mode => "mode", :namespace => "namespace", :no_cache => "no_cache", :operator => "operator", :query_text => "query_text", :rank => "rank", :rank_by => "rank_by", :rerank => "rerank", :search_after => "search_after", :sort => "sort", :source_excludes => "source_excludes", :source_includes => "source_includes", :sparse_knn => "sparse_knn", :timings => "timings", :total_hits_cap => "total_hits_cap", :wildcard => "wildcard"}.freeze)
+      const_set(:WIRE_KEYS, {:aggs => "aggs", :bm25_params => "bm25_params", :collapse => "collapse", :compute => "compute", :consistency => "consistency", :exact_total_hits => "exact_total_hits", :explain => "explain", :fields => "fields", :filter => "filter", :from => "from", :fuzzy => "fuzzy", :highlight => "highlight", :knn => "knn", :limit_per => "limit_per", :match_bool_prefix => "match_bool_prefix", :match_phrase => "match_phrase", :max_results => "max_results", :max_staleness_seconds => "max_staleness_seconds", :mode => "mode", :namespace => "namespace", :no_cache => "no_cache", :operator => "operator", :query_text => "query_text", :rank => "rank", :rank_by => "rank_by", :read_after => "read_after", :rerank => "rerank", :search_after => "search_after", :sort => "sort", :source_excludes => "source_excludes", :source_includes => "source_includes", :sparse_knn => "sparse_knn", :timings => "timings", :total_hits_cap => "total_hits_cap", :wildcard => "wildcard"}.freeze)
     end
 
     V1SearchResponse = Struct.new(:aggregations, :consistency_fallback, :exhaustive_search_count, :knn_degraded_segments, :knn_filtered_candidates, :knn_mode, :plan, :prefix_expansions_truncated, :rerank_degraded, :rerank_degraded_reason, :results, :timings, :total_hits, :total_hits_relation, keyword_init: true) do
@@ -1084,7 +1094,7 @@ module Kosha
       "KoshaServiceExistsBody" => { class_name: "KoshaServiceExistsBody", type: "object", properties: ["ids"].freeze, required: ["ids"].freeze }.freeze,
       "KoshaServiceFlushBody" => { class_name: "KoshaServiceFlushBody", type: "object", properties: [].freeze, required: [].freeze }.freeze,
       "KoshaServiceHintCacheWarmBody" => { class_name: "KoshaServiceHintCacheWarmBody", type: "object", properties: [].freeze, required: [].freeze }.freeze,
-      "KoshaServiceIndexDocumentsBody" => { class_name: "KoshaServiceIndexDocumentsBody", type: "object", properties: ["columns", "condition", "disable_backpressure", "documents", "types"].freeze, required: [].freeze }.freeze,
+      "KoshaServiceIndexDocumentsBody" => { class_name: "KoshaServiceIndexDocumentsBody", type: "object", properties: ["columns", "condition", "disable_backpressure", "documents", "return_read_token", "types"].freeze, required: [].freeze }.freeze,
       "KoshaServiceMultiSearchBody" => { class_name: "KoshaServiceMultiSearchBody", type: "object", properties: ["consistency", "max_staleness_seconds", "queries"].freeze, required: ["queries"].freeze }.freeze,
       "KoshaServicePatchNamespaceMetadataBody" => { class_name: "KoshaServicePatchNamespaceMetadataBody", type: "object", properties: ["pinning"].freeze, required: [].freeze }.freeze,
       "KoshaServicePutNamespaceMetadataBody" => { class_name: "KoshaServicePutNamespaceMetadataBody", type: "object", properties: ["pinning"].freeze, required: [].freeze }.freeze,
@@ -1092,7 +1102,7 @@ module Kosha
       "KoshaServicePutSynonymSetBody" => { class_name: "KoshaServicePutSynonymSetBody", type: "object", properties: ["rules"].freeze, required: ["rules"].freeze }.freeze,
       "KoshaServiceReadDocumentBody" => { class_name: "KoshaServiceReadDocumentBody", type: "object", properties: ["bytes", "field", "id", "lines", "max_bytes", "page", "path", "path_field"].freeze, required: ["field"].freeze }.freeze,
       "KoshaServiceReplaceDocumentsBody" => { class_name: "KoshaServiceReplaceDocumentsBody", type: "object", properties: ["condition", "disable_backpressure", "documents"].freeze, required: ["documents"].freeze }.freeze,
-      "KoshaServiceSearchBody" => { class_name: "KoshaServiceSearchBody", type: "object", properties: ["aggs", "bm25_params", "collapse", "compute", "consistency", "exact_total_hits", "explain", "fields", "filter", "from", "fuzzy", "highlight", "knn", "limit_per", "match_bool_prefix", "match_phrase", "max_results", "max_staleness_seconds", "mode", "no_cache", "operator", "query_text", "rank", "rank_by", "rerank", "search_after", "sort", "source_excludes", "source_includes", "sparse_knn", "timings", "total_hits_cap", "wildcard"].freeze, required: ["query_text"].freeze }.freeze,
+      "KoshaServiceSearchBody" => { class_name: "KoshaServiceSearchBody", type: "object", properties: ["aggs", "bm25_params", "collapse", "compute", "consistency", "exact_total_hits", "explain", "fields", "filter", "from", "fuzzy", "highlight", "knn", "limit_per", "match_bool_prefix", "match_phrase", "max_results", "max_staleness_seconds", "mode", "no_cache", "operator", "query_text", "rank", "rank_by", "read_after", "rerank", "search_after", "sort", "source_excludes", "source_includes", "sparse_knn", "timings", "total_hits_cap", "wildcard"].freeze, required: ["query_text"].freeze }.freeze,
       "KoshaServiceUpdateDocumentsBody" => { class_name: "KoshaServiceUpdateDocumentsBody", type: "object", properties: ["doc", "doc_as_upsert", "ids", "script", "scripted_upsert", "upsert"].freeze, required: ["ids"].freeze }.freeze,
       "protobufNullValue" => { class_name: "ProtobufNullValue", type: "string", properties: [].freeze, required: [].freeze }.freeze,
       "v1Bm25Params" => { class_name: "V1Bm25Params", type: "object", properties: ["b", "k1", "stats"].freeze, required: [].freeze }.freeze,
@@ -1136,7 +1146,7 @@ module Kosha
       "v1HandleStripeWebhookResponse" => { class_name: "V1HandleStripeWebhookResponse", type: "object", properties: ["body"].freeze, required: [].freeze }.freeze,
       "v1HealthCheckResponse" => { class_name: "V1HealthCheckResponse", type: "object", properties: ["status"].freeze, required: [].freeze }.freeze,
       "v1HintCacheWarmResponse" => { class_name: "V1HintCacheWarmResponse", type: "object", properties: ["status"].freeze, required: [].freeze }.freeze,
-      "v1IndexDocumentsResponse" => { class_name: "V1IndexDocumentsResponse", type: "object", properties: ["indexed_count", "namespace", "results"].freeze, required: [].freeze }.freeze,
+      "v1IndexDocumentsResponse" => { class_name: "V1IndexDocumentsResponse", type: "object", properties: ["indexed_count", "namespace", "read_token", "results"].freeze, required: [].freeze }.freeze,
       "v1KnnQuery" => { class_name: "V1KnnQuery", type: "object", properties: ["exact", "field", "filter", "k", "num_candidates", "query_text", "scoring", "vector", "vectors"].freeze, required: ["field"].freeze }.freeze,
       "v1LimitPer" => { class_name: "V1LimitPer", type: "object", properties: ["field", "max"].freeze, required: ["field", "max"].freeze }.freeze,
       "v1LineRange" => { class_name: "V1LineRange", type: "object", properties: ["end", "start"].freeze, required: ["start"].freeze }.freeze,
@@ -1164,6 +1174,7 @@ module Kosha
       "v1Rank" => { class_name: "V1Rank", type: "object", properties: ["rrf"].freeze, required: [].freeze }.freeze,
       "v1RankDetails" => { class_name: "V1RankDetails", type: "object", properties: ["base_score", "knn_rank", "knn_score", "lexical_rank", "lexical_score"].freeze, required: [].freeze }.freeze,
       "v1ReadDocumentResponse" => { class_name: "V1ReadDocumentResponse", type: "object", properties: ["byte_end", "byte_start", "end_line", "field", "id", "page", "start_line", "text", "total_bytes", "total_lines", "total_pages", "truncated"].freeze, required: [].freeze }.freeze,
+      "v1ReadToken" => { class_name: "V1ReadToken", type: "object", properties: ["manifest_version", "namespace", "version", "wal_origin", "wal_sequence"].freeze, required: [].freeze }.freeze,
       "v1ReplaceDocumentsResponse" => { class_name: "V1ReplaceDocumentsResponse", type: "object", properties: ["indexed_count", "namespace", "results"].freeze, required: [].freeze }.freeze,
       "v1Rerank" => { class_name: "V1Rerank", type: "object", properties: ["field", "model", "provider", "query", "timeout_ms", "top_n"].freeze, required: ["field", "provider"].freeze }.freeze,
       "v1RevokeTenantApiKeyResponse" => { class_name: "V1RevokeTenantApiKeyResponse", type: "object", properties: ["body"].freeze, required: [].freeze }.freeze,
@@ -1171,7 +1182,7 @@ module Kosha
       "v1RrfRank" => { class_name: "V1RrfRank", type: "object", properties: ["rank_constant", "rank_window_size"].freeze, required: [].freeze }.freeze,
       "v1SchemaChange" => { class_name: "V1SchemaChange", type: "object", properties: ["change", "effect", "field"].freeze, required: [].freeze }.freeze,
       "v1ScoredDocument" => { class_name: "V1ScoredDocument", type: "object", properties: ["computed", "distance", "doc_id", "fields", "fused_score", "highlight", "highlights", "rank_details", "rerank_score", "score", "sort"].freeze, required: [].freeze }.freeze,
-      "v1SearchRequest" => { class_name: "V1SearchRequest", type: "object", properties: ["aggs", "bm25_params", "collapse", "compute", "consistency", "exact_total_hits", "explain", "fields", "filter", "from", "fuzzy", "highlight", "knn", "limit_per", "match_bool_prefix", "match_phrase", "max_results", "max_staleness_seconds", "mode", "namespace", "no_cache", "operator", "query_text", "rank", "rank_by", "rerank", "search_after", "sort", "source_excludes", "source_includes", "sparse_knn", "timings", "total_hits_cap", "wildcard"].freeze, required: ["query_text"].freeze }.freeze,
+      "v1SearchRequest" => { class_name: "V1SearchRequest", type: "object", properties: ["aggs", "bm25_params", "collapse", "compute", "consistency", "exact_total_hits", "explain", "fields", "filter", "from", "fuzzy", "highlight", "knn", "limit_per", "match_bool_prefix", "match_phrase", "max_results", "max_staleness_seconds", "mode", "namespace", "no_cache", "operator", "query_text", "rank", "rank_by", "read_after", "rerank", "search_after", "sort", "source_excludes", "source_includes", "sparse_knn", "timings", "total_hits_cap", "wildcard"].freeze, required: ["query_text"].freeze }.freeze,
       "v1SearchResponse" => { class_name: "V1SearchResponse", type: "object", properties: ["aggregations", "consistency_fallback", "exhaustive_search_count", "knn_degraded_segments", "knn_filtered_candidates", "knn_mode", "plan", "prefix_expansions_truncated", "rerank_degraded", "rerank_degraded_reason", "results", "timings", "total_hits", "total_hits_relation"].freeze, required: [].freeze }.freeze,
       "v1ShardStats" => { class_name: "V1ShardStats", type: "object", properties: ["documents", "manifest_version", "segments", "shard"].freeze, required: [].freeze }.freeze,
       "v1SparseKnnQuery" => { class_name: "V1SparseKnnQuery", type: "object", properties: ["field", "filter", "indices", "k", "values"].freeze, required: [].freeze }.freeze,

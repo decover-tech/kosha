@@ -216,6 +216,14 @@ public sealed class KoshaServiceIndexDocumentsBody
     public List<V1Document>? Documents { get; set; }
 
     /// <summary>
+    /// Opt in to a lower-bound token. Requires a local unsharded WAL-backed
+    /// writer; unsupported deployment modes are rejected before writing.
+    /// </summary>
+    [JsonPropertyName("return_read_token")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? ReturnReadToken { get; set; }
+
+    /// <summary>
     /// The field type of every non-`id` column in `columns`.
     /// </summary>
     [JsonPropertyName("types")]
@@ -518,6 +526,10 @@ public sealed class KoshaServiceSearchBody
     [JsonPropertyName("rank_by")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public JsonElement? RankBy { get; set; }
+
+    [JsonPropertyName("read_after")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public V1ReadToken? ReadAfter { get; set; }
 
     [JsonPropertyName("rerank")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -1627,6 +1639,10 @@ public sealed class V1IndexDocumentsResponse
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Namespace { get; set; }
 
+    [JsonPropertyName("read_token")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public V1ReadToken? ReadToken { get; set; }
+
     /// <summary>
     /// A conditional write only (#729): each document, in request order.
     /// </summary>
@@ -2358,6 +2374,33 @@ public sealed class V1ReadDocumentResponse
     public bool? Truncated { get; set; }
 }
 
+/// <summary>
+/// Lower bound for a subsequent POST search, not an exact historical snapshot
+/// or authorization capability. Pass back unchanged as read_after.
+/// </summary>
+public sealed class V1ReadToken
+{
+    [JsonPropertyName("manifest_version")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? ManifestVersion { get; set; }
+
+    [JsonPropertyName("namespace")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Namespace { get; set; }
+
+    [JsonPropertyName("version")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? Version { get; set; }
+
+    [JsonPropertyName("wal_origin")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? WalOrigin { get; set; }
+
+    [JsonPropertyName("wal_sequence")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? WalSequence { get; set; }
+}
+
 public sealed class V1ReplaceDocumentsResponse
 {
     [JsonPropertyName("indexed_count")]
@@ -2733,6 +2776,10 @@ public sealed class V1SearchRequest
     [JsonPropertyName("rank_by")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public JsonElement? RankBy { get; set; }
+
+    [JsonPropertyName("read_after")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public V1ReadToken? ReadAfter { get; set; }
 
     [JsonPropertyName("rerank")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]

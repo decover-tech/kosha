@@ -6033,6 +6033,16 @@ impl AppState {
                 .iter()
                 .map(|shard| self.indexer.manifest_shared(shard))
                 .collect();
+        self.sharded_view_from(ns, root, shards)
+    }
+
+    /// Cache a merge of the exact shard manifests pinned by the caller.
+    fn sharded_view_from(
+        &self,
+        ns: &NamespaceId,
+        root: Arc<kosha_core::Manifest>,
+        shards: Vec<Option<Arc<kosha_core::Manifest>>>,
+    ) -> Arc<kosha_core::Manifest> {
         let mut views = self.shard_views.lock().unwrap();
         if let Some(view) = views.get(ns).filter(|v| v.is_current(&root, &shards)) {
             return Arc::clone(&view.merged);
@@ -13719,6 +13729,8 @@ struct ServerIndexRequest {
     disable_backpressure: bool,
     #[serde(default)]
     append_only: bool,
+    #[serde(default)]
+    return_read_token: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -13731,6 +13743,8 @@ struct NamespacedIndexRequest {
     disable_backpressure: bool,
     #[serde(default)]
     append_only: bool,
+    #[serde(default)]
+    return_read_token: bool,
 }
 
 fn handle_index(body: &[u8], state: &AppState) -> String {
@@ -13742,22 +13756,24 @@ fn handle_index_with_mode(body: &[u8], state: &AppState, append_only: bool) -> S
         Ok(r) => r,
         Err(e) => return api_error(ErrorCode::InvalidArgument, &format!("invalid JSON: {e}")),
     };
-    match index_documents_direct(
+    match index_documents_with_token(
         request.namespace,
         request.documents,
         request.condition,
         request.disable_backpressure,
         append_only || request.append_only,
         state,
+        request.return_read_token,
     ) {
         Ok(resp) => json_ok(&resp),
-        Err(err_resp) => err_resp,
+        Err(err_resp) => err_resp.into_response(),
     }
 }
 
 /// Core indexing entrypoint shared by native HTTP `/documents`, legacy `/index`,
 /// and OpenSearch `_bulk` (`opensearch_docs::write_docs`) without redundant JSON
 /// round-trips. `Err` carries a ready-to-send HTTP error response.
+#[cfg(test)]
 pub(crate) fn index_documents_direct(
     ns: NamespaceId,
     documents: Vec<kosha_core::Document>,
@@ -13777,15 +13793,35 @@ pub(crate) fn index_documents_direct(
     .map_err(WriteError::into_response)
 }
 
-/// [`index_documents_direct`], keeping a failed sharded write's per-shard
+/// Core indexing entrypoint, keeping a failed sharded write's per-shard
 /// results ([`WriteError`]) for `_bulk`'s per-item statuses.
 pub(crate) fn index_documents(
+    ns: NamespaceId,
+    documents: Vec<kosha_core::Document>,
+    condition: Option<kosha_core::WriteCondition>,
+    disable_backpressure: bool,
+    append_only: bool,
+    state: &AppState,
+) -> Result<IndexResponse, WriteError> {
+    index_documents_with_token(
+        ns,
+        documents,
+        condition,
+        disable_backpressure,
+        append_only,
+        state,
+        false,
+    )
+}
+
+fn index_documents_with_token(
     ns: NamespaceId,
     mut documents: Vec<kosha_core::Document>,
     condition: Option<kosha_core::WriteCondition>,
     disable_backpressure: bool,
     append_only: bool,
     state: &AppState,
+    return_read_token: bool,
 ) -> Result<IndexResponse, WriteError> {
     if let Err(e) = normalize_base64_vectors(&mut documents) {
         return Err(api_error(ErrorCode::InvalidArgument, &e).into());
@@ -13797,6 +13833,22 @@ pub(crate) fn index_documents(
     // Its per-shard writes carry the token (`mode.entered`), so once in,
     // the write applies wholly; a refusal means none of it applied.
     let _gate = state.enter_write(&ns)?;
+    if return_read_token
+        && (!state.indexer.supports_read_tokens()
+            || state.indexer.shard_count(&ns).is_some()
+            || state.shard_forward.enabled
+            || state.placement.is_rendezvous()
+            || state.ingest_host.is_some()
+            || state.role == role::Role::Query
+            || (state.role == role::Role::Ingest
+                && state.wal_indexing == role::WalIndexingMode::Indexer))
+    {
+        return Err(api_error(
+            ErrorCode::InvalidArgument,
+            "return_read_token requires a local unsharded WAL-backed writer",
+        )
+        .into());
+    }
 
     let mut mode = write_mode(disable_backpressure, condition.as_ref());
     mode.entered = Some(_gate.token());
@@ -13807,6 +13859,9 @@ pub(crate) fn index_documents(
         let (count, results) =
             write_conditional_sharded(state, &ns, shards, condition, documents, false, mode)?;
         return Ok(IndexResponse {
+            read_token: return_read_token
+                .then(|| state.indexer.read_token(&ns))
+                .flatten(),
             indexed_count: count,
             namespace: ns,
             results: Some(results),
@@ -13828,6 +13883,9 @@ pub(crate) fn index_documents(
     };
     if documents.is_empty() && results.is_some() {
         return Ok(IndexResponse {
+            read_token: return_read_token
+                .then(|| state.indexer.read_token(&ns))
+                .flatten(),
             indexed_count: 0,
             namespace: ns,
             results,
@@ -13847,6 +13905,9 @@ pub(crate) fn index_documents(
     record_routed_write(state, &ns, &logical_bytes, &vector_dimensions, &written);
     let count = written?;
     Ok(IndexResponse {
+        read_token: return_read_token
+            .then(|| state.indexer.read_token(&ns))
+            .flatten(),
         indexed_count: count,
         namespace: ns,
         results,
@@ -15577,6 +15638,7 @@ fn handle_replace(body: &[u8], state: &AppState) -> String {
                 mode,
             ) {
                 Ok((count, results)) => json_ok(&IndexResponse {
+                    read_token: None,
                     indexed_count: count,
                     namespace,
                     results: report_results.then_some(results),
@@ -15595,6 +15657,7 @@ fn handle_replace(body: &[u8], state: &AppState) -> String {
             mode,
         ) {
             Ok((count, results)) => json_ok(&IndexResponse {
+                read_token: None,
                 indexed_count: count,
                 namespace,
                 results: report_results.then_some(results),
@@ -15610,6 +15673,7 @@ fn handle_replace(body: &[u8], state: &AppState) -> String {
             state, &namespace, shards, condition, documents, true, mode,
         ) {
             Ok((count, results)) => json_ok(&IndexResponse {
+                read_token: None,
                 indexed_count: count,
                 namespace,
                 results: Some(results),
@@ -15635,6 +15699,7 @@ fn handle_replace(body: &[u8], state: &AppState) -> String {
     };
     if documents.is_empty() && results.is_some() {
         return json_ok(&IndexResponse {
+            read_token: None,
             indexed_count: 0,
             namespace,
             results,
@@ -15665,6 +15730,7 @@ fn handle_replace(body: &[u8], state: &AppState) -> String {
     );
     match written {
         Ok(count) => json_ok(&IndexResponse {
+            read_token: None,
             indexed_count: count,
             namespace,
             results,
@@ -16857,10 +16923,50 @@ fn search_post_in(
             Err(e) => return api_error(ErrorCode::InvalidArgument, &e),
         };
 
+    let read_after: Option<kosha_core::snapshot::ReadToken> = match body_val.get("read_after") {
+        None => None,
+        Some(value) => match serde_json::from_value(value.clone()) {
+            Ok(token) => Some(token),
+            Err(e) => {
+                return api_error(
+                    ErrorCode::InvalidArgument,
+                    &format!("invalid read_after: {e}"),
+                )
+            }
+        },
+    };
+    if let Some(token) = &read_after {
+        if let Err(msg) = token.validate_for(&ns) {
+            return api_error(ErrorCode::InvalidArgument, msg);
+        }
+        if pinned.is_some() {
+            return api_error(
+                ErrorCode::InvalidArgument,
+                "read_after is not supported in msearch items",
+            );
+        }
+        if body_val
+            .get("consistency")
+            .and_then(|v| v.as_str())
+            .and_then(unindexed::Consistency::parse)
+            == Some(unindexed::Consistency::Eventual)
+        {
+            return api_error(
+                ErrorCode::InvalidArgument,
+                "read_after cannot be combined with eventual consistency",
+            );
+        }
+    }
     // Read-your-writes (#255): whether to also search unindexed writes.
     let consistency = match unindexed::Consistency::from_json(body_val.get("consistency")) {
         Ok(c) => c.unwrap_or_else(|| state.default_consistency()),
         Err(e) => return api_error(ErrorCode::InvalidArgument, &e),
+    };
+
+    let consistency = if read_after.is_some() {
+        unindexed::Consistency::Strong
+    } else {
+        consistency
     };
 
     if body_val.pointer("/rank_by/rrf").is_some() && body_val.get("query_text").is_none() {
@@ -16969,12 +17075,20 @@ fn search_post_in(
     let view: &unindexed::SearchView = match pinned {
         Some(view) => view,
         None => {
-            owned_view = match state.search_view_for_query(
-                &ns,
-                consistency,
-                max_staleness,
-                Some(first_stage.as_ref().unwrap_or(&query)),
-            ) {
+            let resolved = match &read_after {
+                Some(token) => state.search_view_after(
+                    &ns,
+                    token,
+                    Some(first_stage.as_ref().unwrap_or(&query)),
+                ),
+                None => state.search_view_for_query(
+                    &ns,
+                    consistency,
+                    max_staleness,
+                    Some(first_stage.as_ref().unwrap_or(&query)),
+                ),
+            };
+            owned_view = match resolved {
                 Ok(Some(view)) => view,
                 Ok(None) => return namespace_not_found(&ns.0),
                 Err(response) => return response,
@@ -18373,16 +18487,17 @@ fn handle_index_with_ns_mode(
     // Falls back to the `Value` path for column-oriented payloads (`"columns"`)
     // or malformed requests so error messages remain identical.
     if let Ok(req) = serde_json::from_slice::<NamespacedIndexRequest>(body) {
-        return match index_documents_direct(
+        return match index_documents_with_token(
             NamespaceId(scoped_ns),
             req.documents,
             req.condition,
             req.disable_backpressure,
             append_only || req.append_only,
             state,
+            req.return_read_token,
         ) {
             Ok(resp) => json_ok(&resp),
-            Err(err_resp) => err_resp,
+            Err(err_resp) => err_resp.into_response(),
         };
     }
     let body_val: serde_json::Value = match serde_json::from_slice(body) {
@@ -37125,6 +37240,128 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn read_snapshot_token_survives_tail_cache_and_publication() {
+        let store = outage_store();
+        let (ingest, query) = read_your_writes_pods(&store, |_, _| {});
+        let ns = "tenant/snapshot-token";
+        let response = handle_index_with_ns(
+            "snapshot-token",
+            "tenant",
+            &serde_json::to_vec(&serde_json::json!({
+                "return_read_token": true,
+                "documents": [ryw_doc("a", "hello snapshot", "x")]
+            }))
+            .unwrap(),
+            &ingest,
+        );
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let body: serde_json::Value =
+            serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let token = body["read_token"].clone();
+        assert!(token["wal_sequence"].as_u64().unwrap() > 0);
+        let request =
+            serde_json::json!({"namespace": ns, "query_text": "hello", "read_after": token});
+        for _ in 0..2 {
+            assert_eq!(hit_ids(&ryw_search(&query, request.clone())), ["a"]);
+        }
+        let token: kosha_core::snapshot::ReadToken = serde_json::from_value(token).unwrap();
+        let pinned = query
+            .search_view_after(&NamespaceId(ns.into()), &token, None)
+            .unwrap()
+            .unwrap();
+        assert!(pinned.snapshots[0].coverage.covers(&token));
+        assert!(!pinned.tails.is_empty());
+        let pinned_version = pinned.base.version;
+        flush_and_publish_namespace(&ingest, &NamespaceId(ns.into())).unwrap();
+        assert_eq!(hit_ids(&ryw_search(&query, request.clone())), ["a"]);
+        assert_eq!(pinned.base.version, pinned_version);
+        assert!(pinned.snapshots[0].coverage.covers(&token));
+        let published = query
+            .search_view_after(&NamespaceId(ns.into()), &token, None)
+            .unwrap()
+            .unwrap();
+        assert!(published.tails.is_empty());
+        assert!(published.snapshots[0].coverage.covers(&token));
+
+        let mut bad = request.clone();
+        bad["consistency"] = "eventual".into();
+        assert!(handle_search_post(bad.to_string().as_bytes(), &query).starts_with("HTTP/1.1 400"));
+        bad = request.clone();
+        bad["read_after"]["namespace"] = "another-tenant/snapshot-token".into();
+        assert!(handle_search_post(bad.to_string().as_bytes(), &query).starts_with("HTTP/1.1 400"));
+        bad = request.clone();
+        bad["read_after"]["wal_sequence"] = u64::MAX.into();
+        let unavailable = handle_search_post(bad.to_string().as_bytes(), &query);
+        assert!(unavailable.starts_with("HTTP/1.1 503"), "{unavailable}");
+        assert!(unavailable.contains("read_snapshot_unavailable"));
+        // An old cached success cannot satisfy a stronger token.
+        assert_eq!(hit_ids(&ryw_search(&query, request.clone())), ["a"]);
+        let deleted = handle_delete_namespace("snapshot-token", "tenant", &ingest);
+        assert!(deleted.starts_with("HTTP/1.1 200"), "{deleted}");
+        ryw_index(&ingest, ns, vec![ryw_doc("b", "hello recreated", "x")]);
+        let retired = handle_search_post(request.to_string().as_bytes(), &query);
+        assert!(retired.starts_with("HTTP/1.1 409"), "{retired}");
+    }
+
+    #[test]
+    fn read_snapshot_old_writer_cannot_prove_unpublished_coverage() {
+        let store = outage_store();
+        let (ingest, mut query) = read_your_writes_pods(&store, |_, _| {});
+        let ns = NamespaceId("tenant/snapshot-old-writer".into());
+        ryw_index(&ingest, &ns.0, vec![ryw_doc("a", "hello", "x")]);
+        let token = ingest.indexer.read_token(&ns).unwrap();
+        let fetch = query.unindexed.fetcher.take().unwrap();
+        query.unindexed.fetcher = Some(Box::new(move |ns, version, known| {
+            let mut tail = fetch(ns, version, known)?;
+            tail.wal_frontier = None;
+            Ok(tail)
+        }));
+        let response = handle_search_post(
+            serde_json::json!({
+                "namespace": ns, "query_text": "hello", "read_after": token
+            })
+            .to_string()
+            .as_bytes(),
+            &query,
+        );
+        assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+        // Legacy strong behavior remains available during a rolling upgrade.
+        assert_eq!(
+            hit_ids(&ryw_search(
+                &query,
+                serde_json::json!({
+                    "namespace": ns, "query_text": "hello"
+                })
+            )),
+            ["a"]
+        );
+        flush_and_publish_namespace(&ingest, &ns).unwrap();
+        assert!(query
+            .search_view_after(&ns, &token, None)
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn read_snapshot_issuance_rejects_shards_before_mutation() {
+        let store = outage_store();
+        let (ingest, _) = read_your_writes_pods(&store, |_, _| {});
+        let ns = NamespaceId("tenant/snapshot-sharded".into());
+        ingest.indexer.set_shard_count(&ns, 2).unwrap();
+        let response = handle_index(
+            serde_json::json!({
+                "namespace": ns, "return_read_token": true,
+                "documents": [ryw_doc("a", "hello", "x")]
+            })
+            .to_string()
+            .as_bytes(),
+            &ingest,
+        );
+        assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+        assert_eq!(ingest.indexer.pending_doc_count(&ns), 0);
+    }
+
     /// #255 acceptance: `/index` then an immediate strong search on a query
     /// pod returns the document, with no flush; eventual does not.
     #[test]
@@ -37454,8 +37691,19 @@ mod tests {
         ryw_index(&ingest, ns, vec![ryw_doc("a", "pending words", "x")]);
         flush_and_publish_namespace(&ingest, &ns_id).unwrap();
         ryw_index(&ingest, ns, vec![ryw_doc("b", "pending words", "x")]);
+        let token = ingest.indexer.read_token(&ns_id).unwrap();
         // Flushed locally, not published.
         ingest.indexer.flush_namespace(&ns_id).unwrap();
+        let strict = handle_search_post(
+            serde_json::json!({
+                "namespace": ns, "query_text": "pending", "read_after": token
+            })
+            .to_string()
+            .as_bytes(),
+            &query,
+        );
+        assert!(strict.starts_with("HTTP/1.1 503"), "{strict}");
+        assert!(strict.contains("read_snapshot_unavailable"));
 
         let pending = ryw_search(
             &query,
@@ -39652,6 +39900,36 @@ mod tests {
         assert_eq!(strong["total_hits"], 40, "{strong}");
         assert_eq!(strong["exhaustive_search_count"], 20, "{strong}");
         assert_eq!(count("eventual"), 20);
+        let ns = NamespaceId("acme/live".into());
+        let pinned = state
+            .search_view(&ns, unindexed::Consistency::Eventual, None)
+            .unwrap()
+            .unwrap();
+        let cached = state
+            .search_view(&ns, unindexed::Consistency::Eventual, None)
+            .unwrap()
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&pinned.base, &cached.base),
+            "preserve merge-cache reuse"
+        );
+        assert_eq!(pinned.snapshots.len(), 4);
+        for shard in &pinned.snapshots {
+            let original = state
+                .indexer
+                .manifest_shared(&shard.coverage.namespace)
+                .unwrap();
+            assert!(
+                Arc::ptr_eq(&shard._manifest, &original),
+                "pin original shard Arcs for reclamation"
+            );
+        }
+        let versions: Vec<_> = pinned
+            .snapshots
+            .iter()
+            .map(|s| s.coverage.manifest_version)
+            .collect();
+
         shard_v1(
             &state,
             "POST /v1/namespaces/live/flush",
@@ -39659,6 +39937,14 @@ mod tests {
         );
         assert_eq!(count("strong"), 40);
         assert_eq!(count("eventual"), 40);
+        assert_eq!(
+            versions,
+            pinned
+                .snapshots
+                .iter()
+                .map(|s| s._manifest.version)
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]

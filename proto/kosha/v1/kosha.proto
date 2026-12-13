@@ -17,7 +17,7 @@ option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_swagger) = {
     // The contract revision (ADR-350 §a): 1.MINOR.PATCH now that v1 is GA
     // (0.9.x and 0.10.x were pre-GA). Independent of the crate version; kept
     // equal to `api_error::API_VERSION` by a test.
-    version: "1.17.0"
+    version: "1.18.0"
     description:
       "The public Kosha HTTP/JSON API. The OpenAPI document is the wire contract; "
       "proto3 canonical JSON is not (see docs/api/versioning.md). Every request carries "
@@ -4759,6 +4759,9 @@ message IndexDocumentsRequest {
   google.protobuf.Struct columns = 5;
   // The field type of every non-`id` column in `columns`.
   map<string, string> types = 6;
+  // Opt in to a lower-bound token. Requires a local unsharded WAL-backed
+  // writer; unsupported deployment modes are rejected before writing.
+  bool return_read_token = 7;
 }
 
 // A conditional write (#729) or version-checked delete (#948):
@@ -4809,6 +4812,22 @@ message ReplaceDocumentsResponse {
   string namespace = 2;
   // A conditional write only (#729): each document, in request order.
   repeated WriteItemResult results = 3;
+}
+
+// Lower bound for a subsequent POST search, not an exact historical snapshot
+// or authorization capability. Pass back unchanged as read_after.
+message ReadToken {
+  uint32 version = 1;
+  string namespace = 2;
+  uint64 manifest_version = 3 [(grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+    type: INTEGER
+    format: "uint64"
+  }];
+  string wal_origin = 4;
+  uint64 wal_sequence = 5 [(grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+    type: INTEGER
+    format: "uint64"
+  }];
 }
 
 message UpdateScript {
@@ -4876,6 +4895,8 @@ message IndexDocumentsResponse {
   string namespace = 2;
   // A conditional write only (#729): each document, in request order.
   repeated WriteItemResult results = 3;
+  // Present when requested on a supported native write. May be absent for a no-op.
+  ReadToken read_token = 4;
 }
 
 // ─── Read (issue #586) ──────────────────────────────────────────────────────
@@ -5108,6 +5129,10 @@ message SearchRequest {
   // BM25 and the last term expands as a prefix (optionally fuzzy). Cannot be
   // combined with query_text, fields, wildcard, match_phrase or fuzzy.
   optional MatchBoolPrefixQuery match_bool_prefix = 34;
+  // Require a pinned view covering this acknowledged position. Cannot be
+  // combined with eventual consistency or used in msearch items. Returns
+  // 503 when coverage is unavailable, 409 for a deleted incarnation.
+  ReadToken read_after = 35;
 }
 
 message Bm25Params {
