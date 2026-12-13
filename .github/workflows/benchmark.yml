@@ -1,4 +1,4 @@
-# Manually-triggered end-to-end benchmark: provision the bench VM stack,
+# Manual or reusable end-to-end benchmark: provision the bench VM stack,
 # restore snapshotted corpora (or load from the S3 corpus cache), run the
 # BM25 and/or kNN phase suites, publish a results table to the job
 # summary, upload the raw JSONs, and tear the stack down.
@@ -83,6 +83,90 @@
 name: benchmark
 
 on:
+  workflow_call:
+    inputs:
+      suite:
+        type: string
+        default: both
+      mode:
+        type: string
+        default: restore
+      bm25_docs:
+        type: string
+        default: 10m
+      qps:
+        type: string
+        default: '8'
+      duration:
+        type: string
+        default: '300'
+      warm_gate:
+        type: string
+        default: queries
+      return_fields:
+        type: string
+        default: ids
+      vector_snapshot:
+        type: string
+        default: msmarco-10m-vec
+      build_vector_snapshot:
+        type: boolean
+        default: false
+      build_segments_args:
+        type: string
+        default: ''
+      keep_vm:
+        type: boolean
+        default: false
+      run_recall_check:
+        type: boolean
+        default: true
+      recall_sample:
+        type: string
+        default: '500'
+      cache_experiment:
+        type: string
+        default: ''
+      two_tier_eval:
+        type: boolean
+        default: false
+      two_tier_fractions:
+        type: string
+        default: 0.1,0.2,0.3
+      recall_num_candidates:
+        type: string
+        default: '100'
+      knn_sweep:
+        type: string
+        default: fractions
+      bench_gate:
+        type: string
+        default: ''
+      bm25_snapshot:
+        type: string
+        default: ''
+      server_env:
+        type: string
+        default: ''
+      rustflags:
+        type: string
+        default: ''
+      knn_budget_fraction:
+        type: string
+        default: ''
+      throughput:
+        type: string
+        default: ''
+      http_logs_opts:
+        type: string
+        default: ''
+    secrets:
+      BENCH_AWS_ACCESS_KEY_ID:
+        required: true
+      BENCH_AWS_SECRET_ACCESS_KEY:
+        required: true
+      INFRA_REPO_TOKEN:
+        required: true
   workflow_dispatch:
     inputs:
       suite:
