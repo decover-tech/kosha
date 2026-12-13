@@ -76,6 +76,11 @@ spec:
             # the referenced columns instead of a monolithic 300+ MB filters.bin.
             - name: KOSHA_FILTERS_WRITE_VERSION
               value: "2"
+            # Isolate slow namespaces on ingest so a single hydrating or
+            # contended namespace can never exhaust all 256 KOSHA_HTTP_MAX_INFLIGHT
+            # slots and starve writes to unrelated matters.
+            - name: KOSHA_HTTP_MAX_INFLIGHT_PER_NAMESPACE
+              value: "32"
           # Sized for an i4i.2xlarge (8 vCPU, 64 GiB) ingest node. Ingest
           # keeps an in-memory id index per namespace (~200-280 B per
           # document); a ~62M-document namespace did not fit in 28Gi (#785).

@@ -41,7 +41,7 @@ use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{ready, Context, Poll};
 use std::time::Duration;
 
@@ -410,6 +410,10 @@ pub(crate) struct Config {
     pub max_connections: usize,
     /// Requests running a handler at once (`KOSHA_HTTP_MAX_INFLIGHT`).
     pub max_inflight: usize,
+    /// Optional per-namespace cap on concurrent requests
+    /// (`KOSHA_HTTP_MAX_INFLIGHT_PER_NAMESPACE`). Prevents one slow namespace
+    /// from saturating all global `KOSHA_HTTP_MAX_INFLIGHT` permits.
+    pub max_inflight_per_namespace: Option<usize>,
     /// Time to receive a request's headers, counted from when the server
     /// starts waiting for them. On a kept-alive connection that includes
     /// the idle time since the previous response, so this is also the
@@ -453,6 +457,7 @@ impl Config {
         Self {
             max_connections: 1024,
             max_inflight: 256,
+            max_inflight_per_namespace: None,
             header_timeout: io_timeout.min(Duration::from_secs(30)),
             io_timeout,
             shutdown_grace: Duration::from_secs(25),
@@ -474,6 +479,9 @@ impl Config {
         }
         if let Some(n) = env_u64("KOSHA_HTTP_MAX_INFLIGHT").filter(|n| *n > 0) {
             config.max_inflight = n as usize;
+        }
+        if let Some(n) = env_u64("KOSHA_HTTP_MAX_INFLIGHT_PER_NAMESPACE") {
+            config.max_inflight_per_namespace = if n > 0 { Some(n as usize) } else { None };
         }
         if let Some(secs) = env_u64("KOSHA_HTTP_IDLE_TIMEOUT_SECS").filter(|n| *n > 0) {
             config.header_timeout = Duration::from_secs(secs);
@@ -589,14 +597,87 @@ pub(crate) async fn os_shutdown_signal() {
     }
 }
 
+/// Dedicated in-flight slots reserved for `GET /metrics` scrapes so Prometheus
+/// and operators stay reachable even when all `KOSHA_HTTP_MAX_INFLIGHT` slots
+/// are saturated.
+const METRICS_MAX_INFLIGHT: usize = 8;
+
+/// Extracts the target namespace from `/v1/namespaces/{ns}/...` routes for
+/// per-namespace inflight isolation. Returns `None` for non-namespaced routes
+/// (e.g., `/metrics`, `/internal/*`, `/v1/admin/*`, `/v1/namespaces`).
+fn inflight_namespace_key(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("/v1/namespaces/")?;
+    let (ns, tail) = rest.split_once('/')?;
+    if ns.is_empty() || tail.is_empty() {
+        return None;
+    }
+    Some(ns)
+}
+
+/// Releases a per-namespace inflight permit and prunes the map entry once idle
+/// so long-running servers with many namespaces do not accumulate semaphores.
+struct NamespaceInflightPermit {
+    key: String,
+    cap: usize,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    map: Arc<Mutex<HashMap<String, Arc<Semaphore>>>>,
+}
+
+impl Drop for NamespaceInflightPermit {
+    fn drop(&mut self) {
+        drop(self.permit.take());
+        if let Ok(mut guard) = self.map.lock() {
+            let remove = guard.get(&self.key).is_some_and(|sem| {
+                Arc::strong_count(sem) == 1 && sem.available_permits() == self.cap
+            });
+            if remove {
+                guard.remove(&self.key);
+            }
+        }
+    }
+}
+
 struct Shared {
     config: Config,
     handler: Handler,
     inflight: Arc<Semaphore>,
+    metrics_inflight: Arc<Semaphore>,
+    ns_inflight: Arc<Mutex<HashMap<String, Arc<Semaphore>>>>,
     tls: Option<tokio_rustls::TlsAcceptor>,
     /// `/internal/*` needs a verified client certificate
     /// (`KOSHA_TLS_CLIENT_CA_PATH`).
     client_auth: bool,
+}
+
+impl Shared {
+    fn try_acquire_namespace_permit(
+        &self,
+        path: &str,
+    ) -> Result<Option<NamespaceInflightPermit>, ()> {
+        let Some(cap) = self.config.max_inflight_per_namespace.filter(|c| *c > 0) else {
+            return Ok(None);
+        };
+        let Some(ns) = inflight_namespace_key(path) else {
+            return Ok(None);
+        };
+        let sem = {
+            let mut guard = self.ns_inflight.lock().unwrap_or_else(|p| p.into_inner());
+            Arc::clone(
+                guard
+                    .entry(ns.to_string())
+                    .or_insert_with(|| Arc::new(Semaphore::new(cap))),
+            )
+        };
+        match sem.try_acquire_owned() {
+            Ok(permit) => Ok(Some(NamespaceInflightPermit {
+                key: ns.to_string(),
+                cap,
+                permit: Some(permit),
+                map: Arc::clone(&self.ns_inflight),
+            })),
+            Err(_) => Err(()),
+        }
+    }
 }
 
 /// Connection-scoped metadata derived from the TCP socket, PROXY protocol v2
@@ -641,14 +722,16 @@ pub(crate) fn run_with_private_listener(
     let client_auth = tls.is_some() && config.client_ca.is_some();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(config.worker_threads)
-        // Handlers take at most `max_inflight` of these; the rest serve
-        // tokio's own file I/O (streamed file bodies).
-        .max_blocking_threads(config.max_inflight + 16)
+        // Handlers take at most `max_inflight` (+ reserved metrics slots) of
+        // these; the rest serve tokio's own file I/O (streamed file bodies).
+        .max_blocking_threads(config.max_inflight + METRICS_MAX_INFLIGHT + 16)
         .thread_name("kosha-http")
         .enable_all()
         .build()?;
     let shared = Arc::new(Shared {
         inflight: Arc::new(Semaphore::new(config.max_inflight)),
+        metrics_inflight: Arc::new(Semaphore::new(METRICS_MAX_INFLIGHT)),
+        ns_inflight: Arc::new(Mutex::new(HashMap::new())),
         config,
         handler,
         tls,
@@ -966,12 +1049,41 @@ async fn answer(
         return too_large(len, config.max_body_bytes, request_id);
     }
 
-    let Ok(permit) = Arc::clone(&shared.inflight).try_acquire_owned() else {
-        return busy(
-            "server at request capacity (KOSHA_HTTP_MAX_INFLIGHT)",
-            "inflight_limit",
-            request_id,
-        );
+    let is_metrics =
+        request.method() == hyper::Method::GET && (path == "/metrics" || path == "/v1/metrics");
+    let ns_permit = if is_metrics {
+        None
+    } else {
+        match shared.try_acquire_namespace_permit(path) {
+            Ok(permit) => permit,
+            Err(()) => {
+                return busy(
+                    "namespace at request capacity (KOSHA_HTTP_MAX_INFLIGHT_PER_NAMESPACE)",
+                    "namespace_inflight_limit",
+                    request_id,
+                );
+            }
+        }
+    };
+
+    let permit = if is_metrics {
+        match Arc::clone(&shared.metrics_inflight).try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                return busy("metrics at request capacity", "inflight_limit", request_id);
+            }
+        }
+    } else {
+        match Arc::clone(&shared.inflight).try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                return busy(
+                    "server at request capacity (KOSHA_HTTP_MAX_INFLIGHT)",
+                    "inflight_limit",
+                    request_id,
+                );
+            }
+        }
     };
 
     let (parts, body) = request.into_parts();
@@ -1105,6 +1217,7 @@ async fn answer(
     let handler = Arc::clone(&shared.handler);
     let job = tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        let _ns_permit = ns_permit;
         handler(request)
     });
     match job.await {
@@ -1904,8 +2017,146 @@ mod tests {
         let mut resp = String::new();
         raw.read_to_string(&mut resp).unwrap();
         let (_, body) = resp.split_once("\r\n\r\n").unwrap();
-        let v: serde_json::Value = serde_json::from_str(body).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(body.as_bytes()).unwrap();
         assert_eq!(v["xff"], "203.0.113.9, 10.0.0.5");
         assert_eq!(v["peer"], "127.0.0.1");
+    }
+
+    #[test]
+    fn inflight_namespace_key_parses_namespace_routes() {
+        assert_eq!(
+            inflight_namespace_key("/v1/namespaces/acme/documents"),
+            Some("acme")
+        );
+        assert_eq!(
+            inflight_namespace_key("/v1/namespaces/default%2Fprod-m-123/search"),
+            Some("default%2Fprod-m-123")
+        );
+        assert_eq!(inflight_namespace_key("/v1/namespaces"), None);
+        assert_eq!(inflight_namespace_key("/v1/namespaces/"), None);
+        assert_eq!(inflight_namespace_key("/v1/namespaces/acme/"), None);
+        assert_eq!(inflight_namespace_key("/metrics"), None);
+        assert_eq!(inflight_namespace_key("/healthz"), None);
+        assert_eq!(inflight_namespace_key("/internal/segment/a/b"), None);
+        assert_eq!(inflight_namespace_key("/v1/admin/gc"), None);
+    }
+
+    #[test]
+    fn metrics_is_exempt_from_global_inflight_limit() {
+        let mut config = test_config();
+        config.max_inflight = 1;
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let entered_h = Arc::clone(&entered);
+        let release_h = Arc::clone(&release);
+        let handler: Handler = Arc::new(move |req: Request| {
+            if req.target == "/v1/slow" {
+                entered_h.wait();
+                release_h.wait();
+            }
+            Response::json(200, format!(r#"{{"target":"{}"}}"#, req.target))
+        });
+        let server = TestServer::start(config, handler);
+
+        let addr = server.addr;
+        let slow = std::thread::spawn(move || {
+            let mut s = connect(addr);
+            s.write_all(b"GET /v1/slow HTTP/1.1\r\nhost: x\r\n\r\n")
+                .unwrap();
+            let (head, _) = read_response(&mut s).unwrap();
+            assert_eq!(status(&head), 200, "{head}");
+        });
+        entered.wait();
+
+        // Main handler slots are full: another normal request gets 503.
+        let mut blocked = connect(server.addr);
+        blocked
+            .write_all(b"GET /v1/other HTTP/1.1\r\nhost: x\r\n\r\n")
+            .unwrap();
+        let (head, body) = read_response(&mut blocked).unwrap();
+        assert_eq!(status(&head), 503, "{head}");
+        assert!(
+            String::from_utf8_lossy(&body).contains("KOSHA_HTTP_MAX_INFLIGHT"),
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+
+        // `/metrics` stays reachable via its dedicated semaphore.
+        let mut metrics = connect(server.addr);
+        metrics
+            .write_all(b"GET /metrics HTTP/1.1\r\nhost: x\r\n\r\n")
+            .unwrap();
+        let (m_head, _) = read_response(&mut metrics).unwrap();
+        assert_eq!(status(&m_head), 200, "{m_head}");
+
+        release.wait();
+        slow.join().unwrap();
+    }
+
+    #[test]
+    fn per_namespace_inflight_limit_isolates_slow_namespace() {
+        let mut config = test_config();
+        config.max_inflight = 4;
+        config.max_inflight_per_namespace = Some(1);
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let entered_h = Arc::clone(&entered);
+        let release_h = Arc::clone(&release);
+        let handler: Handler = Arc::new(move |req: Request| {
+            if req.target == "/v1/namespaces/slow-ns/documents" {
+                entered_h.wait();
+                release_h.wait();
+            }
+            Response::json(200, format!(r#"{{"target":"{}"}}"#, req.target))
+        });
+        let server = TestServer::start(config, handler);
+
+        let addr = server.addr;
+        let slow = std::thread::spawn(move || {
+            let mut s = connect(addr);
+            s.write_all(
+                b"POST /v1/namespaces/slow-ns/documents HTTP/1.1\r\nhost: x\r\ncontent-length: 2\r\n\r\n{}",
+            )
+            .unwrap();
+            let (head, _) = read_response(&mut s).unwrap();
+            assert_eq!(status(&head), 200, "{head}");
+        });
+        entered.wait();
+
+        // A second concurrent request to `slow-ns` hits the per-namespace cap.
+        let mut same_ns = connect(server.addr);
+        same_ns
+            .write_all(
+                b"POST /v1/namespaces/slow-ns/documents HTTP/1.1\r\nhost: x\r\ncontent-length: 2\r\n\r\n{}",
+            )
+            .unwrap();
+        let (head, body) = read_response(&mut same_ns).unwrap();
+        assert_eq!(status(&head), 503, "{head}");
+        let body_str = String::from_utf8_lossy(&body);
+        assert!(
+            body_str.contains("namespace_inflight_limit"),
+            "expected namespace_inflight_limit detail, got: {body_str}"
+        );
+
+        // An unrelated namespace still succeeds with global capacity untouched.
+        let mut healthy = connect(server.addr);
+        healthy
+            .write_all(
+                b"POST /v1/namespaces/healthy-ns/documents HTTP/1.1\r\nhost: x\r\ncontent-length: 2\r\n\r\n{}",
+            )
+            .unwrap();
+        let (ok_head, _) = read_response(&mut healthy).unwrap();
+        assert_eq!(status(&ok_head), 200, "{ok_head}");
+
+        release.wait();
+        slow.join().unwrap();
+
+        // After the slow request completes, `slow-ns` accepts requests again.
+        let mut after = connect(server.addr);
+        after
+            .write_all(b"GET /v1/namespaces/slow-ns/stats HTTP/1.1\r\nhost: x\r\n\r\n")
+            .unwrap();
+        let (after_head, _) = read_response(&mut after).unwrap();
+        assert_eq!(status(&after_head), 200, "{after_head}");
     }
 }
