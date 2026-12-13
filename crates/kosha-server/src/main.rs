@@ -3511,7 +3511,14 @@ impl AppState {
                 let permits = std::env::var("KOSHA_MAX_CONCURRENT_SEARCHES")
                     .ok()
                     .and_then(|v| v.parse().ok())
-                    .unwrap_or(32);
+                    .unwrap_or_else(|| {
+                        // Avoid keeping more CPU-bound searches runnable than
+                        // the host can execute. I/O-heavy deployments can raise
+                        // the existing override independently of lane width.
+                        std::thread::available_parallelism()
+                            .map_or(1, usize::from)
+                            .min(32)
+                    });
                 // Queue bound + wait cap: overload must shed, not pile up.
                 // Default queue depth is 4x the permits — enough to ride out
                 // a burst, far short of the two-minute queues that formed on
@@ -16800,7 +16807,7 @@ fn add_manifest_follow_stats(state: &AppState, ns: &NamespaceId, entry: &mut ser
 // ─── POST /search (JSON body, supports filters) ─────────────────────────────
 
 fn handle_search_post(body: &[u8], state: &AppState) -> String {
-    query_pool::run_search(|| observe_search(state, |obs| search_post(body, state, obs)))
+    observe_search(state, |obs| search_post(body, state, obs))
 }
 
 fn search_post(body: &[u8], state: &AppState, obs: &SearchObservation) -> String {
@@ -17264,10 +17271,6 @@ fn search_post_in(
         let stats = state.hydrate_page_docs(pages, &hydration_request, &rid, mode);
         page_fetch.lock().unwrap().add(&stats);
     };
-    #[cfg(feature = "s3")]
-    let doc_store_hydrator: DocStoreHydrator<'_> = Some(&ensure_doc_store);
-    #[cfg(not(feature = "s3"))]
-    let doc_store_hydrator: DocStoreHydrator<'_> = None;
     // kNN postings a segment probes but does not hold: fetched by range
     // into the span cache, on the same accountant (#245).
     #[cfg(feature = "s3")]
@@ -17303,17 +17306,26 @@ fn search_post_in(
         search_query
     };
 
-    match state.searcher.search_with_hydrators_plan_and_synonyms(
-        &ns,
-        searched,
-        effective_query,
-        tombstones,
-        doc_store_hydrator,
-        vector_fetch,
-        hydration.knn_pruned.as_ref(),
-        (!hydration.count_only_segments.is_empty()).then_some(&hydration.count_only_segments),
-        &resolved_synonyms,
-    ) {
+    // Admission and initial hydration happen on the caller. Only admitted
+    // searches enter a lane; queued requests must not park scoring workers.
+    let scored = query_pool::run_search(|| {
+        #[cfg(feature = "s3")]
+        let doc_store_hydrator: DocStoreHydrator<'_> = Some(&ensure_doc_store);
+        #[cfg(not(feature = "s3"))]
+        let doc_store_hydrator: DocStoreHydrator<'_> = None;
+        state.searcher.search_with_hydrators_plan_and_synonyms(
+            &ns,
+            searched,
+            effective_query,
+            tombstones,
+            doc_store_hydrator,
+            vector_fetch,
+            hydration.knn_pruned.as_ref(),
+            (!hydration.count_only_segments.is_empty()).then_some(&hydration.count_only_segments),
+            &resolved_synonyms,
+        )
+    });
+    match scored {
         Ok((mut result, phases)) => {
             // Scoring is done; a reranker round trip must not hold a
             // scoring slot.
@@ -17913,7 +17925,7 @@ fn result_cache_budget() -> usize {
 // ─── GET /search (query params, simple queries) ─────────────────────────────
 
 fn handle_search_get(request_line: &str, state: &AppState) -> String {
-    query_pool::run_search(|| observe_search(state, |obs| search_get(request_line, state, obs)))
+    observe_search(state, |obs| search_get(request_line, state, obs))
 }
 
 fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> String {
@@ -18180,10 +18192,6 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
         let stats = state.hydrate_page_docs(pages, &hydration_request, &rid, state.doc_read_mode);
         page_fetch.lock().unwrap().add(&stats);
     };
-    #[cfg(feature = "s3")]
-    let doc_store_hydrator: DocStoreHydrator<'_> = Some(&ensure_doc_store);
-    #[cfg(not(feature = "s3"))]
-    let doc_store_hydrator: DocStoreHydrator<'_> = None;
     // kNN postings a segment probes but does not hold: fetched by range
     // into the span cache, on the same accountant (#245).
     #[cfg(feature = "s3")]
@@ -18210,17 +18218,26 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
             Ok(syns) => syns,
             Err(e) => return server_error("synonym resolution failed", &e),
         };
-    match state.searcher.search_with_hydrators_plan_and_synonyms(
-        &ns,
-        searched,
-        &query,
-        tombstones,
-        doc_store_hydrator,
-        vector_fetch,
-        hydration.knn_pruned.as_ref(),
-        (!hydration.count_only_segments.is_empty()).then_some(&hydration.count_only_segments),
-        &resolved_synonyms,
-    ) {
+    // Admission and initial hydration happen on the caller. Only admitted
+    // searches enter a lane; queued requests must not park scoring workers.
+    let scored = query_pool::run_search(|| {
+        #[cfg(feature = "s3")]
+        let doc_store_hydrator: DocStoreHydrator<'_> = Some(&ensure_doc_store);
+        #[cfg(not(feature = "s3"))]
+        let doc_store_hydrator: DocStoreHydrator<'_> = None;
+        state.searcher.search_with_hydrators_plan_and_synonyms(
+            &ns,
+            searched,
+            &query,
+            tombstones,
+            doc_store_hydrator,
+            vector_fetch,
+            hydration.knn_pruned.as_ref(),
+            (!hydration.count_only_segments.is_empty()).then_some(&hydration.count_only_segments),
+            &resolved_synonyms,
+        )
+    });
+    match scored {
         Ok((mut result, phases)) => {
             result.exhaustive_search_count = view.exhaustive_search_count();
             result.consistency_fallback = view.fallback.clone();
@@ -19047,10 +19064,8 @@ fn handle_search_post_with_ns(
 ) -> String {
     // Observed here rather than through `handle_search_post`, so a body
     // rejected before it reaches the search is still counted.
-    let response = query_pool::run_search(|| {
-        observe_search(state, |obs| {
-            search_post_with_ns(namespace, tenant, body, state, obs)
-        })
+    let response = observe_search(state, |obs| {
+        search_post_with_ns(namespace, tenant, body, state, obs)
     });
     maybe_sample_recall(namespace, tenant, body, &response, state);
     response
@@ -19134,15 +19149,13 @@ fn maybe_sample_recall(
             // Not through `observe_search`: the replay is not a tenant query
             // and is neither metered nor counted in the search metrics.
             let body = query.to_string();
-            let exact = query_pool::run_search(|| {
-                search_post_with_ns(
-                    &namespace,
-                    &tenant,
-                    body.as_bytes(),
-                    &state,
-                    &SearchObservation::default(),
-                )
-            });
+            let exact = search_post_with_ns(
+                &namespace,
+                &tenant,
+                body.as_bytes(),
+                &state,
+                &SearchObservation::default(),
+            );
             if let Some(exact) = response_doc_ids(&exact) {
                 if let Some(recall) = recall_at(&ann, &exact) {
                     let found = (recall * exact.len() as f64).round() as usize;
@@ -19297,21 +19310,20 @@ fn msearch_one(
     state: &AppState,
     view: &unindexed::SearchView,
 ) -> serde_json::Value {
-    let response =
-        if query.get("consistency").is_some() || query.get("max_staleness_seconds").is_some() {
-            api_error(
-                ErrorCode::InvalidArgument,
-                "set 'consistency' and 'max_staleness_seconds' on the msearch body: \
+    let response = if query.get("consistency").is_some()
+        || query.get("max_staleness_seconds").is_some()
+    {
+        api_error(
+            ErrorCode::InvalidArgument,
+            "set 'consistency' and 'max_staleness_seconds' on the msearch body: \
              every query of a batch reads one snapshot",
-            )
-        } else {
-            match scope_body_to_namespace(query.clone(), scoped_ns) {
-                Ok(body) => query_pool::run_search(|| {
-                    observe_search(state, |obs| search_post_in(&body, state, obs, Some(view)))
-                }),
-                Err(response) => response,
-            }
-        };
+        )
+    } else {
+        match scope_body_to_namespace(query.clone(), scoped_ns) {
+            Ok(body) => observe_search(state, |obs| search_post_in(&body, state, obs, Some(view))),
+            Err(response) => response,
+        }
+    };
     let status = response
         .split(' ')
         .nth(1)
@@ -41481,7 +41493,7 @@ mod tests {
     }
 
     /// #835: an msearch whose queries all wait for a scoring slot leaves
-    /// rayon's global pool free, so the searches holding the slots (whose
+    /// both bounded lanes and rayon's global pool free, so slot holders (whose
     /// `bm25_stats` and scoring passes run on that pool) still finish.
     /// Before, the waiting queries parked one per pool worker and the pool
     /// ran nothing until their queue timeout shed them.
@@ -41507,15 +41519,17 @@ mod tests {
             let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
             wait_for_waiters(state, pool_threads.min(cores));
 
-            // Every global pool worker must be free to run this.
+            // Both the bounded lanes and every global worker must remain
+            // runnable while msearch callers wait for admission.
             let (tx, rx) = std::sync::mpsc::channel();
             scope.spawn(move || {
+                query_pool::run_search(|| ());
                 rayon::broadcast(|_| ());
                 let _ = tx.send(());
             });
             let pool_free = rx.recv_timeout(Duration::from_secs(5)).is_ok();
             drop(held);
-            assert!(pool_free, "msearch waiters hold rayon's global pool");
+            assert!(pool_free, "msearch waiters hold scoring workers");
 
             let batch = batch.join().unwrap();
             assert_eq!(status_of(&batch), 200, "{batch}");

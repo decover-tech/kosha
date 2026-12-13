@@ -1,13 +1,13 @@
 //! Bounded shared search pools (#698).
 //!
 //! `KOSHA_SEARCH_THREADS_PER_QUERY=N` limits a search to one N-worker
-//! lane. All HTTP handlers share the lanes; their combined worker count
-//! never exceeds available parallelism. This avoids the old handler-local
+//! lane (default: two workers). All HTTP handlers share the lanes; their
+//! combined worker count never exceeds available parallelism. This avoids the old handler-local
 //! pools multiplying threads with connection count. Zero preserves the
 //! global Rayon pool for controlled baseline comparisons.
 //!
 //! Lanes share capacity between requests, not tenant admission policy:
-//! existing HTTP admission limits still apply. Nested searches stay on the
+//! HTTP admission happens before entering a lane. Nested searches stay on the
 //! current lane. Request context is restored even on panic or nested work.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -91,7 +91,7 @@ pub(crate) fn run_search<R: Send>(f: impl FnOnce() -> R + Send) -> R {
         let requested = std::env::var("KOSHA_SEARCH_THREADS_PER_QUERY")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(0);
+            .unwrap_or(2);
         if requested == 0 {
             return None;
         }

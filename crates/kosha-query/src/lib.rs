@@ -32,19 +32,63 @@ use kosha_segment::{
     ShortlistHydrationLimit, VectorFieldStatus, SCORING_BLOCK_LEN,
 };
 
-/// Minimum contiguous segments per Rayon task. This changes scheduling only:
-/// readers, scoring, result ordering, and error propagation are unchanged.
-/// Keep one as the baseline until workload-specific CPU/latency measurements
-/// justify batching. Cap the grain size to limit oversized tasks.
-fn segment_batch_size() -> usize {
+/// Active search invocations. This is a task-grain hint, not admission control;
+/// nested retrieval legs may conservatively reduce their parent's task width.
+static ACTIVE_SEARCHES: AtomicUsize = AtomicUsize::new(0);
+struct SearchExecution;
+impl SearchExecution {
+    fn enter() -> Self {
+        ACTIVE_SEARCHES.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+impl Drop for SearchExecution {
+    fn drop(&mut self) {
+        ACTIVE_SEARCHES.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+fn execution_width(workers: usize, active: usize) -> usize {
+    workers.max(1).div_ceil(active.max(1))
+}
+fn segment_batch_size(segments: usize) -> usize {
     static SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *SIZE.get_or_init(|| {
+    let configured = *SIZE.get_or_init(|| {
         std::env::var("KOSHA_SEARCH_SEGMENT_BATCH_SIZE")
             .ok()
-            .and_then(|value| value.trim().parse::<usize>().ok())
-            .unwrap_or(1)
-            .clamp(1, 64)
-    })
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0)
+            .min(64)
+    });
+    if configured == 0 {
+        let workers = execution_width(
+            rayon::current_num_threads(),
+            ACTIVE_SEARCHES.load(Ordering::Relaxed),
+        );
+        if segments <= 2 {
+            segments.max(1)
+        } else {
+            segments.div_ceil(workers).max(1)
+        }
+    } else {
+        configured
+    }
+}
+/// Execute a single batch inline, avoiding Rayon dispatch for tiny namespaces
+/// and for queries whose adaptive width is one worker. Collectors retain order and
+/// Result/Option short-circuit behavior.
+fn map_segments<T, R, C, F>(items: &[T], f: F) -> C
+where
+    T: Sync,
+    R: Send,
+    C: FromIterator<R> + rayon::iter::FromParallelIterator<R>,
+    F: Fn(&T) -> R + Send + Sync,
+{
+    let batch = segment_batch_size(items.len());
+    if batch >= items.len() {
+        items.iter().map(f).collect()
+    } else {
+        items.par_iter().with_min_len(batch).map(f).collect()
+    }
 }
 
 /// One segment of a materialize page, as handed to a [`DocStoreHydrator`]:
@@ -1380,7 +1424,56 @@ pub struct Bm25Scorer {
     corpus: Option<Arc<CorpusStats>>,
 }
 
+/// Term-invariant BM25 arithmetic, prepared once per posting list. Preserve
+/// scalar operation order so score ties and WAND bounds remain bit identical.
+#[derive(Clone, Copy)]
+struct PreparedBm25Term {
+    idf: f64,
+    k1: f64,
+    b: f64,
+    avgdl: f64,
+    empty: bool,
+}
+impl PreparedBm25Term {
+    #[inline]
+    fn score(&self, tf: u32, length: u32) -> f64 {
+        if tf == 0 || self.empty {
+            return 0.0;
+        }
+        let tf = tf as f64;
+        self.idf
+            * ((tf * (self.k1 + 1.0))
+                / (tf + self.k1 * (1.0 - self.b + self.b * length as f64 / self.avgdl)))
+    }
+    /// Score compact inputs separately from metadata lookups and heap branches.
+    fn score_batch(&self, inputs: &[(u32, u32)], scores: &mut [f64]) {
+        assert_eq!(inputs.len(), scores.len());
+        for (&(tf, len), score) in inputs.iter().zip(scores) {
+            *score = self.score(tf, len);
+        }
+    }
+}
+
 impl Bm25Scorer {
+    fn prepare(&self, df: u32) -> PreparedBm25Term {
+        let df = df as f64;
+        let empty = df == 0.0 || self.num_docs == 0.0;
+        PreparedBm25Term {
+            idf: if empty {
+                0.0
+            } else {
+                (1.0 + (self.num_docs - df + 0.5) / (df + 0.5)).ln()
+            },
+            k1: self.params.k1,
+            b: self.params.b,
+            avgdl: if self.avg_field_length > 0.0 {
+                self.avg_field_length
+            } else {
+                1.0
+            },
+            empty,
+        }
+    }
     /// Segment-local statistics: `N`, `avgdl` and every `df` come from the
     /// one segment being scored.
     pub fn new(num_docs: u32, avg_field_length: f64, params: Bm25Params) -> Self {
@@ -1533,6 +1626,79 @@ impl Bm25Scorer {
         // `max_tf` (a maximum) and `dl` replaced by `min_field_length` (a
         // minimum). The result is ≥ any individual doc's score.
         self.score_term(max_tf, doc_frequency, min_field_length)
+    }
+}
+
+#[cfg(test)]
+mod execution_batch_tests {
+    use super::*;
+    #[test]
+    fn prepared_batches_are_bit_identical_to_scalar_bm25() {
+        for n in [0, 1, 17, 1_000_000, u32::MAX] {
+            for df in [0, 1, n / 2, n] {
+                for avg in [0.0, 0.125, 17.3, 10000.0] {
+                    for (k1, b) in [(0.0, 0.0), (1.2, 0.75), (2.7, 1.0)] {
+                        let scorer = Bm25Scorer::new(n, avg, Bm25Params { k1, b });
+                        let inputs: Vec<_> = [0, 1, 2, 127, u32::MAX]
+                            .into_iter()
+                            .flat_map(|tf| [0, 1, 93, u32::MAX].map(|len| (tf, len)))
+                            .collect();
+                        let mut scores = vec![0.0; inputs.len()];
+                        scorer.prepare(df).score_batch(&inputs, &mut scores);
+                        for ((tf, len), score) in inputs.iter().zip(scores) {
+                            assert_eq!(score.to_bits(), scorer.score_term(*tf, df, *len).to_bits());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn segment_collectors_preserve_order_and_propagate_failures() {
+        for width in [1, 4] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(width)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                for len in [0, 1, 2, 129] {
+                    let items: Vec<_> = (0..len).collect();
+                    let mapped: Vec<_> = map_segments(&items, |n| n * 2);
+                    assert_eq!(mapped, items.iter().map(|n| n * 2).collect::<Vec<_>>());
+                    let optional: Option<Vec<_>> = map_segments(&items, |&n| (n != 1).then_some(n));
+                    let result: Result<Vec<_>, &str> =
+                        map_segments(
+                            &items,
+                            |&n| {
+                                if n == 1 {
+                                    Err("segment failed")
+                                } else {
+                                    Ok(n)
+                                }
+                            },
+                        );
+                    if len > 1 {
+                        assert!(optional.is_none());
+                        assert_eq!(result, Err("segment failed"));
+                    } else {
+                        assert_eq!(optional, Some(items.clone()));
+                        assert_eq!(result, Ok(items));
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn execution_width_never_exceeds_pool_or_becomes_zero() {
+        for workers in 1..64 {
+            for active in 0..128 {
+                let width = execution_width(workers, active);
+                assert!(width >= 1 && width <= workers);
+            }
+        }
+        assert_eq!(execution_width(16, 4), 4);
+        assert_eq!(execution_width(16, 32), 1);
     }
 }
 
@@ -9204,7 +9370,7 @@ impl Searcher {
         )> = manifest
             .segments
             .par_iter()
-            .with_min_len(segment_batch_size())
+            .with_min_len(segment_batch_size(manifest.segments.len()))
             .filter(|entry| pruned.is_empty() || !pruned.contains(&entry.segment_id))
             .filter_map(|entry| {
                 let seg_dir = manifest.segment_dir(&self.data_dir, namespace, &entry.segment_id);
@@ -9412,7 +9578,7 @@ impl Searcher {
         let per_segment: Vec<SegmentInfo<'_>> = manifest
             .segments
             .par_iter()
-            .with_min_len(segment_batch_size())
+            .with_min_len(segment_batch_size(manifest.segments.len()))
             .filter(|entry| pruned.is_empty() || !pruned.contains(&entry.segment_id))
             .filter_map(|entry| {
                 let seg_dir = manifest.segment_dir(&self.data_dir, namespace, &entry.segment_id);
@@ -10014,11 +10180,8 @@ impl Searcher {
                     Option<SegmentAnalysis>,
                     Option<kosha_core::FieldIndex>,
                 );
-                let totals: Option<Vec<SegmentTotals>> = manifest
-                    .segments
-                    .par_iter()
-                    .with_min_len(segment_batch_size())
-                    .map(|entry| {
+                let totals: Option<Vec<SegmentTotals>> =
+                    map_segments(&manifest.segments, |entry| {
                         let footer = manifest.footer_or_read(&entry.segment_id, || {
                             SegmentReader::read_footer(&seg_dir(entry)).ok()
                         })?;
@@ -10028,8 +10191,7 @@ impl Searcher {
                             footer.analysis.clone(),
                             footer.field_index.clone(),
                         ))
-                    })
-                    .collect();
+                    });
                 let mut analyses: Vec<Option<SegmentAnalysis>> = Vec::new();
                 let mut has_unfielded_segment = false;
                 let (mut num_docs, mut total_field_length) = (0u64, 0u64);
@@ -10089,52 +10251,46 @@ impl Searcher {
                 .collect()
         };
         if !missing.is_empty() {
-            let per_segment: Option<Vec<Vec<u64>>> = manifest
-                .segments
-                .par_iter()
-                .with_min_len(segment_batch_size())
-                .map(|entry| {
-                    let dir = seg_dir(entry);
-                    let footer = manifest.footer_or_read(&entry.segment_id, || {
-                        SegmentReader::read_footer(&dir).ok()
-                    })?;
-                    let mut dfs = vec![0u64; missing.len()];
-                    let candidates: Vec<String> = missing
-                        .iter()
-                        .filter(|term| kosha_core::fields::term_may_exist_in_footer(term, &footer))
-                        .cloned()
-                        .collect();
-                    if candidates.is_empty() {
-                        return Some(dfs);
+            let per_segment: Option<Vec<Vec<u64>>> = map_segments(&manifest.segments, |entry| {
+                let dir = seg_dir(entry);
+                let footer = manifest
+                    .footer_or_read(&entry.segment_id, || SegmentReader::read_footer(&dir).ok())?;
+                let mut dfs = vec![0u64; missing.len()];
+                let candidates: Vec<String> = missing
+                    .iter()
+                    .filter(|term| kosha_core::fields::term_may_exist_in_footer(term, &footer))
+                    .cloned()
+                    .collect();
+                if candidates.is_empty() {
+                    return Some(dfs);
+                }
+                if !dir.exists() {
+                    return None;
+                }
+                // Open with the same vector flag the scoring pass will
+                // use for this segment, so the two passes share one
+                // cache entry. A segment the filter prunes is never
+                // opened by the scoring pass, so it is opened lexical-only.
+                let load_vectors =
+                    query_reads_vector_columns(query) && query.segment_may_match_filters(&footer);
+                let reader = self
+                    .open_segment(
+                        &namespace.0,
+                        &entry.segment_id.0,
+                        dir,
+                        load_vectors,
+                        manifest.segment_footer_arc(&entry.segment_id),
+                        Some(permit),
+                        Some(open_stats),
+                    )
+                    .ok()?;
+                for (term, df) in reader.doc_frequencies(&candidates)? {
+                    if let Some(i) = missing.iter().position(|t| *t == term) {
+                        dfs[i] = df as u64;
                     }
-                    if !dir.exists() {
-                        return None;
-                    }
-                    // Open with the same vector flag the scoring pass will
-                    // use for this segment, so the two passes share one
-                    // cache entry. A segment the filter prunes is never
-                    // opened by the scoring pass, so it is opened lexical-only.
-                    let load_vectors = query_reads_vector_columns(query)
-                        && query.segment_may_match_filters(&footer);
-                    let reader = self
-                        .open_segment(
-                            &namespace.0,
-                            &entry.segment_id.0,
-                            dir,
-                            load_vectors,
-                            manifest.segment_footer_arc(&entry.segment_id),
-                            Some(permit),
-                            Some(open_stats),
-                        )
-                        .ok()?;
-                    for (term, df) in reader.doc_frequencies(&candidates)? {
-                        if let Some(i) = missing.iter().position(|t| *t == term) {
-                            dfs[i] = df as u64;
-                        }
-                    }
-                    Some(dfs)
-                })
-                .collect();
+                }
+                Some(dfs)
+            });
             let per_segment = per_segment?;
             let mut cached = corpus.doc_frequencies.lock().unwrap();
             if cached.len() + missing.len() > CORPUS_STATS_MAX_TERMS {
@@ -10209,34 +10365,40 @@ impl Searcher {
 
         let next = AtomicUsize::new(0);
         let failed = std::sync::atomic::AtomicBool::new(false);
-        let workers = rayon::current_num_threads().clamp(1, order.len().max(1));
+        let batch = segment_batch_size(order.len());
+        let workers = order
+            .len()
+            .div_ceil(batch)
+            .clamp(1, rayon::current_num_threads());
         // Each worker's `(manifest index, output)` pairs.
         type Scored = Vec<(usize, Option<SegmentOutput>)>;
-        let per_worker: Vec<Result<Scored, KoshaError>> = (0..workers)
-            .into_par_iter()
-            .map(|_| {
-                let mut done = Vec::new();
-                while !failed.load(Ordering::Relaxed) {
-                    let Some(&(index, segment_upper_bound)) =
-                        order.get(next.fetch_add(1, Ordering::Relaxed))
-                    else {
-                        break;
-                    };
-                    let shared = SharedWand {
-                        floor,
-                        segment_upper_bound,
-                    };
-                    match score_one(&segments[index], Some(shared)) {
-                        Ok(output) => done.push((index, output)),
-                        Err(err) => {
-                            failed.store(true, Ordering::Relaxed);
-                            return Err(err);
-                        }
+        let run_worker = |_| {
+            let mut done = Vec::new();
+            while !failed.load(Ordering::Relaxed) {
+                let Some(&(index, segment_upper_bound)) =
+                    order.get(next.fetch_add(1, Ordering::Relaxed))
+                else {
+                    break;
+                };
+                let shared = SharedWand {
+                    floor,
+                    segment_upper_bound,
+                };
+                match score_one(&segments[index], Some(shared)) {
+                    Ok(output) => done.push((index, output)),
+                    Err(err) => {
+                        failed.store(true, Ordering::Relaxed);
+                        return Err(err);
                     }
                 }
-                Ok(done)
-            })
-            .collect();
+            }
+            Ok(done)
+        };
+        let per_worker: Vec<Result<Scored, KoshaError>> = if workers == 1 {
+            (0..workers).map(run_worker).collect()
+        } else {
+            (0..workers).into_par_iter().map(run_worker).collect()
+        };
         let mut outputs: Vec<Option<SegmentOutput>> = Vec::with_capacity(segments.len());
         outputs.resize_with(segments.len(), || None);
         for worker in per_worker {
@@ -10283,22 +10445,17 @@ impl Searcher {
         let ceilings = match self.ceilings.get(&key) {
             Some(entry) => entry,
             None => {
-                let shapes: Vec<Option<SegmentShape>> = manifest
-                    .segments
-                    .par_iter()
-                    .with_min_len(segment_batch_size())
-                    .map(|entry| {
-                        let footer = manifest.footer_or_read(&entry.segment_id, || {
-                            SegmentReader::read_footer(&seg_dir(entry)).ok()
-                        })?;
-                        Some(SegmentShape {
-                            doc_count: footer.doc_count,
-                            avg_field_length: footer.avg_field_length,
-                            bm25_params: footer.bm25_params.clone(),
-                            analysis: footer.analysis.clone(),
-                        })
+                let shapes: Vec<Option<SegmentShape>> = map_segments(&manifest.segments, |entry| {
+                    let footer = manifest.footer_or_read(&entry.segment_id, || {
+                        SegmentReader::read_footer(&seg_dir(entry)).ok()
+                    })?;
+                    Some(SegmentShape {
+                        doc_count: footer.doc_count,
+                        avg_field_length: footer.avg_field_length,
+                        bm25_params: footer.bm25_params.clone(),
+                        analysis: footer.analysis.clone(),
                     })
-                    .collect();
+                });
                 let complete = shapes.iter().all(Option::is_some);
                 let entry = Arc::new(CeilingEntry {
                     shapes,
@@ -10357,11 +10514,8 @@ impl Searcher {
             // of them is unknown for a reason that may not last (a segment
             // or postings blob that could not be read). Such a pass is used
             // for this search but not cached.
-            let per_segment: Vec<(Vec<TermCeiling>, bool)> = manifest
-                .segments
-                .par_iter()
-                .with_min_len(segment_batch_size())
-                .map(|entry| {
+            let per_segment: Vec<(Vec<TermCeiling>, bool)> =
+                map_segments(&manifest.segments, |entry| {
                     let unknown = || (vec![TermCeiling::Unknown; missing.len()], true);
                     let dir = seg_dir(entry);
                     let Some(footer) = manifest.footer_or_read(&entry.segment_id, || {
@@ -10426,8 +10580,7 @@ impl Searcher {
                         return unknown();
                     }
                     (out, fetched < present)
-                })
-                .collect();
+                });
             let transient = per_segment.iter().any(|(_, transient)| *transient);
             let mut cached = ceilings.terms.lock().unwrap();
             if cached.len() + missing.len() > CEILING_CACHE_MAX_TERMS {
@@ -11217,9 +11370,11 @@ impl Searcher {
                         // top-`window` the modifiers are then applied to.
                         let effective_k = query.collect_depth();
 
+                        let prepared: Vec<_> =
+                            score_dfs.iter().map(|&df| scorer.prepare(df)).collect();
                         if let [source] = sources.as_slice() {
                             // ── Single present term: block-by-block walk ──
-                            let df = score_dfs[0];
+                            let weight = prepared[0];
                             // False when the sparse pre-filter has no document
                             // in the block's doc range: nothing in it can pass.
                             let block_may_pass = |block: usize| -> bool {
@@ -11317,7 +11472,7 @@ impl Searcher {
                                     }
                                 };
                                 // Upper bound for any doc's BM25 score in this block.
-                                let block_ub = scorer.block_max_score(max_tf, df, min_fl);
+                                let block_ub = weight.score(max_tf, min_fl);
 
                                 // WAND pivot test: skip the block entirely iff we
                                 // already hold `effective_k` candidates AND the best
@@ -11343,19 +11498,26 @@ impl Searcher {
                                     // as above.
                                     return None;
                                 }
+                                let mut inputs = [(0, 0); SCORING_BLOCK_LEN];
+                                let mut ids = [(0, ""); SCORING_BLOCK_LEN];
+                                let mut scores = [0.0; SCORING_BLOCK_LEN];
+                                let mut count = 0;
                                 for sp in &buf {
                                     if rejected(sp.doc_id) {
                                         continue;
                                     }
                                     if let Some(meta) = reader.doc_meta(sp.doc_id) {
-                                        let score = scorer.score_term(
-                                            sp.term_frequency,
-                                            df,
-                                            meta.field_length,
-                                        );
-                                        count_scored();
-                                        topk.insert(score, sp.doc_id, meta.doc_id);
+                                        inputs[count] = (sp.term_frequency, meta.field_length);
+                                        ids[count] = (sp.doc_id, meta.doc_id);
+                                        count += 1;
                                     }
+                                }
+                                weight.score_batch(&inputs[..count], &mut scores[..count]);
+                                for ((doc_seq, doc_id), score) in
+                                    ids[..count].iter().zip(&scores[..count])
+                                {
+                                    count_scored();
+                                    topk.insert(*score, *doc_seq, doc_id);
                                 }
                                 if topk.publish(global) {
                                     published.set(true);
@@ -11595,11 +11757,8 @@ impl Searcher {
                                         for (i, cursor) in cursors.iter().enumerate() {
                                             if cur[i] == Some(pivot_doc) {
                                                 let sp = cursor.current();
-                                                score += scorer.score_term(
-                                                    sp.term_frequency,
-                                                    cursor.score_df,
-                                                    meta.field_length,
-                                                );
+                                                score += prepared[i]
+                                                    .score(sp.term_frequency, meta.field_length);
                                             }
                                         }
                                         count_scored();
@@ -11763,13 +11922,10 @@ impl Searcher {
                                     };
                                     if !prune {
                                         let mut score = 0.0;
-                                        for cursor in &cursors {
+                                        for (cursor, weight) in cursors.iter().zip(&prepared) {
                                             let sp = cursor.current();
-                                            score += scorer.score_term(
-                                                sp.term_frequency,
-                                                cursor.score_df,
-                                                meta.field_length,
-                                            );
+                                            score +=
+                                                weight.score(sp.term_frequency, meta.field_length);
                                         }
                                         count_scored();
                                         topk.insert(score, candidate, meta.doc_id);
@@ -11979,21 +12135,18 @@ impl Searcher {
                                 or_postings
                             };
                         let dfs: Vec<u32> = present_terms.iter().map(|&(_, df)| df).collect();
+                        let weights: Vec<_> = dfs.iter().map(|&df| scorer.prepare(df)).collect();
                         scored = or_union_scores(
                             &sources,
                             &dfs,
                             reader.doc_count() as usize,
                             &entry.segment_id.0,
-                            |doc_seq, tf, df| {
+                            |term, doc_seq, tf, _df| {
                                 if restricted && !accept(doc_seq) {
                                     return None;
                                 }
                                 let meta = reader.doc_meta(doc_seq)?;
-                                Some(scorer.score_term(
-                                    tf,
-                                    df,
-                                    length_of(doc_seq, meta.field_length),
-                                ))
+                                Some(weights[term].score(tf, length_of(doc_seq, meta.field_length)))
                             },
                         )?;
                     } else {
@@ -13689,21 +13842,22 @@ impl Searcher {
             Ok((out, truncated))
         };
 
-        let per_seg: Vec<SegmentCompletions> = if manifest.segments.len() > 1 {
-            use rayon::prelude::*;
-            manifest
-                .segments
-                .par_iter()
-                .with_min_len(segment_batch_size())
-                .map(eval_segment)
-                .collect::<Result<Vec<_>, _>>()?
-        } else {
-            manifest
-                .segments
-                .iter()
-                .map(eval_segment)
-                .collect::<Result<Vec<_>, _>>()?
-        };
+        let per_seg: Vec<SegmentCompletions> =
+            if segment_batch_size(manifest.segments.len()) < manifest.segments.len() {
+                use rayon::prelude::*;
+                manifest
+                    .segments
+                    .par_iter()
+                    .with_min_len(segment_batch_size(manifest.segments.len()))
+                    .map(eval_segment)
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                manifest
+                    .segments
+                    .iter()
+                    .map(eval_segment)
+                    .collect::<Result<Vec<_>, _>>()?
+            };
 
         let mut merged: HashMap<String, (f64, u64)> = HashMap::new();
         let mut any_truncated = false;
@@ -14230,6 +14384,7 @@ impl Searcher {
         out_aggs: Option<&mut HashMap<String, AggregationState>>,
         synonyms: &ResolvedSynonyms,
     ) -> Result<(SearchResult, SearchPhaseStats), KoshaError> {
+        let _execution = SearchExecution::enter();
         // Out-of-range BM25 parameters are a client error, not something
         // to clamp: every entry point funnels through here.
         query.validate()?;
@@ -15015,12 +15170,10 @@ impl Searcher {
         let rerun = global_wand && shared_outputs.is_none();
         let segment_outputs: Vec<SegmentOutput> = match shared_outputs {
             Some(outputs) => outputs,
-            None => manifest
-                .segments
-                .par_iter()
-                .with_min_len(segment_batch_size())
-                .map(|entry| score_one(entry, None))
-                .collect::<Result<Vec<Option<SegmentOutput>>, KoshaError>>()?,
+            None => map_segments::<_, _, Result<Vec<Option<SegmentOutput>>, KoshaError>, _>(
+                &manifest.segments,
+                |entry| score_one(entry, None),
+            )?,
         }
         .into_iter()
         .flatten()
@@ -15943,14 +16096,14 @@ fn or_union_scores(
     dfs: &[u32],
     doc_count: usize,
     segment_id: &str,
-    mut score: impl FnMut(u32, u32, u32) -> Option<f64>,
+    mut score: impl FnMut(usize, u32, u32, u32) -> Option<f64>,
 ) -> Result<DocScores, KoshaError> {
     let postings: usize = sources.iter().map(|(_, p)| p.doc_count()).sum();
     let mut acc = ScoreAcc::new(postings, doc_count);
     let mut block: Vec<ScoringPosting> = Vec::with_capacity(SCORING_BLOCK_LEN);
-    for ((_, postings), &df) in sources.iter().zip(dfs) {
+    for (term, ((_, postings), &df)) in sources.iter().zip(dfs).enumerate() {
         for_each_scoring_posting(postings, &mut block, segment_id, |doc, tf| {
-            if let Some(s) = score(doc, tf, df) {
+            if let Some(s) = score(term, doc, tf, df) {
                 acc.add(doc, s);
             }
         })?;
@@ -31185,7 +31338,10 @@ mod corpus_stats_tests {
                 .collect();
             let postings: usize = lists.iter().map(Vec::len).sum();
             modes.insert(postings * OR_DENSE_MIN_FILL >= doc_count);
-            let got = or_union_scores(&sources, &dfs, doc_count, "s", score).unwrap();
+            let got = or_union_scores(&sources, &dfs, doc_count, "s", |_, doc, tf, df| {
+                score(doc, tf, df)
+            })
+            .unwrap();
 
             assert_eq!(got.len(), want.len(), "seed {seed}: member count");
             for (doc, w) in &want {
