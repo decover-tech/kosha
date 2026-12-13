@@ -883,6 +883,7 @@ mod tests {
             entries.push(ManifestEntry {
                 segment_id: id,
                 doc_count: docs as u32,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             });

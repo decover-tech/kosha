@@ -390,6 +390,7 @@ fn corpus(name: &'static str, dim: usize, segments: Vec<Vec<Vec<f32>>>) -> Corpu
         entries.push(ManifestEntry {
             segment_id: SegmentId(seg),
             doc_count,
+            size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
         });

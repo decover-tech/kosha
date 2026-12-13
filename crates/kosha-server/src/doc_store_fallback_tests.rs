@@ -1119,6 +1119,7 @@ fn cold_filter_agg_and_desc_sort_skip_inverted_and_older_doc_offsets() {
         manifest.segments.push(kosha_core::ManifestEntry {
             segment_id: seg_id,
             doc_count: footer.doc_count,
+            size_bytes: None,
             time_bounds: footer.time_bounds.as_ref().map(|tb| [tb.min_ms, tb.max_ms]),
             inverted_prefix_index: footer.inverted_prefix_index,
         });

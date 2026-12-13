@@ -189,6 +189,7 @@ fn decode_manifest(version: u64, segments_json: &str) -> Option<Manifest> {
             .map(|e| ManifestEntry {
                 segment_id: SegmentId(e.segment_id.clone()),
                 doc_count: e.doc_count,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             })

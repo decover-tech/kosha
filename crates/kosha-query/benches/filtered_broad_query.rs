@@ -104,6 +104,7 @@ fn run(work: &std::path::Path, label: &str, version: u32, segs: usize, docs: usi
         entries.push(ManifestEntry {
             segment_id: seg_id,
             doc_count: docs as u32,
+            size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
         });

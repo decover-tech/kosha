@@ -759,6 +759,7 @@ mod tests {
         ManifestEntry {
             segment_id: SegmentId(id.into()),
             doc_count: docs,
+            size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
         }
@@ -1294,6 +1295,7 @@ mod tests {
         let timed = |id: &str, h: i64, docs: u32| ManifestEntry {
             segment_id: SegmentId(id.into()),
             doc_count: docs,
+            size_bytes: None,
             time_bounds: Some([base + h * hour, base + h * hour + 60_000]),
             inverted_prefix_index: false,
         };

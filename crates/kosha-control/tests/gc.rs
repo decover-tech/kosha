@@ -139,6 +139,7 @@ fn fixture(name: &str) -> Fixture {
         segments: vec![ManifestEntry {
             segment_id: SegmentId(LIVE.into()),
             doc_count: 4,
+            size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
         }],

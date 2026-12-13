@@ -750,23 +750,32 @@ pub(crate) fn owned_segment_bytes(
     if owned().next().is_none() {
         return Some(0);
     }
+    let needs_remote = owned().any(|entry| entry.size_bytes.is_none_or(|b| b == 0));
     #[cfg_attr(not(feature = "s3"), allow(unused_mut))]
     let mut remote: HashMap<String, u64> = HashMap::new();
     #[cfg(feature = "s3")]
-    if let Some(ref s3) = state.s3_storage {
-        match s3.segment_sizes(&ns.0, |_| true) {
-            Ok(sizes) => remote = sizes,
-            Err(e) => {
-                eprintln!("WARN: segment size listing failed for {}: {e}", ns.0);
-                return None;
+    if needs_remote {
+        if let Some(ref s3) = state.s3_storage {
+            match s3.segment_sizes(&ns.0, |_| true) {
+                Ok(sizes) => remote = sizes,
+                Err(e) => {
+                    eprintln!("WARN: segment size listing failed for {}: {e}", ns.0);
+                    return None;
+                }
             }
         }
     }
+    let _ = needs_remote;
     owned().try_fold(0u64, |total, entry| {
-        let bytes = remote
-            .get(&entry.segment_id.0)
-            .copied()
+        let bytes = entry
+            .size_bytes
             .filter(|bytes| *bytes > 0)
+            .or_else(|| {
+                remote
+                    .get(&entry.segment_id.0)
+                    .copied()
+                    .filter(|bytes| *bytes > 0)
+            })
             .or_else(|| {
                 local_dir_bytes(&manifest.segment_dir(&state.data_dir, ns, &entry.segment_id))
             });

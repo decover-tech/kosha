@@ -5729,6 +5729,13 @@ fn string_range_may_match(stats: &FilterColumnStats, bound: &RangeBound) -> bool
 pub struct ManifestEntry {
     pub segment_id: SegmentId,
     pub doc_count: u32,
+    /// Total serialized byte size of the files in this segment directory at
+    /// flush, compaction, or import time. Omitted when `None` (0 B overhead on
+    /// legacy manifests). Serialized as `"size_bytes"` so control-plane queries
+    /// (dashboard, `owned_segment_bytes`, compaction planning) can sum live
+    /// storage directly from manifests without listing object storage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
     /// Compact persisted `[min_epoch_ms, max_epoch_ms]` for the namespace's
     /// designated time field (`Manifest::effective_time_field`, #702).
     /// Omitted on non-time-series segments (0 B); ~34 B/seg when populated.
@@ -5748,6 +5755,7 @@ impl ManifestEntry {
         Self {
             segment_id,
             doc_count,
+            size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
         }
@@ -5765,9 +5773,18 @@ impl ManifestEntry {
         Self {
             segment_id: footer.segment_id.clone(),
             doc_count: footer.doc_count,
+            size_bytes: None,
             time_bounds,
             inverted_prefix_index: footer.inverted_prefix_index,
         }
+    }
+
+    /// Attach a measured on-disk or object-store byte size, treating `0` as
+    /// unknown (`None`) so an empty or unreadable directory never masks a real
+    /// segment size.
+    pub fn with_size_bytes(mut self, size_bytes: Option<u64>) -> Self {
+        self.size_bytes = size_bytes.filter(|&b| b > 0);
+        self
     }
 }
 /// Highest `Manifest::min_reader_version` this binary understands (sharding v2
@@ -9579,6 +9596,7 @@ mod tests {
                 .map(|id| ManifestEntry {
                     segment_id: SegmentId(id.to_string()),
                     doc_count: 1_000,
+                    size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
                 })
@@ -11549,5 +11567,26 @@ mod id_and_uuid_tests {
             stale.contains("presented fencing token 2, current token 5"),
             "{stale}"
         );
+    }
+
+    #[test]
+    fn manifest_entry_size_bytes_serde_roundtrip_and_backcompat() {
+        // Legacy manifests omit "size_bytes"; deserialize as None and omit on re-serialize.
+        let legacy: ManifestEntry =
+            serde_json::from_str(r#"{"segment_id":"seg-1","doc_count":42}"#).unwrap();
+        assert_eq!(legacy.size_bytes, None);
+        let reserialized = serde_json::to_string(&legacy).unwrap();
+        assert!(!reserialized.contains("size_bytes"), "{reserialized}");
+
+        // Zero is normalized to None so empty/unreadable dirs do not mask real sizes.
+        let zero = ManifestEntry::new(SegmentId("seg-0".into()), 1).with_size_bytes(Some(0));
+        assert_eq!(zero.size_bytes, None);
+
+        // Positive sizes persist under exact JSON key `"size_bytes"` and round-trip cleanly.
+        let sized = ManifestEntry::new(SegmentId("seg-2".into()), 10).with_size_bytes(Some(98_765));
+        let json = serde_json::to_string(&sized).unwrap();
+        assert!(json.contains(r#""size_bytes":98765"#), "{json}");
+        let decoded: ManifestEntry = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.size_bytes, Some(98_765));
     }
 }

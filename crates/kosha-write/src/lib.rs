@@ -3733,13 +3733,11 @@ impl Indexer {
             uuid::Uuid::new_v4().simple()
         ));
         let time_field = snapshot.manifest.effective_time_field().to_string();
+        let seg_dir = self.data_dir.join(&namespace.0).join(&seg_id.0);
         let mut writer = self.apply_segment_format(
-            SegmentWriter::new(
-                seg_id.clone(),
-                self.data_dir.join(&namespace.0).join(&seg_id.0),
-            )
-            .with_analysis(&snapshot.manifest.analysis_config())
-            .with_time_field(&time_field),
+            SegmentWriter::new(seg_id.clone(), seg_dir.clone())
+                .with_analysis(&snapshot.manifest.analysis_config())
+                .with_time_field(&time_field),
         );
         for doc in &replacements {
             writer.add_document(doc.id.clone(), doc.fields.clone());
@@ -3750,6 +3748,7 @@ impl Indexer {
             .map(|b| b.bm25_params.clone())
             .unwrap_or_else(|| self.bm25_params.clone());
         let footer = writer.finalize(params)?;
+        let size_bytes = segment_dir_bytes(&seg_dir);
         let origin = self.wal.origin_for(&namespace).to_owned();
         let mut state = handle.state.lock().unwrap();
         let ids: HashSet<_> = replacements.iter().map(|doc| &doc.id).collect();
@@ -3777,7 +3776,7 @@ impl Indexer {
                 replacements.len()
             ],
         });
-        let entry = ManifestEntry::from_footer(&footer, &time_field);
+        let entry = ManifestEntry::from_footer(&footer, &time_field).with_size_bytes(size_bytes);
         state.manifest.segments.push(entry);
         state.manifest.remember_segment_footer(footer);
         state.manifest.version += 1;
@@ -3989,13 +3988,11 @@ impl Indexer {
             uuid::Uuid::new_v4().simple()
         ));
         let time_field = snapshot.manifest.effective_time_field().to_string();
+        let seg_dir = self.data_dir.join(&namespace.0).join(&seg_id.0);
         let mut writer = self.apply_segment_format(
-            SegmentWriter::new(
-                seg_id.clone(),
-                self.data_dir.join(&namespace.0).join(&seg_id.0),
-            )
-            .with_analysis(&snapshot.manifest.analysis_config())
-            .with_time_field(&time_field),
+            SegmentWriter::new(seg_id.clone(), seg_dir.clone())
+                .with_analysis(&snapshot.manifest.analysis_config())
+                .with_time_field(&time_field),
         );
         for doc in &replacements {
             writer.add_document(doc.id.clone(), doc.fields.clone());
@@ -4006,6 +4003,7 @@ impl Indexer {
             .map(|b| b.bm25_params.clone())
             .unwrap_or_else(|| self.bm25_params.clone());
         let footer = writer.finalize(params)?;
+        let size_bytes = segment_dir_bytes(&seg_dir);
         // Crash-point seam (#257): the replacement segment is on disk; the
         // old copies are not tombstoned yet.
         fail::fail_point!("upsert.segment_written");
@@ -4037,7 +4035,7 @@ impl Indexer {
                 replacements.len()
             ],
         });
-        let entry = ManifestEntry::from_footer(&footer, &time_field);
+        let entry = ManifestEntry::from_footer(&footer, &time_field).with_size_bytes(size_bytes);
         state.manifest.segments.push(entry);
         state.manifest.remember_segment_footer(footer);
         state.manifest.version += 1;
@@ -4619,12 +4617,17 @@ impl Indexer {
         // Results come back in chunk order, so they zip with `chunk_seqs`.
         let mut failed_docs: Vec<(Arc<Vec<Document>>, Vec<u64>)> = Vec::new();
         let mut first_err: Option<KoshaError> = None;
-        let mut succeeded: Vec<(SegmentId, Arc<Vec<Document>>, kosha_core::Footer)> = Vec::new();
+        let mut succeeded: Vec<FlushedChunk> = Vec::new();
         let mut succeeded_seqs: Vec<Vec<u64>> = Vec::new();
         for ((seg_id, docs, result), seqs) in results.into_iter().zip(chunk_seqs) {
             match result {
-                Ok(footer) => {
-                    succeeded.push((seg_id, docs, footer));
+                Ok((footer, size_bytes)) => {
+                    succeeded.push(FlushedChunk {
+                        seg_id,
+                        docs,
+                        footer,
+                        size_bytes,
+                    });
                     succeeded_seqs.push(seqs);
                 }
                 Err(e) => {
@@ -4639,8 +4642,8 @@ impl Indexer {
         // A failed round publishes no partial snapshot. Keep every input
         // in the WAL and restore it ahead of newer buffered writes.
         if let Some(error) = first_err {
-            for ((_, docs, _), seqs) in succeeded.into_iter().zip(succeeded_seqs) {
-                failed_docs.push((docs, seqs));
+            for (chunk, seqs) in succeeded.into_iter().zip(succeeded_seqs) {
+                failed_docs.push((chunk.docs, seqs));
             }
             let mut state = handle.state.lock().unwrap();
             // Released first so the chunks below unwrap without a copy.
@@ -4701,7 +4704,16 @@ impl Indexer {
             } else {
                 0
             };
-            for ((seg_id, docs, footer), seqs) in succeeded.into_iter().zip(succeeded_seqs) {
+            for (
+                FlushedChunk {
+                    seg_id,
+                    docs,
+                    footer,
+                    size_bytes,
+                },
+                seqs,
+            ) in succeeded.into_iter().zip(succeeded_seqs)
+            {
                 let flush = UnpublishedFlush {
                     segment: seg_id.clone(),
                     origin: origin.clone(),
@@ -4721,7 +4733,8 @@ impl Indexer {
                 }
                 state.known = true;
                 state.manifest.version += 1;
-                let entry = ManifestEntry::from_footer(&footer, &time_field);
+                let entry =
+                    ManifestEntry::from_footer(&footer, &time_field).with_size_bytes(size_bytes);
                 state.manifest.segments.push(entry);
                 state.manifest.remember_segment_footer(footer);
             }
@@ -4759,7 +4772,7 @@ impl Indexer {
         let _permit = handle.writer_slots.acquire();
         let _build = builds.map(WriterSlots::acquire);
         let seg_dir = ns_dir.join(seg_id.0.as_str());
-        let writer = SegmentWriter::new(seg_id.clone(), seg_dir)
+        let writer = SegmentWriter::new(seg_id.clone(), seg_dir.clone())
             .with_analysis(analysis)
             .with_time_field(time_field);
         let mut writer = match segment_format {
@@ -4769,7 +4782,9 @@ impl Indexer {
         for doc in docs.iter() {
             writer.add_document(doc.id.clone(), doc.fields.clone());
         }
-        let result = writer.finalize(bm25_params);
+        let result = writer
+            .finalize(bm25_params)
+            .map(|footer| (footer, segment_dir_bytes(&seg_dir)));
         (seg_id, docs, result)
     }
 
@@ -4989,7 +5004,7 @@ impl Indexer {
         } else {
             (docs, seqs)
         };
-        let writer = SegmentWriter::new(seg_id.clone(), seg_dir)
+        let writer = SegmentWriter::new(seg_id.clone(), seg_dir.clone())
             .with_analysis(&state.manifest.analysis_config())
             .with_time_field(&time_field);
         let mut writer = match segment_format {
@@ -5011,6 +5026,7 @@ impl Indexer {
                 return Err(e);
             }
         };
+        let size_bytes = segment_dir_bytes(&seg_dir);
 
         fail::fail_point!("flush.segment_written");
 
@@ -5043,7 +5059,7 @@ impl Indexer {
 
         state.known = true;
         state.manifest.version += 1;
-        let entry = ManifestEntry::from_footer(&footer, &time_field);
+        let entry = ManifestEntry::from_footer(&footer, &time_field).with_size_bytes(size_bytes);
         state.manifest.segments.push(entry);
         state.manifest.remember_segment_footer(footer);
         Ok(())
@@ -5732,6 +5748,9 @@ impl Indexer {
             None
         };
         let output_segment_id = footer.as_ref().map(|_| seg_id.clone());
+        let output_size_bytes = footer
+            .as_ref()
+            .and_then(|_| segment_dir_bytes(&ns_dir.join(&seg_id.0)));
         // Crash-point seam (#257): the merged segment is on disk, the
         // manifest still lists its inputs.
         fail::fail_point!("compaction.output_written");
@@ -5791,7 +5810,8 @@ impl Indexer {
             state.manifest.version += 1;
             let merged_segment_id = seg_id.clone();
             if let Some(footer) = footer {
-                let entry = ManifestEntry::from_footer(&footer, &time_field);
+                let entry = ManifestEntry::from_footer(&footer, &time_field)
+                    .with_size_bytes(output_size_bytes);
                 state.manifest.segments.push(entry);
                 state.manifest.remember_segment_footer(footer);
             }
@@ -8201,11 +8221,19 @@ fn merge_fields_with_removals(
     merge_fields(base, patch)
 }
 
-/// One flush chunk's segment id, documents and `finalize` outcome.
+/// One finalized flush chunk ready to be committed to the manifest.
+struct FlushedChunk {
+    seg_id: SegmentId,
+    docs: Arc<Vec<Document>>,
+    footer: kosha_core::Footer,
+    size_bytes: Option<u64>,
+}
+
+/// One flush chunk's segment id, documents and `finalize` outcome (footer + measured byte size).
 type FlushChunkOutcome = (
     SegmentId,
     Arc<Vec<Document>>,
-    Result<kosha_core::Footer, KoshaError>,
+    Result<(kosha_core::Footer, Option<u64>), KoshaError>,
 );
 
 /// A flush chunk's documents back as an owned list: moved out when this is
@@ -8322,19 +8350,37 @@ fn segment_flush_counter(segment_id: &SegmentId) -> Option<u64> {
     }
 }
 
-/// Sum of file sizes directly inside a segment dir, for the
-/// `max_merged_segment_bytes` merge cap. `None` when the dir is unreadable
-/// — the planner then conservatively leaves that segment unmerged.
+/// Sum of segment file sizes under a segment dir (recursively), skipping
+/// dotfiles, `.tmp.` staging files, `_COMMIT` markers, and deletion-vector
+/// files so the byte count matches the immutable segment files uploaded by
+/// `S3Storage::list_segment_files`. Returns `None` when the dir is unreadable.
 fn segment_dir_bytes(dir: &std::path::Path) -> Option<u64> {
-    let entries = std::fs::read_dir(dir).ok()?;
-    let mut total = 0u64;
-    for entry in entries.flatten() {
-        if let Ok(md) = entry.metadata() {
-            if md.is_file() {
-                total = total.saturating_add(md.len());
+    fn walk(dir: &std::path::Path, total: &mut u64) -> Option<()> {
+        let entries = std::fs::read_dir(dir).ok()?;
+        for entry in entries.flatten() {
+            let Ok(md) = entry.metadata() else {
+                continue;
+            };
+            let name = entry.file_name();
+            let name_str = name.to_str();
+            if name_str.is_some_and(|n| {
+                n == "_COMMIT"
+                    || n.starts_with('.')
+                    || n.contains(".tmp.")
+                    || kosha_core::gc::deletion_generation_of(n).is_some()
+            }) {
+                continue;
+            }
+            if md.is_dir() {
+                walk(&entry.path(), total);
+            } else if md.is_file() {
+                *total = total.saturating_add(md.len());
             }
         }
+        Some(())
     }
+    let mut total = 0u64;
+    walk(dir, &mut total)?;
     Some(total)
 }
 
@@ -12620,6 +12666,7 @@ mod tests {
         remote.segments.push(ManifestEntry {
             segment_id: segment.clone(),
             doc_count,
+            size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
         });
@@ -15580,12 +15627,14 @@ mod tests {
         mixed_manifest.segments.push(kosha_core::ManifestEntry {
             segment_id: s_euclid,
             doc_count: 1,
+            size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
         });
         mixed_manifest.segments.push(kosha_core::ManifestEntry {
             segment_id: s_cos,
             doc_count: 1,
+            size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
         });
@@ -15597,6 +15646,82 @@ mod tests {
             err.to_string().contains("mixed distance metrics"),
             "expected mixed distance metrics refusal, got: {err}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manifest_entry_records_size_bytes_on_flush_replace_and_compaction() {
+        let dir = std::env::temp_dir().join(format!(
+            "kosha-size-bytes-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let idx = Indexer::new(dir.clone());
+        let ns = NamespaceId("acme/sized".into());
+
+        // 1. Normal flush records exact segment directory byte size.
+        idx.index_documents(
+            ns.clone(),
+            vec![
+                Document {
+                    id: DocumentId("d1".into()),
+                    fields: vec![Field::text(
+                        "body",
+                        "quick brown fox jumps over the lazy dog",
+                    )],
+                },
+                Document {
+                    id: DocumentId("d2".into()),
+                    fields: vec![Field::text("body", "another document with search terms")],
+                },
+            ],
+        )
+        .unwrap();
+        idx.flush_namespace(&ns).unwrap();
+        let m1 = idx.manifest_cloned(&ns).unwrap();
+        assert_eq!(m1.segments.len(), 1);
+        let seg1_disk = segment_dir_bytes(&dir.join(&ns.0).join(&m1.segments[0].segment_id.0))
+            .expect("seg1 on disk");
+        assert!(seg1_disk > 0);
+        assert_eq!(m1.segments[0].size_bytes, Some(seg1_disk));
+
+        // 2. Replacement upsert (creates a new replacement segment directly) records size_bytes.
+        idx.replace_documents(
+            ns.clone(),
+            vec![Document {
+                id: DocumentId("d1".into()),
+                fields: vec![Field::text(
+                    "body",
+                    "updated quick brown fox with additional terms for replacement",
+                )],
+            }],
+        )
+        .unwrap();
+        let m2 = idx.manifest_cloned(&ns).unwrap();
+        assert_eq!(m2.segments.len(), 2);
+        for entry in &m2.segments {
+            let on_disk = segment_dir_bytes(&dir.join(&ns.0).join(&entry.segment_id.0))
+                .expect("segment on disk");
+            assert_eq!(entry.size_bytes, Some(on_disk));
+        }
+
+        // 3. Compaction records merged segment's byte size and persists it in manifest JSON.
+        let compact = idx
+            .compact_namespace_with_options(&ns, CompactOptions::full())
+            .unwrap();
+        assert!(compact.merged);
+        let m3 = idx.manifest_cloned(&ns).unwrap();
+        assert_eq!(m3.segments.len(), 1);
+        let merged_disk = segment_dir_bytes(&dir.join(&ns.0).join(&m3.segments[0].segment_id.0))
+            .expect("merged segment on disk");
+        assert!(merged_disk > 0);
+        assert_eq!(m3.segments[0].size_bytes, Some(merged_disk));
+        let json = serde_json::to_string(&m3).unwrap();
+        assert!(
+            json.contains(&format!(r#""size_bytes":{merged_disk}"#)),
+            "manifest JSON should persist size_bytes: {json}"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

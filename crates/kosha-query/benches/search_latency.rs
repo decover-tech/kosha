@@ -76,6 +76,7 @@ fn build_corpus(dir: &PathBuf) -> (NamespaceId, Manifest) {
         segments: vec![ManifestEntry {
             segment_id: SegmentId("s1".into()),
             doc_count: HIT_COUNT as u32,
+            size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
         }],
@@ -159,6 +160,7 @@ fn build_term_bloom_corpus(dir: &PathBuf) -> (NamespaceId, Manifest) {
         entries.push(ManifestEntry {
             segment_id: SegmentId(seg_id),
             doc_count: TERM_BLOOM_DOCS_PER_SEG as u32,
+            size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
         });
@@ -217,6 +219,7 @@ fn build_broad_query_corpus(dir: &PathBuf) -> (NamespaceId, Manifest) {
         entries.push(ManifestEntry {
             segment_id: SegmentId(seg_id),
             doc_count: BROAD_QUERY_DOCS_PER_SEG as u32,
+            size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
         });
@@ -489,6 +492,7 @@ fn build_many_segment_corpus(dir: &PathBuf) -> (NamespaceId, Manifest) {
         entries.push(ManifestEntry {
             segment_id: SegmentId(seg_id),
             doc_count: MANY_DOCS_PER_SEG as u32,
+            size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
         });

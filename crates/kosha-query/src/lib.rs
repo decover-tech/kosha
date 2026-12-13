@@ -21040,6 +21040,7 @@ mod tests {
             manifest.segments.push(ManifestEntry {
                 segment_id: id,
                 doc_count: footer.doc_count,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             });
@@ -21078,6 +21079,7 @@ mod tests {
             manifest.segments.push(ManifestEntry {
                 segment_id: id,
                 doc_count: footer.doc_count,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             });
@@ -21376,6 +21378,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 600,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -21485,6 +21488,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 600,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -21608,6 +21612,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: n as u32,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -21706,6 +21711,7 @@ mod tests {
                 .map(|(i, _)| ManifestEntry {
                     segment_id: SegmentId(format!("s{}", i + 1)),
                     doc_count: 8,
+                    size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
                 })
@@ -21956,6 +21962,7 @@ mod tests {
             entries.push(ManifestEntry {
                 segment_id: SegmentId(seg),
                 doc_count: per_seg as u32,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             });
@@ -22168,6 +22175,7 @@ mod tests {
             manifest.segments.push(ManifestEntry {
                 segment_id,
                 doc_count: footer.doc_count,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             });
@@ -22216,6 +22224,7 @@ mod tests {
             manifest.segments.push(ManifestEntry {
                 segment_id,
                 doc_count: 24,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             });
@@ -22569,6 +22578,7 @@ mod tests {
             segments.push(ManifestEntry {
                 segment_id: SegmentId(seg),
                 doc_count: 40,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             });
@@ -22739,6 +22749,7 @@ mod tests {
             segments.push(ManifestEntry {
                 segment_id: SegmentId(seg),
                 doc_count: 1,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             });
@@ -23532,6 +23543,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 1,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -23590,12 +23602,14 @@ mod tests {
                 ManifestEntry {
                     segment_id: SegmentId("s1".into()),
                     doc_count: 1,
+                    size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
                 },
                 ManifestEntry {
                     segment_id: SegmentId("s2".into()),
                     doc_count: 1,
+                    size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
                 },
@@ -23673,6 +23687,7 @@ mod tests {
             segments.push(ManifestEntry {
                 segment_id: SegmentId(seg),
                 doc_count: 1,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             });
@@ -23772,12 +23787,14 @@ mod tests {
                 ManifestEntry {
                     segment_id: SegmentId("s1".into()),
                     doc_count: 1,
+                    size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
                 },
                 ManifestEntry {
                     segment_id: SegmentId("s2".into()),
                     doc_count: 1,
+                    size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
                 },
@@ -23865,6 +23882,7 @@ mod tests {
             entries.push(ManifestEntry {
                 segment_id: SegmentId(seg.into()),
                 doc_count: count,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             });
@@ -24366,6 +24384,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 3,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -24430,6 +24449,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 1,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -24652,12 +24672,14 @@ mod tests {
                 ManifestEntry {
                     segment_id: SegmentId("s1".into()),
                     doc_count: 1,
+                    size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
                 },
                 ManifestEntry {
                     segment_id: SegmentId("s2".into()),
                     doc_count: 1,
+                    size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
                 },
@@ -24788,6 +24810,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 1,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -24888,6 +24911,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("blk".into()),
                 doc_count: 200,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: true,
             }],
@@ -25002,6 +25026,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 2,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -25083,6 +25108,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 2,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -25151,6 +25177,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 2,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -25250,6 +25277,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 40,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -25388,6 +25416,7 @@ mod tests {
         entries.push(ManifestEntry {
             segment_id: SegmentId("target".into()),
             doc_count: 2,
+            size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
         });
@@ -25430,6 +25459,7 @@ mod tests {
             entries.push(ManifestEntry {
                 segment_id: SegmentId(seg),
                 doc_count: 1,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             });
@@ -25547,6 +25577,7 @@ mod tests {
             entries.push(ManifestEntry {
                 segment_id: SegmentId(seg),
                 doc_count: 300,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             });
@@ -26146,6 +26177,7 @@ mod tests {
             entries.push(ManifestEntry {
                 segment_id: SegmentId(seg),
                 doc_count: 300,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             });
@@ -26271,6 +26303,7 @@ mod tests {
             entries.push(ManifestEntry {
                 segment_id: SegmentId(seg),
                 doc_count: 300,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             });
@@ -26381,6 +26414,7 @@ mod tests {
         entries.push(ManifestEntry {
             segment_id: SegmentId("target".into()),
             doc_count: 2,
+            size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
         });
@@ -26399,6 +26433,7 @@ mod tests {
             entries.push(ManifestEntry {
                 segment_id: SegmentId(seg),
                 doc_count: 1,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             });
@@ -26501,6 +26536,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 2,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -26586,6 +26622,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 2,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -26679,6 +26716,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 40,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -26811,6 +26849,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 1,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -26884,6 +26923,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 2,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -26976,6 +27016,7 @@ mod tests {
                 .map(|id| ManifestEntry {
                     segment_id: SegmentId(id.into()),
                     doc_count: 1,
+                    size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
                 })
@@ -27133,6 +27174,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 200,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -27224,6 +27266,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 2,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -27283,6 +27326,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 2,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -27350,6 +27394,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: n as u32,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -27451,12 +27496,14 @@ mod tests {
                 ManifestEntry {
                     segment_id: SegmentId("s-match".into()),
                     doc_count: 1,
+                    size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
                 },
                 ManifestEntry {
                     segment_id: SegmentId("s-miss".into()),
                     doc_count: 1,
+                    size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
                 },
@@ -27511,6 +27558,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 3,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -27579,6 +27627,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: n as u32,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -27640,6 +27689,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: n as u32,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -27693,6 +27743,7 @@ mod tests {
             manifest.segments.push(ManifestEntry {
                 segment_id: id,
                 doc_count: count,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             });
@@ -27942,6 +27993,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: n as u32,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -28082,6 +28134,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 10,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -28261,6 +28314,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 50,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -28429,6 +28483,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 150,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -28543,6 +28598,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 150,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -28605,6 +28661,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: n as u32,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -28753,6 +28810,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: n as u32,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -28825,6 +28883,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 300,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -29018,6 +29077,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: n as u32,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -29076,6 +29136,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 3,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -29200,6 +29261,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 3,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -29298,6 +29360,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 5,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -29451,6 +29514,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: n as u32,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -29530,6 +29594,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: n as u32,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -29592,6 +29657,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 2,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -29668,18 +29734,21 @@ mod tests {
                 ManifestEntry {
                     segment_id: SegmentId("s1".into()),
                     doc_count: 1,
+                    size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
                 },
                 ManifestEntry {
                     segment_id: SegmentId("s2".into()),
                     doc_count: 1,
+                    size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
                 },
                 ManifestEntry {
                     segment_id: SegmentId("s3".into()),
                     doc_count: 1,
+                    size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
                 },
@@ -29785,6 +29854,7 @@ mod tests {
             manifest_segments.push(ManifestEntry {
                 segment_id: SegmentId(seg_name),
                 doc_count: 1,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             });
@@ -29884,6 +29954,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 1,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -29972,6 +30043,7 @@ mod columnar_filter_tests {
             entries.push(ManifestEntry {
                 segment_id: id,
                 doc_count: 300,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             });
@@ -30167,6 +30239,7 @@ mod columnar_eval_differential_tests {
             entries.push(ManifestEntry {
                 segment_id: id,
                 doc_count: DOCS,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             });
@@ -30500,6 +30573,7 @@ mod columnar_eval_differential_tests {
             entries.push(ManifestEntry {
                 segment_id: id,
                 doc_count: 10,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             });
@@ -30799,6 +30873,7 @@ mod corpus_stats_tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 1,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -30830,6 +30905,7 @@ mod corpus_stats_tests {
                     kosha_core::TAIL_SEGMENT_PREFIX
                 )),
                 doc_count: 1,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             });
@@ -30946,6 +31022,7 @@ mod corpus_stats_tests {
             manifest.segments.push(ManifestEntry {
                 segment_id: id,
                 doc_count: docs.len() as u32,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             });
@@ -32616,6 +32693,7 @@ mod rrf_tests {
             manifest.segments.push(ManifestEntry {
                 segment_id: id,
                 doc_count: docs.len() as u32,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             });
@@ -33252,6 +33330,7 @@ mod rrf_tests {
             manifest.segments.push(ManifestEntry {
                 segment_id: id,
                 doc_count: docs.len() as u32,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             });
@@ -33545,6 +33624,7 @@ mod analyzer_tests {
         manifest.segments.push(ManifestEntry {
             segment_id: id,
             doc_count: footer.doc_count,
+            size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
         });
@@ -33597,6 +33677,7 @@ mod analyzer_tests {
         manifest.segments.push(ManifestEntry {
             segment_id: SegmentId("legacy-seg".into()),
             doc_count: 3,
+            size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
         });
@@ -33989,6 +34070,7 @@ mod field_tests {
         manifest.segments.push(ManifestEntry {
             segment_id: id,
             doc_count: footer.doc_count,
+            size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
         });
@@ -34314,6 +34396,7 @@ mod field_tests {
         manifest.segments.push(ManifestEntry {
             segment_id: SegmentId("legacy-seg".into()),
             doc_count: 3,
+            size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
         });
@@ -34599,6 +34682,7 @@ mod field_tests {
         manifest.segments.push(ManifestEntry {
             segment_id: SegmentId("s1".into()),
             doc_count: 1,
+            size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
         });
@@ -34994,6 +35078,7 @@ mod limit_per_tests {
             manifest.segments.push(ManifestEntry {
                 segment_id: id,
                 doc_count: count,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             });
@@ -35510,6 +35595,7 @@ mod rank_by_tests {
             manifest.segments.push(ManifestEntry {
                 segment_id: id,
                 doc_count: count,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             });
@@ -36152,6 +36238,7 @@ mod rank_by_tests {
                 segments: vec![ManifestEntry {
                     segment_id: SegmentId("s0".into()),
                     doc_count: items.len() as u32,
+                    size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
                 }],
@@ -36329,6 +36416,7 @@ mod rank_by_tests {
             entries.push(ManifestEntry {
                 segment_id: SegmentId(seg_name.into()),
                 doc_count: 20,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             });
@@ -36532,6 +36620,7 @@ mod fuzzy_tests {
         manifest.segments.push(ManifestEntry {
             segment_id: id,
             doc_count: footer.doc_count,
+            size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
         });
@@ -37106,6 +37195,7 @@ mod nested_attribute_tests {
             manifest.segments.push(ManifestEntry {
                 segment_id: id,
                 doc_count: footer.doc_count,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             });
@@ -37525,6 +37615,7 @@ mod prefix_filter_tests {
             segments.push(ManifestEntry {
                 segment_id: SegmentId(seg.into()),
                 doc_count: count,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             });
@@ -37855,6 +37946,7 @@ mod prefix_filter_tests {
             entries.push(ManifestEntry {
                 segment_id: sid,
                 doc_count: footer.doc_count,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             });
@@ -38116,6 +38208,7 @@ mod metric_aggregation_tests {
             manifest.segments.push(ManifestEntry {
                 segment_id: id,
                 doc_count: footer.doc_count,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             });
@@ -39926,6 +40019,7 @@ mod vector_column_tests {
                 .map(|(id, docs)| ManifestEntry {
                     segment_id: SegmentId((*id).into()),
                     doc_count: *docs,
+                    size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
                 })
@@ -40754,6 +40848,7 @@ mod filtered_knn_tests {
             entries.push(ManifestEntry {
                 segment_id: SegmentId(id),
                 doc_count: per_segment as u32,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             });
@@ -41580,6 +41675,7 @@ mod sort_keys_tests {
             segments.push(ManifestEntry {
                 segment_id: SegmentId(id),
                 doc_count: n as u32,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             });
@@ -41928,6 +42024,7 @@ mod knn_rabitq_depth_tests {
             entries.push(ManifestEntry {
                 segment_id: SegmentId(id),
                 doc_count: segment.len() as u32,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             });
@@ -42497,6 +42594,7 @@ mod aggregation_identity_tests {
             segments.push(ManifestEntry {
                 segment_id: SegmentId(id),
                 doc_count: n,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             });
@@ -42876,6 +42974,7 @@ mod aggregation_identity_tests {
             manifest.segments.push(ManifestEntry {
                 segment_id: seg_id,
                 doc_count: footer.doc_count,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             });
@@ -42991,6 +43090,7 @@ mod aggregation_identity_tests {
             manifest.segments.push(ManifestEntry {
                 segment_id: seg_id.clone(),
                 doc_count: footer.doc_count,
+                size_bytes: None,
                 time_bounds: footer.time_bounds.as_ref().map(|tb| [tb.min_ms, tb.max_ms]),
                 inverted_prefix_index: footer.inverted_prefix_index,
             });
@@ -43304,6 +43404,7 @@ mod unseen_bm25_pruning_tests {
                     entries.push(ManifestEntry {
                         segment_id: seg_id,
                         doc_count: footer.doc_count,
+                        size_bytes: None,
                         time_bounds: None,
                         inverted_prefix_index: footer.inverted_prefix_index,
                     });
@@ -43544,12 +43645,14 @@ mod unseen_bm25_pruning_tests {
                 ManifestEntry {
                     segment_id: s0,
                     doc_count: f0.doc_count,
+                    size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
                 },
                 ManifestEntry {
                     segment_id: s1,
                     doc_count: f1.doc_count,
+                    size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
                 },
@@ -43670,6 +43773,7 @@ mod unseen_bm25_pruning_tests {
             segments: vec![ManifestEntry {
                 segment_id: s0,
                 doc_count: f0.doc_count,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -43757,6 +43861,7 @@ mod unseen_bm25_pruning_tests {
             segments: vec![ManifestEntry {
                 segment_id: s0,
                 doc_count: f0.doc_count,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -43863,6 +43968,7 @@ mod unseen_bm25_pruning_tests {
             segments: vec![ManifestEntry {
                 segment_id: s0,
                 doc_count: f0.doc_count,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -43958,6 +44064,7 @@ mod unseen_bm25_pruning_tests {
             segments: vec![ManifestEntry {
                 segment_id: s0,
                 doc_count: f0.doc_count,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -44059,12 +44166,14 @@ mod unseen_bm25_pruning_tests {
                 ManifestEntry {
                     segment_id: s0,
                     doc_count: f0.doc_count,
+                    size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
                 },
                 ManifestEntry {
                     segment_id: s1,
                     doc_count: f1.doc_count,
+                    size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
                 },
@@ -44208,6 +44317,7 @@ mod unseen_bm25_pruning_tests {
             segments: vec![ManifestEntry {
                 segment_id: s0,
                 doc_count: footer.doc_count,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],

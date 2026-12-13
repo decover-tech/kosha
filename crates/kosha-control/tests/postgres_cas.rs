@@ -114,6 +114,7 @@ fn candidate(segment: &str, version: u64) -> Manifest {
         segments: vec![ManifestEntry {
             segment_id: SegmentId(segment.into()),
             doc_count: 1,
+            size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
         }],
@@ -200,6 +201,7 @@ fn postgres_cas_race_and_ambiguous_commit_retry() {
     next.segments.push(ManifestEntry {
         segment_id: SegmentId("next".into()),
         doc_count: 1,
+        size_bytes: None,
         time_bounds: None,
         inverted_prefix_index: false,
     });

@@ -1079,6 +1079,7 @@ mod tests {
         manifest.segments.push(ManifestEntry {
             segment_id: kosha_core::SegmentId(segment.into()),
             doc_count: 1,
+            size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
         });
@@ -1510,6 +1511,7 @@ mod tests {
                 segments: vec![ManifestEntry {
                     segment_id: kosha_core::SegmentId("tenant_idx-000000".into()),
                     doc_count: 7,
+                    size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
                 }],
@@ -1571,6 +1573,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: kosha_core::SegmentId("seg-001".into()),
                 doc_count: 10,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
