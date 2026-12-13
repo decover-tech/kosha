@@ -9829,6 +9829,8 @@ impl Searcher {
         let cost_budget = effective_knn_budget(requested, cost_postings);
         let mut exact_segments = HashSet::new();
         let (mut exact_count, mut ann_count) = (0usize, 0usize);
+        let mut per_seg_exact_ids: Vec<&kosha_core::SegmentId> = Vec::new();
+        let mut per_seg_exact_passing: u64 = 0;
         for info in per_segment.iter().filter(|info| info.probeable) {
             if knn.exact {
                 exact_segments.insert(info.segment_id.clone());
@@ -9839,6 +9841,11 @@ impl Searcher {
                 ann_count += 1;
                 continue;
             };
+            let vec_docs: usize = info
+                .reader
+                .as_ref()
+                .and_then(|r| r.vector_field_count(&knn.field))
+                .map_or(doc_count as usize, |c| (c as usize).min(doc_count as usize));
             let exact = exact_enabled
                 && (passing == 0
                     || namespace_exact
@@ -9859,19 +9866,39 @@ impl Searcher {
                             knn_cost_posting_overhead_bytes(),
                         ),
                         _ => {
+                            // Measure exact-scan fraction against indexed vectors in the
+                            // column rather than total `doc_count` so sparse vector columns
+                            // (e.g. 0.02% real vectors + `__hasVector=true`) stay on ANN
+                            // instead of issuing tens of thousands of scattered
+                            // `doc_vectors.bin` reads.
                             passing <= threshold
                                 && within_byte_cap(passing as u64)
-                                && passing as f64 <= self.knn_exact_fraction * doc_count as f64
+                                && passing as f64 <= self.knn_exact_fraction * vec_docs as f64
                         }
                     });
             if exact {
                 exact_segments.insert(info.segment_id.clone());
+                if passing > 0 && !namespace_exact && !cost_model {
+                    per_seg_exact_ids.push(info.segment_id);
+                    per_seg_exact_passing = per_seg_exact_passing.saturating_add(passing as u64);
+                }
             }
             // A segment nothing passes in returns nothing either way.
             if passing > 0 {
                 if exact {
                     exact_count += 1;
                 } else {
+                    ann_count += 1;
+                }
+            }
+        }
+        // Enforce `KOSHA_KNN_EXACT_MAX_BYTES` across all per-segment exact
+        // candidates combined so sharded / many-segment namespaces cannot
+        // bypass the global exact-scan byte cap (#986).
+        if !per_seg_exact_ids.is_empty() && !within_byte_cap(per_seg_exact_passing) {
+            for seg_id in per_seg_exact_ids {
+                if exact_segments.remove(seg_id) {
+                    exact_count = exact_count.saturating_sub(1);
                     ann_count += 1;
                 }
             }
@@ -41197,6 +41224,99 @@ mod filtered_knn_tests {
             .search(&corpus.ns, &corpus.manifest, &q_forced, None)
             .unwrap();
         assert_eq!(r_forced.knn_mode.as_deref(), Some("exact"));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn filtered_knn_exact_max_bytes_caps_multi_segment_exact_scans() {
+        let dir = temp_dir("exact-max-bytes-multi-seg");
+        // 4 segments × 2,000 docs (32-d f32 = 128 B/vec). Filter `s5` passes
+        // 100 docs per segment (12,800 B each, 51,200 B total across 4 segs).
+        // With threshold=150 (disables namespace_exact since 400 > 150),
+        // fraction=0.10 (allows 100/2000 = 5% per segment), and cap=30 KiB
+        // (> 12.8 KiB per segment, < 51.2 KiB total), the global cap must keep
+        // all 4 segments on ANN rather than letting per-segment checks bypass it.
+        let corpus = corpus(&dir, 4, 2_000, VectorStoreMode::Sidecar);
+        let mut rng = Lcg(0xfeed);
+        let query = rng.vector();
+        let searcher = Searcher::new(dir.clone())
+            .with_knn_exact_policy(150, 0.10)
+            .with_knn_exact_max_bytes(30 * 1024);
+
+        let r = searcher
+            .search(
+                &corpus.ns,
+                &corpus.manifest,
+                &knn_query(query, 10, Some(term("s5"))),
+                None,
+            )
+            .unwrap();
+        assert_eq!(r.knn_mode.as_deref(), Some("ann"));
+        assert_eq!(r.results.len(), 10);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn filtered_knn_sparse_vector_column_uses_vector_count_for_exact_fraction() {
+        let dir = temp_dir("exact-sparse-vec-count");
+        let ns = NamespaceId("sparse-exact-ns".into());
+        let mut rng = Lcg(0x5a5a);
+        // Build 2 segments of 1,000 docs each where only 5 docs (0.5% < 1%
+        // DEFAULT_KNN_EXACT_FRACTION of `doc_count`) actually carry a vector
+        // and carry `has_vec=true`. Total passing = 10; set threshold=6 so
+        // `namespace_exact` is off (10 > 6) while per-segment `passing=5 <= 6`.
+        // Comparing against `doc_count` (1,000) would wrongly choose `exact`
+        // (5 <= 0.01 * 1,000 = 10); comparing against `vector_field_count` (5)
+        // keeps both segments on `ann` (5 > 0.01 * 5 = 0.05).
+        let mut query = Vec::new();
+        let mut entries = Vec::new();
+        for seg_idx in 0..2usize {
+            let seg_id = format!("seg-{seg_idx}");
+            let mut w =
+                SegmentWriter::new(SegmentId(seg_id.clone()), dir.join(&ns.0).join(&seg_id))
+                    .with_vector_store_mode(VectorStoreMode::Sidecar);
+            for i in 0..1_000usize {
+                let mut fields = vec![Field::text("body", format!("doc {seg_idx}-{i}"))];
+                if i < 5 {
+                    let v = rng.vector();
+                    if seg_idx == 0 && i == 0 {
+                        query = v.clone();
+                    }
+                    fields.push(Field::keyword("has_vec", "true"));
+                    fields.push(Field::vector("emb", v));
+                } else {
+                    fields.push(Field::keyword("has_vec", "false"));
+                }
+                w.add_document(DocumentId(format!("s{seg_idx}-d{i}")), fields);
+            }
+            w.finalize(Bm25Params::default()).unwrap();
+            entries.push(ManifestEntry {
+                segment_id: SegmentId(seg_id),
+                doc_count: 1_000,
+                size_bytes: None,
+                time_bounds: None,
+                inverted_prefix_index: false,
+            });
+        }
+        let manifest = Manifest {
+            version: 1,
+            segments: entries,
+            ..Default::default()
+        };
+
+        let searcher = Searcher::new(dir.clone())
+            .with_knn_exact_policy(6, DEFAULT_KNN_EXACT_FRACTION)
+            .with_knn_exact_max_bytes(0);
+        let filter = FilterClause::Term {
+            term: HashMap::from([("has_vec".to_string(), "true".to_string())]),
+        };
+        let r = searcher
+            .search(&ns, &manifest, &knn_query(query, 5, Some(filter)), None)
+            .unwrap();
+        assert_eq!(r.knn_mode.as_deref(), Some("ann"));
+        assert_eq!(r.results.len(), 5);
 
         std::fs::remove_dir_all(&dir).ok();
     }

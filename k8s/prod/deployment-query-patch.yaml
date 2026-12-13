@@ -66,7 +66,7 @@ spec:
           env:
             # Parsed-segment cache (RAM) sized for 64 GiB r6i.2xlarge nodes so
             # 776-segment mega-matters (Haven Health) stay resident without
-            # LRU thrashing. Preserves SC (32) + C (4) <= W (40) <= limit (52).
+            # LRU thrashing. Preserves SC (32) + C (4) <= W (40) <= limit (56).
             - name: KOSHA_SEGMENT_CACHE_MAX_BYTES
               value: "34359738368"
             # Disk cache on the pod's EBS volume (100Gi, below).
@@ -110,7 +110,7 @@ spec:
               ephemeral-storage: "10Gi"
             limits:
               cpu: "7"
-              memory: "52Gi"
+              memory: "56Gi"
               ephemeral-storage: "40Gi"
       volumes:
         # Per-pod EBS volume instead of emptyDir: a full cache cannot fill the
