@@ -1,0 +1,84 @@
+//! Test-branch instrumentation (perf/latency-instrumentation only): process-wide
+//! counters the server's `/metrics` collector reads at scrape time. Recording is
+//! one relaxed atomic add; nothing here changes behaviour.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Why a manifest publish gave up rebasing onto a newer remote manifest
+/// (`kosha_compaction_rebase_aborts_total{reason}`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RebaseAbortReason {
+    /// The remote deleted documents in a segment this writer compacted away.
+    RemoteDeleteInCompactedSegment,
+    /// The same segment was compacted away both locally and remotely.
+    CompactedBothSides,
+    /// The remote removed a segment holding unpublished local deletes and
+    /// they could not be re-applied.
+    RetargetFailed,
+    /// The remote manifest is older than this writer's published version.
+    RemoteOlder,
+    /// The publish loop used all `MANIFEST_REBASE_ATTEMPTS` (server).
+    AttemptsExhausted,
+    /// A conflict with no stored manifest left (namespace deleted) (server).
+    RemoteManifestMissing,
+}
+
+impl RebaseAbortReason {
+    pub const ALL: [RebaseAbortReason; 6] = [
+        Self::RemoteDeleteInCompactedSegment,
+        Self::CompactedBothSides,
+        Self::RetargetFailed,
+        Self::RemoteOlder,
+        Self::AttemptsExhausted,
+        Self::RemoteManifestMissing,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RemoteDeleteInCompactedSegment => "remote_delete_in_compacted_segment",
+            Self::CompactedBothSides => "compacted_both_sides",
+            Self::RetargetFailed => "retarget_failed",
+            Self::RemoteOlder => "remote_older",
+            Self::AttemptsExhausted => "attempts_exhausted",
+            Self::RemoteManifestMissing => "remote_manifest_missing",
+        }
+    }
+}
+
+static REBASE_ABORTS: [AtomicU64; RebaseAbortReason::ALL.len()] =
+    [const { AtomicU64::new(0) }; RebaseAbortReason::ALL.len()];
+
+/// Count one rebase abort.
+pub fn record_rebase_abort(reason: RebaseAbortReason) {
+    REBASE_ABORTS[reason as usize].fetch_add(1, Ordering::Relaxed);
+}
+
+/// `(reason, count)` for every reason, in [`RebaseAbortReason::ALL`] order.
+pub fn rebase_aborts() -> [(&'static str, u64); RebaseAbortReason::ALL.len()] {
+    RebaseAbortReason::ALL.map(|r| {
+        (
+            r.as_str(),
+            REBASE_ABORTS[r as usize].load(Ordering::Relaxed),
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rebase_abort_counters_are_indexed_by_reason() {
+        let before = rebase_aborts();
+        record_rebase_abort(RebaseAbortReason::AttemptsExhausted);
+        let after = rebase_aborts();
+        for (i, r) in RebaseAbortReason::ALL.iter().enumerate() {
+            assert_eq!(after[i].0, r.as_str());
+            let delta = after[i].1 - before[i].1;
+            // Other tests may record concurrently; ours is at least one.
+            if *r == RebaseAbortReason::AttemptsExhausted {
+                assert!(delta >= 1);
+            }
+        }
+    }
+}
