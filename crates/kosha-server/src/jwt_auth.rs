@@ -366,10 +366,10 @@ fn verify_asymmetric(alg: &str, jwk: &Value, message: &[u8], sig: &[u8]) -> Resu
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn sign_hs256(secret: &[u8], header: &Value, claims: &Value) -> String {
+    pub(crate) fn sign_hs256(secret: &[u8], header: &Value, claims: &Value) -> String {
         let h = URL_SAFE_NO_PAD.encode(serde_json::to_vec(header).unwrap());
         let p = URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims).unwrap());
         let input = format!("{h}.{p}");

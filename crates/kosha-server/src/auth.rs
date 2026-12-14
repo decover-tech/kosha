@@ -444,6 +444,19 @@ impl KeyStore {
     /// [`Self::lookup`] at an explicit time (unix seconds). A key is
     /// rejected from the second it expires, without waiting for a refresh.
     pub fn lookup_at(&self, key: &str, now: i64) -> Result<Principal, Rejected> {
+        self.lookup_inner(key, now, true)
+    }
+
+    /// [`Self::lookup`] for API keys only: a JWT is never verified, so the
+    /// lookup costs a hash and a map read whatever the caller sends. For
+    /// checks made before a request has a slot (the per-namespace in-flight
+    /// cap in `http.rs`), where an unauthenticated caller must not be able
+    /// to buy signature checks.
+    pub fn lookup_api_key(&self, key: &str) -> Result<Principal, Rejected> {
+        self.lookup_inner(key, unix_now(), false)
+    }
+
+    fn lookup_inner(&self, key: &str, now: i64, verify_jwt: bool) -> Result<Principal, Rejected> {
         if key.is_empty() {
             return Err(Rejected::Unknown);
         }
@@ -467,7 +480,7 @@ impl KeyStore {
                 return Ok(found.principal.clone());
             }
         }
-        if let Some(ref jwt) = self.jwt {
+        if let Some(jwt) = self.jwt.as_ref().filter(|_| verify_jwt) {
             if key.bytes().filter(|&b| b == b'.').count() == 2 {
                 return jwt.verify_at(key, now);
             }
