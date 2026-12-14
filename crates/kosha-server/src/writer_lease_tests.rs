@@ -694,19 +694,47 @@ fn indexer_compaction_carries_an_ingest_rewrite_of_one_of_its_inputs() {
     let opts = compact_options(&indexer, kosha_write::CompactMode::Full, None, None);
     let first = compaction_pass_with(&indexer, &storage, &ns(), opts, |_| {}).unwrap();
     assert!(first.merged, "{first:?}");
-    let after = committed(&shared);
     // The merge output (a, b, c, d with the old `a` masked) and the
     // ingest's segment holding the new `a`.
+    let mut after = committed(&shared);
     assert_eq!(after.segments.len(), 2, "{:?}", after.segments);
-    assert_eq!(committed_docs(&shared), 5);
-    let masked: usize = indexer
-        .indexer
-        .get_tombstones(&ns())
-        .unwrap()
-        .values()
-        .map(|ids| ids.len())
-        .sum();
-    assert_eq!(masked, 1, "exactly the old copy of `a` is masked");
+    let rewrite = after
+        .segments
+        .iter()
+        .find(|e| e.doc_count == 1)
+        .expect("the ingest's rewrite segment")
+        .segment_id
+        .clone();
+    kosha_core::deletes::hydrate(&mut after, |segment, vector| {
+        let path = vector.path(&ns(), segment)?;
+        Ok(std::fs::read(indexer.data_dir.join(&path))
+            .or_else(|_| std::fs::read(ingest.data_dir.join(&path)))?)
+    })
+    .unwrap();
+    // Every live (id, segment) of the committed manifest.
+    let mut live: Vec<(String, kosha_core::SegmentId)> = Vec::new();
+    for entry in &after.segments {
+        let dead = after.tombstones.get(&entry.segment_id);
+        let dir = [&indexer.data_dir, &ingest.data_dir]
+            .into_iter()
+            .map(|root| after.segment_dir(root, &ns(), &entry.segment_id))
+            .find(|dir| dir.exists())
+            .expect("segment on disk");
+        for record in kosha_segment::SegmentReader::open(dir)
+            .unwrap()
+            .iter_doc_records()
+        {
+            let record = record.unwrap();
+            if !dead.is_some_and(|d| d.contains(&record.doc_seq)) {
+                live.push((record.doc_id.0, entry.segment_id.clone()));
+            }
+        }
+    }
+    live.sort_by(|x, y| x.0.cmp(&y.0));
+    let ids: Vec<&str> = live.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(ids, ["a", "b", "c", "d"], "each id live exactly once");
+    assert_eq!(live[0].1, rewrite, "`a` is live at its new copy only");
+    assert!(live[1..].iter().all(|(_, segment)| *segment != rewrite));
 }
 
 /// Publish-wedge §9 (12-03 staging): an indexer compaction whose publish
