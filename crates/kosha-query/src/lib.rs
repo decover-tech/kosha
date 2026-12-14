@@ -7720,6 +7720,16 @@ fn filtered_knn_budget(budget: usize, selectivity: Option<f64>) -> usize {
     }
 }
 
+/// The f32 probe budget of a filtered kNN: [`effective_knn_budget`] widened
+/// for the filter, but held to [`knn_budget_max_cap`] (or the client's own
+/// larger `requested`). Widening 8x on top of the 5% floor made a broad filter
+/// probe ~35% of a 168k-centroid namespace: 4-10 GB of vectors per search,
+/// past `KOSHA_SEARCH_DEADLINE_MS` (429 `overloaded`, DEC-3397).
+fn filtered_f32_knn_budget(requested: usize, postings: usize, selectivity: Option<f64>) -> usize {
+    let base = effective_knn_budget(requested, postings);
+    filtered_knn_budget(base, selectivity).min(base.max(knn_budget_max_cap()))
+}
+
 /// How many documents of one segment a filtered kNN may return: those
 /// passing both the query filter and `knn.filter`, less deleted ones.
 ///
@@ -11073,10 +11083,7 @@ impl Searcher {
         // 20K cap at 24x the bytes per vector, or RaBitQ squeezed out).
         let budgets = match &rabitq {
             None => (
-                filtered_knn_budget(
-                    effective_knn_budget(requested, total_centroids),
-                    selectivity,
-                ),
+                filtered_f32_knn_budget(requested, total_centroids, selectivity),
                 0,
             ),
             Some(depth) => {
@@ -11084,7 +11091,7 @@ impl Searcher {
                 let f32_budget = if f32_postings == 0 {
                     0
                 } else {
-                    filtered_knn_budget(effective_knn_budget(requested, f32_postings), selectivity)
+                    filtered_f32_knn_budget(requested, f32_postings, selectivity)
                 };
                 let (rabitq_budget, capped) = depth.budget(selectivity, max_bytes);
                 if capped {
@@ -45915,6 +45922,17 @@ mod filtered_knn_tests {
         assert_eq!(filtered_knn_budget(100, Some(0.25)), 400);
         assert_eq!(filtered_knn_budget(100, Some(0.001)), 800, "capped at 8x");
         assert_eq!(filtered_knn_budget(100, Some(0.0)), 100);
+    }
+
+    #[test]
+    fn filtered_f32_budget_stays_under_the_max_cap() {
+        // 5% of 168,558 centroids = 8,428; 8x for a broad filter was 67k.
+        assert_eq!(filtered_f32_knn_budget(100, 168_558, Some(0.1)), 20_000);
+        assert_eq!(filtered_f32_knn_budget(100, 168_558, None), 8_428);
+        // a small namespace still widens as before
+        assert_eq!(filtered_f32_knn_budget(100, 1_000, Some(0.5)), 200);
+        // an explicit request above the cap is honored
+        assert_eq!(filtered_f32_knn_budget(30_000, 168_558, Some(0.1)), 30_000);
     }
 }
 
