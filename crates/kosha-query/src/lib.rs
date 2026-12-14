@@ -11219,7 +11219,11 @@ impl Searcher {
                 // (see `TrackedSegment::pending_growth`).
                 let mut grown = 0u64;
                 if lazy_inverted || lazy_doc_store {
-                    grown += cached.recharge(&seg_dir, lazy_inverted, lazy_doc_store);
+                    let lazy = cached.recharge(&seg_dir, lazy_inverted, lazy_doc_store);
+                    if lazy > 0 {
+                        instr::record_lazy_load_charged(lazy);
+                    }
+                    grown += lazy;
                 }
                 if load_vectors {
                     grown += cached.enable_vectors_charged(&seg_dir);
@@ -17900,6 +17904,7 @@ impl Searcher {
         if permit.over_watermark {
             // Admitted alone past the watermark: hold nothing beyond what
             // main holds (see `AdmissionPermit::over_watermark`).
+            instr::record_lone_admit_unpinned(pins.len());
             drop(pins);
         } else if pins.len() < cached.len() {
             // Waited, so the pins were dropped.
@@ -17957,7 +17962,10 @@ impl Searcher {
             if needed > 0 {
                 evict_idle(needed);
             }
-            self.ledger.extend_until(permit, evicted, deadline);
+            let reserved = self.ledger.extend_until(permit, evicted, deadline);
+            instr::record_repin(evicted, reserved);
+        } else {
+            instr::record_repin(0, true);
         }
     }
 

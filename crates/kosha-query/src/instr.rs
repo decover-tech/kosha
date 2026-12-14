@@ -15,6 +15,12 @@ static LONE_ADMIT_BYTES: AtomicU64 = AtomicU64::new(0);
 static LONE_ADMITS_OVER: AtomicU64 = AtomicU64::new(0);
 /// `[inverted, doc_store]`.
 static LAZY_LOADS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static LAZY_LOAD_CHARGED: AtomicU64 = AtomicU64::new(0);
+static LONE_UNPINNED: AtomicU64 = AtomicU64::new(0);
+static LONE_UNPINNED_READERS: AtomicU64 = AtomicU64::new(0);
+static REPINS: AtomicU64 = AtomicU64::new(0);
+static REPIN_RESERVED_BYTES: AtomicU64 = AtomicU64::new(0);
+static REPIN_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 
 /// One cold segment open charged `b` to the ledger.
 pub(crate) fn record_open(b: &SegmentBytesBreakdown) {
@@ -36,9 +42,33 @@ pub(crate) fn record_lone_admit(estimate: u64, over: bool) {
 }
 
 /// A cached segment loaded a file it had skipped at open (`inverted` or
-/// `doc_store`), on a cache hit: no new ledger charge is computed for it.
+/// `doc_store`), on a cache hit (RC4 charges its growth: see
+/// [`record_lazy_load_charged`]).
 pub(crate) fn record_lazy_load(inverted: bool) {
     LAZY_LOADS[usize::from(!inverted)].fetch_add(1, Ordering::Relaxed);
+}
+
+/// RC4: bytes a cache-hit lazy load added to the ledger (`TrackedSegment::recharge`).
+pub(crate) fn record_lazy_load_charged(bytes: u64) {
+    LAZY_LOAD_CHARGED.fetch_add(bytes, Ordering::Relaxed);
+}
+
+/// RC4: a search admitted alone past the watermark kept no pins; `readers`
+/// = cached readers its plan counted as resident and left evictable.
+pub(crate) fn record_lone_admit_unpinned(readers: usize) {
+    LONE_UNPINNED.fetch_add(1, Ordering::Relaxed);
+    LONE_UNPINNED_READERS.fetch_add(readers as u64, Ordering::Relaxed);
+}
+
+/// RC4: a search admitted after a wait re-pinned its readers; `evicted` =
+/// bytes of readers evicted meanwhile that it re-reserved, `reserved` =
+/// whether room came before the deadline (else they count live, unreserved).
+pub(crate) fn record_repin(evicted: u64, reserved: bool) {
+    REPINS.fetch_add(1, Ordering::Relaxed);
+    REPIN_RESERVED_BYTES.fetch_add(evicted, Ordering::Relaxed);
+    if !reserved {
+        REPIN_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Snapshot of every counter, for the scrape.
@@ -53,6 +83,15 @@ pub struct QueryInstrStats {
     pub lone_admits_over: u64,
     /// `[inverted, doc_store]`.
     pub lazy_loads: [u64; 2],
+    pub lazy_load_charged_bytes: u64,
+    /// Over-watermark lone admits that pinned nothing (RC4).
+    pub lone_admits_unpinned: u64,
+    pub lone_admits_unpinned_readers: u64,
+    /// Re-pins after an admission wait (RC4).
+    pub repins: u64,
+    pub repin_reserved_bytes: u64,
+    /// Re-pins whose re-reserve hit the deadline.
+    pub repin_timeouts: u64,
 }
 
 pub fn stats() -> QueryInstrStats {
@@ -64,6 +103,12 @@ pub fn stats() -> QueryInstrStats {
         lone_admit_bytes: load(&LONE_ADMIT_BYTES),
         lone_admits_over: load(&LONE_ADMITS_OVER),
         lazy_loads: std::array::from_fn(|i| load(&LAZY_LOADS[i])),
+        lazy_load_charged_bytes: load(&LAZY_LOAD_CHARGED),
+        lone_admits_unpinned: load(&LONE_UNPINNED),
+        lone_admits_unpinned_readers: load(&LONE_UNPINNED_READERS),
+        repins: load(&REPINS),
+        repin_reserved_bytes: load(&REPIN_RESERVED_BYTES),
+        repin_timeouts: load(&REPIN_TIMEOUTS),
     }
 }
 
