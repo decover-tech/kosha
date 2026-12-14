@@ -7742,6 +7742,7 @@ impl Indexer {
                 removed.insert(id.clone());
             }
             if carried_count > 0 {
+                instr::record_rebase_carry(carried_count as u64);
                 println!(
                     "manifest rebase of namespace {} onto version {}: carried {carried_count} \
                      remote delete(s) on locally compacted segment(s) onto {} merge output(s)",

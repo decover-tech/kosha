@@ -318,6 +318,21 @@ impl Collector for InstrCollector {
             &kosha_write::instr::rebase_aborts(),
         )?;
 
+        let (carries, carried) = kosha_write::instr::rebase_carries();
+        counter(
+            &mut e,
+            "kosha_compaction_rebase_carries",
+            "instr: rebases that carried remote deletes on locally compacted segments onto \
+             their merge outputs instead of aborting.",
+            carries,
+        )?;
+        counter(
+            &mut e,
+            "kosha_compaction_rebase_carried_deletes",
+            "instr: remote deletes carried onto merge outputs by rebases.",
+            carried,
+        )?;
+
         let q = kosha_query::instr::stats();
         counter(
             &mut e,
@@ -498,6 +513,8 @@ mod tests {
         let names: std::collections::HashSet<_> = samples.iter().map(|s| s.name.as_str()).collect();
         for name in [
             "kosha_compaction_rebase_aborts_total",
+            "kosha_compaction_rebase_carries_total",
+            "kosha_compaction_rebase_carried_deletes_total",
             "kosha_segment_open_charged_bytes_total",
             "kosha_query_ledger_reserved_bytes",
             "kosha_query_ledger_lone_admits_total",
