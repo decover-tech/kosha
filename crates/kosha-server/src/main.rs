@@ -11440,11 +11440,40 @@ fn serve_until_with_private(
     listener: TcpListener,
     private_listener: Option<TcpListener>,
     state: Arc<AppState>,
-    config: http::Config,
+    mut config: http::Config,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
+    let resolver_state = Arc::clone(&state);
+    config.namespace_tenant = Some(http::NamespaceTenant(Arc::new(
+        move |headers: &HashMap<String, String>, namespace: &str| {
+            inflight_namespace_id(&resolver_state, headers, namespace)
+        },
+    )));
     let handler: http::Handler = Arc::new(move |request| dispatch(&state, request));
     http::run_with_private_listener(listener, private_listener, config, handler, shutdown)
+}
+
+/// The namespace id a request to `/v1/namespaces/{namespace}/...` acts on,
+/// `{tenant}/{namespace}` ([`tenant_namespace`]), with the tenant decided
+/// from the credential the way [`request_caller`] decides it: an admin or
+/// internal service credential is [`SERVICE_TENANT`], a tenant key (or JWT)
+/// its own tenant. `None` when the credential maps to no tenant; the handler
+/// answers that request 401/403. Keys the per-namespace in-flight cap
+/// (`KOSHA_HTTP_MAX_INFLIGHT_PER_NAMESPACE`), which is checked before the
+/// body is read and the handler runs.
+fn inflight_namespace_id(
+    state: &AppState,
+    headers: &HashMap<String, String>,
+    namespace: &str,
+) -> Option<String> {
+    let tenant = if admin_actor(headers, state).is_some()
+        || service_authorized(headers, state.internal_service_key.as_deref())
+    {
+        SERVICE_TENANT.to_string()
+    } else {
+        authenticate(headers, state.auth()).ok()?.tenant
+    };
+    Some(tenant_namespace(&tenant, namespace))
 }
 
 /// Serve until the process exits, with the environment's HTTP settings.
@@ -29254,6 +29283,51 @@ mod tests {
         state.internal_service_key = Some("peer-secret".into());
         state.auth_override = Some(auth::Auth::Keys(keys));
         state
+    }
+
+    /// The per-namespace in-flight cap is keyed by the `{tenant}/{namespace}`
+    /// id the request acts on, with the tenant `request_caller` gives the
+    /// same credential: two tenants' `docs` are two keys, one tenant's two
+    /// keys are one.
+    #[test]
+    fn inflight_namespace_id_is_the_callers_tenant_namespace() {
+        let state = state_with_operator_and_tenant_keys();
+        if let auth::Auth::Keys(keys) = state.auth() {
+            let row = |key: &str, tenant: &str| kosha_control::ApiKeyRecord {
+                key_hash: kosha_control::hash_api_key(key),
+                tenant_id: tenant.into(),
+                description: String::new(),
+                scopes: kosha_control::Scopes::ALL,
+                namespaces: None,
+                mandatory_filter: None,
+                excluded_fields: None,
+                expires_at: None,
+                last_used_at: None,
+                created_at: 0,
+            };
+            keys.replace_db_keys(vec![
+                row("sk-acme", "acme"),
+                row("sk-acme-2", "acme"),
+                row("sk-globex", "globex"),
+            ]);
+        }
+        let id = |key: &str| {
+            let headers = HashMap::from([("authorization".to_string(), format!("Bearer {key}"))]);
+            inflight_namespace_id(&state, &headers, "docs")
+        };
+        assert_eq!(id("sk-acme").as_deref(), Some("acme/docs"));
+        assert_eq!(id("sk-acme-2").as_deref(), Some("acme/docs"));
+        assert_eq!(id("sk-globex").as_deref(), Some("globex/docs"));
+        assert_eq!(id("peer-secret").as_deref(), Some("service/docs"));
+        assert_eq!(id("admin-secret").as_deref(), Some("service/docs"));
+        assert_eq!(id("sk-unknown"), None);
+        assert_eq!(inflight_namespace_id(&state, &HashMap::new(), "docs"), None);
+        // The same tenant the handler serves the request as.
+        for key in ["sk-acme", "sk-globex", "peer-secret", "admin-secret"] {
+            let caller = caller_for(&state, key, None, "GET /v1/namespaces/docs/stats");
+            let tenant = caller.authentication.expect("authenticated");
+            assert_eq!(id(key), Some(tenant_namespace(&tenant, "docs")), "{key}");
+        }
     }
 
     /// The caller [`request_caller`] works out for `key`, with `tenant` in
