@@ -130,6 +130,9 @@ rustix = { version = "1", default-features = false, features = ["std", "process"
 rustix = { version = "1", default-features = false, features = ["std", "fs"] }
 
 [dev-dependencies]
+# Unique, self-removing scratch dirs for tests (concurrent `cargo test` runs
+# must not share a fixed temp-dir name).
+tempfile = "3"
 # Paused clock for budget-wait tests (`hydration_budget`).
 tokio = { version = "1", features = ["test-util"] }
 # Self-signed certificates for the TLS smoke test (http.rs).

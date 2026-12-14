@@ -27,6 +27,9 @@ failpoints = ["fail/failpoints"]
 cjk = ["kosha-core/cjk", "kosha-segment/cjk"]
 
 [dev-dependencies]
+# Unique, self-removing scratch dirs for tests (concurrent `cargo test` runs
+# must not share a fixed temp-dir name).
+tempfile = "3"
 criterion = { version = "0.5", features = ["html_reports"] }
 kosha-query = { path = "../kosha-query" }
 proptest = "1"

@@ -9372,8 +9372,11 @@ mod tests {
 
     #[test]
     fn independent_writers_never_reuse_segment_object_keys() {
-        let base = std::env::temp_dir().join("kosha-independent-writer-ids");
-        let _ = std::fs::remove_dir_all(&base);
+        let base_guard = tempfile::Builder::new()
+            .prefix("kosha-independent-writer-ids-")
+            .tempdir()
+            .unwrap();
+        let base = base_guard.path().to_path_buf();
         let ns = NamespaceId("ns".into());
         let mut ids = HashSet::new();
         for writer in ["a", "b"] {
@@ -9397,8 +9400,11 @@ mod tests {
 
     #[test]
     fn regression_delete_survives_manifest_restore_and_covers_buffer() {
-        let dir = std::env::temp_dir().join("kosha-regression-delete-durable");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-regression-delete-durable-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let idx = Indexer::new(dir.clone());
         let ns = NamespaceId("ns".into());
         for id in ["flushed", "buffered"] {
@@ -9436,8 +9442,11 @@ mod tests {
 
     #[test]
     fn delete_before_publication_survives_crash_and_later_reinsert() {
-        let dir = std::env::temp_dir().join("kosha-delete-wal-recovery");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-delete-wal-recovery-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("ns".into());
         let doc = |id: &str| Document {
             id: DocumentId(id.into()),
@@ -9687,8 +9696,11 @@ mod tests {
 
     #[test]
     fn regression_recovered_upsert_replaces_committed_version() {
-        let dir = std::env::temp_dir().join("kosha-regression-replay-upsert");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-regression-replay-upsert-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let idx = Indexer::new(dir.clone());
         let ns = NamespaceId("ns".into());
         let doc = |text: &str| Document {
@@ -10499,8 +10511,11 @@ mod tests {
 
     #[test]
     fn regression_fresh_disk_advances_wal_past_remote_checkpoint() {
-        let dir = std::env::temp_dir().join("kosha-regression-fresh-wal");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-regression-fresh-wal-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let idx = Indexer::new(dir.clone());
         let ns = NamespaceId("a".into());
         let mut manifest = NamespaceState::new().manifest;
@@ -10524,8 +10539,11 @@ mod tests {
 
     #[test]
     fn regression_published_checkpoint_preserves_later_writes_and_replay() {
-        let dir = std::env::temp_dir().join("kosha-regression-checkpoint");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-regression-checkpoint-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let idx = Indexer::new(dir.clone());
         let ns = NamespaceId("a".into());
         let doc = |id: &str| Document {
@@ -10566,8 +10584,11 @@ mod tests {
 
     #[test]
     fn regression_flush_preserves_other_namespace_wal() {
-        let dir = std::env::temp_dir().join("kosha-regression-wal-isolation");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-regression-wal-isolation-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let idx = Indexer::new(dir.clone());
         for ns in ["a", "b"] {
             idx.index_documents(
@@ -10644,8 +10665,11 @@ mod tests {
 
     #[test]
     fn regression_failed_wal_append_rejects_write() {
-        let dir = std::env::temp_dir().join("kosha-regression-wal-error");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-regression-wal-error-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let idx = Indexer::new(dir.clone());
         std::fs::remove_dir_all(dir.join("_wal")).unwrap();
         std::fs::write(dir.join("_wal"), b"blocked").unwrap();
@@ -10663,8 +10687,11 @@ mod tests {
 
     #[test]
     fn delete_by_query_with_token_filters() {
-        let dir = std::env::temp_dir().join("kosha-test-delete-token-filter");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-delete-token-filter-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let idx = Indexer::new(dir.clone());
         let doc = |id: &str, title: &str, status: &str| Document {
@@ -10709,8 +10736,11 @@ mod tests {
 
     #[test]
     fn delete_by_query_tombstones() {
-        let dir = std::env::temp_dir().join("kosha-test-delete");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-delete-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
 
         let ns = NamespaceId("test".into());
         let idx = Indexer::new(dir.clone());
@@ -10767,8 +10797,11 @@ mod tests {
     /// since blooms of older segments miss list elements.
     #[test]
     fn delete_by_query_opens_row_format_segments() {
-        let dir = std::env::temp_dir().join("kosha-test-delete-row-format");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-delete-row-format-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let idx = Indexer::new(dir.clone());
         for (id, status) in [("d1", "active"), ("d2", "active"), ("d3", "deleted")] {
@@ -11006,8 +11039,11 @@ mod tests {
 
     #[test]
     fn existing_ids_sees_buffer_and_flushed_docs() {
-        let dir = std::env::temp_dir().join("kosha-test-exists");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-exists-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
 
         let ns = NamespaceId("exists".into());
         let idx = Indexer::new(dir.clone()).with_wal(false);
@@ -11048,8 +11084,11 @@ mod tests {
 
     #[test]
     fn restore_manifest_recovers_namespace_without_segment_collisions() {
-        let dir = std::env::temp_dir().join("kosha-test-restore");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-restore-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
 
         // Index + flush, producing one persisted segment.
         let ns = NamespaceId("tenant/idx".into());
@@ -11112,8 +11151,11 @@ mod tests {
 
     #[test]
     fn index_documents_upserts_by_id_without_duplicates() {
-        let dir = std::env::temp_dir().join("kosha-test-index-upsert");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-index-upsert-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let idx = Indexer::new(dir.clone()).with_wal(false);
         idx.index_documents(
@@ -11167,8 +11209,11 @@ mod tests {
 
     #[test]
     fn index_documents_dedupes_buffer_before_flush() {
-        let dir = std::env::temp_dir().join("kosha-test-index-buffer-dedupe");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-index-buffer-dedupe-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let idx = Indexer::new(dir.clone()).with_wal(false);
         idx.index_documents(
@@ -11223,8 +11268,11 @@ mod tests {
     /// for the same namespace.
     #[test]
     fn writer_slots_fully_occupied_does_not_block_concurrent_state_access() {
-        let dir = std::env::temp_dir().join("kosha-test-flush-io-independent");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-flush-io-independent-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let idx =
             std::sync::Arc::new(Indexer::new(dir.clone()).with_max_concurrent_flush_writers(3));
@@ -11280,8 +11328,11 @@ mod tests {
     /// avoid blocking `state`).
     #[test]
     fn concurrent_flush_calls_coalesce_into_fewer_segment_writes() {
-        let dir = std::env::temp_dir().join("kosha-test-flush-coalescing");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-flush-coalescing-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let idx = std::sync::Arc::new(Indexer::new(dir.clone()));
 
@@ -11341,8 +11392,11 @@ mod tests {
     /// data committed.
     #[test]
     fn piggybacked_flush_waits_for_the_leaders_round_to_actually_finish() {
-        let dir = std::env::temp_dir().join("kosha-test-flush-piggyback");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-flush-piggyback-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let idx = std::sync::Arc::new(Indexer::new(dir.clone()));
 
@@ -11448,8 +11502,11 @@ mod tests {
 
     #[test]
     fn replace_documents_rewrites_old_versions_durably() {
-        let dir = std::env::temp_dir().join("kosha-test-replace");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-replace-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let idx = Indexer::new(dir.clone());
         idx.index_documents(
@@ -11505,8 +11562,11 @@ mod tests {
 
     #[test]
     fn replace_documents_merges_partial_field_patches() {
-        let dir = std::env::temp_dir().join("kosha-test-replace-merge");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-replace-merge-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let idx = Indexer::new(dir.clone());
         idx.index_documents(
@@ -11547,8 +11607,11 @@ mod tests {
 
     #[test]
     fn compact_merges_segments() {
-        let dir = std::env::temp_dir().join("kosha-test-compact");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-compact-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
 
         let ns = NamespaceId("test".into());
         let idx = Indexer::new(dir.clone()).with_flush_threshold(2);
@@ -11729,8 +11792,11 @@ mod tests {
     /// publishing a smaller merged segment.
     #[test]
     fn compact_aborts_instead_of_silently_losing_docs_on_read_failure() {
-        let dir = std::env::temp_dir().join("kosha-test-compact-read-failure");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-compact-read-failure-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
 
         let ns = NamespaceId("test".into());
         let idx = Indexer::new(dir.clone()).with_flush_threshold(2);
@@ -11783,8 +11849,11 @@ mod tests {
     /// reliably.
     #[test]
     fn compact_carries_forward_a_delete_that_lands_mid_merge() {
-        let dir = std::env::temp_dir().join("kosha-test-compact-tombstone-race");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-compact-tombstone-race-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
 
         let ns = NamespaceId("test".into());
         let idx = Indexer::new(dir.clone()).with_flush_threshold(2);
@@ -12030,8 +12099,11 @@ mod tests {
         use std::thread;
         use std::time::{Duration, Instant};
 
-        let dir = std::env::temp_dir().join("kosha-test-compact-isolation");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-compact-isolation-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
 
         let idx = std::sync::Arc::new(Indexer::new(dir.clone()).with_flush_threshold(2));
         let ns_a = NamespaceId("ns-a".into());
@@ -12101,8 +12173,11 @@ mod tests {
     /// namespace (indexer log: `merged=false segments 283→283`).
     #[test]
     fn compact_tiered_drops_a_group_with_no_live_document() {
-        let dir = std::env::temp_dir().join("kosha-test-compact-all-dead");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-compact-all-dead-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let policy = CompactionPolicy {
             max_segments_per_merge: 2,
@@ -12268,8 +12343,11 @@ mod tests {
 
     #[test]
     fn compact_tiered_leaves_large_segments_untouched() {
-        let dir = std::env::temp_dir().join("kosha-test-compact-tiered");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-compact-tiered-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
 
         let ns = NamespaceId("test".into());
         let policy = CompactionPolicy {
@@ -12347,11 +12425,14 @@ mod tests {
     #[test]
     fn tombstone_ratio_trigger_rewrites_a_large_deleted_segment() {
         for trigger in [None, Some(3_000u32)] {
-            let dir = std::env::temp_dir().join(format!(
-                "kosha-test-compact-tombstone-ratio-{}",
-                trigger.is_some()
-            ));
-            let _ = std::fs::remove_dir_all(&dir);
+            let dir_guard = tempfile::Builder::new()
+                .prefix(&format!(
+                    "kosha-test-compact-tombstone-ratio-{}-",
+                    trigger.is_some()
+                ))
+                .tempdir()
+                .unwrap();
+            let dir = dir_guard.path().to_path_buf();
             let ns = NamespaceId("test".into());
             let policy = CompactionPolicy {
                 max_mergeable_docs: 3,
@@ -12419,8 +12500,11 @@ mod tests {
     /// sustained concurrent ingest) neither #177 nor #178 alone fixed.
     #[test]
     fn large_backlog_flush_uses_multiple_concurrent_segment_writers() {
-        let dir = std::env::temp_dir().join("kosha-test-parallel-writer-backlog");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-parallel-writer-backlog-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let idx = Indexer::new(dir.clone())
             .with_flush_threshold(10_000) // avoid auto-flush interfering
@@ -12529,8 +12613,11 @@ mod tests {
     /// `create_dir_all` inside `finalize()` errors for that chunk only.
     #[test]
     fn partial_writer_failure_preserves_documents_and_wal_safety() {
-        let dir = std::env::temp_dir().join("kosha-test-parallel-writer-partial-failure");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-parallel-writer-partial-failure-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let idx = Indexer::new(dir.clone())
             .with_flush_threshold(10_000)
@@ -12609,8 +12696,11 @@ mod tests {
     /// covers.
     #[test]
     fn concurrent_writes_to_one_namespace_no_data_loss_under_sustained_load() {
-        let dir = std::env::temp_dir().join("kosha-test-parallel-writer-stress");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-parallel-writer-stress-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let idx = std::sync::Arc::new(
             Indexer::new(dir.clone())

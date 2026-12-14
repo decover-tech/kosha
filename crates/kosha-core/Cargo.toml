@@ -21,3 +21,8 @@ regex = "1"
 base64 = "0.22"
 sha2 = "0.10"
 jiff = { version = "1.0.1", default-features = false, features = ["std", "tzdb-bundle-always"] }
+
+[dev-dependencies]
+# Unique, self-removing scratch dirs for tests (concurrent `cargo test` runs
+# must not share a fixed temp-dir name).
+tempfile = "3"

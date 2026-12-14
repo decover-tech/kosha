@@ -30479,8 +30479,11 @@ mod tests {
     #[cfg(feature = "s3")]
     #[test]
     fn segment_is_complete_requires_all_core_files_but_not_vector_idx() {
-        let dir = std::env::temp_dir().join("kosha-test-segment-complete");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-segment-complete-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         fs::create_dir_all(&dir).unwrap();
 
         assert!(
@@ -31186,8 +31189,11 @@ mod tests {
     #[cfg(feature = "s3")]
     #[test]
     fn cache_eviction_generation_bumps_only_on_real_removal() {
-        let dir = std::env::temp_dir().join("kosha-test-eviction-generation");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-eviction-generation-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         fs::create_dir_all(&dir).unwrap();
 
         let cache = Cache::new(dir.clone());
@@ -31705,8 +31711,11 @@ mod tests {
         // `doc_store.bin` (lexical), `vector.idx` is required only for kNN,
         // and a legacy segment without offsets still needs `doc_store.bin`
         // (its eager open parses it).
-        let dir = std::env::temp_dir().join("kosha-test-scoring-complete");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-scoring-complete-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         fs::create_dir_all(&dir).unwrap();
         let footer = test_footer("kosha-test-scoring-complete", 1, 2);
 
@@ -31770,8 +31779,11 @@ mod tests {
 
         // Legacy segment: no offsets sidecar → doc_store.bin carries
         // eligibility; remove it and scoring is no longer complete.
-        let legacy = std::env::temp_dir().join("kosha-test-scoring-complete-legacy");
-        let _ = fs::remove_dir_all(&legacy);
+        let legacy_guard = tempfile::Builder::new()
+            .prefix("kosha-test-scoring-complete-legacy-")
+            .tempdir()
+            .unwrap();
+        let legacy = legacy_guard.path().to_path_buf();
         fs::create_dir_all(&legacy).unwrap();
         for f in [
             "footer.json",
