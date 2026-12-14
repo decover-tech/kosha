@@ -630,6 +630,16 @@ impl Drop for BudgetPermit {
     }
 }
 
+/// An object a request needed that is larger than its whole hydration
+/// ceiling ([`RequestHydration::over_ceiling`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OverCeiling {
+    /// The object's (or range's) size.
+    pub bytes: u64,
+    /// The request's ceiling (`KOSHA_HYDRATE_REQUEST_MAX_BYTES`).
+    pub ceiling: u64,
+}
+
 /// One request's hydration accounting: how much it has pulled, how long it
 /// spent blocked on the process-wide budget, and whether it blew its
 /// ceiling and must be shed.
@@ -651,6 +661,13 @@ pub struct RequestHydration {
     /// after a ceiling shed so retries converge monotonically, but still abort
     /// once the pod's in-flight budget itself expires.
     budget_expired: AtomicBool,
+    /// The largest single object (or range) this request was refused
+    /// because it alone is larger than `ceiling` — 0 if none. No retry of
+    /// this request can fetch such an object, so its shed is not transient
+    /// (see [`Self::over_ceiling`]). Recorded only by
+    /// [`Self::charge_before_fetch`]: a charge for bytes already landed (a
+    /// peer fetch) refuses nothing a retry would not find local.
+    oversized_bytes: AtomicU64,
     /// Logical paths whose fetch for this request failed transiently in
     /// the object store (`KoshaError::StorageUnavailable`): what they left
     /// absent surfaces later as an I/O error, which is then the store's
@@ -684,6 +701,7 @@ impl RequestHydration {
             shed: AtomicBool::new(false),
             shed_waiting: AtomicBool::new(false),
             budget_expired: AtomicBool::new(false),
+            oversized_bytes: AtomicU64::new(0),
             storage_failures: Mutex::new(Vec::new()),
             wait_micros: AtomicU64::new(0),
             budget_expiries: AtomicU64::new(0),
@@ -755,6 +773,29 @@ impl RequestHydration {
         true
     }
 
+    /// [`Self::charge`] for `bytes` about to be fetched from the object
+    /// store, which also records an object that could never fit: one whose
+    /// `bytes` alone exceed the ceiling ([`Self::over_ceiling`]). Recorded
+    /// even when the request is already shed, so the 429 reports it however
+    /// the concurrent fetches happened to order.
+    pub fn charge_before_fetch(&self, bytes: u64) -> bool {
+        if self.ceiling != u64::MAX && bytes > self.ceiling {
+            self.oversized_bytes.fetch_max(bytes, Ordering::Relaxed);
+        }
+        self.charge(bytes)
+    }
+
+    /// The object this request needed that is larger than its whole
+    /// ceiling, if any: retrying the same request on the same pod fetches
+    /// it never, so a shed carrying one is not "retry with backoff".
+    pub fn over_ceiling(&self) -> Option<OverCeiling> {
+        let bytes = self.oversized_bytes.load(Ordering::Relaxed);
+        (bytes > 0).then_some(OverCeiling {
+            bytes,
+            ceiling: self.ceiling,
+        })
+    }
+
     /// Give back bytes charged for a fetch that then failed — an error is
     /// not consumption, and repeated retries of a flaky object should not
     /// walk a healthy request into its ceiling.
@@ -798,6 +839,14 @@ impl RequestHydration {
                  (KOSHA_HYDRATE_TENANT_MAX_INFLIGHT_BYTES), waited_ms={:.0} fetched_mb={:.1}",
                 self.wait_ms(),
                 mb(self.fetched_bytes())
+            )
+        } else if let Some(over) = self.over_ceiling() {
+            format!(
+                "one object alone exceeds the request ceiling (KOSHA_HYDRATE_REQUEST_MAX_BYTES) \
+                 object_mb={:.1} fetched_mb={:.1} ceiling_mb={:.1}",
+                mb(over.bytes),
+                mb(self.fetched_bytes()),
+                mb(self.ceiling)
             )
         } else {
             format!(
@@ -1466,6 +1515,54 @@ mod tests {
             reason.contains("KOSHA_HYDRATE_TENANT_MAX_INFLIGHT_BYTES"),
             "{reason}"
         );
+    }
+
+    /// A shed is only "over the ceiling outright" when one object alone is
+    /// larger than the ceiling: a set of objects that sum past it lands what
+    /// was admitted, so a retry needs less and converges. A charge for bytes
+    /// already landed (a peer fetch, `charge`) never marks it.
+    #[test]
+    fn over_ceiling_only_for_an_object_larger_than_the_whole_ceiling() {
+        let summed = RequestHydration::new(1_000);
+        assert!(summed.charge_before_fetch(700));
+        assert!(!summed.charge_before_fetch(400));
+        assert!(summed.is_shed());
+        assert_eq!(
+            summed.over_ceiling(),
+            None,
+            "a sum past the ceiling is transient"
+        );
+
+        let oversized = RequestHydration::new(1_000);
+        assert!(oversized.charge_before_fetch(10));
+        assert!(!oversized.charge_before_fetch(1_001));
+        assert_eq!(
+            oversized.over_ceiling(),
+            Some(OverCeiling {
+                bytes: 1_001,
+                ceiling: 1_000
+            })
+        );
+        assert!(oversized.shed_reason().contains("object_mb="));
+
+        // Already shed by a sum: an oversized object met later still counts.
+        let later = RequestHydration::new(1_000);
+        assert!(later.charge_before_fetch(600));
+        assert!(!later.charge_before_fetch(600));
+        assert!(!later.charge_before_fetch(5_000));
+        assert_eq!(later.over_ceiling().map(|o| o.bytes), Some(5_000));
+
+        let landed = RequestHydration::new(1_000);
+        assert!(!landed.charge(5_000));
+        assert_eq!(
+            landed.over_ceiling(),
+            None,
+            "landed bytes are local on retry"
+        );
+
+        let unlimited = RequestHydration::unlimited();
+        assert!(unlimited.charge_before_fetch(u64::MAX / 2));
+        assert_eq!(unlimited.over_ceiling(), None);
     }
 
     #[test]
