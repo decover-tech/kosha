@@ -51,7 +51,7 @@ use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
 use kosha_cache::Cache;
@@ -117,6 +117,9 @@ pub struct SpanWrite {
     key: String,
     /// Bytes counted in the queue for this job.
     queued: u64,
+    /// Bytes of this job charged to the query ledger (see
+    /// [`SpanWriteQueue::set_ledger`]), released when the job is done.
+    charged: u64,
 }
 
 #[derive(Default)]
@@ -149,6 +152,10 @@ pub struct SpanWriteQueue {
     inline: AtomicU64,
     failed: AtomicU64,
     drop_log: Mutex<DropLog>,
+    /// The query searcher's live-bytes ledger: queued span bytes are
+    /// resident until written, so they count toward the watermark that
+    /// admits searches (RC4). Unset: not counted (tests, tools).
+    ledger: OnceLock<kosha_query::LedgerAccount>,
     /// Exclusion between span writes and the drop of a superseded span
     /// directory ([`Self::drop_superseded`]), striped by the directory's
     /// cache key. A write holds its stripe shared across its whole-file
@@ -195,8 +202,17 @@ impl SpanWriteQueue {
             inline: AtomicU64::new(0),
             failed: AtomicU64::new(0),
             drop_log: Mutex::new(DropLog::default()),
+            ledger: OnceLock::new(),
             dir_gates: std::array::from_fn(|_| RwLock::new(())),
         }
+    }
+
+    /// Charge queued span bytes to `ledger` from now on (see
+    /// [`kosha_query::LedgerAccount`]). Set once at startup; a later call
+    /// is ignored. Only the queue is charged: a dropped write's held bytes
+    /// (at most [`SPAN_HELD_BYTES`]) are not.
+    pub fn set_ledger(&self, ledger: kosha_query::LedgerAccount) {
+        let _ = self.ledger.set(ledger);
     }
 
     /// The gate of the span directory `dir_key` (`{rel}/{file}.spans`).
@@ -295,10 +311,18 @@ impl SpanWriteQueue {
         if required || queue.bytes.saturating_add(len) <= self.cap {
             let span = PendingSpan::register(segment_dir, file, start, bytes, true);
             queue.bytes += len;
+            let charged = match self.ledger.get() {
+                Some(ledger) => {
+                    ledger.add(len);
+                    len
+                }
+                None => 0,
+            };
             queue.writes.push_back(SpanWrite {
                 span: Some(span),
                 key,
                 queued: len,
+                charged,
             });
             drop(queue);
             self.cv.notify_one();
@@ -334,6 +358,7 @@ impl SpanWriteQueue {
                 span: None,
                 key,
                 queued: 0,
+                charged: 0,
             });
             drop(queue);
             self.cv.notify_one();
@@ -360,6 +385,7 @@ impl SpanWriteQueue {
         struct Done<'a> {
             q: &'a SpanWriteQueue,
             bytes: u64,
+            charged: u64,
             ok: bool,
         }
         impl Drop for Done<'_> {
@@ -369,11 +395,16 @@ impl SpanWriteQueue {
                 }
                 let mut queue = self.q.queue.lock().unwrap_or_else(|e| e.into_inner());
                 queue.bytes = queue.bytes.saturating_sub(self.bytes);
+                drop(queue);
+                if let Some(ledger) = self.q.ledger.get() {
+                    ledger.release(self.charged);
+                }
             }
         }
         let mut done = Done {
             q: self,
             bytes: job.queued,
+            charged: job.charged,
             ok: false,
         };
         // The whole-file check, the rename and the accounting are one step
@@ -766,6 +797,30 @@ mod tests {
             "inline + required accounted"
         );
         assert_eq!(writes.stats().failed, 0);
+        drop(hold);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// RC4: queued span bytes are resident until written, so they count
+    /// in the query ledger while queued and are released once written —
+    /// failed writes included. Held (dropped) spans are not charged.
+    #[test]
+    fn queued_span_bytes_are_charged_to_the_ledger_until_written() {
+        let (root, cache) = fixture("ledger");
+        let seg = root.join("ns/seg");
+        let searcher = kosha_query::Searcher::new(root.join("query"));
+        let writes = SpanWriteQueue::new(100, 1 << 20);
+        writes.set_ledger(searcher.ledger_account());
+        assert!(writes
+            .persist(&seg, "ns/seg", "doc_store.bin", 0, vec![1; 60])
+            .is_none());
+        assert_eq!(searcher.ledger_live_bytes(), 60, "queued: charged");
+        // Past the cap: held by the caller, not queued, not charged.
+        let hold = writes.persist(&seg, "ns/seg", "doc_store.bin", 100, vec![2; 60]);
+        assert!(hold.is_some());
+        assert_eq!(searcher.ledger_live_bytes(), 60);
+        writes.drain(&cache);
+        assert_eq!(searcher.ledger_live_bytes(), 0, "written: released");
         drop(hold);
         let _ = fs::remove_dir_all(&root);
     }
