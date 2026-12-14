@@ -337,6 +337,30 @@ impl AccessTracker {
         }
     }
 
+    /// Count one search of `namespace` that read `classes`, naming no
+    /// segment: the namespace's heat (`hits`, hence [`NamespaceRates::score`]
+    /// and warmup's hot set) and bytes grow, its per-segment rates do not —
+    /// warmup takes its segments from the manifest, and an unread segment
+    /// rates as the hottest one ([`RateIndex::rate`]). O(1) under the lock,
+    /// where [`Self::record`] is one entry per segment read: for a search
+    /// shed before it read anything (a retry storm on a 16K-segment
+    /// namespace would otherwise be 30K+ tracker updates per 429).
+    pub fn record_classes(&self, namespace: &str, classes: [bool; 4], bytes_fetched: [u64; 4]) {
+        if !classes.contains(&true) && bytes_fetched.iter().all(|b| *b == 0) {
+            return;
+        }
+        let now = self.now();
+        let mut inner = self.inner.lock().unwrap();
+        let w = self.weight(&mut inner, now);
+        let ns = inner.namespaces.entry(namespace.to_string()).or_default();
+        for (i, read) in classes.iter().enumerate() {
+            if *read {
+                ns.hits[i] += w;
+            }
+            ns.bytes[i] += bytes_fetched[i] as f64 * w;
+        }
+    }
+
     /// Drop the coldest tenth of tracked segments (and namespaces left with
     /// none and no recent hits), so memory stays bounded however many
     /// segments a pod ever sees.

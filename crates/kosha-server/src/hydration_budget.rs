@@ -668,6 +668,12 @@ pub struct RequestHydration {
     /// [`Self::charge_before_fetch`]: a charge for bytes already landed (a
     /// peer fetch) refuses nothing a retry would not find local.
     oversized_bytes: AtomicU64,
+    /// Set before a whole-file fetch that stands in for a failed range read
+    /// ([`Self::note_range_fallback`]). Such a fetch is not what the request
+    /// needs: a retry whose range succeeds never asks for the whole file. So
+    /// once set, [`Self::over_ceiling`] reports nothing, whichever fetch was
+    /// oversized — a retryable answer is the safe side of that ambiguity.
+    range_fallback: AtomicBool,
     /// Logical paths whose fetch for this request failed transiently in
     /// the object store (`KoshaError::StorageUnavailable`): what they left
     /// absent surfaces later as an I/O error, which is then the store's
@@ -702,6 +708,7 @@ impl RequestHydration {
             shed_waiting: AtomicBool::new(false),
             budget_expired: AtomicBool::new(false),
             oversized_bytes: AtomicU64::new(0),
+            range_fallback: AtomicBool::new(false),
             storage_failures: Mutex::new(Vec::new()),
             wait_micros: AtomicU64::new(0),
             budget_expiries: AtomicU64::new(0),
@@ -775,9 +782,12 @@ impl RequestHydration {
 
     /// [`Self::charge`] for `bytes` about to be fetched from the object
     /// store, which also records an object that could never fit: one whose
-    /// `bytes` alone exceed the ceiling ([`Self::over_ceiling`]). Recorded
-    /// even when the request is already shed, so the 429 reports it however
-    /// the concurrent fetches happened to order.
+    /// `bytes` alone exceed the ceiling ([`Self::over_ceiling`]). It is
+    /// recorded only if this fetch reaches the charge: a fetch skipped
+    /// because the request was already shed (the whole-file fetch path,
+    /// `s3_storage::fetch_one`, stops issuing GETs then) records nothing, so on a request first shed by a sum
+    /// the oversized object is reported on a later retry, once the files
+    /// admitted before it are local and it is the first refusal.
     pub fn charge_before_fetch(&self, bytes: u64) -> bool {
         if self.ceiling != u64::MAX && bytes > self.ceiling {
             self.oversized_bytes.fetch_max(bytes, Ordering::Relaxed);
@@ -789,11 +799,21 @@ impl RequestHydration {
     /// ceiling, if any: retrying the same request on the same pod fetches
     /// it never, so a shed carrying one is not "retry with backoff".
     pub fn over_ceiling(&self) -> Option<OverCeiling> {
+        if self.range_fallback.load(Ordering::Relaxed) {
+            return None;
+        }
         let bytes = self.oversized_bytes.load(Ordering::Relaxed);
         (bytes > 0).then_some(OverCeiling {
             bytes,
             ceiling: self.ceiling,
         })
+    }
+
+    /// Mark that this request is about to fetch a whole file because a
+    /// range read of it failed (not shed): see `range_fallback`. Call it
+    /// before the fetch.
+    pub fn note_range_fallback(&self) {
+        self.range_fallback.store(true, Ordering::Relaxed);
     }
 
     /// Give back bytes charged for a fetch that then failed — an error is
@@ -1551,6 +1571,13 @@ mod tests {
         assert!(!later.charge_before_fetch(600));
         assert!(!later.charge_before_fetch(5_000));
         assert_eq!(later.over_ceiling().map(|o| o.bytes), Some(5_000));
+
+        // A whole-file fetch standing in for a failed range is not proof:
+        // the retry's range read usually succeeds.
+        let fallback = RequestHydration::new(1_000);
+        fallback.note_range_fallback();
+        assert!(!fallback.charge_before_fetch(5_000));
+        assert_eq!(fallback.over_ceiling(), None);
 
         let landed = RequestHydration::new(1_000);
         assert!(!landed.charge(5_000));

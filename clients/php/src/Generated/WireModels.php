@@ -11,7 +11,7 @@ namespace Decover\Kosha\Generated;
  */
 final class WireModels
 {
-    public const OPENAPI_VERSION = '1.18.0';
+    public const OPENAPI_VERSION = '1.19.0';
 
     // Wire enum string constants from the OpenAPI specification.
     public const KOSHA_SERVICE_COMPLETE_BODY_CONSISTENCY_STRONG = 'strong';

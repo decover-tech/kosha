@@ -7,6 +7,26 @@ independent of the server's crate version; see `docs/api/versioning.md`.
 
 Sections: Added, Changed, Deprecated, Removed.
 
+## [1.19.0]
+
+### Changed
+
+- A search shed because one segment file or range it needs is larger than
+  the whole per-request hydration limit (`KOSHA_HYDRATE_REQUEST_MAX_BYTES`)
+  is now told apart from a transient hydration shed: still 429
+  `overloaded`, but with `details.reason` (and the deprecated top-level
+  `reason`) `"query_exceeds_hydration_ceiling"`, `retryable: false` and no
+  `Retry-After` / `retry_after_ms`. No retry of the same search on the same
+  pod can fetch that file, so it no longer invites one; it can be answered
+  only once the file is local on the pod (for example after warmup) or the
+  limit is raised. Every other hydration shed keeps `"search_hydration_limit"`,
+  retryable, with `Retry-After`, including a whole-file fetch standing in for
+  a failed range read. Before, both were `search_hydration_limit`,
+  `retryable: true`. This splits a new condition out of an existing one
+  rather than flipping `retryable` for an unchanged one; see
+  [errors](../docs/api/errors.md#searches-over-the-hydration-limit). Clients
+  that honour `retryable` (kosha-client 0.3+) stop retrying it.
+
 ## [1.18.0]
 
 ### Added
