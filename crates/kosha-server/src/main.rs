@@ -33554,6 +33554,91 @@ mod tests {
         );
     }
 
+    /// RC7 tester note: a search shed *after* scoring — the page's
+    /// doc-store reads cross the ceiling the scoring reads fit under —
+    /// returns from the search-error branch, past the success path's
+    /// access record, so it must register its namespace itself.
+    #[cfg(feature = "s3")]
+    #[test]
+    fn a_search_shed_after_scoring_registers_access_for_warmup() {
+        const NS: &str = "shed-after-scoring";
+        let query = serde_json::json!({
+            "query_text": "contract",
+            "max_results": 5,
+            "no_cache": true,
+        });
+        // Scoring files local; the query term's posting spans and the
+        // page's doc-store spans are read by range.
+        let node = || {
+            let (s3, mut state, _, seg_paths) = single_flight_node(
+                NS,
+                |w| w,
+                |i| {
+                    let filler: Vec<String> = (0..200).map(|j| format!("w{i}x{j}")).collect();
+                    vec![Field::text(
+                        "text",
+                        format!("contract clause {i} {}", filler.join(" ")),
+                    )]
+                },
+            );
+            state.posting_read_mode = doc_spans::ReadMode::Ranged;
+            let unlimited = Arc::new(RequestHydration::new(u64::MAX));
+            for file in ["inverted.idx", "doc_store.offsets"] {
+                state.ensure_files_local(&seg_paths, file, &unlimited);
+            }
+            s3.get_requests.lock().unwrap().clear();
+            (s3, state)
+        };
+        let search = |state: &AppState| {
+            let mut body = query.clone();
+            body["namespace"] = NS.into();
+            handle_search_post(body.to_string().as_bytes(), state)
+        };
+        // `bytes=a-b` is b - a + 1 bytes.
+        let span = |range: &str| {
+            let (a, b) = range
+                .strip_prefix("bytes=")
+                .unwrap()
+                .split_once('-')
+                .unwrap();
+            b.parse::<u64>().unwrap() - a.parse::<u64>().unwrap() + 1
+        };
+
+        // Control, unlimited: what scoring reads, then what the page reads.
+        let (s3, state) = node();
+        let resp = search(&state);
+        assert_eq!(status_of(&resp), 200, "{resp}");
+        let requests = s3.get_requests.lock().unwrap().clone();
+        let scoring: u64 = requests
+            .iter()
+            .filter(|(k, _)| k.contains("/postings-"))
+            .map(|(_, r)| span(r.as_deref().unwrap()))
+            .sum();
+        let page = requests
+            .iter()
+            .filter(|(k, _)| k.ends_with("/doc_store.bin"))
+            .map(|(_, r)| span(r.as_deref().unwrap()))
+            .min()
+            .expect("the page reads doc-store spans");
+        assert!(scoring > 0, "scoring reads posting spans: {requests:?}");
+
+        // Room for every scoring read, one byte short of the first page read
+        // (which alone still fits: this is a summed shed, not never-servable).
+        let (_s3, mut state) = node();
+        state.hydrate_request_max_bytes = scoring + page - 1;
+        let resp = search(&state);
+        assert_eq!(status_of(&resp), 429, "{resp}");
+        let body = body_of(&resp);
+        assert_eq!(
+            body["details"]["reason"], "search_hydration_limit",
+            "{body}"
+        );
+        assert!(
+            state.warming.tracker.namespace(NS).is_some(),
+            "a search shed after scoring must register its namespace"
+        );
+    }
+
     /// RC7 review blocker: a range read that fails (not shed) falls back to
     /// the whole file. That whole file being larger than the ceiling is not
     /// "never servable" — the retry's range read usually succeeds — so the
