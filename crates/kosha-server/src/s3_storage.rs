@@ -161,40 +161,6 @@ fn read_body_failed(message: String) -> KoshaError {
     KoshaError::storage_unavailable(message, false)
 }
 
-/// A `DeleteObjects` answer that refused some keys (a 200 whose body lists
-/// per-key errors) as a [`KoshaError`]: transient when every refusal
-/// carries a transient code (`SlowDown`, `InternalError`,
-/// `ServiceUnavailable`), so a retry would delete them; otherwise
-/// permanent (`AccessDenied`), as before.
-fn delete_objects_failed(errors: &[aws_sdk_s3::types::Error], message: String) -> KoshaError {
-    let transient = |code: &str| {
-        THROTTLING_S3_CODES.contains(&code)
-            || TIMEOUT_S3_CODES.contains(&code)
-            || matches!(code, "InternalError" | "ServiceUnavailable")
-    };
-    if errors.iter().all(|e| e.code().is_some_and(transient)) {
-        KoshaError::storage_unavailable(message, true)
-    } else {
-        KoshaError::NotFound(message)
-    }
-}
-
-/// [`log_s3_error`] for `GetObject`, without the log line for a missing
-/// key: callers ask for objects that may legitimately be absent (a
-/// segment's commit marker, GC probes) and report that themselves.
-fn log_get_object_error<R>(
-    key: &str,
-    e: &aws_sdk_s3::error::SdkError<aws_sdk_s3::operation::get_object::GetObjectError, R>,
-) -> String
-where
-    R: std::fmt::Debug,
-{
-    if e.as_service_error().is_some_and(|se| se.is_no_such_key()) {
-        return e.to_string();
-    }
-    log_s3_error("get_object", key, e)
-}
-
 /// Join a configured key prefix with a logical (unprefixed) path, the same
 /// way for every call site — `S3Storage::s3_key` and the concurrent fetch
 /// path in `read_many` both delegate here so they can't drift apart.
@@ -220,10 +186,6 @@ fn logical_path_of_key(key_prefix: &str, key: &str) -> Option<String> {
     (!rest.is_empty()).then(|| rest.to_string())
 }
 
-/// Configuration for the S3-backed segment store.
-/// The XML (S3-interoperable) endpoint of Google Cloud Storage (#816).
-pub const GCS_XML_ENDPOINT: &str = "https://storage.googleapis.com";
-
 /// `KOSHA_OBJECT_STORE`: `s3` (the default) or `gcs` (#816).
 pub fn object_store_is_gcs(raw: Option<&str>) -> Result<bool, String> {
     match raw.map(str::trim) {
@@ -233,66 +195,29 @@ pub fn object_store_is_gcs(raw: Option<&str>) -> Result<bool, String> {
     }
 }
 
-/// `DeleteObjects`, or one `DeleteObject` per key on GCS, whose XML API has
-/// no multi-object delete. Errors are logged and classified
-/// ([`s3_error`]).
-pub(crate) async fn send_delete(
-    client: &aws_sdk_s3::Client,
-    bucket: &str,
-    delete: aws_sdk_s3::types::Delete,
-    gcs: bool,
-) -> Result<aws_sdk_s3::operation::delete_objects::DeleteObjectsOutput, KoshaError> {
-    if !gcs {
-        return client
-            .delete_objects()
-            .bucket(bucket)
-            .delete(delete)
-            .send()
-            .await
-            .map_err(|e| {
-                let short = log_s3_error("delete_objects", bucket, &e);
-                s3_error(&e, format!("S3 delete_objects: {short}"))
-            });
-    }
-    for object in delete.objects() {
-        let mut request = client.delete_object().bucket(bucket).key(object.key());
-        if let Some(version) = object.version_id() {
-            request = request.version_id(version);
-        }
-        match request.send().await {
-            Ok(_) => {}
-            Err(e) if e.raw_response().is_some_and(|r| r.status().as_u16() == 404) => {}
-            Err(e) => {
-                let short = log_s3_error("delete_object", object.key(), &e);
-                return Err(s3_error(&e, format!("S3 delete_objects: {short}")));
-            }
-        }
-    }
-    Ok(aws_sdk_s3::operation::delete_objects::DeleteObjectsOutput::builder().build())
-}
-
 #[derive(Debug, Clone)]
 pub struct S3Config {
     pub bucket: String,
     pub prefix: String,
-    /// Custom endpoint (e.g. `http://minio:9000`). Empty → real AWS.
+    /// Custom endpoint (e.g. `http://minio:9000` for S3, `http://fake-gcs:4443`
+    /// for GCS). `None` → real AWS S3 or `https://storage.googleapis.com`.
     pub endpoint: Option<String>,
     /// Force path-style URLs (`http://endpoint/bucket/key`). Required for MinIO.
     pub force_path_style: bool,
-    /// Optional static credentials. When `None`, the AWS SDK default chain is used.
+    /// Optional static credentials for S3. When `None`, the AWS SDK default chain is used.
     pub access_key: Option<String>,
     pub secret_key: Option<String>,
     pub region: Option<String>,
-    /// Server-side encryption requested on every write (#343).
+    /// Server-side encryption / CMEK requested on every write (#343).
     pub sse: SseConfig,
-    /// Google Cloud Storage through its XML API (`KOSHA_OBJECT_STORE=gcs`).
+    /// Google Cloud Storage native JSON API v1 (`KOSHA_OBJECT_STORE=gcs`, #816).
     pub gcs: bool,
 }
 
 impl S3Config {
     /// Resolve config from process environment.
     ///
-    /// Returns `None` when `KOSHA_S3_BUCKET` is unset (S3 disabled).
+    /// Returns `None` when no bucket is configured (object store disabled).
     ///
     /// Fails closed: an invalid encryption setting (see [`sse`]) exits the
     /// process instead of starting a node that would write objects without
@@ -301,7 +226,7 @@ impl S3Config {
         match Self::try_from_env() {
             Ok(config) => config,
             Err(e) => {
-                eprintln!("FATAL: invalid S3 encryption config: {e}");
+                eprintln!("FATAL: invalid object-store config: {e}");
                 std::process::exit(1)
             }
         }
@@ -321,11 +246,35 @@ impl S3Config {
             return Ok(None);
         };
         let prefix = std::env::var("KOSHA_S3_PREFIX").unwrap_or_default();
+        let sse = SseConfig::from_env()?;
+        // Encryption in transit (#343): `KOSHA_INTERNAL_TLS=required` refuses a
+        // plain-HTTP custom endpoint on both S3 and GCS.
+        crate::internal_tls::check_s3_endpoint_env()?;
+
+        if gcs {
+            let endpoint = std::env::var("KOSHA_GCS_ENDPOINT")
+                .ok()
+                .or_else(|| std::env::var("STORAGE_EMULATOR_HOST").ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(|s| crate::object_store::gcs::normalize_endpoint(Some(&s)));
+            return Ok(Some(Self {
+                bucket,
+                prefix,
+                endpoint,
+                force_path_style: false,
+                access_key: None,
+                secret_key: None,
+                region: None,
+                sse,
+                gcs: true,
+            }));
+        }
+
         let endpoint = std::env::var("KOSHA_S3_ENDPOINT")
             .ok()
             .or_else(|| std::env::var("AWS_ENDPOINT_URL").ok())
-            .filter(|s| !s.is_empty())
-            .or_else(|| gcs.then(|| GCS_XML_ENDPOINT.to_string()));
+            .filter(|s| !s.is_empty());
         let force_path_style = match std::env::var("KOSHA_S3_FORCE_PATH_STYLE") {
             Ok(v) => matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"),
             // MinIO and most S3-compatible stores need path-style.
@@ -350,21 +299,6 @@ impl S3Config {
                 }
             });
 
-        let gcs_var = |name: &str| std::env::var(name).ok().filter(|s| !s.is_empty());
-        let (access_key, secret_key, region) = if gcs {
-            (
-                gcs_var("KOSHA_GCS_HMAC_ACCESS_ID").or(access_key),
-                gcs_var("KOSHA_GCS_HMAC_SECRET").or(secret_key),
-                Some(gcs_var("KOSHA_GCS_REGION").unwrap_or_else(|| "auto".into())),
-            )
-        } else {
-            (access_key, secret_key, region)
-        };
-        let sse = SseConfig::from_env()?;
-        // Encryption in transit to S3 (#343): `KOSHA_INTERNAL_TLS=required`
-        // refuses a plain-HTTP custom endpoint.
-        crate::internal_tls::check_s3_endpoint_env()?;
-
         Ok(Some(Self {
             bucket,
             prefix,
@@ -374,7 +308,7 @@ impl S3Config {
             secret_key,
             region,
             sse,
-            gcs,
+            gcs: false,
         }))
     }
 }
@@ -457,10 +391,86 @@ pub mod sse {
         }
     }
 
+    /// Hot-reloadable backing file for `KOSHA_S3_TENANT_KMS_KEYS_FILE` (#990).
+    /// Reloads automatically when the file's `(mtime, len)` changes, keeping the
+    /// last known good map if a reload read or JSON parse fails.
+    struct TenantKeysFile {
+        path: std::path::PathBuf,
+        modified: Option<std::time::SystemTime>,
+        len: u64,
+        keys: BTreeMap<String, String>,
+    }
+
+    impl TenantKeysFile {
+        fn load(path: std::path::PathBuf) -> Result<Self, String> {
+            let meta = std::fs::metadata(&path).map_err(|e| {
+                format!(
+                    "{TENANT_KEYS_FILE_ENV}: cannot read {}: {e}",
+                    path.display()
+                )
+            })?;
+            let raw = std::fs::read_to_string(&path).map_err(|e| {
+                format!(
+                    "{TENANT_KEYS_FILE_ENV}: cannot read {}: {e}",
+                    path.display()
+                )
+            })?;
+            let keys = parse_tenant_keys_json(&raw)
+                .map_err(|e| format!("{TENANT_KEYS_FILE_ENV} ({}): {e}", path.display()))?;
+            Ok(Self {
+                path,
+                modified: meta.modified().ok(),
+                len: meta.len(),
+                keys,
+            })
+        }
+
+        fn maybe_reload_if_changed(cell: &std::sync::RwLock<Self>) {
+            let (path, prev_mod, prev_len) = {
+                let guard = cell.read().unwrap_or_else(|e| e.into_inner());
+                (guard.path.clone(), guard.modified, guard.len)
+            };
+            let Ok(meta) = std::fs::metadata(&path) else {
+                return;
+            };
+            let cur_mod = meta.modified().ok();
+            let cur_len = meta.len();
+            if cur_mod == prev_mod && cur_len == prev_len {
+                return;
+            }
+            let Ok(raw) = std::fs::read_to_string(&path) else {
+                eprintln!(
+                    "WARN: failed to re-read {TENANT_KEYS_FILE_ENV} ({}) — keeping previous tenant KMS keys",
+                    path.display()
+                );
+                return;
+            };
+            match parse_tenant_keys_json(&raw) {
+                Ok(keys) => {
+                    let count = keys.len();
+                    let mut guard = cell.write().unwrap_or_else(|e| e.into_inner());
+                    guard.modified = cur_mod;
+                    guard.len = cur_len;
+                    guard.keys = keys;
+                    eprintln!(
+                        "INFO: reloaded {TENANT_KEYS_FILE_ENV} ({}): {count} tenant KMS keys active",
+                        path.display()
+                    );
+                }
+                Err(e) => {
+                    eprintln!(
+                        "WARN: failed to parse reloaded {TENANT_KEYS_FILE_ENV} ({}): {e} — keeping previous tenant KMS keys",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
+
     /// Resolved, validated encryption settings. `Debug` prints a summary
     /// (mode, whether a default key is set, how many tenant keys), never
     /// the key ids.
-    #[derive(Clone, Default, PartialEq, Eq)]
+    #[derive(Clone, Default)]
     pub struct SseConfig {
         pub mode: SseMode,
         /// KMS key for objects with no per-tenant key. `None` with
@@ -468,9 +478,22 @@ pub mod sse {
         pub default_kms_key_id: Option<String>,
         /// `Some` sends `x-amz-server-side-encryption-bucket-key-enabled`.
         pub bucket_key_enabled: Option<bool>,
-        /// Per-tenant KMS keys (BYOK), keyed by tenant id.
+        /// Per-tenant KMS keys (BYOK), keyed by tenant id (initial snapshot).
         pub tenant_kms_keys: BTreeMap<String, String>,
+        /// Live-reloading file state when loaded from `KOSHA_S3_TENANT_KMS_KEYS_FILE`.
+        tenant_keys_file: Option<std::sync::Arc<std::sync::RwLock<TenantKeysFile>>>,
     }
+
+    impl PartialEq for SseConfig {
+        fn eq(&self, other: &Self) -> bool {
+            self.mode == other.mode
+                && self.default_kms_key_id == other.default_kms_key_id
+                && self.bucket_key_enabled == other.bucket_key_enabled
+                && self.tenant_kms_keys == other.tenant_kms_keys
+        }
+    }
+
+    impl Eq for SseConfig {}
 
     impl Debug for SseConfig {
         fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
@@ -513,20 +536,22 @@ pub mod sse {
                 .transpose()?;
             let inline = get(TENANT_KEYS_ENV);
             let file = get(TENANT_KEYS_FILE_ENV);
-            let tenant_kms_keys = match (&inline, &file) {
+            let (tenant_kms_keys, tenant_keys_file) = match (&inline, &file) {
                 (Some(_), Some(_)) => {
                     return Err(format!(
                         "set only one of {TENANT_KEYS_ENV} and {TENANT_KEYS_FILE_ENV}"
                     ))
                 }
-                (Some(raw), None) => parse_tenant_keys(raw)?,
+                (Some(raw), None) => (parse_tenant_keys(raw)?, None),
                 (None, Some(path)) => {
-                    let raw = std::fs::read_to_string(path)
-                        .map_err(|e| format!("{TENANT_KEYS_FILE_ENV}: cannot read {path}: {e}"))?;
-                    parse_tenant_keys_json(&raw)
-                        .map_err(|e| format!("{TENANT_KEYS_FILE_ENV} ({path}): {e}"))?
+                    let loaded = TenantKeysFile::load(std::path::PathBuf::from(path))?;
+                    let snapshot = loaded.keys.clone();
+                    (
+                        snapshot,
+                        Some(std::sync::Arc::new(std::sync::RwLock::new(loaded))),
+                    )
                 }
-                (None, None) => BTreeMap::new(),
+                (None, None) => (BTreeMap::new(), None),
             };
 
             if mode != SseMode::AwsKms {
@@ -549,6 +574,7 @@ pub mod sse {
                 default_kms_key_id,
                 bucket_key_enabled,
                 tenant_kms_keys,
+                tenant_keys_file,
             })
         }
 
@@ -559,6 +585,19 @@ pub mod sse {
         /// destination path.
         pub fn for_path(&self, logical_path: &str) -> Option<ObjectSse> {
             self.for_tenant(tenant_of_path(logical_path))
+        }
+
+        fn lookup_tenant_kms_key(&self, tenant: &str) -> Option<String> {
+            if let Some(ref cell) = self.tenant_keys_file {
+                TenantKeysFile::maybe_reload_if_changed(cell);
+                return cell
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .keys
+                    .get(tenant)
+                    .cloned();
+            }
+            self.tenant_kms_keys.get(tenant).cloned()
         }
 
         /// The SSE headers for an object of `tenant` (`None`: an object
@@ -574,9 +613,8 @@ pub mod sse {
                 SseMode::AwsKms => Some(ObjectSse {
                     algorithm: ServerSideEncryption::AwsKms,
                     kms_key_id: tenant
-                        .and_then(|t| self.tenant_kms_keys.get(t))
-                        .or(self.default_kms_key_id.as_ref())
-                        .cloned(),
+                        .and_then(|t| self.lookup_tenant_kms_key(t))
+                        .or_else(|| self.default_kms_key_id.clone()),
                     bucket_key_enabled: self.bucket_key_enabled,
                 }),
             }
@@ -895,6 +933,49 @@ pub mod sse {
         }
 
         #[test]
+        fn tenant_keys_file_hot_reloads_and_keeps_last_good_on_error() {
+            let dir = std::env::temp_dir().join(format!(
+                "kosha-sse-hotreload-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("keys.json");
+            let beta_key = "arn:aws:kms:us-east-1:111122223333:key/beta-rotated";
+            std::fs::write(&path, format!(r#"{{"acme": "{ACME_KEY}"}}"#)).unwrap();
+            let cfg = parse(&[
+                (SSE_ENV, "aws:kms"),
+                (TENANT_KEYS_FILE_ENV, path.to_str().unwrap()),
+            ])
+            .unwrap();
+            assert_eq!(
+                cfg.for_path("acme/d/s/f").unwrap().kms_key_id.as_deref(),
+                Some(ACME_KEY)
+            );
+            assert_eq!(cfg.for_path("beta/d/s/f").unwrap().kms_key_id, None);
+
+            // Update file (different length -> guaranteed stat change even within same mtime tick).
+            std::fs::write(
+                &path,
+                format!(r#"{{"acme": "{ACME_KEY}", "beta": "{beta_key}"}}"#),
+            )
+            .unwrap();
+            assert_eq!(
+                cfg.for_path("beta/d/s/f").unwrap().kms_key_id.as_deref(),
+                Some(beta_key)
+            );
+
+            // Corrupt update keeps last-known-good map without crashing or dropping keys.
+            std::fs::write(&path, "{not-valid-json").unwrap();
+            assert_eq!(
+                cfg.for_path("beta/d/s/f").unwrap().kms_key_id.as_deref(),
+                Some(beta_key)
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
         fn malformed_settings_fail_closed() {
             let kms = (SSE_ENV, "aws:kms");
             for (vars, needle) in [
@@ -946,36 +1027,36 @@ pub mod sse {
 
 type TenantKmsKeyLookup = dyn Fn(&str) -> Result<Option<String>, KoshaError> + Send + Sync;
 
-/// S3-backed storage that wraps a local cache and uploads/downloads
-/// segment files to/from an S3 bucket.
+/// Object-store-backed storage (AWS S3 / S3-compatible / Google Cloud Storage)
+/// that wraps a local cache and uploads/downloads segment files through
+/// [`crate::object_store::ObjectStore`].
 ///
 /// Write path:
 ///   1. Write to local cache (fast, synchronous)
-///   2. Upload to S3 (async, via tokio::runtime::Runtime)
+///   2. Upload to object store (async, via tokio::runtime::Runtime)
 ///
 /// Read path:
 ///   1. Check local cache first
-///   2. On miss, download from S3 to local cache, then serve
+///   2. On miss, download from object store to local cache, then serve
 pub struct S3Storage {
-    gcs: bool,
+    store: Arc<dyn crate::object_store::ObjectStore>,
     local: LocalStorage,
     bucket: String,
     prefix: String,
     rt: tokio::runtime::Runtime,
-    client: aws_sdk_s3::Client,
-    /// What every GET goes through: `client` with GET deadlines.
-    get: GetClient,
-    custom_endpoint: bool,
-    /// `S3Config::endpoint` (else `AWS_ENDPOINT_URL_S3`), for
-    /// [`Self::journal_identity`].
+    /// Custom endpoint (or `AWS_ENDPOINT_URL_S3`), for [`Self::journal_identity`].
     endpoint: Option<String>,
     sse: SseConfig,
     tenant_kms_key_lookup: Option<Box<TenantKmsKeyLookup>>,
+    /// Retained in tests for S3 SDK client override helpers (`with_sdk_retry`, etc.).
+    #[cfg(test)]
+    s3_client_for_tests: Option<(aws_sdk_s3::Client, bool, GetTimeouts)>,
 }
 
 impl Debug for S3Storage {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("S3Storage")
+            .field("backend", &self.store.kind().name())
             .field("bucket", &self.bucket)
             .field("prefix", &self.prefix)
             .field("local_root", &self.local.root)
@@ -985,91 +1066,188 @@ impl Debug for S3Storage {
 }
 
 impl S3Storage {
-    /// Create a new S3 storage backend from resolved [`S3Config`].
+    /// Create a new object-store storage backend from resolved [`S3Config`].
     pub async fn new(local_root: PathBuf, config: S3Config) -> Result<Self, KoshaError> {
-        let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest());
-        if let Some(ref region) = config.region {
-            loader = loader.region(aws_config::Region::new(region.clone()));
-        }
-        if let (Some(key), Some(secret)) = (&config.access_key, &config.secret_key) {
-            let creds = aws_sdk_s3::config::Credentials::new(key, secret, None, None, "kosha-env");
-            loader = loader.credentials_provider(creds);
-        }
-        let shared = loader.load().await;
-
-        let mut s3_builder = aws_sdk_s3::config::Builder::from(&shared);
-        if let Some(ref endpoint) = config.endpoint {
-            s3_builder = s3_builder.endpoint_url(endpoint);
-        }
-        if config.force_path_style {
-            s3_builder = s3_builder.force_path_style(true);
-        }
-        if config.gcs {
-            // The GCS XML API rejects the SDK's default flexible checksums.
-            s3_builder = s3_builder
-                .request_checksum_calculation(
-                    aws_sdk_s3::config::RequestChecksumCalculation::WhenRequired,
+        let timeouts = GetTimeouts::from_env()?;
+        let (store, endpoint): (Arc<dyn crate::object_store::ObjectStore>, Option<String>) =
+            if config.gcs {
+                let gcs = crate::object_store::gcs::GcsObjectStore::new(
+                    config.bucket.clone(),
+                    config.prefix.clone(),
+                    config.endpoint.clone(),
+                    timeouts,
+                    &crate::s3_metrics::GLOBAL,
                 )
-                .response_checksum_validation(
-                    aws_sdk_s3::config::ResponseChecksumValidation::WhenRequired,
-                );
-        }
-        // Counts every request this client sends, retries included, for
-        // `kosha_s3_*` (`s3_metrics`). Every S3 call goes through this one
-        // client (the WAL and namespace migration share it).
-        s3_builder = s3_builder.interceptor(crate::s3_metrics::RequestCounter::new(
-            &crate::s3_metrics::GLOBAL,
-            &config.bucket,
-            &config.prefix,
-        ));
-        let client = aws_sdk_s3::Client::from_conf(s3_builder.build());
+                .map_err(|e| {
+                    KoshaError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, e))
+                })?;
+                (Arc::new(gcs), config.endpoint.clone())
+            } else {
+                let s3 = crate::object_store::s3::S3ObjectStore::new(
+                    &config,
+                    timeouts,
+                    &crate::s3_metrics::GLOBAL,
+                )
+                .await
+                .map_err(|e| {
+                    KoshaError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, e))
+                })?;
+                #[cfg(test)]
+                let s3_client_for_tests =
+                    Some((s3.client().clone(), config.endpoint.is_some(), timeouts));
+                let endpoint = config.endpoint.clone().or_else(|| {
+                    std::env::var("AWS_ENDPOINT_URL_S3")
+                        .ok()
+                        .filter(|s| !s.is_empty())
+                });
+                let local = LocalStorage::new(local_root);
+                let rt = tokio::runtime::Runtime::new().map_err(|e| {
+                    KoshaError::NotFound(format!("failed to create tokio runtime: {e}"))
+                })?;
+                println!("S3 server-side encryption: {}", config.sse.describe());
+                return Ok(Self {
+                    store: Arc::new(s3),
+                    local,
+                    bucket: config.bucket,
+                    prefix: config.prefix,
+                    rt,
+                    endpoint,
+                    sse: config.sse,
+                    tenant_kms_key_lookup: None,
+                    #[cfg(test)]
+                    s3_client_for_tests,
+                });
+            };
 
         let local = LocalStorage::new(local_root);
         let rt = tokio::runtime::Runtime::new()
             .map_err(|e| KoshaError::NotFound(format!("failed to create tokio runtime: {e}")))?;
 
-        println!("S3 server-side encryption: {}", config.sse.describe());
+        println!("Object-store encryption: {}", config.sse.describe());
 
-        let get = GetClient::new(&client, GetTimeouts::from_env()?);
         Ok(Self {
+            store,
             local,
             bucket: config.bucket,
             prefix: config.prefix,
             rt,
-            client,
-            get,
-            custom_endpoint: config.endpoint.is_some(),
-            // The SDK also honours the S3-only override.
-            endpoint: config.endpoint.clone().or_else(|| {
-                std::env::var("AWS_ENDPOINT_URL_S3")
-                    .ok()
-                    .filter(|s| !s.is_empty())
-            }),
-            gcs: config.gcs,
+            endpoint,
             sse: config.sse,
             tenant_kms_key_lookup: None,
+            #[cfg(test)]
+            s3_client_for_tests: None,
         })
+    }
+
+    /// Build [`S3Storage`] over any [`crate::object_store::ObjectStore`]
+    /// implementation (used by GCS, in-memory, and conformance tests).
+    #[cfg(test)]
+    pub(crate) fn from_object_store(
+        local_root: PathBuf,
+        store: Arc<dyn crate::object_store::ObjectStore>,
+        prefix: String,
+        endpoint: Option<String>,
+        sse: SseConfig,
+    ) -> Result<Self, KoshaError> {
+        let bucket = store.bucket().to_string();
+        let local = LocalStorage::new(local_root);
+        let rt = tokio::runtime::Runtime::new()
+            .map_err(|e| KoshaError::NotFound(format!("failed to create tokio runtime: {e}")))?;
+        Ok(Self {
+            store,
+            local,
+            bucket,
+            prefix,
+            rt,
+            endpoint,
+            sse,
+            tenant_kms_key_lookup: None,
+            s3_client_for_tests: None,
+        })
+    }
+
+    /// Build [`S3Storage`] over a pre-configured `aws_sdk_s3::Client` (tests).
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_s3_client(
+        local_root: PathBuf,
+        client: aws_sdk_s3::Client,
+        bucket: String,
+        prefix: String,
+        custom_endpoint: bool,
+        endpoint: Option<String>,
+        sse: SseConfig,
+        timeouts: GetTimeouts,
+    ) -> Self {
+        let store = Arc::new(crate::object_store::s3::S3ObjectStore::from_client(
+            client.clone(),
+            bucket.clone(),
+            custom_endpoint,
+            timeouts,
+        ));
+        Self {
+            store,
+            local: LocalStorage::new(local_root),
+            bucket,
+            prefix,
+            rt: tokio::runtime::Runtime::new().unwrap(),
+            endpoint,
+            sse,
+            tenant_kms_key_lookup: None,
+            s3_client_for_tests: Some((client, custom_endpoint, timeouts)),
+        }
     }
 
     /// This store with the SDK retrying per `retry` instead of its
     /// defaults (tests: fast backoff against an injected fault).
     #[cfg(test)]
     pub(crate) fn with_sdk_retry(mut self, retry: aws_sdk_s3::config::retry::RetryConfig) -> Self {
-        let config = self
-            .client
-            .config()
-            .to_builder()
-            .retry_config(retry)
-            .build();
-        self.client = aws_sdk_s3::Client::from_conf(config);
-        self.get = GetClient::new(&self.client, self.get.timeouts);
+        let (client, custom_endpoint, timeouts) = self
+            .s3_client_for_tests
+            .take()
+            .expect("with_sdk_retry requires S3 backend");
+        let config = client.config().to_builder().retry_config(retry).build();
+        let client = aws_sdk_s3::Client::from_conf(config);
+        self.store = Arc::new(crate::object_store::s3::S3ObjectStore::from_client(
+            client.clone(),
+            self.bucket.clone(),
+            custom_endpoint,
+            timeouts,
+        ));
+        self.s3_client_for_tests = Some((client, custom_endpoint, timeouts));
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_custom_endpoint(mut self, custom_endpoint: bool) -> Self {
+        let (client, _, timeouts) = self
+            .s3_client_for_tests
+            .take()
+            .expect("with_custom_endpoint requires S3 backend");
+        self.store = Arc::new(crate::object_store::s3::S3ObjectStore::from_client(
+            client.clone(),
+            self.bucket.clone(),
+            custom_endpoint,
+            timeouts,
+        ));
+        self.s3_client_for_tests = Some((client, custom_endpoint, timeouts));
         self
     }
 
     /// This store with GET deadlines `timeouts` (tests: a stalled store).
     #[cfg(test)]
     pub(crate) fn with_get_timeouts(mut self, timeouts: GetTimeouts) -> Self {
-        self.get = GetClient::new(&self.client, timeouts);
+        let (client, custom_endpoint, _) = self
+            .s3_client_for_tests
+            .take()
+            .expect("with_get_timeouts requires S3 backend");
+        self.store = Arc::new(crate::object_store::s3::S3ObjectStore::from_client(
+            client.clone(),
+            self.bucket.clone(),
+            custom_endpoint,
+            timeouts,
+        ));
+        self.s3_client_for_tests = Some((client, custom_endpoint, timeouts));
         self
     }
 
@@ -1080,8 +1258,11 @@ impl S3Storage {
         mut self,
         counts: &'static crate::s3_metrics::S3RequestCounts,
     ) -> Self {
-        let config = self
-            .client
+        let (client, custom_endpoint, timeouts) = self
+            .s3_client_for_tests
+            .take()
+            .expect("with_request_counts requires S3 backend");
+        let config = client
             .config()
             .to_builder()
             .interceptor(crate::s3_metrics::RequestCounter::new(
@@ -1090,10 +1271,20 @@ impl S3Storage {
                 &self.prefix,
             ))
             .build();
-        self.client = aws_sdk_s3::Client::from_conf(config);
-        // GETs go through their own client (#887), derived from `client`.
-        self.get = GetClient::new(&self.client, self.get.timeouts);
+        let client = aws_sdk_s3::Client::from_conf(config);
+        self.store = Arc::new(crate::object_store::s3::S3ObjectStore::from_client(
+            client.clone(),
+            self.bucket.clone(),
+            custom_endpoint,
+            timeouts,
+        ));
+        self.s3_client_for_tests = Some((client, custom_endpoint, timeouts));
         self
+    }
+
+    /// The underlying multi-cloud [`crate::object_store::ObjectStore`].
+    pub(crate) fn store(&self) -> Arc<dyn crate::object_store::ObjectStore> {
+        Arc::clone(&self.store)
     }
 
     /// The encryption settings every write uses (#343).
@@ -1123,14 +1314,62 @@ impl S3Storage {
         Ok(headers)
     }
 
+    /// Resolve SSE headers for a batch of logical paths before entering
+    /// `self.rt.block_on(...)`: `tenant_kms_key_lookup` calls into the control
+    /// store (`PgStore::tenant_kms_key_id`), which runs its own Tokio
+    /// `block_on` and panics if invoked from inside `self.rt`.
+    ///
+    /// Deduplicates lookups per tenant within the batch so a multi-segment
+    /// upload makes one control-plane query per tenant instead of one per
+    /// segment or file.
+    fn resolve_sse_batch<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a str>,
+    ) -> Vec<Result<Option<ObjectSse>, KoshaError>> {
+        let mut by_tenant: std::collections::HashMap<Option<String>, Option<ObjectSse>> =
+            std::collections::HashMap::new();
+        let mut failed_tenants: std::collections::HashMap<Option<String>, String> =
+            std::collections::HashMap::new();
+        paths
+            .into_iter()
+            .map(|path| {
+                let tenant = sse::tenant_of_path(path).map(str::to_owned);
+                if let Some(sse) = by_tenant.get(&tenant) {
+                    return Ok(sse.clone());
+                }
+                if let Some(msg) = failed_tenants.get(&tenant) {
+                    return Err(KoshaError::ControlPlane(msg.clone()));
+                }
+                match self.sse_for_path(path) {
+                    Ok(sse) => {
+                        by_tenant.insert(tenant, sse.clone());
+                        Ok(sse)
+                    }
+                    Err(e) => {
+                        failed_tenants.insert(tenant, e.to_string());
+                        Err(e)
+                    }
+                }
+            })
+            .collect()
+    }
+
     #[cfg(feature = "postgres")]
     pub fn set_tenant_kms_key_store(&mut self, store: kosha_control::PgStore) {
         self.tenant_kms_key_lookup = Some(Box::new(move |tenant| store.tenant_kms_key_id(tenant)));
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_tenant_kms_key_lookup_for_test(
+        &mut self,
+        lookup: impl Fn(&str) -> Result<Option<String>, KoshaError> + Send + Sync + 'static,
+    ) {
+        self.tenant_kms_key_lookup = Some(Box::new(lookup));
+    }
+
     /// Whether the store is GCS (`KOSHA_OBJECT_STORE=gcs`).
     pub fn is_gcs(&self) -> bool {
-        self.gcs
+        self.store.kind() == crate::object_store::StoreBackendKind::Gcs
     }
 
     pub fn bucket(&self) -> &str {
@@ -1141,7 +1380,7 @@ impl S3Storage {
     /// about: its records say nothing about any other store, including one
     /// with the same bucket and prefix behind another endpoint.
     pub fn journal_identity(&self) -> String {
-        let scheme = if self.gcs { "gs" } else { "s3" };
+        let scheme = self.store.kind().scheme();
         match &self.endpoint {
             Some(endpoint) => format!("{scheme}://{}/{}@{endpoint}", self.bucket, self.prefix),
             None => format!("{scheme}://{}/{}", self.bucket, self.prefix),
@@ -1152,8 +1391,13 @@ impl S3Storage {
         &self.prefix
     }
 
+    #[cfg(test)]
     pub fn client(&self) -> &aws_sdk_s3::Client {
-        &self.client
+        &self
+            .s3_client_for_tests
+            .as_ref()
+            .expect("client() requires S3 backend")
+            .0
     }
 
     pub fn s3_key(&self, path: &str) -> String {
@@ -1161,24 +1405,23 @@ impl S3Storage {
     }
 
     pub(crate) fn read_uncached(&self, path: &str) -> Result<Vec<u8>, KoshaError> {
-        self.rt.block_on(Self::read_remote_bytes(
-            &self.get,
-            &self.bucket,
-            &self.s3_key(path),
-        ))
+        let store = self.store();
+        let key = self.s3_key(path);
+        self.rt
+            .block_on(async move { Self::read_remote_bytes(&store, &key).await })
     }
 
     pub(crate) fn namespace_centroid_source(
         &self,
     ) -> impl Fn(&str) -> Option<Vec<u8>> + Send + Sync + 'static {
         let runtime = self.rt.handle().clone();
-        let get = self.get.clone();
-        let bucket = self.bucket.clone();
+        let store = self.store();
         let prefix = self.prefix.clone();
         move |path| {
             let key = join_s3_key(&prefix, path);
+            let store = Arc::clone(&store);
             runtime
-                .block_on(Self::read_remote_bytes(&get, &bucket, &key))
+                .block_on(async move { Self::read_remote_bytes(&store, &key).await })
                 .ok()
         }
     }
@@ -1237,10 +1480,32 @@ impl S3Storage {
         let bytes = Arc::new(tokio::sync::Semaphore::new(0));
         let mut budget_kib: u64 = 0;
         let mut batch = UploadBatch::default();
+        // Resolve per-tenant SSE headers outside `self.rt.block_on(...)`:
+        // `PgStore::tenant_kms_key_id` drives its own Tokio runtime via
+        // `block_on` and panics if called from inside `self.rt`.
+        let commit_paths: Vec<String> = logical_dirs
+            .iter()
+            .map(|dir| {
+                dir.join(segment_commit::COMMIT_FILE)
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        let mut sse_by_dir = self
+            .resolve_sse_batch(commit_paths.iter().map(String::as_str))
+            .into_iter();
         self.rt.block_on(async {
-            for (i, logical_dir) in logical_dirs.iter().enumerate() {
-                let (mut files, commit_path, sse) = match self.list_segment_files(logical_dir) {
-                    Ok(listed) => listed,
+            for (i, (logical_dir, commit_path)) in logical_dirs.iter().zip(commit_paths).enumerate()
+            {
+                let sse = match sse_by_dir.next().expect("one sse entry per dir") {
+                    Ok(sse) => sse,
+                    Err(e) => {
+                        batch.first_error.get_or_insert(e);
+                        continue;
+                    }
+                };
+                let mut files = match self.list_segment_files(logical_dir) {
+                    Ok(files) => files,
                     Err(e) => {
                         batch.first_error.get_or_insert(e);
                         continue;
@@ -1285,17 +1550,15 @@ impl S3Storage {
                         .await
                         .expect("upload semaphore is never closed");
                     let key = self.s3_key(&logical_dir.join(&name).to_string_lossy());
-                    let (client, bucket, sse, part_slots) = (
-                        self.client.clone(),
-                        self.bucket.clone(),
-                        sse.clone(),
-                        Arc::clone(&part_slots),
-                    );
+                    let (store, sse, part_slots) =
+                        (self.store(), sse.clone(), Arc::clone(&part_slots));
                     batch.tasks.spawn(async move {
                         let _permits = (slot, room);
                         let result = async {
-                            let (uploaded_size, crc32) =
-                                put_local_file(client, bucket, key, path, sse, part_slots).await?;
+                            let (uploaded_size, crc32) = store
+                                .put_file(&key, path, sse, part_slots)
+                                .await
+                                .map_err(crate::object_store::ObjectStoreError::into_kosha_error)?;
                             Ok(segment_commit::CommitFile {
                                 name,
                                 size: uploaded_size,
@@ -1382,7 +1645,7 @@ impl S3Storage {
             ..
         } = segment;
         let key = self.s3_key(&commit_path);
-        let (client, bucket, count) = (self.client.clone(), self.bucket.clone(), Arc::clone(count));
+        let (store, count) = (self.store(), Arc::clone(count));
         let tasks = &mut batch.tasks;
         let started = segment_commit::commit_uploaded_files(files, |commit| {
             self.local.write(&commit_path, &commit)?;
@@ -1391,7 +1654,19 @@ impl S3Storage {
                     .acquire_owned()
                     .await
                     .expect("upload semaphore is never closed");
-                UploadDone::Commit(i, put_bytes(client, bucket, key, commit, sse).await)
+                let res = store
+                    .put_bytes(
+                        &key,
+                        commit,
+                        crate::object_store::PutOptions {
+                            condition: crate::object_store::PutCondition::None,
+                            sse,
+                        },
+                    )
+                    .await
+                    .map(|_| ())
+                    .map_err(crate::object_store::ObjectStoreError::into_kosha_error);
+                UploadDone::Commit(i, res)
             });
             Ok::<_, KoshaError>(())
         });
@@ -1401,14 +1676,13 @@ impl S3Storage {
     }
 
     /// The data files of one local segment directory as `(name, path,
-    /// size)`, sorted by name, with its `_COMMIT` path and SSE. A local
-    /// `_COMMIT` from an earlier attempt is rebuilt, never uploaded ahead
-    /// of the files it vouches for. In-progress atomic-write temps are
-    /// never segment data: writer temps are `.{name}.tmp.{pid}.{n}`,
-    /// hydration temps `{stem}.tmp.{pid}.{n}`. Deletion generations are
-    /// uploaded with the manifest that references them, not as segment
-    /// data, so GC can drop a superseded one without breaking this
-    /// segment's `_COMMIT`.
+    /// size)`, sorted by name. A local `_COMMIT` from an earlier attempt is
+    /// rebuilt, never uploaded ahead of the files it vouches for. In-progress
+    /// atomic-write temps are never segment data: writer temps are
+    /// `.{name}.tmp.{pid}.{n}`, hydration temps `{stem}.tmp.{pid}.{n}`.
+    /// Deletion generations are uploaded with the manifest that references
+    /// them, not as segment data, so GC can drop a superseded one without
+    /// breaking this segment's `_COMMIT`.
     fn list_segment_files(&self, logical_dir: &Path) -> Result<ListedSegment, KoshaError> {
         let local_dir = Path::new(&self.local.root).join(logical_dir);
         let mut files = Vec::new();
@@ -1431,12 +1705,7 @@ impl S3Storage {
             files.push((name, entry.path(), meta.len()));
         }
         files.sort_by(|a, b| a.0.cmp(&b.0));
-        let commit_path = logical_dir
-            .join(segment_commit::COMMIT_FILE)
-            .to_string_lossy()
-            .into_owned();
-        let sse = self.sse_for_path(&commit_path)?;
-        Ok((files, commit_path, sse))
+        Ok(files)
     }
 
     /// Upload local files (relative to the storage root) to the same paths
@@ -1453,6 +1722,11 @@ impl S3Storage {
         let count = Arc::new(tokio::sync::Semaphore::new(upload_concurrency()));
         let part_slots = Arc::new(tokio::sync::Semaphore::new(multipart_part_concurrency()));
         let mut first_error = None;
+        // Resolve SSE outside `self.rt.block_on(...)` so a control-plane KMS
+        // lookup (`PgStore::tenant_kms_key_id`) never nests `block_on`.
+        let mut sse_by_file = self
+            .resolve_sse_batch(logical_paths.iter().map(String::as_str))
+            .into_iter();
         self.rt.block_on(async {
             let mut tasks = tokio::task::JoinSet::new();
             let mut finish = |done: Result<(usize, Result<(), KoshaError>), _>| match done {
@@ -1466,7 +1740,7 @@ impl S3Storage {
                 }
             };
             for (i, logical_path) in logical_paths.iter().enumerate() {
-                let sse = match self.sse_for_path(logical_path) {
+                let sse = match sse_by_file.next().expect("one sse entry per file") {
                     Ok(sse) => sse,
                     Err(e) => {
                         finish(Ok((i, Err(e))));
@@ -1482,16 +1756,14 @@ impl S3Storage {
                     .expect("upload semaphore is never closed");
                 let path = Path::new(&self.local.root).join(logical_path);
                 let key = self.s3_key(logical_path);
-                let (client, bucket, part_slots) = (
-                    self.client.clone(),
-                    self.bucket.clone(),
-                    Arc::clone(&part_slots),
-                );
+                let (store, part_slots) = (self.store(), Arc::clone(&part_slots));
                 tasks.spawn(async move {
                     let _slot = slot;
-                    let result = put_local_file(client, bucket, key, path, sse, part_slots)
+                    let result = store
+                        .put_file(&key, path, sse, part_slots)
                         .await
-                        .map(|_| ());
+                        .map(|_| ())
+                        .map_err(crate::object_store::ObjectStoreError::into_kosha_error);
                     (i, result)
                 });
             }
@@ -1505,24 +1777,25 @@ impl S3Storage {
         }
     }
 
-    /// Upload a local file to S3 at `logical_path`, streaming multipart chunks
-    /// in parallel when larger than [`MULTIPART_THRESHOLD`].
+    /// Upload a local file to object storage at `logical_path`, streaming
+    /// multipart/resumable chunks when larger than [`MULTIPART_THRESHOLD`].
     fn upload_to_s3(&self, local_path: &Path, logical_path: &str) -> Result<(), KoshaError> {
         let sse = self.sse_for_path(logical_path)?;
-        let client = self.client.clone();
-        let bucket = self.bucket.clone();
+        let store = self.store();
         let key = self.s3_key(logical_path);
         let path = local_path.to_path_buf();
         let part_slots = Arc::new(tokio::sync::Semaphore::new(multipart_part_concurrency()));
         self.rt.block_on(async move {
-            put_local_file(client, bucket, key, path, sse, part_slots)
+            store
+                .put_file(&key, path, sse, part_slots)
                 .await
                 .map(|_| ())
+                .map_err(crate::object_store::ObjectStoreError::into_kosha_error)
         })
     }
 
-    /// Upload bytes to S3 at `logical_path` (unprefixed), with its SSE
-    /// headers. Uses multi-part upload for payloads > 5MB.
+    /// Upload bytes to object storage at `logical_path` (unprefixed), with its
+    /// SSE/CMEK headers. Uses multi-part/resumable upload for payloads > 5MB.
     fn upload_bytes(&self, data: Vec<u8>, logical_path: &str) -> Result<(), KoshaError> {
         let sse = self.sse_for_path(logical_path)?;
         self.upload_bytes_with_sse(data, logical_path, sse)
@@ -1534,11 +1807,22 @@ impl S3Storage {
         logical_path: &str,
         sse: Option<ObjectSse>,
     ) -> Result<(), KoshaError> {
-        let client = self.client.clone();
-        let bucket = self.bucket.clone();
+        let store = self.store();
         let key = self.s3_key(logical_path);
-        self.rt
-            .block_on(async move { put_bytes(client, bucket, key, data, sse).await })
+        self.rt.block_on(async move {
+            store
+                .put_bytes(
+                    &key,
+                    data,
+                    crate::object_store::PutOptions {
+                        condition: crate::object_store::PutCondition::None,
+                        sse,
+                    },
+                )
+                .await
+                .map(|_| ())
+                .map_err(crate::object_store::ObjectStoreError::into_kosha_error)
+        })
     }
 
     /// Download multiple logical paths concurrently, bounded by
@@ -1576,9 +1860,8 @@ impl S3Storage {
             return Vec::new();
         }
         let local_root = self.local.root.clone();
-        let bucket = self.bucket.clone();
         let prefix = self.prefix.clone();
-        let get = self.get.clone();
+        let store = self.store();
         let budget = budget.cloned();
         let request = Arc::clone(request);
         let mut pending: std::collections::VecDeque<String> = paths.to_vec().into();
@@ -1592,16 +1875,14 @@ impl S3Storage {
                     let Some(path) = pending.pop_front() else {
                         return;
                     };
-                    let get = get.clone();
-                    let bucket = bucket.clone();
+                    let store = Arc::clone(&store);
                     let prefix = prefix.clone();
                     let local_root = local_root.clone();
                     let budget = budget.clone();
                     let request = Arc::clone(&request);
                     set.spawn(async move {
                         let result =
-                            fetch_one(&get, &bucket, &prefix, &local_root, &path, budget, request)
-                                .await;
+                            fetch_one(&store, &prefix, &local_root, &path, budget, request).await;
                         (path, result)
                     });
                 };
@@ -1627,8 +1908,7 @@ impl S3Storage {
     /// semaphore without a global round barrier).
     pub fn range_client(&self) -> S3RangeClient {
         S3RangeClient {
-            get: self.get.clone(),
-            bucket: self.bucket.clone(),
+            store: self.store(),
             prefix: self.prefix.clone(),
         }
     }
@@ -1640,7 +1920,7 @@ impl S3Storage {
     }
 
     /// Ranged-read counterpart of `read_many`, for page materialization
-    /// (#245): fetch each `(logical_path, offset, length)` range as one S3
+    /// (#245): fetch each `(logical_path, offset, length)` range as one remote
     /// ranged GET (`Range: bytes=offset-offset+length-1`), KBs instead of
     /// the whole object, with the same concurrent fan-out and bounded retry
     /// as whole-file fetches. Bytes are returned, not written: the caller
@@ -1667,27 +1947,22 @@ impl S3Storage {
             return Vec::new();
         }
         let local_root = self.local.root.clone();
-        let bucket = self.bucket.clone();
         let prefix = self.prefix.clone();
-        let get = self.get.clone();
-        let limit = std::sync::Arc::new(tokio::sync::Semaphore::new(max_concurrent.max(1)));
+        let store = self.store();
         let budget = budget.cloned();
 
-        self.rt.block_on(async move {
-            let mut set = tokio::task::JoinSet::new();
-            for (idx, (path, offset, length)) in ranges.iter().enumerate() {
-                let (get, bucket, prefix) = (get.clone(), bucket.clone(), prefix.clone());
+        self.rt
+            .block_on(run_bounded_ranges(ranges.len(), max_concurrent, |idx| {
+                let (path, offset, length) = &ranges[idx];
+                let (store, prefix) = (Arc::clone(&store), prefix.clone());
                 let local_root = local_root.clone();
                 let path = path.clone();
                 let (offset, length) = (*offset, *length);
-                let limit = std::sync::Arc::clone(&limit);
                 let budget = budget.clone();
                 let request = Arc::clone(request);
-                set.spawn(async move {
-                    let _slot = limit.acquire_owned().await;
+                async move {
                     let result = fetch_range_one(
-                        &get,
-                        &bucket,
+                        &store,
                         &prefix,
                         &local_root,
                         &path,
@@ -1697,32 +1972,15 @@ impl S3Storage {
                         &request,
                     )
                     .await;
-                    (idx, path, result)
-                });
-            }
-
-            let mut out: Vec<Result<Vec<u8>, KoshaError>> = (0..ranges.len())
-                .map(|_| Err(KoshaError::NotFound("ranged GET did not complete".into())))
-                .collect();
-            while let Some(joined) = set.join_next().await {
-                if let Ok((idx, path, result)) = joined {
-                    if let Err(ref e) = result {
-                        if !matches!(e, KoshaError::Overloaded(_)) {
-                            eprintln!("WARN: ranged GET of {path} failed: {e}");
-                        }
-                    }
-                    out[idx] = result;
+                    (path, result)
                 }
-            }
-            out
-        })
+            }))
     }
 
-    /// Download a file from S3 to local cache.
+    /// Download a file from object storage to local cache.
     fn download_from_s3(&self, s3_key: &str, local_path: &Path) -> Result<Vec<u8>, KoshaError> {
-        let data = self
-            .rt
-            .block_on(Self::read_remote_bytes(&self.get, &self.bucket, s3_key))?;
+        let store = self.store();
+        let data = self.rt.block_on(Self::read_remote_bytes(&store, s3_key))?;
         if let Some(parent) = local_path.parent() {
             kosha_core::create_dir_named(parent)?;
         }
@@ -1739,26 +1997,14 @@ impl S3Storage {
     }
 
     async fn read_remote_bytes(
-        get: &GetClient,
-        bucket: &str,
+        store: &Arc<dyn crate::object_store::ObjectStore>,
         key: &str,
     ) -> Result<Vec<u8>, KoshaError> {
-        let resp = get
-            .client
-            .get_object()
-            .bucket(bucket)
-            .key(key)
-            .send()
+        store
+            .get_bytes(key, crate::object_store::GetOptions::default())
             .await
-            .map_err(|e| {
-                s3_error(
-                    &e,
-                    format!("S3 get_object: {}", log_get_object_error(key, &e)),
-                )
-            })?;
-
-        let bytes = get.collect(resp, key).await?.into_bytes();
-        Ok(bytes.to_vec())
+            .map(|out| out.bytes)
+            .map_err(crate::object_store::ObjectStoreError::into_kosha_error)
     }
 
     /// List object key basenames (and sizes) under a logical (unprefixed)
@@ -1773,57 +2019,39 @@ impl S3Storage {
         if !prefix.is_empty() && !prefix.ends_with('/') {
             prefix.push('/');
         }
-        let client = self.client.clone();
-        let bucket = self.bucket.clone();
+        let store = self.store();
         let prefix_for_strip = prefix.clone();
 
         self.rt.block_on(async move {
-            Self::list_remote_with_sizes_async(&client, &bucket, &prefix, &prefix_for_strip).await
+            Self::list_remote_with_sizes_async(&store, &prefix, &prefix_for_strip).await
         })
     }
 
     async fn list_remote_with_sizes_async(
-        client: &aws_sdk_s3::Client,
-        bucket: &str,
+        store: &Arc<dyn crate::object_store::ObjectStore>,
         prefix: &str,
         prefix_for_strip: &str,
     ) -> Result<Vec<(String, u64)>, KoshaError> {
-        // Fully paginated: ListObjectsV2 returns at most 1,000 keys per
-        // page. A segment that has collected many deletion generations
-        // (`deletes-*.roaring`, one per upsert batch that tombstones its
-        // rows) can hold more than that, and a single page silently
-        // dropped the rest, so hydration could never load the segment.
         let mut out = Vec::new();
         let mut continuation: Option<String> = None;
         loop {
-            let mut req = client.list_objects_v2().bucket(bucket).prefix(prefix);
-            if let Some(token) = continuation.take() {
-                req = req.continuation_token(token);
-            }
-            let resp = req.send().await.map_err(|e| {
-                s3_error(
-                    &e,
-                    format!(
-                        "S3 list_objects_v2: {}",
-                        log_s3_error("list_objects_v2", prefix, &e)
-                    ),
-                )
-            })?;
-            for obj in resp.contents() {
-                if let Some(key) = obj.key() {
-                    let relative = key
-                        .strip_prefix(prefix_for_strip)
-                        .unwrap_or(key)
-                        .trim_start_matches('/');
-                    // Only immediate children (files), not nested paths.
-                    if !relative.is_empty() && !relative.contains('/') {
-                        let size = obj.size().unwrap_or(0).max(0) as u64;
-                        out.push((relative.to_string(), size));
-                    }
+            let page = store
+                .list_page(prefix, None, continuation.as_deref())
+                .await
+                .map_err(crate::object_store::ObjectStoreError::into_kosha_error)?;
+            for obj in page.objects {
+                let relative = obj
+                    .key
+                    .strip_prefix(prefix_for_strip)
+                    .unwrap_or(&obj.key)
+                    .trim_start_matches('/');
+                // Only immediate children (files), not nested paths.
+                if !relative.is_empty() && !relative.contains('/') {
+                    out.push((relative.to_string(), obj.size));
                 }
             }
-            match resp.next_continuation_token() {
-                Some(t) => continuation = Some(t.to_string()),
+            match page.next_token {
+                Some(t) => continuation = Some(t),
                 None => break,
             }
         }
@@ -1877,20 +2105,16 @@ impl S3Storage {
                 (path.clone(), prefix)
             })
             .collect();
-        let client = self.client.clone();
-        let bucket = self.bucket.clone();
+        let store = self.store();
         let limit = Arc::new(tokio::sync::Semaphore::new(concurrency.max(1)));
         let raw = self.rt.block_on(async move {
             let mut set = tokio::task::JoinSet::new();
             for (idx, (path, prefix)) in prepared.into_iter().enumerate() {
                 let permit = limit.clone().acquire_owned().await.unwrap();
-                let client = client.clone();
-                let bucket = bucket.clone();
+                let store = Arc::clone(&store);
                 set.spawn(async move {
                     let _permit = permit;
-                    let res =
-                        Self::list_remote_with_sizes_async(&client, &bucket, &prefix, &prefix)
-                            .await;
+                    let res = Self::list_remote_with_sizes_async(&store, &prefix, &prefix).await;
                     (idx, path, res)
                 });
             }
@@ -1906,7 +2130,7 @@ impl S3Storage {
         raw.into_iter().map(|(_, path, res)| (path, res)).collect()
     }
 
-    /// Immediate child "directories" under a logical path — the S3
+    /// Immediate child "directories" under a logical path — the
     /// common-prefix listing (delimiter `/`), fully paginated. For a
     /// namespace path this returns its segment ids. `list_with_sizes`
     /// cannot serve this purpose: it returns only immediate child *files*
@@ -1916,44 +2140,28 @@ impl S3Storage {
         if !prefix.is_empty() && !prefix.ends_with('/') {
             prefix.push('/');
         }
-        let client = self.client.clone();
-        let bucket = self.bucket.clone();
+        let store = self.store();
         let prefix_for_strip = prefix.clone();
 
         self.rt.block_on(async move {
             let mut out = Vec::new();
             let mut continuation: Option<String> = None;
             loop {
-                let mut req = client
-                    .list_objects_v2()
-                    .bucket(&bucket)
-                    .prefix(&prefix)
-                    .delimiter("/");
-                if let Some(token) = continuation.take() {
-                    req = req.continuation_token(token);
-                }
-                let resp = req.send().await.map_err(|e| {
-                    s3_error(
-                        &e,
-                        format!(
-                            "S3 list_objects_v2: {}",
-                            log_s3_error("list_objects_v2", &prefix, &e)
-                        ),
-                    )
-                })?;
-                for cp in resp.common_prefixes() {
-                    if let Some(p) = cp.prefix() {
-                        let child = p
-                            .strip_prefix(&prefix_for_strip)
-                            .unwrap_or(p)
-                            .trim_end_matches('/');
-                        if !child.is_empty() {
-                            out.push(child.to_string());
-                        }
+                let page = store
+                    .list_page(&prefix, Some("/"), continuation.as_deref())
+                    .await
+                    .map_err(crate::object_store::ObjectStoreError::into_kosha_error)?;
+                for p in page.common_prefixes {
+                    let child = p
+                        .strip_prefix(&prefix_for_strip)
+                        .unwrap_or(&p)
+                        .trim_end_matches('/');
+                    if !child.is_empty() {
+                        out.push(child.to_string());
                     }
                 }
-                match resp.next_continuation_token() {
-                    Some(t) => continuation = Some(t.to_string()),
+                match page.next_token {
+                    Some(t) => continuation = Some(t),
                     None => break,
                 }
             }
@@ -1962,7 +2170,7 @@ impl S3Storage {
     }
 
     /// Total object bytes per segment under a namespace path, from one
-    /// paginated ListObjectsV2 over the whole namespace prefix (no
+    /// paginated LIST over the whole namespace prefix (no
     /// delimiter): about one request per 1,000 objects, instead of one LIST
     /// per segment or a `_COMMIT` GET each. Compaction plans merge groups
     /// from these sizes before hydrating anything (#242). `wants(file)`
@@ -1990,34 +2198,21 @@ impl S3Storage {
         if !prefix.is_empty() && !prefix.ends_with('/') {
             prefix.push('/');
         }
-        let client = self.client.clone();
-        let bucket = self.bucket.clone();
+        let store = self.store();
         let objects: Vec<(String, u64)> = self.rt.block_on(async move {
             let mut out = Vec::new();
             let mut continuation: Option<String> = None;
             loop {
-                let mut req = client.list_objects_v2().bucket(&bucket).prefix(&prefix);
-                if let Some(token) = continuation.take() {
-                    req = req.continuation_token(token);
+                let page = store
+                    .list_page(&prefix, None, continuation.as_deref())
+                    .await
+                    .map_err(crate::object_store::ObjectStoreError::into_kosha_error)?;
+                for obj in page.objects {
+                    let relative = obj.key.strip_prefix(&prefix).unwrap_or(&obj.key);
+                    out.push((relative.trim_start_matches('/').to_string(), obj.size));
                 }
-                let resp = req.send().await.map_err(|e| {
-                    s3_error(
-                        &e,
-                        format!(
-                            "S3 list_objects_v2: {}",
-                            log_s3_error("list_objects_v2", &prefix, &e)
-                        ),
-                    )
-                })?;
-                for obj in resp.contents() {
-                    if let Some(key) = obj.key() {
-                        let relative = key.strip_prefix(&prefix).unwrap_or(key);
-                        let size = obj.size().unwrap_or(0).max(0) as u64;
-                        out.push((relative.trim_start_matches('/').to_string(), size));
-                    }
-                }
-                match resp.next_continuation_token() {
-                    Some(t) => continuation = Some(t.to_string()),
+                match page.next_token {
+                    Some(t) => continuation = Some(t),
                     None => break,
                 }
             }
@@ -2028,50 +2223,35 @@ impl S3Storage {
 
     /// Every object under a logical prefix, recursively and fully paginated,
     /// with size and `LastModified`: the listing segment GC (#239) decides
-    /// from. S3 only, never the local cache: GC must judge what the bucket
-    /// holds.
+    /// from. Object store only, never the local cache: GC must judge what the
+    /// bucket holds.
     pub fn list_objects_remote(&self, prefix: &str) -> Result<Vec<ObjectMeta>, KoshaError> {
         let key_prefix = self.s3_key(prefix);
         let root = self.prefix.clone();
-        let client = self.client.clone();
-        let bucket = self.bucket.clone();
+        let store = self.store();
         self.rt.block_on(async move {
             let mut out = Vec::new();
             let mut continuation: Option<String> = None;
             loop {
-                let mut req = client.list_objects_v2().bucket(&bucket).prefix(&key_prefix);
-                if let Some(token) = continuation.take() {
-                    req = req.continuation_token(token);
-                }
-                let resp = req.send().await.map_err(|e| {
-                    s3_error(
-                        &e,
-                        format!(
-                            "S3 list_objects_v2: {}",
-                            log_s3_error("list_objects_v2", &key_prefix, &e)
-                        ),
-                    )
-                })?;
-                for obj in resp.contents() {
-                    let Some(path) = obj.key().and_then(|k| logical_path_of_key(&root, k)) else {
+                let page = store
+                    .list_page(&key_prefix, None, continuation.as_deref())
+                    .await
+                    .map_err(crate::object_store::ObjectStoreError::into_kosha_error)?;
+                for obj in page.objects {
+                    let Some(path) = logical_path_of_key(&root, &obj.key) else {
                         continue;
                     };
                     out.push(ObjectMeta {
                         path,
-                        size: obj.size().unwrap_or(0).max(0) as u64,
-                        // An object S3 reports no time for is treated as
-                        // brand new, so GC's age checks keep it.
-                        last_modified_ms: obj
-                            .last_modified()
-                            .and_then(|t| t.to_millis().ok())
-                            .map_or(u64::MAX, |ms| ms.max(0) as u64),
+                        size: obj.size,
+                        // An object with no reported time is treated as brand
+                        // new so GC's age checks keep it.
+                        last_modified_ms: obj.last_modified_ms.unwrap_or(u64::MAX),
                     });
                 }
-                match resp.next_continuation_token() {
-                    Some(t) if resp.is_truncated().unwrap_or(false) => {
-                        continuation = Some(t.to_string())
-                    }
-                    _ => break,
+                match page.next_token {
+                    Some(t) => continuation = Some(t),
+                    None => break,
                 }
             }
             Ok(out)
@@ -2097,37 +2277,41 @@ impl S3Storage {
         if !key_prefix.is_empty() && !key_prefix.ends_with('/') {
             key_prefix.push('/');
         }
-        visit_listing_pages(
-            &self.prefix,
-            |continuation| {
-                let mut req = self
-                    .client
-                    .list_objects_v2()
-                    .bucket(&self.bucket)
-                    .prefix(&key_prefix);
-                if !recursive {
-                    req = req.delimiter("/");
+        let delim = (!recursive).then_some("/");
+        let mut continuation: Option<String> = None;
+        loop {
+            let page = self
+                .rt
+                .block_on(
+                    self.store
+                        .list_page(&key_prefix, delim, continuation.as_deref()),
+                )
+                .map_err(crate::object_store::ObjectStoreError::into_kosha_error)?;
+            for object in page.objects {
+                if let Some(path) = logical_path_of_key(&self.prefix, &object.key) {
+                    visit(Listed::Object {
+                        path: &path,
+                        size: object.size,
+                    });
                 }
-                if let Some(token) = continuation {
-                    req = req.continuation_token(token);
+            }
+            for common in page.common_prefixes {
+                if let Some(path) = logical_path_of_key(&self.prefix, &common) {
+                    visit(Listed::Dir {
+                        path: path.trim_end_matches('/'),
+                    });
                 }
-                self.rt.block_on(req.send()).map_err(|e| {
-                    s3_error(
-                        &e,
-                        format!(
-                            "S3 list_objects_v2: {}",
-                            log_s3_error("list_objects_v2", &key_prefix, &e)
-                        ),
-                    )
-                })
-            },
-            visit,
-        )
+            }
+            match page.next_token {
+                Some(token) => continuation = Some(token),
+                None => return Ok(()),
+            }
+        }
     }
 
     /// Upload a local file to `logical_path` as an object of `tenant`
     /// (#347 exports, which live under `_exports/` where
-    /// [`SseConfig::for_path`] would see no tenant): the tenant's SSE key
+    /// [`SseConfig::for_path`] would see no tenant): the tenant's SSE/CMEK key
     /// applies. The file is read whole; export parts are bounded by
     /// `KOSHA_EXPORT_PART_BYTES`.
     pub fn put_file_for_tenant(
@@ -2137,56 +2321,56 @@ impl S3Storage {
         tenant: &str,
     ) -> Result<(), KoshaError> {
         let data = std::fs::read(local).map_err(KoshaError::Io)?;
-        let client = self.client.clone();
-        let bucket = self.bucket.clone();
+        let store = self.store();
         let key = self.s3_key(logical_path);
         let sse = self.sse.for_tenant(Some(tenant));
-        self.rt
-            .block_on(async move { put_bytes(client, bucket, key, data, sse).await })
+        self.rt.block_on(async move {
+            store
+                .put_bytes(
+                    &key,
+                    data,
+                    crate::object_store::PutOptions {
+                        condition: crate::object_store::PutCondition::None,
+                        sse,
+                    },
+                )
+                .await
+                .map(|_| ())
+                .map_err(crate::object_store::ObjectStoreError::into_kosha_error)
+        })
     }
 
     /// Stream one object into a local file (created or truncated), without
     /// going through the segment cache. Returns its length.
     pub fn get_object_to_file(&self, logical_path: &str, dest: &Path) -> Result<u64, KoshaError> {
         use tokio::io::AsyncWriteExt;
-        let get = self.get.clone();
-        let bucket = self.bucket.clone();
+        let store = self.store();
         let key = self.s3_key(logical_path);
         let dest = dest.to_path_buf();
         self.rt.block_on(async move {
-            let resp = get
-                .client
-                .get_object()
-                .bucket(&bucket)
-                .key(&key)
-                .send()
+            let mut resp = store
+                .get_stream(&key, crate::object_store::GetOptions::default())
                 .await
-                .map_err(|e| {
-                    s3_error(
-                        &e,
-                        format!("S3 get_object: {}", log_get_object_error(&key, &e)),
-                    )
-                })?;
-            let deadline = get.timeouts.body(content_length(&resp));
-            let mut body = resp.body;
+                .map_err(crate::object_store::ObjectStoreError::into_kosha_error)?;
+            let deadline = store.body_deadline(resp.len);
             let mut file = tokio::fs::File::create(&dest).await?;
             let copy = async {
                 let mut written = 0u64;
-                while let Some(chunk) = body.try_next().await.map_err(|e| {
-                    read_body_failed(format!(
-                        "S3 read body: {}",
-                        log_s3_error("read body", &key, &e)
-                    ))
-                })? {
+                while let Some(chunk) = resp.body.next_chunk().await {
+                    let chunk =
+                        chunk.map_err(crate::object_store::ObjectStoreError::into_kosha_error)?;
                     file.write_all(&chunk).await?;
                     written += chunk.len() as u64;
                 }
                 file.flush().await?;
-                Ok(written)
+                Ok::<u64, KoshaError>(written)
             };
-            tokio::time::timeout(deadline, copy)
-                .await
-                .map_err(|_| body_timed_out(&key, deadline))?
+            match deadline {
+                Some(deadline) => tokio::time::timeout(deadline, copy)
+                    .await
+                    .map_err(|_| body_timed_out(&key, deadline))?,
+                None => copy.await,
+            }
         })
     }
 
@@ -2196,54 +2380,42 @@ impl S3Storage {
         logical_path: &str,
         expires_in: std::time::Duration,
     ) -> Result<String, KoshaError> {
-        let client = self.client.clone();
-        let bucket = self.bucket.clone();
+        let store = self.store();
         let key = self.s3_key(logical_path);
-        let config = aws_sdk_s3::presigning::PresigningConfig::expires_in(expires_in)
-            .map_err(|e| KoshaError::NotFound(format!("presigning config: {e}")))?;
         self.rt.block_on(async move {
-            client
-                .get_object()
-                .bucket(&bucket)
-                .key(&key)
-                .presigned(config)
+            store
+                .presign_get(&key, expires_in)
                 .await
-                .map(|request| request.uri().to_string())
-                .map_err(|e| {
-                    s3_error(
-                        &e,
-                        format!(
-                            "S3 presign get_object: {}",
-                            log_s3_error("presign get_object", &key, &e)
-                        ),
-                    )
-                })
+                .map_err(crate::object_store::ObjectStoreError::into_kosha_error)
         })
     }
 
-    /// Delete one object from S3, surfacing failures (unlike the trait's
-    /// `delete`, which predates GC and is best-effort remotely).
+    /// Delete one object from remote storage, surfacing failures (unlike the
+    /// trait's `delete`, which predates GC and is best-effort remotely).
     pub fn delete_remote(&self, path: &str) -> Result<(), KoshaError> {
-        let client = self.client.clone();
-        let bucket = self.bucket.clone();
+        let store = self.store();
         let key = self.s3_key(path);
         self.rt.block_on(async move {
-            client
-                .delete_object()
-                .bucket(&bucket)
-                .key(&key)
-                .send()
+            store
+                .delete(&key)
                 .await
-                .map(|_| ())
-                .map_err(|e| {
-                    s3_error(
-                        &e,
-                        format!(
-                            "S3 delete_object {key}: {}",
-                            log_s3_error("delete_object", &key, &e)
-                        ),
-                    )
-                })
+                .map_err(crate::object_store::ObjectStoreError::into_kosha_error)
+        })
+    }
+
+    /// Delete a batch of objects from remote storage using native bulk delete
+    /// (S3 `DeleteObjects`, 1,000 keys per call), surfacing failures.
+    pub fn delete_batch_remote(&self, paths: &[String]) -> Result<(), KoshaError> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let store = self.store();
+        let keys: Vec<String> = paths.iter().map(|p| self.s3_key(p)).collect();
+        self.rt.block_on(async move {
+            store
+                .delete_batch(&keys)
+                .await
+                .map_err(crate::object_store::ObjectStoreError::into_kosha_error)
         })
     }
 
@@ -2257,58 +2429,27 @@ impl S3Storage {
         }
         let mut prefix = self.s3_key(path.trim_end_matches('/'));
         prefix.push('/');
-        let client = self.client.clone();
-        let gcs = self.gcs;
-        let bucket = self.bucket.clone();
+        let store = self.store();
 
         self.rt.block_on(async move {
-            use aws_sdk_s3::types::{Delete, ObjectIdentifier};
             let mut deleted = 0usize;
             let mut continuation: Option<String> = None;
             loop {
-                let mut req = client.list_objects_v2().bucket(&bucket).prefix(&prefix);
-                if let Some(token) = continuation.take() {
-                    req = req.continuation_token(token);
-                }
-                let resp = req.send().await.map_err(|e| {
-                    s3_error(
-                        &e,
-                        format!(
-                            "S3 list_objects_v2: {}",
-                            log_s3_error("list_objects_v2", &prefix, &e)
-                        ),
-                    )
-                })?;
-                let objects = resp
-                    .contents()
-                    .iter()
-                    .filter_map(|obj| obj.key())
-                    .map(|key| ObjectIdentifier::builder().key(key).build())
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|e| KoshaError::NotFound(format!("S3 delete batch: {e}")))?;
-                if !objects.is_empty() {
-                    let count = objects.len();
-                    let delete = Delete::builder()
-                        .set_objects(Some(objects))
-                        .quiet(true)
-                        .build()
-                        .map_err(|e| KoshaError::NotFound(format!("S3 delete batch: {e}")))?;
-                    let out = crate::s3_storage::send_delete(&client, &bucket, delete, gcs).await?;
-                    if let Some(err) = out.errors().first() {
-                        return Err(delete_objects_failed(
-                            out.errors(),
-                            format!(
-                                "S3 delete_objects: {} of {count} objects failed, first {}: {}",
-                                out.errors().len(),
-                                err.key().unwrap_or("?"),
-                                err.message().unwrap_or("unknown error")
-                            ),
-                        ));
-                    }
+                let page = store
+                    .list_page(&prefix, None, continuation.as_deref())
+                    .await
+                    .map_err(crate::object_store::ObjectStoreError::into_kosha_error)?;
+                let keys: Vec<String> = page.objects.into_iter().map(|o| o.key).collect();
+                if !keys.is_empty() {
+                    let count = keys.len();
+                    store
+                        .delete_batch(&keys)
+                        .await
+                        .map_err(crate::object_store::ObjectStoreError::into_kosha_error)?;
                     deleted += count;
                 }
-                match resp.next_continuation_token() {
-                    Some(t) => continuation = Some(t.to_string()),
+                match page.next_token {
+                    Some(t) => continuation = Some(t),
                     None => break,
                 }
             }
@@ -2330,122 +2471,23 @@ impl S3Storage {
         &self,
         prefix: &str,
         selected: &impl Fn(&str) -> bool,
-    ) -> Result<Vec<aws_sdk_s3::types::ObjectIdentifier>, KoshaError> {
-        if self.gcs {
-            return self.gcs_erasure_page(prefix, selected).await;
-        }
-        let mut markers = (None, None);
-        loop {
-            let page = self
-                .client
-                .list_object_versions()
-                .bucket(&self.bucket)
-                .prefix(prefix)
-                .set_key_marker(markers.0.clone())
-                .set_version_id_marker(markers.1.clone())
-                .send()
-                .await
-                .map_err(|e| {
-                    s3_error(
-                        &e,
-                        format!(
-                            "S3 list_object_versions: {}",
-                            log_s3_error("list_object_versions", prefix, &e)
-                        ),
-                    )
-                })?;
-            let entries = page
-                .versions()
-                .iter()
-                .map(|v| (v.key(), v.version_id()))
-                .chain(
-                    page.delete_markers()
-                        .iter()
-                        .map(|v| (v.key(), v.version_id())),
-                );
-            let mut matches = Vec::new();
-            for (key, version) in entries {
-                let (Some(key), Some(version)) = (key, version) else {
-                    return Err(KoshaError::NotFound(
-                        "S3 version listing returned an entry without a key or version ID".into(),
-                    ));
-                };
-                if !key.starts_with(prefix) {
-                    return Err(KoshaError::NotFound(
-                        "S3 version listing returned a key outside the deletion prefix".into(),
-                    ));
-                }
-                if selected(key) {
-                    matches.push(
-                        aws_sdk_s3::types::ObjectIdentifier::builder()
-                            .key(key)
-                            .version_id(version)
-                            .build()
-                            .map_err(|e| KoshaError::NotFound(format!("S3 delete batch: {e}")))?,
-                    );
-                }
-            }
-            if !matches.is_empty() || !page.is_truncated().unwrap_or_default() {
-                return Ok(matches);
-            }
-            let next = (
-                page.next_key_marker().map(str::to_owned),
-                page.next_version_id_marker().map(str::to_owned),
-            );
-            if next.0.is_none() || next == markers {
-                return Err(KoshaError::NotFound(
-                    "S3 version listing did not advance".into(),
-                ));
-            }
-            markers = next;
-        }
-    }
-
-    /// GCS: its XML API does not answer S3's version listing, so erasure
-    /// lists live objects. A bucket with Object Versioning keeps
-    /// noncurrent generations until its own lifecycle rules remove them.
-    async fn gcs_erasure_page(
-        &self,
-        prefix: &str,
-        selected: &impl Fn(&str) -> bool,
-    ) -> Result<Vec<aws_sdk_s3::types::ObjectIdentifier>, KoshaError> {
+    ) -> Result<Vec<crate::object_store::VersionEntry>, KoshaError> {
         let mut token: Option<String> = None;
         loop {
             let page = self
-                .client
-                .list_objects_v2()
-                .bucket(&self.bucket)
-                .prefix(prefix)
-                .set_continuation_token(token.clone())
-                .send()
+                .store
+                .list_versions_page(prefix, token.as_deref())
                 .await
-                .map_err(|e| {
-                    s3_error(
-                        &e,
-                        format!(
-                            "S3 list_objects_v2: {}",
-                            log_s3_error("list_objects_v2", prefix, &e)
-                        ),
-                    )
-                })?;
-            let mut matches = Vec::new();
-            for key in page.contents().iter().filter_map(|o| o.key()) {
-                if key.starts_with(prefix) && selected(key) {
-                    matches.push(
-                        aws_sdk_s3::types::ObjectIdentifier::builder()
-                            .key(key)
-                            .build()
-                            .map_err(|e| KoshaError::NotFound(format!("S3 delete batch: {e}")))?,
-                    );
-                }
-            }
-            if !matches.is_empty() || !page.is_truncated().unwrap_or_default() {
+                .map_err(crate::object_store::ObjectStoreError::into_kosha_error)?;
+            let matches: Vec<crate::object_store::VersionEntry> = page
+                .entries
+                .into_iter()
+                .filter(|e| e.key.starts_with(prefix) && selected(&e.key))
+                .collect();
+            if !matches.is_empty() || page.next_token.is_none() {
                 return Ok(matches);
             }
-            match page.next_continuation_token() {
-                Some(next) if Some(next) != token.as_deref() => token = Some(next.to_owned()),
-                _ => return Err(KoshaError::NotFound("S3 listing did not advance".into())),
-            }
+            token = page.next_token;
         }
     }
 
@@ -2454,59 +2496,16 @@ impl S3Storage {
         prefix: &str,
         selected: &impl Fn(&str) -> bool,
     ) -> Result<Vec<(String, String)>, KoshaError> {
-        // MinIO's prefixed listing treats the prefix as an exact object key.
-        let list_prefix = (!self.custom_endpoint).then(|| prefix.to_owned());
-        let mut markers = (None, None);
-        loop {
-            let page = self
-                .client
-                .list_multipart_uploads()
-                .bucket(&self.bucket)
-                .set_prefix(list_prefix.clone())
-                .set_key_marker(markers.0.clone())
-                .set_upload_id_marker(markers.1.clone())
-                .send()
-                .await
-                .map_err(|e| {
-                    s3_error(
-                        &e,
-                        format!(
-                            "S3 list_multipart_uploads: {}",
-                            log_s3_error("list_multipart_uploads", prefix, &e)
-                        ),
-                    )
-                })?;
-            let mut matches = Vec::new();
-            for upload in page.uploads() {
-                let Some(key) = upload.key() else {
-                    return Err(KoshaError::NotFound(
-                        "S3 multipart listing returned an upload without a key".into(),
-                    ));
-                };
-                if !key.starts_with(prefix) || !selected(key) {
-                    continue;
-                }
-                let Some(id) = upload.upload_id() else {
-                    return Err(KoshaError::NotFound(
-                        "S3 multipart listing returned an upload without an ID".into(),
-                    ));
-                };
-                matches.push((key.into(), id.into()));
-            }
-            if !matches.is_empty() || !page.is_truncated().unwrap_or_default() {
-                return Ok(matches);
-            }
-            let next = (
-                page.next_key_marker().map(str::to_owned),
-                page.next_upload_id_marker().map(str::to_owned),
-            );
-            if next.0.is_none() || next == markers {
-                return Err(KoshaError::NotFound(
-                    "S3 multipart listing did not advance".into(),
-                ));
-            }
-            markers = next;
-        }
+        let uploads = self
+            .store
+            .list_incomplete_uploads(prefix)
+            .await
+            .map_err(crate::object_store::ObjectStoreError::into_kosha_error)?;
+        Ok(uploads
+            .into_iter()
+            .filter(|u| u.key.starts_with(prefix) && selected(&u.key))
+            .map(|u| (u.key, u.upload_id))
+            .collect())
     }
 
     /// A lower bound on entries still under this prefix; zero means neither
@@ -2538,32 +2537,18 @@ impl S3Storage {
                 return Ok(());
             }
             for (key, id) in uploads {
-                if let Err(e) = self
-                    .client
-                    .abort_multipart_upload()
-                    .bucket(&self.bucket)
-                    .key(&key)
-                    .upload_id(id)
-                    .send()
+                self.store
+                    .abort_incomplete_upload(&key, &id)
                     .await
-                {
-                    if !e.as_service_error().is_some_and(|e| e.is_no_such_upload()) {
-                        return Err(s3_error(
-                            &e,
-                            format!(
-                                "S3 abort_multipart_upload: {}",
-                                log_s3_error("abort_multipart_upload", &key, &e)
-                            ),
-                        ));
-                    }
-                }
+                    .map_err(crate::object_store::ObjectStoreError::into_kosha_error)?;
             }
         }
     }
 
     /// Permanently delete every version and delete marker under a logical
-    /// directory (unversioned objects use the S3 "null" version), and
-    /// abort incomplete multipart uploads under the same prefix.
+    /// directory (unversioned objects use the S3 "null" version; GCS deletes
+    /// every live and noncurrent generation), and abort incomplete multipart
+    /// uploads under the same prefix.
     pub(crate) fn erase_prefix(&self, path: &str) -> Result<usize, KoshaError> {
         self.erase_matching_prefix(path, &|_| true)
     }
@@ -2601,23 +2586,10 @@ impl S3Storage {
                 if count == 0 {
                     return multipart.map(|()| deleted);
                 }
-                let delete = aws_sdk_s3::types::Delete::builder()
-                    .set_objects(Some(objects))
-                    .quiet(true)
-                    .build()
-                    .map_err(|e| KoshaError::NotFound(format!("S3 delete batch: {e}")))?;
-                let out =
-                    crate::s3_storage::send_delete(&self.client, &self.bucket, delete, self.gcs)
-                        .await?;
-                if !out.errors().is_empty() {
-                    return Err(delete_objects_failed(
-                        out.errors(),
-                        format!(
-                            "S3 delete_objects: {} of {count} versions failed",
-                            out.errors().len()
-                        ),
-                    ));
-                }
+                self.store
+                    .delete_versions(&objects)
+                    .await
+                    .map_err(crate::object_store::ObjectStoreError::into_kosha_error)?;
                 deleted += count;
             }
         })
@@ -2680,15 +2652,14 @@ impl S3Storage {
             .map_err(KoshaError::CorruptSegment)
     }
 
-    /// GET an object straight from S3, bypassing (and not populating) the
-    /// local cache. For small control objects such as `_COMMIT`, where a
-    /// stale local copy would defeat the point of asking S3.
+    /// GET an object straight from object storage, bypassing (and not
+    /// populating) the local cache. For small control objects such as `_COMMIT`,
+    /// where a stale local copy would defeat the point of asking remote storage.
     pub fn read_remote(&self, path: &str) -> Result<Vec<u8>, KoshaError> {
-        let get = self.get.clone();
-        let bucket = self.bucket.clone();
+        let store = self.store();
         let key = self.s3_key(path);
         self.rt
-            .block_on(async move { Self::read_remote_bytes(&get, &bucket, &key).await })
+            .block_on(async move { Self::read_remote_bytes(&store, &key).await })
     }
 
     /// Like the `StorageBackend::list` trait method (same remote-first,
@@ -2871,12 +2842,12 @@ impl GetTimeouts {
 /// pool.
 #[derive(Clone)]
 pub(crate) struct GetClient {
-    client: aws_sdk_s3::Client,
-    timeouts: GetTimeouts,
+    pub(crate) client: aws_sdk_s3::Client,
+    pub(crate) timeouts: GetTimeouts,
 }
 
 impl GetClient {
-    fn new(client: &aws_sdk_s3::Client, timeouts: GetTimeouts) -> Self {
+    pub(crate) fn new(client: &aws_sdk_s3::Client, timeouts: GetTimeouts) -> Self {
         let config = client.config();
         let retry = config
             .retry_config()
@@ -2890,7 +2861,7 @@ impl GetClient {
     }
 
     /// `resp`'s whole body, within [`GetTimeouts::body`] of its length.
-    async fn collect(
+    pub(crate) async fn collect(
         &self,
         resp: aws_sdk_s3::operation::get_object::GetObjectOutput,
         key: &str,
@@ -2930,6 +2901,52 @@ fn get_retryable(error: &KoshaError) -> bool {
     matches!(error, KoshaError::StorageUnavailable { .. })
 }
 
+/// Keep both queued tasks and active ranged GETs bounded. The result vector
+/// stays input-aligned, including when a fetch panics; request/process byte
+/// admission still belongs to fetch_range_one. Completed bytes are retained
+/// for the caller, so this is not a cap on the total returned batch size.
+async fn run_bounded_ranges<F, Fut>(
+    count: usize,
+    max_concurrent: usize,
+    mut fetch: F,
+) -> Vec<Result<Vec<u8>, KoshaError>>
+where
+    F: FnMut(usize) -> Fut,
+    Fut: std::future::Future<Output = (String, Result<Vec<u8>, KoshaError>)> + Send + 'static,
+{
+    let mut set = tokio::task::JoinSet::new();
+    let mut next = 0;
+    let mut out = (0..count)
+        .map(|_| Err(KoshaError::NotFound("ranged GET did not complete".into())))
+        .collect::<Vec<_>>();
+    let mut spawn_next = |set: &mut tokio::task::JoinSet<_>| {
+        if next < count {
+            let idx = next;
+            next += 1;
+            let future = fetch(idx);
+            set.spawn(async move {
+                let (path, result) = future.await;
+                (idx, path, result)
+            });
+        }
+    };
+    for _ in 0..max_concurrent.max(1).min(count) {
+        spawn_next(&mut set);
+    }
+    while let Some(joined) = set.join_next().await {
+        if let Ok((idx, path, result)) = joined {
+            if let Err(ref error) = result {
+                if !matches!(error, KoshaError::Overloaded(_)) {
+                    eprintln!("WARN: ranged GET of {path} failed: {error}");
+                }
+            }
+            out[idx] = result;
+        }
+        spawn_next(&mut set);
+    }
+    out
+}
+
 /// Fetch an object (or one `Range` of it) into memory with bounded retry.
 ///
 /// Whole-object hydration does **not** come through here — it streams to
@@ -2943,27 +2960,25 @@ fn get_retryable(error: &KoshaError) -> bool {
 /// ranged page-materialize GETs share the whole-file path's retry/backoff
 /// behavior instead of growing their own.
 async fn get_object_with_retry_ranged(
-    get: &GetClient,
-    bucket: &str,
+    store: &Arc<dyn crate::object_store::ObjectStore>,
     key: &str,
-    range: Option<&str>,
-) -> Result<aws_sdk_s3::primitives::AggregatedBytes, KoshaError> {
+    range: Option<crate::object_store::ByteRange>,
+) -> Result<Vec<u8>, KoshaError> {
     let mut backoffs = retry_backoff_schedule().into_iter();
     let mut last_err = None;
     for attempt in 1..=FETCH_MAX_ATTEMPTS {
-        let result: Result<_, KoshaError> = async {
-            let resp = get
-                .client
-                .get_object()
-                .bucket(bucket)
-                .key(key)
-                .set_range(range.map(str::to_string))
-                .send()
-                .await
-                .map_err(|e| s3_error(&e, format!("S3 get_object: {e}")))?;
-            get.collect(resp, key).await
-        }
-        .await;
+        let result = store
+            .get_bytes(
+                key,
+                crate::object_store::GetOptions {
+                    range,
+                    if_match: None,
+                    if_generation_match: None,
+                },
+            )
+            .await
+            .map(|out| out.bytes)
+            .map_err(crate::object_store::ObjectStoreError::into_kosha_error);
 
         match result {
             Ok(bytes) => return Ok(bytes),
@@ -2971,7 +2986,7 @@ async fn get_object_with_retry_ranged(
             Err(e) => {
                 if let Some(delay) = backoffs.next() {
                     eprintln!(
-                        "WARN: S3 get_object for {key} failed (attempt {attempt}/{FETCH_MAX_ATTEMPTS}): \
+                        "WARN: object store get for {key} failed (attempt {attempt}/{FETCH_MAX_ATTEMPTS}): \
                          {e}; retrying in {delay:?}"
                     );
                     tokio::time::sleep(delay).await;
@@ -3022,8 +3037,7 @@ pub struct FetchStats {
 /// and each part reserves its own bytes against the process-wide in-flight
 /// cap while it streams.
 async fn fetch_one(
-    get: &GetClient,
-    bucket: &str,
+    store: &Arc<dyn crate::object_store::ObjectStore>,
     prefix: &str,
     local_root: &Path,
     path: &str,
@@ -3054,9 +3068,8 @@ async fn fetch_one(
         )));
     }
 
-    let source: Arc<dyn PartSource> = Arc::new(S3PartSource {
-        get: get.clone(),
-        bucket: bucket.to_string(),
+    let source: Arc<dyn PartSource> = Arc::new(ObjectStorePartSource {
+        store: Arc::clone(store),
         key: join_s3_key(prefix, path),
     });
     download_to(
@@ -3155,25 +3168,32 @@ const DOWNLOAD_PART_PARALLELISM: usize = 8;
 
 /// One GET response, as [`download_parts`] needs it.
 struct PartResponse {
-    body: aws_sdk_s3::primitives::ByteStream,
+    body: crate::object_store::StreamBody,
     /// Bytes this response carries (`Content-Length`).
     len: u64,
     /// The whole object's size: from `Content-Range`, or `len` when the
     /// store answered with the whole object.
     total: u64,
     etag: Option<String>,
+    generation: Option<u64>,
 }
 
 type PartFuture =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<PartResponse, KoshaError>> + Send>>;
 
-/// Where [`download_parts`] GETs an object from: S3 in production, memory
+/// Where [`download_parts`] GETs an object from: S3/GCS in production, memory
 /// in tests.
 trait PartSource: Send + Sync {
     /// GET bytes `start..end` (end exclusive) of the object, only if its
-    /// ETag is still `if_match` when one is given. A store may answer with
+    /// ETag / generation still matches when given. A store may answer with
     /// the whole object instead (no `Content-Range`); the caller checks.
-    fn get(&self, start: u64, end: u64, if_match: Option<String>) -> PartFuture;
+    fn get(
+        &self,
+        start: u64,
+        end: u64,
+        if_match: Option<String>,
+        if_generation_match: Option<u64>,
+    ) -> PartFuture;
 
     /// How long streaming a body of `bytes` may take; `None`: no bound.
     fn body_deadline(&self, _bytes: u64) -> Option<std::time::Duration> {
@@ -3181,77 +3201,74 @@ trait PartSource: Send + Sync {
     }
 }
 
-/// [`PartSource`] over one S3 object.
-struct S3PartSource {
-    get: GetClient,
-    bucket: String,
+/// [`PartSource`] over one object in any [`crate::object_store::ObjectStore`].
+struct ObjectStorePartSource {
+    store: Arc<dyn crate::object_store::ObjectStore>,
     key: String,
 }
 
-impl PartSource for S3PartSource {
+impl PartSource for ObjectStorePartSource {
     fn body_deadline(&self, bytes: u64) -> Option<std::time::Duration> {
-        Some(self.get.timeouts.body(bytes))
+        self.store.body_deadline(bytes)
     }
 
-    fn get(&self, start: u64, end: u64, if_match: Option<String>) -> PartFuture {
-        let (client, bucket, key) = (
-            self.get.client.clone(),
-            self.bucket.clone(),
-            self.key.clone(),
-        );
+    fn get(
+        &self,
+        start: u64,
+        end: u64,
+        if_match: Option<String>,
+        if_generation_match: Option<u64>,
+    ) -> PartFuture {
+        let store = Arc::clone(&self.store);
+        let key = self.key.clone();
         Box::pin(async move {
-            let ranged = client
-                .get_object()
-                .bucket(&bucket)
-                .key(&key)
-                .range(format!("bytes={start}-{}", end.saturating_sub(1)))
-                .set_if_match(if_match)
-                .send()
+            let ranged = store
+                .get_stream(
+                    &key,
+                    crate::object_store::GetOptions {
+                        range: Some(crate::object_store::ByteRange { start, end }),
+                        if_match: if if_generation_match.is_some()
+                            && store.kind() == crate::object_store::StoreBackendKind::Gcs
+                        {
+                            None
+                        } else {
+                            if_match
+                        },
+                        if_generation_match,
+                    },
+                )
                 .await;
             let resp = match ranged {
                 Ok(resp) => resp,
                 // An empty object has no byte 0 to range over (416); ask
                 // for it whole, as every fetch did before parts.
-                Err(e)
-                    if start == 0 && e.raw_response().map(|r| r.status().as_u16()) == Some(416) =>
+                Err(crate::object_store::ObjectStoreError::RangeNotSatisfiable(_))
+                    if start == 0 =>
                 {
-                    client
-                        .get_object()
-                        .bucket(&bucket)
-                        .key(&key)
-                        .send()
+                    store
+                        .get_stream(&key, crate::object_store::GetOptions::default())
                         .await
-                        .map_err(|e| s3_error(&e, format!("S3 get_object: {e}")))?
+                        .map_err(crate::object_store::ObjectStoreError::into_kosha_error)?
                 }
-                // The object no longer has the first part's ETag: it was
-                // replaced mid-download. Retrying cannot fix that.
-                Err(e) if e.raw_response().map(|r| r.status().as_u16()) == Some(412) => {
+                // The object no longer has the first part's ETag/generation: it
+                // was replaced mid-download. Retrying cannot fix that.
+                Err(crate::object_store::ObjectStoreError::PreconditionFailed(e)) => {
                     return Err(KoshaError::CorruptSegment(format!(
-                        "S3 object {key} changed during a download in parts \
-                         (If-Match failed): {e}"
+                        "object {key} changed during a download in parts \
+                         (precondition failed): {e}"
                     )))
                 }
-                Err(e) => return Err(s3_error(&e, format!("S3 get_object: {e}"))),
+                Err(e) => return Err(e.into_kosha_error()),
             };
-            let len = resp.content_length().unwrap_or(0).max(0) as u64;
-            let total = resp
-                .content_range()
-                .and_then(content_range_total)
-                .unwrap_or(len);
             Ok(PartResponse {
-                etag: resp.e_tag().map(str::to_string),
                 body: resp.body,
-                len,
-                total,
+                len: resp.len,
+                total: resp.total_size,
+                etag: resp.etag,
+                generation: resp.generation,
             })
         })
     }
-}
-
-/// The object size of a `Content-Range: bytes <first>-<last>/<size>`
-/// header; `None` when absent or `*`.
-fn content_range_total(header: &str) -> Option<u64> {
-    header.rsplit_once('/')?.1.trim().parse().ok()
 }
 
 /// Download one whole object from `source` into `tmp_path` in ranged parts
@@ -3315,10 +3332,18 @@ async fn download_parts(
     }
     let result = async {
         if !background {
+            // This file's full `total` bytes were already admitted inside the
+            // request ceiling by `request.charge(total)` above. Let it finish
+            // landing on disk even if a *later* concurrent file crosses the
+            // ceiling so retries make monotonic forward progress instead of
+            // aborting every in-flight multi-part download (livelock). Still
+            // abort immediately if the pod's in-flight budget itself expires.
             first_permit =
-                wait_for_budget(budget.as_ref(), request, "hydration of", path, first.len).await?;
+                wait_for_budget_admitted(budget.as_ref(), request, "hydration of", path, first.len)
+                    .await?;
         }
         let etag = first.etag.clone();
+        let generation = first.generation;
         let part = |start: u64, end: u64, response: Option<PartResponse>, permit| Part {
             source: Arc::clone(&source),
             path: path.to_string(),
@@ -3326,6 +3351,7 @@ async fn download_parts(
             start,
             end,
             etag: etag.clone(),
+            generation,
             response,
             permit,
             budget: budget.clone(),
@@ -3399,7 +3425,7 @@ async fn get_part_with_retry(
     let mut backoffs = retry_backoff_schedule().into_iter();
     let mut attempt = 1;
     loop {
-        match source.get(start, end, None).await {
+        match source.get(start, end, None, None).await {
             Ok(resp) => return Ok(resp),
             Err(e) if !get_retryable(&e) => return Err(e),
             Err(e) => match backoffs.next() {
@@ -3426,6 +3452,7 @@ struct Part {
     start: u64,
     end: u64,
     etag: Option<String>,
+    generation: Option<u64>,
     /// The first part's response, already received.
     response: Option<PartResponse>,
     /// Its budget reservation, when already held.
@@ -3443,13 +3470,18 @@ impl Part {
         let _permit = match self.permit.take() {
             Some(permit) => Some(permit),
             None => {
-                if self.request.is_shed() {
+                // `Part` is only spawned for a file whose full size was
+                // already admitted by `request.charge(total)`. Let already-
+                // admitted multi-part files complete after a ceiling shed so
+                // their bytes land on disk instead of being discarded and
+                // refunded; still abort if the pod's in-flight budget expires.
+                if self.request.is_budget_expired() {
                     return Err(KoshaError::Overloaded(format!(
-                        "hydration of {} skipped: request already shed",
+                        "hydration of {} skipped: request budget wait expired",
                         self.path
                     )));
                 }
-                wait_for_budget(
+                wait_for_budget_admitted(
                     self.budget.as_ref(),
                     &self.request,
                     "hydration of",
@@ -3467,7 +3499,7 @@ impl Part {
                     Some(resp) => resp,
                     None => {
                         self.source
-                            .get(self.start, self.end, self.etag.clone())
+                            .get(self.start, self.end, self.etag.clone(), self.generation)
                             .await?
                     }
                 };
@@ -3552,30 +3584,13 @@ async fn stream_body_to_file(
     let file = tokio::fs::File::create(tmp_path)
         .await
         .map_err(KoshaError::Io)?;
-    stream_body_into(body, file, 0).await
+    stream_body_into(crate::object_store::StreamBody::S3(body), file, 0).await
 }
 
 /// Write a GET response body into `file` (at its current position) chunk
 /// by chunk, returning what it cost.
-///
-/// The whole point is that the object is never resident in the process at
-/// once. The previous `body.collect()` → `tokio::fs::write(tmp, raw)` held
-/// every in-flight object entirely in the heap: at the fan-out this path
-/// runs (`KOSHA_SCORING_HYDRATE_CONCURRENCY` = 64, up to
-/// `KOSHA_MAX_CONCURRENT_HYDRATIONS` = 4 batches) a namespace of ~28 MB
-/// `inverted.idx` files put gigabytes of transient buffers behind a single
-/// cold search — the OOM this function exists to remove. Peak is now one
-/// chunk plus about two [`STREAM_WRITE_BUFFER`]s per in-flight fetch (see
-/// its doc), whatever the object's size.
-///
-/// Writes go through a [`STREAM_WRITE_BUFFER`]-sized buffer. Unbuffered,
-/// every network chunk (tens of KB) was its own `tokio::fs` write, a
-/// blocking-pool round trip awaited before the next chunk was read: the
-/// bench VM wrote 1 GB vector-namespace files at 30-45 MB/s while the GET
-/// itself took ~1 s (`hydrate_files timing:` write_ms 23-35 s), which made
-/// a 249 GB warmup take ~2 h.
 async fn stream_body_into(
-    mut body: aws_sdk_s3::primitives::ByteStream,
+    mut body: crate::object_store::StreamBody,
     file: tokio::fs::File,
     offset: u64,
 ) -> Result<StreamedFetch, KoshaError> {
@@ -3587,7 +3602,7 @@ async fn stream_body_into(
     let mut bytes = 0u64;
 
     loop {
-        match body.next().await {
+        match body.next_chunk().await {
             Some(Ok(chunk)) => {
                 let t_write = std::time::Instant::now();
                 file.write_all(&chunk).await.map_err(KoshaError::Io)?;
@@ -3595,7 +3610,7 @@ async fn stream_body_into(
                 bytes += chunk.len() as u64;
             }
             Some(Err(e)) => {
-                return Err(read_body_failed(format!("S3 read body: {e}")));
+                return Err(e.into_kosha_error());
             }
             None => break,
         }
@@ -3653,6 +3668,32 @@ async fn wait_for_budget(
     path: &str,
     bytes: u64,
 ) -> Result<Option<BudgetPermit>, KoshaError> {
+    wait_for_budget_inner(budget, request, what, path, bytes, true).await
+}
+
+/// Like [`wait_for_budget`] for a whole-file download whose full size was
+/// already admitted within the request's byte ceiling (`request.charge(total)`):
+/// skips only when the pod's in-flight budget itself expired (`is_budget_expired`),
+/// letting already-admitted files finish landing on disk when a subsequent
+/// concurrent file trips `KOSHA_HYDRATE_REQUEST_MAX_BYTES`.
+async fn wait_for_budget_admitted(
+    budget: Option<&Arc<HydrationBudget>>,
+    request: &RequestHydration,
+    what: &str,
+    path: &str,
+    bytes: u64,
+) -> Result<Option<BudgetPermit>, KoshaError> {
+    wait_for_budget_inner(budget, request, what, path, bytes, false).await
+}
+
+async fn wait_for_budget_inner(
+    budget: Option<&Arc<HydrationBudget>>,
+    request: &RequestHydration,
+    what: &str,
+    path: &str,
+    bytes: u64,
+    abort_on_ceiling: bool,
+) -> Result<Option<BudgetPermit>, KoshaError> {
     let Some(budget) = budget else {
         return Ok(None);
     };
@@ -3667,11 +3708,15 @@ async fn wait_for_budget(
         .await;
     let waited = t_wait.elapsed();
     request.record_wait(waited);
+    let aborted = if abort_on_ceiling {
+        request.is_shed()
+    } else {
+        request.is_budget_expired()
+    };
     match permit {
-        // Shed while it waited (another of its fetches expired or crossed
-        // the ceiling): the response will be a 429, so streaming this
-        // object would only take budget other requests are waiting on.
-        Ok(permit) if request.is_shed() => {
+        // Shed while it waited: hand the permit back at once for requests
+        // still being served.
+        Ok(permit) if aborted => {
             drop(permit);
             Err(KoshaError::Overloaded(format!(
                 "{what} {path} skipped: request shed while waiting for in-flight budget"
@@ -3688,19 +3733,18 @@ async fn wait_for_budget(
     }
 }
 
-/// Cloneable handle for issuing S3 ranged GETs without re-checking local whole
-/// files (for callers that already verified the target file is not whole on
-/// disk).
+/// Cloneable handle for issuing remote ranged GETs without re-checking local
+/// whole files (for callers that already verified the target file is not whole
+/// on disk). Works over both S3 and GCS.
 #[derive(Clone)]
 pub struct S3RangeClient {
-    get: GetClient,
-    bucket: String,
+    store: Arc<dyn crate::object_store::ObjectStore>,
     prefix: String,
 }
 
 impl S3RangeClient {
-    /// Fetch byte range `[offset, offset + length)` of logical `path` from S3,
-    /// charging `request` and reserving `budget` while in flight.
+    /// Fetch byte range `[offset, offset + length)` of logical `path` from
+    /// object storage, charging `request` and reserving `budget` while in flight.
     pub async fn fetch_remote(
         &self,
         path: &str,
@@ -3710,8 +3754,7 @@ impl S3RangeClient {
         request: &Arc<RequestHydration>,
     ) -> Result<Vec<u8>, KoshaError> {
         fetch_range_remote_only(
-            &self.get,
-            &self.bucket,
+            &self.store,
             &self.prefix,
             path,
             offset,
@@ -3723,12 +3766,11 @@ impl S3RangeClient {
     }
 }
 
-/// Fetch one byte range directly from S3 (no local whole-file `stat`), charged
-/// to `request` and bounded by `budget`.
+/// Fetch one byte range directly from object storage (no local whole-file
+/// `stat`), charged to `request` and bounded by `budget`.
 #[allow(clippy::too_many_arguments)]
 async fn fetch_range_remote_only(
-    get: &GetClient,
-    bucket: &str,
+    store: &Arc<dyn crate::object_store::ObjectStore>,
     prefix: &str,
     path: &str,
     offset: u64,
@@ -3747,9 +3789,12 @@ async fn fetch_range_remote_only(
     let _permit = reserve_budget(budget.as_ref(), request, "ranged read of", path, length).await?;
 
     let s3_key = join_s3_key(prefix, path);
-    let range = format!("bytes={}-{}", offset, offset + length - 1);
-    let bytes = match get_object_with_retry_ranged(get, bucket, &s3_key, Some(&range)).await {
-        Ok(bytes) => bytes.into_bytes(),
+    let range = crate::object_store::ByteRange {
+        start: offset,
+        end: offset.saturating_add(length),
+    };
+    let bytes = match get_object_with_retry_ranged(store, &s3_key, Some(range)).await {
+        Ok(bytes) => bytes,
         Err(e) => {
             request.refund(length);
             return Err(e);
@@ -3757,22 +3802,22 @@ async fn fetch_range_remote_only(
     };
     if bytes.is_empty() {
         return Err(KoshaError::NotFound(format!(
-            "ranged GET {s3_key} [{range}] returned no bytes"
+            "ranged GET {s3_key} [{}] returned no bytes",
+            range.http_header_value()
         )));
     }
     if (bytes.len() as u64) < length {
         request.refund(length - bytes.len() as u64);
     }
-    Ok(bytes.to_vec())
+    Ok(bytes)
 }
 
 /// Fetch one byte range for [`S3Storage::read_ranges`]: from the local file
 /// when the whole object is already on disk (files at their real path are
-/// only ever renamed into place complete), otherwise as an S3 ranged GET.
+/// only ever renamed into place complete), otherwise as a remote ranged GET.
 #[allow(clippy::too_many_arguments)]
 async fn fetch_range_one(
-    get: &GetClient,
-    bucket: &str,
+    store: &Arc<dyn crate::object_store::ObjectStore>,
     prefix: &str,
     local_root: &Path,
     path: &str,
@@ -3801,14 +3846,14 @@ async fn fetch_range_one(
         }
     }
 
-    fetch_range_remote_only(get, bucket, prefix, path, offset, length, budget, request).await
+    fetch_range_remote_only(store, prefix, path, offset, length, budget, request).await
 }
 
 /// Files of one segment uploaded at once (`KOSHA_UPLOAD_CONCURRENCY`,
 /// default 16 — the same default hydration uses for downloads).
-/// One local segment directory ready to upload: its data files as `(name,
-/// path, size)` in name order, its `_COMMIT` path, and its SSE.
-type ListedSegment = (Vec<(String, PathBuf, u64)>, String, Option<ObjectSse>);
+/// One local segment directory's data files as `(name, path, size)` in name
+/// order.
+type ListedSegment = Vec<(String, PathBuf, u64)>;
 
 /// A segment of a [`S3Storage::sync_segment_dirs`] batch whose data files
 /// are still uploading.
@@ -3903,7 +3948,7 @@ fn multipart_part_size(total_bytes: u64) -> usize {
     usize::try_from(part).unwrap_or(MULTIPART_PART_BYTES_LARGE as usize)
 }
 
-fn multipart_part_concurrency() -> usize {
+pub(crate) fn multipart_part_concurrency() -> usize {
     upload_concurrency().clamp(1, MULTIPART_MAX_CONCURRENCY)
 }
 
@@ -4084,7 +4129,7 @@ async fn read_chunk(
 /// `<= 5 MiB` use a single `PutObject`; larger files stream from disk in
 /// parallel multipart chunks bounded by `part_slots` while computing CRC32
 /// incrementally so multi-GB segment files never materialize whole in RAM.
-async fn put_local_file(
+pub(crate) async fn put_local_file(
     client: aws_sdk_s3::Client,
     bucket: String,
     key: String,
@@ -4253,7 +4298,7 @@ async fn put_local_file_with_options(
 /// `PutObject`, or on the `CreateMultipartUpload` for payloads > 5MB (the
 /// parts inherit it). Parts upload in parallel up to
 /// [`multipart_part_concurrency`].
-async fn put_bytes(
+pub(crate) async fn put_bytes(
     client: aws_sdk_s3::Client,
     bucket: String,
     key: String,
@@ -4384,21 +4429,16 @@ impl StorageBackend for S3Storage {
     fn delete(&self, path: &str) -> Result<(), KoshaError> {
         self.local.delete(path)?;
         let s3_key = self.s3_key(path);
-        let client = self.client.clone();
-        let bucket = self.bucket.clone();
-        let key = s3_key.clone();
+        let store = self.store();
         // Best effort, as before: the local copy is gone and the caller
         // proceeds; a remote leftover is segment GC's to collect. Logged so
         // the leftover is explainable.
         self.rt.block_on(async move {
-            if let Err(e) = client
-                .delete_object()
-                .bucket(&bucket)
-                .key(&key)
-                .send()
-                .await
-            {
-                log_s3_error("delete_object", &key, &e);
+            if let Err(e) = store.delete(&s3_key).await {
+                eprintln!(
+                    "WARN: object store delete {s3_key} failed: {e}{}",
+                    crate::request_id()
+                );
             }
         });
         Ok(())
@@ -4442,6 +4482,9 @@ impl StorageBackend for S3GcStore<'_> {
     fn delete(&self, path: &str) -> Result<(), KoshaError> {
         self.0.delete_remote(path)
     }
+    fn delete_batch(&self, paths: &[String]) -> Result<(), KoshaError> {
+        self.0.delete_batch_remote(paths)
+    }
     fn list(&self, path: &str) -> Result<Vec<String>, KoshaError> {
         Ok(self
             .0
@@ -4476,6 +4519,7 @@ pub enum Listed<'a> {
 /// The page loop of [`S3Storage::visit_listing`]: call `fetch` with the
 /// previous page's continuation token until a page is not truncated,
 /// handing each page's entries to `visit` before fetching the next.
+#[cfg(test)]
 fn visit_listing_pages(
     root_prefix: &str,
     mut fetch: impl FnMut(
@@ -4557,7 +4601,98 @@ pub(crate) fn sum_segment_sizes(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cold_range_queue_bounds_created_tasks_and_preserves_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let created = Arc::new(AtomicUsize::new(0));
+            let finished = Arc::new(AtomicUsize::new(0));
+            let gate = Arc::new(tokio::sync::Semaphore::new(0));
+            let first = Arc::new(tokio::sync::Notify::new());
+            let fetches = run_bounded_ranges(24, 3, |idx| {
+                let total = created.fetch_add(1, Ordering::SeqCst) + 1;
+                assert!(total - finished.load(Ordering::SeqCst) <= 3);
+                let (gate, first, finished) = (gate.clone(), first.clone(), finished.clone());
+                async move {
+                    let permit = gate.acquire().await.unwrap();
+                    permit.forget();
+                    if idx == 0 {
+                        first.notified().await;
+                    }
+                    finished.fetch_add(1, Ordering::SeqCst);
+                    let result = if idx == 2 {
+                        Err(KoshaError::Overloaded("injected".into()))
+                    } else {
+                        Ok(vec![idx as u8])
+                    };
+                    (format!("object-{idx}"), result)
+                }
+            });
+            let control = async {
+                while created.load(Ordering::SeqCst) < 3 {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(
+                    created.load(Ordering::SeqCst),
+                    3,
+                    "do not create a task for every queued range"
+                );
+                gate.add_permits(24);
+                while finished.load(Ordering::SeqCst) < 23 {
+                    tokio::task::yield_now().await;
+                }
+                first.notify_one();
+            };
+            let (results, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(fetches, control)
+            })
+            .await
+            .expect("bounded queue must keep making progress");
+            assert_eq!(results.len(), 24);
+            for (idx, result) in results.into_iter().enumerate() {
+                if idx == 2 {
+                    assert!(matches!(result, Err(KoshaError::Overloaded(_))));
+                } else {
+                    assert_eq!(result.unwrap(), [idx as u8]);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn cold_range_queue_handles_empty_zero_limit_and_panicked_fetch() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut created = 0;
+            let empty = run_bounded_ranges(0, 0, |_| {
+                created += 1;
+                std::future::ready((String::new(), Ok(Vec::new())))
+            })
+            .await;
+            assert!(empty.is_empty());
+            assert_eq!(created, 0, "empty batch must not create fetch tasks");
+            let results = run_bounded_ranges(4, 0, |idx| async move {
+                assert_ne!(idx, 1, "injected task panic");
+                (format!("object-{idx}"), Ok(vec![idx as u8]))
+            })
+            .await;
+            assert_eq!(results.len(), 4);
+            assert_eq!(results[0].as_ref().unwrap(), &[0]);
+            assert!(results[1].is_err());
+            assert_eq!(results[2].as_ref().unwrap(), &[2]);
+            assert_eq!(results[3].as_ref().unwrap(), &[3]);
+        });
+    }
+
     use super::*;
+    use crate::object_store::content_range_total;
 
     /// A fetch admitted to the in-flight budget after its request was shed
     /// (by another of its fetches) is skipped: its permit is handed back at
@@ -4609,6 +4744,7 @@ mod tests {
         ignore_range: bool,
         delay: std::time::Duration,
         gets: std::sync::atomic::AtomicUsize,
+        requested_offsets: std::sync::Mutex<Vec<u64>>,
         /// Parts starting here fail once, then succeed.
         fail_once: std::sync::Mutex<Vec<u64>>,
         /// Parts starting here always fail.
@@ -4624,6 +4760,7 @@ mod tests {
                 ignore_range: false,
                 delay: std::time::Duration::ZERO,
                 gets: Default::default(),
+                requested_offsets: Default::default(),
                 fail_once: Default::default(),
                 fail_always: None,
                 replaced: false,
@@ -4638,10 +4775,17 @@ mod tests {
     }
 
     impl PartSource for Arc<MemSource> {
-        fn get(&self, start: u64, end: u64, if_match: Option<String>) -> PartFuture {
+        fn get(
+            &self,
+            start: u64,
+            end: u64,
+            if_match: Option<String>,
+            _if_generation_match: Option<u64>,
+        ) -> PartFuture {
             let this = Arc::clone(self);
             Box::pin(async move {
                 this.gets.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                this.requested_offsets.lock().unwrap().push(start);
                 assert!(
                     start == 0 || if_match.as_deref() == Some("v1"),
                     "later parts are conditional"
@@ -4672,9 +4816,12 @@ mod tests {
                 let bytes = this.data[s as usize..e as usize].to_vec();
                 Ok(PartResponse {
                     len: bytes.len() as u64,
-                    body: aws_sdk_s3::primitives::ByteStream::from(bytes),
+                    body: crate::object_store::StreamBody::S3(
+                        aws_sdk_s3::primitives::ByteStream::from(bytes),
+                    ),
                     total,
                     etag: Some("v1".into()),
+                    generation: None,
                 })
             })
         }
@@ -4801,10 +4948,130 @@ mod tests {
             "{:?}",
             result.err()
         );
-        assert_eq!(source.gets(), 3, "one GET per part, none retried");
+        // The first failed conditional GET cancels remaining tasks; a sibling
+        // may not have started yet. Assert no offset was retried, not scheduling.
+        let mut offsets = source.requested_offsets.lock().unwrap().clone();
+        offsets.sort_unstable();
+        assert!(offsets.contains(&0) && offsets.iter().any(|&offset| offset > 0));
+        assert!(
+            offsets.windows(2).all(|pair| pair[0] != pair[1]),
+            "{offsets:?}"
+        );
+        assert!(offsets.iter().all(|offset| [0, 10, 20].contains(offset)));
         assert!(!dest.exists());
         assert!(files_in(&dir).is_empty(), "{:?}", files_in(&dir));
         assert_eq!(request.fetched_bytes(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression test for the mega-matter hydration livelock: when concurrent
+    /// multi-part downloads race into `KOSHA_HYDRATE_REQUEST_MAX_BYTES`, the
+    /// files whose full size was ALREADY admitted by `request.charge(total)`
+    /// finish streaming and land on disk instead of aborting at part 2 and
+    /// refunding (which otherwise yielded `fetched=0, shed=N` on every retry).
+    #[test]
+    fn admitted_multipart_downloads_finish_after_ceiling_shed() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = scratch_dir("ceiling-progress");
+        let budget = Arc::new(HydrationBudget::with_tenant_cap(
+            20,
+            20,
+            std::time::Duration::from_secs(5),
+        ));
+        // Ceiling fits 2 of the 4 40-byte multi-part files (10-byte parts).
+        let request = Arc::new(RequestHydration::new(100));
+        let sources: Vec<Arc<MemSource>> = (0..4)
+            .map(|_| MemSource::with(40, |s| s.delay = std::time::Duration::from_millis(5)))
+            .collect();
+        let outcomes = rt.block_on(async {
+            let mut set = tokio::task::JoinSet::new();
+            for (i, src) in sources.iter().enumerate() {
+                let source: Arc<dyn PartSource> = Arc::new(Arc::clone(src));
+                let dest = dir.join(format!("f{i}.bin"));
+                let path = format!("acme/seg/f{i}.bin");
+                let budget = Some(Arc::clone(&budget));
+                let request = Arc::clone(&request);
+                set.spawn(async move {
+                    let res = download_to(source, &path, &dest, 10, budget, &request).await;
+                    (i, dest, res)
+                });
+            }
+            let mut out = Vec::new();
+            while let Some(res) = set.join_next().await {
+                out.push(res.unwrap());
+            }
+            out
+        });
+
+        let mut landed = 0usize;
+        let mut shed = 0usize;
+        for (i, dest, res) in outcomes {
+            match res {
+                Ok(stats) => {
+                    landed += 1;
+                    assert_eq!(stats.bytes, 40);
+                    assert_eq!(std::fs::read(&dest).unwrap(), sources[i].data);
+                }
+                Err(KoshaError::Overloaded(_)) => {
+                    shed += 1;
+                    assert!(!dest.exists());
+                }
+                Err(other) => panic!("unexpected error for f{i}: {other:?}"),
+            }
+        }
+        assert!(request.is_shed(), "ceiling must have been crossed");
+        assert!(!request.is_budget_expired());
+        assert_eq!(
+            landed, 2,
+            "both admitted multi-part files must land on disk"
+        );
+        assert_eq!(shed, 2, "only the 2 over-ceiling files should be shed");
+        assert_eq!(
+            request.fetched_bytes(),
+            80,
+            "fetched_bytes must equal landed bytes without phantom rejected charges"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Even after a multi-part file is admitted by `request.charge(total)`,
+    /// an in-flight budget timeout (`request.mark_shed()`) still aborts later
+    /// parts immediately and refunds the charge.
+    #[test]
+    fn admitted_multipart_download_aborts_when_budget_expires() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = scratch_dir("budget-expiry-abort");
+        let budget = Arc::new(HydrationBudget::with_tenant_cap(
+            10,
+            10,
+            std::time::Duration::from_secs(5),
+        ));
+        let request = Arc::new(RequestHydration::new(1_000));
+        let source = MemSource::with(40, |_| {});
+        let dest = dir.join("f.bin");
+        let res =
+            rt.block_on(async {
+                let holder = budget.acquire("acme", 10).await.unwrap();
+                let dl = tokio::spawn({
+                    let source: Arc<dyn PartSource> = Arc::new(Arc::clone(&source));
+                    let dest = dest.clone();
+                    let budget = Some(Arc::clone(&budget));
+                    let request = Arc::clone(&request);
+                    async move {
+                        download_to(source, "acme/seg/f.bin", &dest, 10, budget, &request).await
+                    }
+                });
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                request.mark_shed();
+                drop(holder);
+                dl.await.unwrap()
+            });
+        assert!(
+            matches!(res, Err(KoshaError::Overloaded(_))),
+            "budget expiry must abort admitted download: {res:?}"
+        );
+        assert!(!dest.exists());
+        assert_eq!(request.fetched_bytes(), 0, "aborted charge refunded");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5336,19 +5603,16 @@ pub(crate) mod capture {
         sse: super::SseConfig,
     ) -> (super::S3Storage, CaptureRequests) {
         let (client, capture) = client();
-        let storage = super::S3Storage {
-            gcs: false,
-            local: kosha_core::LocalStorage::new(local_root),
-            bucket: "bucket".into(),
-            prefix: prefix.into(),
-            rt: tokio::runtime::Runtime::new().unwrap(),
-            get: super::GetClient::new(&client, Default::default()),
+        let storage = super::S3Storage::from_s3_client(
+            local_root,
             client,
-            custom_endpoint: false,
-            endpoint: None,
+            "bucket".into(),
+            prefix.into(),
+            false,
+            None,
             sse,
-            tenant_kms_key_lookup: None,
-        };
+            Default::default(),
+        );
         (storage, capture)
     }
 
@@ -5544,6 +5808,100 @@ mod sse_request_tests {
             Err(KoshaError::ControlPlane(_))
         ));
         assert!(capture.take().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Regression for kosha-saas 0.9.0/0.9.1 flush-worker panic:
+    /// `PgStore::tenant_kms_key_id` drives its own Tokio runtime via `block_on`.
+    /// Both `sync_segment_dirs` and `put_local_files` must resolve SSE outside
+    /// `self.rt.block_on(...)` so a Tokio-backed lookup never nests runtimes,
+    /// and deduplicate lookups per tenant within a batch.
+    #[test]
+    fn sync_segment_dirs_and_put_local_files_allow_tokio_block_on_in_kms_lookup() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const CONTROL_KEY: &str = "alias/control-plane-acme";
+        let root = temp_root("nested-rt-kms");
+        let seg1 = Path::new("acme/docs/seg-000001");
+        let seg2 = Path::new("acme/docs/seg-000002");
+        let seg_beta = Path::new("beta/docs/seg-000001");
+        for seg in [seg1, seg2, seg_beta] {
+            std::fs::create_dir_all(root.join(seg)).unwrap();
+            std::fs::write(root.join(seg).join("footer.json"), b"{}").unwrap();
+        }
+
+        let (mut storage, capture) = capture::storage(root.clone(), "", kms_config());
+        let pg_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let lookups_cb = Arc::clone(&lookups);
+        storage.tenant_kms_key_lookup = Some(Box::new(move |tenant| {
+            lookups_cb.fetch_add(1, Ordering::Relaxed);
+            let tenant = tenant.to_owned();
+            // Mirrors `PgStore::tenant_kms_key_id`: calling `block_on` on a
+            // separate Tokio runtime panics if invoked inside `S3Storage::rt`.
+            pg_rt.block_on(async move {
+                tokio::task::yield_now().await;
+                match tenant.as_str() {
+                    "acme" => Ok(Some(CONTROL_KEY.into())),
+                    "unavailable" => Err(KoshaError::ControlPlane("database unavailable".into())),
+                    _ => Ok(None),
+                }
+            })
+        }));
+
+        // 1. sync_segment_dirs across 2 segments of `acme` + 1 segment of `beta`.
+        let dirs = vec![
+            seg1.to_path_buf(),
+            seg2.to_path_buf(),
+            seg_beta.to_path_buf(),
+        ];
+        assert!(storage.sync_segment_dirs(&dirs, |_| {}).is_err());
+        assert_eq!(
+            lookups.load(Ordering::Relaxed),
+            2,
+            "deduplicated to one lookup per unique tenant (acme, beta)"
+        );
+        let requests = capture.take();
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        for req in &requests {
+            if req.uri.contains("/acme/") {
+                assert_kms(req, CONTROL_KEY);
+            } else {
+                assert_kms(req, DEFAULT_KEY);
+            }
+        }
+
+        // 2. put_local_files across 2 files of `acme` + 1 file of `unavailable`.
+        let dv1 = "acme/docs/seg-000001/deletions.g1.bin".to_string();
+        let dv2 = "acme/docs/seg-000002/deletions.g1.bin".to_string();
+        let dv_bad = "unavailable/docs/seg-000001/deletions.g1.bin".to_string();
+        std::fs::create_dir_all(root.join("unavailable/docs/seg-000001")).unwrap();
+        for p in [&dv1, &dv2, &dv_bad] {
+            std::fs::write(root.join(p), b"dv").unwrap();
+        }
+        lookups.store(0, Ordering::Relaxed);
+        let err = storage
+            .put_local_files(&[dv1, dv2, dv_bad], |_| {})
+            .unwrap_err();
+        assert!(matches!(err, KoshaError::ControlPlane(_)), "{err:?}");
+        assert_eq!(
+            lookups.load(Ordering::Relaxed),
+            2,
+            "deduplicated to one lookup per unique tenant (acme, unavailable)"
+        );
+        let requests = capture.take();
+        assert_eq!(
+            requests.len(),
+            2,
+            "acme files attempted, unavailable skipped"
+        );
+        for req in &requests {
+            assert_kms(req, CONTROL_KEY);
+        }
+
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -5945,6 +6303,7 @@ mod error_path_tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("keep".into()),
                 doc_count: 1,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -6132,8 +6491,8 @@ mod error_path_tests {
             assert!(request.starts_with("GET /bucket/?versions"), "{request}");
             ("200 OK", "<ListVersionsResult/>")
         });
-        let (mut storage, root) = storage(&endpoint, "compatible-multipart");
-        storage.custom_endpoint = true;
+        let (storage, root) = storage(&endpoint, "compatible-multipart");
+        let storage = storage.with_custom_endpoint(true);
         assert_eq!(storage.count_erasure_page("acme/docs").unwrap(), 1);
         assert_eq!(storage.erase_prefix("acme/docs").unwrap(), 0);
         assert_eq!(storage.count_erasure_page("acme/docs").unwrap(), 0);
@@ -6190,19 +6549,16 @@ mod error_path_tests {
             .retry_config(RetryConfig::disabled())
             .build();
         let client = aws_sdk_s3::Client::from_conf(config);
-        let storage = S3Storage {
-            gcs: false,
-            local: LocalStorage::new(root.clone()),
-            bucket: "bucket".into(),
-            prefix: "secret-prefix".into(),
-            rt: tokio::runtime::Runtime::new().unwrap(),
-            get: GetClient::new(&client, Default::default()),
+        let storage = S3Storage::from_s3_client(
+            root.clone(),
             client,
-            custom_endpoint: false,
-            endpoint: None,
-            sse: SseConfig::default(),
-            tenant_kms_key_lookup: None,
-        };
+            "bucket".into(),
+            "secret-prefix".into(),
+            false,
+            None,
+            SseConfig::default(),
+            Default::default(),
+        );
         (storage, root)
     }
 
@@ -6699,20 +7055,16 @@ mod parallel_multipart_tests {
         std::fs::write(root.join(seg).join("inverted.idx"), &med).unwrap();
         std::fs::write(root.join(seg).join("vectors.bin"), &large).unwrap();
 
-        let client = test_client(&endpoint);
-        let storage = S3Storage {
-            gcs: false,
-            local: LocalStorage::new(root.clone()),
-            bucket: "bucket".into(),
-            prefix: "p".into(),
-            rt: tokio::runtime::Runtime::new().unwrap(),
-            get: GetClient::new(&client, Default::default()),
-            client,
-            custom_endpoint: false,
-            endpoint: None,
-            sse: SseConfig::default(),
-            tenant_kms_key_lookup: None,
-        };
+        let storage = S3Storage::from_s3_client(
+            root.clone(),
+            test_client(&endpoint),
+            "bucket".into(),
+            "p".into(),
+            false,
+            None,
+            SseConfig::default(),
+            Default::default(),
+        );
         storage.sync_segment_dir(seg).unwrap();
 
         // Large file streamed via multipart and reassembled byte-exact.

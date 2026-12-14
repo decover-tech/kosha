@@ -8,6 +8,7 @@ mod agent;
 mod client;
 mod config;
 mod keys;
+mod migrate;
 mod search;
 
 use std::fs;
@@ -274,6 +275,9 @@ enum Commands {
         #[arg(long, value_name = "SECS", default_value_t = 600)]
         timeout: u64,
     },
+    /// Migrate data from Elasticsearch/OpenSearch, Parquet, Arrow IPC, JSONL, or CSV
+    /// into a Kosha namespace with checkpoint/resume, DLQ, and verification
+    Migrate(Box<migrate::MigrateArgs>),
     /// Admin operations (need an admin credential as --api-key: an operator
     /// credential, or the server's KOSHA_ADMIN_API_KEY)
     Admin {
@@ -565,6 +569,9 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 None => clap_mangen::Man::new(Cli::command()).render(&mut io::stdout())?,
             }
             return Ok(ExitCode::SUCCESS);
+        }
+        Commands::Migrate(args) if args.is_offline() => {
+            return migrate::run_migrate(args, None, cli.json);
         }
         _ => {}
     }
@@ -890,6 +897,9 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 );
                 Ok(())
             })?;
+        }
+        Commands::Migrate(args) => {
+            return migrate::run_migrate(&args, Some(&conn), cli.json);
         }
         Commands::Admin {
             command: AdminCommands::ListApiKeys { tenant },
@@ -1577,6 +1587,7 @@ mod tests {
             knn_filtered_candidates: None,
             exhaustive_search_count: 0,
             consistency_fallback: None,
+            prefix_expansions_truncated: None,
         };
         assert_eq!(
             format_total_hits_line(&mk(3, kosha_core::TotalHitsRelation::Eq)),
@@ -2418,6 +2429,201 @@ mod tests {
                 assert_eq!(path, "/v1/stats");
             }
             _ => panic!("expected curl"),
+        }
+    }
+
+    #[test]
+    fn parses_migrate_flags() {
+        let cli = parse(&[
+            "migrate",
+            "--from",
+            "parquet",
+            "--uri",
+            "s3://bucket/prefix/",
+            "-n",
+            "products",
+            "--dry-run",
+            "--id-column",
+            "doc_id",
+            "--keyword-field",
+            "sku,brand",
+            "--rename",
+            "title=headline",
+            "--workers",
+            "8",
+            "--checkpoint-file",
+            "/tmp/ckpt.json",
+            "--resume",
+            "--dlq",
+            "/tmp/dlq.jsonl",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Migrate(args) => {
+                assert!(args.command.is_none());
+                assert_eq!(args.from, Some(migrate::MigrateSource::Parquet));
+                assert_eq!(args.uri.as_deref(), Some("s3://bucket/prefix/"));
+                assert_eq!(args.namespace.as_deref(), Some("products"));
+                assert!(args.dry_run);
+                assert_eq!(args.id_column, "doc_id");
+                assert_eq!(args.keyword_fields, vec!["sku", "brand"]);
+                assert_eq!(args.renames, vec!["title=headline"]);
+                assert_eq!(args.workers, 8);
+                assert!(args.resume);
+                assert!(args.dlq.is_some());
+            }
+            _ => panic!("expected migrate"),
+        }
+    }
+    #[test]
+    fn cli_parses_migrate_elasticsearch_and_analyze_queries() {
+        let es_cli = Cli::try_parse_from([
+            "kosha",
+            "migrate",
+            "--from",
+            "elasticsearch",
+            "--uri",
+            "https://es.example.com:9200",
+            "--index",
+            "products",
+            "--namespace",
+            "products",
+            "--es-api-key",
+            "id:secret",
+            "--since-field",
+            "updated_at",
+            "--since",
+            "2026-12-01T00:00:00Z",
+            "--reconcile-deletes",
+        ])
+        .unwrap();
+        match es_cli.command {
+            Commands::Migrate(args) => {
+                assert_eq!(args.from, Some(migrate::MigrateSource::Elasticsearch));
+                assert_eq!(args.index.as_deref(), Some("products"));
+                assert_eq!(args.es_api_key.as_deref(), Some("id:secret"));
+                assert_eq!(args.since_field.as_deref(), Some("updated_at"));
+                assert_eq!(args.since.as_deref(), Some("2026-12-01T00:00:00Z"));
+                assert!(args.reconcile_deletes);
+            }
+            _ => panic!("expected migrate"),
+        }
+
+        let aq_cli = Cli::try_parse_from([
+            "kosha",
+            "migrate",
+            "analyze-queries",
+            "--from",
+            "elasticsearch",
+            "--input",
+            "/tmp/queries.jsonl",
+        ])
+        .unwrap();
+        match aq_cli.command {
+            Commands::Migrate(args) => {
+                assert!(args.is_offline());
+                match args.command {
+                    Some(migrate::MigrateSubcommand::AnalyzeQueries(aq)) => {
+                        assert_eq!(aq.from, migrate::QueryLogSource::Elasticsearch);
+                        assert_eq!(aq.input, PathBuf::from("/tmp/queries.jsonl"));
+                    }
+                    _ => panic!("expected analyze-queries subcommand"),
+                }
+            }
+            _ => panic!("expected migrate"),
+        }
+    }
+
+    #[test]
+    fn parse_migrate_lancedb_flags() {
+        let cli = Cli::try_parse_from([
+            "kosha",
+            "migrate",
+            "--from",
+            "lancedb",
+            "--uri",
+            "s3://my-bucket/my.lancedb",
+            "--all-tables",
+            "--from-version",
+            "2",
+            "--to-version",
+            "5",
+            "--metric",
+            "cosine",
+            "--struct-mode",
+            "flatten",
+            "--dry-run",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Migrate(args) => {
+                assert_eq!(args.from, Some(migrate::MigrateSource::Lancedb));
+                assert_eq!(args.uri.as_deref(), Some("s3://my-bucket/my.lancedb"));
+                assert!(args.namespace.is_none());
+                assert!(args.all_tables);
+                assert_eq!(args.from_version, Some(2));
+                assert_eq!(args.to_version, Some(5));
+                assert_eq!(args.metric.as_deref(), Some("cosine"));
+                assert_eq!(args.struct_mode, "flatten");
+                assert!(args.dry_run);
+            }
+            _ => panic!("expected migrate"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_migrate_verify_flags() {
+        let cli = Cli::try_parse_from([
+            "kosha",
+            "migrate",
+            "verify",
+            "--from",
+            "elasticsearch",
+            "--uri",
+            "http://localhost:9200",
+            "--index",
+            "products-v1",
+            "-n",
+            "products",
+            "--sample",
+            "25",
+            "--stratify-field",
+            "category",
+            "--queries",
+            "/tmp/queries.jsonl",
+            "--debug-recall",
+            "--min-recall",
+            "0.95",
+            "--max-doc-diff",
+            "2",
+            "--report-json",
+            "/tmp/verify.json",
+            "--report-md",
+            "/tmp/verify.md",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Migrate(args) => {
+                assert!(!args.is_offline());
+                match args.command {
+                    Some(migrate::MigrateSubcommand::Verify(v)) => {
+                        assert_eq!(v.from, migrate::VerifySourceKindArg::Elasticsearch);
+                        assert_eq!(v.uri, "http://localhost:9200");
+                        assert_eq!(v.index.as_deref(), Some("products-v1"));
+                        assert_eq!(v.namespace, "products");
+                        assert_eq!(v.sample, 25);
+                        assert_eq!(v.stratify_field.as_deref(), Some("category"));
+                        assert_eq!(v.queries, Some(PathBuf::from("/tmp/queries.jsonl")));
+                        assert!(v.debug_recall);
+                        assert!((v.min_recall - 0.95).abs() < 1e-9);
+                        assert_eq!(v.max_doc_diff, 2);
+                        assert_eq!(v.report_json, Some(PathBuf::from("/tmp/verify.json")));
+                        assert_eq!(v.report_md, Some(PathBuf::from("/tmp/verify.md")));
+                    }
+                    _ => panic!("expected migrate verify subcommand"),
+                }
+            }
+            _ => panic!("expected migrate"),
         }
     }
 }

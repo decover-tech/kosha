@@ -8,6 +8,18 @@ const (
 	BearerAuthScopes = "BearerAuth.Scopes"
 )
 
+// Defines values for KoshaServiceCompleteBodyConsistency.
+const (
+	KoshaServiceCompleteBodyConsistencyEventual KoshaServiceCompleteBodyConsistency = "eventual"
+	KoshaServiceCompleteBodyConsistencyStrong   KoshaServiceCompleteBodyConsistency = "strong"
+)
+
+// Defines values for KoshaServiceCompleteBodyWeightAgg.
+const (
+	KoshaServiceCompleteBodyWeightAggMax KoshaServiceCompleteBodyWeightAgg = "max"
+	KoshaServiceCompleteBodyWeightAggSum KoshaServiceCompleteBodyWeightAgg = "sum"
+)
+
 // Defines values for KoshaServiceMultiSearchBodyConsistency.
 const (
 	KoshaServiceMultiSearchBodyConsistencyEventual KoshaServiceMultiSearchBodyConsistency = "eventual"
@@ -72,6 +84,7 @@ const (
 	V1ErrorResponseCodePayloadTooLarge           V1ErrorResponseCode = "payload_too_large"
 	V1ErrorResponseCodePaymentRequired           V1ErrorResponseCode = "payment_required"
 	V1ErrorResponseCodePermissionDenied          V1ErrorResponseCode = "permission_denied"
+	V1ErrorResponseCodePrivateNetworkRequired    V1ErrorResponseCode = "private_network_required"
 	V1ErrorResponseCodeRequestTimeout            V1ErrorResponseCode = "request_timeout"
 	V1ErrorResponseCodeTenantConcurrencyExceeded V1ErrorResponseCode = "tenant_concurrency_exceeded"
 	V1ErrorResponseCodeTenantQpsExceeded         V1ErrorResponseCode = "tenant_qps_exceeded"
@@ -87,12 +100,14 @@ const (
 // Defines values for V1FieldFieldType.
 const (
 	V1FieldFieldTypeBoolean  V1FieldFieldType = "Boolean"
+	V1FieldFieldTypeBytes    V1FieldFieldType = "Bytes"
 	V1FieldFieldTypeDate     V1FieldFieldType = "Date"
 	V1FieldFieldTypeFloat    V1FieldFieldType = "Float"
 	V1FieldFieldTypeGeoPoint V1FieldFieldType = "GeoPoint"
 	V1FieldFieldTypeInteger  V1FieldFieldType = "Integer"
 	V1FieldFieldTypeKeyword  V1FieldFieldType = "Keyword"
 	V1FieldFieldTypeText     V1FieldFieldType = "Text"
+	V1FieldFieldTypeUint     V1FieldFieldType = "Uint"
 	V1FieldFieldTypeUuid     V1FieldFieldType = "Uuid"
 	V1FieldFieldTypeVector   V1FieldFieldType = "Vector"
 )
@@ -100,8 +115,15 @@ const (
 // Defines values for V1KnnQueryScoring.
 const (
 	V1KnnQueryScoringCosine           V1KnnQueryScoring = "cosine"
+	V1KnnQueryScoringDotProduct       V1KnnQueryScoring = "dot_product"
 	V1KnnQueryScoringEuclideanSquared V1KnnQueryScoring = "euclidean_squared"
 	V1KnnQueryScoringLateInteraction  V1KnnQueryScoring = "late_interaction"
+)
+
+// Defines values for V1MatchBoolPrefixQueryOperator.
+const (
+	V1MatchBoolPrefixQueryOperatorAnd V1MatchBoolPrefixQueryOperator = "and"
+	V1MatchBoolPrefixQueryOperatorOr  V1MatchBoolPrefixQueryOperator = "or"
 )
 
 // Defines values for V1NamespaceSchemaDefaultOperator.
@@ -159,8 +181,9 @@ const (
 
 // Defines values for V1WriteItemResultStatus.
 const (
-	V1WriteItemResultStatusApplied V1WriteItemResultStatus = "applied"
-	V1WriteItemResultStatusSkipped V1WriteItemResultStatus = "skipped"
+	V1WriteItemResultStatusApplied   V1WriteItemResultStatus = "applied"
+	V1WriteItemResultStatusSkipped   V1WriteItemResultStatus = "skipped"
+	V1WriteItemResultStatusUnchanged V1WriteItemResultStatus = "unchanged"
 )
 
 // KoshaServiceBranchNamespaceBody defines model for KoshaServiceBranchNamespaceBody.
@@ -168,6 +191,42 @@ type KoshaServiceBranchNamespaceBody struct {
 	// Name The new branch.
 	Name string `json:"name"`
 }
+
+// KoshaServiceCompleteBody defines model for KoshaServiceCompleteBody.
+type KoshaServiceCompleteBody struct {
+	// CaseInsensitive Match `prefix` case-insensitively (default true).
+	CaseInsensitive *bool `json:"case_insensitive,omitempty"`
+
+	// Consistency Read-your-writes consistency: "strong" or "eventual".
+	Consistency *KoshaServiceCompleteBodyConsistency `json:"consistency,omitempty"`
+
+	// Field Keyword or short Text field whose distinct values are completed.
+	Field string `json:"field"`
+
+	// Filter Optional filter restricting which documents contribute completions.
+	Filter *map[string]interface{} `json:"filter,omitempty"`
+
+	// MaxStalenessSeconds Query replicas only: accept a manifest at most this many seconds old.
+	MaxStalenessSeconds *float64 `json:"max_staleness_seconds,omitempty"`
+
+	// Prefix Prefix to match against the field's values ("" matches all values).
+	Prefix string `json:"prefix"`
+
+	// Size Maximum distinct completions to return (default 10, max 100).
+	Size *int64 `json:"size,omitempty"`
+
+	// WeightAgg How weights combine across documents with the same value: "max" (default) or "sum".
+	WeightAgg *KoshaServiceCompleteBodyWeightAgg `json:"weight_agg,omitempty"`
+
+	// WeightField Optional numeric (Integer/Float) field supplying each document's weight.
+	WeightField *string `json:"weight_field,omitempty"`
+}
+
+// KoshaServiceCompleteBodyConsistency Read-your-writes consistency: "strong" or "eventual".
+type KoshaServiceCompleteBodyConsistency string
+
+// KoshaServiceCompleteBodyWeightAgg How weights combine across documents with the same value: "max" (default) or "sum".
+type KoshaServiceCompleteBodyWeightAgg string
 
 // KoshaServiceDebugRecallBody defines model for KoshaServiceDebugRecallBody.
 type KoshaServiceDebugRecallBody struct {
@@ -192,11 +251,28 @@ type KoshaServiceDebugRecallBody struct {
 
 // KoshaServiceDeleteByQueryBody defines model for KoshaServiceDeleteByQueryBody.
 type KoshaServiceDeleteByQueryBody struct {
+	// Condition A conditional write (#729) or version-checked delete (#948):
+	// `{"field", "op", "ref": "new"}` compares the stored document's (or active
+	// versioned tombstone's) `field` with the incoming one's (`stored op new`), or
+	// `{"not_exists": true}` requires that no live document has the id (writes only).
+	Condition *V1WriteCondition `json:"condition,omitempty"`
+
 	// Filter Kosha-native filter (term/terms/range/bool/exists/geo_distance/ids/contains_tokens/...).
 	Filter *map[string]interface{} `json:"filter,omitempty"`
 
+	// Ids Document IDs to delete directly (#948). Mutually exclusive with `filter`/`query` and `items`.
+	// Combine with `condition` and `versions` for version-checked deletes.
+	Ids *[]string `json:"ids,omitempty"`
+
+	// Items Row items carrying `id` and `version`, used with `condition` (#948).
+	// Mutually exclusive with `filter`/`query`, `ids`, and `versions`.
+	Items *[]V1DeleteItem `json:"items,omitempty"`
+
 	// Query OpenSearch-style alias of `filter`.
 	Query *map[string]interface{} `json:"query,omitempty"`
+
+	// Versions Map of document ID -> version value (string or number) used with `ids` and `condition` (#948).
+	Versions *map[string]interface{} `json:"versions,omitempty"`
 }
 
 // KoshaServiceExistsBody defines model for KoshaServiceExistsBody.
@@ -218,9 +294,10 @@ type KoshaServiceIndexDocumentsBody struct {
 	// field out of its document. Equivalent to the same rows in `documents`.
 	Columns *map[string]interface{} `json:"columns,omitempty"`
 
-	// Condition A conditional write (#729): `{"field", "op", "ref": "new"}` compares the
-	// stored document's `field` with the incoming one's (`stored op new`), or
-	// `{"not_exists": true}` requires that no live document has the id.
+	// Condition A conditional write (#729) or version-checked delete (#948):
+	// `{"field", "op", "ref": "new"}` compares the stored document's (or active
+	// versioned tombstone's) `field` with the incoming one's (`stored op new`), or
+	// `{"not_exists": true}` requires that no live document has the id (writes only).
 	Condition *V1WriteCondition `json:"condition,omitempty"`
 
 	// DisableBackpressure Skip the unindexed-backlog 429 (#819): for bulk loaders that accept
@@ -229,6 +306,10 @@ type KoshaServiceIndexDocumentsBody struct {
 
 	// Documents The documents, one per row. Required unless `columns` is given.
 	Documents *[]V1Document `json:"documents,omitempty"`
+
+	// ReturnReadToken Opt in to a lower-bound token. Requires a local unsharded WAL-backed
+	// writer; unsupported deployment modes are rejected before writing.
+	ReturnReadToken *bool `json:"return_read_token,omitempty"`
 
 	// Types The field type of every non-`id` column in `columns`.
 	Types *map[string]string `json:"types,omitempty"`
@@ -250,6 +331,11 @@ type KoshaServiceMultiSearchBody struct {
 // KoshaServiceMultiSearchBodyConsistency As SearchRequest.consistency, for every query of the batch.
 type KoshaServiceMultiSearchBodyConsistency string
 
+// KoshaServicePatchNamespaceMetadataBody defines model for KoshaServicePatchNamespaceMetadataBody.
+type KoshaServicePatchNamespaceMetadataBody struct {
+	Pinning *V1NamespacePinning `json:"pinning,omitempty"`
+}
+
 // KoshaServicePutNamespaceMetadataBody defines model for KoshaServicePutNamespaceMetadataBody.
 type KoshaServicePutNamespaceMetadataBody struct {
 	Pinning *V1NamespacePinning `json:"pinning,omitempty"`
@@ -259,6 +345,14 @@ type KoshaServicePutNamespaceMetadataBody struct {
 type KoshaServicePutShardsBody struct {
 	// Shards 1 to 256.
 	Shards int64 `json:"shards"`
+}
+
+// KoshaServicePutSynonymSetBody defines model for KoshaServicePutSynonymSetBody.
+type KoshaServicePutSynonymSetBody struct {
+	// Rules Solr-format synonym rules: equivalent groups (`"a, b, c"`) or explicit
+	// one-way mappings (`"a, b => c"`), supporting multi-word phrases (up to 6
+	// tokens per phrase, up to 5,000 rules per set).
+	Rules []string `json:"rules"`
 }
 
 // KoshaServiceReadDocumentBody defines model for KoshaServiceReadDocumentBody.
@@ -292,9 +386,10 @@ type KoshaServiceReadDocumentBody struct {
 
 // KoshaServiceReplaceDocumentsBody defines model for KoshaServiceReplaceDocumentsBody.
 type KoshaServiceReplaceDocumentsBody struct {
-	// Condition A conditional write (#729): `{"field", "op", "ref": "new"}` compares the
-	// stored document's `field` with the incoming one's (`stored op new`), or
-	// `{"not_exists": true}` requires that no live document has the id.
+	// Condition A conditional write (#729) or version-checked delete (#948):
+	// `{"field", "op", "ref": "new"}` compares the stored document's (or active
+	// versioned tombstone's) `field` with the incoming one's (`stored op new`), or
+	// `{"not_exists": true}` requires that no live document has the id (writes only).
 	Condition *V1WriteCondition `json:"condition,omitempty"`
 
 	// DisableBackpressure eventual consistency. Body-size and storage limits still apply.
@@ -336,7 +431,8 @@ type KoshaServiceSearchBody struct {
 	// explicitly.
 	Fields *[]string `json:"fields,omitempty"`
 
-	// Filter Kosha-native filter clause (term/terms/range/bool/exists/geo_distance).
+	// Filter Kosha-native filter clause
+	// (term/terms/range/bool/exists/geo_distance/geo_bounding_box/geo_polygon/...).
 	Filter *map[string]interface{} `json:"filter,omitempty"`
 
 	// From Offset of the page (default 0).
@@ -346,10 +442,11 @@ type KoshaServiceSearchBody struct {
 	// Highlight Highlighting (#195): `{"fields": {"title": {}, "body": {"pre_tags":
 	// ["<em>"]}}, "pre_tags": [..], "post_tags": [..]}`, or the deprecated
 	// single-field `{"field": "title"}`.
-	Highlight   *map[string]interface{} `json:"highlight,omitempty"`
-	Knn         *V1KnnQuery             `json:"knn,omitempty"`
-	LimitPer    *V1LimitPer             `json:"limit_per,omitempty"`
-	MatchPhrase *V1MatchPhraseQuery     `json:"match_phrase,omitempty"`
+	Highlight       *map[string]interface{} `json:"highlight,omitempty"`
+	Knn             *V1KnnQuery             `json:"knn,omitempty"`
+	LimitPer        *V1LimitPer             `json:"limit_per,omitempty"`
+	MatchBoolPrefix *V1MatchBoolPrefixQuery `json:"match_bool_prefix,omitempty"`
+	MatchPhrase     *V1MatchPhraseQuery     `json:"match_phrase,omitempty"`
 
 	// MaxResults Page size (default 10).
 	MaxResults *int64 `json:"max_results,omitempty"`
@@ -379,13 +476,17 @@ type KoshaServiceSearchBody struct {
 	// over Integer, Float, Date and GeoPoint fields, applied to the best
 	// `window_size` hits. See README "Score modifiers".
 	RankBy *map[string]interface{} `json:"rank_by,omitempty"`
-	Rerank *V1Rerank               `json:"rerank,omitempty"`
+
+	// ReadAfter Lower bound for a subsequent POST search, not an exact historical snapshot
+	// or authorization capability. Pass back unchanged as read_after.
+	ReadAfter *V1ReadToken `json:"read_after,omitempty"`
+	Rerank    *V1Rerank    `json:"rerank,omitempty"`
 
 	// SearchAfter Keyset pagination: the `sort` values of the last hit of the previous
 	// page, as strings.
 	SearchAfter *[]string `json:"search_after,omitempty"`
 
-	// Sort Sort keys, in order: `[{"date": {"order": "desc"}}, {"_score": {...}}]`.
+	// Sort Sort keys, in order: `[{"date": {"order": "desc"}}, {"_geo_distance": {...}}, {"_score": {...}}]`.
 	Sort *[]map[string]interface{} `json:"sort,omitempty"`
 
 	// SourceExcludes Leave out these stored fields.
@@ -495,6 +596,24 @@ type V1CollapseSpec struct {
 	Field string `json:"field"`
 }
 
+// V1CompleteResponse defines model for v1CompleteResponse.
+type V1CompleteResponse struct {
+	Completions *[]V1CompletionItem `json:"completions,omitempty"`
+
+	// ExhaustiveSearchCount Acknowledged-but-unindexed documents scanned under strong consistency.
+	ExhaustiveSearchCount *int64 `json:"exhaustive_search_count,omitempty"`
+
+	// Truncated True when at least one segment reached the per-segment distinct-value scan cap.
+	Truncated *bool `json:"truncated,omitempty"`
+}
+
+// V1CompletionItem defines model for v1CompletionItem.
+type V1CompletionItem struct {
+	DocCount *int64   `json:"doc_count,omitempty"`
+	Value    *string  `json:"value,omitempty"`
+	Weight   *float64 `json:"weight,omitempty"`
+}
+
 // V1CreateBillingPortalSessionResponse defines model for v1CreateBillingPortalSessionResponse.
 type V1CreateBillingPortalSessionResponse struct {
 	// Body The JSON response body.
@@ -565,12 +684,24 @@ type V1DeleteBranchResponse struct {
 type V1DeleteByQueryResponse struct {
 	Deleted   *int64  `json:"deleted,omitempty"`
 	Namespace *string `json:"namespace,omitempty"`
+
+	// Results Present on version-checked deletes only (#948): per-item outcome in request order.
+	Results *[]V1WriteItemResult `json:"results,omitempty"`
 }
 
 // V1DeleteExportResponse defines model for v1DeleteExportResponse.
 type V1DeleteExportResponse struct {
 	// Body The JSON response body.
 	Body *map[string]interface{} `json:"body,omitempty"`
+}
+
+// V1DeleteItem One item of a version-checked delete (#948): document id and version value.
+type V1DeleteItem struct {
+	Id string `json:"id"`
+
+	// Version Version value (string or number) compared against the stored document or
+	// versioned tombstone under `condition`.
+	Version interface{} `json:"version"`
 }
 
 // V1DeleteNamespaceResponse defines model for v1DeleteNamespaceResponse.
@@ -586,6 +717,12 @@ type V1DeleteNamespaceResponse struct {
 	// (local segment files or S3 objects) could not be removed. They are
 	// unreferenced and never reused by a re-created namespace.
 	StorageReclaimed *bool `json:"storage_reclaimed,omitempty"`
+}
+
+// V1DeleteSynonymSetResponse defines model for v1DeleteSynonymSetResponse.
+type V1DeleteSynonymSetResponse struct {
+	Deleted *bool   `json:"deleted,omitempty"`
+	Name    *string `json:"name,omitempty"`
 }
 
 // V1DeletionRecord One hard delete of a namespace or a tenant, as the control store keeps it
@@ -716,8 +853,10 @@ type V1Field struct {
 	// FieldType The value's type, PascalCase: "Text", "Keyword", "Integer", "Float",
 	// "Date", "Boolean", "Vector" (value: a JSON array of numbers), or
 	// "GeoPoint" (value: "lat,lon", {"lat": .., "lon": ..} or GeoJSON
-	// [lon, lat]), or, on writes, "Uuid" (#825: canonicalized and stored as
-	// a "Keyword").
+	// [lon, lat]), or "Bytes" (#825: base64, stored as canonical padded
+	// base64 and returned, never indexed), or, on writes, "Uuid" (#825:
+	// canonicalized and stored as a "Keyword") or "Uint" (#825: a decimal
+	// integer from 0 to 9223372036854775807, stored as an "Integer").
 	FieldType V1FieldFieldType `json:"field_type"`
 	Name      string           `json:"name"`
 
@@ -728,20 +867,28 @@ type V1Field struct {
 // V1FieldFieldType The value's type, PascalCase: "Text", "Keyword", "Integer", "Float",
 // "Date", "Boolean", "Vector" (value: a JSON array of numbers), or
 // "GeoPoint" (value: "lat,lon", {"lat": .., "lon": ..} or GeoJSON
-// [lon, lat]), or, on writes, "Uuid" (#825: canonicalized and stored as
-// a "Keyword").
+// [lon, lat]), or "Bytes" (#825: base64, stored as canonical padded
+// base64 and returned, never indexed), or, on writes, "Uuid" (#825:
+// canonicalized and stored as a "Keyword") or "Uint" (#825: a decimal
+// integer from 0 to 9223372036854775807, stored as an "Integer").
 type V1FieldFieldType string
 
 // V1FieldSchema defines model for v1FieldSchema.
 type V1FieldSchema struct {
 	// Analyzer Analyzer, then token filters. Analyzers: "standard" (legacy tokenizer),
-	// "standard@2" (Unicode UAX #29), "keyword", "lowercase", "whitespace", "path_hierarchy".
-	// Filters: "lowercase", "stop", "stem" (English Snowball). Empty =
-	// "standard".
+	// "standard@2" (Unicode UAX #29), "keyword", "lowercase", "whitespace",
+	// "path_hierarchy", "cjk", "chinese", "japanese", "korean" (dictionary-backed
+	// CJK tokenizers, #814; require server built with `cjk` feature), or a
+	// language analyzer.
+	// Filters: "lowercase", "asciifolding", "stop", "stem", "stop_<lang>",
+	// "stem_<lang>", "max_token_length:N", "edge_ngram[:MIN:MAX[:preserve_original]]"
+	// (index-time only, #945), "synonym:<set>" (query-time only, #947).
+	// Empty = "standard".
 	Analyzer *[]string `json:"analyzer,omitempty"`
 
-	// Embedding Vector fields only (issue #209): the embedding model the server uses to
-	// embed `knn.query_text` and text-valued documents for this field.
+	// Embedding Vector fields only (#209, #815): optional server-side embedding model
+	// (`provider`, `model`, `dims`) and/or per-field `distance_metric`
+	// (`cosine`, `euclidean_squared`, `dot_product`; immutable once created).
 	Embedding *map[string]interface{} `json:"embedding,omitempty"`
 
 	// FieldType Alias of `type`.
@@ -751,6 +898,13 @@ type V1FieldSchema struct {
 	// value is stored and returned but cannot be searched, filtered or
 	// sorted on. Omitted = true.
 	Indexed *bool `json:"indexed,omitempty"`
+
+	// SearchAnalyzer Optional query-time analyzer override (issue #947). Applies immediately
+	// without reindexing existing segments (commonly used with `"synonym:<set>"`).
+	SearchAnalyzer *[]string `json:"search_analyzer,omitempty"`
+
+	// SearchStopwords Stopword list for `search_analyzer`'s "stop" filter.
+	SearchStopwords *[]string `json:"search_stopwords,omitempty"`
 
 	// Stopwords Stopword list for this field's "stop" filter (built-in English list if
 	// empty).
@@ -865,6 +1019,15 @@ type V1GetStatsResponse struct {
 	Version            *int64 `json:"version,omitempty"`
 }
 
+// V1GetSynonymSetResponse defines model for v1GetSynonymSetResponse.
+type V1GetSynonymSetResponse struct {
+	Name        *string   `json:"name,omitempty"`
+	Revision    *string   `json:"revision,omitempty"`
+	RuleCount   *int64    `json:"rule_count,omitempty"`
+	Rules       *[]string `json:"rules,omitempty"`
+	UpdatedAtMs *int64    `json:"updated_at_ms,omitempty"`
+}
+
 // V1GetUsageResponse defines model for v1GetUsageResponse.
 type V1GetUsageResponse struct {
 	From *int64 `json:"from,omitempty"`
@@ -902,6 +1065,10 @@ type V1IndexDocumentsResponse struct {
 	IndexedCount *int64  `json:"indexed_count,omitempty"`
 	Namespace    *string `json:"namespace,omitempty"`
 
+	// ReadToken Lower bound for a subsequent POST search, not an exact historical snapshot
+	// or authorization capability. Pass back unchanged as read_after.
+	ReadToken *V1ReadToken `json:"read_token,omitempty"`
+
 	// Results A conditional write only (#729): each document, in request order.
 	Results *[]V1WriteItemResult `json:"results,omitempty"`
 }
@@ -923,7 +1090,7 @@ type V1KnnQuery struct {
 	// QueryText Text the server embeds into `vector`.
 	QueryText *string `json:"query_text,omitempty"`
 
-	// Scoring "cosine" (default), "late_interaction" or "euclidean_squared".
+	// Scoring "cosine" (default), "late_interaction", "euclidean_squared" or "dot_product".
 	Scoring *V1KnnQueryScoring `json:"scoring,omitempty"`
 
 	// Vector The query vector. Omit it and set `query_text` to have the server
@@ -935,7 +1102,7 @@ type V1KnnQuery struct {
 	Vectors interface{} `json:"vectors,omitempty"`
 }
 
-// V1KnnQueryScoring "cosine" (default), "late_interaction" or "euclidean_squared".
+// V1KnnQueryScoring "cosine" (default), "late_interaction", "euclidean_squared" or "dot_product".
 type V1KnnQueryScoring string
 
 // V1LimitPer defines model for v1LimitPer.
@@ -977,6 +1144,15 @@ type V1ListNamespacesResponse struct {
 	Namespaces *[]V1ListedNamespace `json:"namespaces,omitempty"`
 }
 
+// V1ListSynonymSetsResponse defines model for v1ListSynonymSetsResponse.
+type V1ListSynonymSetsResponse struct {
+	HasMore *bool `json:"has_more,omitempty"`
+
+	// NextAfter Cursor for the next page, omitted when `has_more` is false.
+	NextAfter *string                `json:"next_after,omitempty"`
+	Synonyms  *[]V1SynonymSetSummary `json:"synonyms,omitempty"`
+}
+
 // V1ListTenantApiKeysResponse defines model for v1ListTenantApiKeysResponse.
 type V1ListTenantApiKeysResponse struct {
 	// Body The JSON response body.
@@ -992,6 +1168,36 @@ type V1ListedNamespace struct {
 	Segments        *int64  `json:"segments,omitempty"`
 }
 
+// V1MatchBoolPrefixQuery defines model for v1MatchBoolPrefixQuery.
+type V1MatchBoolPrefixQuery struct {
+	// Field "", "_all" or "*" = every Text field. Optional boost ("name^2").
+	Field *string `json:"field,omitempty"`
+
+	// Fields Multiple Text fields with optional boosts (overrides `field` when non-empty).
+	Fields *[]string `json:"fields,omitempty"`
+
+	// Fuzziness Optional fuzziness on the last (prefix) token: 0, 1, 2, "auto", or "auto:low,high".
+	Fuzziness interface{} `json:"fuzziness,omitempty"`
+
+	// MaxExpansions Maximum dictionary terms the last token expands to per segment (default 50, max 1024).
+	MaxExpansions *int64 `json:"max_expansions,omitempty"`
+
+	// Operator How leading terms and the prefix term combine: "and" or "or".
+	Operator *V1MatchBoolPrefixQueryOperator `json:"operator,omitempty"`
+
+	// PrefixLength Leading exact characters required when `fuzziness` is set (default 0).
+	PrefixLength *int64 `json:"prefix_length,omitempty"`
+
+	// Query Leading terms score with BM25; the last term expands as a prefix.
+	Query string `json:"query"`
+
+	// Transpositions Count adjacent swaps as one edit when `fuzziness` is set (default true).
+	Transpositions *bool `json:"transpositions,omitempty"`
+}
+
+// V1MatchBoolPrefixQueryOperator How leading terms and the prefix term combine: "and" or "or".
+type V1MatchBoolPrefixQueryOperator string
+
 // V1MatchPhraseQuery defines model for v1MatchPhraseQuery.
 type V1MatchPhraseQuery struct {
 	// Field The field the phrase must occur in; "", "_all" or "*" = any one field.
@@ -999,8 +1205,15 @@ type V1MatchPhraseQuery struct {
 
 	// Fields Several fields, any one of them (overrides field when non-empty).
 	Fields *[]string `json:"fields,omitempty"`
-	Phrase string    `json:"phrase"`
-	Slop   *int64    `json:"slop,omitempty"`
+
+	// LastAsPrefix Expand the last analyzed token of `phrase` as a prefix (#945).
+	LastAsPrefix *bool `json:"last_as_prefix,omitempty"`
+
+	// MaxExpansions Maximum dictionary terms the last phrase token expands to per segment
+	// when `last_as_prefix` is true (default 50, max 1024).
+	MaxExpansions *int64 `json:"max_expansions,omitempty"`
+	Phrase        string `json:"phrase"`
+	Slop          *int64 `json:"slop,omitempty"`
 }
 
 // V1MultiSearchItem One query's answer: `result` when `status` is 200, else `error`.
@@ -1054,11 +1267,27 @@ type V1NamespaceIngestStats struct {
 // V1NamespacePinning defines model for v1NamespacePinning.
 type V1NamespacePinning struct {
 	// Pool "pinned" when this deployment runs a pinned query pool
-	// (`KOSHA_PINNED_POOL_URL`), "unconfigured" otherwise. Output only.
+	// (`KOSHA_PINNED_POOL_URL` or live pinned members), "unconfigured" otherwise.
+	// Output only.
 	Pool *string `json:"pool,omitempty"`
+
+	// ReadyReplicas Number of assigned pinned replicas currently ready at the latest manifest.
+	// Output only.
+	ReadyReplicas *int64 `json:"ready_replicas,omitempty"`
+
+	// ReplicaStates Per-replica readiness and QPS state for each assigned pinned pod.
+	// Output only.
+	ReplicaStates *[]V1PinnedReplicaStatus `json:"replica_states,omitempty"`
 
 	// Replicas Dedicated query replicas, 1 to 16. 0 unpins.
 	Replicas *int64 `json:"replicas,omitempty"`
+
+	// Status Overall pinning readiness: "ready", "warming", "degraded", or
+	// "unconfigured". Output only.
+	Status *string `json:"status,omitempty"`
+
+	// Utilization Observed average queries per second per reserved replica. Output only.
+	Utilization *float64 `json:"utilization,omitempty"`
 }
 
 // V1NamespaceSchema defines model for v1NamespaceSchema.
@@ -1072,10 +1301,23 @@ type V1NamespaceSchema struct {
 	// higher).
 	DefaultOperator *V1NamespaceSchemaDefaultOperator `json:"default_operator,omitempty"`
 
+	// DefaultSearchAnalyzer Query-time default analyzer override for Text fields not declaring a
+	// custom analyzer (issue #947). Applies immediately without reindexing.
+	DefaultSearchAnalyzer *[]string `json:"default_search_analyzer,omitempty"`
+
+	// DefaultSearchStopwords Stopword list for `default_search_analyzer`'s "stop" filter.
+	DefaultSearchStopwords *[]string `json:"default_search_stopwords,omitempty"`
+
 	// DefaultStopwords Stopword list for `default_analyzer`'s "stop" filter (built-in English
 	// list if empty).
-	DefaultStopwords *[]string                 `json:"default_stopwords,omitempty"`
-	Fields           *map[string]V1FieldSchema `json:"fields,omitempty"`
+	DefaultStopwords *[]string `json:"default_stopwords,omitempty"`
+
+	// Embedding Namespace-wide default vector embedding settings (#815), e.g.
+	// `{"distance_metric": "euclidean_squared"}`. Distance metrics are
+	// immutable once set on a namespace (`cosine`, `euclidean_squared`,
+	// `dot_product`).
+	Embedding *map[string]interface{}   `json:"embedding,omitempty"`
+	Fields    *map[string]V1FieldSchema `json:"fields,omitempty"`
 
 	// HonoursIndexed Set by the server on schemas set from API 1.4.0: their fields'
 	// `indexed: false` makes a field store-only. A stored schema without it
@@ -1092,6 +1334,27 @@ type V1NamespaceSchema struct {
 // natural-language questions; documents matching more terms still rank
 // higher).
 type V1NamespaceSchemaDefaultOperator string
+
+// V1PatchNamespaceMetadataResponse defines model for v1PatchNamespaceMetadataResponse.
+type V1PatchNamespaceMetadataResponse struct {
+	Namespace *string             `json:"namespace,omitempty"`
+	Pinning   *V1NamespacePinning `json:"pinning,omitempty"`
+}
+
+// V1PinnedReplicaStatus defines model for v1PinnedReplicaStatus.
+type V1PinnedReplicaStatus struct {
+	// ManifestVersion Manifest version currently local on this pod.
+	ManifestVersion *string `json:"manifest_version,omitempty"`
+
+	// MemberId Pinned query pod identifier.
+	MemberId *string `json:"member_id,omitempty"`
+
+	// Qps Observed queries per second handled by this replica.
+	Qps *float64 `json:"qps,omitempty"`
+
+	// Ready True once every live segment of the namespace is fully local on this pod.
+	Ready *bool `json:"ready,omitempty"`
+}
 
 // V1PutNamespaceMetadataResponse defines model for v1PutNamespaceMetadataResponse.
 type V1PutNamespaceMetadataResponse struct {
@@ -1116,6 +1379,14 @@ type V1PutShardsResponse struct {
 	Changed   *bool   `json:"changed,omitempty"`
 	Namespace *string `json:"namespace,omitempty"`
 	Shards    *int64  `json:"shards,omitempty"`
+}
+
+// V1PutSynonymSetResponse defines model for v1PutSynonymSetResponse.
+type V1PutSynonymSetResponse struct {
+	Name        *string `json:"name,omitempty"`
+	Revision    *string `json:"revision,omitempty"`
+	RuleCount   *int64  `json:"rule_count,omitempty"`
+	UpdatedAtMs *int64  `json:"updated_at_ms,omitempty"`
 }
 
 // V1Rank defines model for v1Rank.
@@ -1155,6 +1426,16 @@ type V1ReadDocumentResponse struct {
 
 	// Truncated The cut was longer than `max_bytes`; read on from `byte_end`.
 	Truncated *bool `json:"truncated,omitempty"`
+}
+
+// V1ReadToken Lower bound for a subsequent POST search, not an exact historical snapshot
+// or authorization capability. Pass back unchanged as read_after.
+type V1ReadToken struct {
+	ManifestVersion *uint64 `json:"manifest_version,omitempty"`
+	Namespace       *string `json:"namespace,omitempty"`
+	Version         *int64  `json:"version,omitempty"`
+	WalOrigin       *string `json:"wal_origin,omitempty"`
+	WalSequence     *uint64 `json:"wal_sequence,omitempty"`
 }
 
 // V1ReplaceDocumentsResponse defines model for v1ReplaceDocumentsResponse.
@@ -1228,8 +1509,13 @@ type V1ScoredDocument struct {
 	// Computed The request's `compute` values for this hit (#824); null when the hit
 	// has no vector of that name and width.
 	Computed *map[string]interface{} `json:"computed,omitempty"`
-	DocId    *string                 `json:"doc_id,omitempty"`
-	Fields   *[]V1Field              `json:"fields,omitempty"`
+
+	// Distance Raw vector distance for native non-cosine kNN queries (#815), e.g.
+	// squared L2 distance `||q - v||^2` when the vector field uses
+	// `euclidean_squared` (mapped to `_distance` on OpenSearch routes).
+	Distance *float64   `json:"distance,omitempty"`
+	DocId    *string    `json:"doc_id,omitempty"`
+	Fields   *[]V1Field `json:"fields,omitempty"`
 
 	// FusedScore Reranked requests only: the first-stage (fused) score, and the
 	// provider's score (= score; unset when the rerank degraded).
@@ -1250,6 +1536,11 @@ type V1ScoredDocument struct {
 	// Score The fused RRF score for a hybrid request; the rerank score when
 	// reranked.
 	Score *float64 `json:"score,omitempty"`
+
+	// Sort Values this hit sorted by, in `sort` key order (#944). Set whenever the
+	// request specifies `sort`; for `_geo_distance`, holds the numeric distance
+	// in the requested `unit` (or `null` when missing).
+	Sort *[]interface{} `json:"sort,omitempty"`
 }
 
 // V1SearchRequest defines model for v1SearchRequest.
@@ -1284,7 +1575,8 @@ type V1SearchRequest struct {
 	// explicitly.
 	Fields *[]string `json:"fields,omitempty"`
 
-	// Filter Kosha-native filter clause (term/terms/range/bool/exists/geo_distance).
+	// Filter Kosha-native filter clause
+	// (term/terms/range/bool/exists/geo_distance/geo_bounding_box/geo_polygon/...).
 	Filter *map[string]interface{} `json:"filter,omitempty"`
 
 	// From Offset of the page (default 0).
@@ -1294,10 +1586,11 @@ type V1SearchRequest struct {
 	// Highlight Highlighting (#195): `{"fields": {"title": {}, "body": {"pre_tags":
 	// ["<em>"]}}, "pre_tags": [..], "post_tags": [..]}`, or the deprecated
 	// single-field `{"field": "title"}`.
-	Highlight   *map[string]interface{} `json:"highlight,omitempty"`
-	Knn         *V1KnnQuery             `json:"knn,omitempty"`
-	LimitPer    *V1LimitPer             `json:"limit_per,omitempty"`
-	MatchPhrase *V1MatchPhraseQuery     `json:"match_phrase,omitempty"`
+	Highlight       *map[string]interface{} `json:"highlight,omitempty"`
+	Knn             *V1KnnQuery             `json:"knn,omitempty"`
+	LimitPer        *V1LimitPer             `json:"limit_per,omitempty"`
+	MatchBoolPrefix *V1MatchBoolPrefixQuery `json:"match_bool_prefix,omitempty"`
+	MatchPhrase     *V1MatchPhraseQuery     `json:"match_phrase,omitempty"`
 
 	// MaxResults Page size (default 10).
 	MaxResults *int64 `json:"max_results,omitempty"`
@@ -1328,13 +1621,17 @@ type V1SearchRequest struct {
 	// over Integer, Float, Date and GeoPoint fields, applied to the best
 	// `window_size` hits. See README "Score modifiers".
 	RankBy *map[string]interface{} `json:"rank_by,omitempty"`
-	Rerank *V1Rerank               `json:"rerank,omitempty"`
+
+	// ReadAfter Lower bound for a subsequent POST search, not an exact historical snapshot
+	// or authorization capability. Pass back unchanged as read_after.
+	ReadAfter *V1ReadToken `json:"read_after,omitempty"`
+	Rerank    *V1Rerank    `json:"rerank,omitempty"`
 
 	// SearchAfter Keyset pagination: the `sort` values of the last hit of the previous
 	// page, as strings.
 	SearchAfter *[]string `json:"search_after,omitempty"`
 
-	// Sort Sort keys, in order: `[{"date": {"order": "desc"}}, {"_score": {...}}]`.
+	// Sort Sort keys, in order: `[{"date": {"order": "desc"}}, {"_geo_distance": {...}}, {"_score": {...}}]`.
 	Sort *[]map[string]interface{} `json:"sort,omitempty"`
 
 	// SourceExcludes Leave out these stored fields.
@@ -1393,6 +1690,11 @@ type V1SearchResponse struct {
 	// Plan `"explain": true` requests (#821).
 	Plan *map[string]interface{} `json:"plan,omitempty"`
 
+	// PrefixExpansionsTruncated Prefix-expanding queries (`match_bool_prefix`, `match_phrase` with
+	// `last_as_prefix: true`, #945): true when at least one segment capped
+	// prefix term expansion at `max_expansions`.
+	PrefixExpansionsTruncated *bool `json:"prefix_expansions_truncated,omitempty"`
+
 	// RerankDegraded Reranked requests only: true when the provider timed out or failed and
 	// results are in first-stage order.
 	RerankDegraded       *bool               `json:"rerank_degraded,omitempty"`
@@ -1435,6 +1737,14 @@ type V1SparseKnnQuery struct {
 	// K Results to return, 1..=10000 (default 10).
 	K      *int64     `json:"k,omitempty"`
 	Values *[]float32 `json:"values,omitempty"`
+}
+
+// V1SynonymSetSummary defines model for v1SynonymSetSummary.
+type V1SynonymSetSummary struct {
+	Name        *string `json:"name,omitempty"`
+	Revision    *string `json:"revision,omitempty"`
+	RuleCount   *int64  `json:"rule_count,omitempty"`
+	UpdatedAtMs *int64  `json:"updated_at_ms,omitempty"`
 }
 
 // V1UpdateDocumentsResponse defines model for v1UpdateDocumentsResponse.
@@ -1510,22 +1820,23 @@ type V1WildcardQuery struct {
 	Pattern         string `json:"pattern"`
 }
 
-// V1WriteCondition A conditional write (#729): `{"field", "op", "ref": "new"}` compares the
-// stored document's `field` with the incoming one's (`stored op new`), or
-// `{"not_exists": true}` requires that no live document has the id.
+// V1WriteCondition A conditional write (#729) or version-checked delete (#948):
+// `{"field", "op", "ref": "new"}` compares the stored document's (or active
+// versioned tombstone's) `field` with the incoming one's (`stored op new`), or
+// `{"not_exists": true}` requires that no live document has the id (writes only).
 type V1WriteCondition struct {
 	Field     *string             `json:"field,omitempty"`
 	NotExists *bool               `json:"not_exists,omitempty"`
 	Op        *V1WriteConditionOp `json:"op,omitempty"`
 
-	// Ref `"new"`: the incoming document's value of `field`.
+	// Ref `"new"`: the incoming document's or delete's value of `field`.
 	Ref *string `json:"ref,omitempty"`
 }
 
 // V1WriteConditionOp defines model for V1WriteCondition.Op.
 type V1WriteConditionOp string
 
-// V1WriteItemResult One document of a conditional write.
+// V1WriteItemResult One document of a conditional write (#729) or version-checked delete (#948).
 type V1WriteItemResult struct {
 	Id     *string                  `json:"id,omitempty"`
 	Status *V1WriteItemResultStatus `json:"status,omitempty"`
@@ -1570,6 +1881,19 @@ type KoshaServiceDownloadExportParams struct {
 	Part *int64 `form:"part,omitempty" json:"part,omitempty"`
 }
 
+// KoshaServiceListSynonymSetsParams defines parameters for KoshaServiceListSynonymSets.
+type KoshaServiceListSynonymSetsParams struct {
+	// Limit Page size (default 100, max 1000).
+	Limit *int64 `form:"limit,omitempty" json:"limit,omitempty"`
+
+	// After Cursor: list sets lexicographically after this set name (`next_after` of
+	// the previous page).
+	After *string `form:"after,omitempty" json:"after,omitempty"`
+
+	// Prefix Optional set-name prefix filter.
+	Prefix *string `form:"prefix,omitempty" json:"prefix,omitempty"`
+}
+
 // KoshaServiceGetUsageParams defines parameters for KoshaServiceGetUsage.
 type KoshaServiceGetUsageParams struct {
 	// From Window start, Unix seconds (default: 30 days before `to`).
@@ -1606,6 +1930,9 @@ type KoshaServiceDebugRecallJSONRequestBody = KoshaServiceDebugRecallBody
 // KoshaServiceBranchNamespaceJSONRequestBody defines body for KoshaServiceBranchNamespace for application/json ContentType.
 type KoshaServiceBranchNamespaceJSONRequestBody = KoshaServiceBranchNamespaceBody
 
+// KoshaServiceCompleteJSONRequestBody defines body for KoshaServiceComplete for application/json ContentType.
+type KoshaServiceCompleteJSONRequestBody = KoshaServiceCompleteBody
+
 // KoshaServiceDeleteByQueryJSONRequestBody defines body for KoshaServiceDeleteByQuery for application/json ContentType.
 type KoshaServiceDeleteByQueryJSONRequestBody = KoshaServiceDeleteByQueryBody
 
@@ -1623,6 +1950,9 @@ type KoshaServiceFlushJSONRequestBody = KoshaServiceFlushBody
 
 // KoshaServiceHintCacheWarmJSONRequestBody defines body for KoshaServiceHintCacheWarm for application/json ContentType.
 type KoshaServiceHintCacheWarmJSONRequestBody = KoshaServiceHintCacheWarmBody
+
+// KoshaServicePatchNamespaceMetadataJSONRequestBody defines body for KoshaServicePatchNamespaceMetadata for application/json ContentType.
+type KoshaServicePatchNamespaceMetadataJSONRequestBody = KoshaServicePatchNamespaceMetadataBody
 
 // KoshaServicePutNamespaceMetadataJSONRequestBody defines body for KoshaServicePutNamespaceMetadata for application/json ContentType.
 type KoshaServicePutNamespaceMetadataJSONRequestBody = KoshaServicePutNamespaceMetadataBody
@@ -1647,3 +1977,6 @@ type KoshaServicePutShardsJSONRequestBody = KoshaServicePutShardsBody
 
 // KoshaServiceUpdateDocumentsJSONRequestBody defines body for KoshaServiceUpdateDocuments for application/json ContentType.
 type KoshaServiceUpdateDocumentsJSONRequestBody = KoshaServiceUpdateDocumentsBody
+
+// KoshaServicePutSynonymSetJSONRequestBody defines body for KoshaServicePutSynonymSet for application/json ContentType.
+type KoshaServicePutSynonymSetJSONRequestBody = KoshaServicePutSynonymSetBody

@@ -12,15 +12,21 @@ secrets, so do not ship them to a browser.
 - `bulkIndex`: batching by count and bytes, bounded concurrency, per-batch
   failures.
 
-## Compatibility
+## Compatibility & Versioning
 
-| SDK | API | kosha-server |
-|---|---|---|
-| 0.2 (preview) | `/v1` | any server with `/v1`; error codes and `retryable` need API contract 0.10.0 or later (#350) |
+| SDK | Status | API | kosha-server | Runtime |
+|---|---|---|---|---|
+| 0.2.x | GA | `/v1` | any server with `/v1`; error codes and `retryable` need API contract 0.10.0 or later (#350) | Node 22.12+, Bun, Deno |
 
 Older servers still work: errors without a `code` surface as `code:
 "unknown"` (or the tenant-limit `reason`), and retries fall back to the
-status rules in RETRY.md.
+status rules in `RETRY.md`.
+
+### SemVer & stability guarantees
+
+- Follows [Semantic Versioning](https://semver.org/): within a release line (`0.2.x` -> `0.x` GA, and `1.x` onward), patch releases contain only bug fixes and minor releases are strictly additive across the public exports in `clients/SDK.md`.
+- Unknown fields and error codes added by newer `/v1` servers are tolerated without breaking older SDK releases (pinned by `clients/conformance/cases/compat.json`).
+- Breaking changes require a major version bump and at least 90 days' deprecation notice in `CHANGELOG.md`.
 
 ## Install
 

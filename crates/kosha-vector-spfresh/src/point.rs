@@ -1,9 +1,28 @@
-//! Cosine distance and the dot-product primitives behind it. Accumulation
-//! is chunked into independent lanes (see [`dot`]) rather than one serial
-//! `.sum()` chain, so results differ from the historical
-//! `kosha_segment::CosinePoint::distance` in the last float bits — nothing
-//! persisted or compared across versions depends on bit-exact scores, and
-//! the HNSW path this was once kept bit-compatible with is gone (#126).
+//! Distance metrics (`cosine`, `euclidean_squared`, `dot_product`) and the
+//! SIMD-friendly primitives behind them. Accumulation is chunked into
+//! independent lanes (see [`dot`] and [`l2_squared`]) rather than one serial
+//! `.sum()` chain, so results differ from a naive serial loop in the last
+//! float bits — nothing persisted or compared across versions depends on
+//! bit-exact scores, and the HNSW path this was once kept bit-compatible with
+//! is gone (#126).
+
+use serde::{Deserialize, Serialize};
+
+/// Vector distance metric used to cluster, probe, and rank a column (#815).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DistanceMetric {
+    #[default]
+    Cosine,
+    EuclideanSquared,
+    DotProduct,
+}
+
+impl DistanceMetric {
+    pub fn is_cosine(self) -> bool {
+        self == Self::Cosine
+    }
+}
 
 /// Dot product with 8 independent accumulator lanes. A plain
 /// `.zip().map().sum()` compiles to a serial dependency chain (rustc won't
@@ -90,10 +109,122 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     1.0 - cosine_distance(a, b)
 }
 
+/// Squared Euclidean (L2²) distance `Σ (a_i - b_i)²` with 8 independent
+/// accumulator lanes, matching [`dot`]'s vectorization structure.
+pub fn l2_squared(a: &[f32], b: &[f32]) -> f32 {
+    debug_assert_eq!(a.len(), b.len(), "l2_squared: dimension mismatch");
+    let mut acc = [0.0f32; 8];
+    let (ca, ra) = a.as_chunks::<8>();
+    let (cb, rb) = b.as_chunks::<8>();
+    for (xa, xb) in ca.iter().zip(cb.iter()) {
+        for l in 0..8 {
+            let d = xa[l] - xb[l];
+            acc[l] += d * d;
+        }
+    }
+    let mut s = ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
+    for (x, y) in ra.iter().zip(rb.iter()) {
+        let d = x - y;
+        s += d * d;
+    }
+    s.max(0.0)
+}
+
+/// [`l2_squared`] with `L` independent accumulator lanes (`L` a power of two),
+/// reduced pairwise. Mirrors [`dot_lanes`].
+pub fn l2_squared_lanes<const L: usize>(a: &[f32], b: &[f32]) -> f32 {
+    const {
+        assert!(
+            L.is_power_of_two(),
+            "l2_squared_lanes: L must be a power of two"
+        )
+    };
+    debug_assert_eq!(a.len(), b.len(), "l2_squared_lanes: dimension mismatch");
+    let mut acc = [0.0f32; L];
+    let (ca, ra) = a.as_chunks::<L>();
+    let (cb, rb) = b.as_chunks::<L>();
+    for (xa, xb) in ca.iter().zip(cb.iter()) {
+        for l in 0..L {
+            let d = xa[l] - xb[l];
+            acc[l] += d * d;
+        }
+    }
+    let mut width = L;
+    while width > 1 {
+        width /= 2;
+        for l in 0..width {
+            acc[l] += acc[l + width];
+        }
+    }
+    let mut s = acc[0];
+    for (x, y) in ra.iter().zip(rb.iter()) {
+        let d = x - y;
+        s += d * d;
+    }
+    s.max(0.0)
+}
+
+/// Euclidean (L2) distance `√Σ (a_i - b_i)²`.
+pub fn l2_distance(a: &[f32], b: &[f32]) -> f32 {
+    l2_squared(a, b).sqrt()
+}
+
+/// Distance between `a` and `b` under `metric` (smaller is nearer).
+pub fn metric_distance(metric: DistanceMetric, a: &[f32], b: &[f32]) -> f32 {
+    match metric {
+        DistanceMetric::Cosine => cosine_distance(a, b),
+        DistanceMetric::EuclideanSquared => l2_squared(a, b),
+        DistanceMetric::DotProduct => -dot(a, b),
+    }
+}
+
+/// Higher-is-better rank score between `a` and `b` under `metric`:
+/// cosine similarity for `Cosine`, `-||a - b||²` for `EuclideanSquared`,
+/// and `dot(a, b)` for `DotProduct`.
+pub fn metric_similarity(metric: DistanceMetric, a: &[f32], b: &[f32]) -> f32 {
+    match metric {
+        DistanceMetric::Cosine => cosine_similarity(a, b),
+        DistanceMetric::EuclideanSquared => -l2_squared(a, b),
+        DistanceMetric::DotProduct => dot(a, b),
+    }
+}
+
+/// Distance from `centroid` to a posting `member` in the units that satisfy
+/// the posting-radius triangle inequality: cosine distance for `Cosine`,
+/// L2 distance `||member - centroid||` for `EuclideanSquared` and `DotProduct`.
+pub fn metric_radius_distance(metric: DistanceMetric, centroid: &[f32], member: &[f32]) -> f32 {
+    match metric {
+        DistanceMetric::Cosine => cosine_distance(centroid, member),
+        DistanceMetric::EuclideanSquared | DistanceMetric::DotProduct => {
+            l2_distance(centroid, member)
+        }
+    }
+}
+
 /// Convert half the angular separation into cosine-distance units. Stay
 /// away from the boundary by a margin for f32 dot products and normalization.
 pub(crate) fn elkan_cutoff(nearest_distance: f32, dim: usize) -> f32 {
     1.0 - (1.0 - 0.5 * nearest_distance).max(0.0).sqrt() - (dim as f32 + 8.0) * (4.0 * f32::EPSILON)
+}
+
+/// Metric-aware Elkan pruning cutoff for a posting whose nearest neighboring
+/// centroid is at `nearest_distance` (in [`metric_distance`] units).
+///
+/// * `Cosine`: angular half-distance in cosine-distance units.
+/// * `EuclideanSquared`: `||x - c|| < 0.5 ||c - c'||` ⇔ `||x - c||² < 0.25 ||c - c'||²`.
+/// * `DotProduct`: disabled (`0.0`) — dot product does not satisfy a triangle inequality.
+pub(crate) fn elkan_cutoff_for(metric: DistanceMetric, nearest_distance: f32, dim: usize) -> f32 {
+    match metric {
+        DistanceMetric::Cosine => elkan_cutoff(nearest_distance, dim),
+        DistanceMetric::EuclideanSquared => {
+            if !nearest_distance.is_finite() || nearest_distance <= 0.0 {
+                return 0.0;
+            }
+            let margin = (dim as f32 + 8.0) * (8.0 * f32::EPSILON) * (1.0 + nearest_distance);
+            (0.25 * nearest_distance - margin).max(0.0)
+        }
+        DistanceMetric::DotProduct => 0.0,
+    }
 }
 
 /// Component-wise arithmetic mean of a set of vectors. Used for centroid
@@ -187,5 +318,42 @@ mod tests {
         let refs: Vec<&[f32]> = vs.iter().map(|v| v.as_slice()).collect();
         let m = mean_vector(refs.into_iter(), 2);
         assert_eq!(m, vec![2.0, 3.0]);
+    }
+
+    #[test]
+    fn l2_squared_matches_naive_across_dims_and_lanes() {
+        let mut rng = crate::DeterministicRng::new(19);
+        for dim in [0, 1, 3, 7, 8, 9, 15, 16, 33, 100, 384, 768, 1024, 1027] {
+            let a: Vec<f32> = (0..dim).map(|_| rng.next_f32_range(-10.0, 10.0)).collect();
+            let b: Vec<f32> = (0..dim).map(|_| rng.next_f32_range(-10.0, 10.0)).collect();
+            let naive: f64 = a
+                .iter()
+                .zip(&b)
+                .map(|(&x, &y)| {
+                    let d = f64::from(x) - f64::from(y);
+                    d * d
+                })
+                .sum();
+            let tol = 1e-4 * (1.0 + naive);
+            for got in [
+                l2_squared(&a, &b),
+                l2_squared_lanes::<1>(&a, &b),
+                l2_squared_lanes::<8>(&a, &b),
+                l2_squared_lanes::<16>(&a, &b),
+                l2_squared_lanes::<32>(&a, &b),
+                l2_squared_lanes::<64>(&a, &b),
+            ] {
+                assert!(
+                    (f64::from(got) - naive).abs() <= tol,
+                    "dim {dim}: got {got} vs naive {naive}"
+                );
+            }
+            assert!(
+                (f64::from(l2_distance(&a, &b)) - naive.sqrt()).abs()
+                    <= 1e-4 * (1.0 + naive.sqrt()),
+                "dim {dim}: l2_distance mismatch"
+            );
+            assert_eq!(l2_squared(&a, &a), 0.0);
+        }
     }
 }

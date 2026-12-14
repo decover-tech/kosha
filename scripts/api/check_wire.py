@@ -330,11 +330,71 @@ def run(spec: Dict, server: Server, seed: int, docs: int) -> Report:
             "max_results": 3,
         },
     )
+    x(
+        "Search[match_bool_prefix]",
+        "POST",
+        nst + "/search",
+        base + "/search",
+        {
+            "query_text": "",
+            "match_bool_prefix": {"field": "body", "query": "w00", "max_expansions": 2},
+            "max_results": 5,
+        },
+    )
+    x(
+        "Search[match_phrase_prefix]",
+        "POST",
+        nst + "/search",
+        base + "/search",
+        {
+            "query_text": "",
+            "match_phrase": {"field": "body", "phrase": "w0000 w00", "last_as_prefix": True, "max_expansions": 10},
+            "max_results": 5,
+        },
+    )
+    x(
+        "Complete",
+        "POST",
+        nst + "/complete",
+        base + "/complete",
+        {
+            "field": "owner",
+            "prefix": "owner0",
+            "size": 5,
+            "weight_field": "amount",
+            "weight_agg": "max",
+        },
+    )
 
     x("BranchNamespace", "POST", nst + "/branch", base + "/branch", {"name": "wire-branch"})
     x("ListBranches", "GET", nst + "/branches", base + "/branches")
     x("DeleteBranch", "DELETE", nst + "/branch", "/v1/namespaces/wire-branch/branch")
     x("DeleteByQuery", "POST", nst + "/delete", base + "/delete", {"filter": {"term": {"status": "withdrawn"}}})
+    # Version-checked upsert retry ("unchanged") and version-checked deletes (#948).
+    cond = {"field": "ver", "op": "lt", "ref": "new"}
+    vdoc = {
+        "id": "wire-ver-1",
+        "fields": [
+            {"name": "title", "field_type": "Text", "value": "versioned"},
+            {"name": "ver", "field_type": "Integer", "value": "5"},
+        ],
+    }
+    x("IndexDocuments[conditional]", "POST", nst + "/documents", base + "/documents", {"documents": [vdoc], "condition": cond})
+    x("IndexDocuments[conditional-retry]", "POST", nst + "/documents", base + "/documents", {"documents": [vdoc], "condition": cond})
+    x(
+        "DeleteByQuery[versioned-ids]",
+        "POST",
+        nst + "/delete",
+        base + "/delete",
+        {"ids": ["wire-ver-1"], "versions": {"wire-ver-1": 6}, "condition": cond},
+    )
+    x(
+        "DeleteByQuery[versioned-items]",
+        "POST",
+        nst + "/delete",
+        base + "/delete",
+        {"items": [{"id": "wire-ver-1", "version": 6}], "condition": cond},
+    )
     x("CreateNamespace[sharded]", "POST", "/v1/namespaces", "/v1/namespaces", {"namespace": "wire-sharded"})
     x("PutShards", "POST", nst + "/shards", "/v1/namespaces/wire-sharded/shards", {"shards": 2})
     x("GetStats[sharded]", "GET", nst + "/stats", "/v1/namespaces/wire-sharded/stats")

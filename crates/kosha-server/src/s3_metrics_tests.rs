@@ -110,6 +110,7 @@ fn a_cold_search_counts_its_gets() {
         .restore_manifest(NamespaceId(NS.into()), manifest);
     let before = answered(&s3);
     let gets_before = s3.gets.lock().unwrap().len();
+    let requests_before = s3.get_requests.lock().unwrap().len();
     let body = serde_json::json!({
         "namespace": NS,
         "query_text": "alpha",
@@ -133,11 +134,22 @@ fn a_cold_search_counts_its_gets() {
         gets.len() as u64,
         "{gets:?}"
     );
-    // The fake ignores `Range` and sends whole objects.
-    let sent: u64 = found
+    // What the fake sent: the whole object, or the `bytes=start-end` slice.
+    let requests: Vec<(String, Option<String>)> =
+        s3.get_requests.lock().unwrap()[requests_before..].to_vec();
+    let sent: u64 = requests
         .iter()
-        .filter(|k| !k.ends_with("/_COMMIT"))
-        .map(|k| std::fs::metadata(s3.root.join(k)).unwrap().len())
+        .filter(|(k, _)| !k.ends_with("/_COMMIT") && s3.root.join(k).exists())
+        .map(|(k, range)| {
+            let len = std::fs::metadata(s3.root.join(k)).unwrap().len();
+            let span = range
+                .as_deref()
+                .and_then(|h| h.strip_prefix("bytes="))
+                .and_then(|r| r.split_once('-'))
+                .and_then(|(a, b)| Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?)))
+                .filter(|&(start, end)| start <= end && start < len);
+            span.map_or(len, |(start, end)| end.min(len - 1) - start + 1)
+        })
         .sum();
     assert_eq!(counts.bytes("get", Component::Segment), sent);
     assert_eq!(counts.total_requests(), answered(&s3) - before);

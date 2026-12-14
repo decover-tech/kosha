@@ -97,8 +97,20 @@ pub fn check_filter_columns(
             }
             Ok(())
         }
-        FilterClause::Glob { glob }
-        | FilterClause::Regex {
+        FilterClause::Glob { glob } => {
+            if string_column(source, &glob.field)?.is_some() {
+                return Ok(());
+            }
+            for kind in [FilterColumnKind::Integer, FilterColumnKind::Float] {
+                if resolve_column(source, &glob.field, kind)?.is_some() {
+                    return Err(KoshaError::InvalidQuery(
+                        kosha_core::docset::glob_on_numeric_error(&glob.field),
+                    ));
+                }
+            }
+            Ok(())
+        }
+        FilterClause::Regex {
             regex: kosha_core::RegexFilter(glob),
         } => {
             if string_column(source, &glob.field)?.is_some() {
@@ -107,7 +119,7 @@ pub fn check_filter_columns(
             for kind in [FilterColumnKind::Integer, FilterColumnKind::Float] {
                 if resolve_column(source, &glob.field, kind)?.is_some() {
                     return Err(KoshaError::InvalidQuery(
-                        kosha_core::docset::glob_on_numeric_error(&glob.field),
+                        kosha_core::docset::regex_on_numeric_error(&glob.field),
                     ));
                 }
             }
@@ -175,13 +187,34 @@ pub fn evaluate_filter_columns(
             // term is tested once (list terms on their elements) and its
             // documents taken from the term's bitmap. A numeric field is a
             // client error, as `kosha_core::check_filter` reports it.
+            // Case-sensitive non-empty prefixes narrow directly via the sorted
+            // dictionary ordinal range (and separately scan JSON list entries),
+            // matching `mark_globbed` (#987).
             let mut set = DocSet::empty(doc_count);
             match string_column(source, &prefix.field)? {
                 Some(column) => {
                     if let FilterColumn::String(c) = &*column {
-                        for ord in 0..c.term_count() as u32 {
-                            if kosha_core::docset::prefix_matches(prefix, c.term(ord)) {
-                                c.for_each_doc(ord, |doc| set.insert(doc));
+                        if !prefix.case_insensitive && !prefix.value.is_empty() {
+                            let literal = prefix.value.as_str();
+                            for ord in c.ordinal_range(Some((literal, true)), None) {
+                                let term = c.term(ord);
+                                if !term.starts_with(literal) {
+                                    break;
+                                }
+                                if kosha_core::docset::prefix_matches(prefix, term) {
+                                    c.for_each_doc(ord, |doc| set.insert(doc));
+                                }
+                            }
+                            for &ord in &c.list_index().lists {
+                                if kosha_core::docset::prefix_matches(prefix, c.term(ord)) {
+                                    c.for_each_doc(ord, |doc| set.insert(doc));
+                                }
+                            }
+                        } else {
+                            for ord in 0..c.term_count() as u32 {
+                                if kosha_core::docset::prefix_matches(prefix, c.term(ord)) {
+                                    c.for_each_doc(ord, |doc| set.insert(doc));
+                                }
                             }
                         }
                     }
@@ -198,14 +231,7 @@ pub fn evaluate_filter_columns(
             }
             set
         }
-        FilterClause::Glob { glob }
-        | FilterClause::Regex {
-            regex: kosha_core::RegexFilter(glob),
-        } => {
-            // Every match starts with the glob's literal prefix, so only
-            // the dictionary range holding it is tested (all of it when
-            // there is no prefix). List terms sort by their JSON text, so
-            // they are tested separately, on their elements.
+        FilterClause::Glob { glob } => {
             let mut set = DocSet::empty(doc_count);
             match string_column(source, &glob.field)? {
                 Some(column) => {
@@ -218,6 +244,28 @@ pub fn evaluate_filter_columns(
                         if resolve_column(source, &glob.field, kind)?.is_some() {
                             return Err(KoshaError::InvalidQuery(
                                 kosha_core::docset::glob_on_numeric_error(&glob.field),
+                            ));
+                        }
+                    }
+                }
+            }
+            set
+        }
+        FilterClause::Regex {
+            regex: kosha_core::RegexFilter(glob),
+        } => {
+            let mut set = DocSet::empty(doc_count);
+            match string_column(source, &glob.field)? {
+                Some(column) => {
+                    if let FilterColumn::String(c) = &*column {
+                        mark_globbed(&mut set, c, glob);
+                    }
+                }
+                None => {
+                    for kind in [FilterColumnKind::Integer, FilterColumnKind::Float] {
+                        if resolve_column(source, &glob.field, kind)?.is_some() {
+                            return Err(KoshaError::InvalidQuery(
+                                kosha_core::docset::regex_on_numeric_error(&glob.field),
                             ));
                         }
                     }
@@ -275,25 +323,30 @@ pub fn evaluate_filter_columns(
             set
         }
         FilterClause::GeoDistance { geo_distance: geo } => {
-            // `kosha_core::docset`'s rule over the dictionary: `GeoPoint`
-            // values are canonical "lat,lon" strings, so each distinct
-            // point is tested once and its documents taken from the
-            // term's bitmap. Terms that do not parse as a point never
-            // match.
             let mut set = DocSet::empty(doc_count);
             if let Some(column) = string_column(source, &geo.field)? {
                 if let FilterColumn::String(c) = &*column {
-                    for ord in 0..c.term_count() as u32 {
-                        let within = kosha_core::rank::parse_geo_str(c.term(ord)).is_some_and(
-                            |(lat, lon)| {
-                                kosha_core::rank::haversine_meters(geo.lat, geo.lon, lat, lon)
-                                    <= geo.distance
-                            },
-                        );
-                        if within {
-                            c.for_each_doc(ord, |doc| set.insert(doc));
-                        }
-                    }
+                    mark_geo_distance(&mut set, c, geo);
+                }
+            }
+            set
+        }
+        FilterClause::GeoBoundingBox {
+            geo_bounding_box: bbox,
+        } => {
+            let mut set = DocSet::empty(doc_count);
+            if let Some(column) = string_column(source, &bbox.field)? {
+                if let FilterColumn::String(c) = &*column {
+                    mark_geo_bounding_box(&mut set, c, bbox);
+                }
+            }
+            set
+        }
+        FilterClause::GeoPolygon { geo_polygon: poly } => {
+            let mut set = DocSet::empty(doc_count);
+            if let Some(column) = string_column(source, &poly.field)? {
+                if let FilterColumn::String(c) = &*column {
+                    mark_geo_polygon(&mut set, c, poly);
                 }
             }
             set
@@ -303,7 +356,18 @@ pub fn evaluate_filter_columns(
 
 /// An empty list is "no value", as in OpenSearch.
 fn mark_globbed(set: &mut DocSet, column: &StringColumn, glob: &kosha_core::GlobFilter) {
+    let _ = mark_globbed_counted(set, column, glob);
+}
+
+/// Like [`mark_globbed`], returning the number of distinct dictionary entries
+/// inspected (scalar prefix-narrowed range plus `[`-prefixed JSON list range).
+pub fn mark_globbed_counted(
+    set: &mut DocSet,
+    column: &StringColumn,
+    glob: &kosha_core::GlobFilter,
+) -> usize {
     let literal = glob.literal_prefix();
+    let mut inspected = 0usize;
     let range = if literal.is_empty() {
         0..column.term_count() as u32
     } else {
@@ -314,17 +378,24 @@ fn mark_globbed(set: &mut DocSet, column: &StringColumn, glob: &kosha_core::Glob
         if !term.starts_with(literal) {
             break;
         }
+        inspected += 1;
         if kosha_core::docset::glob_matches(glob, term) {
             column.for_each_doc(ord, |doc| set.insert(doc));
         }
     }
-    if !literal.is_empty() {
-        for &ord in &column.list_index().lists {
-            if kosha_core::docset::glob_matches(glob, column.term(ord)) {
+    if !literal.is_empty() && !literal.starts_with('[') {
+        // List terms are stored as JSON arrays `[...]` sorted in the `'['`
+        // prefix range; scanning only that contiguous range avoids forcing a
+        // full-dictionary `list_index()` pass on a cold high-cardinality column.
+        for ord in column.json_list_ordinal_range() {
+            let term = column.term(ord);
+            inspected += 1;
+            if kosha_core::docset::glob_matches(glob, term) {
                 column.for_each_doc(ord, |doc| set.insert(doc));
             }
         }
     }
+    inspected
 }
 
 fn mark_string_exists(set: &mut DocSet, column: &StringColumn) {
@@ -604,6 +675,118 @@ fn in_range_str(value: &str, bound: &RangeBound) -> bool {
         && bound.gt.as_deref().is_none_or(|b| value > b)
         && bound.lte.as_deref().is_none_or(|b| value <= b)
         && bound.lt.as_deref().is_none_or(|b| value < b)
+}
+
+fn mark_geo_bounding_box(
+    set: &mut DocSet,
+    column: &StringColumn,
+    bbox: &kosha_core::GeoBoundingBoxFilter,
+) {
+    let idx = column.geo_index();
+    if idx.lats.is_empty() {
+        return;
+    }
+    let lo = idx.lats.partition_point(|&lat| lat < bbox.bottom);
+    let hi = idx.lats.partition_point(|&lat| lat <= bbox.top);
+    if lo >= hi {
+        return;
+    }
+    let first_block = lo / ZONE_BLOCK;
+    let last_block = (hi - 1) / ZONE_BLOCK;
+    let left = bbox.left;
+    let right = bbox.right;
+    let crosses = left > right;
+    for block in first_block..=last_block {
+        let (zmin, zmax) = idx.lon_zones[block];
+        let start = lo.max(block * ZONE_BLOCK);
+        let end = hi.min((block + 1) * ZONE_BLOCK);
+        if !crosses {
+            if zmax < left || zmin > right {
+                continue;
+            }
+            if left <= zmin && zmax <= right {
+                for &doc in &idx.docs[start..end] {
+                    set.insert(doc);
+                }
+                continue;
+            }
+            for i in start..end {
+                let lon = idx.lons[i];
+                if lon >= left && lon <= right {
+                    set.insert(idx.docs[i]);
+                }
+            }
+        } else {
+            if zmax < left && zmin > right {
+                continue;
+            }
+            if zmin >= left || zmax <= right {
+                for &doc in &idx.docs[start..end] {
+                    set.insert(doc);
+                }
+                continue;
+            }
+            for i in start..end {
+                let lon = idx.lons[i];
+                if lon >= left || lon <= right {
+                    set.insert(idx.docs[i]);
+                }
+            }
+        }
+    }
+}
+
+fn mark_geo_polygon(set: &mut DocSet, column: &StringColumn, poly: &kosha_core::GeoPolygonFilter) {
+    let idx = column.geo_index();
+    if idx.lats.is_empty() {
+        return;
+    }
+    let lo = idx.lats.partition_point(|&lat| lat < poly.min_lat);
+    let hi = idx.lats.partition_point(|&lat| lat <= poly.max_lat);
+    if lo >= hi {
+        return;
+    }
+    let first_block = lo / ZONE_BLOCK;
+    let last_block = (hi - 1) / ZONE_BLOCK;
+    for block in first_block..=last_block {
+        let (zmin, zmax) = idx.lon_zones[block];
+        if let Some((left, right)) = poly.lon_bounds {
+            let disjoint = if left <= right {
+                zmax < left || zmin > right
+            } else {
+                zmax < left && zmin > right
+            };
+            if disjoint {
+                continue;
+            }
+        }
+        let start = lo.max(block * ZONE_BLOCK);
+        let end = hi.min((block + 1) * ZONE_BLOCK);
+        for i in start..end {
+            if poly.contains(idx.lats[i], idx.lons[i]) {
+                set.insert(idx.docs[i]);
+            }
+        }
+    }
+}
+
+fn mark_geo_distance(set: &mut DocSet, column: &StringColumn, geo: &kosha_core::GeoDistanceFilter) {
+    let idx = column.geo_index();
+    if idx.lats.is_empty() {
+        return;
+    }
+    let dlat = (geo.distance / kosha_core::rank::EARTH_RADIUS_M).to_degrees() + 1e-6;
+    let lat_lo = (geo.lat - dlat).max(-90.0);
+    let lat_hi = (geo.lat + dlat).min(90.0);
+    let lo = idx.lats.partition_point(|&lat| lat < lat_lo);
+    let hi = idx.lats.partition_point(|&lat| lat <= lat_hi);
+    for i in lo..hi {
+        if kosha_core::rank::haversine_meters(geo.lat, geo.lon, idx.lats[i], idx.lons[i])
+            <= geo.distance
+        {
+            set.insert(idx.docs[i]);
+        }
+    }
 }
 
 /// `must` narrows, `must_not` subtracts, and a non-empty `should` requires
@@ -1096,5 +1279,200 @@ mod tests {
         let mut docs = Vec::new();
         c.for_each_doc(c.ordinal("a").unwrap(), |d| docs.push(d));
         assert_eq!(docs, vec![4]);
+    }
+
+    #[test]
+    fn geo_filters_match_between_columnar_and_filter_store_and_emit_geo_bounds() {
+        let dir_v1 = temp_dir("geo-v1");
+        let dir_v2 = temp_dir("geo-v2");
+        let points: Vec<(f64, f64)> = (0..5_000)
+            .map(|i| {
+                let h = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
+                let lat = -85.0 + (h % 17_000) as f64 / 100.0;
+                let lon = -180.0 + ((h / 17_000) % 36_000) as f64 / 100.0;
+                (lat, lon)
+            })
+            .collect();
+
+        for (dir, ver) in [(&dir_v1, 1u32), (&dir_v2, 2u32)] {
+            let mut w = SegmentWriter::new(SegmentId("s0".into()), dir.clone())
+                .with_filters_write_version(ver);
+            for (i, &(lat, lon)) in points.iter().enumerate() {
+                let mut fields = vec![Field::text("t", "x"), Field::geo_point("loc", lat, lon)];
+                // Multi-valued GeoPoint on every 10th doc.
+                if i % 10 == 0 {
+                    fields.push(Field::geo_point("loc", 48.8566, 2.3522));
+                }
+                w.add_document(DocumentId(format!("d{i}")), fields);
+            }
+            w.finalize(Bm25Params::default()).unwrap();
+        }
+
+        let r1 = SegmentReader::open(dir_v1.clone()).unwrap();
+        let r2 = SegmentReader::open(dir_v2.clone()).unwrap();
+        // Verify columnar footer carries exact geo_bounds.
+        let cols = r2.footer().filter_columns.as_ref().unwrap();
+        let loc_meta = cols
+            .iter()
+            .find(|c| c.name == "loc" && c.kind == FilterColumnKind::String)
+            .unwrap();
+        let [min_lat, max_lat, min_lon, max_lon] = loc_meta.stats.geo_bounds.unwrap();
+        assert!(min_lat >= -85.0 && max_lat <= 85.0);
+        assert!(min_lon >= -180.0 && max_lon <= 180.0);
+
+        let clauses = [
+            serde_json::json!({"geo_bounding_box": {"loc": {"top_left": {"lat": 50.0, "lon": -10.0}, "bottom_right": {"lat": 35.0, "lon": 15.0}}}}),
+            serde_json::json!({"geo_bounding_box": {"loc": {"top": 20.0, "left": 170.0, "bottom": -20.0, "right": -170.0}}}),
+            serde_json::json!({"geo_polygon": {"loc": {"points": [{"lat": 0.0, "lon": 0.0}, {"lat": 0.0, "lon": 30.0}, {"lat": 15.0, "lon": 30.0}, {"lat": 15.0, "lon": 15.0}, {"lat": 30.0, "lon": 15.0}, {"lat": 30.0, "lon": 0.0}]}}}),
+            serde_json::json!({"geo_polygon": {"loc": {"type": "Polygon", "coordinates": [[[175.0, -20.0], [-175.0, -20.0], [-175.0, 20.0], [175.0, 20.0], [175.0, -20.0]]]}}}),
+            serde_json::json!({"geo_distance": {"distance": "500km", "loc": {"lat": 48.8566, "lon": 2.3522}}}),
+        ];
+        for raw in clauses {
+            let clause: FilterClause = serde_json::from_value(raw.clone()).unwrap();
+            let s1 = r1.evaluate_filter(&clause).unwrap();
+            let s2 = r2.evaluate_filter(&clause).unwrap();
+            assert_eq!(s1, s2, "v1 vs v2 mismatch for {raw}");
+            assert!(s2.count() > 0, "expected non-empty matches for {raw}");
+        }
+        let _ = std::fs::remove_dir_all(&dir_v1);
+        let _ = std::fs::remove_dir_all(&dir_v2);
+    }
+
+    #[test]
+    fn regex_literal_prefix_narrowing_is_counted_and_matches_brute_force_on_columnar() {
+        // 1. Counted dictionary scan narrowing on a 10,000-distinct-value column.
+        let entries: Vec<(u32, String)> = (0..10_000u32)
+            .map(|i| {
+                let dir = match i % 100 {
+                    0 => "src/api",
+                    1 => "src/core",
+                    _ => "pkg/other",
+                };
+                (i, format!("{dir}/mod_{i:05}.rs"))
+            })
+            .collect();
+        let col = StringColumn::from_entries(&entries).unwrap();
+        assert_eq!(col.term_count(), 10_000);
+
+        let prefixed = kosha_core::GlobFilter::regex("path", r"^src/api/.*\.rs$", false).unwrap();
+        assert_eq!(prefixed.literal_prefix(), "src/api/");
+        let mut prefixed_set = DocSet::empty(10_000);
+        let inspected_prefixed = mark_globbed_counted(&mut prefixed_set, &col, &prefixed);
+        assert_eq!(prefixed_set.count(), 100);
+        assert_eq!(
+            inspected_prefixed, 100,
+            "prefix scan should inspect only the 100 matching-prefix entries, not all 10,000"
+        );
+
+        let unprefixed = kosha_core::GlobFilter::regex("path", r"src/api/.*\.rs$", false).unwrap();
+        assert_eq!(unprefixed.literal_prefix(), "");
+        let mut unprefixed_set = DocSet::empty(10_000);
+        let inspected_unprefixed = mark_globbed_counted(&mut unprefixed_set, &col, &unprefixed);
+        assert_eq!(prefixed_set, unprefixed_set);
+        assert_eq!(inspected_unprefixed, 10_000);
+
+        // 2. Randomized property test on v2 + v3 columnar segments (scalars + JSON lists)
+        //    verifying exact agreement with brute-force regex over stored values.
+        let mut state = 0x517c_c1b7_u32;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        let alphabet = ['a', 'b', 'c', 'A', '/', '.', 'é'];
+        let mut scalar_vals = Vec::with_capacity(500);
+        let mut list_vals: Vec<Vec<String>> = Vec::with_capacity(500);
+        for _ in 0..500 {
+            let len = next() % 7;
+            let s: String = (0..len)
+                .map(|_| alphabet[(next() % alphabet.len() as u32) as usize])
+                .collect();
+            scalar_vals.push(s);
+            let n = (next() % 3) as usize;
+            let elems: Vec<String> = (0..n)
+                .map(|_| {
+                    let l = 1 + (next() % 5);
+                    (0..l)
+                        .map(|_| alphabet[(next() % alphabet.len() as u32) as usize])
+                        .collect()
+                })
+                .collect();
+            list_vals.push(elems);
+        }
+
+        for ver in [2u32, 3u32] {
+            let dir = temp_dir(&format!("regex-prop-v{ver}"));
+            let mut w = SegmentWriter::new(SegmentId("s0".into()), dir.clone())
+                .with_filters_write_version(ver);
+            for i in 0..500 {
+                let mut fields = vec![
+                    Field::text("t", "x"),
+                    Field::keyword("path", scalar_vals[i].clone()),
+                ];
+                if !list_vals[i].is_empty() {
+                    fields.push(Field::keyword(
+                        "tags",
+                        serde_json::to_string(&list_vals[i]).unwrap(),
+                    ));
+                }
+                w.add_document(DocumentId(format!("d{i}")), fields);
+            }
+            w.finalize(Bm25Params::default()).unwrap();
+            let reader = SegmentReader::open(dir.clone()).unwrap();
+
+            for (pattern, ci) in [
+                ("^a", false),
+                (r"^a/(b|c)", false),
+                (r"\.a$", false),
+                ("a|é", false),
+                ("^A.*", true),
+                ("CAFÉ|é", true),
+                ("^[ab]+/", false),
+                ("^$", false),
+            ] {
+                let re = kosha_core::GlobFilter::regex("path", pattern, ci).unwrap();
+                let scalar_clause = FilterClause::Regex {
+                    regex: kosha_core::RegexFilter(re.clone()),
+                };
+                let want_scalar: Vec<u32> = scalar_vals
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, v)| re.is_match(v))
+                    .map(|(i, _)| i as u32)
+                    .collect();
+                let got_scalar: Vec<u32> = reader
+                    .evaluate_filter(&scalar_clause)
+                    .unwrap()
+                    .iter()
+                    .collect();
+                assert_eq!(
+                    got_scalar, want_scalar,
+                    "v{ver} scalar mismatch for {pattern:?} ci={ci}"
+                );
+
+                let list_clause = FilterClause::Regex {
+                    regex: kosha_core::RegexFilter(
+                        kosha_core::GlobFilter::regex("tags", pattern, ci).unwrap(),
+                    ),
+                };
+                let want_list: Vec<u32> = list_vals
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, elems)| elems.iter().any(|e| re.is_match(e)))
+                    .map(|(i, _)| i as u32)
+                    .collect();
+                let got_list: Vec<u32> = reader
+                    .evaluate_filter(&list_clause)
+                    .unwrap()
+                    .iter()
+                    .collect();
+                assert_eq!(
+                    got_list, want_list,
+                    "v{ver} list mismatch for {pattern:?} ci={ci}"
+                );
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

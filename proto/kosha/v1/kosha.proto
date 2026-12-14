@@ -17,7 +17,7 @@ option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_swagger) = {
     // The contract revision (ADR-350 §a): 1.MINOR.PATCH now that v1 is GA
     // (0.9.x and 0.10.x were pre-GA). Independent of the crate version; kept
     // equal to `api_error::API_VERSION` by a test.
-    version: "1.10.1"
+    version: "1.18.0"
     description:
       "The public Kosha HTTP/JSON API. The OpenAPI document is the wire contract; "
       "proto3 canonical JSON is not (see docs/api/versioning.md). Every request carries "
@@ -918,6 +918,95 @@ service KoshaService {
     };
   }
 
+  // Top-N distinct field value completions for a prefix, ranked by an optional
+  // numeric weight field (#945).
+  rpc Complete(CompleteRequest) returns (CompleteResponse) {
+    option (google.api.http) = {
+      post: "/v1/namespaces/{namespace}/complete"
+      body: "*"
+    };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      responses: {
+        key: "429"
+        value: {
+          description: "overloaded and tenant rate limits; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "503"
+        value: {
+          description: "unavailable; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "408"
+        value: {
+          description: "request_timeout: the request body did not arrive in time; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "409"
+        value: {
+          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying; sent with write_conflict only."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "502"
+        value: {
+          description: "upstream_error: a provider the server called (embedding) failed; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      extensions: {
+        key: "x-kosha-error-codes"
+        value: {list_value: {values: [{string_value: "internal"}, {string_value: "invalid_argument"}, {string_value: "invalid_query"}, {string_value: "method_not_allowed"}, {string_value: "namespace_not_found"}, {string_value: "overloaded"}, {string_value: "payload_too_large"}, {string_value: "permission_denied"}, {string_value: "request_timeout"}, {string_value: "tenant_concurrency_exceeded"}, {string_value: "tenant_qps_exceeded"}, {string_value: "tenant_queue_full"}, {string_value: "unauthenticated"}, {string_value: "unavailable"}]}}
+      }
+      extensions: {
+        key: "x-stability-level"
+        value: {string_value: "beta"}
+      }
+    };
+  }
+
   // Batch search (#730): up to 64 searches run concurrently over one
   // manifest snapshot of the namespace, answered in input order. A query
   // that fails is an error item; the batch is admitted as that many
@@ -1276,7 +1365,7 @@ service KoshaService {
     };
   }
 
-  // Delete the documents matching a filter (tombstones).
+  // Delete documents matching a filter, by explicit IDs, or with a version check (#948).
   rpc DeleteByQuery(DeleteByQueryRequest) returns (DeleteByQueryResponse) {
     option (google.api.http) = {
       post: "/v1/namespaces/{namespace}/delete"
@@ -1971,7 +2060,97 @@ service KoshaService {
       }
       extensions: {
         key: "x-kosha-error-codes"
-        value: {list_value: {values: [{string_value: "internal"}, {string_value: "invalid_argument"}, {string_value: "method_not_allowed"}, {string_value: "namespace_not_found"}, {string_value: "overloaded"}, {string_value: "payload_too_large"}, {string_value: "permission_denied"}, {string_value: "request_timeout"}, {string_value: "tenant_concurrency_exceeded"}, {string_value: "tenant_qps_exceeded"}, {string_value: "tenant_queue_full"}, {string_value: "unauthenticated"}, {string_value: "unavailable"}]}}
+        value: {list_value: {values: [{string_value: "conflict"}, {string_value: "internal"}, {string_value: "invalid_argument"}, {string_value: "method_not_allowed"}, {string_value: "namespace_not_found"}, {string_value: "overloaded"}, {string_value: "payload_too_large"}, {string_value: "permission_denied"}, {string_value: "request_timeout"}, {string_value: "tenant_concurrency_exceeded"}, {string_value: "tenant_qps_exceeded"}, {string_value: "tenant_queue_full"}, {string_value: "unauthenticated"}, {string_value: "unavailable"}]}}
+      }
+      extensions: {
+        key: "x-stability-level"
+        value: {string_value: "stable"}
+      }
+    };
+  }
+
+  // Pin or unpin the namespace to `replicas` dedicated warm query replicas
+  // (G31, #808). `replicas: 0` or `"pinning": null` unpins. Rejects pod disk
+  // over-commit with 409 `conflict`. Requires an admin key.
+  rpc PatchNamespaceMetadata(PatchNamespaceMetadataRequest) returns (PatchNamespaceMetadataResponse) {
+    option (google.api.http) = {
+      patch: "/v1/namespaces/{namespace}/metadata"
+      body: "*"
+    };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      responses: {
+        key: "429"
+        value: {
+          description: "overloaded and tenant rate limits; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "503"
+        value: {
+          description: "unavailable; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "408"
+        value: {
+          description: "request_timeout: the request body did not arrive in time; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "409"
+        value: {
+          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying; sent with write_conflict only."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "502"
+        value: {
+          description: "upstream_error: a provider the server called (embedding) failed; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      extensions: {
+        key: "x-kosha-error-codes"
+        value: {list_value: {values: [{string_value: "conflict"}, {string_value: "internal"}, {string_value: "invalid_argument"}, {string_value: "method_not_allowed"}, {string_value: "namespace_not_found"}, {string_value: "overloaded"}, {string_value: "payload_too_large"}, {string_value: "permission_denied"}, {string_value: "request_timeout"}, {string_value: "tenant_concurrency_exceeded"}, {string_value: "tenant_qps_exceeded"}, {string_value: "tenant_queue_full"}, {string_value: "unauthenticated"}, {string_value: "unavailable"}]}}
       }
       extensions: {
         key: "x-stability-level"
@@ -3744,6 +3923,353 @@ service KoshaService {
       }
     };
   }
+
+  // Create or replace a tenant-scoped Solr-format synonym set (issue #947).
+  // Changes apply immediately on the writer pod and within the manifest refresh
+  // window on query pods without reindexing.
+  rpc PutSynonymSet(PutSynonymSetRequest) returns (PutSynonymSetResponse) {
+    option (google.api.http) = {
+      put: "/v1/synonyms/{name}"
+      body: "*"
+    };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      responses: {
+        key: "429"
+        value: {
+          description: "overloaded and tenant rate limits; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "503"
+        value: {
+          description: "unavailable; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "408"
+        value: {
+          description: "request_timeout: the request body did not arrive in time; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "409"
+        value: {
+          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying; sent with write_conflict only."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "502"
+        value: {
+          description: "upstream_error: a provider the server called failed; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      extensions: {
+        key: "x-kosha-error-codes"
+        value: {list_value: {values: [{string_value: "internal"}, {string_value: "invalid_argument"}, {string_value: "method_not_allowed"}, {string_value: "overloaded"}, {string_value: "payload_too_large"}, {string_value: "permission_denied"}, {string_value: "request_timeout"}, {string_value: "tenant_concurrency_exceeded"}, {string_value: "tenant_qps_exceeded"}, {string_value: "tenant_queue_full"}, {string_value: "unauthenticated"}, {string_value: "unavailable"}]}}
+      }
+      extensions: {
+        key: "x-stability-level"
+        value: {string_value: "beta"}
+      }
+    };
+  }
+
+  // List the caller tenant's synonym sets with cursor pagination and optional
+  // prefix filtering (issue #947).
+  rpc ListSynonymSets(ListSynonymSetsRequest) returns (ListSynonymSetsResponse) {
+    option (google.api.http) = {get: "/v1/synonyms"};
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      responses: {
+        key: "429"
+        value: {
+          description: "overloaded and tenant rate limits; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "503"
+        value: {
+          description: "unavailable; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "408"
+        value: {
+          description: "request_timeout: the request body did not arrive in time; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "409"
+        value: {
+          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying; sent with write_conflict only."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "502"
+        value: {
+          description: "upstream_error: a provider the server called failed; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      extensions: {
+        key: "x-kosha-error-codes"
+        value: {list_value: {values: [{string_value: "internal"}, {string_value: "invalid_argument"}, {string_value: "method_not_allowed"}, {string_value: "overloaded"}, {string_value: "permission_denied"}, {string_value: "request_timeout"}, {string_value: "tenant_concurrency_exceeded"}, {string_value: "tenant_qps_exceeded"}, {string_value: "tenant_queue_full"}, {string_value: "unauthenticated"}, {string_value: "unavailable"}]}}
+      }
+      extensions: {
+        key: "x-stability-level"
+        value: {string_value: "beta"}
+      }
+    };
+  }
+
+  // Fetch one synonym set's rules and metadata (issue #947).
+  rpc GetSynonymSet(GetSynonymSetRequest) returns (GetSynonymSetResponse) {
+    option (google.api.http) = {get: "/v1/synonyms/{name}"};
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      responses: {
+        key: "429"
+        value: {
+          description: "overloaded and tenant rate limits; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "503"
+        value: {
+          description: "unavailable; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "408"
+        value: {
+          description: "request_timeout: the request body did not arrive in time; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "409"
+        value: {
+          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying; sent with write_conflict only."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "502"
+        value: {
+          description: "upstream_error: a provider the server called failed; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      extensions: {
+        key: "x-kosha-error-codes"
+        value: {list_value: {values: [{string_value: "internal"}, {string_value: "invalid_argument"}, {string_value: "method_not_allowed"}, {string_value: "not_found"}, {string_value: "overloaded"}, {string_value: "permission_denied"}, {string_value: "request_timeout"}, {string_value: "tenant_concurrency_exceeded"}, {string_value: "tenant_qps_exceeded"}, {string_value: "tenant_queue_full"}, {string_value: "unauthenticated"}, {string_value: "unavailable"}]}}
+      }
+      extensions: {
+        key: "x-stability-level"
+        value: {string_value: "beta"}
+      }
+    };
+  }
+
+  // Delete a synonym set (issue #947). Returns 409 Conflict when any namespace
+  // schema in the tenant still references the set.
+  rpc DeleteSynonymSet(DeleteSynonymSetRequest) returns (DeleteSynonymSetResponse) {
+    option (google.api.http) = {delete: "/v1/synonyms/{name}"};
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      responses: {
+        key: "429"
+        value: {
+          description: "overloaded and tenant rate limits; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "503"
+        value: {
+          description: "unavailable; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "408"
+        value: {
+          description: "request_timeout: the request body did not arrive in time; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "409"
+        value: {
+          description: "conflict (synonym set still referenced by a namespace schema), already_exists, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying; sent with write_conflict only."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "502"
+        value: {
+          description: "upstream_error: a provider the server called failed; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      extensions: {
+        key: "x-kosha-error-codes"
+        value: {list_value: {values: [{string_value: "conflict"}, {string_value: "internal"}, {string_value: "invalid_argument"}, {string_value: "method_not_allowed"}, {string_value: "not_found"}, {string_value: "overloaded"}, {string_value: "permission_denied"}, {string_value: "request_timeout"}, {string_value: "tenant_concurrency_exceeded"}, {string_value: "tenant_qps_exceeded"}, {string_value: "tenant_queue_full"}, {string_value: "unauthenticated"}, {string_value: "unavailable"}]}}
+      }
+      extensions: {
+        key: "x-stability-level"
+        value: {string_value: "beta"}
+      }
+    };
+  }
 }
 
 // ─── Health ──────────────────────────────────────────────────────────────────
@@ -3786,6 +4312,16 @@ message NamespaceSchema {
   bool honours_indexed = 5;
   // Refuse writes and deletes with 403 while reads keep working (#823).
   bool read_only = 6;
+  // Query-time default analyzer override for Text fields not declaring a
+  // custom analyzer (issue #947). Applies immediately without reindexing.
+  repeated string default_search_analyzer = 7;
+  // Stopword list for `default_search_analyzer`'s "stop" filter.
+  repeated string default_search_stopwords = 8;
+  // Namespace-wide default vector embedding settings (#815), e.g.
+  // `{"distance_metric": "euclidean_squared"}`. Distance metrics are
+  // immutable once set on a namespace (`cosine`, `euclidean_squared`,
+  // `dot_product`).
+  google.protobuf.Struct embedding = 9;
 }
 
 message FieldSchema {
@@ -3803,16 +4339,27 @@ message FieldSchema {
   // Whether the field value is stored and returned.
   bool stored = 3;
   // Analyzer, then token filters. Analyzers: "standard" (legacy tokenizer),
-  // "standard@2" (Unicode UAX #29), "keyword", "lowercase", "whitespace", "path_hierarchy".
-  // Filters: "lowercase", "stop", "stem" (English Snowball). Empty =
-  // "standard".
+  // "standard@2" (Unicode UAX #29), "keyword", "lowercase", "whitespace",
+  // "path_hierarchy", "cjk", "chinese", "japanese", "korean" (dictionary-backed
+  // CJK tokenizers, #814; require server built with `cjk` feature), or a
+  // language analyzer.
+  // Filters: "lowercase", "asciifolding", "stop", "stem", "stop_<lang>",
+  // "stem_<lang>", "max_token_length:N", "edge_ngram[:MIN:MAX[:preserve_original]]"
+  // (index-time only, #945), "synonym:<set>" (query-time only, #947).
+  // Empty = "standard".
   repeated string analyzer = 4;
   // Stopword list for this field's "stop" filter (built-in English list if
   // empty).
   repeated string stopwords = 5;
-  // Vector fields only (issue #209): the embedding model the server uses to
-  // embed `knn.query_text` and text-valued documents for this field.
+  // Vector fields only (#209, #815): optional server-side embedding model
+  // (`provider`, `model`, `dims`) and/or per-field `distance_metric`
+  // (`cosine`, `euclidean_squared`, `dot_product`; immutable once created).
   google.protobuf.Struct embedding = 7;
+  // Optional query-time analyzer override (issue #947). Applies immediately
+  // without reindexing existing segments (commonly used with `"synonym:<set>"`).
+  repeated string search_analyzer = 8;
+  // Stopword list for `search_analyzer`'s "stop" filter.
+  repeated string search_stopwords = 9;
 }
 
 message CreateNamespaceResponse {
@@ -3973,12 +4520,35 @@ message GetNamespaceSchemaResponse {
   NamespaceSchema schema = 2;
 }
 
+message PinnedReplicaStatus {
+  // Pinned query pod identifier.
+  string member_id = 1;
+  // True once every live segment of the namespace is fully local on this pod.
+  bool ready = 2;
+  // Manifest version currently local on this pod.
+  uint64 manifest_version = 3;
+  // Observed queries per second handled by this replica.
+  double qps = 4;
+}
+
 message NamespacePinning {
   // Dedicated query replicas, 1 to 16. 0 unpins.
   uint32 replicas = 1;
   // "pinned" when this deployment runs a pinned query pool
-  // (`KOSHA_PINNED_POOL_URL`), "unconfigured" otherwise. Output only.
+  // (`KOSHA_PINNED_POOL_URL` or live pinned members), "unconfigured" otherwise.
+  // Output only.
   string pool = 2;
+  // Overall pinning readiness: "ready", "warming", "degraded", or
+  // "unconfigured". Output only.
+  string status = 3;
+  // Number of assigned pinned replicas currently ready at the latest manifest.
+  // Output only.
+  uint32 ready_replicas = 4;
+  // Observed average queries per second per reserved replica. Output only.
+  double utilization = 5;
+  // Per-replica readiness and QPS state for each assigned pinned pod.
+  // Output only.
+  repeated PinnedReplicaStatus replica_states = 6;
 }
 
 message GetNamespaceMetadataRequest {
@@ -3991,6 +4561,12 @@ message PutNamespaceMetadataRequest {
   NamespacePinning pinning = 2;
 }
 
+message PatchNamespaceMetadataRequest {
+  string namespace = 1;
+  // Absent or null unpins.
+  NamespacePinning pinning = 2;
+}
+
 message GetNamespaceMetadataResponse {
   string namespace = 1;
   // Null when the namespace is not pinned.
@@ -3998,6 +4574,12 @@ message GetNamespaceMetadataResponse {
 }
 
 message PutNamespaceMetadataResponse {
+  string namespace = 1;
+  // Null when the namespace is not pinned.
+  NamespacePinning pinning = 2;
+}
+
+message PatchNamespaceMetadataResponse {
   string namespace = 1;
   // Null when the namespace is not pinned.
   NamespacePinning pinning = 2;
@@ -4127,8 +4709,10 @@ message Field {
   // The value's type, PascalCase: "Text", "Keyword", "Integer", "Float",
   // "Date", "Boolean", "Vector" (value: a JSON array of numbers), or
   // "GeoPoint" (value: "lat,lon", {"lat": .., "lon": ..} or GeoJSON
-  // [lon, lat]), or, on writes, "Uuid" (#825: canonicalized and stored as
-  // a "Keyword").
+  // [lon, lat]), or "Bytes" (#825: base64, stored as canonical padded
+  // base64 and returned, never indexed), or, on writes, "Uuid" (#825:
+  // canonicalized and stored as a "Keyword") or "Uint" (#825: a decimal
+  // integer from 0 to 9223372036854775807, stored as an "Integer").
   string field_type = 2 [
     (google.api.field_behavior) = REQUIRED,
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
@@ -4141,7 +4725,9 @@ message Field {
         "Boolean",
         "Vector",
         "GeoPoint",
-        "Uuid"
+        "Uuid",
+        "Uint",
+        "Bytes"
       ]
     }
   ];
@@ -4173,11 +4759,15 @@ message IndexDocumentsRequest {
   google.protobuf.Struct columns = 5;
   // The field type of every non-`id` column in `columns`.
   map<string, string> types = 6;
+  // Opt in to a lower-bound token. Requires a local unsharded WAL-backed
+  // writer; unsupported deployment modes are rejected before writing.
+  bool return_read_token = 7;
 }
 
-// A conditional write (#729): `{"field", "op", "ref": "new"}` compares the
-// stored document's `field` with the incoming one's (`stored op new`), or
-// `{"not_exists": true}` requires that no live document has the id.
+// A conditional write (#729) or version-checked delete (#948):
+// `{"field", "op", "ref": "new"}` compares the stored document's (or active
+// versioned tombstone's) `field` with the incoming one's (`stored op new`), or
+// `{"not_exists": true}` requires that no live document has the id (writes only).
 message WriteCondition {
   string field = 1;
   string op = 2 [(grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
@@ -4187,18 +4777,19 @@ message WriteCondition {
       "eq"
     ]
   }];
-  // `"new"`: the incoming document's value of `field`.
+  // `"new"`: the incoming document's or delete's value of `field`.
   string ref = 3;
   bool not_exists = 4;
 }
 
-// One document of a conditional write.
+// One document of a conditional write (#729) or version-checked delete (#948).
 message WriteItemResult {
   string id = 1;
   string status = 2 [(grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
     enum: [
       "applied",
-      "skipped"
+      "skipped",
+      "unchanged"
     ]
   }];
 }
@@ -4221,6 +4812,22 @@ message ReplaceDocumentsResponse {
   string namespace = 2;
   // A conditional write only (#729): each document, in request order.
   repeated WriteItemResult results = 3;
+}
+
+// Lower bound for a subsequent POST search, not an exact historical snapshot
+// or authorization capability. Pass back unchanged as read_after.
+message ReadToken {
+  uint32 version = 1;
+  string namespace = 2;
+  uint64 manifest_version = 3 [(grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+    type: INTEGER
+    format: "uint64"
+  }];
+  string wal_origin = 4;
+  uint64 wal_sequence = 5 [(grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+    type: INTEGER
+    format: "uint64"
+  }];
 }
 
 message UpdateScript {
@@ -4288,6 +4895,8 @@ message IndexDocumentsResponse {
   string namespace = 2;
   // A conditional write only (#729): each document, in request order.
   repeated WriteItemResult results = 3;
+  // Present when requested on a supported native write. May be absent for a no-op.
+  ReadToken read_token = 4;
 }
 
 // ─── Read (issue #586) ──────────────────────────────────────────────────────
@@ -4369,12 +4978,31 @@ message FlushResponse {
 
 // ─── Delete by query ────────────────────────────────────────────────────────
 
+// One item of a version-checked delete (#948): document id and version value.
+message DeleteItem {
+  string id = 1 [(google.api.field_behavior) = REQUIRED];
+  // Version value (string or number) compared against the stored document or
+  // versioned tombstone under `condition`.
+  google.protobuf.Value version = 2 [(google.api.field_behavior) = REQUIRED];
+}
+
 message DeleteByQueryRequest {
   string namespace = 1;
   // Kosha-native filter (term/terms/range/bool/exists/geo_distance/ids/contains_tokens/...).
   google.protobuf.Struct filter = 2;
   // OpenSearch-style alias of `filter`.
   google.protobuf.Struct query = 3;
+  // Document IDs to delete directly (#948). Mutually exclusive with `filter`/`query` and `items`.
+  // Combine with `condition` and `versions` for version-checked deletes.
+  repeated string ids = 4;
+  // Version condition (`field`, `op`: `lt` | `lte` | `eq`, `ref`: `"new"`).
+  // Requires either `ids` + `versions` or `items`; `not_exists` is not valid on deletes (#948).
+  WriteCondition condition = 5;
+  // Map of document ID -> version value (string or number) used with `ids` and `condition` (#948).
+  map<string, google.protobuf.Value> versions = 6;
+  // Row items carrying `id` and `version`, used with `condition` (#948).
+  // Mutually exclusive with `filter`/`query`, `ids`, and `versions`.
+  repeated DeleteItem items = 7;
 }
 
 message DeleteByQueryResponse {
@@ -4383,6 +5011,8 @@ message DeleteByQueryResponse {
     format: "int64"
   }];
   string namespace = 2;
+  // Present on version-checked deletes only (#948): per-item outcome in request order.
+  repeated WriteItemResult results = 3;
 }
 
 // ─── Search ─────────────────────────────────────────────────────────────────
@@ -4398,9 +5028,10 @@ message SearchRequest {
   uint32 from = 4;
   // BM25 overrides.
   optional Bm25Params bm25_params = 5;
-  // Kosha-native filter clause (term/terms/range/bool/exists/geo_distance).
+  // Kosha-native filter clause
+  // (term/terms/range/bool/exists/geo_distance/geo_bounding_box/geo_polygon/...).
   google.protobuf.Struct filter = 6;
-  // Sort keys, in order: `[{"date": {"order": "desc"}}, {"_score": {...}}]`.
+  // Sort keys, in order: `[{"date": {"order": "desc"}}, {"_geo_distance": {...}}, {"_score": {...}}]`.
   repeated google.protobuf.Struct sort = 7;
   // Keyset pagination: the `sort` values of the last hit of the previous
   // page, as strings.
@@ -4494,6 +5125,14 @@ message SearchRequest {
   // `field` has the highest dot product with the query vector. Cannot be
   // combined with `knn` or `query_text`.
   optional SparseKnnQuery sparse_knn = 33;
+  // Scored search-as-you-type prefix query (#945): leading terms score with
+  // BM25 and the last term expands as a prefix (optionally fuzzy). Cannot be
+  // combined with query_text, fields, wildcard, match_phrase or fuzzy.
+  optional MatchBoolPrefixQuery match_bool_prefix = 34;
+  // Require a pinned view covering this acknowledged position. Cannot be
+  // combined with eventual consistency or used in msearch items. Returns
+  // 503 when coverage is unavailable, 409 for a deleted incarnation.
+  ReadToken read_after = 35;
 }
 
 message Bm25Params {
@@ -4575,6 +5214,87 @@ message MatchPhraseQuery {
   uint32 slop = 3;
   // Several fields, any one of them (overrides field when non-empty).
   repeated string fields = 4;
+  // Expand the last analyzed token of `phrase` as a prefix (#945).
+  optional bool last_as_prefix = 5;
+  // Maximum dictionary terms the last phrase token expands to per segment
+  // when `last_as_prefix` is true (default 50, max 1024).
+  optional uint32 max_expansions = 6;
+}
+
+message MatchBoolPrefixQuery {
+  // "", "_all" or "*" = every Text field. Optional boost ("name^2").
+  string field = 1;
+  // Multiple Text fields with optional boosts (overrides `field` when non-empty).
+  repeated string fields = 2;
+  // Leading terms score with BM25; the last term expands as a prefix.
+  string query = 3 [(google.api.field_behavior) = REQUIRED];
+  // How leading terms and the prefix term combine: "and" or "or".
+  optional string operator = 4 [(grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+    enum: [
+      "and",
+      "or"
+    ]
+  }];
+  // Optional fuzziness on the last (prefix) token: 0, 1, 2, "auto", or "auto:low,high".
+  google.protobuf.Value fuzziness = 5;
+  // Leading exact characters required when `fuzziness` is set (default 0).
+  optional uint32 prefix_length = 6;
+  // Count adjacent swaps as one edit when `fuzziness` is set (default true).
+  optional bool transpositions = 7;
+  // Maximum dictionary terms the last token expands to per segment (default 50, max 1024).
+  optional uint32 max_expansions = 8;
+}
+
+message CompleteRequest {
+  string namespace = 1;
+  // Keyword or short Text field whose distinct values are completed.
+  string field = 2 [(google.api.field_behavior) = REQUIRED];
+  // Prefix to match against the field's values ("" matches all values).
+  string prefix = 3 [(google.api.field_behavior) = REQUIRED];
+  // Optional numeric (Integer/Float) field supplying each document's weight.
+  optional string weight_field = 4;
+  // How weights combine across documents with the same value: "max" (default) or "sum".
+  optional string weight_agg = 5 [(grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+    enum: [
+      "max",
+      "sum"
+    ]
+  }];
+  // Maximum distinct completions to return (default 10, max 100).
+  optional uint32 size = 6;
+  // Match `prefix` case-insensitively (default true).
+  optional bool case_insensitive = 7;
+  // Optional filter restricting which documents contribute completions.
+  google.protobuf.Struct filter = 8;
+  // Read-your-writes consistency: "strong" or "eventual".
+  optional string consistency = 9 [(grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+    enum: [
+      "strong",
+      "eventual"
+    ]
+  }];
+  // Query replicas only: accept a manifest at most this many seconds old.
+  optional double max_staleness_seconds = 10;
+}
+
+message CompletionItem {
+  string value = 1;
+  double weight = 2;
+  uint64 doc_count = 3 [(grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+    type: INTEGER
+    format: "int64"
+  }];
+}
+
+message CompleteResponse {
+  repeated CompletionItem completions = 1;
+  // True when at least one segment reached the per-segment distinct-value scan cap.
+  bool truncated = 2;
+  // Acknowledged-but-unindexed documents scanned under strong consistency.
+  uint64 exhaustive_search_count = 3 [(grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+    type: INTEGER
+    format: "int64"
+  }];
 }
 
 message SparseKnnQuery {
@@ -4602,12 +5322,13 @@ message KnnQuery {
   // Late-interaction (multi-vector) query vectors: an array of arrays of
   // numbers.
   google.protobuf.Value vectors = 6;
-  // "cosine" (default), "late_interaction" or "euclidean_squared".
+  // "cosine" (default), "late_interaction", "euclidean_squared" or "dot_product".
   optional string scoring = 7 [(grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
     enum: [
       "cosine",
       "late_interaction",
-      "euclidean_squared"
+      "euclidean_squared",
+      "dot_product"
     ]
   }];
   // Text the server embeds into `vector`.
@@ -4663,6 +5384,10 @@ message SearchResponse {
   google.protobuf.Struct timings = 12;
   // `"explain": true` requests (#821).
   google.protobuf.Struct plan = 13;
+  // Prefix-expanding queries (`match_bool_prefix`, `match_phrase` with
+  // `last_as_prefix: true`, #945): true when at least one segment capped
+  // prefix term expansion at `max_expansions`.
+  optional bool prefix_expansions_truncated = 14;
 }
 
 message MultiSearchRequest {
@@ -4713,6 +5438,14 @@ message ScoredDocument {
   // The request's `compute` values for this hit (#824); null when the hit
   // has no vector of that name and width.
   google.protobuf.Struct computed = 9;
+  // Values this hit sorted by, in `sort` key order (#944). Set whenever the
+  // request specifies `sort`; for `_geo_distance`, holds the numeric distance
+  // in the requested `unit` (or `null` when missing).
+  repeated google.protobuf.Value sort = 10;
+  // Raw vector distance for native non-cosine kNN queries (#815), e.g.
+  // squared L2 distance `||q - v||^2` when the vector field uses
+  // `euclidean_squared` (mapped to `_distance` on OpenSearch routes).
+  optional double distance = 11;
 }
 
 // 1-based ranks in each retriever's namespace-wide list; unset when the hit
@@ -5106,4 +5839,76 @@ message DownloadExportRequest {
 message DownloadExportResponse {
   // The JSON response body.
   google.protobuf.Struct body = 1;
+}
+
+// ─── Synonym sets (#947) ─────────────────────────────────────────────────────
+
+message SynonymSetSummary {
+  string name = 1;
+  uint32 rule_count = 2;
+  string revision = 3;
+  int64 updated_at_ms = 4 [(grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+    type: INTEGER
+    format: "int64"
+  }];
+}
+
+message PutSynonymSetRequest {
+  // Synonym set name (1..=120 ASCII `[A-Za-z0-9._-]`, not starting with `.`).
+  string name = 1 [(google.api.field_behavior) = REQUIRED];
+  // Solr-format synonym rules: equivalent groups (`"a, b, c"`) or explicit
+  // one-way mappings (`"a, b => c"`), supporting multi-word phrases (up to 6
+  // tokens per phrase, up to 5,000 rules per set).
+  repeated string rules = 2 [(google.api.field_behavior) = REQUIRED];
+}
+
+message PutSynonymSetResponse {
+  string name = 1;
+  uint32 rule_count = 2;
+  string revision = 3;
+  int64 updated_at_ms = 4 [(grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+    type: INTEGER
+    format: "int64"
+  }];
+}
+
+message ListSynonymSetsRequest {
+  // Page size (default 100, max 1000).
+  optional uint32 limit = 1;
+  // Cursor: list sets lexicographically after this set name (`next_after` of
+  // the previous page).
+  optional string after = 2;
+  // Optional set-name prefix filter.
+  optional string prefix = 3;
+}
+
+message ListSynonymSetsResponse {
+  repeated SynonymSetSummary synonyms = 1;
+  // Cursor for the next page, omitted when `has_more` is false.
+  optional string next_after = 2;
+  bool has_more = 3;
+}
+
+message GetSynonymSetRequest {
+  string name = 1 [(google.api.field_behavior) = REQUIRED];
+}
+
+message GetSynonymSetResponse {
+  string name = 1;
+  repeated string rules = 2;
+  uint32 rule_count = 3;
+  string revision = 4;
+  int64 updated_at_ms = 5 [(grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+    type: INTEGER
+    format: "int64"
+  }];
+}
+
+message DeleteSynonymSetRequest {
+  string name = 1 [(google.api.field_behavior) = REQUIRED];
+}
+
+message DeleteSynonymSetResponse {
+  bool deleted = 1;
+  string name = 2;
 }

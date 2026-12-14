@@ -812,6 +812,9 @@ fn webhook_and_self_service_routes_are_gated() {
         namespaces: None,
         expires_at: None,
         key_id: None,
+        mandatory_filter: None,
+        mandatory_filter_json: None,
+        excluded_fields: None,
     };
     assert!(authz::authorize(&read_only, "POST", "/v1/billing/checkout", b"").is_err());
     assert!(authz::authorize(&read_only, "POST", "/v1/billing/webhooks/stripe", b"").is_ok());

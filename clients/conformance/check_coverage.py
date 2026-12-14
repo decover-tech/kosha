@@ -30,11 +30,13 @@ EXCLUDED = {
     "KoshaService_DeleteBranch": "no typed SDK method in 0.x; reachable through request()",
     "KoshaService_ListBranches": "no typed SDK method in 0.x; reachable through request()",
     "KoshaService_MultiSearch": "no typed SDK method in 0.x (#730); reachable through request()",
+    "KoshaService_Complete": "no typed SDK method in 0.x (#945); reachable through request()",
     "KoshaService_ReadDocument": "no typed SDK method yet (#584); reachable through request()",
     "KoshaService_HintCacheWarm": "no typed SDK method in 0.x (#770); reachable through request()",
     "KoshaService_DebugRecall": "debug endpoint, no typed SDK method (#805); reachable through request()",
     "KoshaService_GetNamespaceMetadata": "no typed SDK method in 0.x (#808); reachable through request()",
     "KoshaService_PutNamespaceMetadata": "admin pinning config, no typed SDK method in 0.x (#808); reachable through request()",
+    "KoshaService_PatchNamespaceMetadata": "admin pinning config, no typed SDK method in 0.x (#808); reachable through request()",
     "KoshaService_PutShards": "no typed SDK method in 0.x; reachable through request()",
     "KoshaService_ListTenantApiKeys": "key management (#346) needs Postgres, off in the test stack",
     "KoshaService_CreateTenantApiKey": "key management (#346) needs Postgres, off in the test stack",
@@ -48,6 +50,10 @@ EXCLUDED = {
     "KoshaService_GetExport": "exports (#347) are off unless KOSHA_EXPORTS is set; reachable through request()",
     "KoshaService_DeleteExport": "exports (#347) are off unless KOSHA_EXPORTS is set; reachable through request()",
     "KoshaService_DownloadExport": "exports (#347) are off unless KOSHA_EXPORTS is set; reachable through request()",
+    "KoshaService_PutSynonymSet": "tenant synonym sets (#947) are covered by server HTTP + Python client tests; reachable through request()",
+    "KoshaService_ListSynonymSets": "tenant synonym sets (#947) are covered by server HTTP + Python client tests; reachable through request()",
+    "KoshaService_GetSynonymSet": "tenant synonym sets (#947) are covered by server HTTP + Python client tests; reachable through request()",
+    "KoshaService_DeleteSynonymSet": "tenant synonym sets (#947) are covered by server HTTP + Python client tests; reachable through request()",
 }
 
 

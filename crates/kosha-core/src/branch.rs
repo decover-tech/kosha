@@ -198,6 +198,7 @@ mod tests {
                 .map(|(id, docs)| ManifestEntry {
                     segment_id: seg(id),
                     doc_count: *docs,
+                    size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
                 })
@@ -259,6 +260,7 @@ mod tests {
         first.segments.push(ManifestEntry {
             segment_id: seg("m-1"),
             doc_count: 3,
+            size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
         });
@@ -307,6 +309,7 @@ mod tests {
         b.segments.push(ManifestEntry {
             segment_id: seg("b-1"),
             doc_count: 4,
+            size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
         });

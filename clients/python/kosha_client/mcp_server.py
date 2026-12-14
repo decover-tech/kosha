@@ -37,29 +37,33 @@ from .native import KoshaConfigError
 from .transport import KoshaRequestError
 
 INSTRUCTIONS = """\
-Kosha is a search engine over the user's documents, kept in named indexes
-(`list_indexes`; every search tool takes an `index`).
+Kosha is a search engine over documents the user has indexed, kept in named
+indexes (`list_indexes`; every search tool takes an `index`).
 
-Prefer Kosha over local `grep`/`glob` when you need:
-- Ranked relevance (`search` for BM25 keywords) or meaning-based / combined
-  retrieval (`semantic_search`, with `hybrid=True` for BM25 + vector RRF).
-- Binary or rich documents that grep cannot read (PDF, DOCX, HTML): ingest
-  local files with `upload_files` (returns signed S3 PUT URLs and `curl` lines
-  so file bytes stay out of context), run the uploads, then poll
-  `ingest_status` until finished.
-- Large corpora where scanning files is slow or noisy: narrow with `filter`
-  (e.g. {"prefix": {"path": "/contracts/2024/"}}) or `glob` (e.g.
-  "/contracts/**/*.pdf"), and size result sets with `count` / `aggregate`
-  before paging.
-- Targeted ranged reads: every hit has an `id` and, when indexed with one, a
-  `path`; long field values are cut to a snippet (`truncated_fields` names
-  them) — use `read` to fetch the full text or a specific line, page, or byte
-  range instead of loading whole documents into context.
+What the tools do:
+- Ranked search: `search` ranks by BM25 keywords; `semantic_search` ranks by
+  meaning, and `hybrid=True` combines BM25 and vector results with RRF.
+- Indexing local files, including PDF, DOCX and HTML: `upload_files` returns
+  signed S3 PUT URLs and `curl` lines so file bytes stay out of context; run
+  the uploads, then poll `ingest_status` until finished.
+- Narrowing a large index: `filter` (e.g. {"prefix": {"path":
+  "/contracts/2024/"}}) or `glob` (e.g. "/contracts/**/*.pdf"), and `count` /
+  `aggregate` to size a result set before paging.
+- Ranged reads: every hit has an `id` and, when indexed with one, a `path`;
+  long field values are cut to a snippet (`truncated_fields` names them).
+  `read` fetches the full text or a specific line, page, or byte range.
+
+To find exact lines, use `grep`: it returns `grep -n -C`-style matches
+with context from the indexed text, PDFs and DOCX included; pass `query`
+to grep only the top BM25 hits of a large index.
 
 A failed call starts with a stable code: `payment_required` and
 `quota_exceeded` carry a billing link to give the user (never follow it
 yourself); `not_found`, `invalid_query` and `invalid_argument` mean fix the
 call."""
+
+# Where GET / on the HTTP transport sends a browser.
+DOCS_URL = "https://getkosha.dev/docs/mcp-and-agents/"
 
 READ_ONLY = {"readOnlyHint": True, "openWorldHint": False}
 WRITES = {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}
@@ -280,7 +284,11 @@ def build_server(
         finally:
             _CURRENT.reset(current)
 
-    def tool(scope: str | tuple, annotations: dict) -> Callable:
+    def tool(scope: str | tuple, annotations: dict, *, title: str) -> Callable:
+        # `title` is the human-readable name clients show (MCP 2025-06-18
+        # Tool.title). It is also set as `annotations.title` for clients that
+        # only read the older field. The Claude connectors directory requires
+        # one on every tool.
         scopes = scope if isinstance(scope, tuple) else (scope,)
 
         def register(fn: Callable) -> Callable:
@@ -296,12 +304,12 @@ def build_server(
                     if owned:
                         await tools.aclose()
 
-            server.tool(annotations=annotations)(call)
+            server.tool(title=title, annotations={**annotations, "title": title})(call)
             return call
 
         return register
 
-    @tool(SCOPE_READ, READ_ONLY)
+    @tool(SCOPE_READ, READ_ONLY, title="Keyword search")
     async def search(
         query: str,
         index: str | None = None,
@@ -316,7 +324,7 @@ def build_server(
         stored fields returned."""
         return await _tools().search(query, index, filter, fields, max_results, include_fields)
 
-    @tool(SCOPE_READ, READ_ONLY)
+    @tool(SCOPE_READ, READ_ONLY, title="Semantic search")
     async def semantic_search(
         field: str,
         query: str | None = None,
@@ -334,7 +342,7 @@ def build_server(
             field, query, vector, index, filter, k, hybrid, include_fields
         )
 
-    @tool(SCOPE_READ, READ_ONLY)
+    @tool(SCOPE_READ, READ_ONLY, title="Filter documents")
     async def filter(
         filter: dict,
         index: str | None = None,
@@ -349,7 +357,7 @@ def build_server(
         `search_after`."""
         return await _tools().filter(filter, index, sort, max_results, search_after, include_fields)
 
-    @tool(SCOPE_READ, READ_ONLY)
+    @tool(SCOPE_READ, READ_ONLY, title="Find documents by path pattern")
     async def glob(
         pattern: str,
         index: str | None = None,
@@ -366,7 +374,7 @@ def build_server(
             pattern, index, case_insensitive, max_results, search_after, include_fields
         )
 
-    @tool(SCOPE_READ, READ_ONLY)
+    @tool(SCOPE_READ, READ_ONLY, title="List paths")
     async def ls(
         prefix: str = "/",
         index: str | None = None,
@@ -378,7 +386,7 @@ def build_server(
         optional `filter` clause."""
         return await _tools().ls(prefix, index, filter, limit)
 
-    @tool(SCOPE_READ, READ_ONLY)
+    @tool(SCOPE_READ, READ_ONLY, title="Read document")
     async def read(
         id: str | None = None,
         path: str | None = None,
@@ -400,12 +408,45 @@ def build_server(
             id, path, index, field, start_line, end_line, page, byte_start, byte_end, max_bytes
         )
 
-    @tool(SCOPE_READ, READ_ONLY)
+    @tool(SCOPE_READ, READ_ONLY, title="Grep lines")
+    async def grep(
+        pattern: str,
+        index: str | None = None,
+        path_glob: str | None = None,
+        filter: dict | None = None,
+        query: str | None = None,
+        field: str | None = None,
+        regex: bool = False,
+        case_insensitive: bool = False,
+        context: int = 2,
+        max_matches: int = 50,
+        max_docs: int = 50,
+        search_after: list | None = None,
+    ) -> dict:
+        """Lines matching `pattern` in the documents' text, with `context`
+        lines around each (max 10), like `grep -n -C`: in each file's
+        `lines`, `12:` marks a match, `13-` context and `--` a gap.
+        `pattern` is a fixed string unless `regex` (RE2: no backreferences
+        or look-around).
+
+        Scope with `path_glob` ("/src/**/*.py") and `filter`. Documents are
+        scanned in path order, `max_docs` per call; if the result has
+        `next_search_after`, call again with it to scan the rest. With
+        `query`, only the top `max_docs` BM25 hits for it are scanned: fast
+        on a large index, but lines in documents that don't match the query
+        are missed. Up to `max_matches` lines are shown; `match_count` is
+        each file's full total."""
+        return await _tools().grep(
+            pattern, index, path_glob, filter, query, field, regex, case_insensitive,
+            context, max_matches, max_docs, search_after,
+        )
+
+    @tool(SCOPE_READ, READ_ONLY, title="Count documents")
     async def count(filter: dict | None = None, query: str = "", index: str | None = None) -> dict:
         """The exact number of documents matching `query` and `filter`."""
         return await _tools().count(filter, query, index)
 
-    @tool(SCOPE_READ, READ_ONLY)
+    @tool(SCOPE_READ, READ_ONLY, title="Aggregate documents")
     async def aggregate(
         aggs: dict, filter: dict | None = None, query: str = "", index: str | None = None
     ) -> dict:
@@ -414,28 +455,28 @@ def build_server(
         stats, cardinality, ..."""
         return await _tools().aggregate(aggs, filter, query, index)
 
-    @tool(SCOPE_READ, READ_ONLY)
+    @tool(SCOPE_READ, READ_ONLY, title="List branches")
     async def list_branches(index: str | None = None) -> dict:
         """The index's copy-on-write branches."""
         return await _tools().list_branches(index)
 
-    @tool(SCOPE_READ, READ_ONLY)
+    @tool(SCOPE_READ, READ_ONLY, title="Show account")
     async def account() -> dict:
         """The caller's tenant, plan and account standing (`state`: active,
         past_due, read_only, suspended, ...)."""
         return await _tools().account()
 
-    @tool(SCOPE_READ, READ_ONLY)
+    @tool(SCOPE_READ, READ_ONLY, title="List indexes")
     async def list_indexes() -> dict:
         """The caller's indexes and their document counts."""
         return await _tools().list_indexes()
 
-    @tool(SCOPE_BILLING, READ_ONLY)
+    @tool(SCOPE_BILLING, READ_ONLY, title="Show usage")
     async def usage() -> dict:
         """Metered usage this billing period, in total and per index."""
         return await _tools().usage()
 
-    @tool(SCOPE_BILLING, {**READ_ONLY, "openWorldHint": True})
+    @tool(SCOPE_BILLING, {**READ_ONLY, "openWorldHint": True}, title="Get billing link")
     async def billing_link(kind: str = "auto", return_url: str | None = None) -> dict:
         """A link for the user to open, never to follow yourself: `checkout`
         (add a payment method or upgrade), `portal` (invoices, cards,
@@ -445,14 +486,14 @@ def build_server(
 
     if allow_writes:
 
-        @tool(SCOPE_WRITE, WRITES)
+        @tool(SCOPE_WRITE, WRITES, title="Create branch")
         async def branch(name: str, index: str | None = None) -> dict:
             """Create a copy-on-write branch `name` of the index: instant,
             copies nothing, and later writes to it leave the parent
             unchanged. Needs an admin key."""
             return await _tools().branch(name, index)
 
-        @tool(SCOPE_WRITE, DESTRUCTIVE)
+        @tool(SCOPE_WRITE, DESTRUCTIVE, title="Index documents")
         async def index_documents(
             documents: list[dict],
             index: str | None = None,
@@ -466,14 +507,14 @@ def build_server(
             does not exist."""
             return await _tools().index_documents(documents, index, keyword_fields, flush)
 
-        @tool(SCOPE_WRITE, WRITES)
+        @tool(SCOPE_WRITE, WRITES, title="Create index")
         async def create_index(index: str, schema: dict | None = None) -> dict:
             """Create an empty index. `schema` is optional: field types are
             inferred from the first documents written, e.g.
             {"fields": {"title": {"type": "Text"}, "tag": {"type": "Keyword"}}}."""
             return await _tools().create_index(index, schema)
 
-        @tool(SCOPE_WRITE, DESTRUCTIVE)
+        @tool(SCOPE_WRITE, DESTRUCTIVE, title="Delete index")
         async def delete_index(index: str) -> dict:
             """Permanently delete the index and every document in it. Confirm
             with the user first; this cannot be undone."""
@@ -481,7 +522,7 @@ def build_server(
 
         # A new key outlives the OAuth grant and may carry billing access, so
         # minting one needs both scopes.
-        @tool((SCOPE_WRITE, SCOPE_BILLING), WRITES)
+        @tool((SCOPE_WRITE, SCOPE_BILLING), WRITES, title="Create API key")
         async def create_api_key(
             description: str = "",
             scopes: list[str] | None = None,
@@ -496,7 +537,7 @@ def build_server(
 
     if ingest_manager is not None:
 
-        @tool(SCOPE_READ, READ_ONLY)
+        @tool(SCOPE_READ, READ_ONLY, title="Check ingest status")
         async def ingest_status(job_id: str) -> dict:
             """Report per-file progress and errors for an upload ingest job
             started by `upload_files`."""
@@ -508,7 +549,7 @@ def build_server(
 
         if allow_writes:
 
-            @tool(SCOPE_WRITE, WRITES)
+            @tool(SCOPE_WRITE, WRITES, title="Upload files")
             async def upload_files(
                 files: list[dict],
                 index: str | None = None,
@@ -545,6 +586,15 @@ def build_server(
         from starlette.responses import PlainTextResponse
 
         return PlainTextResponse("ok")
+
+    # A person who opens the server's bare URL (it is listed in MCP
+    # directories) gets the docs instead of a 404. MCP clients use /mcp and
+    # never request /.
+    @server.custom_route("/", methods=["GET"])
+    async def root(_request: Any) -> Any:
+        from starlette.responses import RedirectResponse
+
+        return RedirectResponse(DOCS_URL, status_code=302)
 
     return server
 

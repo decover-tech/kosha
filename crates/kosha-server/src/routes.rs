@@ -143,6 +143,12 @@ pub(crate) static ROUTES: &[Route] = &[
     ),
     public(
         "POST",
+        "/v1/namespaces/{namespace}/complete",
+        "KoshaService_Complete",
+        Search,
+    ),
+    public(
+        "POST",
         "/v1/namespaces/{namespace}/read",
         "KoshaService_ReadDocument",
         Search,
@@ -199,6 +205,12 @@ pub(crate) static ROUTES: &[Route] = &[
         "POST",
         "/v1/namespaces/{namespace}/metadata",
         "KoshaService_PutNamespaceMetadata",
+        Write,
+    ),
+    public(
+        "PATCH",
+        "/v1/namespaces/{namespace}/metadata",
+        "KoshaService_PatchNamespaceMetadata",
         Write,
     ),
     public(
@@ -304,6 +316,25 @@ pub(crate) static ROUTES: &[Route] = &[
         "/v1/namespaces/{namespace}/exports/{id}/download",
         "KoshaService_DownloadExport",
         Read,
+    ),
+    public(
+        "PUT",
+        "/v1/synonyms/{name}",
+        "KoshaService_PutSynonymSet",
+        Write,
+    ),
+    public("GET", "/v1/synonyms", "KoshaService_ListSynonymSets", Read),
+    public(
+        "GET",
+        "/v1/synonyms/{name}",
+        "KoshaService_GetSynonymSet",
+        Read,
+    ),
+    public(
+        "DELETE",
+        "/v1/synonyms/{name}",
+        "KoshaService_DeleteSynonymSet",
+        Write,
     ),
     // ── Admin: proto/kosha/v1/admin.proto `AdminService` ───────────────────
     admin("GET", "/v1/stats", "AdminService_GetServerStats", Read),
@@ -589,9 +620,33 @@ pub(crate) static ROUTES: &[Route] = &[
     ),
     admin(
         "GET",
+        "/v1/admin/orgs/{org}/network-policy",
+        "AdminService_GetOrgNetworkPolicy",
+        Read,
+    ),
+    admin(
+        "POST",
+        "/v1/admin/orgs/{org}/network-policy",
+        "AdminService_PutOrgNetworkPolicy",
+        Write,
+    ),
+    admin(
+        "GET",
         "/v1/admin/orgs/{org}/audit-log",
         "AdminService_ListAuditLog",
         Read,
+    ),
+    admin(
+        "GET",
+        "/v1/admin/orgs/{org}/ip-allowlist",
+        "AdminService_GetOrgIpAllowlist",
+        Read,
+    ),
+    admin(
+        "POST",
+        "/v1/admin/orgs/{org}/ip-allowlist",
+        "AdminService_SetOrgIpAllowlist",
+        Write,
     ),
 ];
 
@@ -733,6 +788,7 @@ mod tests {
         ("POST /v1/namespaces/docs/documents HTTP/1.1", true, false),
         ("POST /v1/namespaces/docs/search HTTP/1.1", false, true),
         ("POST /v1/namespaces/docs/msearch HTTP/1.1", false, true),
+        ("POST /v1/namespaces/docs/complete HTTP/1.1", false, true),
         ("POST /v1/namespaces/docs/read HTTP/1.1", false, true),
         ("POST /v1/namespaces/docs/exists HTTP/1.1", true, false),
         ("POST /v1/namespaces/docs/flush HTTP/1.1", true, false),
@@ -751,6 +807,7 @@ mod tests {
         ("POST /v1/namespaces/docs/schema HTTP/1.1", true, false),
         ("GET /v1/namespaces/docs/schema HTTP/1.1", false, false),
         ("POST /v1/namespaces/docs/metadata HTTP/1.1", true, false),
+        ("PATCH /v1/namespaces/docs/metadata HTTP/1.1", true, false),
         ("GET /v1/namespaces/docs/metadata HTTP/1.1", false, false),
         ("POST /v1/namespaces/docs/shards HTTP/1.1", true, false),
         ("POST /v1/namespaces/docs/branch HTTP/1.1", true, false),
@@ -853,7 +910,19 @@ mod tests {
             true,
             false,
         ),
+        (
+            "GET /v1/admin/orgs/o1/network-policy HTTP/1.1",
+            false,
+            false,
+        ),
+        (
+            "POST /v1/admin/orgs/o1/network-policy HTTP/1.1",
+            true,
+            false,
+        ),
         ("GET /v1/admin/orgs/o1/audit-log HTTP/1.1", false, false),
+        ("GET /v1/admin/orgs/o1/ip-allowlist HTTP/1.1", false, false),
+        ("POST /v1/admin/orgs/o1/ip-allowlist HTTP/1.1", true, false),
         ("GET /v1/api-keys HTTP/1.1", false, false),
         ("POST /v1/api-keys HTTP/1.1", false, false),
         ("POST /v1/api-keys/rotate HTTP/1.1", false, false),
@@ -874,6 +943,10 @@ mod tests {
             false,
             false,
         ),
+        ("PUT /v1/synonyms/dishes HTTP/1.1", true, false),
+        ("GET /v1/synonyms HTTP/1.1", false, false),
+        ("GET /v1/synonyms/dishes HTTP/1.1", false, false),
+        ("DELETE /v1/synonyms/dishes HTTP/1.1", true, false),
         ("POST /v1/admin/billing/dunning HTTP/1.1", true, false),
         (
             "POST /v1/admin/billing/catalog/reload HTTP/1.1",

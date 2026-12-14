@@ -216,6 +216,16 @@ pub(crate) fn handle_read_with_ns(
     let Some(field) = req.field.as_deref().filter(|f| !f.is_empty()) else {
         return invalid("missing `field`: the stored field to read");
     };
+    if let Some(principal) = crate::authz::current_principal() {
+        if let Some(excluded) = principal.excluded_fields.as_deref() {
+            if kosha_core::field_is_excluded(field, excluded) {
+                return api_error(
+                    ErrorCode::PermissionDenied,
+                    &format!("field '{field}' is excluded by this credential's field-level security policy"),
+                );
+            }
+        }
+    }
     let range = match (req.lines, req.page, req.bytes) {
         (None, None, None) => Range::Whole,
         (Some(lines), None, None) => Range::Lines(lines),

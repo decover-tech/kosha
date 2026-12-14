@@ -46,7 +46,7 @@ enum OpenError {
 /// A Postgres failure as a [`KoshaError`] of the right class, the
 /// control-store counterpart of the object store's `s3_error`; every
 /// conversion of a `sqlx::Error` in this crate goes through it:
-/// - transient ([`unavailable_pg_error`]: no connection, a pool timeout, too
+/// - transient ([`transient_pg_error`]: no connection, a pool timeout, too
 ///   many connections, starting up, a read-only endpoint mid-failover):
 ///   [`KoshaError::ControlPlane`], which the API answers with a retryable
 ///   503 (`details.reason: "control_store"`);
@@ -59,7 +59,7 @@ enum OpenError {
 /// others, so a Postgres outage reached clients as a 404 or a 500 and a
 /// constraint violation as a retryable 503.
 pub(crate) fn control_plane_error(e: sqlx::Error) -> KoshaError {
-    if unavailable_pg_error(&e) {
+    if transient_pg_error(&e) {
         KoshaError::ControlPlane(e.to_string())
     } else if matches!(e, sqlx::Error::RowNotFound) {
         KoshaError::NotFound(e.to_string())
@@ -115,13 +115,6 @@ pub(crate) fn writer_pool_options_with_timeouts(
         .after_connect(move |conn, _| Box::pin(init_writer_connection(conn, apply_sql.clone())))
 }
 
-/// SQLSTATEs [`retry_pg`] retries: the connection failed (`08xxx`), the
-/// server is busy or starting ([`crate::pg_pool::busy_sqlstate`]: `53xxx`,
-/// `57P03`), shutting down (`57P01`, `57P02`), read-only (`25006`), the
-/// transaction lost a race (`40001`, `40P01`), or the server hit an I/O
-/// error (`58030`). The session timeouts (`57014`, `55P03`, `25P03`) are
-/// not: retrying them multiplies latency (#920); see
-/// [`timeout_pg_sqlstate`].
 fn transient_pg_sqlstate(code: &str) -> bool {
     code.starts_with("08")
         || crate::pg_pool::busy_sqlstate(code)
@@ -131,17 +124,14 @@ fn transient_pg_sqlstate(code: &str) -> bool {
         )
 }
 
-/// A statement cancelled by `statement_timeout` (`57014`) or `lock_timeout`
-/// (`55P03`): not retried here (#920), but the identical request may
-/// succeed later, so the caller gets a retryable 503, not a 500 (#887).
-fn timeout_pg_sqlstate(code: &str) -> bool {
-    matches!(code, "57014" | "55P03")
-}
-
-/// Whether [`retry_pg`] retries the identical statement: the connection
-/// failed or could not be had (an I/O error, a pool timeout, a connection
-/// the pool or its worker dropped, a read-only endpoint) or a
-/// [`transient_pg_sqlstate`].
+/// Whether the identical statement may succeed later: the connection
+/// failed or could not be had (`08xxx`, an I/O error, a pool timeout, a
+/// connection the pool or its worker dropped, a read-only endpoint), the
+/// server is busy or starting ([`crate::pg_pool::busy_sqlstate`]:
+/// `53xxx`, `57P03`), shutting down (`57P01`, `57P02`), read-only
+/// (`25006`), the transaction lost a race (`40001`, `40P01`), or the
+/// server hit an I/O error (`58030`). A statement or lock timeout
+/// (`57014`, `55P03`) is not: retrying it multiplies the latency.
 pub(crate) fn transient_pg_error(error: &sqlx::Error) -> bool {
     match error {
         sqlx::Error::Io(_)
@@ -154,17 +144,6 @@ pub(crate) fn transient_pg_error(error: &sqlx::Error) -> bool {
             .is_some_and(|code| transient_pg_sqlstate(code.as_ref())),
         _ => false,
     }
-}
-
-/// Whether the caller may retry the identical request later (a retryable
-/// 503): [`transient_pg_error`] or a session timeout
-/// ([`timeout_pg_sqlstate`]), which is not retried in-process.
-pub(crate) fn unavailable_pg_error(error: &sqlx::Error) -> bool {
-    transient_pg_error(error)
-        || error
-            .as_database_error()
-            .and_then(|db| db.code())
-            .is_some_and(|code| timeout_pg_sqlstate(code.as_ref()))
 }
 
 async fn retry_pg<T, F: Future<Output = Result<T, sqlx::Error>>>(
@@ -210,6 +189,7 @@ fn decode_manifest(version: u64, segments_json: &str) -> Option<Manifest> {
             .map(|e| ManifestEntry {
                 segment_id: SegmentId(e.segment_id.clone()),
                 doc_count: e.doc_count,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             })
@@ -326,8 +306,21 @@ const MIGRATIONS: &[Migration] = &[
     migration!("014_ip_allowlists.sql", "migration 014 failed"),
     // Multi-pod ingest placement and lease holder addresses (sharding v2 P2-1).
     migration!("015_ingest_placement.sql", "migration 015 failed"),
-    // Tenant-scoped namespace aliases (#707); additive.
+    // Tenant-scoped namespace aliases (#707).
     migration!("016_namespace_aliases.sql", "migration 016 failed"),
+    // Tenant-scoped synonym sets (#947).
+    migration!("017_synonym_sets.sql", "migration 017 failed"),
+    // Per-organization private networking policies (#807).
+    migration!("018_org_network_policies.sql", "migration 018 failed"),
+    // Pinned query pool membership and per-replica readiness (#808).
+    migration!("019_pinned_pool.sql", "migration 019 failed"),
+    // Organization-scoped client IP allowlists (#812).
+    migration!(
+        "020_ip_allowlists_org_scope.sql",
+        "migration 020_ip_allowlists_org_scope failed"
+    ),
+    // Per-key document- and field-level security policies (#991).
+    migration!("021_api_key_dls_fls.sql", "migration 021 failed"),
 ];
 
 /// The migrator's own bookkeeping: one row per embedded migration file
@@ -1217,6 +1210,164 @@ impl ControlStore for PgStore {
             .block_on(crate::writer_lease::remove_member(&self.pg.pool, member_id))
     }
 
+    fn heartbeat_pinned_member(
+        &mut self,
+        member: &kosha_core::PinnedMember,
+        ttl: Duration,
+    ) -> Result<(), KoshaError> {
+        let ttl_secs = ttl.as_secs_f64();
+        self.pg
+            .rt
+            .block_on(
+                sqlx::query(
+                    "INSERT INTO kosha.pinned_members \
+                     (member_id, address, capacity_bytes, used_bytes, expires_at, updated_at) \
+                     VALUES ($1, $2, $3, $4, NOW() + make_interval(secs => $5), NOW()) \
+                     ON CONFLICT (member_id) DO UPDATE SET \
+                         address = EXCLUDED.address, \
+                         capacity_bytes = EXCLUDED.capacity_bytes, \
+                         used_bytes = EXCLUDED.used_bytes, \
+                         expires_at = EXCLUDED.expires_at, \
+                         updated_at = NOW()",
+                )
+                .bind(&member.member_id)
+                .bind(&member.address)
+                .bind(member.capacity_bytes.min(i64::MAX as u64) as i64)
+                .bind(member.used_bytes.min(i64::MAX as u64) as i64)
+                .bind(ttl_secs)
+                .execute(&self.pg.pool),
+            )
+            .map_err(|e| KoshaError::ControlPlane(format!("heartbeat_pinned_member: {e}")))?;
+        Ok(())
+    }
+
+    fn list_live_pinned_members(&self) -> Result<Vec<kosha_core::PinnedMember>, KoshaError> {
+        let rows: Vec<(String, String, i64, i64)> = self
+            .pg
+            .rt
+            .block_on(
+                sqlx::query_as(
+                    "SELECT member_id, address, capacity_bytes, used_bytes \
+                     FROM kosha.pinned_members \
+                     WHERE expires_at > NOW() \
+                     ORDER BY member_id ASC",
+                )
+                .fetch_all(&self.pg.pool),
+            )
+            .map_err(|e| KoshaError::ControlPlane(format!("list_live_pinned_members: {e}")))?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(member_id, address, capacity_bytes, used_bytes)| kosha_core::PinnedMember {
+                    member_id,
+                    address,
+                    capacity_bytes: capacity_bytes.max(0) as u64,
+                    used_bytes: used_bytes.max(0) as u64,
+                },
+            )
+            .collect())
+    }
+
+    fn remove_pinned_member(&mut self, member_id: &str) -> Result<(), KoshaError> {
+        self.pg
+            .rt
+            .block_on(async {
+                sqlx::query("DELETE FROM kosha.pinned_replica_state WHERE member_id = $1")
+                    .bind(member_id)
+                    .execute(&self.pg.pool)
+                    .await?;
+                sqlx::query("DELETE FROM kosha.pinned_members WHERE member_id = $1")
+                    .bind(member_id)
+                    .execute(&self.pg.pool)
+                    .await?;
+                Ok::<(), sqlx::Error>(())
+            })
+            .map_err(|e| KoshaError::ControlPlane(format!("remove_pinned_member: {e}")))?;
+        Ok(())
+    }
+
+    fn upsert_pinned_replica_state(
+        &mut self,
+        state: &kosha_core::PinnedReplicaState,
+    ) -> Result<(), KoshaError> {
+        self.pg
+            .rt
+            .block_on(
+                sqlx::query(
+                    "INSERT INTO kosha.pinned_replica_state \
+                     (namespace, member_id, ready, manifest_version, qps, updated_at) \
+                     VALUES ($1, $2, $3, $4, $5, NOW()) \
+                     ON CONFLICT (namespace, member_id) DO UPDATE SET \
+                         ready = EXCLUDED.ready, \
+                         manifest_version = EXCLUDED.manifest_version, \
+                         qps = EXCLUDED.qps, \
+                         updated_at = NOW()",
+                )
+                .bind(&state.namespace)
+                .bind(&state.member_id)
+                .bind(state.ready)
+                .bind(state.manifest_version.min(i64::MAX as u64) as i64)
+                .bind(state.qps)
+                .execute(&self.pg.pool),
+            )
+            .map_err(|e| KoshaError::ControlPlane(format!("upsert_pinned_replica_state: {e}")))?;
+        Ok(())
+    }
+
+    fn remove_pinned_replica_state(
+        &mut self,
+        namespace: &str,
+        member_id: &str,
+    ) -> Result<(), KoshaError> {
+        self.pg
+            .rt
+            .block_on(
+                sqlx::query(
+                    "DELETE FROM kosha.pinned_replica_state \
+                     WHERE namespace = $1 AND member_id = $2",
+                )
+                .bind(namespace)
+                .bind(member_id)
+                .execute(&self.pg.pool),
+            )
+            .map_err(|e| KoshaError::ControlPlane(format!("remove_pinned_replica_state: {e}")))?;
+        Ok(())
+    }
+
+    fn list_pinned_replica_states(
+        &self,
+        namespace: &str,
+    ) -> Result<Vec<kosha_core::PinnedReplicaState>, KoshaError> {
+        let rows: Vec<(String, bool, i64, f64, i64)> = self
+            .pg
+            .rt
+            .block_on(
+                sqlx::query_as(
+                    "SELECT member_id, ready, manifest_version, qps, \
+                            (EXTRACT(EPOCH FROM updated_at) * 1000)::BIGINT \
+                     FROM kosha.pinned_replica_state \
+                     WHERE namespace = $1 \
+                     ORDER BY member_id ASC",
+                )
+                .bind(namespace)
+                .fetch_all(&self.pg.pool),
+            )
+            .map_err(|e| KoshaError::ControlPlane(format!("list_pinned_replica_states: {e}")))?;
+        Ok(rows
+            .into_iter()
+            .map(|(member_id, ready, manifest_version, qps, updated_at_ms)| {
+                kosha_core::PinnedReplicaState {
+                    namespace: namespace.to_string(),
+                    member_id,
+                    ready,
+                    manifest_version: manifest_version.max(0) as u64,
+                    qps,
+                    updated_at_ms: updated_at_ms.max(0) as u64,
+                }
+            })
+            .collect())
+    }
+
     fn renew_writer_lease(
         &mut self,
         id: &NamespaceId,
@@ -1699,6 +1850,212 @@ impl ControlStore for PgStore {
             Ok(())
         })
     }
+
+    fn put_synonym_set(
+        &mut self,
+        tenant: &str,
+        name: &str,
+        rules: Vec<String>,
+    ) -> Result<kosha_core::SynonymSet, KoshaError> {
+        kosha_core::synonyms::validate_synonym_set_name(name).map_err(KoshaError::InvalidQuery)?;
+        let (normalized, rule_count) = kosha_core::synonyms::validate_and_normalize_rules(&rules)
+            .map_err(KoshaError::InvalidQuery)?;
+        let rules_json = serde_json::to_string(&normalized)
+            .map_err(|e| KoshaError::ControlPlane(format!("serialize synonym rules: {e}")))?;
+        let revision = kosha_core::synonyms::synonym_set_revision(&normalized);
+        let updated_at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+        self.pg.rt.block_on(async {
+            let mut tx = self.pg.pool.begin().await.map_err(control_plane_error)?;
+            let exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM kosha.synonym_sets WHERE tenant = $1 AND name = $2)",
+            )
+            .bind(tenant)
+            .bind(name)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(control_plane_error)?;
+            if !exists {
+                let count: i64 =
+                    sqlx::query_scalar("SELECT COUNT(*) FROM kosha.synonym_sets WHERE tenant = $1")
+                        .bind(tenant)
+                        .fetch_one(&mut *tx)
+                        .await
+                        .map_err(control_plane_error)?;
+                if count as usize >= kosha_core::MAX_SYNONYM_SETS_PER_TENANT {
+                    return Err(KoshaError::InvalidQuery(format!(
+                        "tenant has reached the maximum of {} synonym sets",
+                        kosha_core::MAX_SYNONYM_SETS_PER_TENANT
+                    )));
+                }
+            }
+            sqlx::query(
+                "INSERT INTO kosha.synonym_sets (tenant, name, rules_json, rule_count, revision, updated_at_ms) \
+                 VALUES ($1, $2, $3, $4, $5, $6) \
+                 ON CONFLICT (tenant, name) DO UPDATE SET \
+                     rules_json = EXCLUDED.rules_json, \
+                     rule_count = EXCLUDED.rule_count, \
+                     revision = EXCLUDED.revision, \
+                     updated_at_ms = EXCLUDED.updated_at_ms",
+            )
+            .bind(tenant)
+            .bind(name)
+            .bind(&rules_json)
+            .bind(rule_count as i32)
+            .bind(&revision)
+            .bind(updated_at_ms)
+            .execute(&mut *tx)
+            .await
+            .map_err(control_plane_error)?;
+            tx.commit().await.map_err(control_plane_error)?;
+            Ok(kosha_core::SynonymSet {
+                name: name.to_string(),
+                rules: normalized,
+                rule_count,
+                revision,
+                updated_at_ms,
+            })
+        })
+    }
+
+    fn get_synonym_set(
+        &self,
+        tenant: &str,
+        name: &str,
+    ) -> Result<Option<kosha_core::SynonymSet>, KoshaError> {
+        self.pg.rt.block_on(async {
+            let row: Option<(String, String, i32, String, i64)> = sqlx::query_as(
+                "SELECT name, rules_json, rule_count, revision, updated_at_ms \
+                 FROM kosha.synonym_sets WHERE tenant = $1 AND name = $2",
+            )
+            .bind(tenant)
+            .bind(name)
+            .fetch_optional(&self.pg.pool)
+            .await
+            .map_err(control_plane_error)?;
+            match row {
+                Some((name, rules_json, rule_count, revision, updated_at_ms)) => {
+                    let rules: Vec<String> = serde_json::from_str(&rules_json).map_err(|e| {
+                        KoshaError::ControlPlane(format!("corrupt synonym rules for {name:?}: {e}"))
+                    })?;
+                    Ok(Some(kosha_core::SynonymSet {
+                        name,
+                        rules,
+                        rule_count: rule_count.max(0) as usize,
+                        revision,
+                        updated_at_ms,
+                    }))
+                }
+                None => Ok(None),
+            }
+        })
+    }
+
+    fn get_synonym_sets(
+        &self,
+        tenant: &str,
+        names: &[String],
+    ) -> Result<std::collections::BTreeMap<String, kosha_core::SynonymSet>, KoshaError> {
+        if names.is_empty() {
+            return Ok(std::collections::BTreeMap::new());
+        }
+        self.pg.rt.block_on(async {
+            let rows: Vec<(String, String, i32, String, i64)> = sqlx::query_as(
+                "SELECT name, rules_json, rule_count, revision, updated_at_ms \
+                 FROM kosha.synonym_sets WHERE tenant = $1 AND name = ANY($2)",
+            )
+            .bind(tenant)
+            .bind(names)
+            .fetch_all(&self.pg.pool)
+            .await
+            .map_err(control_plane_error)?;
+            let mut out = std::collections::BTreeMap::new();
+            for (name, rules_json, rule_count, revision, updated_at_ms) in rows {
+                let rules: Vec<String> = serde_json::from_str(&rules_json).map_err(|e| {
+                    KoshaError::ControlPlane(format!("corrupt synonym rules for {name:?}: {e}"))
+                })?;
+                out.insert(
+                    name.clone(),
+                    kosha_core::SynonymSet {
+                        name,
+                        rules,
+                        rule_count: rule_count.max(0) as usize,
+                        revision,
+                        updated_at_ms,
+                    },
+                );
+            }
+            Ok(out)
+        })
+    }
+
+    fn list_synonym_sets(
+        &self,
+        tenant: &str,
+        prefix: Option<&str>,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<kosha_core::SynonymSetSummary>, bool), KoshaError> {
+        let cap = limit.clamp(1, kosha_core::MAX_SYNONYM_LIST_LIMIT);
+        let fetch_limit = (cap + 1) as i64;
+        self.pg.rt.block_on(async {
+            let rows: Vec<(String, i32, String, i64)> = sqlx::query_as(
+                "SELECT name, rule_count, revision, updated_at_ms \
+                 FROM kosha.synonym_sets \
+                 WHERE tenant = $1 \
+                   AND ($2::text IS NULL OR starts_with(name, $2)) \
+                   AND ($3::text IS NULL OR name > $3) \
+                 ORDER BY name ASC \
+                 LIMIT $4",
+            )
+            .bind(tenant)
+            .bind(prefix)
+            .bind(after)
+            .bind(fetch_limit)
+            .fetch_all(&self.pg.pool)
+            .await
+            .map_err(control_plane_error)?;
+            let has_more = rows.len() > cap;
+            let page = rows
+                .into_iter()
+                .take(cap)
+                .map(
+                    |(name, rule_count, revision, updated_at_ms)| kosha_core::SynonymSetSummary {
+                        name,
+                        rule_count: rule_count.max(0) as usize,
+                        revision,
+                        updated_at_ms,
+                    },
+                )
+                .collect();
+            Ok((page, has_more))
+        })
+    }
+
+    fn delete_synonym_set(&mut self, tenant: &str, name: &str) -> Result<bool, KoshaError> {
+        self.pg.rt.block_on(async {
+            let res = sqlx::query("DELETE FROM kosha.synonym_sets WHERE tenant = $1 AND name = $2")
+                .bind(tenant)
+                .bind(name)
+                .execute(&self.pg.pool)
+                .await
+                .map_err(control_plane_error)?;
+            Ok(res.rows_affected() > 0)
+        })
+    }
+
+    fn delete_tenant_synonym_sets(&mut self, tenant: &str) -> Result<u64, KoshaError> {
+        self.pg.rt.block_on(async {
+            let res = sqlx::query("DELETE FROM kosha.synonym_sets WHERE tenant = $1")
+                .bind(tenant)
+                .execute(&self.pg.pool)
+                .await
+                .map_err(control_plane_error)?;
+            Ok(res.rows_affected())
+        })
+    }
 }
 
 impl PgStore {
@@ -2168,8 +2525,6 @@ mod error_class_tests {
             database("57P01"),
             database("25006"),
             database("40001"),
-            database("57014"),
-            database("55P03"),
             database("58030"),
         ];
         for error in transient {

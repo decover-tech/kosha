@@ -8,6 +8,10 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+cjk = ["kosha-core/cjk", "kosha-segment/cjk"]
+
 [dependencies]
 kosha-core = { path = "../kosha-core" }
 kosha-segment = { path = "../kosha-segment" }
@@ -84,6 +88,10 @@ harness = false
 
 [[bench]]
 name = "fuzzy_expansion"
+harness = false
+
+[[bench]]
+name = "type_ahead_1m"
 harness = false
 
 [[bench]]

@@ -127,3 +127,70 @@ The backend repo's Tilt setup builds and deploys `kosha` into the local k8s
 cluster as `kosha-service` (`:8080` HTTP, `:50051` gRPC). See
 [docs/local-development.md](local-development.md) — including how the
 OpenSearch → Kosha swap will work once the read/write path lands.
+
+### Search CPU scheduling and batching
+
+`KOSHA_SEARCH_THREADS_PER_QUERY=2` (the default) uses shared two-worker search lanes.
+The total search-lane worker count is bounded by the process's available CPU
+parallelism, rather than growing with HTTP handler count. Other server pools
+(indexing, global Rayon, and I/O) are separate; this is not a process-wide CPU
+quota. `0` retains the global-pool baseline. Requests share lanes and existing
+HTTP admission limits still apply; the scheduler does not promise tenant fairness.
+Initial hydration and HTTP admission happen before entering a lane. Waiting
+requests cannot occupy scoring workers; reranking and response construction also
+run outside the lanes.
+
+`KOSHA_SEARCH_SEGMENT_BATCH_SIZE=0` (the default) adapts the task grain to
+segment count, current pool width, and active search count. Tiny namespaces
+and single-task map/scoring passes run inline. Explicit values 1–64 fix the
+grain. The global-WAND queue retains highest-bound-first ordering while
+reducing its worker count. BM25 also prepares term-invariant arithmetic once
+per list and scores single-term posting blocks in compact batches; this does
+not change scoring arithmetic or require SIMD.
+
+HTTP admission defaults to min(available CPU parallelism, 32) runnable searches.
+`KOSHA_MAX_CONCURRENT_SEARCHES` still overrides it, independently of lane width;
+I/O-heavy workloads may benefit from higher admission concurrency. To restore
+the previous scheduling policy set threads=0, batch=1, and max searches=32.
+
+See [the HTTP benchmark](../scripts/bench/query_cpu/README.md) for a reproducible
+before/after CPU/query comparison, raw measurements, and limitations.
+
+Compare `(threads, batch)` settings `(0, 1)`, `(1, 1)`, `(2, 1)`, `(2, 4)`,
+and `(4, 4)` on the same server and corpus. Restart between settings (both
+variables are read once), disable result caching, warm the working set, and
+include concurrent clients and mixed small/large namespaces. Record server
+CPU seconds divided by completed queries, throughput, p50/p99, error rates,
+and worker count. Check returned IDs and scores against the baseline.
+Do not select defaults from single-client latency alone.
+
+For a local segment-batching microbenchmark, build once:
+
+```sh
+cargo bench -p kosha-query --bench search_latency --no-run
+```
+
+Run the executable Cargo prints (replace `<bench-executable>` below):
+
+```sh
+RAYON_NUM_THREADS=2 KOSHA_SEARCH_SEGMENT_BATCH_SIZE=1 <bench-executable> --bench broad_query_multiseg --warm-up-time 1 --measurement-time 2 --save-baseline batch1
+RAYON_NUM_THREADS=2 KOSHA_SEARCH_SEGMENT_BATCH_SIZE=4 <bench-executable> --bench broad_query_multiseg --warm-up-time 1 --measurement-time 2 --baseline batch1
+```
+
+Run sequentially without concurrent builds or tests. This measures warm query
+latency, not HTTP scheduler throughput or CPU per query; the standalone query
+benchmark uses `RAYON_NUM_THREADS`, not the server's
+`KOSHA_SEARCH_THREADS_PER_QUERY` setting.
+
+Initial local check (2026-12-12, release build, two Rayon workers,
+53 segments × 1,000 documents, 30 samples, 1 s warmup / 2 s measurement):
+
+| Warm BM25 path | Batch 1 estimate | Batch 4 estimate |
+| --- | ---: | ---: |
+| Global WAND floor | 1.895 ms | 2.019 ms |
+| Per-segment WAND floor | 1.999 ms | 1.963 ms |
+
+Criterion reported a regression for the global-floor path and an improvement
+for the per-segment path. This short local comparison is mixed evidence;
+it does not establish production CPU/query or concurrent-throughput gains.
+Both production defaults remain unchanged pending those measurements.

@@ -120,7 +120,7 @@ ORACLE_KEYS = {
     "query_text", "operator", "max_results", "from", "filter", "sort",
     "search_after", "exact_total_hits", "no_cache",
 }
-ORACLE_FILTERS = {"term", "terms", "range", "bool", "match_all"}
+ORACLE_FILTERS = {"term", "terms", "range", "bool", "match_all", "geo_distance", "geo_bounding_box", "geo_polygon"}
 
 
 # ─── cases ──────────────────────────────────────────────────────────────────

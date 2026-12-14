@@ -1133,3 +1133,302 @@ mod scoped_keys {
         );
     }
 }
+
+/// #991: `KOSHA_ENV=production` refuses insecure startup configurations fail-closed
+/// before opening listeners or loading keys, and boots cleanly once satisfied.
+#[test]
+fn production_env_enforces_hardening_profile() {
+    let assert_prod_refused = |envs: &[(&str, &str)], needle: &str| {
+        let (mut cmd, _) = server(envs);
+        let out = cmd.output().expect("spawn kosha-server");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "stderr: {stderr}");
+        assert!(
+            stderr.contains(needle),
+            "expected {needle:?} in stderr: {stderr}"
+        );
+    };
+
+    assert_prod_refused(
+        &[("KOSHA_ENV", "production"), ("KOSHA_AUTH", "disabled")],
+        "KOSHA_AUTH=disabled",
+    );
+    assert_prod_refused(
+        &[("KOSHA_ENV", "production"), ("KOSHA_API_KEY", "sk-1")],
+        "KOSHA_INTERNAL_TLS=required",
+    );
+    assert_prod_refused(
+        &[
+            ("KOSHA_ENV", "production"),
+            ("KOSHA_API_KEY", "sk-1"),
+            ("KOSHA_INTERNAL_TLS", "required"),
+            ("KOSHA_LEGACY_ROUTES", "on"),
+        ],
+        "KOSHA_LEGACY_ROUTES",
+    );
+    assert_prod_refused(
+        &[
+            ("KOSHA_ENV", "production"),
+            ("KOSHA_API_KEY", "sk-1"),
+            ("KOSHA_INTERNAL_TLS", "required"),
+            ("KOSHA_ADMIN_API_KEY", "sk-admin"),
+        ],
+        "KOSHA_ADMIN_BOOTSTRAP_KEY=disabled",
+    );
+    assert_prod_refused(
+        &[
+            ("KOSHA_ENV", "production"),
+            ("KOSHA_API_KEY", "sk-1"),
+            ("KOSHA_INTERNAL_TLS", "required"),
+            ("KOSHA_DELETION_PURGE_INTERVAL_MS", "0"),
+        ],
+        "KOSHA_DELETION_PURGE_INTERVAL_MS",
+    );
+    assert_prod_refused(
+        &[
+            ("KOSHA_ENV", "production"),
+            ("KOSHA_API_KEY", "sk-1"),
+            ("KOSHA_INTERNAL_TLS", "required"),
+            ("KOSHA_S3_BUCKET", "my-bucket"),
+        ],
+        "KOSHA_S3_SSE",
+    );
+
+    // Satisfying every production hardening invariant passes the profile check
+    // and advances into internal TLS certificate validation.
+    let (mut cmd, _) = server(&[
+        ("KOSHA_ENV", "production"),
+        ("KOSHA_API_KEY", "sk-1"),
+        ("KOSHA_INTERNAL_TLS", "required"),
+    ]);
+    let out = cmd.output().expect("spawn kosha-server");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("KOSHA_ENV=production startup hardening check failed"),
+        "unexpected production hardening refusal: {stderr}"
+    );
+    assert!(
+        stderr.contains("KOSHA_INTERNAL_TLS_CA_PATH") || stderr.contains("KOSHA_TLS_CERT_PATH"),
+        "expected startup to reach internal TLS validation: {stderr}"
+    );
+}
+
+/// #991: Data-plane DLS/FLS enforcement across search, result cache, read,
+/// exists, delete, exports, replace, and HS256 JWT credentials.
+#[test]
+fn dls_fls_and_jwt_enforce_row_and_field_isolation_end_to_end() {
+    use aws_lc_rs::hmac;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+
+    let filter_b64 = URL_SAFE_NO_PAD.encode(r#"{"term":{"classification":"public"}}"#);
+    let keys_env = format!(
+        "sk-full=acme,sk-public=acme;scopes=read+write;filter_b64={filter_b64};excluded_fields=ssn+secret_notes"
+    );
+    let jwt_secret = "test-jwt-secret-key-991";
+    let (mut cmd, port) = server(&[
+        ("KOSHA_API_KEYS", &keys_env),
+        ("KOSHA_JWT_HS256_SECRET", jwt_secret),
+        ("KOSHA_JWT_ISSUER", "https://idp.example.com"),
+        ("KOSHA_JWT_AUDIENCE", "kosha-api"),
+    ]);
+    let mut child = cmd.spawn().unwrap();
+    wait_healthy(&mut child, port);
+
+    let req = |token: &str, line: &str, body: &str| -> (u16, serde_json::Value) {
+        let resp = http(
+            port,
+            &format!(
+                "{line} HTTP/1.1\r\nauthorization: Bearer {token}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .unwrap();
+        let status: u16 = resp
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let json_body = resp.split_once("\r\n\r\n").unwrap().1;
+        let val = serde_json::from_str(json_body).unwrap_or(serde_json::Value::Null);
+        (status, val)
+    };
+
+    // Index one public and one privileged doc with full key and flush.
+    let docs = serde_json::json!({
+        "documents": [
+            {
+                "id": "doc-pub",
+                "fields": [
+                    {"name": "classification", "field_type": "Keyword", "value": "public"},
+                    {"name": "title", "field_type": "Text", "value": "contract review summary"},
+                    {"name": "ssn", "field_type": "Keyword", "value": "111-11-1111"},
+                    {"name": "secret_notes", "field_type": "Text", "value": "public-note"}
+                ]
+            },
+            {
+                "id": "doc-priv",
+                "fields": [
+                    {"name": "classification", "field_type": "Keyword", "value": "privileged"},
+                    {"name": "title", "field_type": "Text", "value": "contract review summary"},
+                    {"name": "ssn", "field_type": "Keyword", "value": "999-99-9999"},
+                    {"name": "secret_notes", "field_type": "Text", "value": "attorney-work-product"}
+                ]
+            }
+        ]
+    });
+    let (code, body) = req(
+        "sk-full",
+        "POST /v1/namespaces/cases/documents",
+        &docs.to_string(),
+    );
+    assert_eq!(code, 200, "{body}");
+    let (code, _) = req("sk-full", "POST /v1/namespaces/cases/flush", "{}");
+    assert_eq!(code, 200);
+
+    // Warm the result cache with the unrestricted key first.
+    let search_body = r#"{"query_text":"contract","max_results":10}"#;
+    let (code, full_res) = req("sk-full", "POST /v1/namespaces/cases/search", search_body);
+    assert_eq!(code, 200, "{full_res}");
+    assert_eq!(full_res["results"].as_array().unwrap().len(), 2);
+
+    // Same query with DLS/FLS key must NOT hit unrestricted cache, hides doc-priv, strips ssn & secret_notes.
+    let (code, pub_res) = req("sk-public", "POST /v1/namespaces/cases/search", search_body);
+    assert_eq!(code, 200, "{pub_res}");
+    let pub_hits = pub_res["results"].as_array().unwrap();
+    assert_eq!(pub_hits.len(), 1, "{pub_res}");
+    assert_eq!(pub_hits[0]["doc_id"], "doc-pub");
+    let field_names: Vec<&str> = pub_hits[0]["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["name"].as_str())
+        .collect();
+    assert!(field_names.contains(&"title"), "{field_names:?}");
+    assert!(!field_names.contains(&"ssn"), "{field_names:?}");
+    assert!(!field_names.contains(&"secret_notes"), "{field_names:?}");
+
+    // Explicitly requesting an excluded field in source_includes still strips it.
+    let (code, inc_res) = req(
+        "sk-public",
+        "POST /v1/namespaces/cases/search",
+        r#"{"query_text":"contract","max_results":10,"source_includes":["title","ssn"]}"#,
+    );
+    assert_eq!(code, 200, "{inc_res}");
+    assert!(!inc_res.to_string().contains("111-11-1111"), "{inc_res}");
+
+    // Aggregations and filters on excluded fields return 403.
+    let (code, agg_res) = req(
+        "sk-public",
+        "POST /v1/namespaces/cases/search",
+        r#"{"query_text":"","max_results":0,"aggs":{"s":{"terms":{"field":"ssn"}}}}"#,
+    );
+    assert_eq!(code, 403, "{agg_res}");
+    let (code, filt_res) = req(
+        "sk-public",
+        "POST /v1/namespaces/cases/search",
+        r#"{"query_text":"","max_results":10,"filter":{"term":{"ssn":"111-11-1111"}}}"#,
+    );
+    assert_eq!(code, 403, "{filt_res}");
+
+    // /read blocks excluded fields (403) and hidden docs (404).
+    let (code, _) = req(
+        "sk-public",
+        "POST /v1/namespaces/cases/read",
+        r#"{"id":"doc-pub","field":"ssn"}"#,
+    );
+    assert_eq!(code, 403);
+    let (code, _) = req(
+        "sk-public",
+        "POST /v1/namespaces/cases/read",
+        r#"{"id":"doc-priv","field":"title"}"#,
+    );
+    assert_eq!(code, 404);
+    let (code, read_ok) = req(
+        "sk-public",
+        "POST /v1/namespaces/cases/read",
+        r#"{"id":"doc-pub","field":"title"}"#,
+    );
+    assert_eq!(code, 200, "{read_ok}");
+
+    // /exists never leaks existence of hidden docs.
+    let (code, exists_res) = req(
+        "sk-public",
+        "POST /v1/namespaces/cases/exists",
+        r#"{"ids":["doc-pub","doc-priv"]}"#,
+    );
+    assert_eq!(code, 200, "{exists_res}");
+    assert_eq!(exists_res["existing"], serde_json::json!(["doc-pub"]));
+    assert_eq!(exists_res["missing"], serde_json::json!(["doc-priv"]));
+
+    // Raw exports and replace are denied for DLS/FLS keys (403).
+    let (code, _) = req("sk-public", "POST /v1/namespaces/cases/exports", "{}");
+    assert_eq!(code, 403);
+    let (code, _) = req(
+        "sk-public",
+        "POST /v1/namespaces/cases/replace",
+        r#"{"documents":[{"id":"doc-priv","fields":[{"name":"title","field_type":"Text","value":"tampered"}]}]}"#,
+    );
+    assert_eq!(code, 403);
+
+    // Delete by id is scoped by mandatory_filter: cannot delete doc-priv.
+    let (code, del_res) = req(
+        "sk-public",
+        "POST /v1/namespaces/cases/delete",
+        r#"{"ids":["doc-priv"]}"#,
+    );
+    assert_eq!(code, 200, "{del_res}");
+    assert_eq!(del_res["deleted"], 0, "{del_res}");
+    let (code, still_there) = req(
+        "sk-full",
+        "POST /v1/namespaces/cases/exists",
+        r#"{"ids":["doc-priv"]}"#,
+    );
+    assert_eq!(code, 200);
+    assert_eq!(still_there["existing"], serde_json::json!(["doc-priv"]));
+
+    // HS256 JWT carrying DLS/FLS claims works end-to-end; alg=none is 401.
+    let sign_hs256 = |header: &str, payload: &str| -> String {
+        let h = URL_SAFE_NO_PAD.encode(header);
+        let p = URL_SAFE_NO_PAD.encode(payload);
+        let input = format!("{h}.{p}");
+        let key = hmac::Key::new(hmac::HMAC_SHA256, jwt_secret.as_bytes());
+        let sig = hmac::sign(&key, input.as_bytes());
+        format!("{input}.{}", URL_SAFE_NO_PAD.encode(sig.as_ref()))
+    };
+    let future_exp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600;
+    let claims = serde_json::json!({
+        "tenant": "acme",
+        "scopes": ["read"],
+        "iss": "https://idp.example.com",
+        "aud": "kosha-api",
+        "exp": future_exp,
+        "mandatory_filter": {"term": {"classification": "public"}},
+        "excluded_fields": ["ssn"]
+    });
+    let jwt = sign_hs256(r#"{"alg":"HS256","typ":"JWT"}"#, &claims.to_string());
+    let (code, jwt_res) = req(&jwt, "POST /v1/namespaces/cases/search", search_body);
+    assert_eq!(code, 200, "{jwt_res}");
+    assert_eq!(jwt_res["results"].as_array().unwrap().len(), 1);
+    assert_eq!(jwt_res["results"][0]["doc_id"], "doc-pub");
+    assert!(!jwt_res.to_string().contains("111-11-1111"));
+
+    let alg_none = format!(
+        "{}.{}.",
+        URL_SAFE_NO_PAD.encode(r#"{"alg":"none"}"#),
+        URL_SAFE_NO_PAD.encode(claims.to_string())
+    );
+    let (code, _) = req(&alg_none, "POST /v1/namespaces/cases/search", search_body);
+    assert_eq!(code, 401);
+
+    child.kill().ok();
+    child.wait().ok();
+}

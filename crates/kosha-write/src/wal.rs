@@ -90,6 +90,12 @@ pub trait WalStore: Send + Sync + std::fmt::Debug {
     /// Delete files fully covered by published checkpoints. Missing files
     /// are not an error.
     fn delete(&self, first_lsns: &[u64]) -> Result<(), KoshaError>;
+    /// Whether [`Self::delete`] of a key removes that key's records. False
+    /// when keys share a physical file (append-only local files): the
+    /// records stay until every key of the file is deleted.
+    fn delete_removes_records(&self) -> bool {
+        true
+    }
     /// Keep only the first `complete_len` bytes (whole frames) of a final
     /// file that ends in a torn frame, preserving the original bytes out of
     /// the replay set, so later appends cannot turn the torn frame into a
@@ -103,18 +109,79 @@ pub trait WalStore: Send + Sync + std::fmt::Debug {
     fn delete_meta(&self, _names: &[String]) -> Result<(), KoshaError> {
         Ok(())
     }
+    /// Whether this store writes directly to `dir` on local disk (so
+    /// `Indexer::with_wal_stores` does not attempt to migrate `dir` into itself).
+    fn is_local_dir(&self, _dir: &Path) -> bool {
+        false
+    }
 }
 
-/// WAL files in one local directory: `wal-{first_lsn:020x}.wal`, written
-/// to a temporary file, fsynced, renamed, and the directory fsynced.
+/// Default roll size (64 MiB) for append-only [`LocalWalStore`] files
+/// (`KOSHA_LOCAL_WAL_ROLL_BYTES`). Setting `0` reverts to one file per group
+/// commit (`durable_write` with temp + rename + dir fsync).
+pub const DEFAULT_LOCAL_WAL_ROLL_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Parse `KOSHA_LOCAL_WAL_ROLL_BYTES` (default 64 MiB; `0` disables append-only
+/// coalescing and writes one file per group commit).
+pub fn local_wal_roll_bytes_from_env() -> u64 {
+    parse_local_wal_roll_bytes(std::env::var("KOSHA_LOCAL_WAL_ROLL_BYTES").ok().as_deref())
+}
+
+fn parse_local_wal_roll_bytes(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_LOCAL_WAL_ROLL_BYTES)
+}
+
+#[derive(Debug)]
+struct ActiveWalFile {
+    file_lsn: u64,
+    last_key: u64,
+    bytes_written: u64,
+    file: std::fs::File,
+}
+
+#[derive(Debug, Default)]
+struct AppendState {
+    active: Option<ActiveWalFile>,
+    /// Logical batch key (`first_lsn`) -> physical file key (`file_lsn`).
+    key_to_file: HashMap<u64, u64>,
+    /// Physical file key -> logical batch keys still live (not yet deleted).
+    live_keys: HashMap<u64, std::collections::HashSet<u64>>,
+}
+
+/// WAL files in one local directory: `wal-{first_lsn:020x}.wal`.
+///
+/// With `roll_bytes == 0` ([`Self::new`]), every group commit writes a
+/// separate file via [`durable_write`] (temp + fsync + rename + dir fsync).
+/// With `roll_bytes > 0` ([`Self::append_only`]), consecutive group commits
+/// append CRC32C-checked v3/v4 frames to one open `.wal` file with a single
+/// `sync_data()` per commit, rolling (with one dir fsync) every `roll_bytes`.
 #[derive(Debug, Clone)]
 pub struct LocalWalStore {
     dir: PathBuf,
+    roll_bytes: u64,
+    append: Arc<Mutex<AppendState>>,
 }
 
 impl LocalWalStore {
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir }
+        Self {
+            dir,
+            roll_bytes: 0,
+            append: Arc::new(Mutex::new(AppendState::default())),
+        }
+    }
+
+    /// Append-only local WAL store: coalesces consecutive group commits into an
+    /// open `wal-{file_lsn:020x}.wal` file using `sync_data()`, rolling to a
+    /// new file once `bytes_written >= roll_bytes` (or falling back to
+    /// [`durable_write`] when `roll_bytes == 0`).
+    pub fn append_only(dir: PathBuf, roll_bytes: u64) -> Self {
+        Self {
+            dir,
+            roll_bytes,
+            append: Arc::new(Mutex::new(AppendState::default())),
+        }
     }
 
     fn path(&self, first_lsn: u64) -> PathBuf {
@@ -123,9 +190,74 @@ impl LocalWalStore {
 }
 
 impl WalStore for LocalWalStore {
+    fn delete_removes_records(&self) -> bool {
+        self.roll_bytes == 0
+    }
+
+    fn is_local_dir(&self, dir: &Path) -> bool {
+        self.dir == dir
+    }
+
     fn append_batch(&self, first_lsn: u64, bytes: &[u8]) -> Result<(), KoshaError> {
+        if self.roll_bytes == 0 {
+            kosha_core::create_dir_named(&self.dir)?;
+            return durable_write(&self.path(first_lsn), bytes);
+        }
+        use std::io::Write;
+        let mut st = self.append.lock().unwrap();
+        // Sentinel keys (e.g. GATE_KEY / seal markers) always get their own file.
+        if first_lsn >= u64::MAX - 1024 {
+            st.active = None;
+            kosha_core::create_dir_named(&self.dir)?;
+            return durable_write(&self.path(first_lsn), bytes);
+        }
+        let can_append = st.active.as_ref().is_some_and(|act| {
+            first_lsn > act.last_key
+                && act.bytes_written.saturating_add(bytes.len() as u64) <= self.roll_bytes
+        });
+        if can_append {
+            let file_lsn = {
+                let act = st.active.as_mut().expect("checked above");
+                if let Err(err) = act
+                    .file
+                    .write_all(bytes)
+                    .and_then(|()| act.file.sync_data())
+                {
+                    // Drop the active handle so the next attempt rolls a clean file
+                    // instead of appending past a partial write.
+                    st.active = None;
+                    return Err(err.into());
+                }
+                act.last_key = first_lsn;
+                act.bytes_written = act.bytes_written.saturating_add(bytes.len() as u64);
+                act.file_lsn
+            };
+            st.key_to_file.insert(first_lsn, file_lsn);
+            st.live_keys.entry(file_lsn).or_default().insert(first_lsn);
+            return Ok(());
+        }
+
+        // Roll to a fresh file (one create + dir fsync per `roll_bytes`).
+        st.active = None;
         kosha_core::create_dir_named(&self.dir)?;
-        durable_write(&self.path(first_lsn), bytes)
+        let path = self.path(first_lsn);
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        std::fs::File::open(&self.dir)?.sync_all()?;
+        st.active = Some(ActiveWalFile {
+            file_lsn: first_lsn,
+            last_key: first_lsn,
+            bytes_written: bytes.len() as u64,
+            file,
+        });
+        st.key_to_file.insert(first_lsn, first_lsn);
+        st.live_keys.entry(first_lsn).or_default().insert(first_lsn);
+        Ok(())
     }
 
     fn list(&self) -> Result<Vec<u64>, KoshaError> {
@@ -152,12 +284,59 @@ impl WalStore for LocalWalStore {
     }
 
     fn read(&self, first_lsn: u64) -> Result<Vec<u8>, KoshaError> {
-        Ok(std::fs::read(self.path(first_lsn))?)
+        let file_lsn = if self.roll_bytes > 0 {
+            self.append
+                .lock()
+                .unwrap()
+                .key_to_file
+                .get(&first_lsn)
+                .copied()
+                .unwrap_or(first_lsn)
+        } else {
+            first_lsn
+        };
+        Ok(std::fs::read(self.path(file_lsn))?)
     }
 
     fn delete(&self, first_lsns: &[u64]) -> Result<(), KoshaError> {
+        if self.roll_bytes == 0 {
+            for lsn in first_lsns {
+                match std::fs::remove_file(self.path(*lsn)) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            return Ok(());
+        }
+        let mut st = self.append.lock().unwrap();
+        let mut to_remove = Vec::new();
         for lsn in first_lsns {
-            match std::fs::remove_file(self.path(*lsn)) {
+            if let Some(file_lsn) = st.key_to_file.remove(lsn) {
+                let empty = if let Some(keys) = st.live_keys.get_mut(&file_lsn) {
+                    keys.remove(lsn);
+                    keys.is_empty()
+                } else {
+                    true
+                };
+                if empty {
+                    st.live_keys.remove(&file_lsn);
+                    if st.active.as_ref().is_some_and(|a| a.file_lsn == file_lsn) {
+                        st.active = None;
+                    }
+                    to_remove.push(file_lsn);
+                }
+            } else {
+                // Recovered file from before this process started.
+                if st.active.as_ref().is_some_and(|a| a.file_lsn == *lsn) {
+                    st.active = None;
+                }
+                to_remove.push(*lsn);
+            }
+        }
+        drop(st);
+        for file_lsn in to_remove {
+            match std::fs::remove_file(self.path(file_lsn)) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
@@ -167,6 +346,12 @@ impl WalStore for LocalWalStore {
     }
 
     fn truncate_torn_tail(&self, first_lsn: u64, complete_len: usize) -> Result<(), KoshaError> {
+        if self.roll_bytes > 0 {
+            let mut st = self.append.lock().unwrap();
+            if st.active.as_ref().is_some_and(|a| a.file_lsn == first_lsn) {
+                st.active = None;
+            }
+        }
         let path = self.path(first_lsn);
         let torn = path.with_extension("torn");
         if complete_len == 0 {
@@ -189,6 +374,7 @@ impl WalStore for LocalWalStore {
     }
 
     fn write_meta(&self, name: &str, bytes: &[u8]) -> Result<(), KoshaError> {
+        kosha_core::create_dir_named(&self.dir)?;
         durable_write(&self.dir.join(name), bytes)
     }
 }
@@ -1759,12 +1945,22 @@ impl WalWriter {
     /// Drop `discarded` entries no remaining file can match. Callers hold
     /// `reclaim`.
     fn prune_discarded(&self) -> Result<(), KoshaError> {
+        if self.state.lock().unwrap().discarded.is_empty() {
+            return Ok(());
+        }
+        // A deleted key's records can outlive it in a shared physical file:
+        // match against the files still on the store.
+        let physical = if self.store.delete_removes_records() {
+            None
+        } else {
+            Some(self.store.list()?)
+        };
         let pruned = {
             let state = self.state.lock().unwrap();
-            if state.discarded.is_empty() {
-                return Ok(());
-            }
-            let pruned = live_discards(&state.discarded, state.files.keys().copied());
+            let pruned = match &physical {
+                Some(files) => live_discards(&state.discarded, files.iter().copied()),
+                None => live_discards(&state.discarded, state.files.keys().copied()),
+            };
             if pruned == state.discarded {
                 return Ok(());
             }
@@ -1818,7 +2014,7 @@ impl WalWriter {
                 // `clear_through`); its records are then skipped like
                 // those of a shared file.
                 let anchored = state.anchor_key == Some(*file) && !state.window.is_empty();
-                if namespaces.len() == 1 && !anchored {
+                if namespaces.len() == 1 && !anchored && self.store.delete_removes_records() {
                     eligible.push(*file);
                 } else {
                     shared += 1;
@@ -1829,10 +2025,16 @@ impl WalWriter {
                 let known = state.checkpoints.entry(namespace.clone()).or_insert(0);
                 *known = (*known).max(through);
             }
+            if !self.store.delete_removes_records() {
+                // Keys already reclaimed may still have records in a file
+                // another namespace keeps: skip everything checkpointed.
+                let checkpointed = state.checkpoints.get(namespace).copied().unwrap_or(0);
+                shared_through = shared_through.max(checkpointed);
+            }
             forget_anchor_in(&mut state, &eligible);
             (eligible, shared, state.next_lsn - 1, shared_through)
         };
-        if shared > 0 {
+        if shared_through > 0 {
             // Durable before the delete is acknowledged: a restart must not
             // replay this namespace's records from the shared files.
             let mut discarded = self.state.lock().unwrap().discarded.clone();
@@ -1878,6 +2080,18 @@ impl WalWriter {
     ) -> Result<u64, KoshaError> {
         let mut record = WalRecord::new(namespace.clone(), Vec::new());
         record.deleted_ids = ids;
+        self.append_record(&record)
+    }
+
+    pub fn append_versioned_delete(
+        &self,
+        namespace: &NamespaceId,
+        ids: Vec<DocumentId>,
+        versioned_deletes: Vec<(DocumentId, kosha_core::VersionedTombstone)>,
+    ) -> Result<u64, KoshaError> {
+        let mut record = WalRecord::new(namespace.clone(), Vec::new());
+        record.deleted_ids = ids;
+        record.versioned_deletes = versioned_deletes;
         self.append_record(&record)
     }
 
@@ -2594,6 +2808,16 @@ impl StripedWalWriter {
         self.stripe_for(namespace).append_delete(namespace, ids)
     }
 
+    pub fn append_versioned_delete(
+        &self,
+        namespace: &NamespaceId,
+        ids: Vec<DocumentId>,
+        versioned_deletes: Vec<(DocumentId, kosha_core::VersionedTombstone)>,
+    ) -> Result<u64, KoshaError> {
+        self.stripe_for(namespace)
+            .append_versioned_delete(namespace, ids, versioned_deletes)
+    }
+
     pub fn clear_through(
         &self,
         namespace: &NamespaceId,
@@ -2971,19 +3195,25 @@ fn encode_record_with_compression(
 
 const VALUE_STRING: u8 = 0;
 const VALUE_F32: u8 = 1;
+/// Optional trailer tag appended after `deleted_ids` in v3 WAL records when
+/// `WalRecord::versioned_deletes` is non-empty (#948). Records without
+/// versioned tombstones emit the exact pre-#948 byte representation.
+const WAL_EXT_VERSIONED_DELETES: u8 = 1;
 
 fn field_type_code(field_type: FieldType) -> u8 {
     match field_type {
         FieldType::Text => 0,
         // Normalized to `Keyword` at ingest; recorded as one regardless.
         FieldType::Keyword | FieldType::Uuid => 1,
-        FieldType::Integer => 2,
+        // Likewise normalized to `Integer` (#825).
+        FieldType::Integer | FieldType::Uint => 2,
         FieldType::Float => 3,
         FieldType::Date => 4,
         FieldType::Boolean => 5,
         FieldType::Vector => 6,
         FieldType::GeoPoint => 7,
         FieldType::SparseVector => 8,
+        FieldType::Bytes => 9,
     }
 }
 
@@ -2998,6 +3228,7 @@ fn field_type_from_code(code: u8) -> Result<FieldType, KoshaError> {
         6 => FieldType::Vector,
         7 => FieldType::GeoPoint,
         8 => FieldType::SparseVector,
+        9 => FieldType::Bytes,
         _ => return Err(invalid("unknown WAL field type")),
     })
 }
@@ -3052,6 +3283,16 @@ pub(crate) fn encode_record(record: &WalRecord) -> Vec<u8> {
     for id in &record.deleted_ids {
         put_str(&mut out, &id.0);
     }
+    if !record.versioned_deletes.is_empty() {
+        out.push(WAL_EXT_VERSIONED_DELETES);
+        out.extend_from_slice(&(record.versioned_deletes.len() as u32).to_le_bytes());
+        for (id, tombstone) in &record.versioned_deletes {
+            put_str(&mut out, &id.0);
+            put_str(&mut out, &tombstone.field);
+            put_str(&mut out, &tombstone.version);
+            out.extend_from_slice(&tombstone.deleted_at_ms.to_le_bytes());
+        }
+    }
     out
 }
 
@@ -3105,6 +3346,35 @@ fn decode_record(payload: &[u8]) -> Result<WalRecord, KoshaError> {
         let len = u32_value(input)? as usize;
         deleted_ids.push(DocumentId(string(input, len)?));
     }
+    let mut versioned_deletes = Vec::new();
+    if !input.is_empty() {
+        match take(input, 1)?[0] {
+            WAL_EXT_VERSIONED_DELETES => {
+                let count = u32_value(input)?;
+                if count == 0 {
+                    return Err(invalid("empty WAL versioned_deletes extension"));
+                }
+                for _ in 0..count {
+                    let len = u32_value(input)? as usize;
+                    let id = DocumentId(string(input, len)?);
+                    let len = u32_value(input)? as usize;
+                    let field = string(input, len)?;
+                    let len = u32_value(input)? as usize;
+                    let version = string(input, len)?;
+                    let deleted_at_ms = u64_value(input)?;
+                    versioned_deletes.push((
+                        id,
+                        kosha_core::VersionedTombstone {
+                            field,
+                            version,
+                            deleted_at_ms,
+                        },
+                    ));
+                }
+            }
+            _ => return Err(invalid("trailing WAL record bytes")),
+        }
+    }
     if !input.is_empty() {
         return Err(invalid("trailing WAL record bytes"));
     }
@@ -3112,6 +3382,7 @@ fn decode_record(payload: &[u8]) -> Result<WalRecord, KoshaError> {
         namespace,
         documents,
         deleted_ids,
+        versioned_deletes,
         timestamp,
     })
 }
@@ -3474,6 +3745,7 @@ fn decode_file(data: &[u8]) -> Result<Vec<WalRecord>, KoshaError> {
                     timestamp,
                     documents,
                     deleted_ids: Vec::new(),
+                    versioned_deletes: Vec::new(),
                 });
             }
             if !input.is_empty() {
@@ -3729,6 +4001,22 @@ mod tests {
     }
 
     #[test]
+    fn bytes_replay_with_their_type() {
+        // #825: a stored-only `Bytes` field keeps its type through the WAL,
+        // so a replayed document is still not indexed.
+        let mut record = record("ns", "b");
+        record.documents[0].fields = vec![Field {
+            name: "blob".into(),
+            field_type: FieldType::Bytes,
+            value: "AAEC/w==".into(),
+        }];
+        let decoded = decode_record(&encode_record(&record)).unwrap();
+        let field = &decoded.documents[0].fields[0];
+        assert_eq!(field.field_type, FieldType::Bytes);
+        assert_eq!(field.value, "AAEC/w==");
+    }
+
+    #[test]
     fn concurrent_appends_share_files_and_recover_in_order() {
         const THREADS: usize = 16;
         const PER_THREAD: usize = 25;
@@ -3936,6 +4224,34 @@ mod tests {
         assert!(WalWriter::new(dir.clone())
             .discarded_namespaces()
             .is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rediscarded_namespace_in_a_shared_append_file_is_not_replayed() {
+        let dir = temp_dir("discard-append-shared");
+        let store = Arc::new(LocalWalStore::append_only(dir.clone(), 1 << 20));
+        let (wal, _) = WalWriter::open(store, GroupCommitConfig::default()).unwrap();
+        let (a, b) = (NamespaceId("a".into()), NamespaceId("b".into()));
+        wal.append(&a, &[doc("a1")]).unwrap();
+        wal.append(&b, &[doc("b1")]).unwrap();
+        assert_eq!(wal_files(&dir).len(), 1, "one shared append file");
+        wal.discard_namespace(&a).unwrap();
+        // A re-created A flushes: its keys are reclaimed, but B still pins
+        // the file holding a1.
+        let a2 = wal.append(&a, &[doc("a2")]).unwrap();
+        wal.clear_through(&a, a2).unwrap();
+        assert_eq!(wal_files(&dir).len(), 1, "B still needs the file");
+        wal.discard_namespace(&a).unwrap();
+        drop(wal);
+
+        let (_reopened, recovered) = WalWriter::open(
+            Arc::new(LocalWalStore::append_only(dir.clone(), 1 << 20)),
+            GroupCommitConfig::default(),
+        )
+        .unwrap();
+        let recovered: Vec<WalRecord> = recovered.into_iter().map(|(_, r)| r).collect();
+        assert_eq!(ids(&recovered), vec!["b1"]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -4942,5 +5258,82 @@ mod tests {
         assert_eq!(window(64, 1024 * mib, 16 * mib), 64);
         assert_eq!(window(4, 1, 16 * mib), 1);
         assert_eq!(window(1, 64 * mib, 1), 1);
+    }
+
+    #[test]
+    fn append_only_local_wal_coalesces_rolls_recovers_and_gcs() {
+        let dir = temp_dir("append-only");
+        let store = Arc::new(LocalWalStore::append_only(dir.clone(), 4096));
+        let (wal, recovered) =
+            WalWriter::open(store.clone(), GroupCommitConfig::default()).unwrap();
+        assert!(recovered.is_empty());
+
+        let ns_a = NamespaceId("t/a".into());
+        let ns_b = NamespaceId("t/b".into());
+        let lsn1 = wal.append(&ns_a, &[doc("a1")]).unwrap();
+        let lsn2 = wal.append(&ns_b, &[doc("b1")]).unwrap();
+        let lsn3 = wal.append(&ns_a, &[doc("a2")]).unwrap();
+
+        // All three sequential commits coalesced into ONE physical file.
+        assert_eq!(wal_files(&dir).len(), 1, "expected 1 coalesced WAL file");
+
+        // Fresh recovery replays every coalesced record in order.
+        let replayed = WalWriter::recover(&dir).unwrap();
+        assert_eq!(ids(&replayed), vec!["a1", "b1", "a2"]);
+
+        // Clearing only ns_a keeps the coalesced file alive because ns_b still needs it.
+        wal.clear_through(&ns_a, lsn3).unwrap();
+        assert_eq!(
+            wal_files(&dir).len(),
+            1,
+            "ns_b still live in coalesced file"
+        );
+
+        // Clearing ns_b deletes the now-empty coalesced file.
+        wal.clear_through(&ns_b, lsn2).unwrap();
+        assert!(
+            wal_files(&dir).is_empty(),
+            "fully checkpointed file deleted"
+        );
+
+        // Rolling past roll_bytes creates multiple physical files and recovers all records.
+        // Use incompressible text so zstd-compressed WAL frames exceed the 4 KiB roll size.
+        let mut x: u64 = 0x9e3779b97f4a7c15;
+        let payload: String = (0..6000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (b'a' + (x % 26) as u8) as char
+            })
+            .collect();
+        let big = Document {
+            id: DocumentId("big".into()),
+            fields: vec![Field::text("body", payload)],
+        };
+        let lsn4 = wal.append(&ns_a, std::slice::from_ref(&big)).unwrap();
+        let lsn5 = wal.append(&ns_a, &[big]).unwrap();
+        assert!(lsn5 > lsn4 && lsn4 > lsn1);
+        assert_eq!(wal_files(&dir).len(), 2, "roll_bytes triggered second file");
+
+        // Corrupt the tail of the second file with torn bytes and verify crash recovery.
+        let files = wal_files(&dir);
+        let tail = file_path(&dir, *files.last().unwrap());
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&tail)
+                .unwrap();
+            f.write_all(&[0xDE, 0xAD, 0xBE, 0xEF, 0x01]).unwrap();
+        }
+        let (_reopened, replayed2) = WalWriter::open(
+            Arc::new(LocalWalStore::append_only(dir.clone(), 4096)),
+            GroupCommitConfig::default(),
+        )
+        .unwrap();
+        let recs: Vec<WalRecord> = replayed2.into_iter().map(|(_, r)| r).collect();
+        assert_eq!(ids(&recs), vec!["big", "big"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

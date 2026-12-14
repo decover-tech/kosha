@@ -1063,7 +1063,11 @@ mod tests {
                     .unwrap()
                     .to_string_lossy()
                     .into_owned();
-                if rel.starts_with("_wal") || rel.contains("/_wal") {
+                if rel.starts_with("_wal")
+                    || rel.contains("/_wal")
+                    || rel.starts_with("_control")
+                    || rel.contains("/_control")
+                {
                     continue;
                 }
                 if path.is_dir() {
@@ -1399,6 +1403,7 @@ mod tests {
             manifest.segments.push(kosha_core::ManifestEntry {
                 segment_id: kosha_core::SegmentId(format!("acme_big-{i:06}")),
                 doc_count: 25_000,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             });

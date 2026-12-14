@@ -106,6 +106,7 @@ fn build_corpus(
         entries.push(ManifestEntry {
             segment_id: seg_id,
             doc_count: docs as u32,
+            size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
         });
@@ -142,6 +143,7 @@ fn mk_query(text: &str, topk: usize) -> SearchQuery {
         aggs: std::collections::HashMap::new(),
         wildcard: None,
         fuzzy: None,
+        match_bool_prefix: None,
         match_phrase: None,
         knn: None,
         exact_total_hits: None,

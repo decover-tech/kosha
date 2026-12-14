@@ -7,7 +7,7 @@
 //! posting size of 64), so a linear scan + partial sort is cheap and simpler
 //! to reason about. See README.md.
 
-use crate::point::cosine_distance;
+use crate::point::{l2_squared, metric_distance, DistanceMetric};
 use crate::posting::{Posting, PostingId};
 
 /// Shared ranking core for both `probe` (internal, over live postings) and
@@ -15,11 +15,12 @@ use crate::posting::{Posting, PostingId};
 /// iterator so neither caller needs to allocate an intermediate copy of the
 /// centroids just to share this logic.
 fn rank_by_distance<'a>(
+    metric: DistanceMetric,
     candidates: impl Iterator<Item = (usize, &'a [f32])>,
     query: &[f32],
     limit: usize,
 ) -> Vec<usize> {
-    rank_by(candidates, limit, |c| cosine_distance(query, c))
+    rank_by(candidates, limit, |c| metric_distance(metric, query, c))
 }
 
 /// Ranking core parameterized on the distance function (ascending — smaller
@@ -44,9 +45,15 @@ fn rank_by<'a>(
 }
 
 /// Returns up to `nprobe` active postings nearest to `query`, ascending by
-/// distance.
-pub(crate) fn probe(postings: &[Option<Posting>], query: &[f32], nprobe: usize) -> Vec<PostingId> {
+/// distance under `metric`.
+pub(crate) fn probe(
+    postings: &[Option<Posting>],
+    query: &[f32],
+    nprobe: usize,
+    metric: DistanceMetric,
+) -> Vec<PostingId> {
     rank_by_distance(
+        metric,
         postings
             .iter()
             .enumerate()
@@ -66,9 +73,19 @@ pub(crate) fn probe(postings: &[Option<Posting>], query: &[f32], nprobe: usize) 
 /// rather than duplicating it.
 pub fn nearest_centroids(centroids: &[Vec<f32>], query: &[f32], nprobe: usize) -> Vec<usize> {
     rank_by_distance(
+        DistanceMetric::Cosine,
         centroids.iter().enumerate().map(|(i, c)| (i, c.as_slice())),
         query,
         nprobe,
+    )
+}
+
+/// [`nearest_centroids`] ranking by squared Euclidean distance `‖q - c‖²`.
+pub fn nearest_centroids_l2(centroids: &[Vec<f32>], query: &[f32], nprobe: usize) -> Vec<usize> {
+    rank_by(
+        centroids.iter().enumerate().map(|(i, c)| (i, c.as_slice())),
+        nprobe,
+        |c| l2_squared(query, c),
     )
 }
 
@@ -107,7 +124,12 @@ pub fn nearest_centroids_rows(
     query: &[f32],
     nprobe: usize,
 ) -> Vec<usize> {
-    rank_by_distance(matrix_rows(rows, dim), query, nprobe)
+    rank_by_distance(
+        DistanceMetric::Cosine,
+        matrix_rows(rows, dim),
+        query,
+        nprobe,
+    )
 }
 
 /// [`nearest_centroids_dot`] over one flat row-major matrix; see
@@ -123,20 +145,32 @@ pub fn nearest_centroids_dot_rows(
     })
 }
 
+/// [`nearest_centroids_l2`] over one flat row-major matrix; see
+/// [`nearest_centroids_rows`].
+pub fn nearest_centroids_l2_rows(
+    rows: &[f32],
+    dim: usize,
+    query: &[f32],
+    nprobe: usize,
+) -> Vec<usize> {
+    rank_by(matrix_rows(rows, dim), nprobe, |c| l2_squared(query, c))
+}
+
 /// The single nearest active posting to `centroid`, or `None` if there are
 /// no active postings. Used by `ops::merge` to pick a merge target.
 pub(crate) fn nearest_active_posting(
     postings: &[Option<Posting>],
     centroid: &[f32],
+    metric: DistanceMetric,
 ) -> Option<PostingId> {
     postings
         .iter()
         .enumerate()
         .filter_map(|(id, p)| {
             p.as_ref()
-                .map(|p| (id, cosine_distance(centroid, &p.centroid)))
+                .map(|p| (id, metric_distance(metric, centroid, &p.centroid)))
         })
-        .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
+        .min_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(id, _)| id)
 }
 
@@ -149,6 +183,7 @@ pub(crate) fn nearest_active_postings(
     reference_centroids: &[Vec<f32>],
     exclude: &[PostingId],
     limit: usize,
+    metric: DistanceMetric,
 ) -> Vec<PostingId> {
     if limit == 0 {
         return Vec::new();
@@ -161,7 +196,7 @@ pub(crate) fn nearest_active_postings(
             let p = p.as_ref().unwrap();
             let d = reference_centroids
                 .iter()
-                .map(|c| cosine_distance(c, &p.centroid))
+                .map(|c| metric_distance(metric, c, &p.centroid))
                 .fold(f32::INFINITY, f32::min);
             (id, d)
         })
@@ -170,7 +205,7 @@ pub(crate) fn nearest_active_postings(
     if n == 0 {
         return Vec::new();
     }
-    scored.select_nth_unstable_by(n - 1, |a, b| a.1.partial_cmp(&b.1).unwrap());
+    scored.select_nth_unstable_by(n - 1, |a, b| a.1.total_cmp(&b.1));
     scored.truncate(n);
     scored.into_iter().map(|(id, _)| id).collect()
 }

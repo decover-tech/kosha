@@ -22,21 +22,31 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use instant_distance::{Builder, HnswMap, Point, Search};
 use kosha_core::{
     build_filter_blooms, build_term_bloom, AggBucket, AggBucketResult, AggMetricResult,
-    AggregationResults, Bm25Params, DocRecord, DocSet, DocumentId, Field, FieldType, FilterClause,
-    FilterStore, Footer, KoshaError, LocalStorage, Posting, SegmentId, StorageBackend,
-    VectorFieldMeta, VectorQuantization, VectorRadiusReference, VectorStore,
+    AggregationResults, Bm25Params, DistanceMetric, DocRecord, DocSet, DocumentId, Field,
+    FieldType, FilterClause, FilterStore, Footer, KoshaError, LocalStorage, Posting, SegmentId,
+    StorageBackend, VectorFieldMeta, VectorQuantization, VectorRadiusReference, VectorStore,
 };
 use kosha_core::{AnalysisConfig, AnalyzerSpec, SegmentAnalysis};
 
-pub use analysis::Analyzer;
+fn spfresh_metric(metric: DistanceMetric) -> kosha_vector_spfresh::DistanceMetric {
+    match metric {
+        DistanceMetric::Cosine => kosha_vector_spfresh::DistanceMetric::Cosine,
+        DistanceMetric::EuclideanSquared => kosha_vector_spfresh::DistanceMetric::EuclideanSquared,
+        DistanceMetric::DotProduct => kosha_vector_spfresh::DistanceMetric::DotProduct,
+    }
+}
+
+pub use analysis::{AnalyzedToken, Analyzer};
 use doc_store_zstd::{compress_doc_store, parse_dict_trailer, rebuild_offsets, DocStoreDecoder};
 pub use doc_store_zstd::{DocStoreCompressionMode, DocStoreZstdConfig, DOC_STORE_DICT_MAGIC};
-pub use kosha_vector_spfresh::namespace_centroids;
+pub use kosha_vector_spfresh::{
+    dot as vector_dot, l2_squared as vector_l2_squared, namespace_centroids,
+};
 pub use multivec::{LateInteractionHits, LateInteractionParams};
 pub use reorder::{BpConfig, DocReorder};
 
@@ -161,6 +171,8 @@ pub struct SegmentWriter {
     /// How each vector column's posting entries are stored (#210). See
     /// [`VectorQuantizationConfig`].
     vector_quantization: VectorQuantizationConfig,
+    /// Optional override for SPFresh LIRE `reassign_radius` (#459, #986).
+    vector_reassign_radius: Option<usize>,
     /// `(doc_seq, field_idx, where the vector is buffered)` for each vector
     /// moved to the sidecar, in doc_seq then field order.
     doc_vector_entries: Vec<(u32, u32, VectorRef)>,
@@ -200,6 +212,10 @@ pub struct SegmentWriter {
     /// Vector fields the namespace schema embeds server-side, with their
     /// model id (#209), recorded in the columns' footer entries.
     embedding_models: BTreeMap<String, String>,
+    /// Namespace-wide default vector distance metric (#815).
+    default_distance_metric: DistanceMetric,
+    /// Per-field vector distance metric overrides (#815).
+    distance_metrics: BTreeMap<String, DistanceMetric>,
     /// Per-record zstd for `doc_store.bin` (research #388); `None` writes
     /// the raw layout. See [`DocStoreCompressionMode`].
     doc_store_zstd: Option<DocStoreZstdConfig>,
@@ -271,6 +287,10 @@ impl SegmentWriter {
     }
 
     /// Create a writer with a custom storage backend (e.g., S3 via kosha-client).
+    /// The large files (`doc_store.bin`, posting blobs, `doc_vectors.bin`,
+    /// vector and late-interaction indexes) are streamed straight to
+    /// `output_dir`, not through `backend`: `backend` must store under
+    /// `output_dir` (as `LocalStorage` does).
     pub fn new_with_backend(
         segment_id: SegmentId,
         output_dir: PathBuf,
@@ -317,6 +337,7 @@ impl SegmentWriter {
             vector_store_mode: VectorStoreMode::from_env(),
             doc_vector_fields: Vec::new(),
             vector_quantization: VectorQuantizationConfig::from_env().clone(),
+            vector_reassign_radius: vector_reassign_radius(),
             doc_vector_entries: Vec::new(),
             vector_seeds: HashMap::new(),
             vector_rebuild_trigger: VectorRebuildTrigger::from_env(),
@@ -332,6 +353,8 @@ impl SegmentWriter {
             field_stats: BTreeMap::new(),
             multi_vectors: multivec::MultiVectorBuilder::default(),
             embedding_models: BTreeMap::new(),
+            default_distance_metric: DistanceMetric::Cosine,
+            distance_metrics: BTreeMap::new(),
             doc_store_zstd: match DocStoreCompressionMode::from_env() {
                 DocStoreCompressionMode::Zstd => Some(DocStoreZstdConfig::from_env()),
                 DocStoreCompressionMode::Auto | DocStoreCompressionMode::Off => None,
@@ -357,6 +380,14 @@ impl SegmentWriter {
     /// Write a coarse kNN centroid for each indexed vector column (#380).
     pub fn with_knn_segment_summaries(mut self, enabled: bool) -> Self {
         self.knn_segment_summaries = enabled;
+        self
+    }
+
+    /// Override SPFresh LIRE `reassign_radius` for vector builds in this
+    /// writer (#986). Production writers fall back to
+    /// `KOSHA_VECTOR_REASSIGN_RADIUS` (or `ClusterIndexConfig`'s default).
+    pub fn with_vector_reassign_radius(mut self, radius: usize) -> Self {
+        self.vector_reassign_radius = Some(radius.clamp(1, 1024));
         self
     }
 
@@ -444,8 +475,34 @@ impl SegmentWriter {
             .map(|(name, spec)| (name.clone(), Analyzer::new(spec)))
             .collect();
         self.embedding_models = config.embedding_models.clone();
+        self.default_distance_metric = config.default_distance_metric;
+        self.distance_metrics = config.distance_metrics.clone();
         self.unindexed_fields = config.unindexed.clone();
         self
+    }
+
+    /// Set the default vector distance metric for columns without a per-field
+    /// override (#815).
+    pub fn with_default_distance_metric(mut self, metric: DistanceMetric) -> Self {
+        self.default_distance_metric = metric;
+        self
+    }
+
+    /// Set the vector distance metric for `field` (#815).
+    pub fn with_distance_metric(
+        mut self,
+        field: impl Into<String>,
+        metric: DistanceMetric,
+    ) -> Self {
+        self.distance_metrics.insert(field.into(), metric);
+        self
+    }
+
+    fn distance_metric_for(&self, field: &str) -> DistanceMetric {
+        self.distance_metrics
+            .get(field)
+            .copied()
+            .unwrap_or(self.default_distance_metric)
     }
 
     /// Whether `name` is a store-only field (#727), directly or as the
@@ -726,12 +783,16 @@ impl SegmentWriter {
         if vectors.is_empty() {
             return None;
         }
-        let index =
-            kosha_vector_spfresh::ClusterIndex::build(&vectors, vector_cluster_config(dim)).ok()?;
+        let len = vectors.len();
+        let index = kosha_vector_spfresh::ClusterIndex::build_owned(
+            vectors,
+            vector_cluster_config_with(dim, self.vector_reassign_radius),
+        )
+        .ok()?;
         let base = self.field_lengths.len() as u32;
-        let mut order = Vec::with_capacity(vectors.len() + rest.len());
+        let mut order = Vec::with_capacity(len + rest.len());
         let mut seeds = Vec::new();
-        for posting in index.snapshot() {
+        for posting in index.into_snapshot() {
             let mut members: Vec<u32> = posting.entries.iter().map(|(id, _)| *id).collect();
             members.sort_unstable();
             let first = base + order.len() as u32;
@@ -806,7 +867,24 @@ impl SegmentWriter {
                     }
                 };
                 let tokens = analyzer.analyze_with_positions(&field.value);
-                field_length += tokens.len() as u32;
+                // Expanding filters (such as `edge_ngram`, #945) emit multiple
+                // terms at the same position for one input word. Count unique
+                // positions so BM25 length normalization reflects real words
+                // instead of inflating `dl` / `avgdl` by the gram count.
+                let token_count = if analyzer.has_expanding_filters() {
+                    let mut count = 0u32;
+                    let mut prev_pos: Option<u32> = None;
+                    for &(_, pos) in &tokens {
+                        if prev_pos != Some(pos) {
+                            count += 1;
+                            prev_pos = Some(pos);
+                        }
+                    }
+                    count
+                } else {
+                    tokens.len() as u32
+                };
+                field_length += token_count;
                 let per_field = self.field_index
                     && !tokens.is_empty()
                     && kosha_core::fields::is_indexable_field_name(&field.name);
@@ -821,7 +899,7 @@ impl SegmentWriter {
                             doc_field_lengths.len() - 1
                         }
                     };
-                    doc_field_lengths[slot].1 += tokens.len() as u32;
+                    doc_field_lengths[slot].1 += token_count;
                     kosha_core::fields::field_term_key(&field.name, "")
                 } else {
                     String::new()
@@ -913,7 +991,9 @@ impl SegmentWriter {
                         }
                     }
                 }
-                FieldType::Integer => {
+                // A `Uint` is an `Integer` by the time it is written (#825);
+                // one handed over directly is indexed as the same column.
+                FieldType::Integer | FieldType::Uint => {
                     if let Ok(v) = field.value.parse::<i64>() {
                         self.filter_integer
                             .entry(field.name.clone())
@@ -921,6 +1001,8 @@ impl SegmentWriter {
                             .push((doc_seq, v));
                     }
                 }
+                // Stored only (#825): no filter column, nothing to tokenize.
+                FieldType::Bytes => {}
                 FieldType::Float => {
                     if let Ok(v) = field.value.parse::<f64>() {
                         self.filter_float
@@ -1156,6 +1238,36 @@ impl SegmentWriter {
         self.output_dir.join(BUILD_DIR)
     }
 
+    /// Writes the segment file `name` under `output_dir` by streaming
+    /// `fill` into a temp file renamed into place (`atomic_write_with`, what
+    /// `LocalStorage::write` does with a whole buffer): the bytes are the
+    /// same, but the file is never held in memory whole.
+    fn write_streamed<T>(
+        &self,
+        name: &str,
+        fill: impl FnOnce(&mut std::io::BufWriter<fs::File>) -> Result<T, KoshaError>,
+    ) -> Result<T, KoshaError> {
+        let (mut value, mut failed) = (None, None);
+        let written = kosha_core::atomic_write_with(&self.output_dir.join(name), |tmp| {
+            let mut out = std::io::BufWriter::new(fs::File::create(tmp)?);
+            match fill(&mut out) {
+                Ok(v) => value = Some(v),
+                Err(e) => {
+                    failed = Some(e);
+                    return Err(std::io::Error::other("streamed write failed"));
+                }
+            }
+            out.into_inner().map_err(|e| e.into_error())?;
+            Ok(())
+        });
+        // `fill`'s own error, not the placeholder it was carried out by.
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        written?;
+        Ok(value.expect("fill succeeded"))
+    }
+
     fn doc_store_sink(&mut self) -> Result<&mut DocStoreSink, KoshaError> {
         if self.doc_store.is_none() {
             let dir = self.build_dir();
@@ -1206,7 +1318,7 @@ impl SegmentWriter {
             1 => self.write_vectors()?,
             _ => self.write_vectors_v2()?,
         };
-        let multi_vectors = self.multi_vectors.write(&*self.backend)?;
+        let multi_vectors = self.multi_vectors.write(&self.output_dir)?;
         let footer = self.write_footer(bm25_params, vector_fields, multi_vectors)?;
         let _ = fs::remove_dir_all(self.build_dir());
         self.finalized = true;
@@ -1254,30 +1366,27 @@ impl SegmentWriter {
         if self.doc_vector_entries.is_empty() {
             return Ok(());
         }
-        let data_len: usize = self
-            .doc_vector_entries
-            .iter()
-            .map(|&(_, _, v)| self.buffered_vector(v).len() * 4)
-            .sum();
-        let mut buf = Vec::with_capacity(16 + self.doc_vector_entries.len() * 12 + data_len);
-        buf.extend_from_slice(&DOC_VECTORS_MAGIC.to_le_bytes());
-        buf.extend_from_slice(&(self.doc_vector_fields.len() as u32).to_le_bytes());
-        for name in &self.doc_vector_fields {
-            buf.extend_from_slice(&(name.len() as u32).to_le_bytes());
-            buf.extend_from_slice(name.as_bytes());
-        }
-        buf.extend_from_slice(&(self.doc_vector_entries.len() as u32).to_le_bytes());
-        for &(doc_seq, field_idx, v) in &self.doc_vector_entries {
-            buf.extend_from_slice(&doc_seq.to_le_bytes());
-            buf.extend_from_slice(&field_idx.to_le_bytes());
-            buf.extend_from_slice(&(self.buffered_vector(v).len() as u32).to_le_bytes());
-        }
-        for &(_, _, v) in &self.doc_vector_entries {
-            for x in self.buffered_vector(v) {
-                buf.extend_from_slice(&x.to_le_bytes());
+        // Streamed: the file is one more copy of every buffered vector.
+        self.write_streamed(DOC_VECTORS_FILE, |out| {
+            out.write_all(&DOC_VECTORS_MAGIC.to_le_bytes())?;
+            out.write_all(&(self.doc_vector_fields.len() as u32).to_le_bytes())?;
+            for name in &self.doc_vector_fields {
+                out.write_all(&(name.len() as u32).to_le_bytes())?;
+                out.write_all(name.as_bytes())?;
             }
-        }
-        self.backend.write(DOC_VECTORS_FILE, &buf)
+            out.write_all(&(self.doc_vector_entries.len() as u32).to_le_bytes())?;
+            for &(doc_seq, field_idx, v) in &self.doc_vector_entries {
+                out.write_all(&doc_seq.to_le_bytes())?;
+                out.write_all(&field_idx.to_le_bytes())?;
+                out.write_all(&(self.buffered_vector(v).len() as u32).to_le_bytes())?;
+            }
+            for &(_, _, v) in &self.doc_vector_entries {
+                for x in self.buffered_vector(v) {
+                    out.write_all(&x.to_le_bytes())?;
+                }
+            }
+            Ok(())
+        })
     }
 
     /// Write `inverted.idx` in the v3 table-of-contents layout (see
@@ -1717,18 +1826,10 @@ impl SegmentWriter {
             if column.vectors.is_empty() {
                 continue;
             }
-            let mut buf = Vec::new();
             let dim = column.dim as u32;
-            buf.extend_from_slice(&dim.to_le_bytes());
-            buf.extend_from_slice(&(column.vectors.len() as u32).to_le_bytes());
-            for &(doc_seq, ref v) in &column.vectors {
-                buf.extend_from_slice(&doc_seq.to_le_bytes());
-                for &val in v {
-                    buf.extend_from_slice(&val.to_le_bytes());
-                }
-            }
             // The flat format has no version field to tag quantization
             // with: it is always f32 (see `write_vectors_v2`).
+            let metric = self.distance_metric_for(&column.name);
             let meta = VectorFieldMeta {
                 name: column.name.clone(),
                 dim,
@@ -1739,8 +1840,19 @@ impl SegmentWriter {
                 embedding_model: self.embedding_models.get(&column.name).cloned(),
                 knn_segment_centroid: None,
                 radius_reference: None,
+                distance_metric: metric,
             };
-            self.backend.write(&meta.idx_file(), &buf)?;
+            self.write_streamed(&meta.idx_file(), |out| {
+                out.write_all(&dim.to_le_bytes())?;
+                out.write_all(&(column.vectors.len() as u32).to_le_bytes())?;
+                for &(doc_seq, ref v) in &column.vectors {
+                    out.write_all(&doc_seq.to_le_bytes())?;
+                    for &val in v {
+                        out.write_all(&val.to_le_bytes())?;
+                    }
+                }
+                Ok(())
+            })?;
             metas.push(meta);
         }
         Ok(metas)
@@ -1757,10 +1869,15 @@ impl SegmentWriter {
     /// single-column segment gets exactly the `vector.idx` +
     /// `vector.offsets` it always did, and further columns get
     /// `vector.<slot>.idx` + `vector.<slot>.offsets`.
-    fn write_vectors_v2(&self) -> Result<Vec<VectorFieldMeta>, KoshaError> {
+    ///
+    /// Takes the buffered columns: each is normalized and moved into its
+    /// index rather than copied, so a column is held once (`finalize` has
+    /// already written `doc_vectors.bin`, the only other reader).
+    fn write_vectors_v2(&mut self) -> Result<Vec<VectorFieldMeta>, KoshaError> {
         let write_version = vector_write_version();
-        let mut metas = Vec::with_capacity(self.vector_columns.len());
-        for (slot, column) in self.vector_columns.iter().enumerate() {
+        let columns = std::mem::take(&mut self.vector_columns);
+        let mut metas = Vec::with_capacity(columns.len());
+        for (slot, column) in columns.into_iter().enumerate() {
             if column.vectors.is_empty() {
                 continue;
             }
@@ -1786,16 +1903,9 @@ impl SegmentWriter {
             } else {
                 requested
             };
+            let metric = self.distance_metric_for(&column.name);
             let seeds = self.vector_seeds.get(&column.name);
-            let (idx_bytes, offsets_bytes, build) = Self::encode_vector_column(
-                &column.vectors,
-                seeds,
-                quantization,
-                write_version,
-                self.vector_rebuild_trigger,
-                self.profile_vector_compaction,
-            )?;
-            let meta = VectorFieldMeta {
+            let mut meta = VectorFieldMeta {
                 name: column.name.clone(),
                 dim: column.dim as u32,
                 count: column.vectors.len() as u32,
@@ -1803,92 +1913,110 @@ impl SegmentWriter {
                 offsets: true,
                 quantization,
                 embedding_model: self.embedding_models.get(&column.name).cloned(),
-                knn_segment_centroid: self
-                    .knn_segment_summaries
-                    .then(|| coarse_vector_centroid(column))
+                // From the raw vectors, before they are normalized below.
+                knn_segment_centroid: (self.knn_segment_summaries
+                    && metric == DistanceMetric::Cosine)
+                    .then(|| coarse_vector_centroid(&column))
                     .flatten(),
-                // Compaction outputs only: a flush segment's footer stays
-                // as it was before #464.
-                radius_reference: (self.record_radius_reference || seeds.is_some())
-                    .then_some(build.radius_reference)
-                    .flatten(),
+                radius_reference: None,
+                distance_metric: metric,
             };
+            let (offsets_bytes, build) = self.write_streamed(&meta.idx_file(), |out| {
+                Self::encode_vector_column(
+                    column.vectors,
+                    seeds,
+                    quantization,
+                    write_version,
+                    metric,
+                    self.vector_rebuild_trigger,
+                    self.vector_reassign_radius,
+                    self.profile_vector_compaction,
+                    out,
+                )
+            })?;
+            // Compaction outputs only: a flush segment's footer stays as it
+            // was before #464.
+            meta.radius_reference = (self.record_radius_reference || seeds.is_some())
+                .then_some(build.radius_reference)
+                .flatten();
             self.vector_index_builds
                 .lock()
                 .unwrap()
                 .push(VectorIndexBuild {
-                    field: column.name.clone(),
+                    field: column.name,
                     ..build
                 });
-            self.backend.write(&meta.idx_file(), &idx_bytes)?;
             self.backend.write(&meta.offsets_file(), &offsets_bytes)?;
             metas.push(meta);
         }
         Ok(metas)
     }
 
-    /// Cluster one column's vectors and encode `(vector.idx bytes,
-    /// vector.offsets bytes)` for it. Every vector must share one
+    /// Cluster one column's vectors, write its `vector.idx` to `idx_out`
+    /// and return its `vector.offsets` bytes. Every vector must share one
     /// dimension (`buffer_vector` guarantees it). With `seeds`, the index
     /// is seeded from them and repaired by LIRE when they cover enough of
     /// the column (see [`Self::seed_vector_postings`]); otherwise it is
     /// clustered from scratch. A seeded column whose staleness signals
     /// cross `trigger` is clustered from scratch after all (#464).
+    ///
+    /// The column is taken by value and its vectors are moved, never
+    /// copied: normalized in place, into the index, and out into the
+    /// postings that are encoded, so one copy of the column is resident.
+    #[allow(clippy::too_many_arguments)]
     fn encode_vector_column(
-        column: &[(u32, Vec<f32>)],
+        mut column: Vec<(u32, Vec<f32>)>,
         seeds: Option<&Vec<SeedGroup>>,
         quantization: VectorQuantization,
         write_version: u32,
+        metric: DistanceMetric,
         trigger: VectorRebuildTrigger,
+        reassign_radius: Option<usize>,
         profile_compaction: bool,
-    ) -> Result<(Vec<u8>, Vec<u8>, VectorIndexBuild), KoshaError> {
+        idx_out: &mut impl Write,
+    ) -> Result<(Vec<u8>, VectorIndexBuild), KoshaError> {
         let dim = column[0].1.len();
-        // Unit-norm (write version 3, on-disk header version 2): normalize
-        // once here so the read path can score with a bare dot product.
-        // Clustering runs on the normalized copies too (spherical k-means —
-        // the geometry cosine actually ranks by), and snapshot centroids are
-        // re-normalized afterwards because a mean of unit vectors is not
-        // itself unit-length.
-        let unit_norm = write_version >= 3;
-        let normalized: Vec<(u32, Vec<f32>)>;
-        let vectors: &[(u32, Vec<f32>)] = if unit_norm {
-            normalized = column
-                .iter()
-                .map(|(id, v)| {
-                    let mut v = v.clone();
-                    kosha_vector_spfresh::normalize_in_place(&mut v);
-                    (*id, v)
-                })
-                .collect();
-            &normalized
-        } else {
-            column
-        };
-        let config = vector_cluster_config(dim);
+        let len = column.len();
+        // Unit-norm (cosine write version >= 3): normalize once here so the
+        // read path can score with a bare dot product. Clustering runs on the
+        // normalized vectors too (spherical k-means — the geometry cosine
+        // actually ranks by), and snapshot centroids are re-normalized
+        // afterwards because a mean of unit vectors is not itself unit-length.
+        // Non-cosine metrics (`euclidean_squared`, `dot_product`, #815) MUST
+        // keep raw vectors and raw centroids with no unit normalization.
+        let unit_norm = metric == DistanceMetric::Cosine && write_version >= 3;
+        if unit_norm {
+            for (_, v) in &mut column {
+                kosha_vector_spfresh::normalize_in_place(v);
+            }
+        }
+        let mut config = vector_cluster_config_with(dim, reassign_radius);
+        config.metric = spfresh_metric(metric);
         let seeded = match seeds {
-            Some(seeds) if !seeds.is_empty() => seed_cluster_index(vectors, seeds, config.clone()),
+            Some(seeds) if !seeds.is_empty() => {
+                seed_cluster_index(&mut column, seeds, config.clone())?
+            }
             _ => None,
         };
-        let build_from_scratch = |config| {
-            kosha_vector_spfresh::ClusterIndex::build(vectors, config).map_err(|e| {
-                // A real ClusterIndex::build failure here (practically
-                // always DimensionMismatch — inconsistent vector
-                // dimensionality across documents in the same
-                // segment) means the legacy writer above would have
-                // silently written ragged, unparseable bytes instead.
-                // Fail loud rather than emit a corrupt vector.idx.
-                KoshaError::CorruptSegment(format!("failed to build vector index: {e}"))
-            })
+        let build_from_scratch = |vectors, config| {
+            kosha_vector_spfresh::ClusterIndex::build_owned(vectors, config)
+                .map_err(vector_index_build_error)
         };
         let (mut postings, mut build) = match seeded {
             Some((index, mut build)) => {
-                let postings = index.snapshot();
-                build.measure_staleness(&postings, vectors.len());
+                let postings = index.into_snapshot();
+                build.measure_staleness(&postings, len);
                 match trigger.evaluate(&build) {
                     None => (postings, build),
                     Some(reason) => {
-                        let postings = build_from_scratch(config)?.snapshot();
-                        let fresh = radius_profile(&postings, vectors.len());
+                        // The seeded index held every vector of the column
+                        // (`column` is empty now): take them back, in the
+                        // column's doc_seq order.
+                        let mut vectors = Vec::with_capacity(len);
+                        vectors.extend(postings.into_iter().flat_map(|p| p.entries));
+                        vectors.sort_unstable_by_key(|&(doc_seq, _)| doc_seq);
+                        let postings = build_from_scratch(vectors, config)?.into_snapshot();
+                        let fresh = radius_profile(&postings, len);
                         build.lire = false;
                         build.rebuild = Some(reason);
                         build.radius_p50 = fresh.p50;
@@ -1899,8 +2027,8 @@ impl SegmentWriter {
                 }
             }
             None => {
-                let postings = build_from_scratch(config)?.snapshot();
-                let fresh = radius_profile(&postings, vectors.len());
+                let postings = build_from_scratch(column, config)?.into_snapshot();
+                let fresh = radius_profile(&postings, len);
                 let build = VectorIndexBuild {
                     radius_p50: fresh.p50,
                     radius_p90: fresh.p90,
@@ -1934,28 +2062,38 @@ impl SegmentWriter {
                 }
             }
         }
-        let format_version = match (write_version, quantization) {
-            (5, VectorQuantization::F32) => QUANTILE_VECTOR_INDEX_VERSION,
-            (5, VectorQuantization::I8) => I8_QUANTILE_VECTOR_INDEX_VERSION,
-            (5, VectorQuantization::RaBitQ) => RABITQ_QUANTILE_VECTOR_INDEX_VERSION,
-            (5, VectorQuantization::F16) => F16_QUANTILE_VECTOR_INDEX_VERSION,
-            (4, VectorQuantization::F32) => RADIUS_AWARE_VECTOR_INDEX_VERSION,
-            (4, VectorQuantization::I8) => I8_VECTOR_INDEX_VERSION,
-            (4, VectorQuantization::RaBitQ) => RABITQ_VECTOR_INDEX_VERSION,
-            (4, VectorQuantization::F16) => F16_VECTOR_INDEX_VERSION,
-            (3, _) => UNIT_NORM_VECTOR_INDEX_VERSION,
-            _ => VECTOR_INDEX_VERSION,
+        let format_version = if metric != DistanceMetric::Cosine {
+            match quantization {
+                VectorQuantization::F32 => RAW_F32_QUANTILE_VECTOR_INDEX_VERSION,
+                VectorQuantization::I8 => RAW_I8_QUANTILE_VECTOR_INDEX_VERSION,
+                VectorQuantization::RaBitQ => RAW_RABITQ_QUANTILE_VECTOR_INDEX_VERSION,
+                VectorQuantization::F16 => RAW_F16_QUANTILE_VECTOR_INDEX_VERSION,
+            }
+        } else {
+            match (write_version, quantization) {
+                (5, VectorQuantization::F32) => QUANTILE_VECTOR_INDEX_VERSION,
+                (5, VectorQuantization::I8) => I8_QUANTILE_VECTOR_INDEX_VERSION,
+                (5, VectorQuantization::RaBitQ) => RABITQ_QUANTILE_VECTOR_INDEX_VERSION,
+                (5, VectorQuantization::F16) => F16_QUANTILE_VECTOR_INDEX_VERSION,
+                (4, VectorQuantization::F32) => RADIUS_AWARE_VECTOR_INDEX_VERSION,
+                (4, VectorQuantization::I8) => I8_VECTOR_INDEX_VERSION,
+                (4, VectorQuantization::RaBitQ) => RABITQ_VECTOR_INDEX_VERSION,
+                (4, VectorQuantization::F16) => F16_VECTOR_INDEX_VERSION,
+                (3, _) => UNIT_NORM_VECTOR_INDEX_VERSION,
+                _ => VECTOR_INDEX_VERSION,
+            }
         };
-        let (idx, offsets) = encode_vector_index_v2(dim as u32, &postings, format_version);
+        let (idx_len, offsets) =
+            write_vector_index_v2(dim as u32, &postings, format_version, metric, idx_out)?;
         if profile_compaction {
             build.rewrite_profile = Some(VectorPostingRewriteProfile::measure(
                 seeds.map_or(&[], Vec::as_slice),
                 &postings,
                 vector_entry_size(dim as u32, format_version),
-                idx.len() + offsets.len(),
+                idx_len + offsets.len(),
             ));
         }
-        Ok((idx, offsets, build))
+        Ok((offsets, build))
     }
 
     fn write_footer(
@@ -2506,17 +2644,23 @@ const LIRE_ABSORB_CANDIDATES: usize = 8;
 /// the column's vectors covered (absorbing the rest one by one would then
 /// cost about as much as clustering, for worse postings) — and the caller
 /// clusters from scratch.
+///
+/// `column` is left as it was when this returns `Ok(None)`. Otherwise its
+/// vectors have been moved into the index and it is left empty: an error
+/// after that point (an id twice in the column, which a from-scratch build
+/// rejects too) is returned rather than falling back.
 fn seed_cluster_index(
-    vectors: &[(u32, Vec<f32>)],
+    column: &mut Vec<(u32, Vec<f32>)>,
     groups: &[SeedGroup],
     config: kosha_vector_spfresh::ClusterIndexConfig,
-) -> Option<(kosha_vector_spfresh::ClusterIndex, VectorIndexBuild)> {
+) -> Result<Option<(kosha_vector_spfresh::ClusterIndex, VectorIndexBuild)>, KoshaError> {
     use kosha_vector_spfresh::PostingSnapshot;
     let dim = config.dim;
     let seeds = || groups.iter().flat_map(|g| &g.postings);
     if seeds().any(|s| s.centroid.len() != dim) {
-        return None;
+        return Ok(None);
     }
+    let vectors: &[(u32, Vec<f32>)] = column;
     let dropped: usize = seeds().map(|s| s.dropped).sum();
     let seeded_members: usize = seeds().map(|s| s.doc_seqs.len()).sum::<usize>() + dropped;
     let position = |doc_seq: u32| vectors.binary_search_by_key(&doc_seq, |(id, _)| *id).ok();
@@ -2524,50 +2668,71 @@ fn seed_cluster_index(
     let mut recentred = vec![0usize; groups.len()];
     // Per input: members in postings kept exactly as they were.
     let mut intact = vec![0usize; groups.len()];
-    // Per input: its non-empty postings, members resolved to vectors.
-    let mut snapshots: Vec<Vec<PostingSnapshot>> = Vec::with_capacity(groups.len());
+    // Per input: its non-empty postings as (centroid, member positions in
+    // the column). Vectors are only read here; they move once the seeds
+    // are known to be usable.
+    let mut planned: Vec<Vec<(Vec<f32>, Vec<usize>)>> = Vec::with_capacity(groups.len());
     for (g, seeds) in groups.iter().enumerate() {
         let seeds = &seeds.postings;
         let mut group = Vec::with_capacity(seeds.len());
         for seed in seeds {
-            let mut entries = Vec::with_capacity(seed.doc_seqs.len());
+            let mut members = Vec::with_capacity(seed.doc_seqs.len());
             for &doc_seq in &seed.doc_seqs {
                 // A doc_seq the column does not hold (its vector was not
                 // indexed) or one an earlier seed already claimed is
                 // dropped.
                 if let Some(i) = position(doc_seq) {
                     if !std::mem::replace(&mut covered[i], true) {
-                        entries.push((doc_seq, vectors[i].1.clone()));
+                        members.push(i);
                     }
                 }
             }
-            if entries.is_empty() {
+            if members.is_empty() {
                 continue;
             }
-            let centroid = if seed.dropped > 0 || entries.len() != seed.doc_seqs.len() {
+            let centroid = if seed.dropped > 0 || members.len() != seed.doc_seqs.len() {
                 recentred[g] += 1;
-                kosha_vector_spfresh::mean_vector(entries.iter().map(|(_, v)| v.as_slice()), dim)
+                kosha_vector_spfresh::mean_vector(
+                    members.iter().map(|&i| vectors[i].1.as_slice()),
+                    dim,
+                )
             } else {
-                intact[g] += entries.len();
+                intact[g] += members.len();
                 seed.centroid.clone()
             };
-            group.push(PostingSnapshot {
-                centroid,
-                entries,
-                radius: 0.0,
-            });
+            group.push((centroid, members));
         }
-        snapshots.push(group);
+        planned.push(group);
     }
-    let uncovered: Vec<usize> = (0..vectors.len()).filter(|&i| !covered[i]).collect();
-    if uncovered.len() * 2 > vectors.len() {
-        return None;
+    let len = vectors.len();
+    let uncovered: Vec<usize> = (0..len).filter(|&i| !covered[i]).collect();
+    if uncovered.len() * 2 > len {
+        return Ok(None);
     }
     // The largest input's postings are adopted as they are; the others'
     // overlap them (each input partitioned the same space on its own), so
     // they are absorbed rather than kept side by side.
+    let members = |g: &Vec<(Vec<f32>, Vec<usize>)>| g.iter().map(|p| p.1.len()).sum::<usize>();
+    let Some(base) = (0..planned.len()).max_by_key(|&g| members(&planned[g])) else {
+        return Ok(None);
+    };
+    // From here on the vectors move out of the column into the index.
+    let mut vectors = std::mem::take(column);
+    let mut take = |i: usize| (vectors[i].0, std::mem::take(&mut vectors[i].1));
+    let mut snapshots: Vec<Vec<PostingSnapshot>> = planned
+        .into_iter()
+        .map(|group| {
+            group
+                .into_iter()
+                .map(|(centroid, members)| PostingSnapshot {
+                    centroid,
+                    entries: members.into_iter().map(&mut take).collect(),
+                    radius: 0.0,
+                })
+                .collect()
+        })
+        .collect();
     let members = |g: &Vec<PostingSnapshot>| g.iter().map(|p| p.entries.len()).sum::<usize>();
-    let base = (0..snapshots.len()).max_by_key(|&g| members(&snapshots[g]))?;
     let reference = groups[base]
         .reference
         .unwrap_or_else(|| radius_profile(&snapshots[base], members(&snapshots[base])));
@@ -2581,34 +2746,38 @@ fn seed_cluster_index(
         } else {
             dropped as f32 / seeded_members as f32
         },
-        changed_ratio: 1.0 - intact[base] as f32 / vectors.len() as f32,
+        changed_ratio: 1.0 - intact[base] as f32 / len as f32,
         radius_reference: Some(reference),
         ..VectorIndexBuild::default()
     };
     let adopted = snapshots.swap_remove(base);
-    let mut index = kosha_vector_spfresh::ClusterIndex::from_postings(adopted, config).ok()?;
+    let mut index = kosha_vector_spfresh::ClusterIndex::from_postings(adopted, config)
+        .map_err(vector_index_build_error)?;
     for group in snapshots {
         build.absorbed_postings += group.len();
-        index.absorb_postings(group, LIRE_ABSORB_CANDIDATES).ok()?;
+        index
+            .absorb_postings(group, LIRE_ABSORB_CANDIDATES)
+            .map_err(vector_index_build_error)?;
     }
     // A loose vector is a one-posting partition centred on itself: it goes
     // to its exact nearest posting.
-    let loose = uncovered
-        .into_iter()
-        .map(|i| {
-            let (doc_seq, v) = &vectors[i];
-            PostingSnapshot {
-                centroid: v.clone(),
-                entries: vec![(*doc_seq, v.clone())],
-                radius: 0.0,
-            }
-        })
-        .collect();
-    index.absorb_postings(loose, LIRE_ABSORB_CANDIDATES).ok()?;
+    let loose = uncovered.into_iter().map(take).collect();
+    index
+        .absorb_loose(loose, LIRE_ABSORB_CANDIDATES)
+        .map_err(vector_index_build_error)?;
     let stats = index.rebalance();
     build.postings_split = stats.postings_split;
     build.postings_merged = stats.postings_merged;
-    Some((index, build))
+    Ok(Some((index, build)))
+}
+
+/// A `ClusterIndex` build failure (practically always DimensionMismatch —
+/// inconsistent vector dimensionality across documents in the same
+/// segment, or an id twice). The legacy writer would have silently written
+/// ragged, unparseable bytes instead; fail loud rather than emit a corrupt
+/// vector.idx.
+fn vector_index_build_error(e: kosha_vector_spfresh::VectorIndexError) -> KoshaError {
+    KoshaError::CorruptSegment(format!("failed to build vector index: {e}"))
 }
 
 /// One vector column's posting structure as stored: each posting's
@@ -2856,6 +3025,20 @@ pub const RABITQ_QUANTILE_VECTOR_INDEX_VERSION: u32 = 8;
 pub const F16_VECTOR_INDEX_VERSION: u32 = 9;
 /// Posting radius quantiles, with the same f16 entry layout as version 9.
 pub const F16_QUANTILE_VECTOR_INDEX_VERSION: u32 = 10;
+/// Version 11 (#815): raw (unnormalized) f32 vectors & centroids for non-cosine
+/// metrics (`euclidean_squared`, `dot_product`), with L2 posting radius quantiles.
+pub const RAW_F32_QUANTILE_VECTOR_INDEX_VERSION: u32 = 11;
+/// Version 12 (#815): raw (unnormalized) i8 vectors with stored squared L2 norm
+/// `[id:u32][scale:f32][norm_sq:f32][i8×dim]` and raw f32 centroids, with L2
+/// posting radius quantiles.
+pub const RAW_I8_QUANTILE_VECTOR_INDEX_VERSION: u32 = 12;
+/// Version 13 (#815): raw (unnormalized) RaBitQ codes with stored centroid
+/// projection `[id:u32][residual_norm:f32][ip:f32][centroid_proj:f32][bits]`
+/// and raw f32 centroids, with L2 posting radius quantiles.
+pub const RAW_RABITQ_QUANTILE_VECTOR_INDEX_VERSION: u32 = 13;
+/// Version 14 (#815): raw (unnormalized) binary16 vectors and raw f32 centroids,
+/// with L2 posting radius quantiles.
+pub const RAW_F16_QUANTILE_VECTOR_INDEX_VERSION: u32 = 14;
 
 pub fn is_known_vector_index_version(version: u32) -> bool {
     version == VECTOR_INDEX_VERSION
@@ -2874,6 +3057,22 @@ fn has_radius_quantiles(version: u32) -> bool {
             | I8_QUANTILE_VECTOR_INDEX_VERSION
             | RABITQ_QUANTILE_VECTOR_INDEX_VERSION
             | F16_QUANTILE_VECTOR_INDEX_VERSION
+            | RAW_F32_QUANTILE_VECTOR_INDEX_VERSION
+            | RAW_I8_QUANTILE_VECTOR_INDEX_VERSION
+            | RAW_RABITQ_QUANTILE_VECTOR_INDEX_VERSION
+            | RAW_F16_QUANTILE_VECTOR_INDEX_VERSION
+    )
+}
+
+/// Whether `version` stores raw (unnormalized) vectors & centroids for a
+/// non-cosine distance metric (#815).
+pub fn is_raw_metric_vector_index_version(version: u32) -> bool {
+    matches!(
+        version,
+        RAW_F32_QUANTILE_VECTOR_INDEX_VERSION
+            | RAW_I8_QUANTILE_VECTOR_INDEX_VERSION
+            | RAW_RABITQ_QUANTILE_VECTOR_INDEX_VERSION
+            | RAW_F16_QUANTILE_VECTOR_INDEX_VERSION
     )
 }
 
@@ -2881,7 +3080,9 @@ fn has_radius_quantiles(version: u32) -> bool {
 pub fn is_i8_vector_index_version(version: u32) -> bool {
     matches!(
         version,
-        I8_VECTOR_INDEX_VERSION | I8_QUANTILE_VECTOR_INDEX_VERSION
+        I8_VECTOR_INDEX_VERSION
+            | I8_QUANTILE_VECTOR_INDEX_VERSION
+            | RAW_I8_QUANTILE_VECTOR_INDEX_VERSION
     )
 }
 
@@ -2889,15 +3090,19 @@ pub fn is_i8_vector_index_version(version: u32) -> bool {
 pub fn is_rabitq_vector_index_version(version: u32) -> bool {
     matches!(
         version,
-        RABITQ_VECTOR_INDEX_VERSION | RABITQ_QUANTILE_VECTOR_INDEX_VERSION
+        RABITQ_VECTOR_INDEX_VERSION
+            | RABITQ_QUANTILE_VECTOR_INDEX_VERSION
+            | RAW_RABITQ_QUANTILE_VECTOR_INDEX_VERSION
     )
 }
 
-/// Whether `version`'s `vector.idx` entries are binary16 unit vectors.
+/// Whether `version`'s `vector.idx` entries are binary16 vectors.
 pub fn is_f16_vector_index_version(version: u32) -> bool {
     matches!(
         version,
-        F16_VECTOR_INDEX_VERSION | F16_QUANTILE_VECTOR_INDEX_VERSION
+        F16_VECTOR_INDEX_VERSION
+            | F16_QUANTILE_VECTOR_INDEX_VERSION
+            | RAW_F16_QUANTILE_VECTOR_INDEX_VERSION
     )
 }
 
@@ -2909,8 +3114,12 @@ fn is_quantized_vector_index_version(version: u32) -> bool {
 
 /// Bytes of one `vector.idx` entry (id included) for `version`.
 fn vector_entry_size(dim: u32, version: u32) -> usize {
-    if is_i8_vector_index_version(version) {
+    if version == RAW_I8_QUANTILE_VECTOR_INDEX_VERSION {
+        4 + 4 + 4 + dim as usize
+    } else if is_i8_vector_index_version(version) {
         4 + 4 + dim as usize
+    } else if version == RAW_RABITQ_QUANTILE_VECTOR_INDEX_VERSION {
+        4 + 4 + 4 + 4 + kosha_vector_spfresh::rabitq_code_bytes(dim as usize)
     } else if is_rabitq_vector_index_version(version) {
         4 + 4 + 4 + kosha_vector_spfresh::rabitq_code_bytes(dim as usize)
     } else if is_f16_vector_index_version(version) {
@@ -2920,13 +3129,22 @@ fn vector_entry_size(dim: u32, version: u32) -> usize {
     }
 }
 
-/// `>=` rather than `==`: every version from [`UNIT_NORM_VECTOR_INDEX_VERSION`]
-/// onward stores unit-L2-normalized vectors/centroids — treating this as a
-/// threshold (matching `vector_write_version()`'s own `>= 3` gate) means a
-/// future version bump that adds more fields doesn't silently break the
-/// dot-only scoring fast path the way an exact `==` check would.
+/// Whether `version` stores unit-L2-normalized vectors/centroids (cosine
+/// versions 2..=10). Raw non-cosine versions (11..=14) keep original vector
+/// norms and MUST NOT take the unit-norm dot-only cosine fast path (#815).
 pub fn is_unit_norm_vector_index_version(version: u32) -> bool {
-    version >= UNIT_NORM_VECTOR_INDEX_VERSION
+    matches!(
+        version,
+        UNIT_NORM_VECTOR_INDEX_VERSION
+            | RADIUS_AWARE_VECTOR_INDEX_VERSION
+            | I8_VECTOR_INDEX_VERSION
+            | RABITQ_VECTOR_INDEX_VERSION
+            | QUANTILE_VECTOR_INDEX_VERSION
+            | I8_QUANTILE_VECTOR_INDEX_VERSION
+            | RABITQ_QUANTILE_VECTOR_INDEX_VERSION
+            | F16_VECTOR_INDEX_VERSION
+            | F16_QUANTILE_VECTOR_INDEX_VERSION
+    )
 }
 
 /// `magic(4) + version(4) + dim(4) + total_count(4)`.
@@ -2939,6 +3157,7 @@ const VECTOR_OFFSETS_HEADER_LEN: usize = 16;
 /// a pre-radius-aware sidecar (version 1 or 2) — that degrades ranking
 /// exactly to raw centroid distance, the pre-existing behavior, not a wrong
 /// answer.
+#[derive(Debug, Clone)]
 struct VectorPostingIndex {
     centroid: Vec<f32>,
     offset: u64,
@@ -2976,23 +3195,46 @@ impl PostingRadii {
 }
 
 /// Serializes posting snapshots (as produced by `ClusterIndex::snapshot`) to
-/// the v2 `vector.idx` + `vector.offsets` byte layout. A pure function — no
-/// I/O — so the format is testable as a byte-level round trip on its own,
-/// independent of `StorageBackend`/`SegmentWriter`.
+/// the v2 `vector.idx` + `vector.offsets` byte layout: `vector.idx` is
+/// streamed to `idx_out` one posting at a time (as
+/// [`SegmentReader::rewrite_vector_column_rabitq`] does), and its length is
+/// returned with the `vector.offsets` bytes.
+fn write_vector_index_v2(
+    dim: u32,
+    postings: &[kosha_vector_spfresh::PostingSnapshot],
+    version: u32,
+    metric: DistanceMetric,
+    idx_out: &mut impl Write,
+) -> std::io::Result<(usize, Vec<u8>)> {
+    let total_count: u32 = postings.iter().map(|p| p.entries.len() as u32).sum();
+    let header = vector_file_header(VECTOR_MAGIC, version, dim, total_count);
+    idx_out.write_all(&header)?;
+    let mut written = header.len();
+    let mut offsets_buf =
+        vector_file_header(VECTOR_OFFSETS_MAGIC, version, dim, postings.len() as u32);
+    let mut encoder = VectorPostingEncoder::new(dim, version, metric);
+    let mut body = Vec::new();
+    for p in postings {
+        body.clear();
+        encoder.encode(p, written as u64, &mut body, &mut offsets_buf);
+        idx_out.write_all(&body)?;
+        written += body.len();
+    }
+    Ok((written, offsets_buf))
+}
+
+/// [`write_vector_index_v2`] into memory: `(vector.idx, vector.offsets)`.
+#[cfg(test)]
 fn encode_vector_index_v2(
     dim: u32,
     postings: &[kosha_vector_spfresh::PostingSnapshot],
     version: u32,
 ) -> (Vec<u8>, Vec<u8>) {
-    let total_count: u32 = postings.iter().map(|p| p.entries.len() as u32).sum();
-    let mut idx_buf = vector_file_header(VECTOR_MAGIC, version, dim, total_count);
-    let mut offsets_buf =
-        vector_file_header(VECTOR_OFFSETS_MAGIC, version, dim, postings.len() as u32);
-    let mut encoder = VectorPostingEncoder::new(dim, version);
-    for p in postings {
-        encoder.encode(p, 0, &mut idx_buf, &mut offsets_buf);
-    }
-    (idx_buf, offsets_buf)
+    let mut idx = Vec::new();
+    let (_, offsets) =
+        write_vector_index_v2(dim, postings, version, DistanceMetric::Cosine, &mut idx)
+            .expect("writing to a Vec cannot fail");
+    (idx, offsets)
 }
 
 /// `[magic][version][dim][count]`: the 16-byte header both `vector.idx`
@@ -3010,9 +3252,12 @@ fn vector_file_header(magic: u32, version: u32, dim: u32, count: u32) -> Vec<u8>
 /// [`SegmentReader::rewrite_vector_column_rabitq`], which streams a column
 /// posting by posting instead of holding all of it.
 struct VectorPostingEncoder {
+    metric: DistanceMetric,
     radius_aware: bool,
     quantile_aware: bool,
     quantized: bool,
+    raw_i8: bool,
+    raw_rabitq: bool,
     half: bool,
     rabitq: Option<kosha_vector_spfresh::RaBitQRotation>,
     codes: Vec<i8>,
@@ -3021,11 +3266,14 @@ struct VectorPostingEncoder {
 }
 
 impl VectorPostingEncoder {
-    fn new(dim: u32, version: u32) -> Self {
+    fn new(dim: u32, version: u32, metric: DistanceMetric) -> Self {
         Self {
+            metric,
             radius_aware: version >= RADIUS_AWARE_VECTOR_INDEX_VERSION,
             quantile_aware: has_radius_quantiles(version),
             quantized: is_i8_vector_index_version(version),
+            raw_i8: version == RAW_I8_QUANTILE_VECTOR_INDEX_VERSION,
+            raw_rabitq: version == RAW_RABITQ_QUANTILE_VECTOR_INDEX_VERSION,
             half: is_f16_vector_index_version(version),
             rabitq: is_rabitq_vector_index_version(version)
                 .then(|| kosha_vector_spfresh::RaBitQRotation::new(dim as usize)),
@@ -3047,6 +3295,11 @@ impl VectorPostingEncoder {
         offsets_buf: &mut Vec<u8>,
     ) {
         let start = idx_buf.len();
+        let rotated_centroid = self
+            .rabitq
+            .as_ref()
+            .filter(|_| self.raw_rabitq)
+            .map(|rot| rot.apply(&p.centroid));
         for (id, v) in &p.entries {
             idx_buf.extend_from_slice(&id.to_le_bytes());
             if let Some(rotation) = &self.rabitq {
@@ -3054,10 +3307,18 @@ impl VectorPostingEncoder {
                     kosha_vector_spfresh::encode_rabitq(rotation, v, &p.centroid, &mut self.bits);
                 idx_buf.extend_from_slice(&code.residual_norm.to_le_bytes());
                 idx_buf.extend_from_slice(&code.ip.to_le_bytes());
+                if let Some(rc) = &rotated_centroid {
+                    let cproj = kosha_vector_spfresh::rabitq_code_dot_rotated(&self.bits, rc);
+                    idx_buf.extend_from_slice(&cproj.to_le_bytes());
+                }
                 idx_buf.extend_from_slice(&self.bits);
             } else if self.quantized {
                 let scale = kosha_vector_spfresh::quantize_i8(v, &mut self.codes);
                 idx_buf.extend_from_slice(&scale.to_le_bytes());
+                if self.raw_i8 {
+                    let norm_sq = kosha_vector_spfresh::dot(v, v);
+                    idx_buf.extend_from_slice(&norm_sq.to_le_bytes());
+                }
                 idx_buf.extend(self.codes.iter().map(|&c| c as u8));
             } else if self.half {
                 for &x in v {
@@ -3078,12 +3339,11 @@ impl VectorPostingEncoder {
         offsets_buf.extend_from_slice(&offset.to_le_bytes());
         offsets_buf.extend_from_slice(&length.to_le_bytes());
         if self.quantile_aware {
+            let metric = spfresh_metric(self.metric);
             self.distances.clear();
-            self.distances.extend(
-                p.entries
-                    .iter()
-                    .map(|(_, v)| kosha_vector_spfresh::cosine_distance(&p.centroid, v)),
-            );
+            self.distances.extend(p.entries.iter().map(|(_, v)| {
+                kosha_vector_spfresh::metric_radius_distance(metric, &p.centroid, v)
+            }));
             let radii = PostingRadii::from_distances(&mut self.distances);
             offsets_buf.extend_from_slice(&radii.max.to_le_bytes());
             offsets_buf.extend_from_slice(&radii.p50.to_le_bytes());
@@ -3285,6 +3545,47 @@ pub fn vector_files_present(segment_dir: &Path, footer: &Footer) -> bool {
         && (!footer.doc_vectors || present(DOC_VECTORS_FILE))
 }
 
+/// Whether `v` is the `e1 = [1.0, 0.0, ..., 0.0]` placeholder vector written
+/// by legacy Turbopuffer clients for rows that lack a real embedding.
+pub fn is_e1_placeholder(v: &[f32]) -> bool {
+    v.first().copied() == Some(1.0) && v[1..].iter().all(|&x| x == 0.0)
+}
+
+/// Result of inspecting `<offsets_file>` for placeholder-vector pruning via
+/// [`SegmentReader::plan_prune_placeholder_vectors`].
+#[derive(Debug, Clone)]
+pub struct PlaceholderPrunePlan {
+    pub field: String,
+    pub old_slot: u32,
+    pub new_slot: u32,
+    pub idx_file: String,
+    pub offsets_file: String,
+    pub version: u32,
+    pub dim: u32,
+    pub metric: DistanceMetric,
+    pub total_postings: usize,
+    pub pure_placeholder_postings: usize,
+    /// Byte spans `(start, end)` in `idx_file` of postings that are NOT pure
+    /// `e1` placeholder postings and must be inspected for real vectors.
+    pub candidate_ranges: Vec<(u64, u64)>,
+    candidates: Vec<VectorPostingIndex>,
+}
+
+/// Outcome of [`SegmentReader::apply_prune_placeholder_vectors`].
+#[derive(Debug, Clone)]
+pub struct PrunePlaceholderResult {
+    pub old_vectors: u32,
+    pub kept_vectors: u32,
+    pub old_postings: usize,
+    pub kept_postings: usize,
+    /// New immutable slot holding the pruned column, or `None` when zero real
+    /// vectors remained and the column was removed from `footer.vector_fields`.
+    pub new_slot: Option<u32>,
+    /// Files written under the segment directory, in safe upload order (new
+    /// slot files before `footer.json`).
+    pub written_files: Vec<String>,
+}
+
 /// Parses a v2 `vector.idx`'s header only — `(dim, total_count, version)`.
 /// `None` for anything that isn't a valid, recognized-version v2 header
 /// (legacy file, truncated, corrupt, unknown version) — callers fall back
@@ -3400,7 +3701,17 @@ fn parse_vector_offsets(
         let radius_quantiles = if quantile_aware {
             let p50 = read_f32_le(&mut cursor);
             let p90 = read_f32_le(&mut cursor);
-            if !(0.0 <= p50 && p50 <= p90 && p90 <= radius && radius <= 2.0) {
+            let valid = if is_raw_metric_vector_index_version(version) {
+                p50.is_finite()
+                    && p90.is_finite()
+                    && radius.is_finite()
+                    && 0.0 <= p50
+                    && p50 <= p90
+                    && p90 <= radius
+            } else {
+                0.0 <= p50 && p50 <= p90 && p90 <= radius && radius <= 2.0
+            };
+            if !valid {
                 return None;
             }
             Some([p50, p90])
@@ -3452,12 +3763,17 @@ fn decode_posting_entries(mut cursor: &[u8], dim: u32, version: u32) -> VectorPo
     let count = cursor.len() / record_size;
     if is_i8_vector_index_version(version) {
         let dim = dim as usize;
+        let has_norms = version == RAW_I8_QUANTILE_VECTOR_INDEX_VERSION;
         let mut ids = Vec::with_capacity(count);
         let mut scales = Vec::with_capacity(count);
+        let mut norm_sqs = has_norms.then(|| Vec::with_capacity(count));
         let mut codes = Vec::with_capacity(count * dim);
         for _ in 0..count {
             ids.push(read_u32_le(&mut cursor));
             scales.push(read_f32_le(&mut cursor));
+            if let Some(norms) = norm_sqs.as_mut() {
+                norms.push(read_f32_le(&mut cursor));
+            }
             codes.extend(cursor[..dim].iter().map(|&b| b as i8));
             cursor = &cursor[dim..];
         }
@@ -3465,18 +3781,24 @@ fn decode_posting_entries(mut cursor: &[u8], dim: u32, version: u32) -> VectorPo
             dim,
             ids,
             scales,
+            norm_sqs,
             codes,
         };
     }
     if is_rabitq_vector_index_version(version) {
         let code_bytes = kosha_vector_spfresh::rabitq_code_bytes(dim as usize);
+        let has_cproj = version == RAW_RABITQ_QUANTILE_VECTOR_INDEX_VERSION;
         let mut ids = Vec::with_capacity(count);
         let mut codes = Vec::with_capacity(count);
+        let mut centroid_projs = has_cproj.then(|| Vec::with_capacity(count));
         let mut bits = Vec::with_capacity(count * code_bytes);
         for _ in 0..count {
             ids.push(read_u32_le(&mut cursor));
             let residual_norm = read_f32_le(&mut cursor);
             let ip = read_f32_le(&mut cursor);
+            if let Some(projs) = centroid_projs.as_mut() {
+                projs.push(read_f32_le(&mut cursor));
+            }
             codes.push(kosha_vector_spfresh::RaBitQCode { residual_norm, ip });
             bits.extend_from_slice(&cursor[..code_bytes]);
             cursor = &cursor[code_bytes..];
@@ -3485,6 +3807,7 @@ fn decode_posting_entries(mut cursor: &[u8], dim: u32, version: u32) -> VectorPo
             code_bytes,
             ids,
             codes,
+            centroid_projs,
             bits,
         };
     }
@@ -3628,21 +3951,24 @@ enum VectorPosting {
         ids: Vec<u32>,
         vectors: Vec<f32>,
     },
-    /// Entry `i` is `ids[i]`, scale `scales[i]`, codes
-    /// `codes[i * dim..(i + 1) * dim]`.
+    /// Entry `i` is `ids[i]`, scale `scales[i]`, optional exact squared norm
+    /// `norm_sqs[i]` (version 12 raw i8), codes `codes[i * dim..(i + 1) * dim]`.
     I8 {
         dim: usize,
         ids: Vec<u32>,
         scales: Vec<f32>,
+        norm_sqs: Option<Vec<f32>>,
         codes: Vec<i8>,
     },
-    /// RaBitQ codes (version 5). Entry `i` is `ids[i]`, `codes[i]`, bits
-    /// `bits[i * code_bytes..(i + 1) * code_bytes]`. Only scorable with the
-    /// posting's centroid (see [`ProbeQuery`]).
+    /// RaBitQ codes (versions 5, 8, 13). Entry `i` is `ids[i]`, `codes[i]`,
+    /// optional centroid projection `centroid_projs[i]` (version 13 raw RaBitQ),
+    /// bits `bits[i * code_bytes..(i + 1) * code_bytes]`. Only scorable with
+    /// the posting's centroid (see [`ProbeQuery`]).
     RaBitQ {
         code_bytes: usize,
         ids: Vec<u32>,
         codes: Vec<kosha_vector_spfresh::RaBitQCode>,
+        centroid_projs: Option<Vec<f32>>,
         bits: Vec<u8>,
     },
 }
@@ -3650,17 +3976,15 @@ enum VectorPosting {
 /// A kNN query prepared once per vector column, for scoring that column's
 /// postings with [`VectorPosting::for_each_similarity`].
 struct ProbeQuery<'q> {
-    /// The query unit-normalized for quantized columns (whose entries
-    /// score against a unit query); the raw query otherwise, unused there.
+    metric: DistanceMetric,
+    /// The query unit-normalized for cosine quantized columns, or the raw query
+    /// for non-cosine quantized columns (`euclidean_squared`, `dot_product`).
     unit: std::borrow::Cow<'q, [f32]>,
+    /// `‖query‖²` for raw i8 Euclidean distance estimation.
+    query_norm_sq: f32,
     /// The rotated query lookup table, for a RaBitQ column.
     rabitq: Option<std::sync::Arc<kosha_vector_spfresh::RaBitQQuery>>,
-    /// An i8 entry's error bound per unit of its `scale` (#381): the
-    /// estimate `scale * <q, code>` is off from the exact `<q, x>` by at
-    /// most `scale * i8_error_per_scale`. See [`i8_error_per_scale`].
-    /// `0.0` for every other column, and never read by the default
-    /// per-segment probe (which rescores a fixed `k * factor` of an i8
-    /// column regardless of bounds).
+    /// An i8 entry's error bound per unit of its `scale` (#381).
     i8_error_per_scale: f32,
 }
 
@@ -3737,6 +4061,15 @@ impl DotLanes {
             Self::Sixteen => kosha_vector_spfresh::dot_lanes::<16>(a, b),
             Self::ThirtyTwo => kosha_vector_spfresh::dot_lanes::<32>(a, b),
             Self::SixtyFour => kosha_vector_spfresh::dot_lanes::<64>(a, b),
+        }
+    }
+
+    fn l2_squared(self, a: &[f32], b: &[f32]) -> f32 {
+        match self {
+            Self::Eight => kosha_vector_spfresh::l2_squared(a, b),
+            Self::Sixteen => kosha_vector_spfresh::l2_squared_lanes::<16>(a, b),
+            Self::ThirtyTwo => kosha_vector_spfresh::l2_squared_lanes::<32>(a, b),
+            Self::SixtyFour => kosha_vector_spfresh::l2_squared_lanes::<64>(a, b),
         }
     }
 
@@ -3847,30 +4180,39 @@ fn format_vector_kernels_summary(
     )
 }
 
-/// The [`kosha_vector_spfresh::RaBitQQuery`] for `unit_query`. It depends
-/// only on the query and its dimension (every RaBitQ code is written with
-/// the same rotation), so each thread keeps the last one it built: a query
-/// probing many segments builds its lookup table once per scoring thread,
-/// not once per segment.
-fn rabitq_query_for(unit_query: &[f32]) -> std::sync::Arc<kosha_vector_spfresh::RaBitQQuery> {
-    type Last = Option<(Vec<f32>, std::sync::Arc<kosha_vector_spfresh::RaBitQQuery>)>;
+/// The [`kosha_vector_spfresh::RaBitQQuery`] for `query` (unit-normalized when
+/// `unit_norm` is true, raw when false). Cached per thread so a query probing
+/// many segments builds its lookup table once per scoring thread.
+fn rabitq_query_for(
+    query: &[f32],
+    unit_norm: bool,
+) -> std::sync::Arc<kosha_vector_spfresh::RaBitQQuery> {
+    type Last = Option<(
+        bool,
+        Vec<f32>,
+        std::sync::Arc<kosha_vector_spfresh::RaBitQQuery>,
+    )>;
     thread_local! {
         static LAST: std::cell::RefCell<Last> = const { std::cell::RefCell::new(None) };
     }
     LAST.with(|last| {
         let mut last = last.borrow_mut();
-        if let Some((query, built)) = last.as_ref() {
-            if query.as_slice() == unit_query {
+        if let Some((was_unit, prev, built)) = last.as_ref() {
+            if *was_unit == unit_norm && prev.as_slice() == query {
                 return std::sync::Arc::clone(built);
             }
         }
-        let rotation = kosha_vector_spfresh::RaBitQRotation::new(unit_query.len());
-        let built = std::sync::Arc::new(kosha_vector_spfresh::RaBitQQuery::with_estimator(
-            &rotation,
-            unit_query,
-            rabitq_estimator(),
-        ));
-        *last = Some((unit_query.to_vec(), std::sync::Arc::clone(&built)));
+        let rotation = kosha_vector_spfresh::RaBitQRotation::new(query.len());
+        let built = std::sync::Arc::new(if unit_norm {
+            kosha_vector_spfresh::RaBitQQuery::with_estimator(&rotation, query, rabitq_estimator())
+        } else {
+            kosha_vector_spfresh::RaBitQQuery::with_estimator_raw(
+                &rotation,
+                query,
+                rabitq_estimator(),
+            )
+        });
+        *last = Some((unit_norm, query.to_vec(), std::sync::Arc::clone(&built)));
         built
     })
 }
@@ -3882,27 +4224,36 @@ impl VectorPosting {
             + match self {
                 VectorPosting::F32 { ids, vectors, .. } => ids.len() * 4 + vectors.len() * 4,
                 VectorPosting::I8 {
-                    ids, scales, codes, ..
-                } => ids.len() * 4 + scales.len() * 4 + codes.len(),
+                    ids,
+                    scales,
+                    norm_sqs,
+                    codes,
+                    ..
+                } => {
+                    ids.len() * 4
+                        + scales.len() * 4
+                        + norm_sqs.as_ref().map_or(0, |n| n.len() * 4)
+                        + codes.len()
+                }
                 VectorPosting::RaBitQ {
-                    ids, codes, bits, ..
+                    ids,
+                    codes,
+                    centroid_projs,
+                    bits,
+                    ..
                 } => {
                     ids.len() * 4
                         + codes.len() * std::mem::size_of::<kosha_vector_spfresh::RaBitQCode>()
+                        + centroid_projs.as_ref().map_or(0, |p| p.len() * 4)
                         + bits.len()
                 }
             }
     }
 
-    /// Calls `emit(id, similarity, error_bound)` for every entry `accept`
-    /// lets through (all of them when `None`). `f32_similarity` scores an
-    /// f32 entry — each caller keeps the formula it has always used. An i8
-    /// entry is scored against `probe.unit` (the query, unit-normalized) as
-    /// `scale * Σ q_i·code_i`, clamped like the f32 dot path: the stored
-    /// vector is unit-norm, so that is its cosine. A RaBitQ entry is
-    /// estimated from `probe.rabitq` and `centroid` (this posting's
-    /// centroid, unit-norm), with RaBitQ's error bound; f32 and i8 entries
-    /// report a bound of `0`.
+    /// Calls `emit(id, rank_score, error_bound)` for every entry `accept`
+    /// lets through (all of them when `None`). Rank scores are higher-is-better
+    /// in the column's metric (`cos` for `Cosine`, `-d²` for `EuclideanSquared`,
+    /// `dot` for `DotProduct`) with additive error bounds.
     fn for_each_similarity(
         &self,
         accept: Option<KnnAccept<'_>>,
@@ -3919,6 +4270,7 @@ impl VectorPosting {
                 dim,
                 ids,
                 scales,
+                norm_sqs,
                 codes,
             } => {
                 for (i, (&id, &scale)) in ids.iter().zip(scales).enumerate() {
@@ -3926,27 +4278,76 @@ impl VectorPosting {
                         continue;
                     }
                     let entry = &codes[i * dim..(i + 1) * dim];
-                    let sim = kosha_vector_spfresh::dot_i8(&probe.unit, entry, scale);
-                    emit(id, sim.clamp(-1.0, 1.0), scale * probe.i8_error_per_scale);
+                    match probe.metric {
+                        DistanceMetric::Cosine => {
+                            let sim = kosha_vector_spfresh::dot_i8(&probe.unit, entry, scale);
+                            emit(id, sim.clamp(-1.0, 1.0), scale * probe.i8_error_per_scale);
+                        }
+                        DistanceMetric::EuclideanSquared => {
+                            let v_norm_sq = norm_sqs.as_ref().map_or(1.0, |n| n[i]);
+                            let d2 = kosha_vector_spfresh::l2_squared_i8(
+                                &probe.unit,
+                                probe.query_norm_sq,
+                                entry,
+                                scale,
+                                v_norm_sq,
+                            );
+                            emit(id, -d2, 2.0 * scale * probe.i8_error_per_scale);
+                        }
+                        DistanceMetric::DotProduct => {
+                            let sim = kosha_vector_spfresh::dot_i8(&probe.unit, entry, scale);
+                            emit(id, sim, scale * probe.i8_error_per_scale);
+                        }
+                    }
                 }
             }
             VectorPosting::RaBitQ {
                 code_bytes,
                 ids,
                 codes,
+                centroid_projs,
                 bits,
             } => {
                 let Some(query) = probe.rabitq.as_ref() else {
                     return;
                 };
-                let centroid_dot = kosha_vector_spfresh::dot(&probe.unit, centroid);
-                for (i, (&id, code)) in ids.iter().zip(codes).enumerate() {
-                    if accept.is_some_and(|accept| !accept(id)) {
-                        continue;
+                match probe.metric {
+                    DistanceMetric::Cosine => {
+                        let centroid_dot = kosha_vector_spfresh::dot(&probe.unit, centroid);
+                        for (i, (&id, code)) in ids.iter().zip(codes).enumerate() {
+                            if accept.is_some_and(|accept| !accept(id)) {
+                                continue;
+                            }
+                            let entry = &bits[i * code_bytes..(i + 1) * code_bytes];
+                            let (sim, err) = query.estimate(code, entry, centroid_dot);
+                            emit(id, sim.clamp(-1.0, 1.0), err);
+                        }
                     }
-                    let entry = &bits[i * code_bytes..(i + 1) * code_bytes];
-                    let (sim, err) = query.estimate(code, entry, centroid_dot);
-                    emit(id, sim.clamp(-1.0, 1.0), err);
+                    DistanceMetric::EuclideanSquared => {
+                        let centroid_l2_sq =
+                            kosha_vector_spfresh::l2_squared(&probe.unit, centroid);
+                        for (i, (&id, code)) in ids.iter().zip(codes).enumerate() {
+                            if accept.is_some_and(|accept| !accept(id)) {
+                                continue;
+                            }
+                            let entry = &bits[i * code_bytes..(i + 1) * code_bytes];
+                            let cproj = centroid_projs.as_ref().map_or(0.0, |p| p[i]);
+                            let (d2, err) =
+                                query.estimate_l2_squared(code, entry, cproj, centroid_l2_sq);
+                            emit(id, -d2, err);
+                        }
+                    }
+                    DistanceMetric::DotProduct => {
+                        let centroid_dot = kosha_vector_spfresh::dot(&probe.unit, centroid);
+                        for (i, (&id, code)) in ids.iter().zip(codes).enumerate() {
+                            if accept.is_some_and(|accept| !accept(id)) {
+                                continue;
+                            }
+                            let entry = &bits[i * code_bytes..(i + 1) * code_bytes];
+                            let (sim, err) = query.estimate(code, entry, centroid_dot);
+                            emit(id, sim, err);
+                        }
+                    }
                 }
             }
         }
@@ -3970,6 +4371,7 @@ impl VectorPosting {
                 ids,
                 scales,
                 codes,
+                ..
             } => ids
                 .into_iter()
                 .zip(scales)
@@ -3985,6 +4387,9 @@ impl VectorPosting {
 
 #[cfg(test)]
 mod posting_scan_tests;
+
+#[cfg(test)]
+mod vector_build_golden_tests;
 
 #[cfg(test)]
 mod bound_stop_tests;
@@ -4237,22 +4642,29 @@ mod vector_index_v2_tests {
                 RABITQ_QUANTILE_VECTOR_INDEX_VERSION,
             ),
         ] {
-            let (_, old_offsets, _) = SegmentWriter::encode_vector_column(
-                &column,
+            let (old_offsets, _) = SegmentWriter::encode_vector_column(
+                column.clone(),
                 None,
                 quantization,
                 4,
+                DistanceMetric::Cosine,
                 VectorRebuildTrigger::default(),
+                None,
                 false,
+                &mut std::io::sink(),
             )
             .unwrap();
-            let (idx, new_offsets, _) = SegmentWriter::encode_vector_column(
-                &column,
+            let mut idx = Vec::new();
+            let (new_offsets, _) = SegmentWriter::encode_vector_column(
+                column.clone(),
                 None,
                 quantization,
                 5,
+                DistanceMetric::Cosine,
                 VectorRebuildTrigger::default(),
+                None,
                 false,
+                &mut idx,
             )
             .unwrap();
             assert_eq!(parse_vector_idx_header(&idx), Some((2, 2, newer)));
@@ -4729,6 +5141,44 @@ fn bound_stop(theta: f64, distance: f32, radius: f32, alpha: f32) -> bool {
         .max(0.0)
         .cos();
     theta >= alpha as f64 * ceiling
+}
+
+/// Metric-aware posting early-stop check for [`SegmentReader::probe_within_lazy`]:
+/// returns `true` when no member of the posting can beat the running `k`-th
+/// best lower bound `theta` (in internal rank-score units).
+fn bound_stop_for(
+    metric: DistanceMetric,
+    theta: f64,
+    centroid: &[f32],
+    unit: Option<&[f32]>,
+    query: &[f32],
+    radius: f32,
+    alpha: f32,
+) -> bool {
+    match metric {
+        DistanceMetric::Cosine => {
+            let distance = match unit {
+                Some(unit) => 1.0 - kosha_vector_spfresh::dot(unit, centroid).clamp(-1.0, 1.0),
+                None => kosha_vector_spfresh::cosine_distance(query, centroid),
+            };
+            bound_stop(theta, distance, radius, alpha)
+        }
+        DistanceMetric::EuclideanSquared => {
+            let d_c = f64::from(kosha_vector_spfresh::l2_distance(query, centroid));
+            let r = f64::from(radius);
+            let slack = BOUND_STOP_DISTANCE_SLACK * (1.0 + d_c + r);
+            let d_min = (d_c - f64::from(alpha) * (r + slack) - slack).max(0.0);
+            theta >= -(d_min * d_min)
+        }
+        DistanceMetric::DotProduct => {
+            let q_dot_c = f64::from(kosha_vector_spfresh::dot(query, centroid));
+            let q_norm = f64::from(kosha_vector_spfresh::dot(query, query).sqrt());
+            let r = f64::from(radius);
+            let slack = BOUND_STOP_DISTANCE_SLACK * (1.0 + q_dot_c.abs() + q_norm * r);
+            let ceiling = q_dot_c + f64::from(alpha) * q_norm * r + slack;
+            theta >= ceiling
+        }
+    }
 }
 
 /// Whether `SegmentWriter` leaves `postings-*.bin` shards raw —
@@ -6119,8 +6569,18 @@ impl DocVectors {
     }
 
     /// Entry indices of `field`'s vectors of `doc_seqs` (ascending), and
-    /// the runs they are read in.
+    /// the runs they are read in (for remote/span-cached reads).
     fn field_vector_runs(&self, field: &str, doc_seqs: &[u32]) -> VectorRuns {
+        self.field_vector_runs_with(field, doc_seqs, Self::COALESCE_GAP, Self::MAX_RUN_BYTES)
+    }
+
+    fn field_vector_runs_with(
+        &self,
+        field: &str,
+        doc_seqs: &[u32],
+        coalesce_gap: u64,
+        max_run_bytes: u64,
+    ) -> VectorRuns {
         let mut plan = VectorRuns::default();
         let Some(field_idx) = self.fields.iter().position(|name| name == field) else {
             return plan;
@@ -6146,8 +6606,8 @@ impl DocVectors {
             let mut run_end = run_start + 1;
             while run_end < plan.wanted.len()
                 && self.offsets[plan.wanted[run_end]]
-                    <= end_of(plan.wanted[run_end - 1]) + Self::COALESCE_GAP
-                && end_of(plan.wanted[run_end]) - first <= Self::MAX_RUN_BYTES
+                    <= end_of(plan.wanted[run_end - 1]) + coalesce_gap
+                && end_of(plan.wanted[run_end]) - first <= max_run_bytes
             {
                 run_end += 1;
             }
@@ -6156,6 +6616,195 @@ impl DocVectors {
             run_start = run_end;
         }
         plan
+    }
+
+    /// Score `field`'s vectors for `doc_seqs` (ascending) against `query`
+    /// directly from a whole local `doc_vectors.bin`, returning `(top_k,
+    /// vectors_scored)` (#986).
+    ///
+    /// Uses a tighter local coalesce gap ([`Self::LOCAL_COALESCE_GAP`]),
+    /// aligned zero-copy reads into `Vec<f32>` via `bytemuck`, a fused
+    /// single-pass unit-query cosine kernel, and `rayon` parallelism across
+    /// runs on Unix (`FileExt::read_exact_at`).
+    pub fn score_field_vectors_topk(
+        &self,
+        field: &str,
+        doc_seqs: &[u32],
+        query: &[f32],
+        k: usize,
+    ) -> Result<(Vec<(u32, f64)>, usize), KoshaError> {
+        self.score_field_vectors_topk_with_metric(field, doc_seqs, query, k, DistanceMetric::Cosine)
+    }
+
+    pub fn score_field_vectors_topk_with_metric(
+        &self,
+        field: &str,
+        doc_seqs: &[u32],
+        query: &[f32],
+        k: usize,
+        metric: DistanceMetric,
+    ) -> Result<(Vec<(u32, f64)>, usize), KoshaError> {
+        let plan = self.field_vector_runs_with(
+            field,
+            doc_seqs,
+            Self::LOCAL_COALESCE_GAP,
+            Self::LOCAL_MAX_RUN_BYTES,
+        );
+        if plan.wanted.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        let unit_q = (metric == DistanceMetric::Cosine)
+            .then(|| unit_query_vector(query))
+            .flatten();
+        let q_dim = query.len();
+        let file = fs::File::open(self.segment_dir.join(DOC_VECTORS_FILE))?;
+
+        let eval = |v: &[f32]| -> f64 {
+            match metric {
+                DistanceMetric::Cosine => match unit_q.as_deref() {
+                    Some(uq) => cosine_against_unit_query(uq, v),
+                    None => 0.0,
+                },
+                DistanceMetric::EuclideanSquared => {
+                    -(kosha_vector_spfresh::l2_squared(query, v) as f64)
+                }
+                DistanceMetric::DotProduct => kosha_vector_spfresh::dot(query, v) as f64,
+            }
+        };
+
+        let score_buf = |run_start: usize,
+                         run_end: usize,
+                         span_start: u64,
+                         buf_f32: &[f32],
+                         scratch: &mut Vec<f32>,
+                         out: &mut Vec<(u32, f64)>|
+         -> usize {
+            let bytes = bytemuck::cast_slice::<f32, u8>(buf_f32);
+            let mut count = 0usize;
+            for &i in &plan.wanted[run_start..run_end] {
+                let dim = self.entries[i].2 as usize;
+                if dim != q_dim {
+                    continue;
+                }
+                count += 1;
+                let doc_seq = self.entries[i].0;
+                let at = (self.offsets[i] - span_start) as usize;
+                let sim = if cfg!(target_endian = "little") && at.is_multiple_of(4) {
+                    let f32_at = at / 4;
+                    eval(&buf_f32[f32_at..f32_at + dim])
+                } else {
+                    scratch.clear();
+                    scratch.extend(
+                        bytes[at..at + dim * 4]
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|b| f32::from_le_bytes(*b)),
+                    );
+                    eval(scratch)
+                };
+                out.push((doc_seq, sim));
+            }
+            count
+        };
+
+        #[cfg(unix)]
+        {
+            use rayon::prelude::*;
+            use std::os::unix::fs::FileExt;
+
+            if plan.runs.len() >= 2 && plan.wanted.len() >= 64 {
+                type RunTopK = (Vec<(u32, f64)>, usize);
+                let per_run: Result<Vec<RunTopK>, KoshaError> = plan
+                    .runs
+                    .par_iter()
+                    .zip(plan.ranges.par_iter())
+                    .map(|(&(run_start, run_end), &(span_start, span_end))| {
+                        let span_len = (span_end - span_start) as usize;
+                        let mut buf_f32 = vec![0.0f32; span_len.div_ceil(4)];
+                        let byte_buf =
+                            &mut bytemuck::cast_slice_mut::<f32, u8>(&mut buf_f32)[..span_len];
+                        file.read_exact_at(byte_buf, span_start)?;
+                        let mut scratch = Vec::new();
+                        let mut local = Vec::with_capacity(run_end - run_start);
+                        let count = score_buf(
+                            run_start,
+                            run_end,
+                            span_start,
+                            &buf_f32,
+                            &mut scratch,
+                            &mut local,
+                        );
+                        Ok((top_k_by_score_then_id(local, k), count))
+                    })
+                    .collect();
+                let per_run = per_run?;
+                let mut total_scored = 0usize;
+                let mut merged = Vec::with_capacity(per_run.len().saturating_mul(k.min(256)));
+                for (hits, count) in per_run {
+                    total_scored += count;
+                    merged.extend(hits);
+                }
+                return Ok((top_k_by_score_then_id(merged, k), total_scored));
+            }
+
+            let mut buf_f32: Vec<f32> = Vec::new();
+            let mut scratch: Vec<f32> = Vec::new();
+            let mut scored: Vec<(u32, f64)> = Vec::with_capacity(plan.wanted.len());
+            let mut total_scored = 0usize;
+            for (&(run_start, run_end), &(span_start, span_end)) in
+                plan.runs.iter().zip(&plan.ranges)
+            {
+                let span_len = (span_end - span_start) as usize;
+                let needed_f32 = span_len.div_ceil(4);
+                if buf_f32.len() < needed_f32 {
+                    buf_f32.resize(needed_f32, 0.0);
+                }
+                let byte_buf = &mut bytemuck::cast_slice_mut::<f32, u8>(&mut buf_f32[..needed_f32])
+                    [..span_len];
+                file.read_exact_at(byte_buf, span_start)?;
+                total_scored += score_buf(
+                    run_start,
+                    run_end,
+                    span_start,
+                    &buf_f32[..needed_f32],
+                    &mut scratch,
+                    &mut scored,
+                );
+            }
+            Ok((top_k_by_score_then_id(scored, k), total_scored))
+        }
+
+        #[cfg(not(unix))]
+        {
+            let mut file = file;
+            let mut buf_f32: Vec<f32> = Vec::new();
+            let mut scratch: Vec<f32> = Vec::new();
+            let mut scored: Vec<(u32, f64)> = Vec::with_capacity(plan.wanted.len());
+            let mut total_scored = 0usize;
+            for (&(run_start, run_end), &(span_start, span_end)) in
+                plan.runs.iter().zip(&plan.ranges)
+            {
+                let span_len = (span_end - span_start) as usize;
+                let needed_f32 = span_len.div_ceil(4);
+                if buf_f32.len() < needed_f32 {
+                    buf_f32.resize(needed_f32, 0.0);
+                }
+                file.seek(SeekFrom::Start(span_start))?;
+                let byte_buf = &mut bytemuck::cast_slice_mut::<f32, u8>(&mut buf_f32[..needed_f32])
+                    [..span_len];
+                file.read_exact(byte_buf)?;
+                total_scored += score_buf(
+                    run_start,
+                    run_end,
+                    span_start,
+                    &buf_f32[..needed_f32],
+                    &mut scratch,
+                    &mut scored,
+                );
+            }
+            Ok((top_k_by_score_then_id(scored, k), total_scored))
+        }
     }
 
     /// Decode every run of `plan`, reading its bytes into the buffer with
@@ -6192,12 +6841,22 @@ impl DocVectors {
     /// over: reading 64 KiB costs about what one more seek does.
     pub const COALESCE_GAP: u64 = 64 * 1024;
 
+    /// Tighter gap cap for whole local-file exact kNN (#986): at 1,536-d
+    /// (6 KiB/vector) and 20% selectivity the average gap is 24 KiB, so a
+    /// 64 KiB gap reads 100% of `doc_vectors.bin`. On local NVMe/page cache,
+    /// skipping gaps over 8 KiB with `pread` avoids reading rejected vectors.
+    pub const LOCAL_COALESCE_GAP: u64 = 8 * 1024;
+
     /// Most bytes one run reads at once. Without a cap a dense candidate
     /// set (every document of a one-matter segment) is a single run the
     /// size of the whole file — a 2 GB buffer for one segment's exact kNN.
     /// 8 MiB is ~2,700 768-dim vectors per read: still a few large
     /// sequential reads, at a bounded heap cost per scoring thread.
     pub const MAX_RUN_BYTES: u64 = 8 * 1024 * 1024;
+
+    /// Per-run ceiling for parallel local-file exact kNN (#986), keeping
+    /// chunks fine-grained enough for rayon work-stealing across cores.
+    pub const LOCAL_MAX_RUN_BYTES: u64 = 512 * 1024;
 
     pub fn len(&self) -> usize {
         self.entries.len()
@@ -6214,13 +6873,56 @@ pub fn segment_uses_doc_vectors(segment_dir: &Path) -> bool {
     SegmentReader::read_footer(segment_dir).is_ok_and(|footer| footer.doc_vectors)
 }
 
+/// Pre-normalize a query vector once for repeated cosine comparisons (#986).
+/// Returns `None` for zero-norm or non-finite queries (which have similarity `0.0`).
+fn unit_query_vector(query: &[f32]) -> Option<Vec<f32>> {
+    let n = kosha_vector_spfresh::dot(query, query).sqrt();
+    if n == 0.0 || !n.is_finite() {
+        return None;
+    }
+    let inv = 1.0 / n;
+    Some(query.iter().map(|&x| x * inv).collect())
+}
+
+/// Fused single-pass 8-lane cosine similarity between a pre-normalized query
+/// vector and a raw document vector (#986).
+fn cosine_against_unit_query(unit_q: &[f32], v: &[f32]) -> f64 {
+    debug_assert_eq!(unit_q.len(), v.len());
+    let mut dot_acc = [0.0f32; 8];
+    let mut norm_acc = [0.0f32; 8];
+    let (cq, rq) = unit_q.as_chunks::<8>();
+    let (cv, rv) = v.as_chunks::<8>();
+    for (xq, xv) in cq.iter().zip(cv.iter()) {
+        for l in 0..8 {
+            dot_acc[l] += xq[l] * xv[l];
+            norm_acc[l] += xv[l] * xv[l];
+        }
+    }
+    let mut d = ((dot_acc[0] + dot_acc[1]) + (dot_acc[2] + dot_acc[3]))
+        + ((dot_acc[4] + dot_acc[5]) + (dot_acc[6] + dot_acc[7]));
+    let mut nv2 = ((norm_acc[0] + norm_acc[1]) + (norm_acc[2] + norm_acc[3]))
+        + ((norm_acc[4] + norm_acc[5]) + (norm_acc[6] + norm_acc[7]));
+    for (&x, &y) in rq.iter().zip(rv.iter()) {
+        d += x * y;
+        nv2 += y * y;
+    }
+    let nv = nv2.sqrt();
+    if nv == 0.0 {
+        return 0.0;
+    }
+    (d / nv).clamp(-1.0, 1.0) as f64
+}
+
 /// The clustering config every vector column's index is built with.
-fn vector_cluster_config(dim: usize) -> kosha_vector_spfresh::ClusterIndexConfig {
+fn vector_cluster_config_with(
+    dim: usize,
+    reassign_radius: Option<usize>,
+) -> kosha_vector_spfresh::ClusterIndexConfig {
     let mut config = kosha_vector_spfresh::ClusterIndexConfig::new(dim);
     if !vector_build_refine() {
         config.build_refine_rounds = 0;
     }
-    if let Some(radius) = vector_reassign_radius() {
+    if let Some(radius) = reassign_radius.or_else(vector_reassign_radius) {
         config.reassign_radius = radius;
     }
     config
@@ -6279,6 +6981,14 @@ fn parse_vector_build_refine(raw: Option<&str>) -> bool {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Overrides [`vector_write_version`] on this thread, so one test
+    /// process can check every version.
+    static TEST_VECTOR_WRITE_VERSION: std::cell::Cell<Option<u32>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// The vector-index version `finalize` writes — `KOSHA_VECTOR_WRITE_VERSION`,
 /// accepted values `1` (legacy flat, no magic — full parse + `build_hnsw` on
 /// every open), `2` (posting-based, raw magnitudes), `3` (posting-based,
@@ -6293,6 +7003,10 @@ fn parse_vector_build_refine(raw: Option<&str>) -> bool {
 /// until the whole fleet reads it. Read once (segments are finalized
 /// frequently).
 fn vector_write_version() -> u32 {
+    #[cfg(test)]
+    if let Some(version) = TEST_VECTOR_WRITE_VERSION.with(std::cell::Cell::get) {
+        return version;
+    }
     static VERSION: OnceLock<u32> = OnceLock::new();
     *VERSION.get_or_init(|| match std::env::var("KOSHA_VECTOR_WRITE_VERSION").ok().as_deref() {
         Some("1") => 1,
@@ -7139,7 +7853,7 @@ struct PostingsCache<K, V> {
     max_bytes: usize,
     /// Boxed: a segment embeds three text caches, and inline state would
     /// make `InvertedAccess`'s variants lopsided.
-    state: Box<Mutex<PostingsCacheState<K, V>>>,
+    state: Box<RwLock<PostingsCacheState<K, V>>>,
     /// Account for [`Self::insert`]; the shared vector cache has none and
     /// takes each segment's account per entry ([`Self::insert_for`]).
     account: Option<SharedAccount>,
@@ -7232,7 +7946,7 @@ impl<K: Copy + Eq + std::hash::Hash, V: Clone> PostingsCache<K, V> {
     ) -> Self {
         Self {
             max_bytes,
-            state: Box::new(Mutex::new(PostingsCacheState {
+            state: Box::new(RwLock::new(PostingsCacheState {
                 entries: HashMap::new(),
                 recency: StampedFifo::new(),
                 total_bytes: 0,
@@ -7249,7 +7963,7 @@ impl<K: Copy + Eq + std::hash::Hash, V: Clone> PostingsCache<K, V> {
         if self.max_bytes == 0 {
             return None;
         }
-        let mut guard = self.state.lock().unwrap();
+        let mut guard = self.state.write().unwrap();
         let st = &mut *guard;
         let entry = st.entries.get_mut(&key)?;
         self.counters.hits.fetch_add(1, Ordering::Relaxed);
@@ -7266,7 +7980,7 @@ impl<K: Copy + Eq + std::hash::Hash, V: Clone> PostingsCache<K, V> {
     /// it is cached must pin it with [`Self::get`] instead (finding 31).
     #[cfg_attr(not(test), allow(dead_code))]
     fn contains(&self, key: K) -> bool {
-        self.max_bytes != 0 && self.state.lock().unwrap().entries.contains_key(&key)
+        self.max_bytes != 0 && self.state.read().unwrap().entries.contains_key(&key)
     }
 
     /// Second-touch admission for the text caches: see
@@ -7291,7 +8005,7 @@ impl<K: Copy + Eq + std::hash::Hash, V: Clone> PostingsCache<K, V> {
     /// history without disturbing anything.
     fn admit_on_miss_within(&self, key: K, window: usize) -> bool {
         self.counters.misses.fetch_add(1, Ordering::Relaxed);
-        let mut guard = self.state.lock().unwrap();
+        let mut guard = self.state.write().unwrap();
         let st = &mut *guard;
         if st.misses.remove(&key).is_some() {
             return true;
@@ -7331,7 +8045,7 @@ impl<K: Copy + Eq + std::hash::Hash, V: Clone> PostingsCache<K, V> {
     /// query re-read and re-decoded ~700 MB.
     fn vector_miss_window(&self, estimate: usize) -> usize {
         let mean = {
-            let st = self.state.lock().unwrap();
+            let st = self.state.read().unwrap();
             if st.entries.is_empty() {
                 estimate
             } else {
@@ -7370,7 +8084,7 @@ impl<K: Copy + Eq + std::hash::Hash, V: Clone> PostingsCache<K, V> {
         let mut gone: Vec<CacheEntry<V>> = Vec::new();
         let mut evictions = 0u64;
         {
-            let mut guard = self.state.lock().unwrap();
+            let mut guard = self.state.write().unwrap();
             let st = &mut *guard;
             let stamp = st.recency.stamp(key);
             let entry = CacheEntry {
@@ -7426,7 +8140,7 @@ impl<K: Copy + Eq + std::hash::Hash, V: Clone> PostingsCache<K, V> {
     fn remove_where(&self, doomed: impl Fn(&K) -> bool) {
         let removed = {
             // Reachable from `Drop`: a poisoned lock must not panic there.
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
             let st = &mut *guard;
             let removed: Vec<CacheEntry<V>> = st
                 .entries
@@ -7446,7 +8160,7 @@ impl<K: Copy + Eq + std::hash::Hash, V: Clone> PostingsCache<K, V> {
 
     /// Bytes held by the entries `selected` picks. O(entries).
     fn resident_bytes_where(&self, selected: impl Fn(&K) -> bool) -> usize {
-        let st = self.state.lock().unwrap();
+        let st = self.state.read().unwrap();
         st.entries
             .iter()
             .filter(|(key, _)| selected(key))
@@ -7484,7 +8198,7 @@ impl<K, V> Drop for PostingsCache<K, V> {
         // Taken under the lock, reported outside it (same lock-order
         // discipline as `insert_for`).
         let gone: Vec<CacheEntry<V>> = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
             st.entries.drain().map(|(_, entry)| entry).collect()
         };
         self.counters
@@ -8968,6 +9682,19 @@ enum TermDictionaryInner<'a> {
     Sorted(Vec<&'a str>),
 }
 
+impl TermDictionary<'_> {
+    /// Encoded posting-span byte length of term `i` (zero-I/O frequency proxy
+    /// for ranking capped prefix expansions, #945).
+    pub fn postings_len(&self, i: usize) -> u32 {
+        match &self.0 {
+            TermDictionaryInner::Lazy(lazy) => lazy.raw_entry(i).3 as u32,
+            TermDictionaryInner::Split(split) => split.monolithic_raw_entry(i).4 as u32,
+            TermDictionaryInner::Blocked(arena) => arena.postings_len(i),
+            TermDictionaryInner::Sorted(_) => 0,
+        }
+    }
+}
+
 impl kosha_core::fuzzy::SortedTerms for TermDictionary<'_> {
     fn term_count(&self) -> usize {
         match &self.0 {
@@ -9394,6 +10121,8 @@ struct LazyVectorIndex {
     /// The column's field name, from the footer (`None` for a legacy
     /// segment's unnamed index) — what `doc_vectors.bin` is keyed by.
     field: Option<String>,
+    /// Distance metric this column was clustered and encoded under (#815).
+    metric: DistanceMetric,
 }
 
 impl LazyVectorIndex {
@@ -9404,6 +10133,26 @@ impl LazyVectorIndex {
         version: u32,
         parsed: Vec<VectorPostingIndex>,
         field: Option<String>,
+    ) -> Self {
+        Self::from_parsed_with_metric(
+            idx_path,
+            slot,
+            dim,
+            version,
+            parsed,
+            field,
+            DistanceMetric::Cosine,
+        )
+    }
+
+    fn from_parsed_with_metric(
+        idx_path: &Path,
+        slot: u32,
+        dim: u32,
+        version: u32,
+        parsed: Vec<VectorPostingIndex>,
+        field: Option<String>,
+        metric: DistanceMetric,
     ) -> Self {
         let dim = dim as usize;
         let mut centroids = Vec::with_capacity(parsed.len() * dim);
@@ -9429,7 +10178,8 @@ impl LazyVectorIndex {
                 p90s.push(p90);
             }
         }
-        let unit_norm = is_unit_norm_vector_index_version(version);
+        let unit_norm =
+            metric == DistanceMetric::Cosine && is_unit_norm_vector_index_version(version);
         let centroid_codes = (unit_norm && knn_plan_i8_from_env())
             .then(|| CentroidCodes::build(&centroids, dim))
             .flatten();
@@ -9457,6 +10207,7 @@ impl LazyVectorIndex {
             quantized: is_quantized_vector_index_version(version),
             rabitq: is_rabitq_vector_index_version(version),
             field,
+            metric,
         }
     }
 
@@ -9927,12 +10678,18 @@ pub struct VectorFieldIndex {
     /// legitimately, while a degraded one is silently missing real results
     /// and must be counted in `SearchResult::knn_degraded_segments`.
     degraded: bool,
+    /// Distance metric this column was indexed under (#815).
+    metric: DistanceMetric,
 }
 
 impl VectorFieldIndex {
     /// Served by the lazy v2 posting index (rather than [`Self::flat`]).
     pub fn has_lazy_index(&self) -> bool {
         self.lazy.is_some()
+    }
+    /// Distance metric recorded for this column (#815).
+    pub fn distance_metric(&self) -> DistanceMetric {
+        self.metric
     }
     /// The lazy index holds quantized codes (i8 or RaBitQ), whose probe
     /// scores are estimates until rescored from `doc_vectors.bin`.
@@ -10899,11 +11656,54 @@ pub struct TierHead<'a> {
     pub frontier: &'a [(u32, u32)],
 }
 
+/// Lazy one-shot cache that only stores `Ok` initializations: unlike a bare
+/// `OnceLock::get_or_init`, a failed open (e.g. a file not yet hydrated from
+/// S3) is never frozen permanently, while steady-state warm reads hit a single
+/// lock-free `OnceLock::get()` load.
+struct LazyLoaded<T> {
+    value: OnceLock<T>,
+    init_lock: Mutex<()>,
+}
+
+impl<T> LazyLoaded<T> {
+    fn new(v: T) -> Self {
+        let value = OnceLock::new();
+        let _ = value.set(v);
+        Self {
+            value,
+            init_lock: Mutex::new(()),
+        }
+    }
+
+    fn empty() -> Self {
+        Self {
+            value: OnceLock::new(),
+            init_lock: Mutex::new(()),
+        }
+    }
+
+    fn get(&self) -> Option<&T> {
+        self.value.get()
+    }
+
+    fn get_or_try_init<E>(&self, f: impl FnOnce() -> Result<T, E>) -> Result<&T, E> {
+        if let Some(v) = self.value.get() {
+            return Ok(v);
+        }
+        let _guard = self.init_lock.lock().unwrap();
+        if let Some(v) = self.value.get() {
+            return Ok(v);
+        }
+        let v = f()?;
+        Ok(self.value.get_or_init(|| v))
+    }
+}
+
 pub struct SegmentReader {
     segment_dir: PathBuf,
     footer: Arc<Footer>,
-    doc_store: DocStoreAccess,
-    inverted: InvertedAccess,
+    doc_store: LazyLoaded<DocStoreAccess>,
+    inverted: LazyLoaded<InvertedAccess>,
     filters: LazyFilters,
     /// The segment's vector columns (#204), empty unless opened with
     /// `load_vectors`. Each is loaded on first use.
@@ -11073,6 +11873,30 @@ impl SegmentReader {
         footer: Option<Arc<Footer>>,
         postings_account: Option<Arc<dyn PostingsMemoryAccount + Send + Sync>>,
     ) -> Result<Self, KoshaError> {
+        Self::open_with_arc_footer_lazy(
+            segment_dir,
+            load_vectors,
+            footer,
+            postings_account,
+            true,
+            true,
+        )
+    }
+
+    /// Like [`Self::open_with_arc_footer`], but lets filter-only / agg-only
+    /// queries defer opening `inverted.idx` (`load_inverted = false`) and/or
+    /// `doc_store.offsets` (`load_doc_store = false`) so cold searches never
+    /// download or parse files they do not read (#701). Subsequent queries
+    /// hitting the same cached reader load them on demand via
+    /// [`Self::ensure_inverted_loaded`] / [`Self::ensure_doc_store_loaded`].
+    pub fn open_with_arc_footer_lazy(
+        segment_dir: PathBuf,
+        load_vectors: bool,
+        footer: Option<Arc<Footer>>,
+        postings_account: Option<Arc<dyn PostingsMemoryAccount + Send + Sync>>,
+        load_inverted: bool,
+        load_doc_store: bool,
+    ) -> Result<Self, KoshaError> {
         let footer = resolve_open_footer_arc(&segment_dir, footer)?;
         let posting_spans = footer.posting_blobs_raw;
         let filters = LazyFilters {
@@ -11086,24 +11910,28 @@ impl SegmentReader {
         } else {
             Vec::new()
         };
-        let doc_store = match &footer.doc_store_compression {
-            None => match try_read_doc_index(&segment_dir, footer.doc_count) {
-                Some(index) => DocStoreAccess::Lazy {
-                    doc_store_path: segment_dir.join("doc_store.bin"),
-                    index,
-                    decoder: None,
-                },
-                None => DocStoreAccess::Eager(Self::read_doc_store_for_fallback(&segment_dir)?),
-            },
-            Some(compression) => {
-                Self::open_compressed_doc_store(&segment_dir, &footer, compression)?
+        let doc_store = if load_doc_store {
+            LazyLoaded::new(Self::open_doc_store_access(&segment_dir, &footer)?)
+        } else {
+            LazyLoaded::empty()
+        };
+        let inverted = if load_inverted {
+            if let Some(analysis) = &footer.analysis {
+                analysis.check_supported(None)?;
             }
+            LazyLoaded::new(Self::read_inverted(
+                &segment_dir,
+                postings_account.clone(),
+                posting_spans,
+            )?)
+        } else {
+            LazyLoaded::empty()
         };
         Ok(Self {
             segment_dir: segment_dir.clone(),
             footer,
             doc_store,
-            inverted: Self::read_inverted(&segment_dir, postings_account.clone(), posting_spans)?,
+            inverted,
             filters,
             vector_slots,
             vector_cache: shared_vector_cache(),
@@ -11119,6 +11947,65 @@ impl SegmentReader {
                 &LATE_INTERACTION_POSTINGS_COUNTERS,
             ),
         })
+    }
+
+    fn open_doc_store_access(
+        segment_dir: &Path,
+        footer: &Footer,
+    ) -> Result<DocStoreAccess, KoshaError> {
+        match &footer.doc_store_compression {
+            None => match try_read_doc_index(segment_dir, footer.doc_count) {
+                Some(index) => Ok(DocStoreAccess::Lazy {
+                    doc_store_path: segment_dir.join("doc_store.bin"),
+                    index,
+                    decoder: None,
+                }),
+                None => Ok(DocStoreAccess::Eager(Self::read_doc_store_for_fallback(
+                    segment_dir,
+                )?)),
+            },
+            Some(compression) => Self::open_compressed_doc_store(segment_dir, footer, compression),
+        }
+    }
+
+    fn doc_store_loaded(&self) -> Result<&DocStoreAccess, KoshaError> {
+        self.doc_store
+            .get_or_try_init(|| Self::open_doc_store_access(&self.segment_dir, &self.footer))
+    }
+
+    fn inverted_loaded(&self) -> Result<&InvertedAccess, KoshaError> {
+        self.inverted.get_or_try_init(|| {
+            Self::read_inverted(
+                &self.segment_dir,
+                self.postings_account.clone(),
+                self.footer.posting_blobs_raw,
+            )
+        })
+    }
+
+    /// Ensure `inverted.idx` (or `inverted.prefix`) has been opened on this reader.
+    pub fn ensure_inverted_loaded(&self) -> Result<(), KoshaError> {
+        if let Some(analysis) = &self.footer.analysis {
+            analysis.check_supported(None)?;
+        }
+        self.inverted_loaded().map(|_| ())
+    }
+
+    /// Ensure `doc_store.offsets` (or `doc_store.bin`) has been opened on this reader.
+    pub fn ensure_doc_store_loaded(&self) -> Result<(), KoshaError> {
+        self.doc_store_loaded().map(|_| ())
+    }
+
+    /// Whether `inverted.idx` (or `inverted.prefix`) is already loaded in memory
+    /// on this reader (zero disk I/O).
+    pub fn is_inverted_loaded(&self) -> bool {
+        self.inverted.get().is_some()
+    }
+
+    /// Whether `doc_store.offsets` (or `doc_store.bin`) is already loaded in
+    /// memory on this reader (zero disk I/O).
+    pub fn is_doc_store_loaded(&self) -> bool {
+        self.doc_store.get().is_some()
     }
 
     /// A compressed doc store (research #388) opens only lazily: the
@@ -11197,10 +12084,10 @@ impl SegmentReader {
     /// Bytes of the compressed doc store's dictionary held resident (0 for
     /// a raw doc store).
     pub fn doc_store_dict_bytes(&self) -> usize {
-        match &self.doc_store {
-            DocStoreAccess::Lazy {
+        match self.doc_store.get() {
+            Some(DocStoreAccess::Lazy {
                 decoder: Some(d), ..
-            } => d.dict_len(),
+            }) => d.dict_len(),
             _ => 0,
         }
     }
@@ -11235,7 +12122,7 @@ impl SegmentReader {
     /// Bytes the decoded late-interaction posting cache holds right now
     /// (#205; also what it reports to the live-bytes account).
     pub fn late_interaction_cache_resident_bytes(&self) -> usize {
-        self.multi_vector_cache.state.lock().unwrap().total_bytes
+        self.multi_vector_cache.state.read().unwrap().total_bytes
     }
 
     /// The vector columns `footer` declares, or the single unnamed legacy
@@ -11500,6 +12387,26 @@ impl SegmentReader {
         }
     }
 
+    /// Distance metric recorded in this segment's footer for `field` (#815).
+    /// `None` when the segment has no slot for `field`; legacy segments without
+    /// `vector_fields` return `Some(DistanceMetric::Cosine)`.
+    pub fn vector_field_metric(&self, field: &str) -> Option<DistanceMetric> {
+        let slot = self.vector_slot(field)?;
+        Some(
+            slot.meta
+                .as_ref()
+                .map_or(DistanceMetric::Cosine, |m| m.distance_metric),
+        )
+    }
+
+    /// Number of indexed vectors recorded in `footer.json` for `field`, when
+    /// available (non-legacy segments). Used by filtered kNN selectivity
+    /// estimation so sparse vector columns (where most docs have no vector)
+    /// are not widened against total `doc_count`.
+    pub fn vector_field_count(&self, field: &str) -> Option<u32> {
+        self.vector_slot(field)?.meta.as_ref().map(|m| m.count)
+    }
+
     /// The segment's first vector column — what the field-less kNN methods
     /// below search. Single-column segments (and every legacy segment)
     /// have only that one.
@@ -11527,6 +12434,9 @@ impl SegmentReader {
             &slot.offsets_path,
             slot.meta.as_ref().map_or(0, |m| m.slot),
             slot.meta.as_ref().map(|m| m.name.clone()),
+            slot.meta
+                .as_ref()
+                .map_or(DistanceMetric::Cosine, |m| m.distance_metric),
         )?);
         // A declared column that is neither local nor servable from its
         // offsets sidecar alone (S3 hydration fetches only the queried
@@ -11560,11 +12470,13 @@ impl SegmentReader {
         offsets_path: &Path,
         slot: u32,
         field: Option<String>,
+        metric: DistanceMetric,
     ) -> Result<VectorFieldIndex, KoshaError> {
         let empty = |degraded| VectorFieldIndex {
             lazy: None,
             flat: VectorStore::default(),
             degraded,
+            metric,
         };
         // Read only the header first — `vector.idx` is hundreds of MB to
         // GBs per segment at embedding scale, and the common case below
@@ -11582,11 +12494,18 @@ impl SegmentReader {
             // repeats the index's dim and version, plus whichever postings
             // it fetched into the span cache.
             return Ok(
-                match Self::load_vector_index_from_offsets(idx_path, offsets_path, slot, field) {
+                match Self::load_vector_index_from_offsets(
+                    idx_path,
+                    offsets_path,
+                    slot,
+                    field,
+                    metric,
+                ) {
                     Some(vi) => VectorFieldIndex {
                         lazy: Some(vi),
                         flat: VectorStore::default(),
                         degraded: false,
+                        metric,
                     },
                     None => empty(false),
                 },
@@ -11619,6 +12538,7 @@ impl SegmentReader {
                 lazy: None,
                 flat: Self::read_vectors(idx_path)?,
                 degraded: false,
+                metric,
             });
         };
 
@@ -11632,11 +12552,12 @@ impl SegmentReader {
         if let Ok(offsets_data) = fs::read(offsets_path) {
             if let Some(parsed) = parse_vector_offsets(&offsets_data, dim, version) {
                 return Ok(VectorFieldIndex {
-                    lazy: Some(LazyVectorIndex::from_parsed(
-                        idx_path, slot, dim, version, parsed, field,
+                    lazy: Some(LazyVectorIndex::from_parsed_with_metric(
+                        idx_path, slot, dim, version, parsed, field, metric,
                     )),
                     flat: VectorStore::default(),
                     degraded: false,
+                    metric,
                 });
             }
             eprintln!(
@@ -11667,6 +12588,7 @@ impl SegmentReader {
                 lazy: None,
                 flat: vs,
                 degraded: false,
+                metric,
             }),
             None => {
                 // Valid header but the body itself is truncated/corrupt —
@@ -11693,6 +12615,7 @@ impl SegmentReader {
         offsets_path: &Path,
         slot: u32,
         field: Option<String>,
+        metric: DistanceMetric,
     ) -> Option<LazyVectorIndex> {
         let data = fs::read(offsets_path).ok()?;
         if data.len() < VECTOR_OFFSETS_HEADER_LEN {
@@ -11701,8 +12624,8 @@ impl SegmentReader {
         let version = u32::from_le_bytes(data[4..8].try_into().ok()?);
         let dim = u32::from_le_bytes(data[8..12].try_into().ok()?);
         let parsed = parse_vector_offsets(&data, dim, version)?;
-        Some(LazyVectorIndex::from_parsed(
-            idx_path, slot, dim, version, parsed, field,
+        Some(LazyVectorIndex::from_parsed_with_metric(
+            idx_path, slot, dim, version, parsed, field, metric,
         ))
     }
 
@@ -11784,7 +12707,7 @@ impl SegmentReader {
         };
         fields
             .into_iter()
-            .filter(|meta| meta.offsets)
+            .filter(|meta| meta.offsets && meta.distance_metric == DistanceMetric::Cosine)
             .map(|meta| {
                 let file = meta.offsets_file();
                 let data = read(&file)?;
@@ -12245,7 +13168,14 @@ impl SegmentReader {
             .iter()
             .enumerate()
             .map(|(i, &radius)| {
-                Self::centroid_score(vi.centroid(i), unit.as_deref(), query, radius, alpha)
+                Self::centroid_score(
+                    vi.metric,
+                    vi.centroid(i),
+                    unit.as_deref(),
+                    query,
+                    radius,
+                    alpha,
+                )
             })
             .collect()
     }
@@ -12254,17 +13184,36 @@ impl SegmentReader {
     /// score comes from, whether the whole column is scored or a few of
     /// its postings, so the two are the same f32 bit for bit.
     fn centroid_score(
+        metric: DistanceMetric,
         centroid: &[f32],
         unit: Option<&[f32]>,
         query: &[f32],
         radius: f32,
         alpha: f32,
     ) -> f32 {
-        let distance = match unit {
-            Some(unit) => 1.0 - kosha_vector_spfresh::dot(unit, centroid).clamp(-1.0, 1.0),
-            None => kosha_vector_spfresh::cosine_distance(query, centroid),
-        };
-        centroid_probe_score(distance, radius, alpha)
+        match metric {
+            DistanceMetric::Cosine => {
+                let distance = match unit {
+                    Some(unit) => 1.0 - kosha_vector_spfresh::dot(unit, centroid).clamp(-1.0, 1.0),
+                    None => kosha_vector_spfresh::cosine_distance(query, centroid),
+                };
+                centroid_probe_score(distance, radius, alpha)
+            }
+            DistanceMetric::EuclideanSquared => {
+                let distance = kosha_vector_spfresh::l2_distance(query, centroid);
+                centroid_probe_score(distance, radius, alpha)
+            }
+            DistanceMetric::DotProduct => {
+                // Lower is nearer: `-dot(q, c) - alpha * ||q|| * radius`. Do NOT
+                // clamp at 0 because inner products can be arbitrarily positive.
+                let q_norm = if alpha > 0.0 && radius > 0.0 {
+                    kosha_vector_spfresh::dot(query, query).sqrt()
+                } else {
+                    0.0
+                };
+                -kosha_vector_spfresh::dot(query, centroid) - alpha * q_norm * radius
+            }
+        }
     }
 
     /// [`Self::centroid_score`] of each of `postings` (all in range), in
@@ -12281,7 +13230,14 @@ impl SegmentReader {
             .iter()
             .map(|&i| {
                 let i = i as usize;
-                Self::centroid_score(vi.centroid(i), unit.as_deref(), query, radii[i], alpha)
+                Self::centroid_score(
+                    vi.metric,
+                    vi.centroid(i),
+                    unit.as_deref(),
+                    query,
+                    radii[i],
+                    alpha,
+                )
             })
             .collect()
     }
@@ -12398,13 +13354,23 @@ impl SegmentReader {
         })
     }
 
-    /// Cosine similarity of the query to one stored f32 vector of `vi`:
-    /// a dot product against `unit` (see [`Self::unit_query`]) when the
-    /// column is unit-norm, the full cosine otherwise.
-    fn f32_similarity(lanes: DotLanes, unit: Option<&[f32]>, query: &[f32], v: &[f32]) -> f32 {
-        match unit {
-            Some(unit) => lanes.dot(unit, v).clamp(-1.0, 1.0),
-            None => lanes.cosine_similarity(query, v),
+    /// Higher-is-better rank score of `query` against one stored f32 vector of
+    /// `vi` under `metric`: cosine similarity for `Cosine`, `-‖q - v‖²` for
+    /// `EuclideanSquared`, and `dot(q, v)` for `DotProduct`.
+    fn f32_similarity(
+        metric: DistanceMetric,
+        lanes: DotLanes,
+        unit: Option<&[f32]>,
+        query: &[f32],
+        v: &[f32],
+    ) -> f32 {
+        match metric {
+            DistanceMetric::Cosine => match unit {
+                Some(unit) => lanes.dot(unit, v).clamp(-1.0, 1.0),
+                None => lanes.cosine_similarity(query, v),
+            },
+            DistanceMetric::EuclideanSquared => -lanes.l2_squared(query, v),
+            DistanceMetric::DotProduct => lanes.dot(query, v),
         }
     }
 
@@ -13058,7 +14024,28 @@ impl SegmentReader {
         doc_seqs: &[u32],
         fetch: Option<VectorSpanFetch<'_>>,
     ) -> ExactRescore {
-        self.knn_exact_scores_fetching_with(field, query, doc_seqs, fetch, false)
+        let metric = self
+            .vector_field_metric(field)
+            .unwrap_or(DistanceMetric::Cosine);
+        self.knn_exact_scores_fetching_for_metric(field, query, doc_seqs, fetch, metric)
+    }
+
+    /// [`Self::knn_exact_scores_fetching`] scoring under `metric` (higher is
+    /// better: cosine similarity for `Cosine`, `-‖q - v‖²` for
+    /// `EuclideanSquared`, and `dot(q, v)` for `DotProduct`, #815).
+    pub fn knn_exact_scores_fetching_for_metric(
+        &self,
+        field: &str,
+        query: &[f32],
+        doc_seqs: &[u32],
+        fetch: Option<VectorSpanFetch<'_>>,
+        metric: DistanceMetric,
+    ) -> ExactRescore {
+        self.knn_exact_scores_fetching_by(field, query, doc_seqs, fetch, |q, v| match metric {
+            DistanceMetric::Cosine => kosha_vector_spfresh::cosine_similarity(q, v) as f64,
+            DistanceMetric::EuclideanSquared => -(kosha_vector_spfresh::l2_squared(q, v) as f64),
+            DistanceMetric::DotProduct => kosha_vector_spfresh::dot(q, v) as f64,
+        })
     }
 
     /// [`Self::knn_exact_scores_fetching`] scoring by squared Euclidean
@@ -13072,13 +14059,23 @@ impl SegmentReader {
         fetch: Option<VectorSpanFetch<'_>>,
         euclidean: bool,
     ) -> ExactRescore {
-        let score = |q: &[f32], v: &[f32]| {
+        self.knn_exact_scores_fetching_by(field, query, doc_seqs, fetch, |q, v| {
             if euclidean {
                 euclidean_score(q, v)
             } else {
                 kosha_vector_spfresh::cosine_similarity(q, v) as f64
             }
-        };
+        })
+    }
+
+    fn knn_exact_scores_fetching_by(
+        &self,
+        field: &str,
+        query: &[f32],
+        doc_seqs: &[u32],
+        fetch: Option<VectorSpanFetch<'_>>,
+        score: impl Fn(&[f32], &[f32]) -> f64,
+    ) -> ExactRescore {
         let mut wanted: Vec<u32> = doc_seqs.to_vec();
         wanted.sort_unstable();
         wanted.dedup();
@@ -13273,7 +14270,7 @@ impl SegmentReader {
                 &mut scan,
                 &held,
                 range_idx,
-                |v| Self::f32_similarity(lanes, unit.as_deref(), query, v),
+                |v| Self::f32_similarity(vi.metric, lanes, unit.as_deref(), query, v),
                 |id, sim, err| sink.push(id, sim, err),
             );
             if let Err(e) = scanned {
@@ -13353,48 +14350,76 @@ impl SegmentReader {
         if !dv.has_field(field) {
             return None;
         }
+        let metric = self
+            .vector_field_metric(field)
+            .unwrap_or(DistanceMetric::Cosine);
+        if whole {
+            return match dv
+                .score_field_vectors_topk_with_metric(field, candidates, query, k, metric)
+            {
+                Ok((hits, vectors_scored)) => Some(ExactKnnResult {
+                    hits,
+                    vectors_scored,
+                    postings_hydrated: 0,
+                    source: ExactKnnSource::Sidecar,
+                }),
+                Err(e) => {
+                    eprintln!(
+                        "WARN: exact kNN could not read {DOC_VECTORS_FILE} of {} (whole file): {e} — scoring from vector postings instead",
+                        self.segment_dir.display(),
+                    );
+                    None
+                }
+            };
+        }
+        let unit_q = (metric == DistanceMetric::Cosine)
+            .then(|| unit_query_vector(query))
+            .flatten();
         let mut scored: Vec<(u32, f64)> = Vec::with_capacity(candidates.len());
         // A stray vector of another dimension was never indexed (see
         // `SegmentWriter::unindexed_vectors`), so it is not a candidate on
         // the probe path either.
         let score = |doc_seq: u32, v: &[f32]| {
             if v.len() == query.len() {
-                scored.push((
-                    doc_seq,
-                    kosha_vector_spfresh::cosine_similarity(query, v) as f64,
-                ));
+                let s = match metric {
+                    DistanceMetric::Cosine => match unit_q.as_deref() {
+                        Some(uq) => cosine_against_unit_query(uq, v),
+                        None => 0.0,
+                    },
+                    DistanceMetric::EuclideanSquared => {
+                        -(kosha_vector_spfresh::l2_squared(query, v) as f64)
+                    }
+                    DistanceMetric::DotProduct => kosha_vector_spfresh::dot(query, v) as f64,
+                };
+                scored.push((doc_seq, s));
             }
         };
-        let visited = if whole {
-            dv.visit_field_vectors(field, candidates, score)
-        } else {
-            let ranges = dv.field_vector_ranges(field, candidates);
-            let mut spans = span_cache::SpanIndex::load(&self.segment_dir, DOC_VECTORS_FILE);
-            let _held = if let Some(fetch) = fetch {
-                let missing: Vec<(u64, u64)> = ranges
-                    .iter()
-                    .copied()
-                    .filter(|&(start, end)| !spans.covers(start, end))
-                    .collect();
-                if !missing.is_empty() {
-                    // Held until the vectors below are read: the reloaded
-                    // index sees what the fetch left only in memory.
-                    let _held = fetch(&self.segment_dir, DOC_VECTORS_FILE, &missing);
-                    spans = span_cache::SpanIndex::load(&self.segment_dir, DOC_VECTORS_FILE);
-                    Some(_held)
-                } else {
-                    None
-                }
+        let ranges = dv.field_vector_ranges(field, candidates);
+        let mut spans = span_cache::SpanIndex::load(&self.segment_dir, DOC_VECTORS_FILE);
+        let _held = if let Some(fetch) = fetch {
+            let missing: Vec<(u64, u64)> = ranges
+                .iter()
+                .copied()
+                .filter(|&(start, end)| !spans.covers(start, end))
+                .collect();
+            if !missing.is_empty() {
+                // Held until the vectors below are read: the reloaded
+                // index sees what the fetch left only in memory.
+                let _held = fetch(&self.segment_dir, DOC_VECTORS_FILE, &missing);
+                spans = span_cache::SpanIndex::load(&self.segment_dir, DOC_VECTORS_FILE);
+                Some(_held)
             } else {
                 None
-            };
-            dv.visit_field_vectors_cached(&spans, field, candidates, score)
+            }
+        } else {
+            None
         };
+        let visited = dv.visit_field_vectors_cached(&spans, field, candidates, score);
         match visited {
             Ok(_) => {
                 let vectors_scored = scored.len();
                 Some(ExactKnnResult {
-                    hits: top_k_by_score(scored, k),
+                    hits: top_k_by_score_then_id(scored, k),
                     vectors_scored,
                     postings_hydrated: 0,
                     source: ExactKnnSource::Sidecar,
@@ -13402,9 +14427,8 @@ impl SegmentReader {
             }
             Err(e) => {
                 eprintln!(
-                    "WARN: exact kNN could not read {DOC_VECTORS_FILE} of {} ({}): {e} — scoring from vector postings instead",
+                    "WARN: exact kNN could not read {DOC_VECTORS_FILE} of {} (cached ranges): {e} — scoring from vector postings instead",
                     self.segment_dir.display(),
-                    if whole { "whole file" } else { "cached ranges" },
                 );
                 None
             }
@@ -13503,7 +14527,8 @@ impl SegmentReader {
         }
         let lanes = DotLanes::from_env();
         let unit = Self::unit_query(vi, query);
-        let similarity = |v: &[f32]| Self::f32_similarity(lanes, unit.as_deref(), query, v);
+        let similarity =
+            |v: &[f32]| Self::f32_similarity(vi.metric, lanes, unit.as_deref(), query, v);
         let probe = Self::probe_query(vi, query);
         let mut scan = PostingScan::new(&self.segment_dir, vi, &probe, accept);
         scan.stats.rank_nanos += rank_nanos;
@@ -13514,9 +14539,15 @@ impl SegmentReader {
             for &range_idx in &ranking.budgeted {
                 if let Some(theta) = sink.kth_lower() {
                     let i = range_idx as usize;
-                    let distance =
-                        Self::centroid_score(vi.centroid(i), unit.as_deref(), query, 0.0, 0.0);
-                    if bound_stop(theta, distance, vi.radii[i], alpha) {
+                    if bound_stop_for(
+                        vi.metric,
+                        theta,
+                        vi.centroid(i),
+                        unit.as_deref(),
+                        query,
+                        vi.radii[i],
+                        alpha,
+                    ) {
                         scan.stats.bound_skips += 1;
                         continue;
                     }
@@ -13651,7 +14682,7 @@ impl SegmentReader {
                 .iter()
                 .enumerate()
                 .map(|(i, &radius)| {
-                    Self::centroid_score(vi.centroid(i), unit, query, radius, alpha)
+                    Self::centroid_score(vi.metric, vi.centroid(i), unit, query, radius, alpha)
                 })
                 .collect();
             KnnSegmentRanking::new(scores, f32::INFINITY, rank)
@@ -13664,26 +14695,60 @@ impl SegmentReader {
             // parsers accept it) has a centroid per posting and nothing in
             // the matrix to tell them apart by: rank the empty rows.
             let rows = vec![Vec::new(); vi.ranges.len()];
-            if vi.unit_norm {
-                kosha_vector_spfresh::nearest_centroids_dot(&rows, query, rank)
-            } else {
-                kosha_vector_spfresh::nearest_centroids(&rows, query, rank)
+            match vi.metric {
+                DistanceMetric::EuclideanSquared => {
+                    kosha_vector_spfresh::nearest_centroids_l2(&rows, query, rank)
+                }
+                DistanceMetric::DotProduct => {
+                    kosha_vector_spfresh::nearest_centroids_dot(&rows, query, rank)
+                }
+                DistanceMetric::Cosine if vi.unit_norm => {
+                    kosha_vector_spfresh::nearest_centroids_dot(&rows, query, rank)
+                }
+                DistanceMetric::Cosine => {
+                    kosha_vector_spfresh::nearest_centroids(&rows, query, rank)
+                }
             }
-        } else if vi.unit_norm {
-            kosha_vector_spfresh::nearest_centroids_dot_rows(&vi.centroids, vi.dim, query, rank)
         } else {
-            kosha_vector_spfresh::nearest_centroids_rows(&vi.centroids, vi.dim, query, rank)
+            match vi.metric {
+                DistanceMetric::EuclideanSquared => {
+                    kosha_vector_spfresh::nearest_centroids_l2_rows(
+                        &vi.centroids,
+                        vi.dim,
+                        query,
+                        rank,
+                    )
+                }
+                DistanceMetric::DotProduct => kosha_vector_spfresh::nearest_centroids_dot_rows(
+                    &vi.centroids,
+                    vi.dim,
+                    query,
+                    rank,
+                ),
+                DistanceMetric::Cosine if vi.unit_norm => {
+                    kosha_vector_spfresh::nearest_centroids_dot_rows(
+                        &vi.centroids,
+                        vi.dim,
+                        query,
+                        rank,
+                    )
+                }
+                DistanceMetric::Cosine => {
+                    kosha_vector_spfresh::nearest_centroids_rows(&vi.centroids, vi.dim, query, rank)
+                }
+            }
         };
         let budgeted = nprobe.min(candidates.len());
         let mut held =
             self.prefetch_vector_postings(vi, candidates[..budgeted].iter().copied(), fetch);
         let mut sink = CandidateSink::new(vi, k);
-        // `query` is already unit-normalized for every unit-norm column,
-        // which includes every quantized one.
+        // `query` is already unit-normalized for every unit-norm cosine column
+        // and raw for non-cosine columns.
         let probe = Self::probe_query(vi, query);
         let mut scan = PostingScan::new(&self.segment_dir, vi, &probe, accept);
         let mut postings = 0usize;
         let lanes = DotLanes::from_env();
+        let unit = vi.unit_norm.then_some(query);
         for (position, &range_idx) in candidates.iter().enumerate() {
             if position >= nprobe && sink.len() >= k {
                 break;
@@ -13699,13 +14764,7 @@ impl SegmentReader {
                 &mut scan,
                 &held,
                 range_idx,
-                |v| {
-                    if vi.unit_norm {
-                        lanes.dot(query, v).clamp(-1.0, 1.0)
-                    } else {
-                        lanes.cosine_similarity(query, v)
-                    }
-                },
+                |v| Self::f32_similarity(vi.metric, lanes, unit, query, v),
                 |id, sim, err| sink.push(id, sim, err),
             )?;
         }
@@ -13719,27 +14778,35 @@ impl SegmentReader {
     }
 
     /// `query` prepared for scoring `vi`'s postings: unit-normalized when
-    /// `vi` is quantized (whose entries score against a unit query;
-    /// otherwise unused, so not computed), plus the rotated lookup table
-    /// for a RaBitQ column (see [`rabitq_query_for`]).
+    /// `vi` is a unit-norm cosine quantized column, raw for non-cosine
+    /// quantized columns (`euclidean_squared`, `dot_product`), plus the
+    /// rotated lookup table for a RaBitQ column (see [`rabitq_query_for`]).
     fn probe_query<'q>(vi: &LazyVectorIndex, query: &'q [f32]) -> ProbeQuery<'q> {
-        let unit = if vi.quantized {
+        let unit = if vi.quantized && vi.unit_norm {
             let mut q = query.to_vec();
             kosha_vector_spfresh::normalize_in_place(&mut q);
             std::borrow::Cow::Owned(q)
         } else {
             std::borrow::Cow::Borrowed(query)
         };
+        let query_norm_sq = if vi.quantized && vi.metric == DistanceMetric::EuclideanSquared {
+            kosha_vector_spfresh::dot(&unit, &unit)
+        } else {
+            0.0
+        };
         // A query of another dimension scores nothing here, as the f32
         // paths' dimension checks would have it.
-        let rabitq = (vi.rabitq && unit.len() == vi.dim).then(|| rabitq_query_for(&unit));
+        let rabitq =
+            (vi.rabitq && unit.len() == vi.dim).then(|| rabitq_query_for(&unit, vi.unit_norm));
         let i8_error_per_scale = if vi.quantized && !vi.rabitq {
             i8_error_per_scale(&unit)
         } else {
             0.0
         };
         ProbeQuery {
+            metric: vi.metric,
             unit,
+            query_norm_sq,
             rabitq,
             i8_error_per_scale,
         }
@@ -13996,7 +15063,7 @@ impl SegmentReader {
     /// validation — order-sensitive algorithms (the WAND leapfrog join)
     /// must fall back to order-agnostic paths for those.
     pub fn has_ordered_postings(&self) -> bool {
-        !matches!(self.inverted, InvertedAccess::Eager(_))
+        !matches!(self.inverted_loaded().ok(), Some(InvertedAccess::Eager(_)))
     }
     pub fn avg_field_length(&self) -> f64 {
         self.footer.avg_field_length
@@ -14028,7 +15095,7 @@ impl SegmentReader {
         if !self.term_may_exist(term) {
             return None;
         }
-        self.inverted.postings(term)
+        self.inverted_loaded().ok()?.postings(term)
     }
 
     /// Read a term without reporting a v8 read failure on the shared reader.
@@ -14036,7 +15103,8 @@ impl SegmentReader {
         if !self.term_may_exist(term) {
             return Ok(None);
         }
-        if let InvertedAccess::Split(index) = &self.inverted {
+        let inverted = self.inverted_loaded()?;
+        if let InvertedAccess::Split(index) = inverted {
             if index.is_tiered() {
                 return match index.lookup_term(term) {
                     inverted_prefix::BlockLookup::Found(entry) => index
@@ -14057,7 +15125,7 @@ impl SegmentReader {
                 };
             }
         }
-        Ok(self.postings(term))
+        Ok(inverted.postings(term))
     }
 
     /// Batch read with the same per-call v8 failure semantics as `read_postings`.
@@ -14085,8 +15153,10 @@ impl SegmentReader {
         &'a self,
         terms: &'a [String],
     ) -> Vec<(&'a str, PostingsRef<'a>)> {
-        self.inverted
-            .postings_for_terms(terms, |term| self.term_may_exist(term))
+        match self.inverted_loaded() {
+            Ok(inv) => inv.postings_for_terms(terms, |term| self.term_may_exist(term)),
+            Err(_) => Vec::new(),
+        }
     }
 
     /// Postings for the BM25/WAND scoring pass: `(doc_id, tf)` only. On v5
@@ -14101,8 +15171,8 @@ impl SegmentReader {
     /// failure class — this is what makes presence caching safe against
     /// disk-cache eviction races). Inline formats never flag.
     pub fn take_blob_read_failure(&self) -> bool {
-        match &self.inverted {
-            InvertedAccess::Split(split) => split.take_blob_read_failure(),
+        match self.inverted.get() {
+            Some(InvertedAccess::Split(split)) => split.take_blob_read_failure(),
             _ => false,
         }
     }
@@ -14110,8 +15180,8 @@ impl SegmentReader {
     /// Peek at whether a blob or blocked-dictionary read failure is pending
     /// without clearing the flag (so a subsequent scoring pass still drains it).
     pub fn has_blob_read_failure(&self) -> bool {
-        match &self.inverted {
-            InvertedAccess::Split(split) => split.has_blob_read_failure(),
+        match self.inverted.get() {
+            Some(InvertedAccess::Split(split)) => split.has_blob_read_failure(),
             _ => false,
         }
     }
@@ -14119,13 +15189,13 @@ impl SegmentReader {
     /// Whether this segment's inverted index uses split posting-blob shards
     /// (v3+), answered from the already-open TOC without re-reading disk.
     pub fn is_split_inverted(&self) -> bool {
-        matches!(self.inverted, InvertedAccess::Split(_))
+        matches!(self.inverted_loaded().ok(), Some(InvertedAccess::Split(_)))
     }
 
     /// Posting-blob shard count from the already-open split TOC, or `None`
     /// for non-split segments.
     pub fn posting_blob_shard_count(&self) -> Option<usize> {
-        match &self.inverted {
+        match self.inverted_loaded().ok()? {
             InvertedAccess::Split(split) => Some(split.shard_count()),
             _ => None,
         }
@@ -14134,7 +15204,10 @@ impl SegmentReader {
     /// Whether this segment's inverted index uses the v9 blocked dictionary
     /// + sparse prefix index.
     pub fn is_blocked_inverted(&self) -> bool {
-        matches!(&self.inverted, InvertedAccess::Split(split) if split.is_blocked())
+        matches!(
+            self.inverted_loaded().ok(),
+            Some(InvertedAccess::Split(split)) if split.is_blocked()
+        )
     }
 
     /// Dictionary block byte ranges in `inverted.idx` covering `terms` from
@@ -14142,7 +15215,7 @@ impl SegmentReader {
     /// non-blocked segments. Terms proven absent by this segment's footer
     /// (`term_bloom` / `field_index`) are skipped.
     pub fn dict_block_spans(&self, terms: &[String]) -> Option<Vec<DictBlockSpan>> {
-        match &self.inverted {
+        match self.inverted_loaded().ok()? {
             InvertedAccess::Split(split) => {
                 if terms.iter().all(|t| self.term_may_exist(t)) {
                     split.dict_block_spans(terms)
@@ -14168,7 +15241,7 @@ impl SegmentReader {
         &self,
         terms: &[String],
     ) -> Option<Result<Vec<TermSpan>, KoshaError>> {
-        match &self.inverted {
+        match self.inverted_loaded().ok()? {
             InvertedAccess::Split(split) => {
                 if terms.iter().all(|t| self.term_may_exist(t)) {
                     Some(split.term_spans(terms))
@@ -14193,7 +15266,7 @@ impl SegmentReader {
         if !self.term_may_exist(term) {
             return None;
         }
-        match &self.inverted {
+        match self.inverted_loaded().ok()? {
             InvertedAccess::Split(split) => match split.lookup_term(term) {
                 inverted_prefix::BlockLookup::Found(e) => Some(e.postings_len as u64),
                 _ => None,
@@ -14206,8 +15279,8 @@ impl SegmentReader {
         &'a self,
         terms: &'a [String],
     ) -> Vec<(&'a str, ScoringPostingsRef<'a>)> {
-        let blocked = match &self.inverted {
-            InvertedAccess::Split(split) if !split.is_tiered() => {
+        let blocked = match self.inverted_loaded().ok() {
+            Some(InvertedAccess::Split(split)) if !split.is_tiered() => {
                 split.scoring_postings_for_terms(terms, |term| self.term_may_exist(term))
             }
             _ => None,
@@ -14239,12 +15312,15 @@ impl SegmentReader {
     }
 
     pub fn is_tiered(&self) -> bool {
-        matches!(&self.inverted, InvertedAccess::Split(index) if index.is_tiered())
+        matches!(
+            self.inverted.get(),
+            Some(InvertedAccess::Split(index)) if index.is_tiered()
+        )
     }
 
     /// The head plus full document frequency and the tail's (dl, tf) frontier.
     pub fn tier_head(&self, term: &str) -> Result<Option<TierHead<'_>>, KoshaError> {
-        let InvertedAccess::Split(index) = &self.inverted else {
+        let InvertedAccess::Split(index) = self.inverted_loaded()? else {
             return Ok(None);
         };
         let (Some(terms), Some(i)) = (index.monolithic_tier_terms(), index.monolithic_find(term))
@@ -14284,7 +15360,8 @@ impl SegmentReader {
         terms: impl IntoIterator<Item = &'a str>,
         fetch: Option<VectorSpanFetch<'_>>,
     ) -> span_cache::SpanHolds {
-        let (InvertedAccess::Split(index), Some(fetch)) = (&self.inverted, fetch) else {
+        let (Ok(InvertedAccess::Split(index)), Some(fetch)) = (self.inverted_loaded(), fetch)
+        else {
             return span_cache::SpanHolds::new();
         };
         let Some(metadata) = index.monolithic_tier_terms() else {
@@ -14316,7 +15393,7 @@ impl SegmentReader {
     /// `None` when a TOC-present term's posting blob could not be read —
     /// a partial answer would silently understate `df`.
     pub fn doc_frequencies(&self, terms: &[String]) -> Option<Vec<(String, u32)>> {
-        if let InvertedAccess::Split(index) = &self.inverted {
+        if let Ok(InvertedAccess::Split(index)) = self.inverted_loaded() {
             if let Some(tier) = index.monolithic_tier_terms() {
                 return Some(
                     terms
@@ -14348,7 +15425,7 @@ impl SegmentReader {
     /// touching its full field content on disk. This is all BM25 scoring
     /// and default/`_id` sorting ever need — see `DocMetaRef`.
     pub fn doc_meta(&self, doc_seq: u32) -> Option<DocMetaRef<'_>> {
-        match &self.doc_store {
+        match self.doc_store_loaded().ok()? {
             DocStoreAccess::Eager(records) => records.get(doc_seq as usize).map(|r| DocMetaRef {
                 doc_id: &r.doc_id.0,
                 doc_seq: r.doc_seq,
@@ -14420,7 +15497,7 @@ impl SegmentReader {
         doc_seq: u32,
         spans: &mut Option<span_cache::SpanIndex>,
     ) -> Result<Option<DocRecord>, KoshaError> {
-        match &self.doc_store {
+        match self.doc_store_loaded()? {
             DocStoreAccess::Eager(records) => Ok(records.get(doc_seq as usize).cloned()),
             DocStoreAccess::Lazy {
                 doc_store_path,
@@ -14461,7 +15538,7 @@ impl SegmentReader {
     /// what lets a remote store serve one document with a ranged read of
     /// `length` bytes instead of shipping the whole doc store.
     pub fn doc_span(&self, doc_seq: u32) -> Option<(u64, u32)> {
-        match &self.doc_store {
+        match self.doc_store_loaded().ok()? {
             DocStoreAccess::Eager(_) => None,
             DocStoreAccess::Lazy { index, .. } => {
                 let entry = index.entries.get(doc_seq as usize)?;
@@ -14482,13 +15559,13 @@ impl SegmentReader {
         {
             return false;
         }
-        match &self.doc_store {
-            DocStoreAccess::Eager(_) => true,
-            DocStoreAccess::Lazy {
+        match self.doc_store_loaded().ok() {
+            Some(DocStoreAccess::Eager(_)) => true,
+            Some(DocStoreAccess::Lazy {
                 doc_store_path,
                 index,
                 ..
-            } => {
+            }) => {
                 // Existence alone is not enough: an interrupted hydration
                 // write can leave a zero-byte or truncated `doc_store.bin`
                 // on disk, and treating it as present makes every
@@ -14501,6 +15578,7 @@ impl SegmentReader {
                     .map(|m| m.len() >= expected && m.len() > 0)
                     .unwrap_or(false)
             }
+            None => false,
         }
     }
 
@@ -14520,7 +15598,10 @@ impl SegmentReader {
     /// see [`Self::page_reads_doc_vectors`]) only the record must be local.
     pub fn page_doc_is_local(&self, doc_seq: u32, vectors: bool, spans: &mut PageSpans) -> bool {
         let vectors = vectors && self.footer.doc_vectors;
-        let DocStoreAccess::Lazy { index, .. } = &self.doc_store else {
+        let Ok(doc_store) = self.doc_store_loaded() else {
+            return false;
+        };
+        let DocStoreAccess::Lazy { index, .. } = doc_store else {
             // Eager record: local; its vectors only with the whole sidecar.
             return !vectors || self.has_local_doc_store();
         };
@@ -14561,7 +15642,7 @@ impl SegmentReader {
     /// Length `doc_store.bin` has when complete, from the offsets sidecar;
     /// `None` for `Eager` (legacy) segments.
     pub fn doc_store_len(&self) -> Option<u64> {
-        match &self.doc_store {
+        match self.doc_store_loaded().ok()? {
             DocStoreAccess::Eager(_) => None,
             DocStoreAccess::Lazy { index, .. } => Some(index.complete_len()),
         }
@@ -14610,7 +15691,7 @@ impl SegmentReader {
                 self.segment_dir
             )));
         }
-        let decoder = match &self.doc_store {
+        let decoder = match self.doc_store_loaded()? {
             DocStoreAccess::Lazy { decoder, .. } => decoder.as_deref(),
             DocStoreAccess::Eager(_) => None,
         };
@@ -14687,13 +15768,17 @@ impl SegmentReader {
         if !self.term_may_exist(term) {
             return false;
         }
-        self.inverted.contains_term(term)
+        self.inverted_loaded()
+            .is_ok_and(|inv| inv.contains_term(term))
     }
 
     /// The whole term table, sorted, read in place (no copy for v2+
     /// segments). See [`TermDictionary`].
     pub fn term_dictionary(&self) -> TermDictionary<'_> {
-        TermDictionary(match &self.inverted {
+        let Ok(inv) = self.inverted_loaded() else {
+            return TermDictionary(TermDictionaryInner::Sorted(Vec::new()));
+        };
+        TermDictionary(match inv {
             InvertedAccess::Lazy(lazy) => TermDictionaryInner::Lazy(lazy),
             InvertedAccess::Split(split) => match &split.toc {
                 SplitToc::Monolithic { .. } => TermDictionaryInner::Split(split),
@@ -14707,15 +15792,79 @@ impl SegmentReader {
                     }
                 },
             },
-            InvertedAccess::Eager(_) => TermDictionaryInner::Sorted(self.inverted.all_terms()),
+            InvertedAccess::Eager(_) => TermDictionaryInner::Sorted(inv.all_terms()),
         })
+    }
+
+    /// Expand exact `key_prefix` against this segment's term dictionary,
+    /// capped at `max_expansions` (preferring exact match then largest
+    /// posting spans, #945). On v9 blocked segments this decodes only the
+    /// blocks overlapping `key_prefix`.
+    pub fn expand_prefix(
+        &self,
+        key_prefix: &str,
+        max_expansions: usize,
+    ) -> Result<kosha_core::PrefixExpandResult, KoshaError> {
+        if key_prefix.is_empty() {
+            return Ok(kosha_core::PrefixExpandResult::default());
+        }
+        if let InvertedAccess::Split(split) = self.inverted_loaded()? {
+            if let SplitToc::Blocked(ref toc) = split.toc {
+                return toc.expand_prefix_ranked(key_prefix, max_expansions);
+            }
+        }
+        let dict = self.term_dictionary();
+        Ok(kosha_core::prefix::expand_prefix_sorted(
+            &dict,
+            key_prefix,
+            max_expansions,
+            |i| dict.postings_len(i),
+        ))
+    }
+
+    /// Expand `token` under `key_prefix` as an exact or fuzzy prefix (#945).
+    /// When `params.max_edits == 0`, delegates to [`Self::expand_prefix`] so
+    /// v9 blocked segments avoid full-dictionary materialization.
+    pub fn expand_fuzzy_prefix(
+        &self,
+        key_prefix: &str,
+        token: &str,
+        params: &kosha_core::fuzzy::ExpandParams,
+    ) -> Result<kosha_core::PrefixExpandResult, KoshaError> {
+        if token.is_empty() {
+            return Ok(kosha_core::PrefixExpandResult::default());
+        }
+        if params.max_edits == 0 {
+            let mut full = String::with_capacity(key_prefix.len() + token.len());
+            full.push_str(key_prefix);
+            full.push_str(token);
+            return self.expand_prefix(&full, params.max_expansions);
+        }
+        let dict = self.term_dictionary();
+        if !self.is_tiered() && self.take_blob_read_failure() {
+            return Err(KoshaError::CorruptSegment(format!(
+                "segment {:?}: dictionary unreadable for prefix query \
+                 (evicted or corrupt) — retry after rehydration",
+                self.segment_dir
+            )));
+        }
+        Ok(kosha_core::prefix::expand_fuzzy_prefix(
+            &dict,
+            key_prefix,
+            token,
+            params,
+            |i| dict.postings_len(i),
+        ))
     }
 
     /// All combined-index terms in sorted order (per-field keys, #249,
     /// are left out). Zero-copy for v2 segments (borrows the term pool);
     /// allocates only the pointer Vec.
     pub fn all_terms(&self) -> Vec<&str> {
-        let mut terms = self.inverted.all_terms();
+        let Ok(inv) = self.inverted_loaded() else {
+            return Vec::new();
+        };
+        let mut terms = inv.all_terms();
         terms.retain(|t| !kosha_core::fields::is_field_key(t));
         terms
     }
@@ -14750,7 +15899,7 @@ impl SegmentReader {
             return Ok(Some(lengths));
         }
         let norms_key = kosha_core::fields::field_norms_key(field);
-        let used_blocked = match &self.inverted {
+        let used_blocked = match self.inverted_loaded()? {
             InvertedAccess::Split(split) => {
                 split.for_each_scoring_posting(&norms_key, |doc_id, tf| {
                     if let Some(slot) = lengths.get_mut(doc_id as usize) {
@@ -14788,6 +15937,322 @@ impl SegmentReader {
     pub fn read_footer(segment_dir: &Path) -> Result<Footer, KoshaError> {
         let json = fs::read_to_string(segment_dir.join("footer.json"))?;
         Ok(serde_json::from_str(&json)?)
+    }
+
+    /// Rewrite a legacy row-oriented `filters.bin` segment in place to v2
+    /// columnar filter files (`filters-NNN.col` + `filters.toc` + updated
+    /// `footer.json`). Idempotent: returns `Ok(None)` when `footer.filter_columns`
+    /// is already populated.
+    ///
+    /// Returns the written filenames in safe reader upload order (`filters-*.col`,
+    /// then `filters.toc`, then `footer.json`). Leaves `filters.bin` untouched so
+    /// concurrent readers pinned to an older manifest version stay unaffected.
+    pub fn rewrite_filters_to_columnar(
+        segment_dir: &Path,
+    ) -> Result<Option<Vec<String>>, KoshaError> {
+        let mut footer = Self::read_footer(segment_dir)?;
+        if footer.filter_columns.is_some() {
+            return Ok(None);
+        }
+        let store = Self::read_filters_any(segment_dir, &footer)?;
+        let doc_count = footer.doc_count;
+        let mut written_files: Vec<String> = Vec::new();
+        let metas = filter_columns::build_columns(
+            doc_count,
+            &store.string_fields,
+            &store.integer_fields,
+            &store.float_fields,
+            |meta, bytes| {
+                let name = meta.file_name();
+                atomic_write(&segment_dir.join(&name), bytes)?;
+                written_files.push(name);
+                Ok(())
+            },
+        )?;
+        let toc = filter_columns::FiltersToc {
+            doc_count,
+            columns: metas,
+        };
+        atomic_write(
+            &segment_dir.join(kosha_core::FILTERS_TOC_FILE),
+            &toc.encode(),
+        )?;
+        written_files.push(kosha_core::FILTERS_TOC_FILE.to_string());
+        footer.filter_columns = Some(toc.columns);
+        let json = serde_json::to_string_pretty(&footer)?;
+        atomic_write(&segment_dir.join("footer.json"), json.as_bytes())?;
+        written_files.push("footer.json".to_string());
+        Ok(Some(written_files))
+    }
+
+    /// Inspects `<offsets_file>` (without downloading `vector.idx`) to plan
+    /// online removal of `e1 = [1.0, 0.0, ...]` placeholder vectors from
+    /// `field`'s clustered f32 vector column.
+    ///
+    /// Pure placeholder postings (`is_e1_placeholder(&p.centroid) && p.radius <= 1e-6`)
+    /// are dropped without reading a single byte of `vector.idx`. Only the
+    /// remaining candidate postings' byte spans are returned in
+    /// `candidate_ranges` so the server can fetch them via ranged GETs.
+    ///
+    /// Returns `Ok(None)` when the column is absent, non-f32, lacks an offsets
+    /// sidecar, or has zero pure-placeholder postings (unless `force` is true).
+    pub fn plan_prune_placeholder_vectors(
+        segment_dir: &Path,
+        field: &str,
+        force: bool,
+    ) -> Result<Option<PlaceholderPrunePlan>, KoshaError> {
+        let footer = Self::read_footer(segment_dir)?;
+        let Some(meta) = footer
+            .vector_fields
+            .iter()
+            .flatten()
+            .find(|m| m.name == field)
+        else {
+            return Ok(None);
+        };
+        if meta.quantization != VectorQuantization::F32 || !meta.offsets {
+            return Ok(None);
+        }
+        let offsets_file = meta.offsets_file();
+        let offsets_path = segment_dir.join(&offsets_file);
+        let data = fs::read(&offsets_path)?;
+        if data.len() < VECTOR_OFFSETS_HEADER_LEN
+            || data[0..4] != VECTOR_OFFSETS_MAGIC.to_le_bytes()
+        {
+            return Err(KoshaError::CorruptSegment(format!(
+                "{}: unreadable vector offsets header",
+                offsets_path.display()
+            )));
+        }
+        let mut cursor = &data[4..];
+        let version = read_u32_le(&mut cursor);
+        let dim = read_u32_le(&mut cursor);
+        let postings = parse_vector_offsets(&data, dim, version).ok_or_else(|| {
+            KoshaError::CorruptSegment(format!(
+                "{}: unreadable vector offsets body",
+                offsets_path.display()
+            ))
+        })?;
+
+        let mut pure_placeholder_postings = 0usize;
+        let mut candidates = Vec::new();
+        for p in postings {
+            if is_e1_placeholder(&p.centroid) && p.radius <= 1e-6 {
+                pure_placeholder_postings += 1;
+            } else {
+                candidates.push(p);
+            }
+        }
+        if pure_placeholder_postings == 0 && !force {
+            return Ok(None);
+        }
+        let candidate_ranges: Vec<(u64, u64)> = candidates
+            .iter()
+            .filter(|p| p.length > 0)
+            .map(|p| (p.offset, p.offset + u64::from(p.length)))
+            .collect();
+        let max_slot = footer
+            .vector_fields
+            .iter()
+            .flatten()
+            .map(|m| m.slot)
+            .max()
+            .unwrap_or(meta.slot);
+        let new_slot = max_slot
+            .checked_add(1)
+            .ok_or_else(|| KoshaError::InvalidQuery("vector slot overflow".into()))?;
+        let total_postings = pure_placeholder_postings + candidates.len();
+        Ok(Some(PlaceholderPrunePlan {
+            field: field.to_string(),
+            old_slot: meta.slot,
+            new_slot,
+            idx_file: meta.idx_file(),
+            offsets_file,
+            version,
+            dim,
+            metric: meta.distance_metric,
+            total_postings,
+            pure_placeholder_postings,
+            candidate_ranges,
+            candidates,
+        }))
+    }
+
+    /// Executes a [`PlaceholderPrunePlan`] by filtering any remaining `e1`
+    /// placeholder vectors out of each candidate posting, then writing the
+    /// pruned column to **immutable slot `plan.new_slot`** (`vector.<slot>.idx`
+    /// and `vector.<slot>.offsets`) so old slot files are never modified in
+    /// place under concurrent readers. When zero real vectors remain, `field`
+    /// is removed from `footer.vector_fields` (keeping `Some(remaining)`).
+    ///
+    /// Returns the files written in safe S3 upload order (data files before
+    /// `footer.json`).
+    pub fn apply_prune_placeholder_vectors<F>(
+        segment_dir: &Path,
+        plan: &PlaceholderPrunePlan,
+        fetch_range: F,
+    ) -> Result<PrunePlaceholderResult, KoshaError>
+    where
+        F: Fn(u64, u64) -> Result<Vec<u8>, KoshaError>,
+    {
+        let mut footer = Self::read_footer(segment_dir)?;
+        let Some(old_count) = footer
+            .vector_fields
+            .iter()
+            .flatten()
+            .find(|m| m.name == plan.field && m.slot == plan.old_slot)
+            .map(|m| m.count)
+        else {
+            return Err(KoshaError::InvalidQuery(format!(
+                "{}: vector field '{}' slot {} changed concurrently",
+                segment_dir.display(),
+                plan.field,
+                plan.old_slot
+            )));
+        };
+
+        let dim = plan.dim as usize;
+        let mut kept_snapshots: Vec<kosha_vector_spfresh::PostingSnapshot> = Vec::new();
+        let mut kept_vectors: u64 = 0;
+
+        for p in &plan.candidates {
+            if p.length == 0 {
+                continue;
+            }
+            let raw = fetch_range(p.offset, p.offset + u64::from(p.length))?;
+            if raw.len() != p.length as usize {
+                return Err(KoshaError::CorruptSegment(format!(
+                    "{}/{}: short posting range at {}: got {} bytes, expected {}",
+                    segment_dir.display(),
+                    plan.idx_file,
+                    p.offset,
+                    raw.len(),
+                    p.length
+                )));
+            }
+            let VectorPosting::F32 { ids, vectors, .. } =
+                decode_posting_entries(&raw, plan.dim, plan.version)
+            else {
+                return Err(KoshaError::CorruptSegment(format!(
+                    "{}/{}: expected f32 posting entries",
+                    segment_dir.display(),
+                    plan.idx_file
+                )));
+            };
+            let orig_len = ids.len();
+            let entries: Vec<(u32, Vec<f32>)> = ids
+                .into_iter()
+                .zip(vectors.chunks_exact(dim))
+                .filter(|(_, v)| !is_e1_placeholder(v))
+                .map(|(id, v)| (id, v.to_vec()))
+                .collect();
+            if entries.is_empty() {
+                continue;
+            }
+            kept_vectors += entries.len() as u64;
+            let (centroid, radius) = if entries.len() == orig_len {
+                (p.centroid.clone(), p.radius)
+            } else {
+                // Recompute centroid & radius for a mixed posting whose e1
+                // entries were removed.
+                let mut centroid = vec![0.0f32; dim];
+                for (_, v) in &entries {
+                    for (c, &x) in centroid.iter_mut().zip(v.iter()) {
+                        *c += x;
+                    }
+                }
+                let inv = 1.0 / entries.len() as f32;
+                for c in &mut centroid {
+                    *c *= inv;
+                }
+                if plan.metric == DistanceMetric::Cosine {
+                    let norm: f32 = centroid.iter().map(|&x| x * x).sum::<f32>().sqrt();
+                    if norm > 0.0 {
+                        for c in &mut centroid {
+                            *c /= norm;
+                        }
+                    }
+                }
+                let m = spfresh_metric(plan.metric);
+                let radius = entries
+                    .iter()
+                    .map(|(_, v)| kosha_vector_spfresh::metric_radius_distance(m, &centroid, v))
+                    .fold(0.0f32, f32::max);
+                (centroid, radius)
+            };
+            kept_snapshots.push(kosha_vector_spfresh::PostingSnapshot {
+                centroid,
+                entries,
+                radius,
+            });
+        }
+
+        let kept_vectors_u32 = u32::try_from(kept_vectors)
+            .map_err(|_| KoshaError::InvalidQuery("kept vector count exceeds u32".into()))?;
+        let kept_postings = kept_snapshots.len();
+        let mut written_files = Vec::new();
+
+        if kept_vectors_u32 == 0 {
+            if let Some(fields) = footer.vector_fields.as_mut() {
+                fields.retain(|m| m.name != plan.field);
+            }
+        } else {
+            let new_idx_file = kosha_core::vector_idx_file(plan.new_slot);
+            let new_offsets_file = kosha_core::vector_offsets_file(plan.new_slot);
+            let new_idx_path = segment_dir.join(&new_idx_file);
+            let new_offsets_path = segment_dir.join(&new_offsets_file);
+
+            let mut offsets = vector_file_header(
+                VECTOR_OFFSETS_MAGIC,
+                plan.version,
+                plan.dim,
+                kept_postings as u32,
+            );
+            kosha_core::atomic_write_with(&new_idx_path, |tmp| {
+                let mut out = std::io::BufWriter::new(fs::File::create(tmp)?);
+                let idx_header =
+                    vector_file_header(VECTOR_MAGIC, plan.version, plan.dim, kept_vectors_u32);
+                out.write_all(&idx_header)?;
+                let mut encoder = VectorPostingEncoder::new(plan.dim, plan.version, plan.metric);
+                let mut written = idx_header.len() as u64;
+                let mut body = Vec::new();
+                for snapshot in &kept_snapshots {
+                    body.clear();
+                    encoder.encode(snapshot, written, &mut body, &mut offsets);
+                    out.write_all(&body)?;
+                    written += body.len() as u64;
+                }
+                out.into_inner().map_err(|e| e.into_error())?.sync_all()
+            })?;
+            atomic_write(&new_offsets_path, &offsets)?;
+
+            let new_ref = radius_profile(&kept_snapshots, kept_vectors_u32 as usize);
+            if let Some(meta) = footer
+                .vector_fields
+                .iter_mut()
+                .flatten()
+                .find(|m| m.name == plan.field)
+            {
+                meta.slot = plan.new_slot;
+                meta.count = kept_vectors_u32;
+                meta.radius_reference = Some(new_ref);
+            }
+            written_files.push(new_idx_file);
+            written_files.push(new_offsets_file);
+        }
+
+        let json = serde_json::to_string_pretty(&footer)?;
+        atomic_write(&segment_dir.join("footer.json"), json.as_bytes())?;
+        written_files.push("footer.json".to_string());
+
+        Ok(PrunePlaceholderResult {
+            old_vectors: old_count,
+            kept_vectors: kept_vectors_u32,
+            old_postings: plan.total_postings,
+            kept_postings,
+            new_slot: (kept_vectors_u32 > 0).then_some(plan.new_slot),
+            written_files,
+        })
     }
 
     /// Rebuild `filter_blooms` from `filters.bin` and rewrite `footer.json` only.
@@ -14854,8 +16319,10 @@ impl SegmentReader {
         let target = match version {
             RADIUS_AWARE_VECTOR_INDEX_VERSION => RABITQ_VECTOR_INDEX_VERSION,
             QUANTILE_VECTOR_INDEX_VERSION => RABITQ_QUANTILE_VECTOR_INDEX_VERSION,
-            _ => return refuse(&format!("idx version {version} is not 3 or 6")),
+            RAW_F32_QUANTILE_VECTOR_INDEX_VERSION => RAW_RABITQ_QUANTILE_VECTOR_INDEX_VERSION,
+            _ => return refuse(&format!("idx version {version} is not 3, 6, or 11")),
         };
+        let metric = meta.distance_metric;
         let postings =
             parse_vector_offsets(&fs::read(&offsets_path)?, dim, version).ok_or_else(corrupt)?;
 
@@ -14867,7 +16334,7 @@ impl SegmentReader {
             let mut out = std::io::BufWriter::new(fs::File::create(tmp)?);
             let idx_header = vector_file_header(VECTOR_MAGIC, target, dim, total_count);
             out.write_all(&idx_header)?;
-            let mut encoder = VectorPostingEncoder::new(dim, target);
+            let mut encoder = VectorPostingEncoder::new(dim, target, metric);
             let mut written = idx_header.len() as u64;
             let (mut raw, mut body) = (Vec::new(), Vec::new());
             for p in &postings {
@@ -15361,6 +16828,9 @@ fn parse_one_doc_record(cursor: &mut &[u8], doc_seq: u32) -> Result<DocRecord, K
             6 => FieldType::Vector,
             7 => FieldType::GeoPoint,
             8 => FieldType::SparseVector,
+            9 => FieldType::Uuid,
+            10 => FieldType::Uint,
+            11 => FieldType::Bytes,
             _ => FieldType::Text,
         };
         let val_len = u64_of(cursor);
@@ -16117,7 +17587,7 @@ mod tests {
 
         let r = SegmentReader::open(dir.clone()).unwrap();
         assert!(
-            matches!(r.inverted, InvertedAccess::Split(_)),
+            matches!(r.inverted.get(), Some(InvertedAccess::Split(_))),
             "split v4 file must open on the split lazy path"
         );
         for (term, postings) in &expected {
@@ -16149,7 +17619,7 @@ mod tests {
 
         let r = SegmentReader::open(dir.clone()).unwrap();
         assert!(
-            matches!(r.inverted, InvertedAccess::Split(_)),
+            matches!(r.inverted.get(), Some(InvertedAccess::Split(_))),
             "v3 split file must still open on the split path"
         );
         for (term, postings) in &expected {
@@ -16195,7 +17665,7 @@ mod tests {
 
         let r = SegmentReader::open(dir.clone()).unwrap();
         assert!(
-            matches!(r.inverted, InvertedAccess::Lazy(_)),
+            matches!(r.inverted.get(), Some(InvertedAccess::Lazy(_))),
             "inline v2 file must still open on the lazy fallback path"
         );
         for (term, postings) in &expected {
@@ -16236,7 +17706,7 @@ mod tests {
 
         let r = SegmentReader::open(dir.clone()).unwrap();
         assert!(
-            matches!(r.inverted, InvertedAccess::Split(_)),
+            matches!(r.inverted.get(), Some(InvertedAccess::Split(_))),
             "compressed TOC must unwrap onto the split path"
         );
         for (term, postings) in &expected {
@@ -16501,7 +17971,7 @@ mod tests {
 
         let r = SegmentReader::open(dir.clone()).unwrap();
         assert!(
-            matches!(r.inverted, InvertedAccess::Eager(_)),
+            matches!(r.inverted.get(), Some(InvertedAccess::Eager(_))),
             "v1 file must open on the eager fallback path"
         );
         assert!(
@@ -16806,7 +18276,10 @@ mod tests {
         w.finalize(Bm25Params::default()).unwrap();
 
         let r = SegmentReader::open_with_options(dir.clone(), false).unwrap();
-        assert!(matches!(r.doc_store, DocStoreAccess::Lazy { .. }));
+        assert!(matches!(
+            r.doc_store.get(),
+            Some(DocStoreAccess::Lazy { .. })
+        ));
         for i in 0..50u32 {
             let meta = r.doc_meta(i).unwrap();
             assert_eq!(
@@ -16879,7 +18352,10 @@ mod tests {
         w.finalize(Bm25Params::default()).unwrap();
 
         let r = SegmentReader::open_with_options(dir.clone(), false).unwrap();
-        assert!(matches!(r.doc_store, DocStoreAccess::Lazy { .. }));
+        assert!(matches!(
+            r.doc_store.get(),
+            Some(DocStoreAccess::Lazy { .. })
+        ));
         assert!(r.has_local_doc_store());
 
         let store = fs::read(dir.join("doc_store.bin")).unwrap();
@@ -16923,7 +18399,10 @@ mod tests {
         fs::write(dir.join("doc_store.bin"), &store).unwrap();
         fs::remove_file(dir.join("doc_store.offsets")).unwrap();
         let legacy = SegmentReader::open_with_options(dir.clone(), false).unwrap();
-        assert!(matches!(legacy.doc_store, DocStoreAccess::Eager(_)));
+        assert!(matches!(
+            legacy.doc_store.get(),
+            Some(DocStoreAccess::Eager(_))
+        ));
         assert!(legacy.doc_span(0).is_none());
         assert!(legacy.has_local_doc_store());
 
@@ -17648,7 +19127,10 @@ mod tests {
             3,
             "uses the segment's own footer"
         );
-        assert!(matches!(reader.doc_store, DocStoreAccess::Lazy { .. }));
+        assert!(matches!(
+            reader.doc_store.get(),
+            Some(DocStoreAccess::Lazy { .. })
+        ));
 
         // Without footer.json there is nothing to reconcile against: the
         // sidecar is rejected, and the eager fallback names what is missing
@@ -17683,7 +19165,7 @@ mod tests {
             SegmentReader::open_with_footer_options(dir.clone(), false, Some(footer.clone()), None)
                 .unwrap();
         assert!(
-            matches!(reader.doc_store, DocStoreAccess::Eager(_)),
+            matches!(reader.doc_store.get(), Some(DocStoreAccess::Eager(_))),
             "doc_store.bin is local, so the eager fallback works"
         );
 
@@ -18259,6 +19741,90 @@ mod doc_vectors_tests {
     }
 
     #[test]
+    fn score_field_vectors_topk_matches_brute_force_across_parallel_runs() {
+        let dir = scratch("score-topk");
+        // 300 docs × 512-d (2 KiB/vec = 600 KiB total); taking every 5th doc
+        // creates 8 KiB gaps and multiple local runs exercising the parallel path.
+        let dim = 512usize;
+        let docs_count = 300usize;
+        let mut raw_vecs = Vec::with_capacity(docs_count);
+        let mut docs = Vec::with_capacity(docs_count);
+        for i in 0..docs_count {
+            let v: Vec<f32> = (0..dim)
+                .map(|j| (((i * 31 + j * 17 + (i % 7) * 13) % 1009) as f32 - 504.0) / 504.0)
+                .collect();
+            raw_vecs.push(v.clone());
+            docs.push((format!("d{i}"), vec![vector_field("emb", &v)]));
+        }
+        let doc_refs: Vec<(&str, Vec<Field>)> = docs
+            .iter()
+            .map(|(id, f)| (id.as_str(), f.clone()))
+            .collect();
+        write(&dir, VectorStoreMode::Sidecar, doc_refs);
+
+        let dv = DocVectors::open(dir.join(DOC_VECTORS_FILE)).unwrap();
+        let query: Vec<f32> = (0..dim).map(|j| ((j % 19) as f32 - 9.0) / 9.0).collect();
+        let candidates: Vec<u32> = (0..docs_count as u32).filter(|i| i % 5 == 0).collect();
+        assert!(candidates.len() >= 60);
+
+        let (got, scored) = dv
+            .score_field_vectors_topk("emb", &candidates, &query, 10)
+            .unwrap();
+        assert_eq!(scored, candidates.len());
+        assert_eq!(got.len(), 10);
+
+        let expected: Vec<(u32, f64)> = candidates
+            .iter()
+            .map(|&i| {
+                (
+                    i,
+                    kosha_vector_spfresh::cosine_similarity(&query, &raw_vecs[i as usize]) as f64,
+                )
+            })
+            .collect();
+        let expected = top_k_by_score_then_id(expected, 10);
+        for ((g_id, g_s), (e_id, e_s)) in got.iter().zip(&expected) {
+            assert_eq!(g_id, e_id);
+            assert!((g_s - e_s).abs() < 1e-5, "got {g_s} vs expected {e_s}");
+        }
+
+        // Dense subset (all 300 docs -> >512 KiB -> >=2 runs -> rayon par_iter path).
+        let all_candidates: Vec<u32> = (0..docs_count as u32).collect();
+        let (got_all, scored_all) = dv
+            .score_field_vectors_topk("emb", &all_candidates, &query, 10)
+            .unwrap();
+        assert_eq!(scored_all, docs_count);
+        let expected_all = top_k_by_score_then_id(
+            all_candidates
+                .iter()
+                .map(|&i| {
+                    (
+                        i,
+                        kosha_vector_spfresh::cosine_similarity(&query, &raw_vecs[i as usize])
+                            as f64,
+                    )
+                })
+                .collect(),
+            10,
+        );
+        for ((g_id, g_s), (e_id, e_s)) in got_all.iter().zip(&expected_all) {
+            assert_eq!(g_id, e_id);
+            assert!((g_s - e_s).abs() < 1e-5, "got {g_s} vs expected {e_s}");
+        }
+
+        // Zero-norm query yields 0.0 similarity without NaN.
+        let zero = vec![0.0f32; dim];
+        let (got_zero, scored_zero) = dv
+            .score_field_vectors_topk("emb", &candidates, &zero, 5)
+            .unwrap();
+        assert_eq!(scored_zero, candidates.len());
+        assert_eq!(got_zero.len(), 5);
+        assert!(got_zero.iter().all(|(_, s)| *s == 0.0));
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn doc_store_holds_placeholders_not_vector_json() {
         let dir = scratch("placeholder");
         write(
@@ -18626,7 +20192,7 @@ mod bounded_build_tests {
         ));
         let reader = SegmentReader::open(dir.clone()).unwrap();
         assert_eq!(reader.postings("test").unwrap().len(), 1);
-        let InvertedAccess::Split(index) = &reader.inverted else {
+        let Some(InvertedAccess::Split(index)) = reader.inverted.get() else {
             panic!("expected a split reader");
         };
         let terms = index.monolithic_tier_terms().unwrap();
@@ -19154,8 +20720,8 @@ mod bounded_build_tests {
                 stats.shard_logical_bytes
             );
             let merged = SegmentReader::open(dst.clone()).unwrap();
-            let terms = reader.inverted.all_terms();
-            assert_eq!(terms, merged.inverted.all_terms());
+            let terms = reader.inverted_loaded().unwrap().all_terms();
+            assert_eq!(terms, merged.inverted_loaded().unwrap().all_terms());
             let norms = kosha_core::fields::field_norms_key("body");
             assert!(terms.contains(&norms.as_str()));
             assert!(merged
@@ -20147,6 +21713,63 @@ mod filter_column_format_tests {
         assert_eq!(store.integer_fields["n"], vec![(4, 40), (5, 50)]);
     }
 
+    /// #825: a `Bytes` field is stored with its type and value but gets no
+    /// filter column in any format, and a `Uint` handed to the writer
+    /// directly lands in the integer column, as the normalized `Integer`
+    /// it becomes on the write path would.
+    #[test]
+    fn bytes_are_stored_only_and_uints_are_integer_columns() {
+        let docs = vec![
+            (
+                DocumentId("a".into()),
+                vec![
+                    Field::keyword("tag", "x"),
+                    Field {
+                        name: "blob".into(),
+                        field_type: FieldType::Bytes,
+                        value: "AAEC/w==".into(),
+                    },
+                    Field {
+                        name: "n".into(),
+                        field_type: FieldType::Uint,
+                        value: i64::MAX.to_string(),
+                    },
+                ],
+            ),
+            (DocumentId("b".into()), vec![Field::integer("n", 7)]),
+        ];
+        for version in [1, 2, 3] {
+            let dir = temp_dir(&format!("bytes-uint-{version}"));
+            let footer = write(&dir, version, &docs);
+            if let Some(columns) = &footer.filter_columns {
+                assert!(
+                    columns.iter().all(|c| c.name != "blob"),
+                    "v{version}: {columns:?}"
+                );
+            }
+            let r = SegmentReader::open(dir.clone()).unwrap();
+            let store = r.try_filter_store().unwrap();
+            assert!(
+                !store.string_fields.contains_key("blob")
+                    && !store.integer_fields.contains_key("blob")
+                    && !store.float_fields.contains_key("blob"),
+                "v{version}"
+            );
+            assert_eq!(
+                store.integer_fields["n"],
+                vec![(0, i64::MAX), (1, 7)],
+                "v{version}"
+            );
+            let record = r.doc_record_full(0).unwrap().unwrap();
+            let blob = record.fields.iter().find(|f| f.name == "blob").unwrap();
+            assert_eq!(blob.field_type, FieldType::Bytes, "v{version}");
+            assert_eq!(blob.value, "AAEC/w==", "v{version}");
+            let n = record.fields.iter().find(|f| f.name == "n").unwrap();
+            assert_eq!(n.field_type, FieldType::Uint, "v{version}");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
     #[test]
     fn filter_store_for_reads_only_the_named_columns() {
         let dir = temp_dir("subset");
@@ -20291,6 +21914,158 @@ mod filter_column_format_tests {
             Err(KoshaError::NotFound(_))
         ));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rewrite_filters_to_columnar_converts_v1_segment_in_place() {
+        let dir = temp_dir("rewrite-filters-columnar");
+        let v1_footer = write(&dir, 1, &docs());
+        assert!(v1_footer.filter_columns.is_none());
+        let expected = sorted(
+            &SegmentReader::open(dir.clone())
+                .unwrap()
+                .try_filter_store()
+                .unwrap(),
+        );
+
+        let written = SegmentReader::rewrite_filters_to_columnar(&dir)
+            .unwrap()
+            .expect("v1 segment converts to columnar");
+        assert_eq!(written.last().map(String::as_str), Some("footer.json"));
+        assert!(written.iter().any(|f| f == FILTERS_TOC_FILE));
+        assert!(written
+            .iter()
+            .any(|f| f.starts_with("filters-") && f.ends_with(".col")));
+        assert!(
+            dir.join(kosha_core::FILTERS_BIN_FILE).is_file(),
+            "legacy filters.bin stays intact for concurrent readers"
+        );
+
+        let v2_footer = SegmentReader::read_footer(&dir).unwrap();
+        assert!(v2_footer.filter_columns.is_some());
+        let reader = SegmentReader::open(dir.clone()).unwrap();
+        assert!(reader.has_filter_columns());
+        assert_eq!(sorted(&reader.try_filter_store().unwrap()), expected);
+
+        // Idempotent when already columnar.
+        assert!(SegmentReader::rewrite_filters_to_columnar(&dir)
+            .unwrap()
+            .is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_placeholder_vectors_drops_placeholders_into_next_slot_and_removes_empty() {
+        let dim = 8usize;
+        let mut e1 = vec![0.0f32; dim];
+        e1[0] = 1.0;
+        let e1_json = serde_json::to_string(&e1).unwrap();
+        let real_vec = |i: usize| -> Vec<f32> {
+            let mut v = vec![0.0f32; dim];
+            v[1 + (i % (dim - 1))] = 0.8;
+            v[1 + ((i + 1) % (dim - 1))] = 0.6;
+            v
+        };
+
+        // 1. Mixed segment: 300 e1 placeholder vectors + 30 real vectors.
+        let dir = temp_dir("prune-placeholders-mixed");
+        let mut writer = SegmentWriter::new(SegmentId("seg-mixed".into()), dir.clone());
+        for i in 0..330usize {
+            let vec_val = if i < 30 {
+                serde_json::to_string(&real_vec(i)).unwrap()
+            } else {
+                e1_json.clone()
+            };
+            writer.add_document(
+                DocumentId(format!("d{i}")),
+                vec![Field {
+                    name: "vector".into(),
+                    field_type: FieldType::Vector,
+                    value: vec_val,
+                }],
+            );
+        }
+        let before = writer.finalize(Bm25Params::default()).unwrap();
+        assert_eq!(before.vector_fields.as_ref().unwrap()[0].count, 330);
+        assert_eq!(before.vector_fields.as_ref().unwrap()[0].slot, 0);
+
+        let plan = SegmentReader::plan_prune_placeholder_vectors(&dir, "vector", false)
+            .unwrap()
+            .expect("mixed segment has pure placeholder postings to prune");
+        assert!(plan.pure_placeholder_postings > 0);
+        assert!(plan.candidate_ranges.len() < plan.total_postings);
+
+        let idx_bytes = fs::read(dir.join(&plan.idx_file)).unwrap();
+        let res = SegmentReader::apply_prune_placeholder_vectors(&dir, &plan, |s, e| {
+            Ok(idx_bytes[s as usize..e as usize].to_vec())
+        })
+        .unwrap();
+        assert_eq!(res.old_vectors, 330);
+        assert_eq!(res.kept_vectors, 30);
+        assert_eq!(res.new_slot, Some(1));
+        assert_eq!(
+            res.written_files,
+            vec!["vector.1.idx", "vector.1.offsets", "footer.json"]
+        );
+        // Old slot 0 files untouched for concurrent readers.
+        assert!(dir.join("vector.idx").is_file());
+        assert!(dir.join("vector.offsets").is_file());
+        assert!(dir.join("vector.1.idx").is_file());
+        assert!(dir.join("vector.1.offsets").is_file());
+
+        let after = SegmentReader::read_footer(&dir).unwrap();
+        let meta = &after.vector_fields.as_ref().unwrap()[0];
+        assert_eq!(meta.slot, 1);
+        assert_eq!(meta.count, 30);
+
+        // Reader opens new slot 1 and finds real vectors cleanly; no placeholders remain.
+        let reader = SegmentReader::open(dir.clone()).unwrap();
+        assert_eq!(reader.vector_field_count("vector"), Some(30));
+        let hits = reader.knn_search(&real_vec(0), 5, 100).unwrap().unwrap();
+        assert!(!hits.is_empty());
+        assert!(
+            hits.iter().all(|&(doc_seq, _)| doc_seq < 30),
+            "only real vectors must remain in pruned kNN index"
+        );
+        // Idempotent on second run.
+        assert!(
+            SegmentReader::plan_prune_placeholder_vectors(&dir, "vector", false)
+                .unwrap()
+                .is_none()
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        // 2. All-placeholder segment: removes the empty column from footer.vector_fields.
+        let dir_all = temp_dir("prune-placeholders-all");
+        let mut writer = SegmentWriter::new(SegmentId("seg-all".into()), dir_all.clone());
+        for i in 0..200usize {
+            writer.add_document(
+                DocumentId(format!("p{i}")),
+                vec![Field {
+                    name: "vector".into(),
+                    field_type: FieldType::Vector,
+                    value: e1_json.clone(),
+                }],
+            );
+        }
+        writer.finalize(Bm25Params::default()).unwrap();
+        let plan = SegmentReader::plan_prune_placeholder_vectors(&dir_all, "vector", false)
+            .unwrap()
+            .expect("all-placeholder segment must plan prune");
+        assert!(
+            plan.candidate_ranges.is_empty(),
+            "zero bytes of vector.idx need to be read when all postings are pure e1"
+        );
+        let res = SegmentReader::apply_prune_placeholder_vectors(&dir_all, &plan, |_, _| {
+            panic!("must not fetch any ranges for all-placeholder segment")
+        })
+        .unwrap();
+        assert_eq!(res.kept_vectors, 0);
+        assert_eq!(res.new_slot, None);
+        assert_eq!(res.written_files, vec!["footer.json"]);
+        let after = SegmentReader::read_footer(&dir_all).unwrap();
+        assert_eq!(after.vector_fields, Some(Vec::new()));
+        let _ = fs::remove_dir_all(&dir_all);
     }
 
     /// Compaction re-adds every stored document to a fresh writer, so
@@ -21624,7 +23399,7 @@ mod rabitq_duplicate_cluster_tests {
             let postings =
                 parse_vector_offsets(&fs::read(dir.join("vector.offsets")).unwrap(), dim, version)
                     .unwrap();
-            let query = rabitq_query_for(&unit_q);
+            let query = rabitq_query_for(&unit_q, true);
             let mut estimates = Vec::new();
             for p in &postings {
                 let bytes = &idx[p.offset as usize..p.offset as usize + p.length as usize];
@@ -21633,6 +23408,7 @@ mod rabitq_duplicate_cluster_tests {
                     ids,
                     codes,
                     bits,
+                    ..
                 } = decode_posting_entries(bytes, dim, version)
                 else {
                     panic!("RaBitQ column");

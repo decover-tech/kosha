@@ -378,6 +378,18 @@ pub fn extract_sort(body: &Map<String, Value>) -> Res<Vec<Value>> {
             Value::Object(m) => m,
             _ => continue,
         };
+        if entry.contains_key("_geo_distance") {
+            if entry.len() != 1 {
+                return unsupported(format!(
+                    "_geo_distance sort with sibling fields {}",
+                    repr(&Value::Object(entry))
+                ));
+            }
+            out.push(crate::geo::translate_geo_distance_sort(
+                &entry["_geo_distance"],
+            )?);
+            continue;
+        }
         let mut spec = Map::new();
         for (field, val) in entry {
             let field = if field == "_doc" {
@@ -582,6 +594,14 @@ pub fn translate_search(
     if plan.phrase.is_some() && !text.is_empty() {
         return unsupported("a phrase and separate query text in one query");
     }
+    if plan.match_bool_prefix.is_some()
+        && (!text.is_empty()
+            || plan.phrase.is_some()
+            || plan.wildcard.is_some()
+            || plan.fuzzy.is_some())
+    {
+        return unsupported("match_bool_prefix combined with another lexical query");
+    }
     let search_after = body.get("search_after").filter(|s| crate::util::truthy(s));
     let mut k = Map::new();
     k.insert("query_text".into(), json!(text));
@@ -626,6 +646,9 @@ pub fn translate_search(
         k.insert("fuzzy".into(), fz.clone());
         k.insert("operator".into(), json!(op));
     }
+    if let Some(mbp) = &plan.match_bool_prefix {
+        k.insert("match_bool_prefix".into(), Value::Object(mbp.clone()));
+    }
     if plan.script_score {
         let depth = num_or(
             body.get("size").filter(|v| crate::util::truthy(v)),
@@ -653,6 +676,7 @@ pub fn translate_search(
         "query_text",
         "filter",
         "match_phrase",
+        "match_bool_prefix",
         "wildcard",
         "knn",
         "fuzzy",

@@ -643,9 +643,6 @@ fn run_rounds(
     if stages == Stages::Serial {
         read(&mut |records| {
             builder.build(records)?;
-            if builder.deleted {
-                return Ok(());
-            }
             publish_round(state, ns, origin, committed_through)
         })?;
         return Ok(builder.applied);
@@ -678,9 +675,6 @@ fn run_rounds(
                     break;
                 }
                 builder.build(records)?;
-                if builder.deleted {
-                    break;
-                }
                 if publish_tx.send(()).is_err() {
                     break;
                 }
@@ -695,15 +689,47 @@ fn run_rounds(
         let read = reader.join().expect("WAL index reader panicked");
         published?;
         built?;
-        // A deleted namespace ends the pass: the reader's failed hand-off
-        // is that stop, not an error.
-        if builder.deleted {
-            return Ok(builder.applied);
-        }
         // Stopped by the builder or the publisher: their error went first.
         read?;
         Ok(builder.applied)
     })
+}
+
+/// A namespace with WAL records but no rows is either brand new (its
+/// ingest's registration failed; the ingest pod never publishes in this
+/// mode) or deleted. A brand-new one is registered so the first manifest
+/// CAS succeeds. A deleted one is not re-created from records written
+/// before the delete (or before their writer learned of it): the delete
+/// wins, as on a writer (`discard_deleted_incarnation`), and the stream's
+/// writer discards them when it learns of the delete; `false`. One that
+/// exists is not registered again: a delete after this check revokes the
+/// lease this pass publishes under, so its CAS is fenced
+/// (`ControlStore::delete_namespace`) instead of re-creating the rows.
+fn register_unless_deleted(state: &AppState, ns: &NamespaceId) -> Result<bool, KoshaError> {
+    let stored = state.controller.lock().unwrap().manifest_version(ns)?;
+    if stored.is_some() {
+        return Ok(true);
+    }
+    let retired = state.controller.lock().unwrap().retired_version(ns)?;
+    if let Some(retired) = retired {
+        // Every tick until the stream's writer discards them, so at most
+        // one line per `DELETED_SKIP_WARN_EVERY` for all namespaces.
+        static LAST_WARN: Mutex<Option<Instant>> = Mutex::new(None);
+        let mut last = LAST_WARN.lock().unwrap();
+        if last.is_none_or(|at| at.elapsed() >= DELETED_SKIP_WARN_EVERY) {
+            *last = Some(Instant::now());
+            eprintln!(
+                "WARN: WAL indexer: ns={} has WAL records but was deleted (retired at \
+                 version {retired}); not re-creating it from them (such skips are logged \
+                 at most every {}s)",
+                ns.0,
+                DELETED_SKIP_WARN_EVERY.as_secs()
+            );
+        }
+        return Ok(false);
+    }
+    state.ensure_namespace_registered(ns);
+    Ok(true)
 }
 
 /// The build stage of [`index_rounds`]: each round applied on top of the
@@ -716,8 +742,8 @@ struct RoundBuilder<'a> {
     applied: usize,
     /// Whether a round with records was built yet.
     started: bool,
-    /// The namespace was deleted (no rows, a retired version): nothing is
-    /// applied or published, and the pass ends.
+    /// The namespace was deleted: its records are not applied
+    /// ([`register_unless_deleted`]).
     deleted: bool,
     /// Each applied round's last LSN and record count, to count the
     /// committed ones when the pass fails. One entry per round.
@@ -726,7 +752,7 @@ struct RoundBuilder<'a> {
 
 impl RoundBuilder<'_> {
     fn build(&mut self, records: RecoveredRecords) -> Result<(), KoshaError> {
-        if records.is_empty() {
+        if records.is_empty() || self.deleted {
             return Ok(());
         }
         // Applying the records needs the ids of the documents already in
@@ -736,61 +762,17 @@ impl RoundBuilder<'_> {
         // on a pod that just took the namespace over, every segment's).
         // Without one, make the segments local first, as before, once per
         // pass: later rounds' segments are built here.
-        if self.deleted {
-            return Ok(());
-        }
         if !self.started {
             // The namespace row must exist for the first commit of a
             // brand-new namespace. Only once there are records to apply:
             // a namespace deleted since its state here was dropped
             // (`indexer_follow_namespace`) is no longer registered on this
             // pod, and registering it would bring it back, empty.
-            // A namespace with WAL records but no rows is either brand new
-            // (its ingest's registration failed; the ingest pod never
-            // publishes in this mode) or deleted. A brand-new one is
-            // registered here so the first manifest CAS succeeds. A deleted
-            // one is not re-created from records written before the delete
-            // (or before their writer learned of it): the delete wins, as on
-            // a writer (`discard_deleted_incarnation`), and the stream's
-            // writer discards them when it learns of the delete. The pass
-            // then applies and publishes nothing ([`run_rounds`]). One that
-            // exists is not registered again: a delete after this check
-            // revokes the lease this pass publishes under, so its CAS is
-            // fenced (`ControlStore::delete_namespace`) instead of
-            // re-creating the rows.
-            let stored = self
-                .state
-                .controller
-                .lock()
-                .unwrap()
-                .manifest_version(self.ns)?;
-            if stored.is_none() {
-                let retired = self
-                    .state
-                    .controller
-                    .lock()
-                    .unwrap()
-                    .retired_version(self.ns)?;
-                if let Some(retired) = retired {
-                    // Every tick until the stream's writer discards them, so
-                    // at most one line per `DELETED_SKIP_WARN_EVERY` for all
-                    // namespaces.
-                    static LAST_WARN: Mutex<Option<Instant>> = Mutex::new(None);
-                    let mut last = LAST_WARN.lock().unwrap();
-                    if last.is_none_or(|at| at.elapsed() >= DELETED_SKIP_WARN_EVERY) {
-                        *last = Some(Instant::now());
-                        eprintln!(
-                            "WARN: WAL indexer: ns={} has WAL records but was deleted (retired \
-                             at version {retired}); not re-creating it from them (such skips \
-                             are logged at most every {}s)",
-                            self.ns.0,
-                            DELETED_SKIP_WARN_EVERY.as_secs()
-                        );
-                    }
-                    self.deleted = true;
-                    return Ok(());
-                }
-                self.state.ensure_namespace_registered(self.ns);
+            if !register_unless_deleted(self.state, self.ns)? {
+                self.deleted = true;
+            }
+            if self.deleted {
+                return Ok(());
             }
             if !self.state.indexer.fetches_doc_ids() {
                 self.state.hydrate_existing_segments_for_wal_index(self.ns);

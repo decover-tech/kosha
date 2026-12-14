@@ -1,0 +1,17 @@
+# Multi-tenant SaaS cell with AWS PrivateLink / private networking (#807).
+#
+# Composes `k8s/saas` with `k8s/components/private-link`, exposing the internal
+# AWS NLB (`kosha-private-aws`) with PROXY protocol v2 targeting port 8443
+# (`KOSHA_PRIVATE_LISTEN_ADDR`), alongside the public ingress on port 8080.
+# Provision the VPC endpoint service with `deploy/terraform/privatelink/` and
+# follow `docs/operations/privatelink.md`.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: kosha-saas
+
+resources:
+  - ../saas
+
+components:
+  - ../components/private-link

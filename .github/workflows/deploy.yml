@@ -50,6 +50,12 @@ on:
         default: false
 
 jobs:
+  # Whole-tree secret scan of the commit being shipped (a few seconds). The
+  # deploy/publish jobs below wait for it and stop if it fails.
+  secret-scan:
+    name: Secret scan
+    uses: ./.github/workflows/secrets.yml
+
   # Build an image from the ref this run was dispatched on and push it to the
   # staging ECR under its own tag. `release.yml` only builds on pushes to
   # main and on v* tags, so until this job existed a branch's code could not
@@ -65,6 +71,7 @@ jobs:
   # receive these secrets.
   build:
     name: Build image from ${{ github.ref_name }}
+    needs: secret-scan
     if: inputs.build_from_ref && inputs.environment == 'staging'
     runs-on: blacksmith-4vcpu-ubuntu-2404
     # Same environment as the deploy job, so the AWS role sees the same OIDC
@@ -117,10 +124,10 @@ jobs:
           cache-from: type=registry,ref=decoverai/kosha:main
 
   deploy:
+    needs: [secret-scan, build]
+    # Run when the scan passed and the build succeeded or was not asked for.
+    if: always() && needs.secret-scan.result == 'success' && (needs.build.result == 'success' || needs.build.result == 'skipped') && !inputs.build_only
     name: Deploy to EKS (${{ inputs.environment }})
-    needs: build
-    # Run when the build succeeded, and also when it was not asked for.
-    if: always() && (needs.build.result == 'success' || needs.build.result == 'skipped') && !inputs.build_only
     # 4pc is another AWS account: GitHub-hosted, as in release.yml's deploy-4pc.
     runs-on: ${{ inputs.overlay == '4pc' && 'ubuntu-24.04' || (inputs.environment == 'production' && 'prod-runner-kosha' || 'nonprod-runner-kosha') }}
     # The SaaS cell has its own database, keys, bucket and IRSA role, so its

@@ -3,6 +3,7 @@ package kosha
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"math/rand/v2"
 	"net/http"
 	"strconv"
@@ -72,20 +73,17 @@ func IsIdempotent(method, path string) bool {
 // retryableStatus applies RETRY.md rules 1 and 2 to an error response.
 // replaySafe is idempotent or the caller's WithRetryNonIdempotent opt-in.
 func retryableStatus(status int, body []byte, idempotent, replaySafe bool) bool {
-	var parsed struct {
-		Retryable *bool `json:"retryable"`
-		Details   struct {
-			Outcome string `json:"outcome"`
-		} `json:"details"`
-	}
-	if json.Unmarshal(body, &parsed) == nil {
+	var parsed map[string]any
+	if json.Unmarshal(body, &parsed) == nil && parsed != nil {
 		// The write may have been applied (a forwarded write that timed
 		// out): replay it only when that is safe, whatever retryable says.
-		if parsed.Details.Outcome == "unknown" {
-			return replaySafe
+		if details, ok := parsed["details"].(map[string]any); ok {
+			if outcome, ok := details["outcome"].(string); ok && outcome == "unknown" {
+				return replaySafe
+			}
 		}
-		if parsed.Retryable != nil {
-			return *parsed.Retryable
+		if r, ok := parsed["retryable"].(bool); ok {
+			return r
 		}
 	}
 	switch status {
@@ -100,11 +98,14 @@ func retryableStatus(status int, body []byte, idempotent, replaySafe bool) bool 
 // serverDelay is the delay the server asked for: the body's retry_after_ms,
 // else the Retry-After header (delta-seconds or an HTTP-date).
 func serverDelay(body []byte, header http.Header, now time.Time) (time.Duration, bool) {
-	var parsed struct {
-		RetryAfterMs *float64 `json:"retry_after_ms"`
-	}
-	if json.Unmarshal(body, &parsed) == nil && parsed.RetryAfterMs != nil && *parsed.RetryAfterMs >= 0 {
-		return time.Duration(*parsed.RetryAfterMs * float64(time.Millisecond)), true
+	var parsed map[string]any
+	if json.Unmarshal(body, &parsed) == nil && parsed != nil {
+		if ms, ok := parsed["retry_after_ms"].(float64); ok && !math.IsNaN(ms) && !math.IsInf(ms, 0) && ms >= 0 {
+			if ms >= float64(math.MaxInt64/int64(time.Millisecond)) {
+				return time.Duration(math.MaxInt64), true
+			}
+			return time.Duration(ms * float64(time.Millisecond)), true
+		}
 	}
 	return parseRetryAfter(header.Get("Retry-After"), now)
 }
@@ -114,7 +115,11 @@ func parseRetryAfter(v string, now time.Time) (time.Duration, bool) {
 	if v == "" {
 		return 0, false
 	}
-	if secs, err := strconv.ParseUint(v, 10, 32); err == nil {
+	if secs, err := strconv.ParseUint(v, 10, 64); err == nil {
+		maxSecs := uint64(math.MaxInt64 / int64(time.Second))
+		if secs >= maxSecs {
+			return time.Duration(math.MaxInt64), true
+		}
 		return time.Duration(secs) * time.Second, true
 	}
 	if at, err := http.ParseTime(v); err == nil {
@@ -128,10 +133,19 @@ func parseRetryAfter(v string, now time.Time) (time.Duration, bool) {
 
 func (p RetryPolicy) backoff(retry int) time.Duration {
 	limit := p.MaxDelay
-	if retry < 30 {
-		if d := p.BaseDelay << retry; d > 0 && d < limit {
-			limit = d
+	if limit <= 0 || p.BaseDelay <= 0 {
+		return 0
+	}
+	d := p.BaseDelay
+	for i := 0; i < retry && d < limit; i++ {
+		if d > limit/2 {
+			d = limit
+			break
 		}
+		d *= 2
+	}
+	if d < limit {
+		limit = d
 	}
 	if limit <= 0 {
 		return 0

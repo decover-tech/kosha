@@ -750,23 +750,32 @@ pub(crate) fn owned_segment_bytes(
     if owned().next().is_none() {
         return Some(0);
     }
+    let needs_remote = owned().any(|entry| entry.size_bytes.is_none_or(|b| b == 0));
     #[cfg_attr(not(feature = "s3"), allow(unused_mut))]
     let mut remote: HashMap<String, u64> = HashMap::new();
     #[cfg(feature = "s3")]
-    if let Some(ref s3) = state.s3_storage {
-        match s3.segment_sizes(&ns.0, |_| true) {
-            Ok(sizes) => remote = sizes,
-            Err(e) => {
-                eprintln!("WARN: segment size listing failed for {}: {e}", ns.0);
-                return None;
+    if needs_remote {
+        if let Some(ref s3) = state.s3_storage {
+            match s3.segment_sizes(&ns.0, |_| true) {
+                Ok(sizes) => remote = sizes,
+                Err(e) => {
+                    eprintln!("WARN: segment size listing failed for {}: {e}", ns.0);
+                    return None;
+                }
             }
         }
     }
+    let _ = needs_remote;
     owned().try_fold(0u64, |total, entry| {
-        let bytes = remote
-            .get(&entry.segment_id.0)
-            .copied()
+        let bytes = entry
+            .size_bytes
             .filter(|bytes| *bytes > 0)
+            .or_else(|| {
+                remote
+                    .get(&entry.segment_id.0)
+                    .copied()
+                    .filter(|bytes| *bytes > 0)
+            })
             .or_else(|| {
                 local_dir_bytes(&manifest.segment_dir(&state.data_dir, ns, &entry.segment_id))
             });
@@ -905,12 +914,25 @@ pub(crate) fn run_snapshot_tick(state: &AppState, now_ms: u64) -> usize {
                 Some(bytes) => {
                     let mut meters = BTreeMap::from([(meter::STORED_BYTES.to_string(), bytes)]);
                     // Pinned namespaces (G31, #808) also bill their bytes
-                    // once per reserved replica.
-                    if let Some(pinning) = state
-                        .indexer
-                        .manifest_shared(&NamespaceId(root.clone()))
-                        .and_then(|m| m.schema.as_ref().and_then(|s| s.pinning))
-                    {
+                    // once per reserved replica. Prefer the committed manifest
+                    // (consistent with `namespace_stored_bytes`), falling back
+                    // to the local indexer cache.
+                    let root_id = NamespaceId(root.clone());
+                    let pinning = state
+                        .controller
+                        .lock()
+                        .unwrap()
+                        .try_manifest_cloned(&root_id)
+                        .ok()
+                        .flatten()
+                        .and_then(|m| m.schema.and_then(|s| s.pinning))
+                        .or_else(|| {
+                            state
+                                .indexer
+                                .manifest_shared(&root_id)
+                                .and_then(|m| m.schema.as_ref().and_then(|s| s.pinning))
+                        });
+                    if let Some(pinning) = pinning {
                         meters.insert(
                             meter::PINNED_BYTES.to_string(),
                             bytes.saturating_mul(u64::from(pinning.replicas)),

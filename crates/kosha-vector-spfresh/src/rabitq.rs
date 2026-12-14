@@ -179,6 +179,23 @@ pub fn encode_rabitq(
     }
 }
 
+/// Computes `⟨ō, rotated⟩` for a packed RaBitQ sign code `bits` and a vector
+/// already rotated by the same [`RaBitQRotation`]. Used at write time with
+/// `rotated = rotation.apply(centroid)` to store the per-entry centroid
+/// projection `⟨ō, Rc⟩` that lets [`RaBitQQuery::estimate_l2_squared`] recover
+/// `⟨ō, R(q - c)⟩ = ⟨ō, Rq⟩ - ⟨ō, Rc⟩` with one LUT/popcount prep per query.
+pub fn rabitq_code_dot_rotated(bits: &[u8], rotated: &[f32]) -> f32 {
+    let mut set_sum = 0.0f32;
+    let mut total = 0.0f32;
+    for (i, &yi) in rotated.iter().enumerate() {
+        total += yi;
+        if (bits[i / 8] >> (i % 8)) & 1 != 0 {
+            set_sum += yi;
+        }
+    }
+    (2.0 * set_sum - total) / (rotated.len() as f32).sqrt()
+}
+
 /// How a [`RaBitQQuery`] computes `⟨x̄, Rq⟩` (#382).
 ///
 /// * [`Lut`](Self::Lut): the default, a 256-entry f32 table per code byte
@@ -253,6 +270,9 @@ pub struct RaBitQQuery {
     inv_sqrt_padded: f32,
     /// `ε0 / √(D - 1)`.
     bound_scale: f32,
+    /// `‖q‖` (always `1.0` for unit-normalized queries; actual L2 norm for raw
+    /// Euclidean/dot-product queries).
+    query_norm: f32,
 }
 
 impl RaBitQQuery {
@@ -269,11 +289,22 @@ impl RaBitQQuery {
         unit_query: &[f32],
         estimator: RaBitQEstimator,
     ) -> Self {
-        Self::from_rotated(&rotation.apply(unit_query), estimator)
+        Self::from_rotated(&rotation.apply(unit_query), estimator, 1.0)
+    }
+
+    /// Prepares an unnormalized query `raw_query` (for Euclidean or dot-product
+    /// metrics, #815) for `rotation`, scoring codes with `estimator`.
+    pub fn with_estimator_raw(
+        rotation: &RaBitQRotation,
+        raw_query: &[f32],
+        estimator: RaBitQEstimator,
+    ) -> Self {
+        let query_norm = crate::dot(raw_query, raw_query).sqrt();
+        Self::from_rotated(&rotation.apply(raw_query), estimator, query_norm)
     }
 
     /// Prepares an already rotated (and padded) query `y`.
-    fn from_rotated(y: &[f32], estimator: RaBitQEstimator) -> Self {
+    fn from_rotated(y: &[f32], estimator: RaBitQEstimator, query_norm: f32) -> Self {
         let padded = y.len() as f32;
         let inv_sqrt_padded = 1.0 / padded.sqrt();
         let kernel = match estimator {
@@ -285,6 +316,7 @@ impl RaBitQQuery {
             total: y.iter().sum(),
             inv_sqrt_padded,
             bound_scale: RABITQ_EPSILON0 / (padded - 1.0).max(1.0).sqrt(),
+            query_norm,
         }
     }
 
@@ -345,8 +377,10 @@ impl RaBitQQuery {
         }
         let ip = code.ip.max(MIN_IP);
         let est = centroid_dot + code.residual_norm * self.quantized_ip(bits) / ip;
-        let mut err =
-            code.residual_norm * ((1.0 - ip * ip).max(0.0) / (ip * ip)).sqrt() * self.bound_scale;
+        let mut err = code.residual_norm
+            * self.query_norm
+            * ((1.0 - ip * ip).max(0.0) / (ip * ip)).sqrt()
+            * self.bound_scale;
         if let Kernel::Popcount { rounding_bound, .. } = self.kernel {
             if rounding_bound > 0.0 {
                 // The query's rounding error is independent of the code's,
@@ -355,6 +389,43 @@ impl RaBitQQuery {
             }
         }
         (est, err)
+    }
+
+    /// Estimated squared Euclidean distance `‖o - q‖²` of the coded vector and
+    /// its error bound (#815), using the shift-invariant residual identity
+    /// `‖o - q‖² = ‖r‖² + ‖q - c‖² - 2‖r‖⟨o', q - c⟩` where
+    /// `⟨ō, R(q - c)⟩ = ⟨ō, Rq⟩ - centroid_proj`.
+    ///
+    /// * `centroid_proj` is `⟨ō, Rc⟩` from [`rabitq_code_dot_rotated`].
+    /// * `centroid_l2_sq` is `‖q - c‖²`, exact for this posting.
+    pub fn estimate_l2_squared(
+        &self,
+        code: &RaBitQCode,
+        bits: &[u8],
+        centroid_proj: f32,
+        centroid_l2_sq: f32,
+    ) -> (f32, f32) {
+        let centroid_l2_sq = centroid_l2_sq.max(0.0);
+        if code.residual_norm == 0.0 {
+            return (centroid_l2_sq, 0.0);
+        }
+        let ip = code.ip.max(MIN_IP);
+        let proj = (self.quantized_ip(bits) - centroid_proj) / ip;
+        let r2 = f64::from(code.residual_norm) * f64::from(code.residual_norm);
+        let d2 = (r2 + f64::from(centroid_l2_sq)
+            - 2.0 * f64::from(code.residual_norm) * f64::from(proj))
+        .max(0.0) as f32;
+        let q_minus_c_norm = centroid_l2_sq.sqrt();
+        let mut proj_err = code.residual_norm
+            * q_minus_c_norm
+            * ((1.0 - ip * ip).max(0.0) / (ip * ip)).sqrt()
+            * self.bound_scale;
+        if let Kernel::Popcount { rounding_bound, .. } = self.kernel {
+            if rounding_bound > 0.0 {
+                proj_err = proj_err.hypot(code.residual_norm * rounding_bound / ip);
+            }
+        }
+        (d2, 2.0 * proj_err)
     }
 }
 
@@ -557,8 +628,8 @@ mod tests {
         // still scores like the LUT does on it.
         let flat = vec![0.25f32; 16];
         let (p, l) = (
-            RaBitQQuery::from_rotated(&flat, RaBitQEstimator::Popcount4),
-            RaBitQQuery::from_rotated(&flat, RaBitQEstimator::Lut),
+            RaBitQQuery::from_rotated(&flat, RaBitQEstimator::Popcount4, 1.0),
+            RaBitQQuery::from_rotated(&flat, RaBitQEstimator::Lut, 1.0),
         );
         for bits in [[0u8, 0], [0xff, 0x0f], [0x81, 0xff]] {
             assert!((p.quantized_ip(&bits) - l.quantized_ip(&bits)).abs() < 1e-6);
@@ -612,8 +683,8 @@ mod tests {
             let rot = RaBitQRotation::new(dim);
             for _ in 0..10 {
                 let y = rot.apply(&unit(&mut rng, dim));
-                let popcount = RaBitQQuery::from_rotated(&y, RaBitQEstimator::Popcount4);
-                let lut = RaBitQQuery::from_rotated(&dequantized(&y), RaBitQEstimator::Lut);
+                let popcount = RaBitQQuery::from_rotated(&y, RaBitQEstimator::Popcount4, 1.0);
+                let lut = RaBitQQuery::from_rotated(&dequantized(&y), RaBitQEstimator::Lut, 1.0);
                 let mut codes = vec![vec![0u8; rot.code_bytes()], vec![0xffu8; rot.code_bytes()]];
                 codes.extend((0..50).map(|_| random_bits(&mut rng, rot.code_bytes())));
                 let code = RaBitQCode {
@@ -695,6 +766,58 @@ mod tests {
             // The rounding term widens the bound (and so the rescoring
             // shortlist) only slightly.
             assert!(widened <= 1.1, "dim {dim}: bound widened {widened}x");
+        }
+    }
+
+    #[test]
+    fn euclidean_estimates_stay_within_error_bound_for_varying_norms_and_shifts() {
+        for estimator in [RaBitQEstimator::Lut, RaBitQEstimator::Popcount4] {
+            let mut rng = DeterministicRng::new(31);
+            for dim in [64, 384, 1024] {
+                let rot = RaBitQRotation::new(dim);
+                let mut bits = Vec::new();
+                let (mut outside, mut outside_wide, mut total) = (0usize, 0usize, 0usize);
+                for cluster_idx in 0..16 {
+                    // Mix centered and shifted clusters with varying scales.
+                    let shift = if cluster_idx % 2 == 0 { 0.0 } else { 10.0 };
+                    let scale = 0.5 + (cluster_idx % 5) as f32 * 1.5;
+                    let centroid: Vec<f32> = (0..dim)
+                        .map(|_| shift + rng.next_f32_range(-scale, scale))
+                        .collect();
+                    let q: Vec<f32> = centroid
+                        .iter()
+                        .map(|c| c + rng.next_f32_range(-scale * 0.5, scale * 0.5))
+                        .collect();
+                    let rotated_c = rot.apply(&centroid);
+                    let rq = RaBitQQuery::with_estimator_raw(&rot, &q, estimator);
+                    let cq_l2_sq = crate::point::l2_squared(&q, &centroid);
+                    for _ in 0..40 {
+                        let o: Vec<f32> = centroid
+                            .iter()
+                            .map(|c| c + rng.next_f32_range(-scale * 0.4, scale * 0.4))
+                            .collect();
+                        let code = encode_rabitq(&rot, &o, &centroid, &mut bits);
+                        let cproj = rabitq_code_dot_rotated(&bits, &rotated_c);
+                        let (est, err) = rq.estimate_l2_squared(&code, &bits, cproj, cq_l2_sq);
+                        let exact = crate::point::l2_squared(&o, &q);
+                        total += 1;
+                        if (est - exact).abs() > err {
+                            outside += 1;
+                        }
+                        if (est - exact).abs() > 1.5 * err {
+                            outside_wide += 1;
+                        }
+                    }
+                }
+                assert!(
+                    outside * 100 <= 10 * total,
+                    "{estimator:?} dim {dim}: {outside}/{total} L2 estimates outside bound"
+                );
+                assert!(
+                    outside_wide * 100 <= 2 * total,
+                    "{estimator:?} dim {dim}: {outside_wide}/{total} L2 estimates outside 1.5x bound"
+                );
+            }
         }
     }
 }

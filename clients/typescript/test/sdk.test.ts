@@ -196,4 +196,33 @@ describe("Namespace", () => {
     await expect(kosha.namespace("big").setShards(4)).rejects.toMatchObject({ status: 400 });
     expect(calls[0]).toEqual({ method: "POST", path: "/v1/namespaces/big/shards", body: { shards: 8 } });
   });
+
+  it("GA audit: validates options, invalid Dates, non-finite filters, hybridSearch and searchMany signal", async () => {
+    expect(() => new Kosha({ baseUrl: "http://x", apiKey: "k", timeoutMs: 0 })).toThrow(KoshaConfigError);
+    expect(() => new Kosha({ baseUrl: "http://x", apiKey: "k", retry: { maxAttempts: 0 } })).toThrow(KoshaConfigError);
+    expect(() => new Kosha({ baseUrl: "http://x", apiKey: "k", retry: { bogus: 1 } as any })).toThrow(KoshaConfigError);
+    expect(() => encodeDocument({ id: "1", at: new Date("not-a-date") })).toThrow(KoshaConfigError);
+    expect(() => F.eq("n", Number.NaN)).toThrow(KoshaConfigError);
+    expect(() => searchBody("x", { sort: "-" })).toThrow(KoshaConfigError);
+    expect(() => searchBody("x", { highlight: [], highlightTags: ["<b>", "</b>"] })).toThrow(KoshaConfigError);
+
+    const { kosha } = await start((path) => (path.endsWith("/search") ? { results: [] } : {}));
+    expect(() => kosha.createNamespace("  ")).toThrow(KoshaConfigError);
+    expect(() => kosha.deleteNamespace("")).toThrow(KoshaConfigError);
+    const ns = kosha.namespace("d");
+    expect(() => ns.withOptions({ bogus: 1 } as any)).toThrow(KoshaConfigError);
+    await expect(ns.create({ exist_ok: true } as any)).rejects.toThrow(KoshaConfigError);
+    await expect(ns.get("1", { bogus: 1 } as any)).rejects.toThrow(KoshaConfigError);
+    expect(() => ns.semanticSearch("emb", { vector: [1, 2], bogus: 1 } as any)).toThrow(KoshaConfigError);
+    expect(() => ns.hybridSearch("q", "emb", { vector: [1, 2], semanticText: "both" })).toThrow(KoshaConfigError);
+    await expect(ns.count(undefined, { bogus: 1 } as any)).rejects.toThrow(KoshaConfigError);
+    expect(() => ns.aggregate({ a: F.terms("tag") }, { bogus: 1 } as any)).toThrow(KoshaConfigError);
+    await expect(ns.bulkUpsert([], { onError: "ignore" as any })).rejects.toThrow(KoshaConfigError);
+
+    // AbortSignal propagates to string queries in searchMany
+    const ac = new AbortController();
+    ac.abort(new Error("cancelled"));
+    await expect(ns.searchMany(["hello", "world"], { signal: ac.signal })).rejects.toThrow(/cancelled/);
+    await ns.drop();
+  });
 });

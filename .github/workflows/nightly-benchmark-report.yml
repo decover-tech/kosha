@@ -1,0 +1,41 @@
+# A separate completion workflow reports failures/cancellations even when the
+# benchmark job timed out or never reached its final steps. Never execute code
+# from the triggering run or its artifacts: checkout trusted default-branch code.
+name: nightly-benchmark-report
+
+on:
+  workflow_run:
+    workflows: [nightly-benchmark]
+    types: [completed]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  report:
+    if: >-
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.head_branch == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Download benchmark results
+        id: results
+        continue-on-error: true # Failed/cancelled runs may have no artifact.
+        uses: actions/download-artifact@v4
+        with:
+          name: bench-results
+          path: results
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+      - name: Post result to kosha
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_CHANNEL_ID: C0CJ2BB735H
+          ARTIFACT_OUTCOME: ${{ steps.results.outcome }}
+        run: python3 scripts/ci/nightly_benchmark_report.py --results results

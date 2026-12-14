@@ -179,6 +179,7 @@ pub fn build_search_query(
                     missing: None,
                 },
             )]),
+            geo_distance: None,
         })
         .collect();
 
@@ -297,6 +298,7 @@ pub fn build_search_query(
         mode: None,
         fields: Default::default(),
         fuzzy: Default::default(),
+        match_bool_prefix: Default::default(),
         limit_per: Default::default(),
         rank_by: Default::default(),
         rerank: Default::default(),
@@ -320,6 +322,17 @@ pub fn next_search_after(
         return None;
     }
     let last = result.results.last()?;
+    if let Some(ref vals) = last.sort {
+        let values = vals
+            .iter()
+            .map(|v| match v {
+                serde_json::Value::Null => String::new(),
+                serde_json::Value::String(s) => s.clone(),
+                other => other.to_string(),
+            })
+            .collect();
+        return Some(values);
+    }
     let values = sort
         .iter()
         .flat_map(|spec| spec.fields.keys())
@@ -569,6 +582,8 @@ mod tests {
             fused_score: Default::default(),
             highlight: Default::default(),
             rerank_score: Default::default(),
+            sort: None,
+            distance: None,
         }
     }
 
@@ -585,6 +600,7 @@ mod tests {
             knn_filtered_candidates: None,
             exhaustive_search_count: 0,
             consistency_fallback: None,
+            prefix_expansions_truncated: None,
         }
     }
 

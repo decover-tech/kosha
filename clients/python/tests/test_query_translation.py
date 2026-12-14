@@ -1167,3 +1167,186 @@ def test_top_hits_keep_the_cache_bypass():
     client._request = lambda method, path, body=None, **kw: sent.append(body) or {"results": [], "total_hits": 0}
     client._top_hits({"namespace": "ns", "no_cache": True}, {"size": 1}, None, None, {})
     assert sent[0]["no_cache"] is True
+
+
+def test_geo_filters_and_distance_sort_translation():
+    body = {
+        "query": {
+            "bool": {
+                "must": [{"match": {"title": "coffee"}}],
+                "filter": [
+                    {"geo_bounding_box": {"loc": {"top": 41.0, "left": -74.5, "bottom": 40.5, "right": -73.5}}},
+                    {"geo_polygon": {"loc": {"type": "Polygon", "coordinates": [[[-74.5, 40.5], [-73.5, 40.5], [-73.5, 41.0], [-74.5, 41.0], [-74.5, 40.5]]]}}},
+                    {"geo_distance": {"distance": "5km", "loc": {"lat": 40.71, "lon": -74.0}}},
+                ],
+            }
+        },
+        "sort": [
+            {"_geo_distance": {"loc": {"lat": 40.71, "lon": -74.0}, "order": "asc", "unit": "km"}},
+            {"_id": "asc"},
+        ],
+    }
+    kosha, ctx = KoshaClient._translate_search(body)
+    assert kosha["query_text"] == "coffee"
+    assert kosha["filter"]["bool"]["must"][0] == {
+        "geo_bounding_box": {
+            "loc": {"top_left": {"lat": 41.0, "lon": -74.5}, "bottom_right": {"lat": 40.5, "lon": -73.5}}
+        }
+    }
+    assert len(kosha["filter"]["bool"]["must"][1]["geo_polygon"]["loc"]["points"]) == 4
+    assert kosha["filter"]["bool"]["must"][2] == {
+        "geo_distance": {"distance": "5km", "loc": {"lat": 40.71, "lon": -74.0}}
+    }
+    assert kosha["sort"] == [
+        {"_geo_distance": {"loc": {"lat": 40.71, "lon": -74.0}, "order": "asc", "unit": "km"}},
+        {"_id": {"order": "asc"}},
+    ]
+
+    client = KoshaClient("http://x", namespace="places")
+    resp = client._build_search_response(
+        {"results": [{"doc_id": "d1", "score": 1.0, "fields": [], "sort": [1.25, "d1"]}], "total_hits": 1},
+        context=ctx,
+    )
+    assert resp["hits"]["hits"][0]["sort"] == [1.25, "d1"]
+
+    for bad in [
+        {"query": {"geo_shape": {"loc": {"shape": {"type": "envelope"}}}}},
+        {"query": {"geo_bounding_box": {"loc": {"top": 10, "left": 0, "bottom": 20, "right": 10}}}},
+        {"query": {"geo_polygon": {"loc": {"type": "Polygon", "coordinates": [
+            [[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]],
+            [[2, 2], [4, 2], [4, 4], [2, 4], [2, 2]],
+        ]}}}},
+        {"query": {"match_all": {}}, "sort": [{"_geo_distance": {"loc": {"lat": 0, "lon": 0}, "unit": "parsecs"}}]},
+        {"query": {"match_all": {}}, "sort": [{"_geo_distance": {"loc": {"lat": 0, "lon": 0}, "mode": "avg"}}]},
+    ]:
+        with pytest.raises(KoshaRequestError):
+            KoshaClient._translate_search(bad)
+
+
+# ── Type-ahead (#945) ──────────────────────────────────────────────────────
+
+
+def test_match_bool_prefix_short_long_fuzzy_and_multi_match():
+    short = translate({"query": {"match_bool_prefix": {"title": "spicy ram"}}})
+    assert short["match_bool_prefix"] == {
+        "query": "spicy ram",
+        "field": "title",
+        "operator": "or",
+    }
+
+    detailed = translate(
+        {
+            "query": {
+                "match_bool_prefix": {
+                    "title": {
+                        "query": "spicy ram",
+                        "operator": "and",
+                        "fuzziness": "AUTO",
+                        "prefix_length": 1,
+                        "max_expansions": 25,
+                    }
+                }
+            }
+        }
+    )
+    assert detailed["match_bool_prefix"] == {
+        "query": "spicy ram",
+        "field": "title",
+        "operator": "and",
+        "fuzziness": "AUTO",
+        "prefix_length": 1,
+        "max_expansions": 25,
+    }
+
+    mm = translate(
+        {
+            "query": {
+                "multi_match": {
+                    "query": "spicy ram",
+                    "type": "bool_prefix",
+                    "fields": ["title^3", "description"],
+                    "fuzziness": 1,
+                    "max_expansions": 40,
+                }
+            }
+        }
+    )
+    assert mm["match_bool_prefix"] == {
+        "query": "spicy ram",
+        "fields": ["title^3", "description"],
+        "operator": "or",
+        "fuzziness": 1,
+        "max_expansions": 40,
+    }
+
+
+def test_match_phrase_prefix_and_multi_match_phrase_prefix():
+    short = translate({"query": {"match_phrase_prefix": {"title": "spicy tonk"}}})
+    assert short["match_phrase"] == {
+        "phrase": "spicy tonk",
+        "field": "title",
+        "slop": 0,
+        "last_as_prefix": True,
+    }
+
+    detailed = translate(
+        {
+            "query": {
+                "match_phrase_prefix": {
+                    "title": {"query": "spicy tonk", "slop": 2, "max_expansions": 20}
+                }
+            }
+        }
+    )
+    assert detailed["match_phrase"] == {
+        "phrase": "spicy tonk",
+        "field": "title",
+        "slop": 2,
+        "last_as_prefix": True,
+        "max_expansions": 20,
+    }
+
+    mm = translate(
+        {
+            "query": {
+                "multi_match": {
+                    "query": "spicy tonk",
+                    "type": "phrase_prefix",
+                    "fields": ["title^2", "body"],
+                    "slop": 1,
+                    "max_expansions": 30,
+                }
+            }
+        }
+    )
+    assert mm["match_phrase"] == {
+        "phrase": "spicy tonk",
+        "field": "title",
+        "fields": ["title", "body"],
+        "slop": 1,
+        "last_as_prefix": True,
+        "max_expansions": 30,
+    }
+
+
+def test_type_ahead_validation_errors():
+    refused({"query": {"match_bool_prefix": {"title": {"query": "a", "max_expansions": 0}}}})
+    refused({"query": {"match_phrase_prefix": {"title": {"query": "a", "max_expansions": -1}}}})
+    refused({"query": {"match_bool_prefix": {"title": {"query": "a", "analyzer": "english"}}}})
+
+
+def test_knn_distance_forwarded_as_underscore_distance():
+    client = KoshaClient("http://x", namespace="vecs")
+    resp = client._build_search_response(
+        {
+            "results": [
+                {"doc_id": "d1", "score": 0.5, "distance": 1.0, "fields": []},
+                {"doc_id": "d2", "score": 0.25, "fields": []},
+            ],
+            "total_hits": 2,
+        },
+        context={},
+    )
+    hits = resp["hits"]["hits"]
+    assert hits[0]["_distance"] == 1.0
+    assert "_distance" not in hits[1]

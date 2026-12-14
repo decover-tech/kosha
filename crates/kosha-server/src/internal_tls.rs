@@ -441,13 +441,23 @@ fn check_s3_endpoint_lookup(get: impl Fn(&str) -> Option<String>) -> Result<(), 
     Ok(())
 }
 
-/// The variable the S3 client takes its endpoint from, and its value.
-/// Mirrors `S3Config::try_from_env` (a set `KOSHA_S3_ENDPOINT` wins over
-/// `AWS_ENDPOINT_URL`, even when empty) and then the SDK's own order.
+/// The variable the object-store client takes its endpoint from, and its value.
+/// Mirrors `S3Config::try_from_env`: under `KOSHA_OBJECT_STORE=gcs`, checks
+/// `KOSHA_GCS_ENDPOINT` then `STORAGE_EMULATOR_HOST`; under S3, checks
+/// `KOSHA_S3_ENDPOINT` (even when empty) then the SDK's own order.
 #[cfg_attr(not(any(test, feature = "s3")), allow(dead_code))]
 fn s3_endpoint_in_effect(get: impl Fn(&str) -> Option<String>) -> Option<(&'static str, String)> {
-    let [kosha, global, s3] = S3_ENDPOINT_ENVS;
     let set = |name: &'static str| get(name).map(|v| (name, v));
+    if get("KOSHA_OBJECT_STORE")
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|v| v == "gcs")
+    {
+        return ["KOSHA_GCS_ENDPOINT", "STORAGE_EMULATOR_HOST"]
+            .into_iter()
+            .find_map(|name| set(name).filter(|(_, v)| !v.trim().is_empty()));
+    }
+    let [kosha, global, s3] = S3_ENDPOINT_ENVS;
     let passed = set(kosha).or_else(|| set(global));
     if let Some(found) = passed.filter(|(_, v)| !v.is_empty()) {
         return Some(found);

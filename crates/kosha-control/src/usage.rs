@@ -233,6 +233,13 @@ pub struct NamespaceUsage {
     pub vector_dimension_hours: u64,
     /// The latest `vector_dimensions` snapshot in the window, if any.
     pub vector_dimensions_latest: Option<u64>,
+    /// Sum of the hourly `pinned_bytes` snapshots in the window (#808):
+    /// pinned byte-hours (`stored_bytes * replicas * hours`).
+    #[serde(default)]
+    pub pinned_byte_hours: u64,
+    /// The latest `pinned_bytes` snapshot in the window, if any.
+    #[serde(default)]
+    pub pinned_bytes_latest: Option<u64>,
     /// Meters this build does not know, summed.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub other: BTreeMap<String, u64>,
@@ -281,6 +288,13 @@ impl NamespaceUsage {
                     .saturating_add(latest),
             );
         }
+        self.pinned_byte_hours = self
+            .pinned_byte_hours
+            .saturating_add(other.pinned_byte_hours);
+        if let Some(latest) = other.pinned_bytes_latest {
+            self.pinned_bytes_latest =
+                Some(self.pinned_bytes_latest.unwrap_or(0).saturating_add(latest));
+        }
         for (meter, quantity) in &other.other {
             let total = self.other.entry(meter.clone()).or_default();
             *total = total.saturating_add(*quantity);
@@ -299,6 +313,7 @@ pub fn summarize(buckets: &[UsageBucket], carry_in: &[UsageGauge]) -> Vec<Namesp
         queries: u64,
         stored: Option<u64>,
         vectors: Option<u64>,
+        pinned: Option<u64>,
     }
     #[derive(Default)]
     struct Acc {
@@ -343,6 +358,10 @@ pub fn summarize(buckets: &[UsageBucket], carry_in: &[UsageGauge]) -> Vec<Namesp
                 usage.vector_dimension_hours = usage.vector_dimension_hours.saturating_add(q);
                 acc.hours.entry(bucket.hour_start_ms).or_default().vectors = Some(q);
             }
+            meter::PINNED_BYTES => {
+                usage.pinned_byte_hours = usage.pinned_byte_hours.saturating_add(q);
+                acc.hours.entry(bucket.hour_start_ms).or_default().pinned = Some(q);
+            }
             other => {
                 let total = usage.other.entry(other.to_string()).or_default();
                 *total = total.saturating_add(q);
@@ -365,6 +384,9 @@ pub fn summarize(buckets: &[UsageBucket], carry_in: &[UsageGauge]) -> Vec<Namesp
             for hour in acc.hours.values() {
                 if let Some(vectors) = hour.vectors {
                     acc.usage.vector_dimensions_latest = Some(vectors);
+                }
+                if let Some(pinned) = hour.pinned {
+                    acc.usage.pinned_bytes_latest = Some(pinned);
                 }
                 if let Some(stored) = hour.stored {
                     size = stored;

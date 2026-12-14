@@ -19,6 +19,7 @@ READ_TOOLS = [
     "count",
     "filter",
     "glob",
+    "grep",
     "list_branches",
     "list_indexes",
     "ls",
@@ -102,6 +103,21 @@ def test_writes_are_opt_in_and_delete_is_destructive():
     ann = {t.name: t.annotations for t in asyncio.run(s.list_tools())}
     assert ann["delete_index"].destructiveHint is True
     assert ann["create_index"].destructiveHint is False
+
+
+def test_every_tool_has_a_title_and_a_safety_hint():
+    # The Claude connectors directory rejects tools without a title and a
+    # readOnlyHint or destructiveHint, so a new tool must declare both.
+    s, _ = server(allow_writes=True, ingest_manager=SimpleNamespace())
+    listed = asyncio.run(s.list_tools())
+    assert {t.name for t in listed} >= set(READ_TOOLS + WRITE_TOOLS + ["ingest_status", "upload_files"])
+    titles = [t.title for t in listed]
+    for t in listed:
+        assert t.title and t.title.strip(), t.name
+        assert t.annotations.title == t.title, t.name
+        assert t.annotations.readOnlyHint is True or t.annotations.destructiveHint is not None, t.name
+        assert len(t.name) <= 64, t.name
+    assert len(set(titles)) == len(titles), "tool titles must be unique"
 
 
 def test_call_tool_hits_the_api():
@@ -349,6 +365,13 @@ def test_protected_resource_metadata(hosted):
     assert meta["resource"].rstrip("/") == RESOURCE
     assert [a.rstrip("/") for a in meta["authorization_servers"]] == [ISSUER]
     assert client.get("/healthz").text == "ok"
+
+
+def test_root_redirects_a_browser_to_the_docs(hosted):
+    client, _, _ = hosted
+    r = client.get("/", follow_redirects=False)
+    assert r.status_code == 302
+    assert r.headers["location"] == "https://getkosha.dev/docs/mcp-and-agents/"
 
 
 def test_missing_token_gets_401_with_www_authenticate(hosted):

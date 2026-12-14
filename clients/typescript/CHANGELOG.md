@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+- Graduated `@decover/kosha` from preview to GA (#758): strict pre-flight option validation across all client/namespace/bulk methods, `AbortSignal` propagation for string queries in `searchMany`, monotonic `performance.now()` retry budget tracking, `Namespace.drop()`, and documented SemVer guarantees.
+- Added AI framework adapters & RAG utilities (#759): `@decover/kosha/rag` (`chunkText`, `chunksFor`, `indexChunks`) and `@decover/kosha/ai` (Vercel AI SDK tools + `KoshaAgentMemory`, LangChain.js `KoshaRetriever` / `KoshaVectorStore`, Mastra retrieval helpers).
+
 ## [0.2.0]
 
 - `kosha.namespace(name, { types, consistency })` returns an immutable

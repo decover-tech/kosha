@@ -157,6 +157,11 @@ class Kosha:
         b.setdefault("consistency", "eventual")
         return self.call("POST", self.ns_path("search"), b)
 
+    def complete(self, body: Dict):
+        b = dict(body)
+        b.setdefault("consistency", "eventual")
+        return self.call("POST", self.ns_path("complete"), b)
+
     def wait_healthy(self, timeout: float = 120) -> None:
         deadline = time.time() + timeout
         while time.time() < deadline:
@@ -299,7 +304,8 @@ def check_query(res: Results, prefix: str, kosha: Kosha, oracle: Oracle, qid: st
     res.record(cid + ":ids", got_ids == want_ids, "" if got_ids == want_ids else _first_diff(got_ids, want_ids))
 
     by_id = {h[0]: h for h in want_all}
-    bad_scores, bad_fields = [], []
+    bad_scores, bad_fields, bad_sort = [], [], []
+    geo_sorts = [(i, spec["_geo_distance"]) for i, spec in enumerate(body.get("sort") or []) if "_geo_distance" in spec]
     for h in got:
         ref = by_id.get(h["doc_id"])
         if ref is None:
@@ -308,8 +314,24 @@ def check_query(res: Results, prefix: str, kosha: Kosha, oracle: Oracle, qid: st
             bad_scores.append("%s got %.9g want %.9g" % (h["doc_id"], h["score"], ref[1]))
         if _fieldset(h.get("fields", [])) != _fieldset(ref[2].fields):
             bad_fields.append(h["doc_id"])
+        if geo_sorts:
+            from oracle import geo_distance_sort_value
+            got_sort = h.get("sort")
+            if not isinstance(got_sort, list):
+                bad_sort.append("%s missing sort array" % h["doc_id"])
+            else:
+                for idx, gspec in geo_sorts:
+                    want_d = geo_distance_sort_value(ref[2], gspec)
+                    got_d = got_sort[idx] if idx < len(got_sort) else "MISSING"
+                    if want_d is None:
+                        if got_d is not None:
+                            bad_sort.append("%s got %r want None" % (h["doc_id"], got_d))
+                    elif not isinstance(got_d, (int, float)) or not _close(float(got_d), want_d):
+                        bad_sort.append("%s got %r want %.9g" % (h["doc_id"], got_d, want_d))
     res.record(cid + ":scores", not bad_scores, "; ".join(bad_scores[:3]) + (" (+%d more)" % (len(bad_scores) - 3) if len(bad_scores) > 3 else ""))
     res.record(cid + ":fields", not bad_fields, "stale/wrong fields for " + ", ".join(bad_fields[:5]) if bad_fields else "")
+    if geo_sorts:
+        res.record(cid + ":sort", not bad_sort, "; ".join(bad_sort[:3]))
 
 
 def check_walk(res: Results, prefix: str, kosha: Kosha, oracle: Oracle, walk: Dict) -> None:
@@ -364,6 +386,99 @@ def check_stats(res: Results, prefix: str, kosha: Kosha, oracle: Oracle, empty_o
     )
 
 
+def check_type_ahead(res: Results, prefix: str, kosha: Kosha, oracle: Oracle, empty_ok_404: bool) -> None:
+    """Conformance checks for #945 type-ahead: match_bool_prefix, truncation cap, and /complete."""
+    live = oracle.live_docs()
+    if empty_ok_404 and not live:
+        return
+
+    # 1. match_bool_prefix (uncapped: 100 terms w0100..w0199 << max_expansions=1024)
+    want_ids = {
+        doc_id
+        for doc_id, doc in live.items()
+        if "w0000" in doc.terms and any(t.startswith("w01") for t in doc.terms)
+    }
+    status, out = kosha.search({
+        "match_bool_prefix": {"query": "w0000 w01", "operator": "and", "max_expansions": 1024},
+        "max_results": 20,
+    })
+    cid = "%s:typeahead/match_bool_prefix" % prefix
+    if status != 200:
+        res.record(cid, False, "HTTP %s %s" % (status, out))
+    else:
+        got_total = out.get("total_hits")
+        got_hits = [h["doc_id"] for h in out.get("results", [])]
+        bad = [d for d in got_hits if d not in want_ids]
+        trunc = out.get("prefix_expansions_truncated")
+        ok = got_total == len(want_ids) and not bad and not trunc
+        res.record(
+            cid,
+            ok,
+            "" if ok else "total=%s want=%d bad_hits=%s truncated=%s" % (got_total, len(want_ids), bad[:5], trunc),
+        )
+
+    # 2. Cap reporting when prefix matches more terms than max_expansions.
+    status, out = kosha.search({
+        "match_bool_prefix": {"query": "w00", "max_expansions": 2},
+        "max_results": 5,
+    })
+    cid = "%s:typeahead/truncation_flag" % prefix
+    ok = status == 200 and out.get("prefix_expansions_truncated") is True
+    res.record(cid, ok, "" if ok else "HTTP %s truncated=%s" % (status, out.get("prefix_expansions_truncated") if isinstance(out, dict) else out))
+
+    # 3. /complete weighted by float field `amount` (max).
+    groups: Dict[str, List] = {}
+    for doc in live.values():
+        owners = [v for _, v in doc.values("owner") if v.lower().startswith("owner0")]
+        amounts = [float(v) for _, v in doc.values("amount")]
+        w = max(amounts) if amounts else 0.0
+        for o in set(owners):
+            entry = groups.setdefault(o, [w, 0])
+            entry[0] = max(entry[0], w)
+            entry[1] += 1
+    want_weighted = sorted(groups.items(), key=lambda kv: (-kv[1][0], -kv[1][1], kv[0]))[:10]
+    status, out = kosha.complete({
+        "field": "owner",
+        "prefix": "owner0",
+        "size": 10,
+        "weight_field": "amount",
+    })
+    cid = "%s:typeahead/complete_weighted" % prefix
+    if status != 200:
+        res.record(cid, False, "HTTP %s %s" % (status, out))
+    else:
+        got = out.get("completions", [])
+        ok = len(got) == len(want_weighted) and all(
+            g["value"] == wv
+            and g["doc_count"] == wc
+            and abs(float(g["weight"]) - ww) <= 1e-5
+            for g, (wv, (ww, wc)) in zip(got, want_weighted)
+        )
+        res.record(cid, ok, "" if ok else "got=%s want=%s" % (got[:4], want_weighted[:4]))
+
+    # 4. /complete filtered by `status == "open"` (unweighted doc_count).
+    counts: Dict[str, int] = {}
+    for doc in live.values():
+        if not any(v == "open" for _, v in doc.values("status")):
+            continue
+        for o in set(v for _, v in doc.values("owner") if v.lower().startswith("owner")):
+            counts[o] = counts.get(o, 0) + 1
+    want_filtered = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:5]
+    status, out = kosha.complete({
+        "field": "owner",
+        "prefix": "owner",
+        "size": 5,
+        "filter": {"term": {"status": "open"}},
+    })
+    cid = "%s:typeahead/complete_filtered" % prefix
+    if status != 200:
+        res.record(cid, False, "HTTP %s %s" % (status, out))
+    else:
+        got = [(c["value"], c["doc_count"]) for c in out.get("completions", [])]
+        ok = got == want_filtered
+        res.record(cid, ok, "" if ok else "got=%s want=%s" % (got, want_filtered))
+
+
 def checkpoint(name: str, res: Results, kosha: Kosha, oracle: Oracle, qs: List[Dict], walks: List[Dict], empty_ok_404=False) -> None:
     t = time.time()
     check_stats(res, name, kosha, oracle, empty_ok_404)
@@ -372,6 +487,7 @@ def checkpoint(name: str, res: Results, kosha: Kosha, oracle: Oracle, qs: List[D
     if not empty_ok_404:
         for w in walks:
             check_walk(res, name, kosha, oracle, w)
+    check_type_ahead(res, name, kosha, oracle, empty_ok_404)
     mine = [r for r in res.rows if r["check"].startswith(name + ":")]
     counts = {k: sum(1 for r in mine if r["outcome"] == k) for k in ("pass", "fail", "xfail", "xpass")}
     print(
@@ -445,6 +561,7 @@ def run(args, kosha: Kosha, restart) -> Results:
     for flt in (
         {"term": {"status": "withdrawn"}},
         {"bool": {"must": [{"term": {"owner": "owner05"}}, {"range": {"priority": {"gte": "8"}}}]}},
+        {"geo_bounding_box": {"location": {"top": 34.0, "left": 132.0, "bottom": 31.0, "right": 136.0}}},
     ):
         got = kosha.delete(flt)
         want = oracle.delete(flt)

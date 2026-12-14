@@ -8,7 +8,7 @@ the wire; numbers, booleans and dates are converted here.
 from __future__ import annotations
 
 from datetime import date, datetime
-from typing import Any
+from typing import Any, Sequence
 
 from .native import KoshaConfigError
 
@@ -77,6 +77,21 @@ def not_(*clauses: dict) -> dict:
 
 def geo_distance(field: str, lat: float, lon: float, distance: str) -> dict:
     return {"geo_distance": {"distance": distance, _field(field): {"lat": lat, "lon": lon}}}
+
+
+def geo_bounding_box(field: str, top: float, left: float, bottom: float, right: float) -> dict:
+    return {
+        "geo_bounding_box": {
+            _field(field): {
+                "top_left": {"lat": top, "lon": left},
+                "bottom_right": {"lat": bottom, "lon": right},
+            }
+        }
+    }
+
+
+def geo_polygon(field: str, points: Sequence[Any]) -> dict:
+    return {"geo_polygon": {_field(field): {"points": list(points)}}}
 
 
 def _clauses(clauses: tuple) -> list:

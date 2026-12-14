@@ -37,4 +37,16 @@ export { type SearchAllOptions } from "./paginate.js";
 export { DEFAULT_RETRY, isIdempotent, type RetryOptions } from "./retry.js";
 export { type CallOptions } from "./transport.js";
 export type * from "./types.js";
+export {
+  DualWriter,
+  ShadowReader,
+  computeTopKOverlap,
+  extractHitIds,
+  type CutoverMode,
+  type DualWriteStats,
+  type DualWriterOptions,
+  type ShadowComparison,
+  type ShadowReaderOptions,
+  type ShadowStats,
+} from "./cutover.js";
 export { VERSION } from "./version.js";

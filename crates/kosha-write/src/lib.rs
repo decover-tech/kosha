@@ -15,7 +15,7 @@ pub use compaction::{
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use kosha_core::gc::CommittedRefs;
@@ -43,10 +43,9 @@ struct NamespaceBuffer {
     /// an already-buffered document (turning O(N^2) large-buffer log ingest
     /// into O(N)).
     doc_ids: HashSet<DocumentId>,
-    /// Approximate bytes ([`approx_document_bytes`]) added to `documents`
-    /// since a flush last took them: the `KOSHA_FLUSH_BYTES` trigger
-    /// (#785). Not reduced when a buffered copy is replaced, so it may
-    /// overestimate, which only flushes a little early.
+    /// Approximate bytes ([`approx_document_bytes`]) of `documents` currently
+    /// held in the buffer: used for both the `KOSHA_FLUSH_BYTES` trigger
+    /// (#785) and O(1) `unindexed_usage` / `pending_storage_bytes` accounting.
     approx_bytes: u64,
     /// The lowest WAL sequence of a buffered copy a newer copy of the same
     /// id replaced since a flush last took the buffer ([`NOT_IN_WAL`]:
@@ -88,6 +87,9 @@ impl NamespaceBuffer {
     /// Append `documents`, all from the write at WAL sequence `seq`.
     fn push_write(&mut self, seq: u64, documents: impl IntoIterator<Item = Document>) {
         for doc in documents {
+            self.approx_bytes = self
+                .approx_bytes
+                .saturating_add(approx_document_bytes(&doc));
             self.doc_ids.insert(doc.id.clone());
             self.documents.push(doc);
         }
@@ -117,6 +119,7 @@ impl NamespaceBuffer {
         let (mut next, mut kept) = (0, 0);
         let seqs = &mut self.seqs;
         let doc_ids = &mut self.doc_ids;
+        let approx_bytes = &mut self.approx_bytes;
         // `Vec::retain` visits every element once, in order.
         self.documents.retain(|doc| {
             let seq = seqs[next];
@@ -127,10 +130,14 @@ impl NamespaceBuffer {
                 kept += 1;
             } else {
                 doc_ids.remove(&doc.id);
+                *approx_bytes = approx_bytes.saturating_sub(approx_document_bytes(doc));
             }
             keep
         });
         seqs.truncate(kept);
+        if self.documents.is_empty() {
+            self.approx_bytes = 0;
+        }
         if doc_ids.len() < self.documents.len() {
             self.rebuild_doc_ids();
         }
@@ -144,9 +151,19 @@ impl NamespaceBuffer {
         }
     }
 
+    fn rebuild_metadata(&mut self) {
+        self.rebuild_doc_ids();
+        self.approx_bytes = self
+            .documents
+            .iter()
+            .map(approx_document_bytes)
+            .fold(0u64, u64::saturating_add);
+    }
+
     /// Take every document, last copy of each id winning
-    /// ([`dedupe_buffered_last_wins`]), with its sequence.
-    fn take_all(&mut self) -> (Vec<Document>, Vec<u64>) {
+    /// ([`dedupe_buffered_last_wins`]), with its sequence and total approximate bytes.
+    fn take_all_with_bytes(&mut self) -> (Vec<Document>, Vec<u64>, u64) {
+        let approx_bytes = self.approx_bytes;
         self.approx_bytes = 0;
         self.oldest_replaced = NOT_IN_WAL;
         let unique = self.doc_ids.len() == self.documents.len();
@@ -154,10 +171,22 @@ impl NamespaceBuffer {
         let docs = std::mem::take(&mut self.documents);
         let seqs = std::mem::take(&mut self.seqs);
         if unique {
-            (docs, seqs)
+            (docs, seqs, approx_bytes)
         } else {
-            dedupe_buffered_last_wins(docs, seqs)
+            let (docs, seqs) = dedupe_buffered_last_wins(docs, seqs);
+            let bytes = docs
+                .iter()
+                .map(approx_document_bytes)
+                .fold(0u64, u64::saturating_add);
+            (docs, seqs, bytes)
         }
+    }
+
+    /// Take every document, last copy of each id winning
+    /// ([`dedupe_buffered_last_wins`]), with its sequence.
+    fn take_all(&mut self) -> (Vec<Document>, Vec<u64>) {
+        let (docs, seqs, _) = self.take_all_with_bytes();
+        (docs, seqs)
     }
 
     /// Put documents a failed flush took back ahead of what was buffered
@@ -176,7 +205,7 @@ impl NamespaceBuffer {
         seqs.append(&mut self.seqs);
         let total = documents.len();
         (self.documents, self.seqs) = dedupe_buffered_last_wins(documents, seqs);
-        self.rebuild_doc_ids();
+        self.rebuild_metadata();
         if self.documents.len() < total {
             // A newer buffered copy replaced a restored one.
             self.oldest_replaced = self.oldest_replaced.min(restored_oldest);
@@ -223,6 +252,9 @@ struct NamespaceState {
     /// Distinguishes "unknown namespace" from "empty namespace".
     known: bool,
     wal_sequence: u64,
+    // Only successfully applied native writes from this writer's WAL origin.
+    // Replay may advance wal_sequence using another origin; it is not proof.
+    native_applied_sequence: u64,
     /// LSNs of writes queued in the WAL whose documents are not in the
     /// buffer yet (#785). `index_documents` releases `writes` while its
     /// group commit is in flight, so concurrent writers share one PUT;
@@ -237,6 +269,10 @@ struct NamespaceState {
     /// namespace's unindexed tail. Shared with the writer threads, not
     /// copied.
     flushing_docs: Vec<Arc<Vec<Document>>>,
+    /// Document count of `flushing_docs` for O(1) `unindexed_usage`.
+    flushing_doc_count: usize,
+    /// Sum of `approx_document_bytes` over `flushing_docs` for O(1) `unindexed_usage`.
+    flushing_approx_bytes: u64,
     /// Bumped whenever the unindexed tail (buffer, flushing documents,
     /// pending deletes) may have changed without a manifest version bump.
     /// With the manifest version and [`Indexer::instance`] it names one
@@ -248,6 +284,9 @@ struct NamespaceState {
     /// ([`Indexer::forget_committed_in`]) instead of tombstoning a later
     /// copy of the id.
     recovered_deletes: HashMap<DocumentId, u64>,
+    /// Versioned tombstones recovered from WAL records after the restored
+    /// manifest's checkpoint (#948), keyed by doc id with `(wal_seq, tombstone)`.
+    recovered_versioned_tombstones: HashMap<DocumentId, (u64, kosha_core::VersionedTombstone)>,
     replay_required: bool,
     /// The checkpoint of this writer's own WAL stream that the manifest it
     /// last adopted (a rebase, a restore) committed, lowered as well as
@@ -348,6 +387,9 @@ const MAX_PENDING_BASES: usize = 4;
 struct PublishedBase {
     segments: HashSet<SegmentId>,
     tombstones: HashMap<SegmentId, HashSet<u32>>,
+    /// Versioned tombstones at `published_version` (#948), so a rebase can
+    /// 3-way merge locally added/cleared tombstones with remote ones.
+    versioned_tombstones: std::collections::BTreeMap<String, kosha_core::VersionedTombstone>,
     /// The namespace schema as published (#220), so a rebase can tell a
     /// local, unpublished schema change from the remote's.
     schema: Option<kosha_core::NamespaceSchema>,
@@ -376,6 +418,7 @@ impl PublishedBase {
         Self {
             segments,
             tombstones,
+            versioned_tombstones: manifest.versioned_tombstones.clone(),
             schema: manifest.schema.clone(),
             wal_checkpoints,
         }
@@ -409,6 +452,10 @@ impl PublishedBase {
 /// Served by the ingest pod as `GET /internal/namespaces/{ns}/unindexed`.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct UnindexedTail {
+    /// Coverage captured under the same lock as the documents/deletes. None
+    /// identifies an older writer that cannot prove token coverage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wal_frontier: Option<std::collections::BTreeMap<String, u64>>,
     /// The local manifest version the tail applies on top of.
     pub manifest_version: u64,
     /// That manifest's `wal_checkpoint`: every WAL record after it is in
@@ -497,6 +544,7 @@ struct ManifestStamp {
     tombstoned_segments: usize,
     tombstones: usize,
     deletion_vectors: usize,
+    versioned_tombstones: usize,
 }
 
 impl ManifestStamp {
@@ -508,6 +556,7 @@ impl ManifestStamp {
             tombstoned_segments: state.tombstones.len(),
             tombstones: state.tombstones.values().map(HashSet::len).sum(),
             deletion_vectors: state.manifest.deletion_vectors.len(),
+            versioned_tombstones: state.manifest.versioned_tombstones.len(),
         }
     }
 }
@@ -541,12 +590,16 @@ impl NamespaceState {
             id_index_catching_up: false,
             known: false,
             wal_sequence: 0,
+            native_applied_sequence: 0,
             inflight: BTreeSet::new(),
             flushing_ids: HashSet::new(),
             flushing_docs: Vec::new(),
+            flushing_doc_count: 0,
+            flushing_approx_bytes: 0,
             tail_epoch: 0,
             recovered: Vec::new(),
             recovered_deletes: HashMap::new(),
+            recovered_versioned_tombstones: HashMap::new(),
             replay_required: false,
             committed_through: 0,
             unpublished_flushes: Vec::new(),
@@ -922,6 +975,131 @@ fn default_total_fields_limit_from_env() -> Option<u32> {
 /// Default ceiling for `KOSHA_ADAPTIVE_FLUSH_MAX_DOCS` (#703).
 pub const DEFAULT_ADAPTIVE_FLUSH_MAX_DOCS: usize = 50_000;
 
+/// Default retention window for versioned delete tombstones
+/// (`KOSHA_VERSIONED_TOMBSTONE_GRACE`, #948): 7 days. Tombstones older than
+/// this are pruned during compaction.
+pub const DEFAULT_VERSIONED_TOMBSTONE_GRACE_SECS: u64 = 7 * 24 * 3600;
+
+fn parse_duration_grace(raw: &str) -> Option<Duration> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = s.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+    let (num, mult_ms): (&str, u64) = if let Some(n) = s.strip_suffix("ms") {
+        (n, 1)
+    } else if let Some(n) = s.strip_suffix('s') {
+        (n, 1_000)
+    } else if let Some(n) = s.strip_suffix('m') {
+        (n, 60_000)
+    } else if let Some(n) = s.strip_suffix('h') {
+        (n, 3_600_000)
+    } else {
+        (s.strip_suffix('d')?, 86_400_000)
+    };
+    let n: u64 = num.trim().parse().ok()?;
+    Some(Duration::from_millis(n.checked_mul(mult_ms)?))
+}
+
+fn versioned_tombstone_grace_from_env() -> Duration {
+    let default = Duration::from_secs(DEFAULT_VERSIONED_TOMBSTONE_GRACE_SECS);
+    match std::env::var("KOSHA_VERSIONED_TOMBSTONE_GRACE") {
+        Ok(v) if !v.trim().is_empty() => parse_duration_grace(&v).unwrap_or_else(|| {
+            eprintln!(
+                "WARN: invalid KOSHA_VERSIONED_TOMBSTONE_GRACE={v:?}, using default {}s",
+                DEFAULT_VERSIONED_TOMBSTONE_GRACE_SECS
+            );
+            default
+        }),
+        _ => default,
+    }
+}
+
+fn merge_versioned_tombstone(
+    map: &mut std::collections::BTreeMap<String, kosha_core::VersionedTombstone>,
+    id: &str,
+    incoming: kosha_core::VersionedTombstone,
+) -> bool {
+    if let Some(existing) = map.get(id) {
+        if existing.field == incoming.field {
+            if let Some(ord) =
+                kosha_core::compare_condition_values(&existing.version, &incoming.version)
+            {
+                if ord == std::cmp::Ordering::Greater {
+                    return false;
+                }
+                if ord == std::cmp::Ordering::Equal
+                    && existing.deleted_at_ms >= incoming.deleted_at_ms
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    map.insert(id.to_owned(), incoming);
+    true
+}
+
+fn prune_expired_versioned_tombstones_in(
+    map: &mut std::collections::BTreeMap<String, kosha_core::VersionedTombstone>,
+    now_ms: u64,
+    grace: Duration,
+) -> usize {
+    let grace_ms = u64::try_from(grace.as_millis()).unwrap_or(u64::MAX);
+    let before = map.len();
+    map.retain(|_, tomb| now_ms.saturating_sub(tomb.deleted_at_ms) < grace_ms);
+    before - map.len()
+}
+
+fn has_expired_versioned_tombstones_in(
+    map: &std::collections::BTreeMap<String, kosha_core::VersionedTombstone>,
+    now_ms: u64,
+    grace: Duration,
+) -> bool {
+    let grace_ms = u64::try_from(grace.as_millis()).unwrap_or(u64::MAX);
+    map.values()
+        .any(|tomb| now_ms.saturating_sub(tomb.deleted_at_ms) >= grace_ms)
+}
+
+fn merge_versioned_tombstones_three_way(
+    base: &std::collections::BTreeMap<String, kosha_core::VersionedTombstone>,
+    local: &std::collections::BTreeMap<String, kosha_core::VersionedTombstone>,
+    remote: &std::collections::BTreeMap<String, kosha_core::VersionedTombstone>,
+) -> std::collections::BTreeMap<String, kosha_core::VersionedTombstone> {
+    let mut merged = std::collections::BTreeMap::new();
+    let keys: HashSet<&String> = local.keys().chain(remote.keys()).collect();
+    for key in keys {
+        match (local.get(key), remote.get(key), base.get(key)) {
+            (Some(l), Some(r), _) => {
+                merged.insert(key.clone(), r.clone());
+                merge_versioned_tombstone(&mut merged, key, l.clone());
+            }
+            (Some(l), None, Some(b)) => {
+                // Remote removed/expired it; keep only if local updated it.
+                if l != b {
+                    merged.insert(key.clone(), l.clone());
+                }
+            }
+            (Some(l), None, None) => {
+                merged.insert(key.clone(), l.clone());
+            }
+            (None, Some(r), Some(b)) => {
+                // Local removed/expired it; keep only if remote updated it.
+                if r != b {
+                    merged.insert(key.clone(), r.clone());
+                }
+            }
+            (None, Some(r), None) => {
+                merged.insert(key.clone(), r.clone());
+            }
+            (None, None, _) => {}
+        }
+    }
+    merged
+}
+
 fn adaptive_flush_from_env() -> bool {
     matches!(
         std::env::var("KOSHA_ADAPTIVE_FLUSH")
@@ -956,7 +1134,7 @@ pub struct Indexer {
     wal: crate::wal::StripedWalWriter,
     /// Whether WAL is enabled
     wal_enabled: bool,
-    namespaces: Mutex<HashMap<NamespaceId, Arc<NamespaceHandle>>>,
+    namespaces: RwLock<HashMap<NamespaceId, Arc<NamespaceHandle>>>,
     compaction_policy: CompactionPolicy,
     /// Upper bound on concurrent `SegmentWriter`s for one namespace's flush
     /// round (see `NamespaceHandle::writer_slots` / `run_one_flush_pass`).
@@ -1010,6 +1188,113 @@ pub struct Indexer {
     /// `NamespaceSchema::total_fields_limit` is unset (#704). `None` = unlimited.
     /// Read from `KOSHA_DEFAULT_TOTAL_FIELDS_LIMIT` (`0` or unset = unlimited).
     default_total_fields_limit: Option<u32>,
+    /// How long versioned delete tombstones are retained before compaction
+    /// prunes them (`KOSHA_VERSIONED_TOMBSTONE_GRACE`, #948).
+    versioned_tombstone_grace: Duration,
+    /// Optional server-level segment format defaults (#985): sized posting
+    /// shards, i8 vector quantization, and zstd doc_store compression.
+    /// `None` in library unit tests (`Indexer::new`) so unit tests keep exact
+    /// legacy segment defaults unless opted in.
+    segment_format_defaults: Option<SegmentFormatDefaults>,
+}
+
+/// Server-level defaults for newly written segments (#985).
+///
+/// Avoids 256-file posting shard sprawl (`sized` layout -> 1–4 shards for
+/// small/medium segments), eliminates 2× uncompressed float32 vector
+/// duplication (`i8` quantized `vector.idx` rescored against the single
+/// full-precision `doc_vectors.bin`), and compresses `doc_store.bin` with
+/// zstd — while honoring any explicit `KOSHA_POSTING_SHARD_LAYOUT`,
+/// `KOSHA_VECTOR_QUANTIZATION`, or `KOSHA_DOC_STORE_COMPRESSION` override.
+#[derive(Debug, Clone)]
+pub struct SegmentFormatDefaults {
+    pub sized_posting_shards: bool,
+    pub vector_quantization: kosha_segment::VectorQuantizationConfig,
+    pub doc_store_zstd: Option<kosha_segment::DocStoreZstdConfig>,
+    pub vector_reassign_radius: Option<usize>,
+}
+
+impl SegmentFormatDefaults {
+    /// Build production server defaults from the current environment, falling
+    /// back to `sized` posting shards, `i8` vector postings (or `f32` when
+    /// `KOSHA_VECTOR_STORE=inline`), and `zstd` doc-store compression whenever
+    /// the corresponding env var is unset.
+    pub fn server_defaults_from_env() -> Self {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
+        let sized_posting_shards = !matches!(
+            get("KOSHA_POSTING_SHARD_LAYOUT")
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("fixed")
+        );
+
+        let inline_vectors = matches!(
+            get("KOSHA_VECTOR_STORE")
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("inline")
+        );
+        let raw_q = get("KOSHA_VECTOR_QUANTIZATION");
+        let raw_q_fields = get("KOSHA_VECTOR_QUANTIZATION_FIELDS");
+        let default_q = match raw_q.as_deref().map(str::trim) {
+            None | Some("") => {
+                if inline_vectors {
+                    Some("f32")
+                } else {
+                    Some("i8")
+                }
+            }
+            other => other,
+        };
+        let vector_quantization =
+            kosha_segment::VectorQuantizationConfig::parse(default_q, raw_q_fields.as_deref());
+
+        let doc_store_zstd = match get("KOSHA_DOC_STORE_COMPRESSION")
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("none") | Some("off") | Some("raw") | Some("auto") => None,
+            _ => Some(kosha_segment::DocStoreZstdConfig::from_env()),
+        };
+
+        let vector_reassign_radius = match get("KOSHA_VECTOR_REASSIGN_RADIUS")
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            Some(raw) => raw.parse::<usize>().ok().filter(|r| (1..=1024).contains(r)),
+            None => Some(32),
+        };
+
+        Self {
+            sized_posting_shards,
+            vector_quantization,
+            doc_store_zstd,
+            vector_reassign_radius,
+        }
+    }
+
+    fn apply_to(&self, writer: SegmentWriter) -> SegmentWriter {
+        let mut writer = writer
+            .with_sized_posting_shards(self.sized_posting_shards)
+            .with_vector_quantization(self.vector_quantization.clone());
+        if let Some(radius) = self.vector_reassign_radius {
+            writer = writer.with_vector_reassign_radius(radius);
+        }
+        match self.doc_store_zstd {
+            Some(cfg) => writer.with_doc_store_zstd(Some(cfg)),
+            None => writer,
+        }
+    }
 }
 
 impl Indexer {
@@ -1066,8 +1351,9 @@ impl Indexer {
             "with_wal_stores requires at least one store"
         );
         std::fs::create_dir_all(&data_dir)?;
-        if stores.len() == 1 {
-            crate::object_wal::migrate_local_wal(&data_dir.join("_wal"), stores[0].as_ref())?;
+        let local_wal_dir = data_dir.join("_wal");
+        if stores.len() == 1 && !stores[0].is_local_dir(&local_wal_dir) {
+            crate::object_wal::migrate_local_wal(&local_wal_dir, stores[0].as_ref())?;
         }
         let (wal, records) = crate::wal::StripedWalWriter::open(stores, config)?;
         Ok(Self::with_wal_writer(data_dir, wal, records))
@@ -1085,7 +1371,7 @@ impl Indexer {
             bm25_params: Bm25Params::default(),
             wal,
             wal_enabled: true,
-            namespaces: Mutex::new(HashMap::new()),
+            namespaces: RwLock::new(HashMap::new()),
             compaction_policy: CompactionPolicy::default(),
             max_concurrent_flush_writers: 4,
             // Matches `flush_threshold`'s default: a threshold flush is one
@@ -1105,6 +1391,8 @@ impl Indexer {
             post_durable_lease_check: Mutex::new(None),
             deletes_loads: std::sync::atomic::AtomicU64::new(0),
             default_total_fields_limit: default_total_fields_limit_from_env(),
+            versioned_tombstone_grace: versioned_tombstone_grace_from_env(),
+            segment_format_defaults: None,
         };
 
         // Recover un-flushed documents from WAL on startup: each namespace's
@@ -1150,7 +1438,7 @@ impl Indexer {
         // (ordinal, sequence, document) of every document written.
         let mut written: Vec<(usize, u64, Document)> = Vec::new();
         let mut namespace = None;
-        let (mut count, mut bytes) = (0usize, 0u64);
+        let mut count = 0usize;
         for (seq, record) in records {
             count += 1;
             state.tail_epoch += 1;
@@ -1159,14 +1447,26 @@ impl Indexer {
                 state.recovered_deletes.insert(id.clone(), seq);
                 deleted_at.insert(id, count);
             }
+            for (id, tomb) in record.versioned_deletes {
+                state.recovered_deletes.insert(id.clone(), seq);
+                deleted_at.insert(id.clone(), count);
+                let replace = match state.recovered_versioned_tombstones.get(&id) {
+                    Some((_, existing)) if existing.field == tomb.field => !matches!(
+                        kosha_core::compare_condition_values(&existing.version, &tomb.version),
+                        Some(std::cmp::Ordering::Greater)
+                    ),
+                    _ => true,
+                };
+                if replace {
+                    state
+                        .recovered_versioned_tombstones
+                        .insert(id.clone(), (seq, tomb.clone()));
+                }
+            }
             for doc in &record.documents {
                 state.recovered_deletes.remove(&doc.id);
+                state.recovered_versioned_tombstones.remove(&doc.id);
             }
-            bytes += record
-                .documents
-                .iter()
-                .map(approx_document_bytes)
-                .sum::<u64>();
             written.extend(record.documents.into_iter().map(|doc| (count, seq, doc)));
             namespace.get_or_insert(record.namespace);
         }
@@ -1177,7 +1477,6 @@ impl Indexer {
         if !deleted_at.is_empty() {
             buf.retain(|doc, _| !deleted_at.contains_key(&doc.id));
         }
-        buf.approx_bytes += bytes;
         for (ordinal, seq, doc) in written {
             if deleted_at.get(&doc.id).is_none_or(|&at| at <= ordinal) {
                 buf.push_write(seq, std::iter::once(doc));
@@ -1187,7 +1486,7 @@ impl Indexer {
             std::mem::take(&mut buf.documents),
             std::mem::take(&mut buf.seqs),
         );
-        buf.rebuild_doc_ids();
+        buf.rebuild_metadata();
         count
     }
 
@@ -1202,6 +1501,33 @@ impl Indexer {
     pub fn with_default_total_fields_limit(mut self, limit: Option<u32>) -> Self {
         self.default_total_fields_limit = limit.filter(|&n| n > 0);
         self
+    }
+
+    /// Override the versioned delete tombstone retention grace period (#948),
+    /// regardless of `KOSHA_VERSIONED_TOMBSTONE_GRACE`.
+    pub fn with_versioned_tombstone_grace(mut self, grace: Duration) -> Self {
+        self.versioned_tombstone_grace = grace;
+        self
+    }
+
+    /// Apply server-level segment format defaults (`sized` posting shards,
+    /// `i8` vector postings, `zstd` doc store) to every segment written by
+    /// this indexer (#985).
+    pub fn with_segment_format_defaults(mut self, defaults: SegmentFormatDefaults) -> Self {
+        self.segment_format_defaults = Some(defaults);
+        self
+    }
+
+    fn apply_segment_format(&self, writer: SegmentWriter) -> SegmentWriter {
+        match &self.segment_format_defaults {
+            Some(defaults) => defaults.apply_to(writer),
+            None => writer,
+        }
+    }
+
+    /// Configured versioned delete tombstone retention grace period (#948).
+    pub fn versioned_tombstone_grace(&self) -> Duration {
+        self.versioned_tombstone_grace
     }
 
     /// Compact into segments whose documents are reordered by `mode`
@@ -1336,7 +1662,7 @@ impl Indexer {
     /// The namespace's deletion data loaded, or the load's error: for an
     /// answer that would be wrong without it (#858).
     fn require_deletes(&self, namespace: &NamespaceId) -> Result<(), KoshaError> {
-        let handle = self.namespaces.lock().unwrap().get(namespace).cloned();
+        let handle = self.namespaces.read().unwrap().get(namespace).cloned();
         match handle {
             Some(handle) => self.load_pending_deletes(namespace, &handle, false),
             None => Ok(()),
@@ -1345,7 +1671,7 @@ impl Indexer {
 
     /// [`Self::ns_handle`] for a namespace whose handle already exists.
     fn ensure_deletes(&self, namespace: &NamespaceId) {
-        let handle = self.namespaces.lock().unwrap().get(namespace).cloned();
+        let handle = self.namespaces.read().unwrap().get(namespace).cloned();
         if let Some(handle) = handle {
             if let Err(error) = self.load_pending_deletes(namespace, &handle, false) {
                 eprintln!(
@@ -1411,7 +1737,7 @@ impl Indexer {
     /// access has loaded it yet (#858).
     pub fn deletes_pending(&self, namespace: &NamespaceId) -> bool {
         self.namespaces
-            .lock()
+            .read()
             .unwrap()
             .get(namespace)
             .is_some_and(|h| h.deletes_pending.load(std::sync::atomic::Ordering::Acquire))
@@ -1420,7 +1746,7 @@ impl Indexer {
     /// Load `namespace`'s deletion data now if it was restored without
     /// (#858); a no-op otherwise. Concurrent callers share one load.
     pub fn load_deletes(&self, namespace: &NamespaceId) -> Result<(), KoshaError> {
-        let handle = self.namespaces.lock().unwrap().get(namespace).cloned();
+        let handle = self.namespaces.read().unwrap().get(namespace).cloned();
         match handle {
             Some(handle) => self.load_pending_deletes(namespace, &handle, true),
             None => Ok(()),
@@ -1445,7 +1771,7 @@ impl Indexer {
     /// loaded yet.
     pub fn namespaces_with_deletes_unloaded(&self) -> usize {
         self.namespaces
-            .lock()
+            .read()
             .unwrap()
             .values()
             .filter(|h| h.deletes_pending.load(std::sync::atomic::Ordering::Acquire))
@@ -1459,7 +1785,10 @@ impl Indexer {
     }
 
     fn ns_handle_raw(&self, namespace: &NamespaceId) -> Arc<NamespaceHandle> {
-        let mut map = self.namespaces.lock().unwrap();
+        if let Some(handle) = self.namespaces.read().unwrap().get(namespace).cloned() {
+            return handle;
+        }
+        let mut map = self.namespaces.write().unwrap();
         map.entry(namespace.clone())
             .or_insert_with(|| {
                 Arc::new(NamespaceHandle {
@@ -1586,6 +1915,7 @@ impl Indexer {
             &self.data_dir,
             self.wal_enabled,
             self.wal.stripe_for(namespace),
+            self.segment_format_defaults.as_ref(),
         )?;
         // First compute every match; read failure must not leave a partial
         // deletion in memory that the caller was told failed.
@@ -1666,14 +1996,279 @@ impl Indexer {
         })
     }
 
+    /// Delete documents directly by ID, optionally persisting versioned
+    /// tombstones in the WAL and manifest (#948).
+    ///
+    /// Unlike [`Self::delete_by_query_measured`], this handles both buffered
+    /// and flushed copies without forcing an unrelated buffer flush, and works
+    /// on empty/uninitialized namespaces so an out-of-order conditional delete
+    /// can record a versioned tombstone before any upsert arrives.
+    pub fn delete_by_ids_measured(
+        &self,
+        namespace: &NamespaceId,
+        ids: &[DocumentId],
+        versioned: Vec<(DocumentId, kosha_core::VersionedTombstone)>,
+    ) -> Result<DeleteOutcome, KoshaError> {
+        if ids.is_empty() && versioned.is_empty() {
+            return Ok(DeleteOutcome::default());
+        }
+        self.ensure_deletes(namespace);
+        let all_ids: HashSet<DocumentId> = ids
+            .iter()
+            .cloned()
+            .chain(versioned.iter().map(|(id, _)| id.clone()))
+            .collect();
+        let handle = self.ns_handle(namespace);
+        let (_writes, _compact, _mutation, snapshot) = loop {
+            self.ensure_id_index(namespace, &handle)?;
+            let writes = Self::lock_writes(&handle);
+            Self::refuse_sharded_root(&handle, namespace)?;
+            if self.needs_recovery_hydration(namespace) {
+                self.flush_namespace(namespace)?;
+            }
+            let compact = handle.compact.lock().unwrap();
+            let mutation = handle.mutation.lock().unwrap();
+            let state = handle.state.lock().unwrap();
+            if state.id_index.is_some() {
+                let snapshot = state.clone();
+                drop(state);
+                break (writes, compact, mutation, snapshot);
+            }
+        };
+
+        let mut buffered_live_ids: HashSet<DocumentId> = HashSet::new();
+        let mut buffered_bytes = 0u64;
+        if let Some(buf) = snapshot.buffer.as_ref() {
+            for doc in buf.documents.iter().rev() {
+                if all_ids.contains(&doc.id) && buffered_live_ids.insert(doc.id.clone()) {
+                    buffered_bytes = buffered_bytes.saturating_add(approx_document_bytes(doc));
+                }
+            }
+        }
+
+        let mut flushed_by_seg: HashMap<SegmentId, (PathBuf, Vec<(DocumentId, u32)>)> =
+            HashMap::new();
+        let mut flushed_live_ids: HashSet<DocumentId> = HashSet::new();
+        for id in &all_ids {
+            for (seg, seq) in Self::live_upsert_locations(&snapshot, id) {
+                flushed_live_ids.insert(id.clone());
+                let entry = flushed_by_seg.entry(seg.clone()).or_insert_with(|| {
+                    (
+                        snapshot
+                            .manifest
+                            .segment_dir(&self.data_dir, namespace, seg),
+                        Vec::new(),
+                    )
+                });
+                entry.1.push((id.clone(), seq));
+            }
+        }
+
+        let mut flushed_bytes = 0u64;
+        let mut changes: Vec<(SegmentId, Vec<u32>)> = Vec::with_capacity(flushed_by_seg.len());
+        for (seg_id, (seg_dir, targets)) in flushed_by_seg {
+            let mut seqs: Vec<u32> = Vec::with_capacity(targets.len());
+            if seg_dir.exists() {
+                // `delete_by_ids_measured` only reads per-doc byte spans from
+                // `doc_store.offsets` + `footer.json`; avoid opening
+                // `inverted.idx` or vectors so id-index-only local segments do
+                // not require full hydration.
+                let reader = kosha_segment::SegmentReader::open_with_arc_footer_lazy(
+                    seg_dir, false, None, None, false, true,
+                )
+                .ok();
+                for (id, seq) in targets {
+                    // Do not double-count bytes for an id whose buffered copy
+                    // already supersedes this flushed copy.
+                    if !buffered_live_ids.contains(&id) {
+                        if let Some((_, length)) = reader.as_ref().and_then(|r| r.doc_span(seq)) {
+                            flushed_bytes = flushed_bytes.saturating_add(u64::from(length));
+                        }
+                    }
+                    seqs.push(seq);
+                }
+            } else {
+                for (_, seq) in targets {
+                    seqs.push(seq);
+                }
+            }
+            seqs.sort_unstable();
+            seqs.dedup();
+            if !seqs.is_empty() {
+                changes.push((seg_id, seqs));
+            }
+        }
+
+        let mut live_deleted_ids: Vec<DocumentId> = buffered_live_ids
+            .union(&flushed_live_ids)
+            .cloned()
+            .collect();
+        live_deleted_ids.sort_by(|a, b| a.0.cmp(&b.0));
+        let live_deleted_count = live_deleted_ids.len();
+        let stored_bytes = buffered_bytes.saturating_add(flushed_bytes);
+
+        fail::fail_point!("delete.persist.before");
+
+        let wal_lsn = if self.wal_enabled && (live_deleted_count > 0 || !versioned.is_empty()) {
+            let lsn = if versioned.is_empty() {
+                self.wal.append_delete(namespace, live_deleted_ids)?
+            } else {
+                self.wal
+                    .append_versioned_delete(namespace, live_deleted_ids, versioned.clone())?
+            };
+            Some(lsn)
+        } else {
+            None
+        };
+
+        let origin = self.wal.origin_for(namespace).to_owned();
+        let mut state = handle.state.lock().unwrap();
+        if let Some(lsn) = wal_lsn {
+            state.wal_sequence = state.wal_sequence.max(lsn);
+        }
+        if !buffered_live_ids.is_empty() {
+            if let Some(buf) = state.buffer.as_mut() {
+                buf.retain(|doc, _| !buffered_live_ids.contains(&doc.id));
+            }
+            state.tail_epoch += 1;
+        }
+        for (segment, seqs) in changes {
+            state.tombstones.entry(segment).or_default().extend(seqs);
+        }
+        let mut versioned_changed = false;
+        if versioned.is_empty() {
+            // An unconditional delete of a live buffered document clears any
+            // older manifest tombstone that the buffered upsert had superseded,
+            // so a pre-upsert tombstone cannot resurface after the buffer entry
+            // is removed.
+            for id in &buffered_live_ids {
+                state.recovered_versioned_tombstones.remove(id);
+                if state.manifest.versioned_tombstones.remove(&id.0).is_some() {
+                    versioned_changed = true;
+                }
+            }
+        }
+        for (id, tomb) in versioned {
+            state.recovered_versioned_tombstones.remove(&id);
+            if merge_versioned_tombstone(&mut state.manifest.versioned_tombstones, &id.0, tomb) {
+                versioned_changed = true;
+            }
+        }
+        if live_deleted_count > 0 || versioned_changed {
+            state.known = true;
+            state.manifest.version += 1;
+            state.manifest.tombstones = state.tombstones.clone();
+            state.shared_manifest = None;
+        }
+        // Only advance the WAL checkpoint when no other buffered documents
+        // remain unindexed; otherwise those documents must stay WAL-recoverable.
+        if let Some(lsn) = wal_lsn {
+            if state.buffer.as_ref().is_none_or(|b| b.documents.is_empty())
+                && state.flushing_docs.is_empty()
+            {
+                state.manifest.record_wal_checkpoint(origin, lsn);
+            }
+        }
+        Ok(DeleteOutcome {
+            documents: live_deleted_count,
+            stored_bytes: if live_deleted_count > 0 {
+                stored_bytes
+            } else {
+                0
+            },
+            segments_pruned: 0,
+        })
+    }
+
+    /// Active versioned tombstones for `ids` in `namespace` (#948).
+    ///
+    /// Combines the manifest's `versioned_tombstones` with any uncheckpointed
+    /// WAL-recovered versioned tombstones, excluding any id that currently has
+    /// a live unindexed document in the write buffer or in-flight flush.
+    pub fn versioned_tombstones_for(
+        &self,
+        namespace: &NamespaceId,
+        ids: &[DocumentId],
+    ) -> HashMap<DocumentId, kosha_core::VersionedTombstone> {
+        let mut out = HashMap::new();
+        if ids.is_empty() {
+            return out;
+        }
+        let Some(handle) = self.namespaces.read().unwrap().get(namespace).cloned() else {
+            return out;
+        };
+        let state = handle.state.lock().unwrap();
+        if !state.known && state.recovered_versioned_tombstones.is_empty() {
+            return out;
+        }
+        for id in ids {
+            if out.contains_key(id) {
+                continue;
+            }
+            let live_unindexed = state
+                .buffer
+                .as_ref()
+                .is_some_and(|b| b.doc_ids.contains(id))
+                || state.flushing_ids.contains(id);
+            if live_unindexed {
+                continue;
+            }
+            let manifest_tomb = state.manifest.versioned_tombstones.get(&id.0);
+            let recovered_tomb = state.recovered_versioned_tombstones.get(id).map(|(_, t)| t);
+            let chosen = match (manifest_tomb, recovered_tomb) {
+                (Some(m), Some(r)) => {
+                    if m.field == r.field {
+                        match kosha_core::compare_condition_values(&m.version, &r.version) {
+                            Some(std::cmp::Ordering::Greater) => Some(m.clone()),
+                            _ => Some(r.clone()),
+                        }
+                    } else {
+                        Some(r.clone())
+                    }
+                }
+                (Some(m), None) => Some(m.clone()),
+                (None, Some(r)) => Some(r.clone()),
+                (None, None) => None,
+            };
+            if let Some(tomb) = chosen {
+                out.insert(id.clone(), tomb);
+            }
+        }
+        out
+    }
+
+    /// Prune expired versioned delete tombstones from `namespace`'s manifest
+    /// without merging segments (#948). Returns how many tombstones were
+    /// removed (bumping `manifest.version` when non-zero so the caller can
+    /// publish the updated manifest).
+    pub fn prune_expired_versioned_tombstones(&self, namespace: &NamespaceId) -> usize {
+        let Some(handle) = self.namespaces.read().unwrap().get(namespace).cloned() else {
+            return 0;
+        };
+        let _compact = handle.compact.lock().unwrap();
+        let mut state = handle.state.lock().unwrap();
+        if !state.known || state.manifest.versioned_tombstones.is_empty() {
+            return 0;
+        }
+        let pruned = prune_expired_versioned_tombstones_in(
+            &mut state.manifest.versioned_tombstones,
+            unix_now_ms(),
+            self.versioned_tombstone_grace,
+        );
+        if pruned > 0 {
+            state.manifest.version += 1;
+            state.shared_manifest = None;
+        }
+        pruned
+    }
+
     /// Get tombstoned doc_seqs for a namespace, keyed by segment.
     pub fn get_tombstones(
         &self,
         namespace: &NamespaceId,
     ) -> Option<HashMap<SegmentId, HashSet<u32>>> {
         self.ensure_deletes(namespace);
-        let map = self.namespaces.lock().unwrap();
-        let handle = map.get(namespace)?;
+        let handle = self.namespaces.read().unwrap().get(namespace)?.clone();
         let state = handle.state.lock().unwrap();
         if !state.known && state.tombstones.is_empty() {
             return None;
@@ -1709,6 +2304,13 @@ impl Indexer {
                 }
             }
         }
+        for chunk in &state.flushing_docs {
+            for doc in chunk.iter() {
+                if wanted.contains(&doc.id) {
+                    found.insert(doc.id.clone());
+                }
+            }
+        }
 
         if found.len() == wanted.len() {
             return Ok(found);
@@ -1723,7 +2325,7 @@ impl Indexer {
         }
         if let Some(index) = state.id_index.as_ref() {
             for id in ids {
-                if found.contains(id) {
+                if found.contains(id) || state.recovered_deletes.contains_key(id) {
                     continue;
                 }
                 let alive = index.get(id).any(|(seg, seq)| {
@@ -1750,6 +2352,73 @@ impl Indexer {
         ids: &[DocumentId],
     ) -> Result<HashMap<DocumentId, Vec<kosha_core::Field>>, KoshaError> {
         self.latest_fields_for(namespace, ids, None)
+    }
+
+    /// Flushed segment directories that hold the newest live copy of any id in
+    /// `ids` not already satisfied by the write buffer or flushing buffer.
+    ///
+    /// Uses only the in-memory id index (built from `DOC_ID_FILES` via the
+    /// installed [`DocIdFetcher`]) so callers performing conditional field
+    /// lookups hydrate only the specific segments that actually contain
+    /// matching ids rather than every segment in the namespace.
+    pub fn segment_paths_for_ids(
+        &self,
+        namespace: &NamespaceId,
+        ids: &[DocumentId],
+    ) -> Result<Vec<PathBuf>, KoshaError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.ensure_deletes(namespace);
+        let wanted: HashSet<&DocumentId> = ids.iter().collect();
+        let handle = self.ns_handle(namespace);
+        self.ensure_id_index(namespace, &handle)?;
+
+        let mut in_memory: HashSet<DocumentId> = HashSet::new();
+        let mut seen_segs: HashSet<SegmentId> = HashSet::new();
+        let mut paths: Vec<PathBuf> = Vec::new();
+        let state = handle.state.lock().unwrap();
+
+        if let Some(buf) = state.buffer.as_ref() {
+            for doc in buf.documents.iter().rev() {
+                if wanted.contains(&doc.id) {
+                    in_memory.insert(doc.id.clone());
+                }
+            }
+        }
+        if in_memory.len() == wanted.len() {
+            return Ok(paths);
+        }
+        for chunk in state.flushing_docs.iter().rev() {
+            for doc in chunk.iter().rev() {
+                if wanted.contains(&doc.id) {
+                    in_memory.insert(doc.id.clone());
+                }
+            }
+        }
+        if in_memory.len() == wanted.len() {
+            return Ok(paths);
+        }
+        if state.id_index.is_none() {
+            drop(state);
+            self.ensure_id_index(namespace, &handle)?;
+            return self.segment_paths_for_ids(namespace, ids);
+        }
+        let mut seen_ids: HashSet<&DocumentId> = HashSet::new();
+        for id in ids {
+            if in_memory.contains(id)
+                || state.recovered_deletes.contains_key(id)
+                || !seen_ids.insert(id)
+            {
+                continue;
+            }
+            if let Some((seg, _seq)) = Self::live_upsert_locations(&state, id).next_back() {
+                if seen_segs.insert(seg.clone()) {
+                    paths.push(state.manifest.segment_dir(&self.data_dir, namespace, seg));
+                }
+            }
+        }
+        Ok(paths)
     }
 
     /// Optimized variant of [`Self::latest_fields`] for conditional writes
@@ -1852,8 +2521,12 @@ impl Indexer {
         }
 
         // Phase 2 (state unlocked): open each referenced segment once.
+        // Condition field lookups read filter columns / doc_store only and
+        // never touch inverted postings.
         for (_seg_id, (path, targets)) in by_segment {
-            let reader = kosha_segment::SegmentReader::open_with_options(path, false)?;
+            let reader = kosha_segment::SegmentReader::open_with_arc_footer_lazy(
+                path, false, None, None, false, true,
+            )?;
             let mut fallback_indices: Vec<usize> = Vec::new();
             if let Some(field_name) = needed_field {
                 let seqs: Vec<u32> = targets.iter().map(|(_, seq)| *seq).collect();
@@ -2167,7 +2840,7 @@ impl Indexer {
     /// `IdIndex`, if built (for tests verifying M2 shared-segment filtering).
     #[cfg(test)]
     pub fn id_index_len(&self, namespace: &NamespaceId) -> Option<usize> {
-        let handle = self.namespaces.lock().unwrap().get(namespace)?.clone();
+        let handle = self.namespaces.read().unwrap().get(namespace)?.clone();
         let len = handle
             .state
             .lock()
@@ -2510,7 +3183,7 @@ impl Indexer {
         let Some(fetcher) = self.doc_id_fetcher.get() else {
             return Ok(false);
         };
-        let Some(handle) = self.namespaces.lock().unwrap().get(namespace).cloned() else {
+        let Some(handle) = self.namespaces.read().unwrap().get(namespace).cloned() else {
             return Ok(false);
         };
         let _prep = handle.append_prep.lock().unwrap();
@@ -2900,11 +3573,8 @@ impl Indexer {
         if !self.adaptive_flush {
             return (self.flush_threshold, self.flush_bytes);
         }
-        let docs = self
-            .namespaces
-            .lock()
-            .unwrap()
-            .get(namespace)
+        let handle = self.namespaces.read().unwrap().get(namespace).cloned();
+        let docs = handle
             .map(|h| self.effective_doc_threshold(&h.state.lock().unwrap()))
             .unwrap_or(self.flush_threshold);
         (docs, self.flush_bytes)
@@ -2948,13 +3618,19 @@ impl Indexer {
                 state.rate_window_docs = 0;
             }
         }
+        if self.wal_enabled && seq != NOT_IN_WAL {
+            state.native_applied_sequence = state.native_applied_sequence.max(seq);
+        }
         let threshold = self.effective_doc_threshold(state);
         state.known = true;
         state.tail_epoch += 1;
-        let added: u64 = documents.iter().map(approx_document_bytes).sum();
+        if !state.recovered_versioned_tombstones.is_empty() {
+            for doc in &documents {
+                state.recovered_versioned_tombstones.remove(&doc.id);
+            }
+        }
         let buf = Self::buffer_mut_in(state, namespace.clone(), &self.data_dir, &self.bm25_params);
         buf.push_write(seq, documents);
-        buf.approx_bytes += added;
         buf.documents.len() >= threshold
             || (self.flush_bytes > 0 && buf.approx_bytes >= self.flush_bytes)
     }
@@ -2977,7 +3653,7 @@ impl Indexer {
     /// only the id files of the segments it has not seen (after a
     /// compaction, the merged segment), not by making every segment local.
     pub fn append_ready(&self, namespace: &NamespaceId) -> bool {
-        let Some(handle) = self.namespaces.lock().unwrap().get(namespace).cloned() else {
+        let Some(handle) = self.namespaces.read().unwrap().get(namespace).cloned() else {
             return false;
         };
         let catch_up = self.doc_id_fetcher.get().is_some();
@@ -2988,6 +3664,7 @@ impl Indexer {
                     || (catch_up && (state.id_index_base.is_some() || state.id_index_catching_up)))
                 && !state.replay_required
                 && state.recovered_deletes.is_empty()
+                && state.recovered_versioned_tombstones.is_empty()
         };
         ready && handle.vector_dims.lock().unwrap().is_some()
     }
@@ -3006,6 +3683,193 @@ impl Indexer {
         self.upsert_documents(namespace, documents, true)
     }
 
+    /// Atomic partial replacement with `if_exists` and field removal (#983).
+    ///
+    /// Evaluated entirely under the namespace writer + compaction + mutation
+    /// locks so concurrent deletes can never be resurrected by a racing patch.
+    /// When `if_exists` is `true`, documents that do not exist (neither in the
+    /// write buffer, nor in any live un-tombstoned segment, nor applied earlier
+    /// in the same batch) are skipped and reported with status `"skipped"`;
+    /// when every item is skipped, no WAL entry, segment, or manifest version
+    /// is written.
+    pub fn replace_documents_with_options(
+        &self,
+        namespace: NamespaceId,
+        items: Vec<(Document, Vec<String>)>,
+        if_exists: bool,
+    ) -> Result<(usize, Vec<kosha_core::WriteItemResult>), KoshaError> {
+        if items.is_empty() {
+            return Ok((0, Vec::new()));
+        }
+
+        let handle = self.ns_handle(&namespace);
+        let (_writes, _compact, _mutation, snapshot) = loop {
+            self.ensure_id_index(&namespace, &handle)?;
+            let writes = Self::lock_writes(&handle);
+            Self::refuse_sharded_root(&handle, &namespace)?;
+            if self.needs_recovery_hydration(&namespace) {
+                self.flush_namespace(&namespace)?;
+            }
+            let compact = handle.compact.lock().unwrap();
+            let mutation = handle.mutation.lock().unwrap();
+            let state = handle.state.lock().unwrap();
+            if state.id_index.is_some() {
+                let snapshot = state.clone();
+                drop(state);
+                break (writes, compact, mutation, snapshot);
+            }
+        };
+
+        let mut locations: Vec<(SegmentId, u32)> = Vec::new();
+        let mut collected_locs: HashSet<DocumentId> = HashSet::new();
+        let mut in_batch: HashMap<DocumentId, Vec<kosha_core::Field>> = HashMap::new();
+        let mut applied_order: Vec<DocumentId> = Vec::new();
+        let mut results: Vec<kosha_core::WriteItemResult> = Vec::with_capacity(items.len());
+
+        for (doc, remove_fields) in items {
+            let doc_id = doc.id.clone();
+            let base_fields = if let Some(prev) = in_batch.get(&doc_id) {
+                Some(prev.clone())
+            } else {
+                let latest_loc = if collected_locs.insert(doc_id.clone()) {
+                    let from = locations.len();
+                    locations.extend(
+                        Self::live_upsert_locations(&snapshot, &doc_id)
+                            .map(|(seg, seq)| (seg.clone(), seq)),
+                    );
+                    locations[from..].last().cloned()
+                } else {
+                    None
+                };
+                let buffered = snapshot
+                    .buffer
+                    .as_ref()
+                    .and_then(|b| b.documents.iter().rev().find(|d| d.id == doc_id));
+                if let Some(buffered) = buffered {
+                    Some(buffered.fields.clone())
+                } else if let Some((seg, seq)) = latest_loc {
+                    let path = snapshot
+                        .manifest
+                        .segment_dir(&self.data_dir, &namespace, &seg);
+                    let reader = kosha_segment::SegmentReader::open_with_options(path, false)?;
+                    Some(
+                        reader
+                            .doc_record_full(seq)?
+                            .ok_or_else(|| {
+                                KoshaError::NotFound("replacement document missing".into())
+                            })?
+                            .fields,
+                    )
+                } else {
+                    None
+                }
+            };
+
+            let merged_fields = match base_fields {
+                Some(base) => merge_fields_with_removals(base, doc.fields, &remove_fields),
+                None if if_exists => {
+                    results.push(kosha_core::WriteItemResult {
+                        id: doc_id.0,
+                        status: kosha_core::WriteDecision::Skipped.as_str().into(),
+                    });
+                    continue;
+                }
+                None => merge_fields_with_removals(Vec::new(), doc.fields, &remove_fields),
+            };
+
+            if !in_batch.contains_key(&doc_id) {
+                applied_order.push(doc_id.clone());
+            }
+            in_batch.insert(doc_id.clone(), merged_fields);
+            results.push(kosha_core::WriteItemResult {
+                id: doc_id.0,
+                status: kosha_core::WriteDecision::Applied.as_str().into(),
+            });
+        }
+
+        let replacements: Vec<Document> = applied_order
+            .into_iter()
+            .filter_map(|id| in_batch.remove(&id).map(|fields| Document { id, fields }))
+            .collect();
+
+        if replacements.is_empty() {
+            return Ok((0, results));
+        }
+
+        self.check_vector_dims(&namespace, &handle, &replacements)?;
+        self.check_total_fields_limit(&namespace, &handle, &replacements)?;
+
+        let count = replacements.len();
+        let sequence = if self.wal_enabled {
+            self.wal.append(&namespace, &replacements)?
+        } else {
+            snapshot.wal_sequence
+        };
+        let seg_id = SegmentId(format!(
+            "{}-upsert-{}",
+            namespace.0.replace('/', "_"),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let time_field = snapshot.manifest.effective_time_field().to_string();
+        let seg_dir = self.data_dir.join(&namespace.0).join(&seg_id.0);
+        let mut writer = self.apply_segment_format(
+            SegmentWriter::new(seg_id.clone(), seg_dir.clone())
+                .with_analysis(&snapshot.manifest.analysis_config())
+                .with_time_field(&time_field),
+        );
+        for doc in &replacements {
+            writer.add_document(doc.id.clone(), doc.fields.clone());
+        }
+        let params = snapshot
+            .buffer
+            .as_ref()
+            .map(|b| b.bm25_params.clone())
+            .unwrap_or_else(|| self.bm25_params.clone());
+        let footer = writer.finalize(params)?;
+        let size_bytes = segment_dir_bytes(&seg_dir);
+        let origin = self.wal.origin_for(&namespace).to_owned();
+        let mut state = handle.state.lock().unwrap();
+        let ids: HashSet<_> = replacements.iter().map(|doc| &doc.id).collect();
+        if let Some(buffer) = state.buffer.as_mut() {
+            buffer.retain(|doc, _| !ids.contains(&doc.id));
+        }
+        for id in &ids {
+            state.manifest.versioned_tombstones.remove(&id.0);
+            state.recovered_versioned_tombstones.remove(*id);
+        }
+        state.tail_epoch += 1;
+        for (segment, seq) in locations {
+            state.tombstones.entry(segment).or_default().insert(seq);
+        }
+        Self::remember_flushed_ids_in(&mut state, &seg_id, &replacements);
+        state.unpublished_flushes.push(UnpublishedFlush {
+            segment: seg_id.clone(),
+            origin: origin.clone(),
+            seqs: vec![
+                if self.wal_enabled {
+                    sequence
+                } else {
+                    NOT_IN_WAL
+                };
+                replacements.len()
+            ],
+        });
+        let entry = ManifestEntry::from_footer(&footer, &time_field).with_size_bytes(size_bytes);
+        state.manifest.segments.push(entry);
+        state.manifest.remember_segment_footer(footer);
+        state.manifest.version += 1;
+        state.manifest.tombstones = state.tombstones.clone();
+        state.wal_sequence = state.wal_sequence.max(sequence);
+        if self.wal_enabled {
+            state.native_applied_sequence = state.native_applied_sequence.max(sequence);
+        }
+        if state.buffer.as_ref().is_none_or(|b| b.documents.is_empty()) {
+            state.manifest.record_wal_checkpoint(origin, sequence);
+        }
+        state.known = true;
+        Ok((count, results))
+    }
+
     /// Estimate the complete documents a partial replacement would write.
     /// This is a read-only preflight so a namespace-level quota can check
     /// all shards before the first shard is written.
@@ -3014,21 +3878,44 @@ impl Indexer {
         namespace: &NamespaceId,
         documents: Vec<Document>,
     ) -> Result<u64, KoshaError> {
+        let items = documents.into_iter().map(|d| (d, Vec::new())).collect();
+        self.merged_replacement_bytes_with_options(namespace, items, false)
+    }
+
+    /// Variant of [`Self::merged_replacement_bytes`] honoring `remove_fields`
+    /// and `if_exists` (#983).
+    pub fn merged_replacement_bytes_with_options(
+        &self,
+        namespace: &NamespaceId,
+        items: Vec<(Document, Vec<String>)>,
+        if_exists: bool,
+    ) -> Result<u64, KoshaError> {
         let handle = self.ns_handle(namespace);
-        // Usually catches the index up before `compact` is taken; the call
-        // under it is then a no-op.
         self.ensure_id_index(namespace, &handle)?;
         let _compact = handle.compact.lock().unwrap();
         let _mutation = handle.mutation.lock().unwrap();
         self.ensure_id_index(namespace, &handle)?;
         let snapshot = handle.state.lock().unwrap().clone();
-        dedupe_documents_last_wins(documents)
+        items
             .into_iter()
-            .try_fold(0u64, |bytes, mut doc| {
+            .try_fold(0u64, |bytes, (mut doc, remove_fields)| {
                 let latest = Self::live_upsert_locations(&snapshot, &doc.id)
                     .next_back()
                     .filter(|_| !snapshot.recovered_deletes.contains_key(&doc.id));
-                self.merge_replacement(namespace, &snapshot, &mut doc, latest)?;
+                let has_buffered = snapshot
+                    .buffer
+                    .as_ref()
+                    .is_some_and(|b| b.documents.iter().any(|d| d.id == doc.id));
+                if if_exists && !has_buffered && latest.is_none() {
+                    return Ok(bytes);
+                }
+                self.merge_replacement_with_removals(
+                    namespace,
+                    &snapshot,
+                    &mut doc,
+                    latest,
+                    &remove_fields,
+                )?;
                 Ok(bytes.saturating_add(approx_document_bytes(&doc)))
             })
     }
@@ -3057,6 +3944,17 @@ impl Indexer {
         doc: &mut Document,
         latest: Option<(&SegmentId, u32)>,
     ) -> Result<(), KoshaError> {
+        self.merge_replacement_with_removals(namespace, snapshot, doc, latest, &[])
+    }
+
+    fn merge_replacement_with_removals(
+        &self,
+        namespace: &NamespaceId,
+        snapshot: &NamespaceState,
+        doc: &mut Document,
+        latest: Option<(&SegmentId, u32)>,
+        remove_fields: &[String],
+    ) -> Result<(), KoshaError> {
         let buffered = snapshot
             .buffer
             .as_ref()
@@ -3073,9 +3971,17 @@ impl Indexer {
                 .ok_or_else(|| KoshaError::NotFound("replacement document missing".into()))?
                 .fields
         } else {
+            if !remove_fields.is_empty() {
+                doc.fields = merge_fields_with_removals(
+                    Vec::new(),
+                    std::mem::take(&mut doc.fields),
+                    remove_fields,
+                );
+            }
             return Ok(());
         };
-        doc.fields = merge_fields(fields, std::mem::take(&mut doc.fields));
+        doc.fields =
+            merge_fields_with_removals(fields, std::mem::take(&mut doc.fields), remove_fields);
         Ok(())
     }
 
@@ -3160,12 +4066,12 @@ impl Indexer {
             uuid::Uuid::new_v4().simple()
         ));
         let time_field = snapshot.manifest.effective_time_field().to_string();
-        let mut writer = SegmentWriter::new(
-            seg_id.clone(),
-            self.data_dir.join(&namespace.0).join(&seg_id.0),
-        )
-        .with_analysis(&snapshot.manifest.analysis_config())
-        .with_time_field(&time_field);
+        let seg_dir = self.data_dir.join(&namespace.0).join(&seg_id.0);
+        let mut writer = self.apply_segment_format(
+            SegmentWriter::new(seg_id.clone(), seg_dir.clone())
+                .with_analysis(&snapshot.manifest.analysis_config())
+                .with_time_field(&time_field),
+        );
         for doc in &replacements {
             writer.add_document(doc.id.clone(), doc.fields.clone());
         }
@@ -3175,6 +4081,7 @@ impl Indexer {
             .map(|b| b.bm25_params.clone())
             .unwrap_or_else(|| self.bm25_params.clone());
         let footer = writer.finalize(params)?;
+        let size_bytes = segment_dir_bytes(&seg_dir);
         // Crash-point seam (#257): the replacement segment is on disk; the
         // old copies are not tombstoned yet.
         fail::fail_point!("upsert.segment_written");
@@ -3183,6 +4090,10 @@ impl Indexer {
         let ids: HashSet<_> = replacements.iter().map(|doc| &doc.id).collect();
         if let Some(buffer) = state.buffer.as_mut() {
             buffer.retain(|doc, _| !ids.contains(&doc.id));
+        }
+        for id in &ids {
+            state.manifest.versioned_tombstones.remove(&id.0);
+            state.recovered_versioned_tombstones.remove(*id);
         }
         state.tail_epoch += 1;
         for (segment, seq) in locations {
@@ -3202,7 +4113,7 @@ impl Indexer {
                 replacements.len()
             ],
         });
-        let entry = ManifestEntry::from_footer(&footer, &time_field);
+        let entry = ManifestEntry::from_footer(&footer, &time_field).with_size_bytes(size_bytes);
         state.manifest.segments.push(entry);
         state.manifest.remember_segment_footer(footer);
         state.manifest.version += 1;
@@ -3225,10 +4136,14 @@ impl Indexer {
         // buffer holds the whole round's documents.
         let (ids, index) = {
             let state = handle.state.lock().unwrap();
-            if !state.replay_required && state.recovered_deletes.is_empty() {
+            if !state.replay_required
+                && state.recovered_deletes.is_empty()
+                && state.recovered_versioned_tombstones.is_empty()
+            {
                 return Ok(None);
             }
             let mut ids: HashSet<DocumentId> = state.recovered_deletes.keys().cloned().collect();
+            ids.extend(state.recovered_versioned_tombstones.keys().cloned());
             if state.replay_required {
                 if let Some(buffer) = state.buffer.as_ref() {
                     ids.extend(buffer.documents.iter().map(|d| d.id.clone()));
@@ -3272,11 +4187,15 @@ impl Indexer {
             for (segment, ids) in changes {
                 state.tombstones.entry(segment).or_default().extend(ids);
             }
+            for (id, (_, tomb)) in std::mem::take(&mut state.recovered_versioned_tombstones) {
+                merge_versioned_tombstone(&mut state.manifest.versioned_tombstones, &id.0, tomb);
+            }
             state.manifest.tombstones = state.tombstones.clone();
             state.manifest.version += 1;
             state.tail_epoch += 1;
             state.recovered_deletes.clear();
             state.replay_required = false;
+            state.shared_manifest = None;
         }
     }
 
@@ -3662,7 +4581,7 @@ impl Indexer {
             state.flushing_ids = state
                 .buffer
                 .as_ref()
-                .map(|b| b.documents.iter().map(|doc| doc.id.clone()).collect())
+                .map(|b| b.doc_ids.clone())
                 .unwrap_or_default();
             let mut upsert_tombstones: HashMap<SegmentId, HashSet<u32>> = HashMap::new();
             if state.buffered_upserts_pending {
@@ -3672,16 +4591,19 @@ impl Indexer {
             }
             // Each chunk's WAL sequences stay here: a failed round puts
             // its documents back into the buffer with them.
-            let (chunks, chunk_seqs): (Vec<_>, Vec<_>) = Self::take_flush_chunks_in(
+            let (raw_chunks, taken_docs, taken_bytes) = Self::take_flush_chunks_in(
                 &mut state,
                 self.max_concurrent_flush_writers,
                 self.min_docs_per_flush_writer,
-            )
-            .into_iter()
-            .map(|(docs, seqs, seg_id, params)| ((Arc::new(docs), seg_id, params), seqs))
-            .unzip();
+            );
+            let (chunks, chunk_seqs): (Vec<_>, Vec<_>) = raw_chunks
+                .into_iter()
+                .map(|(docs, seqs, seg_id, params)| ((Arc::new(docs), seg_id, params), seqs))
+                .unzip();
             // Still unindexed until phase 3 commits them (#255).
             state.flushing_docs = chunks.iter().map(|(docs, _, _)| Arc::clone(docs)).collect();
+            state.flushing_doc_count = taken_docs;
+            state.flushing_approx_bytes = taken_bytes;
             state.tail_epoch += 1;
             (
                 chunks,
@@ -3726,6 +4648,7 @@ impl Indexer {
                 &ns_dir,
                 handle,
                 self.segment_builds.as_ref(),
+                self.segment_format_defaults.as_ref(),
                 docs,
                 seg_id,
                 bm25_params,
@@ -3741,11 +4664,13 @@ impl Indexer {
                         let analysis = &analysis;
                         let time_field = &time_field;
                         let builds = self.segment_builds.as_ref();
+                        let seg_fmt = self.segment_format_defaults.as_ref();
                         scope.spawn(move || {
                             Self::write_flush_chunk(
                                 ns_dir,
                                 handle,
                                 builds,
+                                seg_fmt,
                                 docs,
                                 seg_id,
                                 bm25_params,
@@ -3770,12 +4695,17 @@ impl Indexer {
         // Results come back in chunk order, so they zip with `chunk_seqs`.
         let mut failed_docs: Vec<(Arc<Vec<Document>>, Vec<u64>)> = Vec::new();
         let mut first_err: Option<KoshaError> = None;
-        let mut succeeded: Vec<(SegmentId, Arc<Vec<Document>>, kosha_core::Footer)> = Vec::new();
+        let mut succeeded: Vec<FlushedChunk> = Vec::new();
         let mut succeeded_seqs: Vec<Vec<u64>> = Vec::new();
         for ((seg_id, docs, result), seqs) in results.into_iter().zip(chunk_seqs) {
             match result {
-                Ok(footer) => {
-                    succeeded.push((seg_id, docs, footer));
+                Ok((footer, size_bytes)) => {
+                    succeeded.push(FlushedChunk {
+                        seg_id,
+                        docs,
+                        footer,
+                        size_bytes,
+                    });
                     succeeded_seqs.push(seqs);
                 }
                 Err(e) => {
@@ -3790,12 +4720,14 @@ impl Indexer {
         // A failed round publishes no partial snapshot. Keep every input
         // in the WAL and restore it ahead of newer buffered writes.
         if let Some(error) = first_err {
-            for ((_, docs, _), seqs) in succeeded.into_iter().zip(succeeded_seqs) {
-                failed_docs.push((docs, seqs));
+            for (chunk, seqs) in succeeded.into_iter().zip(succeeded_seqs) {
+                failed_docs.push((chunk.docs, seqs));
             }
             let mut state = handle.state.lock().unwrap();
             // Released first so the chunks below unwrap without a copy.
             state.flushing_docs.clear();
+            state.flushing_doc_count = 0;
+            state.flushing_approx_bytes = 0;
             state.tail_epoch += 1;
             let (mut docs, mut seqs) = (Vec::new(), Vec::new());
             for (chunk, chunk_seqs) in failed_docs {
@@ -3839,6 +4771,8 @@ impl Indexer {
             }
             state.flushing_ids.clear();
             state.flushing_docs.clear();
+            state.flushing_doc_count = 0;
+            state.flushing_approx_bytes = 0;
             state.tail_epoch += 1;
             // A manifest adopted while the segments were being written
             // (state was free) may have committed some of their documents
@@ -3848,7 +4782,16 @@ impl Indexer {
             } else {
                 0
             };
-            for ((seg_id, docs, footer), seqs) in succeeded.into_iter().zip(succeeded_seqs) {
+            for (
+                FlushedChunk {
+                    seg_id,
+                    docs,
+                    footer,
+                    size_bytes,
+                },
+                seqs,
+            ) in succeeded.into_iter().zip(succeeded_seqs)
+            {
                 let flush = UnpublishedFlush {
                     segment: seg_id.clone(),
                     origin: origin.clone(),
@@ -3861,9 +4804,15 @@ impl Indexer {
                 }
                 state.unpublished_flushes.push(flush);
                 Self::remember_flushed_ids_in(&mut state, &seg_id, &docs);
+                if !state.manifest.versioned_tombstones.is_empty() {
+                    for doc in docs.iter() {
+                        state.manifest.versioned_tombstones.remove(&doc.id.0);
+                    }
+                }
                 state.known = true;
                 state.manifest.version += 1;
-                let entry = ManifestEntry::from_footer(&footer, &time_field);
+                let entry =
+                    ManifestEntry::from_footer(&footer, &time_field).with_size_bytes(size_bytes);
                 state.manifest.segments.push(entry);
                 state.manifest.remember_segment_footer(footer);
             }
@@ -3891,6 +4840,7 @@ impl Indexer {
         ns_dir: &Path,
         handle: &NamespaceHandle,
         builds: Option<&WriterSlots>,
+        segment_format: Option<&SegmentFormatDefaults>,
         docs: Arc<Vec<Document>>,
         seg_id: SegmentId,
         bm25_params: Bm25Params,
@@ -3900,13 +4850,19 @@ impl Indexer {
         let _permit = handle.writer_slots.acquire();
         let _build = builds.map(WriterSlots::acquire);
         let seg_dir = ns_dir.join(seg_id.0.as_str());
-        let mut writer = SegmentWriter::new(seg_id.clone(), seg_dir)
+        let writer = SegmentWriter::new(seg_id.clone(), seg_dir.clone())
             .with_analysis(analysis)
             .with_time_field(time_field);
+        let mut writer = match segment_format {
+            Some(fmt) => fmt.apply_to(writer),
+            None => writer,
+        };
         for doc in docs.iter() {
             writer.add_document(doc.id.clone(), doc.fields.clone());
         }
-        let result = writer.finalize(bm25_params);
+        let result = writer
+            .finalize(bm25_params)
+            .map(|footer| (footer, segment_dir_bytes(&seg_dir)));
         (seg_id, docs, result)
     }
 
@@ -3921,11 +4877,16 @@ impl Indexer {
     /// `min_docs_per_writer` documents *per* writer to give it -- a handful
     /// of buffered docs (the common case under light load) always yields
     /// exactly one chunk, matching pre-parallel behavior exactly.
+    #[allow(clippy::type_complexity)]
     fn take_flush_chunks_in(
         state: &mut NamespaceState,
         max_writers: usize,
         min_docs_per_writer: usize,
-    ) -> Vec<(Vec<Document>, Vec<u64>, SegmentId, Bm25Params)> {
+    ) -> (
+        Vec<(Vec<Document>, Vec<u64>, SegmentId, Bm25Params)>,
+        usize,
+        u64,
+    ) {
         let time_partition = state
             .manifest
             .schema
@@ -3933,15 +4894,16 @@ impl Indexer {
             .and_then(|s| s.time_partition.clone());
         let time_field = state.manifest.effective_time_field().to_string();
         let Some(buf) = state.buffer.as_mut() else {
-            return Vec::new();
+            return (Vec::new(), 0, 0);
         };
         if buf.documents.is_empty() {
-            return Vec::new();
+            return (Vec::new(), 0, 0);
         }
         let max_writers = max_writers.max(1);
         let min_docs_per_writer = min_docs_per_writer.max(1);
 
-        let (docs, seqs) = buf.take_all();
+        let (docs, seqs, taken_bytes) = buf.take_all_with_bytes();
+        let taken_docs = docs.len();
         let bm25_params = buf.bm25_params.clone();
         let ns_prefix = buf.segment_prefix.clone();
 
@@ -4017,7 +4979,7 @@ impl Indexer {
                     chunks.push((piece, piece_seqs, seg_id, bm25_params.clone()));
                 }
             }
-            return chunks;
+            return (chunks, taken_docs, taken_bytes);
         }
 
         let total = docs.len();
@@ -4032,7 +4994,7 @@ impl Indexer {
             buf.segment_counter += 1;
             chunks.push((piece, piece_seqs, seg_id, bm25_params.clone()));
         }
-        chunks
+        (chunks, taken_docs, taken_bytes)
     }
 
     /// The live flushed locations of every buffered id, which a flush must
@@ -4072,6 +5034,7 @@ impl Indexer {
         data_dir: &Path,
         wal_enabled: bool,
         wal: &crate::wal::WalWriter,
+        segment_format: Option<&SegmentFormatDefaults>,
     ) -> Result<(), KoshaError> {
         if state.buffer.as_ref().is_none_or(|b| b.documents.is_empty()) {
             return Ok(());
@@ -4119,9 +5082,13 @@ impl Indexer {
         } else {
             (docs, seqs)
         };
-        let mut writer = SegmentWriter::new(seg_id.clone(), seg_dir)
+        let writer = SegmentWriter::new(seg_id.clone(), seg_dir.clone())
             .with_analysis(&state.manifest.analysis_config())
             .with_time_field(&time_field);
+        let mut writer = match segment_format {
+            Some(fmt) => fmt.apply_to(writer),
+            None => writer,
+        };
         for doc in &docs {
             writer.add_document(doc.id.clone(), doc.fields.clone());
         }
@@ -4137,6 +5104,7 @@ impl Indexer {
                 return Err(e);
             }
         };
+        let size_bytes = segment_dir_bytes(&seg_dir);
 
         fail::fail_point!("flush.segment_written");
 
@@ -4161,10 +5129,15 @@ impl Indexer {
         });
 
         Self::remember_flushed_ids_in(state, &seg_id, &docs);
+        if !state.manifest.versioned_tombstones.is_empty() {
+            for doc in &docs {
+                state.manifest.versioned_tombstones.remove(&doc.id.0);
+            }
+        }
 
         state.known = true;
         state.manifest.version += 1;
-        let entry = ManifestEntry::from_footer(&footer, &time_field);
+        let entry = ManifestEntry::from_footer(&footer, &time_field).with_size_bytes(size_bytes);
         state.manifest.segments.push(entry);
         state.manifest.remember_segment_footer(footer);
         Ok(())
@@ -4439,7 +5412,18 @@ impl Indexer {
                 |seg_id: &SegmentId| manifest.segment_dir(&self.data_dir, namespace, seg_id);
             let plan = match select(manifest, &seg_dir) {
                 Some(p) => p,
-                None => return Ok(CompactResult::unchanged(segments_before)),
+                None => {
+                    let pruned = prune_expired_versioned_tombstones_in(
+                        &mut state.manifest.versioned_tombstones,
+                        unix_now_ms(),
+                        self.versioned_tombstone_grace,
+                    );
+                    if pruned > 0 {
+                        state.manifest.version += 1;
+                        state.shared_manifest = None;
+                    }
+                    return Ok(CompactResult::unchanged(segments_before));
+                }
             };
             let mut tombstones = HashMap::new();
             for entry in &plan.inputs {
@@ -4523,6 +5507,10 @@ impl Indexer {
         // unreadable one is decided by the open below, as before.
         let mut any_input_compressed = false;
         let mut any_input_blocked = false;
+        let mut input_vector_metrics: std::collections::BTreeMap<
+            String,
+            kosha_core::DistanceMetric,
+        > = std::collections::BTreeMap::new();
         for entry in &plan.inputs {
             if dead_inputs.contains(&entry.segment_id) {
                 continue;
@@ -4536,14 +5524,35 @@ impl Indexer {
                 if footer.inverted_prefix_index {
                     any_input_blocked = true;
                 }
+                if let Some(ref vector_fields) = footer.vector_fields {
+                    for vf in vector_fields {
+                        if let Some(&prev) = input_vector_metrics.get(&vf.name) {
+                            if prev != vf.distance_metric {
+                                return Err(KoshaError::InvalidQuery(format!(
+                                    "compaction refused: vector field '{}' has mixed distance metrics ({} vs {})",
+                                    vf.name,
+                                    prev.as_str(),
+                                    vf.distance_metric.as_str()
+                                )));
+                            }
+                        } else {
+                            input_vector_metrics.insert(vf.name.clone(), vf.distance_metric);
+                        }
+                    }
+                }
             }
         }
-        let mut writer = kosha_segment::SegmentWriter::new(seg_id.clone(), seg_dir)
-            .with_analysis(&analysis)
-            .with_time_field(&time_field)
-            .inherit_doc_store_compression(any_input_compressed)
-            .inherit_inverted_prefix_index(any_input_blocked)
-            .with_vector_radius_reference(true);
+        let mut writer = self.apply_segment_format(
+            kosha_segment::SegmentWriter::new(seg_id.clone(), seg_dir)
+                .with_analysis(&analysis)
+                .with_time_field(&time_field)
+                .inherit_doc_store_compression(any_input_compressed)
+                .inherit_inverted_prefix_index(any_input_blocked)
+                .with_vector_radius_reference(true),
+        );
+        for (field, metric) in &input_vector_metrics {
+            writer = writer.with_distance_metric(field.clone(), *metric);
+        }
         let mut any_docs = false;
         let old_segment_ids = plan.input_ids();
         let seed_vectors = vector_index
@@ -4817,6 +5826,9 @@ impl Indexer {
             None
         };
         let output_segment_id = footer.as_ref().map(|_| seg_id.clone());
+        let output_size_bytes = footer
+            .as_ref()
+            .and_then(|_| segment_dir_bytes(&ns_dir.join(&seg_id.0)));
         // Crash-point seam (#257): the merged segment is on disk, the
         // manifest still lists its inputs.
         fail::fail_point!("compaction.output_written");
@@ -4868,10 +5880,16 @@ impl Indexer {
                 .manifest
                 .segments
                 .retain(|e| !old_segment_ids.contains(&e.segment_id));
+            prune_expired_versioned_tombstones_in(
+                &mut state.manifest.versioned_tombstones,
+                unix_now_ms(),
+                self.versioned_tombstone_grace,
+            );
             state.manifest.version += 1;
             let merged_segment_id = seg_id.clone();
             if let Some(footer) = footer {
-                let entry = ManifestEntry::from_footer(&footer, &time_field);
+                let entry = ManifestEntry::from_footer(&footer, &time_field)
+                    .with_size_bytes(output_size_bytes);
                 state.manifest.segments.push(entry);
                 state.manifest.remember_segment_footer(footer);
             }
@@ -4936,14 +5954,27 @@ impl Indexer {
     /// Whether a scheduler should run a tiered compaction pass on `namespace`.
     pub fn needs_compaction(&self, namespace: &NamespaceId) -> bool {
         match self.manifest_cloned(namespace) {
-            Some(m) => needs_compaction(&m, &self.compaction_policy),
+            Some(m) => {
+                needs_compaction(&m, &self.compaction_policy)
+                    || self.has_expired_versioned_tombstones(&m)
+            }
             None => false,
         }
     }
 
+    /// Whether `manifest` holds any versioned delete tombstones older than
+    /// `KOSHA_VERSIONED_TOMBSTONE_GRACE` (#948).
+    pub fn has_expired_versioned_tombstones(&self, manifest: &Manifest) -> bool {
+        has_expired_versioned_tombstones_in(
+            &manifest.versioned_tombstones,
+            unix_now_ms(),
+            self.versioned_tombstone_grace,
+        )
+    }
+
     pub fn flush_all(&self) -> Result<(), KoshaError> {
         let namespaces: Vec<NamespaceId> = {
-            let map = self.namespaces.lock().unwrap();
+            let map = self.namespaces.read().unwrap();
             map.keys().cloned().collect()
         };
         for ns in namespaces {
@@ -5126,11 +6157,14 @@ impl Indexer {
         let mut state = handle.state.lock().unwrap();
         let buffered = state.buffer.as_ref().map_or(0, |b| b.documents.len());
         let unpublished_deletes = state.known
-            && PublishedBase::of(&state.manifest, &state.tombstones).tombstones
-                != state.published_base.tombstones;
+            && (PublishedBase::of(&state.manifest, &state.tombstones).tombstones
+                != state.published_base.tombstones
+                || state.manifest.versioned_tombstones
+                    != state.published_base.versioned_tombstones);
         if buffered > 0
             || !state.recovered.is_empty()
             || !state.recovered_deletes.is_empty()
+            || !state.recovered_versioned_tombstones.is_empty()
             || (state.known && state.manifest.version != state.published_version)
             || unpublished_deletes
         {
@@ -5167,11 +6201,43 @@ impl Indexer {
         namespace: &NamespaceId,
         schema: kosha_core::NamespaceSchema,
     ) -> Result<bool, KoshaError> {
+        self.set_schema_inner(namespace, schema, false)
+    }
+
+    /// Sets the initial schema of a newly created namespace (allows choosing
+    /// any valid `embedding.distance_metric`, which is fixed from creation
+    /// onward, #815).
+    pub fn set_initial_schema(
+        &self,
+        namespace: &NamespaceId,
+        schema: kosha_core::NamespaceSchema,
+    ) -> Result<bool, KoshaError> {
+        self.set_schema_inner(namespace, schema, true)
+    }
+
+    fn set_schema_inner(
+        &self,
+        namespace: &NamespaceId,
+        schema: kosha_core::NamespaceSchema,
+        is_creation: bool,
+    ) -> Result<bool, KoshaError> {
         schema
             .resolve()
             .map_err(|e| KoshaError::InvalidQuery(format!("invalid schema: {e}")))?;
         let handle = self.ns_handle(namespace);
         let _mutation = handle.mutation.lock().unwrap();
+        let (existing_known, current) = {
+            let st = handle.state.lock().unwrap();
+            (st.known, st.manifest.schema.clone())
+        };
+        // Distance metric is fixed at namespace creation (#815): any change on
+        // an existing namespace is a 400 (even with zero documents).
+        if !is_creation && existing_known {
+            let old_schema = current.as_ref().cloned().unwrap_or_default();
+            if let Some(conflict) = old_schema.distance_metric_conflict(&schema) {
+                return Err(KoshaError::InvalidQuery(conflict));
+            }
+        }
         // Backstop for callers that skipped `embedding_conflict` (the HTTP
         // layer checks first and answers 409); re-checked here, where no
         // flush can land in between.
@@ -5181,7 +6247,6 @@ impl Indexer {
         // Schema evolution rules (#347), re-checked here for the same
         // reason: every route that sets a schema comes through this.
         let existing = self.schema_existing_data_in(namespace, &handle);
-        let current = handle.state.lock().unwrap().manifest.schema.clone();
         if let Err(refused) =
             kosha_core::schema_evolution::check(current.as_ref(), &schema, &existing)
         {
@@ -5463,6 +6528,7 @@ impl Indexer {
                 || !state.tombstones.is_empty()
                 || !state.recovered.is_empty()
                 || !state.recovered_deletes.is_empty()
+                || !state.recovered_versioned_tombstones.is_empty()
             {
                 return Ok(None);
             }
@@ -5503,7 +6569,8 @@ impl Indexer {
                         .is_some_and(|b| !b.documents.is_empty())
                     || !state.tombstones.is_empty()
                     || !state.recovered.is_empty()
-                    || !state.recovered_deletes.is_empty(),
+                    || !state.recovered_deletes.is_empty()
+                    || !state.recovered_versioned_tombstones.is_empty(),
                 manifest: state.manifest.clone(),
             })
         };
@@ -5554,6 +6621,7 @@ impl Indexer {
                 &self.data_dir,
                 self.wal_enabled,
                 self.wal.stripe_for(ns),
+                self.segment_format_defaults.as_ref(),
             )?;
             if state.known {
                 let mut m = state.manifest.clone();
@@ -5617,7 +6685,7 @@ impl Indexer {
 
     fn forget_namespace_keeping(&self, namespace: &NamespaceId, keep_wal_sequence: bool) -> bool {
         let handle = {
-            let map = self.namespaces.lock().unwrap();
+            let map = self.namespaces.read().unwrap();
             match map.get(namespace) {
                 Some(handle) => handle.clone(),
                 None => return false,
@@ -5674,7 +6742,8 @@ impl Indexer {
         }
         let pending = state.buffer.as_ref().map_or(0, |b| b.documents.len())
             + state.recovered.len()
-            + state.recovered_deletes.len();
+            + state.recovered_deletes.len()
+            + state.recovered_versioned_tombstones.len();
         if !state.manifest.segments.is_empty() || pending > 0 {
             return Err(KoshaError::InvalidQuery(
                 "namespace already holds documents; a shard count can only be set \
@@ -5692,8 +6761,7 @@ impl Indexer {
     /// The fixed shard count of a sharded root namespace (#207); `None` for
     /// an ordinary namespace, a shard, or one this indexer does not know.
     pub fn shard_count(&self, namespace: &NamespaceId) -> Option<u32> {
-        let map = self.namespaces.lock().unwrap();
-        let handle = map.get(namespace)?;
+        let handle = self.namespaces.read().unwrap().get(namespace)?.clone();
         let state = handle.state.lock().unwrap();
         if !state.known {
             return None;
@@ -5709,8 +6777,7 @@ impl Indexer {
         &self,
         namespace: &NamespaceId,
     ) -> Option<Vec<(String, kosha_core::EmbeddingSpec)>> {
-        let map = self.namespaces.lock().unwrap();
-        let handle = map.get(namespace)?;
+        let handle = self.namespaces.read().unwrap().get(namespace)?.clone();
         let state = handle.state.lock().unwrap();
         let schema = state.manifest.schema.as_ref()?;
         let mut fields = schema.embedded_fields().peekable();
@@ -5737,8 +6804,7 @@ impl Indexer {
         namespace: &NamespaceId,
         footers: impl IntoIterator<Item = std::sync::Arc<kosha_core::Footer>>,
     ) -> usize {
-        let map = self.namespaces.lock().unwrap();
-        let Some(handle) = map.get(namespace) else {
+        let Some(handle) = self.namespaces.read().unwrap().get(namespace).cloned() else {
             return 0;
         };
         let mut state = handle.state.lock().unwrap();
@@ -5762,16 +6828,14 @@ impl Indexer {
 
     /// Segments in the namespace's local manifest, without cloning it.
     pub fn segment_count(&self, namespace: &NamespaceId) -> Option<usize> {
-        let map = self.namespaces.lock().unwrap();
-        let handle = map.get(namespace)?;
+        let handle = self.namespaces.read().unwrap().get(namespace)?.clone();
         let state = handle.state.lock().unwrap();
         state.known.then_some(state.manifest.segments.len())
     }
 
     /// The namespace's manifest version, without cloning the manifest.
     pub fn manifest_version(&self, namespace: &NamespaceId) -> Option<u64> {
-        let map = self.namespaces.lock().unwrap();
-        let handle = map.get(namespace)?;
+        let handle = self.namespaces.read().unwrap().get(namespace)?.clone();
         let state = handle.state.lock().unwrap();
         state.known.then_some(state.manifest.version)
     }
@@ -5825,8 +6889,7 @@ impl Indexer {
     /// it only when the namespace changes (see [`ManifestStamp`]).
     pub fn manifest_shared(&self, namespace: &NamespaceId) -> Option<Arc<Manifest>> {
         self.ensure_deletes(namespace);
-        let map = self.namespaces.lock().unwrap();
-        let handle = map.get(namespace)?;
+        let handle = self.namespaces.read().unwrap().get(namespace)?.clone();
         let mut state = handle.state.lock().unwrap();
         if !state.known {
             return None;
@@ -5855,7 +6918,7 @@ impl Indexer {
 
     /// The committed version the writer's local manifest is based on.
     pub fn published_version(&self, namespace: &NamespaceId) -> Option<u64> {
-        let handle = self.namespaces.lock().unwrap().get(namespace).cloned()?;
+        let handle = self.namespaces.read().unwrap().get(namespace).cloned()?;
         let state = handle.state.lock().unwrap();
         state.known.then_some(state.published_version)
     }
@@ -5870,7 +6933,7 @@ impl Indexer {
         namespace: &NamespaceId,
         remote: &Manifest,
     ) -> Option<String> {
-        let handle = self.namespaces.lock().unwrap().get(namespace).cloned()?;
+        let handle = self.namespaces.read().unwrap().get(namespace).cloned()?;
         let state = handle.state.lock().unwrap();
         if !state.known {
             return None;
@@ -5894,8 +6957,7 @@ impl Indexer {
     /// anchor advances only after a successful control-store commit.
     pub fn publication_snapshot(&self, namespace: &NamespaceId) -> Option<(u64, Manifest)> {
         self.ensure_deletes(namespace);
-        let map = self.namespaces.lock().unwrap();
-        let handle = map.get(namespace)?;
+        let handle = self.namespaces.read().unwrap().get(namespace)?.clone();
         let state = handle.state.lock().unwrap();
         if !state.known {
             return None;
@@ -5926,8 +6988,7 @@ impl Indexer {
     /// flush timer (`KOSHA_FLUSH_MAX_AGE_MS`) to tell which namespaces still
     /// have invisible writes.
     pub fn pending_doc_count(&self, namespace: &NamespaceId) -> usize {
-        let map = self.namespaces.lock().unwrap();
-        let Some(handle) = map.get(namespace) else {
+        let Some(handle) = self.namespaces.read().unwrap().get(namespace).cloned() else {
             return 0;
         };
         let state = handle.state.lock().unwrap();
@@ -5945,43 +7006,67 @@ impl Indexer {
     /// plus a flush round in progress. The backlog `KOSHA_MAX_UNINDEXED_*`
     /// caps (#255). `(0, 0)` for an unknown namespace.
     pub fn unindexed_usage(&self, namespace: &NamespaceId) -> (usize, u64) {
-        let map = self.namespaces.lock().unwrap();
-        let Some(handle) = map.get(namespace) else {
+        let Some(handle) = self.namespaces.read().unwrap().get(namespace).cloned() else {
             return (0, 0);
         };
         let state = handle.state.lock().unwrap();
-        let flushing = state.flushing_docs.iter().flat_map(|chunk| chunk.iter());
-        let buffered = state.buffer.iter().flat_map(|b| b.documents.iter());
-        flushing.chain(buffered).fold((0, 0), |(docs, bytes), doc| {
-            (docs + 1, bytes + approx_document_bytes(doc))
-        })
+        let (buf_docs, buf_bytes) = state
+            .buffer
+            .as_ref()
+            .map_or((0, 0), |b| (b.documents.len(), b.approx_bytes));
+        (
+            state.flushing_doc_count + buf_docs,
+            state.flushing_approx_bytes.saturating_add(buf_bytes),
+        )
     }
 
     /// Approximate bytes not yet represented by a segment, including WAL
     /// records awaiting replay after recovery.
     pub fn pending_storage_bytes(&self, namespace: &NamespaceId) -> u64 {
-        let Some(handle) = self.namespaces.lock().unwrap().get(namespace).cloned() else {
+        let Some(handle) = self.namespaces.read().unwrap().get(namespace).cloned() else {
             return 0;
         };
         let state = handle.state.lock().unwrap();
-        state
-            .flushing_docs
+        let buf_bytes = state.buffer.as_ref().map_or(0, |b| b.approx_bytes);
+        let recovered_bytes = state
+            .recovered
             .iter()
-            .flat_map(|chunk| chunk.iter())
-            .chain(
-                state
-                    .buffer
-                    .iter()
-                    .flat_map(|buffer| buffer.documents.iter()),
-            )
-            .chain(
-                state
-                    .recovered
-                    .iter()
-                    .flat_map(|(_, record)| record.documents.iter()),
-            )
+            .flat_map(|(_, record)| record.documents.iter())
             .map(approx_document_bytes)
-            .fold(0, u64::saturating_add)
+            .fold(0u64, u64::saturating_add);
+        state
+            .flushing_approx_bytes
+            .saturating_add(buf_bytes)
+            .saturating_add(recovered_bytes)
+    }
+
+    /// Whether native writes can return WAL-backed read tokens.
+    pub fn supports_read_tokens(&self) -> bool {
+        self.wal_enabled
+    }
+
+    /// Capture a lower bound after a successful native write. Callers retain
+    /// their namespace delete gate until the token has been captured.
+    pub fn read_token(&self, namespace: &NamespaceId) -> Option<kosha_core::snapshot::ReadToken> {
+        if !self.wal_enabled {
+            return None;
+        }
+        let handle = self.namespaces.read().unwrap().get(namespace).cloned()?;
+        let state = handle.state.lock().unwrap();
+        if !state.known {
+            return None;
+        }
+        let origin = self.wal.origin_for(namespace).to_owned();
+        let sequence = state
+            .native_applied_sequence
+            .max(state.manifest.wal_checkpoint_for(&origin));
+        Some(kosha_core::snapshot::ReadToken {
+            version: 1,
+            namespace: namespace.clone(),
+            manifest_version: state.manifest.version,
+            wal_origin: origin,
+            wal_sequence: sequence,
+        })
     }
 
     /// The namespace's unindexed tail (#255): every acknowledged write that
@@ -6004,7 +7089,7 @@ impl Indexer {
         known_fingerprint: Option<&str>,
     ) -> Result<Option<UnindexedTail>, KoshaError> {
         self.ensure_deletes(namespace);
-        let Some(handle) = self.namespaces.lock().unwrap().get(namespace).cloned() else {
+        let Some(handle) = self.namespaces.read().unwrap().get(namespace).cloned() else {
             return Ok(None);
         };
         loop {
@@ -6013,7 +7098,19 @@ impl Indexer {
                 if !state.known {
                     return Ok(None);
                 }
+                let mut frontier = kosha_core::snapshot::ReadSnapshot::from_manifest(
+                    namespace.clone(),
+                    &state.manifest,
+                )
+                .wal_checkpoints;
+                if self.wal_enabled {
+                    let origin = self.wal.origin_for(namespace).to_owned();
+                    let applied = state.native_applied_sequence;
+                    let covered = frontier.entry(origin).or_default();
+                    *covered = (*covered).max(applied);
+                }
                 let mut tail = UnindexedTail {
+                    wal_frontier: Some(frontier),
                     manifest_version: state.manifest.version,
                     wal_checkpoint: state.manifest.wal_checkpoint,
                     fingerprint: format!(
@@ -6236,7 +7333,9 @@ impl Indexer {
     pub fn needs_recovery_hydration(&self, namespace: &NamespaceId) -> bool {
         let handle = self.ns_handle(namespace);
         let state = handle.state.lock().unwrap();
-        state.replay_required || !state.recovered_deletes.is_empty()
+        state.replay_required
+            || !state.recovered_deletes.is_empty()
+            || !state.recovered_versioned_tombstones.is_empty()
     }
 
     /// Checkpoint in `manifest` that applies to this writer's own WAL stream
@@ -6267,16 +7366,13 @@ impl Indexer {
     fn forget_committed_in(state: &mut NamespaceState, checkpoint: u64) {
         let mut changed = false;
         if let Some(buf) = state.buffer.as_mut() {
-            let mut dropped_bytes = 0u64;
-            buf.retain(|doc, seq| {
+            buf.retain(|_, seq| {
                 let keep = seq > checkpoint;
                 if !keep {
-                    dropped_bytes += approx_document_bytes(doc);
                     changed = true;
                 }
                 keep
             });
-            buf.approx_bytes = buf.approx_bytes.saturating_sub(dropped_bytes);
             if buf.documents.is_empty() {
                 state.replay_required = false;
             } else if buf.oldest_replaced <= checkpoint {
@@ -6289,6 +7385,11 @@ impl Indexer {
         let deletes = state.recovered_deletes.len();
         state.recovered_deletes.retain(|_, seq| *seq > checkpoint);
         changed |= state.recovered_deletes.len() != deletes;
+        let vt = state.recovered_versioned_tombstones.len();
+        state
+            .recovered_versioned_tombstones
+            .retain(|_, (seq, _)| *seq > checkpoint);
+        changed |= state.recovered_versioned_tombstones.len() != vt;
         if changed {
             state.tail_epoch += 1;
         }
@@ -6389,7 +7490,7 @@ impl Indexer {
             .into_iter()
             .flatten()
             .filter_map(|bytes| Some((bytes, serde_json::from_slice::<Snapshot>(bytes).ok()?)))
-            .filter(|(_, s)| s.directory.is_supported())
+            .filter(|(_, s)| s.directory.validate().is_ok())
             .max_by_key(|(_, s)| s.version);
         let ids = || {
             manifest
@@ -6442,6 +7543,9 @@ impl Indexer {
             snapshot.directory.insert_segment(&id.0, columns);
         }
         snapshot.version = manifest.version;
+        snapshot.directory.validate().map_err(|reason| {
+            KoshaError::CorruptSegment(format!("invalid namespace centroid metadata: {reason}"))
+        })?;
         let bytes = serde_json::to_vec(&snapshot)?;
         std::fs::create_dir_all(path.parent().unwrap())?;
         kosha_core::atomic_write(&path, &bytes)?;
@@ -6675,6 +7779,12 @@ impl Indexer {
                 }
             }
 
+            let versioned_tombstones = merge_versioned_tombstones_three_way(
+                &base.versioned_tombstones,
+                &state.manifest.versioned_tombstones,
+                &remote.versioned_tombstones,
+            );
+
             let manifest = Manifest {
                 version: state.manifest.version.max(remote.version) + 1,
                 segments,
@@ -6684,6 +7794,7 @@ impl Indexer {
                 wal_origin,
                 wal_checkpoints: merged_wal_checkpoints,
                 tombstones: tombstones.clone(),
+                versioned_tombstones,
                 // Rebuilt from `tombstones` by `prepare_publication`.
                 deletion_vectors: Default::default(),
                 deletion_snapshot: None,
@@ -6815,7 +7926,7 @@ impl Indexer {
     /// Empty in the common case. A superset is harmless.
     pub fn rebase_reads(&self, namespace: &NamespaceId, remote: &Manifest) -> Vec<PathBuf> {
         self.ensure_deletes(namespace);
-        let Some(handle) = self.namespaces.lock().unwrap().get(namespace).cloned() else {
+        let Some(handle) = self.namespaces.read().unwrap().get(namespace).cloned() else {
             return Vec::new();
         };
         let state = handle.state.lock().unwrap();
@@ -7017,7 +8128,7 @@ impl Indexer {
             let (referenced, committed) = {
                 let handle = self
                     .namespaces
-                    .lock()
+                    .read()
                     .unwrap()
                     .get(&entry.namespace)
                     .cloned();
@@ -7103,7 +8214,7 @@ impl Indexer {
     /// retired, waiting for object-store GC (`kosha_retired_segments`).
     pub fn retired_segment_count(&self) -> usize {
         let handles: Vec<Arc<NamespaceHandle>> =
-            self.namespaces.lock().unwrap().values().cloned().collect();
+            self.namespaces.read().unwrap().values().cloned().collect();
         handles
             .iter()
             .map(|h| {
@@ -7120,16 +8231,16 @@ impl Indexer {
     }
 
     pub fn namespaces(&self) -> Vec<NamespaceId> {
-        let map = self.namespaces.lock().unwrap();
-        map.iter()
-            .filter_map(|(id, handle)| {
-                let state = handle.state.lock().unwrap();
-                if state.known {
-                    Some(id.clone())
-                } else {
-                    None
-                }
-            })
+        let entries: Vec<(NamespaceId, Arc<NamespaceHandle>)> = self
+            .namespaces
+            .read()
+            .unwrap()
+            .iter()
+            .map(|(id, handle)| (id.clone(), Arc::clone(handle)))
+            .collect();
+        entries
+            .into_iter()
+            .filter_map(|(id, handle)| handle.state.lock().unwrap().known.then_some(id))
             .collect()
     }
 }
@@ -7180,11 +8291,30 @@ fn merge_fields(
     base
 }
 
-/// One flush chunk's segment id, documents and `finalize` outcome.
+fn merge_fields_with_removals(
+    mut base: Vec<kosha_core::Field>,
+    patch: Vec<kosha_core::Field>,
+    remove_fields: &[String],
+) -> Vec<kosha_core::Field> {
+    if !remove_fields.is_empty() {
+        base.retain(|candidate| !remove_fields.iter().any(|r| r == &candidate.name));
+    }
+    merge_fields(base, patch)
+}
+
+/// One finalized flush chunk ready to be committed to the manifest.
+struct FlushedChunk {
+    seg_id: SegmentId,
+    docs: Arc<Vec<Document>>,
+    footer: kosha_core::Footer,
+    size_bytes: Option<u64>,
+}
+
+/// One flush chunk's segment id, documents and `finalize` outcome (footer + measured byte size).
 type FlushChunkOutcome = (
     SegmentId,
     Arc<Vec<Document>>,
-    Result<kosha_core::Footer, KoshaError>,
+    Result<(kosha_core::Footer, Option<u64>), KoshaError>,
 );
 
 /// A flush chunk's documents back as an owned list: moved out when this is
@@ -7301,19 +8431,37 @@ fn segment_flush_counter(segment_id: &SegmentId) -> Option<u64> {
     }
 }
 
-/// Sum of file sizes directly inside a segment dir, for the
-/// `max_merged_segment_bytes` merge cap. `None` when the dir is unreadable
-/// — the planner then conservatively leaves that segment unmerged.
+/// Sum of segment file sizes under a segment dir (recursively), skipping
+/// dotfiles, `.tmp.` staging files, `_COMMIT` markers, and deletion-vector
+/// files so the byte count matches the immutable segment files uploaded by
+/// `S3Storage::list_segment_files`. Returns `None` when the dir is unreadable.
 fn segment_dir_bytes(dir: &std::path::Path) -> Option<u64> {
-    let entries = std::fs::read_dir(dir).ok()?;
-    let mut total = 0u64;
-    for entry in entries.flatten() {
-        if let Ok(md) = entry.metadata() {
-            if md.is_file() {
-                total = total.saturating_add(md.len());
+    fn walk(dir: &std::path::Path, total: &mut u64) -> Option<()> {
+        let entries = std::fs::read_dir(dir).ok()?;
+        for entry in entries.flatten() {
+            let Ok(md) = entry.metadata() else {
+                continue;
+            };
+            let name = entry.file_name();
+            let name_str = name.to_str();
+            if name_str.is_some_and(|n| {
+                n == "_COMMIT"
+                    || n.starts_with('.')
+                    || n.contains(".tmp.")
+                    || kosha_core::gc::deletion_generation_of(n).is_some()
+            }) {
+                continue;
+            }
+            if md.is_dir() {
+                walk(&entry.path(), total);
+            } else if md.is_file() {
+                *total = total.saturating_add(md.len());
             }
         }
+        Some(())
     }
+    let mut total = 0u64;
+    walk(dir, &mut total)?;
     Some(total)
 }
 
@@ -7436,16 +8584,12 @@ mod tests {
             &idx.bm25_params,
         );
         buf.retain(|doc, _| !deleted.contains(&doc.id));
-        buf.approx_bytes += record
-            .documents
-            .iter()
-            .map(approx_document_bytes)
-            .sum::<u64>();
         buf.push_write(seq, record.documents.iter().cloned());
         (buf.documents, buf.seqs) = dedupe_buffered_last_wins(
             std::mem::take(&mut buf.documents),
             std::mem::take(&mut buf.seqs),
         );
+        buf.rebuild_metadata();
         state.wal_sequence = state.wal_sequence.max(seq);
     }
 
@@ -7796,7 +8940,7 @@ mod tests {
 
         fetcher.serving.store(true, Ordering::SeqCst);
         let found = idx.existing_ids(&ns, &ids(&["a", "b", "x"])).unwrap();
-        assert_eq!(found, ids(&["a", "b"]).into_iter().collect());
+        assert_eq!(found, ids(&["a", "b"]).into_iter().collect::<HashSet<_>>());
         assert_eq!(fetcher.calls.load(Ordering::SeqCst), 2);
         // Built and local: no more fetches.
         idx.existing_ids(&ns, &ids(&["a"])).unwrap();
@@ -8336,6 +9480,90 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn read_snapshot_covers_buffered_and_materialized_upserts_after_restart() {
+        for buffered in [false, true] {
+            let dir = std::env::temp_dir()
+                .join(format!("kosha-snapshot-upsert-{}", uuid::Uuid::new_v4()));
+            let ns = NamespaceId("ns".into());
+            let doc = |text: &str| Document {
+                id: DocumentId("a".into()),
+                fields: vec![Field::text("text", text)],
+            };
+            let idx = Indexer::new(dir.clone()).with_buffered_upserts(buffered);
+            idx.index_documents(ns.clone(), vec![doc("before")])
+                .unwrap();
+            idx.flush_namespace(&ns).unwrap();
+            let before = idx.read_token(&ns).unwrap();
+            idx.index_documents(ns.clone(), vec![doc("after")]).unwrap();
+            let after = idx.read_token(&ns).unwrap();
+            assert!(after.wal_sequence > before.wal_sequence);
+            let tail = idx.unindexed_tail(&ns, None, None).unwrap().unwrap();
+            assert!(tail.wal_frontier.unwrap()[&after.wal_origin] >= after.wal_sequence);
+            idx.flush_namespace(&ns).unwrap();
+            let manifest = idx.manifest(&ns).unwrap();
+            idx.acknowledge_manifest(&ns, &manifest).unwrap();
+            drop(idx);
+            let restarted = Indexer::new(dir.clone());
+            restarted.restore_manifest(ns.clone(), manifest);
+            let current = restarted.manifest(&ns).unwrap();
+            assert!(
+                kosha_core::snapshot::ReadSnapshot::from_manifest(ns.clone(), &current)
+                    .covers(&after)
+            );
+            assert_eq!(live_records(&dir, &ns, &current).len(), 1);
+            drop(restarted);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn read_snapshot_does_not_relabel_replay_or_inflight_sequences() {
+        let dir = std::env::temp_dir().join(format!("kosha-snapshot-{}", uuid::Uuid::new_v4()));
+        let idx = Indexer::new(dir.clone()).with_flush_threshold(100);
+        let ns = NamespaceId("ns".into());
+        let doc = |id: &str| Document {
+            id: DocumentId(id.into()),
+            fields: vec![Field::text("text", "hello")],
+        };
+        idx.index_wal_records(
+            &ns,
+            "previous-writer",
+            vec![(
+                100,
+                kosha_core::WalRecord::new(ns.clone(), vec![doc("old")]),
+            )],
+        )
+        .unwrap();
+        idx.index_documents(ns.clone(), vec![doc("new")]).unwrap();
+        let token = idx.read_token(&ns).unwrap();
+        assert!(token.wal_sequence > 0 && token.wal_sequence < 100);
+        let handle = idx.ns_handle(&ns);
+        {
+            let mut state = handle.state.lock().unwrap();
+            state.wal_sequence = 1000;
+            state.inflight.insert(1000);
+        }
+        let tail = idx.unindexed_tail(&ns, None, None).unwrap().unwrap();
+        assert_eq!(
+            tail.wal_frontier.as_ref().unwrap()[&token.wal_origin],
+            token.wal_sequence
+        );
+        assert_eq!(tail.wal_frontier.as_ref().unwrap()["previous-writer"], 100);
+        assert_eq!(idx.read_token(&ns).unwrap(), token);
+        handle.state.lock().unwrap().inflight.clear();
+        idx.flush_namespace(&ns).unwrap();
+        let manifest = idx.manifest(&ns).unwrap();
+        assert!(
+            kosha_core::snapshot::ReadSnapshot::from_manifest(ns.clone(), &manifest).covers(&token)
+        );
+        idx.drop_namespace(&ns, manifest.version + 1, || {})
+            .unwrap();
+        assert!(idx.read_token(&ns).is_none());
+        drop(idx);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// #255: the unindexed tail is the buffer, relative to the local
     /// manifest version, with a fingerprint that changes with it.
     #[test]
@@ -8383,6 +9611,40 @@ mod tests {
         assert!(flushed.is_empty());
         assert_eq!(flushed.manifest_version, idx.manifest_version(&ns).unwrap());
         assert_eq!(idx.unindexed_usage(&ns), (0, 0));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unindexed_usage_tracks_exact_bytes_across_upserts_and_flushes() {
+        let dir = std::env::temp_dir().join(format!("kosha-unindexed-o1-{}", uuid::Uuid::new_v4()));
+        let idx = Indexer::new(dir.clone()).with_flush_threshold(100);
+        let ns = NamespaceId("ns".into());
+        let doc = |id: &str, text: &str| Document {
+            id: DocumentId(id.into()),
+            fields: vec![Field::text("text", text)],
+        };
+        let d1 = doc("a", "short");
+        let d2 = doc("b", "medium-sized-payload");
+        let d1_v2 = doc("a", "much-longer-replacement-payload-for-a");
+        let d3 = doc("c", "third-doc");
+
+        idx.index_documents(ns.clone(), vec![d1.clone(), d2.clone()])
+            .unwrap();
+        let expected_1 = approx_document_bytes(&d1) + approx_document_bytes(&d2);
+        assert_eq!(idx.unindexed_usage(&ns), (2, expected_1));
+        assert_eq!(idx.pending_storage_bytes(&ns), expected_1);
+
+        // Overwriting an already-buffered doc replaces its bytes cleanly.
+        idx.index_documents(ns.clone(), vec![d1_v2.clone(), d3.clone()])
+            .unwrap();
+        let expected_2 =
+            approx_document_bytes(&d2) + approx_document_bytes(&d1_v2) + approx_document_bytes(&d3);
+        assert_eq!(idx.unindexed_usage(&ns), (3, expected_2));
+        assert_eq!(idx.pending_storage_bytes(&ns), expected_2);
+
+        idx.flush_namespace(&ns).unwrap();
+        assert_eq!(idx.unindexed_usage(&ns), (0, 0));
+        assert_eq!(idx.pending_storage_bytes(&ns), 0);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -11485,6 +12747,7 @@ mod tests {
         remote.segments.push(ManifestEntry {
             segment_id: segment.clone(),
             doc_count,
+            size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
         });
@@ -11532,7 +12795,7 @@ mod tests {
             segment_ids(&local)
                 .union(&HashSet::from([other.clone()]))
                 .cloned()
-                .collect()
+                .collect::<HashSet<_>>()
         );
         assert_eq!(rebased.tombstones[&s1], HashSet::from([0, 1]));
         assert_eq!(rebased.tombstones[&other], HashSet::from([2]));
@@ -12539,7 +13802,7 @@ mod tests {
             segment_ids(&local.1)
                 .union(&HashSet::from([other]))
                 .cloned()
-                .collect()
+                .collect::<HashSet<_>>()
         );
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -13999,6 +15262,609 @@ mod tests {
         assert!(idx.forget_indexed_namespace(&ns));
         idx.restore_manifest(ns.clone(), committed);
         assert_eq!(wal_sequence(&idx, &ns), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_by_ids_keeps_unflushed_buffer_recoverable_in_wal() {
+        let dir = std::env::temp_dir().join(format!("kosha-vdel-wal-cp-{}", uuid::Uuid::new_v4()));
+        let ns = NamespaceId("docs".into());
+        let doc = |id: &str| Document {
+            id: DocumentId(id.into()),
+            fields: vec![Field::text("text", id)],
+        };
+
+        let published_manifest = {
+            let idx = Indexer::new(dir.clone()).with_flush_threshold(100);
+            idx.index_documents(ns.clone(), vec![doc("flushed")])
+                .unwrap();
+            idx.flush_namespace(&ns).unwrap();
+            let _ = publish(&idx, &ns);
+
+            // Buffer `kept` (unflushed) and `victim` (unflushed), then delete `victim`
+            // with a versioned tombstone and publish the manifest WITHOUT flushing `kept`.
+            idx.index_documents(ns.clone(), vec![doc("kept"), doc("victim")])
+                .unwrap();
+            let tomb = kosha_core::VersionedTombstone {
+                field: "version".into(),
+                version: "5".into(),
+                deleted_at_ms: unix_now_ms(),
+            };
+            let out = idx
+                .delete_by_ids_measured(
+                    &ns,
+                    &[DocumentId("victim".into())],
+                    vec![(DocumentId("victim".into()), tomb)],
+                )
+                .unwrap();
+            assert_eq!(out.documents, 1);
+            publish(&idx, &ns)
+        };
+
+        // Restart from disk + published manifest: `kept` MUST still be recovered from WAL
+        // (because `delete_by_ids_measured` did not advance `wal_checkpoint` past it),
+        // while `victim` remains deleted with its versioned tombstone intact.
+        let recovered = Indexer::new(dir.clone()).with_flush_threshold(100);
+        recovered.restore_manifest(ns.clone(), published_manifest);
+        let ids = [
+            DocumentId("flushed".into()),
+            DocumentId("kept".into()),
+            DocumentId("victim".into()),
+        ];
+        let alive = recovered.existing_ids(&ns, &ids).unwrap();
+        assert!(alive.contains(&DocumentId("flushed".into())));
+        assert!(alive.contains(&DocumentId("kept".into())));
+        assert!(!alive.contains(&DocumentId("victim".into())));
+        let tombs = recovered.versioned_tombstones_for(&ns, &ids);
+        assert_eq!(tombs[&DocumentId("victim".into())].version, "5");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rebase_merges_versioned_tombstones_three_way() {
+        let dir = std::env::temp_dir().join(format!("kosha-vdel-rebase-{}", uuid::Uuid::new_v4()));
+        let ns = NamespaceId("docs".into());
+        let tomb = |v: &str| kosha_core::VersionedTombstone {
+            field: "version".into(),
+            version: v.into(),
+            deleted_at_ms: 1_800_000_000_000,
+        };
+
+        let idx = Indexer::new(dir.clone()).with_flush_threshold(100);
+        // Base published manifest holds tombstone `shared` at v5 and `remote_cleared` at v3.
+        idx.delete_by_ids_measured(
+            &ns,
+            &[],
+            vec![
+                (DocumentId("shared".into()), tomb("5")),
+                (DocumentId("remote_cleared".into()), tomb("3")),
+            ],
+        )
+        .unwrap();
+        let base_manifest = publish(&idx, &ns);
+
+        // Local writer adds `local_only` at v9 and raises `shared` to v8.
+        idx.delete_by_ids_measured(
+            &ns,
+            &[],
+            vec![
+                (DocumentId("local_only".into()), tomb("9")),
+                (DocumentId("shared".into()), tomb("8")),
+            ],
+        )
+        .unwrap();
+
+        // Remote writer (from base) clears `remote_cleared`, adds `remote_only` at v4,
+        // and sets `shared` to v6 (lower than local v8).
+        let mut remote = base_manifest.clone();
+        remote.version += 1;
+        remote.versioned_tombstones.remove("remote_cleared");
+        remote
+            .versioned_tombstones
+            .insert("remote_only".into(), tomb("4"));
+        remote
+            .versioned_tombstones
+            .insert("shared".into(), tomb("6"));
+
+        let outcome = idx.rebase_onto(&ns, remote).unwrap();
+        assert_eq!(outcome, RebaseOutcome::Rebased);
+        let merged = idx.manifest(&ns).unwrap();
+        assert_eq!(merged.versioned_tombstones["shared"].version, "8");
+        assert_eq!(merged.versioned_tombstones["local_only"].version, "9");
+        assert_eq!(merged.versioned_tombstones["remote_only"].version, "4");
+        assert!(!merged.versioned_tombstones.contains_key("remote_cleared"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unconditional_id_delete_clears_superseded_versioned_tombstone_of_buffered_doc() {
+        let dir =
+            std::env::temp_dir().join(format!("kosha-vdel-uncond-buf-{}", uuid::Uuid::new_v4()));
+        let ns = NamespaceId("docs".into());
+        let id = DocumentId("doc-1".into());
+        let tomb7 = kosha_core::VersionedTombstone {
+            field: "version".into(),
+            version: "7".into(),
+            deleted_at_ms: unix_now_ms(),
+        };
+
+        let idx = Indexer::new(dir.clone()).with_flush_threshold(100);
+        // 1. Versioned delete at v7 records tombstone in manifest.
+        idx.delete_by_ids_measured(&ns, &[], vec![(id.clone(), tomb7)])
+            .unwrap();
+        assert_eq!(
+            idx.versioned_tombstones_for(&ns, std::slice::from_ref(&id))
+                .get(&id)
+                .map(|t| t.version.as_str()),
+            Some("7")
+        );
+
+        // 2. Newer v8 upsert lands in the unflushed buffer (manifest tombstone not flushed yet).
+        idx.index_documents(
+            ns.clone(),
+            vec![Document {
+                id: id.clone(),
+                fields: vec![Field::integer("version", 8), Field::text("text", "alive")],
+            }],
+        )
+        .unwrap();
+        assert!(idx
+            .versioned_tombstones_for(&ns, std::slice::from_ref(&id))
+            .is_empty());
+
+        // 3. Unconditional delete by ID removes the buffered doc and MUST NOT resurrect stale v7 tombstone.
+        let out = idx
+            .delete_by_ids_measured(&ns, std::slice::from_ref(&id), Vec::new())
+            .unwrap();
+        assert_eq!(out.documents, 1);
+        assert!(idx
+            .existing_ids(&ns, std::slice::from_ref(&id))
+            .unwrap()
+            .is_empty());
+        assert!(
+            idx.versioned_tombstones_for(&ns, std::slice::from_ref(&id))
+                .is_empty(),
+            "stale pre-upsert versioned tombstone must not resurface after unconditional delete"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_documents_if_exists_skips_missing_and_removes_fields() {
+        let dir = std::env::temp_dir().join(format!(
+            "kosha-replace-if-exists-983-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let idx = Indexer::new(dir.clone());
+        let ns = NamespaceId("replace-983".into());
+
+        // 1. Seed one flushed doc and one buffered doc.
+        idx.index_documents(
+            ns.clone(),
+            vec![Document {
+                id: DocumentId("d1".into()),
+                fields: vec![
+                    Field::keyword("tag", "alpha"),
+                    Field::keyword("keep", "yes"),
+                    Field::text("body", "flushed document"),
+                ],
+            }],
+        )
+        .unwrap();
+        idx.flush_namespace(&ns).unwrap();
+        idx.index_documents(
+            ns.clone(),
+            vec![Document {
+                id: DocumentId("d2".into()),
+                fields: vec![
+                    Field::keyword("tag", "beta"),
+                    Field::text("body", "buffered document"),
+                ],
+            }],
+        )
+        .unwrap();
+        let ver_before_skip = idx.manifest_version(&ns).unwrap();
+
+        // 2. Patch ONLY missing doc with if_exists=true: must not write or bump version.
+        let (written, results) = idx
+            .replace_documents_with_options(
+                ns.clone(),
+                vec![(
+                    Document {
+                        id: DocumentId("ghost".into()),
+                        fields: vec![Field::keyword("tag", "phantom")],
+                    },
+                    Vec::new(),
+                )],
+                true,
+            )
+            .unwrap();
+        assert_eq!(written, 0);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, "ghost");
+        assert_eq!(results[0].status, "skipped");
+        assert_eq!(idx.manifest_version(&ns).unwrap(), ver_before_skip);
+        assert!(idx
+            .existing_ids(&ns, &[DocumentId("ghost".into())])
+            .unwrap()
+            .is_empty());
+
+        // 3. Mixed batch: update flushed d1 (removing `tag`), update buffered d2, skip `ghost`.
+        let (written, results) = idx
+            .replace_documents_with_options(
+                ns.clone(),
+                vec![
+                    (
+                        Document {
+                            id: DocumentId("d1".into()),
+                            fields: vec![Field::keyword("status", "reviewed")],
+                        },
+                        vec!["tag".into()],
+                    ),
+                    (
+                        Document {
+                            id: DocumentId("ghost".into()),
+                            fields: vec![Field::keyword("status", "nope")],
+                        },
+                        Vec::new(),
+                    ),
+                    (
+                        Document {
+                            id: DocumentId("d2".into()),
+                            fields: vec![],
+                        },
+                        vec!["tag".into()],
+                    ),
+                ],
+                true,
+            )
+            .unwrap();
+        assert_eq!(written, 2);
+        assert_eq!(
+            results
+                .iter()
+                .map(|r| (r.id.as_str(), r.status.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("d1", "applied"), ("ghost", "skipped"), ("d2", "applied")]
+        );
+        assert!(idx
+            .existing_ids(&ns, &[DocumentId("ghost".into())])
+            .unwrap()
+            .is_empty());
+
+        let fields = idx
+            .latest_fields_for(
+                &ns,
+                &[DocumentId("d1".into()), DocumentId("d2".into())],
+                None,
+            )
+            .unwrap();
+        let d1_names: Vec<&str> = fields[&DocumentId("d1".into())]
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect();
+        assert!(
+            !d1_names.contains(&"tag"),
+            "tag should be removed: {d1_names:?}"
+        );
+        assert!(d1_names.contains(&"keep"));
+        assert!(d1_names.contains(&"status"));
+        let d2_names: Vec<&str> = fields[&DocumentId("d2".into())]
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect();
+        assert!(
+            !d2_names.contains(&"tag"),
+            "tag should be removed on d2: {d2_names:?}"
+        );
+        assert!(d2_names.contains(&"body"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn segment_format_defaults_shrink_vectors_doc_store_and_posting_shards() {
+        let dir = std::env::temp_dir().join(format!(
+            "kosha-seg-format-985-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let defaults = SegmentFormatDefaults::from_lookup(|_| None);
+        assert!(defaults.sized_posting_shards);
+        assert_eq!(
+            defaults.vector_quantization.default,
+            kosha_core::VectorQuantization::I8
+        );
+        assert!(defaults.doc_store_zstd.is_some());
+
+        let idx = Indexer::new(dir.clone()).with_segment_format_defaults(defaults);
+        let ns = NamespaceId("fmt-985".into());
+        let dim = 64;
+        let docs: Vec<Document> = (0..120)
+            .map(|i| {
+                let mut v = vec![0.0f32; dim];
+                v[i % dim] = 1.0;
+                v[(i + 7) % dim] = 0.5;
+                let vec_str = serde_json::to_string(&v).unwrap();
+                Document {
+                    id: DocumentId(format!("d{i}")),
+                    fields: vec![
+                        Field::text(
+                            "content",
+                            format!("indemnification legal clause {i} fiduciary duty contract"),
+                        ),
+                        Field {
+                            name: "vector".into(),
+                            field_type: kosha_core::FieldType::Vector,
+                            value: vec_str,
+                        },
+                    ],
+                }
+            })
+            .collect();
+        idx.index_documents(ns.clone(), docs).unwrap();
+        idx.flush_namespace(&ns).unwrap();
+
+        let manifest = idx.manifest_shared(&ns).unwrap();
+        assert_eq!(manifest.segments.len(), 1);
+        let seg_dir = manifest.segment_dir(&dir, &ns, &manifest.segments[0].segment_id);
+        let reader = kosha_segment::SegmentReader::open(seg_dir.clone()).unwrap();
+        let footer = reader.footer();
+        assert!(
+            footer.doc_store_compression.is_some(),
+            "doc_store.bin should be zstd compressed"
+        );
+        assert!(
+            footer.posting_blob_shards.is_some_and(|s| s <= 4),
+            "sized posting shards should avoid 256-file sprawl, got {:?}",
+            footer.posting_blob_shards
+        );
+        assert_eq!(
+            footer.vector_fields.as_ref().unwrap()[0].quantization,
+            kosha_core::VectorQuantization::I8
+        );
+
+        let posting_files = std::fs::read_dir(&seg_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with("postings-"))
+            .count();
+        assert!(
+            posting_files <= 4,
+            "expected <= 4 posting shard files, found {posting_files}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compaction_preserves_euclidean_metric_and_rejects_mixed_metrics() {
+        let dir =
+            std::env::temp_dir().join(format!("kosha-euclid-compact-{}", uuid::Uuid::new_v4()));
+        let ns = NamespaceId("euclid".into());
+        let idx = Indexer::new(dir.clone()).with_flush_threshold(100);
+        let schema: kosha_core::NamespaceSchema = serde_json::from_value(serde_json::json!({
+            "embedding": {"distance_metric": "euclidean_squared"},
+            "fields": {"emb": {"type": "vector"}}
+        }))
+        .unwrap();
+        idx.set_initial_schema(&ns, schema).unwrap();
+
+        // Write two segments under euclidean_squared.
+        for batch in 0..2u32 {
+            let docs: Vec<Document> = (0..10u32)
+                .map(|i| {
+                    let scale = 1.0 + (batch * 10 + i) as f32;
+                    Document {
+                        id: DocumentId(format!("b{batch}-d{i}")),
+                        fields: vec![Field::vector("emb", vec![scale, 0.0, 0.0, 0.0])],
+                    }
+                })
+                .collect();
+            idx.index_documents(ns.clone(), docs).unwrap();
+            idx.flush_namespace(&ns).unwrap();
+        }
+        let manifest_before = idx.manifest(&ns).unwrap();
+        assert_eq!(manifest_before.segments.len(), 2);
+
+        // Compaction merges both segments and preserves `euclidean_squared` in footer.
+        let merged = idx
+            .compact_namespace_with_options(&ns, CompactOptions::full())
+            .unwrap();
+        let merged_id = merged
+            .output
+            .expect("compaction should produce a merged segment");
+        let merged_footer =
+            kosha_segment::SegmentReader::read_footer(&dir.join(&ns.0).join(&merged_id.0)).unwrap();
+        assert_eq!(
+            merged_footer.vector_fields.as_ref().unwrap()[0].distance_metric,
+            kosha_core::DistanceMetric::EuclideanSquared
+        );
+
+        // Now inject a cosine segment alongside the euclidean segment and verify
+        // compaction refuses the mixed-metric merge.
+        let mixed_ns = NamespaceId("mixed".into());
+        let s_euclid = SegmentId("seg-euclid".into());
+        let mut w1 = kosha_segment::SegmentWriter::new(
+            s_euclid.clone(),
+            dir.join(&mixed_ns.0).join(&s_euclid.0),
+        )
+        .with_default_distance_metric(kosha_core::DistanceMetric::EuclideanSquared);
+        w1.add_document(
+            DocumentId("e1".into()),
+            vec![Field::vector("emb", vec![1.0, 0.0, 0.0, 0.0])],
+        );
+        w1.finalize(kosha_core::Bm25Params::default()).unwrap();
+
+        let s_cos = SegmentId("seg-cosine".into());
+        let mut w2 =
+            kosha_segment::SegmentWriter::new(s_cos.clone(), dir.join(&mixed_ns.0).join(&s_cos.0))
+                .with_default_distance_metric(kosha_core::DistanceMetric::Cosine);
+        w2.add_document(
+            DocumentId("c1".into()),
+            vec![Field::vector("emb", vec![2.0, 0.0, 0.0, 0.0])],
+        );
+        w2.finalize(kosha_core::Bm25Params::default()).unwrap();
+
+        let mut mixed_manifest = kosha_core::Manifest::empty(1);
+        mixed_manifest.segments.push(kosha_core::ManifestEntry {
+            segment_id: s_euclid,
+            doc_count: 1,
+            size_bytes: None,
+            time_bounds: None,
+            inverted_prefix_index: false,
+        });
+        mixed_manifest.segments.push(kosha_core::ManifestEntry {
+            segment_id: s_cos,
+            doc_count: 1,
+            size_bytes: None,
+            time_bounds: None,
+            inverted_prefix_index: false,
+        });
+        idx.restore_manifest(mixed_ns.clone(), mixed_manifest);
+        let err = idx
+            .compact_namespace_with_options(&mixed_ns, CompactOptions::full())
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("mixed distance metrics"),
+            "expected mixed distance metrics refusal, got: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manifest_entry_records_size_bytes_on_flush_replace_and_compaction() {
+        let dir = std::env::temp_dir().join(format!(
+            "kosha-size-bytes-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let idx = Indexer::new(dir.clone());
+        let ns = NamespaceId("acme/sized".into());
+
+        // 1. Normal flush records exact segment directory byte size.
+        idx.index_documents(
+            ns.clone(),
+            vec![
+                Document {
+                    id: DocumentId("d1".into()),
+                    fields: vec![Field::text(
+                        "body",
+                        "quick brown fox jumps over the lazy dog",
+                    )],
+                },
+                Document {
+                    id: DocumentId("d2".into()),
+                    fields: vec![Field::text("body", "another document with search terms")],
+                },
+            ],
+        )
+        .unwrap();
+        idx.flush_namespace(&ns).unwrap();
+        let m1 = idx.manifest_cloned(&ns).unwrap();
+        assert_eq!(m1.segments.len(), 1);
+        let seg1_disk = segment_dir_bytes(&dir.join(&ns.0).join(&m1.segments[0].segment_id.0))
+            .expect("seg1 on disk");
+        assert!(seg1_disk > 0);
+        assert_eq!(m1.segments[0].size_bytes, Some(seg1_disk));
+
+        // 2. Replacement upsert (creates a new replacement segment directly) records size_bytes.
+        idx.replace_documents(
+            ns.clone(),
+            vec![Document {
+                id: DocumentId("d1".into()),
+                fields: vec![Field::text(
+                    "body",
+                    "updated quick brown fox with additional terms for replacement",
+                )],
+            }],
+        )
+        .unwrap();
+        let m2 = idx.manifest_cloned(&ns).unwrap();
+        assert_eq!(m2.segments.len(), 2);
+        for entry in &m2.segments {
+            let on_disk = segment_dir_bytes(&dir.join(&ns.0).join(&entry.segment_id.0))
+                .expect("segment on disk");
+            assert_eq!(entry.size_bytes, Some(on_disk));
+        }
+
+        // 3. Compaction records merged segment's byte size and persists it in manifest JSON.
+        let compact = idx
+            .compact_namespace_with_options(&ns, CompactOptions::full())
+            .unwrap();
+        assert!(compact.merged);
+        let m3 = idx.manifest_cloned(&ns).unwrap();
+        assert_eq!(m3.segments.len(), 1);
+        let merged_disk = segment_dir_bytes(&dir.join(&ns.0).join(&m3.segments[0].segment_id.0))
+            .expect("merged segment on disk");
+        assert!(merged_disk > 0);
+        assert_eq!(m3.segments[0].size_bytes, Some(merged_disk));
+        let json = serde_json::to_string(&m3).unwrap();
+        assert!(
+            json.contains(&format!(r#""size_bytes":{merged_disk}"#)),
+            "manifest JSON should persist size_bytes: {json}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn segment_paths_for_ids_returns_only_matching_flushed_segments() {
+        let dir = std::env::temp_dir().join(format!(
+            "kosha-seg-paths-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let idx = Indexer::new(dir.clone());
+        let ns = NamespaceId("acme/targeted".into());
+
+        // Flush 3 distinct segments so each id lives in a different segment.
+        for (doc_id, text) in [("d1", "seg one"), ("d2", "seg two"), ("d3", "seg three")] {
+            idx.index_documents(
+                ns.clone(),
+                vec![Document {
+                    id: DocumentId(doc_id.into()),
+                    fields: vec![Field::text("body", text)],
+                }],
+            )
+            .unwrap();
+            idx.flush_namespace(&ns).unwrap();
+        }
+        // Leave one document buffered (not flushed).
+        idx.index_documents_deferred(
+            ns.clone(),
+            vec![Document {
+                id: DocumentId("buffered".into()),
+                fields: vec![Field::text("body", "in memory only")],
+            }],
+        )
+        .unwrap();
+
+        let manifest = idx.manifest_cloned(&ns).unwrap();
+        assert_eq!(manifest.segments.len(), 3);
+        let seg2_dir = manifest.segment_dir(&dir, &ns, &manifest.segments[1].segment_id);
+
+        // Unknown id and buffered id require zero flushed segments.
+        assert!(idx
+            .segment_paths_for_ids(&ns, &[DocumentId("missing".into())])
+            .unwrap()
+            .is_empty());
+        assert!(idx
+            .segment_paths_for_ids(&ns, &[DocumentId("buffered".into())])
+            .unwrap()
+            .is_empty());
+
+        // Matching a flushed id returns only the single segment holding it.
+        let paths = idx
+            .segment_paths_for_ids(
+                &ns,
+                &[
+                    DocumentId("missing".into()),
+                    DocumentId("buffered".into()),
+                    DocumentId("d2".into()),
+                ],
+            )
+            .unwrap();
+        assert_eq!(paths, vec![seg2_dir]);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

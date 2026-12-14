@@ -1,0 +1,28 @@
+# Opt-in component: Google Cloud Storage backend with GKE Workload Identity (#816).
+#
+# Switches Kosha from AWS S3 to GCS native JSON API v1 (`KOSHA_OBJECT_STORE=gcs`)
+# and annotates the `kosha` ServiceAccount for GKE Workload Identity Federation
+# (`iam.gke.io/gcp-service-account`). Pods obtain short-lived OAuth2 tokens from
+# the GKE Metadata Server automatically via GCP ADC — no static JSON keys or
+# HMAC secrets are required.
+#
+# Include from an overlay and substitute your bucket + GSA email at deploy time:
+#
+#   components:
+#     - ../components/gcs-workload-identity
+#
+# Prerequisites on GKE:
+#   1. Cluster has Workload Identity Federation enabled (`--workload-pool=<PROJECT>.svc.id.goog`).
+#   2. Node pools run GKE Metadata Server (`--workload-metadata=GKE_METADATA`).
+#   3. IAM binding allows the KSA to impersonate the GSA:
+#        gcloud iam service-accounts add-iam-policy-binding \
+#          <GSA>@<PROJECT>.iam.gserviceaccount.com \
+#          --role roles/iam.workloadIdentityUser \
+#          --member "serviceAccount:<PROJECT>.svc.id.goog[kosha/kosha]"
+#   4. GSA has `roles/storage.objectAdmin` on `KOSHA_GCS_BUCKET`.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+
+patches:
+  - path: configmap-patch.yaml
+  - path: serviceaccount-patch.yaml

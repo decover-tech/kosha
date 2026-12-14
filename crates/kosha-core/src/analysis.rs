@@ -34,8 +34,9 @@ pub const ENGLISH_STOPWORDS: &[&str] = &[
     "they", "this", "to", "was", "will", "with",
 ];
 
-/// Languages the `stem_<language>` filter (and the `<language>` analyzer
-/// shorthand) accepts: every Snowball stemmer `rust-stemmers` ships.
+/// Languages the `stem_<language>` / `stop_<language>` filters (and the
+/// `<language>` analyzer shorthand) accept: the 18 Snowball stemmer languages
+/// `rust-stemmers` ships plus Sinhala's light suffix stemmer (#804, #946).
 pub const STEM_LANGUAGES: &[&str] = &[
     "arabic",
     "danish",
@@ -51,14 +52,14 @@ pub const STEM_LANGUAGES: &[&str] = &[
     "portuguese",
     "romanian",
     "russian",
+    "sinhala",
     "spanish",
     "swedish",
     "tamil",
     "turkish",
 ];
 
-/// The built-in stopword list for `language`, or `None` for a language
-/// without one (`tamil`) or an unknown name.
+/// The built-in stopword list for `language`, or `None` for an unknown name.
 pub fn stopwords_for(language: &str) -> Option<&'static [&'static str]> {
     use crate::stopwords as sw;
     Some(match language {
@@ -76,8 +77,10 @@ pub fn stopwords_for(language: &str) -> Option<&'static [&'static str]> {
         "portuguese" => sw::PORTUGUESE,
         "romanian" => sw::ROMANIAN,
         "russian" => sw::RUSSIAN,
+        "sinhala" => sw::SINHALA,
         "spanish" => sw::SPANISH,
         "swedish" => sw::SWEDISH,
+        "tamil" => sw::TAMIL,
         "turkish" => sw::TURKISH,
         _ => return None,
     })
@@ -131,7 +134,75 @@ pub enum TokenizerKind {
     /// Lucene's `CJKBigramFilter` (#814). Dictionary-free, so it needs no
     /// per-language data.
     Cjk,
+    /// Chinese dictionary morphological tokenizer (Lindera `cc-cedict`, #814).
+    /// Requires the `cjk` Cargo feature at runtime; deserializes unconditionally
+    /// so footers stay readable by non-CJK operations and fail loudly on queries
+    /// that need it.
+    Chinese,
+    /// Japanese dictionary morphological tokenizer (Lindera `ipadic`, #814).
+    Japanese,
+    /// Korean dictionary morphological tokenizer (Lindera `ko-dic`, #814).
+    Korean,
 }
+
+impl TokenizerKind {
+    /// Canonical lowercase name as recorded in segment footers and schemas.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Whitespace => "whitespace",
+            Self::Keyword => "keyword",
+            Self::PathHierarchy => "path_hierarchy",
+            Self::Cjk => "cjk",
+            Self::Chinese => "chinese",
+            Self::Japanese => "japanese",
+            Self::Korean => "korean",
+        }
+    }
+
+    /// Embedded Lindera dictionary backing this tokenizer, if any (#814).
+    pub fn dictionary_name(self) -> Option<&'static str> {
+        match self {
+            Self::Chinese => Some("cc-cedict"),
+            Self::Japanese => Some("ipadic"),
+            Self::Korean => Some("ko-dic"),
+            _ => None,
+        }
+    }
+
+    /// True when this tokenizer requires the `cjk` Cargo feature.
+    pub fn requires_cjk_feature(self) -> bool {
+        matches!(self, Self::Chinese | Self::Japanese | Self::Korean)
+    }
+
+    /// True when this binary has the implementation compiled in.
+    pub fn is_compiled_in(self) -> bool {
+        !self.requires_cjk_feature() || cfg!(feature = "cjk")
+    }
+
+    /// Fails loudly with [`crate::KoshaError::UnsupportedFeature`] when this
+    /// binary was built without the Cargo feature needed by `self`.
+    pub fn check_supported(self) -> Result<(), crate::KoshaError> {
+        if self.is_compiled_in() {
+            Ok(())
+        } else {
+            let dict = self.dictionary_name().unwrap_or("unknown");
+            Err(crate::KoshaError::UnsupportedFeature(format!(
+                "tokenizer {:?} (dictionary {:?}) requires the `cjk` cargo feature, \
+                 which is not enabled in this build",
+                self.as_str(),
+                dict
+            )))
+        }
+    }
+}
+
+/// Default minimum gram length for bare `edge_ngram` (#945).
+pub const DEFAULT_EDGE_NGRAM_MIN: u32 = 1;
+/// Default maximum gram length for bare `edge_ngram` (#945).
+pub const DEFAULT_EDGE_NGRAM_MAX: u32 = 20;
+/// Largest `max_gram` accepted for `edge_ngram` (#945).
+pub const MAX_EDGE_NGRAM_MAX: u32 = 64;
 
 /// One token filter, applied in order after the tokenizer.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -152,6 +223,23 @@ pub enum TokenFilterSpec {
     /// Drop tokens longer than `max` characters (#820), like Lucene's
     /// `max_token_length`. A dropped token still consumes a position.
     Length { max: u32 },
+    /// Emit prefix edge n-grams of `min_gram..=max_gram` characters at the
+    /// same token position, **at index time only** (#945). Query-time
+    /// analysis drops this filter ([`AnalyzerSpec::for_query`]) so the
+    /// query keeps its normal analyzer.
+    #[serde(rename = "edge_ngram")]
+    EdgeNgram {
+        min_gram: u32,
+        max_gram: u32,
+        #[serde(default, skip_serializing_if = "is_false")]
+        preserve_original: bool,
+    },
+    /// Expand query terms using a tenant-scoped synonym set, **at query time
+    /// only** (#947). Index-time analysis drops this filter
+    /// ([`AnalyzerSpec::for_index`]) so segment footers stay self-describing
+    /// and synonym updates apply to searches immediately without reindexing.
+    #[serde(rename = "synonym")]
+    Synonym { set: String },
 }
 
 /// A fully resolved analysis chain: everything needed to reproduce a
@@ -187,6 +275,77 @@ impl AnalyzerSpec {
         self.tokenizer == TokenizerKind::Standard
             && self.version == STANDARD_TOKENIZER_V1
             && self.filters == [TokenFilterSpec::Lowercase]
+    }
+
+    /// Fails loudly if this chain's tokenizer requires a Cargo feature (such as
+    /// `cjk`) that is not compiled into this binary.
+    pub fn check_supported(&self) -> Result<(), crate::KoshaError> {
+        self.tokenizer.check_supported()
+    }
+
+    /// Whether this chain contains any index-time-only filter (such as
+    /// `edge_ngram`, #945) that must be omitted when analyzing queries.
+    pub fn has_index_only_filters(&self) -> bool {
+        self.filters
+            .iter()
+            .any(|f| matches!(f, TokenFilterSpec::EdgeNgram { .. }))
+    }
+
+    /// Whether this chain contains any query-time-only filter (such as
+    /// `synonym:<set>`, #947) that must be omitted when indexing segments.
+    pub fn has_query_only_filters(&self) -> bool {
+        self.filters
+            .iter()
+            .any(|f| matches!(f, TokenFilterSpec::Synonym { .. }))
+    }
+
+    /// The index-time form of this chain: strips query-time-only filters
+    /// (`synonym:<set>`, #947) so segment footers stay self-describing and
+    /// readable by older binaries.
+    pub fn for_index(&self) -> Self {
+        if !self.has_query_only_filters() {
+            return self.clone();
+        }
+        Self {
+            tokenizer: self.tokenizer,
+            version: self.version,
+            filters: self
+                .filters
+                .iter()
+                .filter(|f| !matches!(f, TokenFilterSpec::Synonym { .. }))
+                .cloned()
+                .collect(),
+        }
+    }
+
+    /// Names of tenant synonym sets referenced by this chain, in order.
+    pub fn referenced_synonym_sets(&self) -> Vec<&str> {
+        self.filters
+            .iter()
+            .filter_map(|f| match f {
+                TokenFilterSpec::Synonym { set } => Some(set.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The query-time form of this chain: strips index-time-only filters
+    /// (`edge_ngram`, #945) while keeping the tokenizer and all other filters
+    /// intact.
+    pub fn for_query(&self) -> Self {
+        if !self.has_index_only_filters() {
+            return self.clone();
+        }
+        Self {
+            tokenizer: self.tokenizer,
+            version: self.version,
+            filters: self
+                .filters
+                .iter()
+                .filter(|f| !matches!(f, TokenFilterSpec::EdgeNgram { .. }))
+                .cloned()
+                .collect(),
+        }
     }
 
     /// Resolve a schema `analyzer` list: the first name picks the analyzer
@@ -226,6 +385,58 @@ impl AnalyzerSpec {
                 version: 0,
                 filters: vec![TokenFilterSpec::Lowercase],
             },
+            // Lindera dictionary tokenizers (#814): `chinese` (cc-cedict),
+            // `japanese` (ipadic), `korean` (ko-dic). Also accepts explicit
+            // `<lang>:<dict>` for validation, rejecting unknown dictionaries
+            // with a clear 400.
+            Some(name)
+                if matches!(name, "chinese" | "japanese" | "korean")
+                    || name.starts_with("chinese:")
+                    || name.starts_with("japanese:")
+                    || name.starts_with("korean:")
+                    || name.starts_with("cjk:") =>
+            {
+                let (kind, expected_dict) = match name.split_once(':') {
+                    None => match name {
+                        "chinese" => (TokenizerKind::Chinese, "cc-cedict"),
+                        "japanese" => (TokenizerKind::Japanese, "ipadic"),
+                        "korean" => (TokenizerKind::Korean, "ko-dic"),
+                        _ => unreachable!(),
+                    },
+                    Some((lang, dict)) => {
+                        let (kind, expected) = match lang {
+                            "chinese" => (TokenizerKind::Chinese, "cc-cedict"),
+                            "japanese" => (TokenizerKind::Japanese, "ipadic"),
+                            "korean" => (TokenizerKind::Korean, "ko-dic"),
+                            _ => {
+                                return Err(format!(
+                                    "unknown CJK dictionary {name:?}; expected chinese (cc-cedict), \
+                                     japanese (ipadic), or korean (ko-dic)"
+                                ));
+                            }
+                        };
+                        if dict != expected {
+                            return Err(format!(
+                                "unknown dictionary {dict:?} for analyzer {lang:?}; expected {expected:?}"
+                            ));
+                        }
+                        (kind, expected)
+                    }
+                };
+                if !kind.is_compiled_in() {
+                    return Err(format!(
+                        "analyzer {:?} (dictionary {:?}) requires the `cjk` cargo feature, \
+                         which is not enabled in this build",
+                        kind.as_str(),
+                        expected_dict
+                    ));
+                }
+                Self {
+                    tokenizer: kind,
+                    version: 0,
+                    filters: vec![TokenFilterSpec::Lowercase],
+                }
+            }
             // Whitespace split, case and punctuation preserved.
             Some("whitespace") => Self {
                 tokenizer: TokenizerKind::Whitespace,
@@ -247,7 +458,8 @@ impl AnalyzerSpec {
             Some(other) => {
                 return Err(format!(
                     "unknown analyzer {other:?}; expected one of standard, standard@1, \
-                     standard@2, keyword, lowercase, whitespace, path_hierarchy, cjk, or a language ({})",
+                     standard@2, keyword, lowercase, whitespace, path_hierarchy, cjk, \
+                     chinese, japanese, korean, or a language ({})",
                     STEM_LANGUAGES.join(", ")
                 ))
             }
@@ -281,14 +493,23 @@ impl AnalyzerSpec {
                                 ))
                             }
                         },
-                        None => {
-                            return Err(format!(
-                            "unknown token filter {other:?}; expected lowercase, asciifolding, stop, stem, \
-                             stem_<language>, stop_<language> or max_token_length:N (languages: {}; no built-in \
-                             stopword list for tamil)",
-                            STEM_LANGUAGES.join(", ")
-                        ))
-                        }
+                        None => match parse_edge_ngram_filter(other) {
+                            Some(Ok(spec)) => spec,
+                            Some(Err(err)) => return Err(err),
+                            None => match parse_synonym_filter(other) {
+                                Some(Ok(spec)) => spec,
+                                Some(Err(err)) => return Err(err),
+                                None => {
+                                    return Err(format!(
+                                        "unknown token filter {other:?}; expected lowercase, asciifolding, stop, stem, \
+                                         stem_<language>, stop_<language>, max_token_length:N, \
+                                         edge_ngram[:MIN:MAX[:preserve_original]] or synonym:<set> \
+                                         (languages: {})",
+                                        STEM_LANGUAGES.join(", ")
+                                    ))
+                                }
+                            },
+                        },
                     },
                 },
             };
@@ -304,6 +525,69 @@ impl AnalyzerSpec {
         }
         Ok(spec)
     }
+}
+
+/// Parse `"synonym:<set_name>"` (#947). Returns `None` if `raw` does not
+/// start with `"synonym:"`.
+fn parse_synonym_filter(raw: &str) -> Option<Result<TokenFilterSpec, String>> {
+    let set = raw.strip_prefix("synonym:")?.trim();
+    match crate::synonyms::validate_synonym_set_name(set) {
+        Ok(()) => Some(Ok(TokenFilterSpec::Synonym {
+            set: set.to_string(),
+        })),
+        Err(err) => Some(Err(format!("{raw:?}: {err}"))),
+    }
+}
+
+/// Parse `"edge_ngram"`, `"edge_ngram:MIN:MAX"`, or
+/// `"edge_ngram:MIN:MAX:preserve_original"` (#945). Returns `None` if `raw`
+/// does not name an edge n-gram filter.
+fn parse_edge_ngram_filter(raw: &str) -> Option<Result<TokenFilterSpec, String>> {
+    if raw == "edge_ngram" {
+        return Some(Ok(TokenFilterSpec::EdgeNgram {
+            min_gram: DEFAULT_EDGE_NGRAM_MIN,
+            max_gram: DEFAULT_EDGE_NGRAM_MAX,
+            preserve_original: false,
+        }));
+    }
+    let rest = raw.strip_prefix("edge_ngram:")?;
+    let parts: Vec<&str> = rest.split(':').map(str::trim).collect();
+    if !(2..=3).contains(&parts.len()) {
+        return Some(Err(format!(
+            "{raw:?}: expected edge_ngram:MIN:MAX or edge_ngram:MIN:MAX:preserve_original"
+        )));
+    }
+    let min_gram = match parts[0].parse::<u32>() {
+        Ok(v) if v >= 1 => v,
+        _ => {
+            return Some(Err(format!(
+                "{raw:?}: edge_ngram min_gram must be an integer >= 1"
+            )))
+        }
+    };
+    let max_gram = match parts[1].parse::<u32>() {
+        Ok(v) if v >= min_gram && v <= MAX_EDGE_NGRAM_MAX => v,
+        _ => {
+            return Some(Err(format!(
+                "{raw:?}: edge_ngram max_gram must be an integer from {min_gram} to {MAX_EDGE_NGRAM_MAX}"
+            )))
+        }
+    };
+    let preserve_original = match parts.get(2).copied() {
+        None => false,
+        Some("preserve_original" | "true") => true,
+        Some("false") => false,
+        Some(other) => {
+            return Some(Err(format!(
+                "{raw:?}: unknown edge_ngram option {other:?}; expected preserve_original"
+            )))
+        }
+    };
+    Some(Ok(TokenFilterSpec::EdgeNgram {
+        min_gram,
+        max_gram,
+        preserve_original,
+    }))
 }
 
 /// Dynamic field typing mode for schemaless JSON ingestion (#704),
@@ -517,6 +801,14 @@ pub struct NamespaceSchema {
     /// Stopword override for `default_analyzer`'s `stop` filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_stopwords: Option<Vec<String>>,
+    /// Optional query-time default analyzer overriding `default_analyzer` at
+    /// search time (#947). When empty, queries use each segment's recorded
+    /// chain (layered with any query-only filters such as `synonym:<set>`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub default_search_analyzer: Vec<String>,
+    /// Stopword override for `default_search_analyzer`'s `stop` filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_search_stopwords: Option<Vec<String>>,
     /// Kosha extension: how `query_text` terms combine when a search names
     /// no `operator`. `None` keeps strict AND; `Some(Or)` makes the
     /// namespace match-any for natural-language questions (BM25 still
@@ -561,6 +853,73 @@ pub struct NamespaceSchema {
     /// Whole-segment retention policy (ILM equivalent, #708).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retention: Option<RetentionPolicy>,
+    /// Namespace-wide vector embedding defaults (e.g. `distance_metric`, #815).
+    /// Fixed at namespace creation; changing it on an existing namespace is a 400.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding: Option<NamespaceEmbeddingSpec>,
+}
+
+/// Vector distance metric configured per namespace or per vector field (#815).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DistanceMetric {
+    #[default]
+    Cosine,
+    EuclideanSquared,
+    DotProduct,
+}
+
+impl DistanceMetric {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "cosine" => Some(Self::Cosine),
+            "euclidean_squared" => Some(Self::EuclideanSquared),
+            "dot_product" => Some(Self::DotProduct),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cosine => "cosine",
+            Self::EuclideanSquared => "euclidean_squared",
+            Self::DotProduct => "dot_product",
+        }
+    }
+
+    pub fn is_cosine(&self) -> bool {
+        *self == Self::Cosine
+    }
+}
+
+/// Namespace-level vector embedding configuration (`schema.embedding`, #815).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct NamespaceEmbeddingSpec {
+    /// Vector distance metric (`cosine`, `euclidean_squared`, or `dot_product`).
+    /// Omission defaults to `cosine`. Fixed at namespace creation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distance_metric: Option<String>,
+}
+
+impl NamespaceEmbeddingSpec {
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(metric) = self.distance_metric.as_deref() {
+            if DistanceMetric::parse(metric).is_none() {
+                return Err(
+                    "embedding.distance_metric must be cosine, euclidean_squared, or dot_product"
+                        .into(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn distance_metric(&self) -> DistanceMetric {
+        self.distance_metric
+            .as_deref()
+            .and_then(DistanceMetric::parse)
+            .unwrap_or(DistanceMetric::Cosine)
+    }
 }
 
 /// Most pinned replicas one namespace may reserve.
@@ -589,6 +948,14 @@ pub struct FieldSchema {
     /// field's `stop` filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopwords: Option<Vec<String>>,
+    /// Optional query-time analyzer overriding `analyzer` at search time
+    /// (#947). Applies immediately to searches across existing segments
+    /// without reindexing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub search_analyzer: Vec<String>,
+    /// Stopword override for `search_analyzer`'s `stop` filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_stopwords: Option<Vec<String>>,
     /// Kosha extension (#209): the server embeds text sent for this
     /// `Vector` field (and `knn.query_text` against it) with this model.
     /// Absent = the client supplies vectors, as always.
@@ -599,16 +966,19 @@ pub struct FieldSchema {
 /// Largest `embedding.dims` a schema may declare.
 pub const MAX_EMBEDDING_DIMS: u32 = 4096;
 
-/// A vector field's server-side embedding model (#209).
+/// A vector field's server-side embedding model (#209) and/or distance metric (#815).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct EmbeddingSpec {
     /// Model id, as the embedding provider names it. Recorded in each
     /// segment's footer so vectors of two models are never compared.
+    /// May be omitted when only specifying `distance_metric` for client-supplied vectors.
+    #[serde(default)]
     pub model: String,
-    /// Dimension of the model's vectors.
+    /// Dimension of the model's vectors (0 when `model` is omitted).
+    #[serde(default)]
     pub dims: u32,
-    /// The vector distance metric. Only cosine is supported; omission
-    /// preserves the cosine behavior of earlier schemas.
+    /// The vector distance metric (`cosine`, `euclidean_squared`, or `dot_product`).
+    /// Omission inherits the namespace default (`cosine` unless set on `schema.embedding`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub distance_metric: Option<String>,
     /// Which configured provider serves the model (`mock`, `http`, `onnx`).
@@ -618,8 +988,38 @@ pub struct EmbeddingSpec {
 }
 
 impl EmbeddingSpec {
-    /// Shape checks: a non-empty model and `dims` in `1..=4096`.
+    /// Whether this spec configures server-side embedding (as opposed to a
+    /// client-supplied vector field declaring only `distance_metric`).
+    pub fn has_model(&self) -> bool {
+        !self.model.trim().is_empty()
+    }
+
+    /// Parsed distance metric override, if declared on this field.
+    pub fn parsed_distance_metric(&self) -> Option<DistanceMetric> {
+        self.distance_metric
+            .as_deref()
+            .and_then(DistanceMetric::parse)
+    }
+
+    /// Shape checks: valid `distance_metric` if set; if a server embedding
+    /// model is declared (or neither model nor metric is given), non-empty
+    /// `model` and `dims` in `1..=4096`.
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(metric) = self.distance_metric.as_deref() {
+            if DistanceMetric::parse(metric).is_none() {
+                return Err(
+                    "embedding.distance_metric must be cosine, euclidean_squared, or dot_product"
+                        .into(),
+                );
+            }
+        }
+        let metric_only = self.model.trim().is_empty()
+            && self.dims == 0
+            && self.provider.is_none()
+            && self.distance_metric.is_some();
+        if metric_only {
+            return Ok(());
+        }
         if self.model.trim().is_empty() {
             return Err("embedding.model must not be empty".into());
         }
@@ -628,13 +1028,6 @@ impl EmbeddingSpec {
                 "embedding.dims must be in 1..={MAX_EMBEDDING_DIMS}, got {}",
                 self.dims
             ));
-        }
-        if self
-            .distance_metric
-            .as_deref()
-            .is_some_and(|metric| metric != "cosine")
-        {
-            return Err("embedding.distance_metric must be cosine".into());
         }
         Ok(())
     }
@@ -663,17 +1056,74 @@ impl NamespaceSchema {
             .unwrap_or(DEFAULT_TIME_FIELD)
     }
 
-    /// The fields that declare an embedding model. Empty for every schema
-    /// that does not opt in.
+    /// The fields that declare a server-side embedding model. Empty for every
+    /// schema that does not opt in.
     pub fn embedded_fields(&self) -> impl Iterator<Item = (&String, &EmbeddingSpec)> {
-        self.fields
-            .iter()
-            .filter_map(|(name, field)| field.embedding.as_ref().map(|spec| (name, spec)))
+        self.fields.iter().filter_map(|(name, field)| {
+            field
+                .embedding
+                .as_ref()
+                .filter(|spec| spec.has_model())
+                .map(|spec| (name, spec))
+        })
     }
 
-    /// The embedding model declared for `field`, if any.
+    /// The server-side embedding model declared for `field`, if any.
     pub fn embedding_for(&self, field: &str) -> Option<&EmbeddingSpec> {
-        self.fields.get(field)?.embedding.as_ref()
+        self.fields
+            .get(field)?
+            .embedding
+            .as_ref()
+            .filter(|spec| spec.has_model())
+    }
+
+    /// Namespace-wide default distance metric (`cosine` unless set on
+    /// `schema.embedding.distance_metric`, #815).
+    pub fn default_distance_metric(&self) -> DistanceMetric {
+        self.embedding.as_ref().map_or(
+            DistanceMetric::Cosine,
+            NamespaceEmbeddingSpec::distance_metric,
+        )
+    }
+
+    /// Effective distance metric for `field`: per-field override if declared,
+    /// otherwise [`Self::default_distance_metric`].
+    pub fn distance_metric_for(&self, field: &str) -> DistanceMetric {
+        self.fields
+            .get(field)
+            .and_then(|f| f.embedding.as_ref())
+            .and_then(EmbeddingSpec::parsed_distance_metric)
+            .unwrap_or_else(|| self.default_distance_metric())
+    }
+
+    /// Why moving an existing namespace from `self` to `next` would change a
+    /// fixed `distance_metric` (#815), if it would. Distance metric is fixed at
+    /// namespace creation; any change is rejected as a 400 (never online and
+    /// never a 409 reindex refusal).
+    pub fn distance_metric_conflict(&self, next: &NamespaceSchema) -> Option<String> {
+        let old_default = self.default_distance_metric();
+        let new_default = next.default_distance_metric();
+        if old_default != new_default {
+            return Some(format!(
+                "embedding.distance_metric is fixed at namespace creation and cannot be changed from {} to {}",
+                old_default.as_str(),
+                new_default.as_str()
+            ));
+        }
+        let field_names: std::collections::BTreeSet<&String> =
+            self.fields.keys().chain(next.fields.keys()).collect();
+        for name in field_names {
+            let old_metric = self.distance_metric_for(name);
+            let new_metric = next.distance_metric_for(name);
+            if old_metric != new_metric {
+                return Some(format!(
+                    "field {name:?}: embedding.distance_metric is fixed at namespace creation and cannot be changed from {} to {}",
+                    old_metric.as_str(),
+                    new_metric.as_str()
+                ));
+            }
+        }
+        None
     }
 
     /// Locked vector dimension for `field`, from `vector_dims` or `embedding.dims`.
@@ -684,11 +1134,16 @@ impl NamespaceSchema {
             .or_else(|| self.embedding_for(field).map(|spec| spec.dims))
     }
 
-    /// Check every field's `embedding` (#209).
+    /// Check namespace-level `embedding` and every field's `embedding` (#209, #815).
     pub fn validate_embeddings(&self) -> Result<(), String> {
-        for (name, spec) in self.embedded_fields() {
-            spec.validate()
-                .map_err(|e| format!("field {name:?}: {e}"))?;
+        if let Some(ref embedding) = self.embedding {
+            embedding.validate()?;
+        }
+        for (name, field) in &self.fields {
+            if let Some(ref spec) = field.embedding {
+                spec.validate()
+                    .map_err(|e| format!("field {name:?}: {e}"))?;
+            }
         }
         Ok(())
     }
@@ -716,21 +1171,66 @@ impl NamespaceSchema {
         if let Some(ref retention) = self.retention {
             retention.validate()?;
         }
-        let default =
+        let default_full =
             AnalyzerSpec::resolve(&self.default_analyzer, self.default_stopwords.as_deref())
                 .map_err(|e| format!("default_analyzer: {e}"))?;
+        let default = default_full.for_index();
+        let search_default = if !self.default_search_analyzer.is_empty()
+            || self.default_search_stopwords.is_some()
+        {
+            Some(
+                AnalyzerSpec::resolve(
+                    &self.default_search_analyzer,
+                    self.default_search_stopwords.as_deref(),
+                )
+                .map_err(|e| format!("default_search_analyzer: {e}"))?
+                .for_query(),
+            )
+        } else if default_full.has_query_only_filters() {
+            Some(default_full.for_query())
+        } else {
+            None
+        };
         let mut fields = BTreeMap::new();
+        let mut search_fields = BTreeMap::new();
         for (name, field) in &self.fields {
-            if field.analyzer.is_empty() && field.stopwords.is_none() {
-                continue;
+            let index_full = if !field.analyzer.is_empty() || field.stopwords.is_some() {
+                let spec = AnalyzerSpec::resolve(&field.analyzer, field.stopwords.as_deref())
+                    .map_err(|e| format!("field {name:?}: {e}"))?;
+                fields.insert(name.clone(), spec.for_index());
+                Some(spec)
+            } else {
+                None
+            };
+            if !field.search_analyzer.is_empty() || field.search_stopwords.is_some() {
+                let spec = AnalyzerSpec::resolve(
+                    &field.search_analyzer,
+                    field.search_stopwords.as_deref(),
+                )
+                .map_err(|e| format!("field {name:?} search_analyzer: {e}"))?
+                .for_query();
+                search_fields.insert(name.clone(), spec);
+            } else if let Some(spec) = index_full {
+                if spec.has_query_only_filters() {
+                    search_fields.insert(name.clone(), spec.for_query());
+                }
             }
-            let spec = AnalyzerSpec::resolve(&field.analyzer, field.stopwords.as_deref())
-                .map_err(|e| format!("field {name:?}: {e}"))?;
-            fields.insert(name.clone(), spec);
         }
         let embedding_models = self
             .embedded_fields()
             .map(|(name, spec)| (name.clone(), spec.model.clone()))
+            .collect();
+        let default_distance_metric = self.default_distance_metric();
+        let distance_metrics = self
+            .fields
+            .iter()
+            .filter_map(|(name, field)| {
+                field
+                    .embedding
+                    .as_ref()
+                    .and_then(EmbeddingSpec::parsed_distance_metric)
+                    .map(|m| (name.clone(), m))
+            })
             .collect();
         let unindexed = self
             .fields
@@ -741,23 +1241,64 @@ impl NamespaceSchema {
         Ok(AnalysisConfig {
             default,
             fields,
+            search_default,
+            search_fields,
             embedding_models,
+            default_distance_metric,
+            distance_metrics,
             unindexed,
         })
+    }
+
+    /// All distinct tenant synonym set names referenced anywhere in this
+    /// schema (`default_analyzer`, `default_search_analyzer`, and per-field
+    /// `analyzer` / `search_analyzer`).
+    pub fn referenced_synonym_sets(&self) -> std::collections::BTreeSet<String> {
+        let mut out = std::collections::BTreeSet::new();
+        let mut scan = |names: &[String]| {
+            for raw in names {
+                if let Some(set) = raw.trim().strip_prefix("synonym:") {
+                    let set = set.trim();
+                    if !set.is_empty() {
+                        out.insert(set.to_string());
+                    }
+                }
+            }
+        };
+        scan(&self.default_analyzer);
+        scan(&self.default_search_analyzer);
+        for field in self.fields.values() {
+            scan(&field.analyzer);
+            scan(&field.search_analyzer);
+        }
+        out
     }
 }
 
 /// A namespace's resolved analysis settings, handed to the segment writer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnalysisConfig {
-    /// Chain for `Text` fields not in `fields`.
+    /// Index-time chain for `Text` fields not in `fields` (query-only filters
+    /// stripped so segment footers stay self-describing).
     pub default: AnalyzerSpec,
-    /// Per-field chains.
+    /// Per-field index-time chains.
     pub fields: BTreeMap<String, AnalyzerSpec>,
+    /// Optional query-time default chain override (from
+    /// `default_search_analyzer`, or `default_analyzer` when it includes a
+    /// query-only filter such as `synonym:<set>`).
+    pub search_default: Option<AnalyzerSpec>,
+    /// Optional per-field query-time chain overrides (from `search_analyzer`,
+    /// or `analyzer` when it includes a query-only filter such as
+    /// `synonym:<set>`).
+    pub search_fields: BTreeMap<String, AnalyzerSpec>,
     /// Vector fields the schema embeds server-side, with their model id
     /// (#209). The segment writer records the model in each such column's
     /// [`crate::VectorFieldMeta::embedding_model`].
     pub embedding_models: BTreeMap<String, String>,
+    /// Namespace-wide default vector distance metric (#815).
+    pub default_distance_metric: DistanceMetric,
+    /// Per-field vector distance metric overrides (#815).
+    pub distance_metrics: BTreeMap<String, DistanceMetric>,
     /// Store-only fields (`indexed: false`, #727): kept in the doc store,
     /// with no postings, filter column, bloom entry or vector index.
     pub unindexed: std::collections::BTreeSet<String>,
@@ -783,22 +1324,48 @@ impl Default for AnalysisConfig {
         Self {
             default: AnalyzerSpec::legacy(),
             fields: BTreeMap::new(),
+            search_default: None,
+            search_fields: BTreeMap::new(),
             embedding_models: BTreeMap::new(),
+            default_distance_metric: DistanceMetric::Cosine,
+            distance_metrics: BTreeMap::new(),
             unindexed: Default::default(),
         }
     }
 }
 
 impl AnalysisConfig {
+    /// Effective vector distance metric for `field` (#815).
+    pub fn distance_metric_for(&self, field: &str) -> DistanceMetric {
+        self.distance_metrics
+            .get(field)
+            .copied()
+            .unwrap_or(self.default_distance_metric)
+    }
+
     /// Whether values of `name` are indexed. A `x.keyword` / `x.raw` view
     /// of a store-only `x` is store-only too.
     pub fn is_indexed(&self, name: &str) -> bool {
         !is_store_only_path(&self.unindexed, name)
     }
 
-    /// The chain for a `Text` field called `name`.
+    /// The index-time chain for a `Text` field called `name`.
     pub fn spec_for(&self, name: &str) -> &AnalyzerSpec {
         self.fields.get(name).unwrap_or(&self.default)
+    }
+
+    /// Whether this namespace configures any query-time override (`search_analyzer`,
+    /// `default_search_analyzer`, or a `synonym:<set>` filter).
+    pub fn has_search_overrides(&self) -> bool {
+        self.search_default.is_some() || !self.search_fields.is_empty()
+    }
+
+    /// The query-time override for `field`, if the schema configures one
+    /// (`search_fields[field]` else `search_default`).
+    pub fn search_spec_for(&self, field: &str) -> Option<&AnalyzerSpec> {
+        self.search_fields
+            .get(field)
+            .or(self.search_default.as_ref())
     }
 }
 
@@ -836,14 +1403,53 @@ impl SegmentAnalysis {
         }
         chains
     }
+
+    /// Look up the chain recorded for `field` (falling back to `default`).
+    pub fn spec_for(&self, field: &str) -> &AnalyzerSpec {
+        self.fields.get(field).unwrap_or(&self.default)
+    }
+
+    /// Verify that every analyzer needed for `fields` (`None` = every active
+    /// chain recorded in this segment) is compiled into this binary (#814).
+    pub fn check_supported(&self, fields: Option<&[&str]>) -> Result<(), crate::KoshaError> {
+        match fields {
+            None => {
+                for chain in self.chains() {
+                    chain.check_supported()?;
+                }
+            }
+            Some(field_list) => {
+                for field in field_list {
+                    if *field == "_all" || *field == "*" {
+                        for chain in self.chains() {
+                            chain.check_supported()?;
+                        }
+                    } else {
+                        self.spec_for(field).check_supported()?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The chains to analyze a query with for a segment whose footer holds
-/// `analysis` (`None` = legacy).
+/// `analysis` (`None` = legacy). Index-time-only filters (`edge_ngram`) are
+/// stripped and the resulting query-time chains are deduplicated.
 pub fn segment_query_chains(analysis: Option<&SegmentAnalysis>) -> Vec<AnalyzerSpec> {
     match analysis {
         None => vec![AnalyzerSpec::legacy()],
-        Some(analysis) => analysis.chains().into_iter().cloned().collect(),
+        Some(analysis) => {
+            let mut out = Vec::new();
+            for spec in analysis.chains() {
+                let query_spec = spec.for_query();
+                if !out.contains(&query_spec) {
+                    out.push(query_spec);
+                }
+            }
+            out
+        }
     }
 }
 
@@ -975,5 +1581,124 @@ mod tests {
         };
         assert_eq!(empty.chains(), vec![&stem]);
         assert_eq!(segment_query_chains(None), vec![AnalyzerSpec::legacy()]);
+    }
+
+    #[test]
+    fn edge_ngram_resolves_round_trips_and_strips_for_query() {
+        let bare = AnalyzerSpec::resolve(&names(&["standard@2", "edge_ngram"]), None).unwrap();
+        assert_eq!(
+            bare.filters.last(),
+            Some(&TokenFilterSpec::EdgeNgram {
+                min_gram: DEFAULT_EDGE_NGRAM_MIN,
+                max_gram: DEFAULT_EDGE_NGRAM_MAX,
+                preserve_original: false,
+            })
+        );
+        assert!(bare.has_index_only_filters());
+        let query_form = bare.for_query();
+        assert!(!query_form.has_index_only_filters());
+        assert_eq!(
+            query_form,
+            AnalyzerSpec::resolve(&names(&["standard@2"]), None).unwrap()
+        );
+
+        let custom = AnalyzerSpec::resolve(
+            &names(&["standard@2", "asciifolding", "edge_ngram:2:12"]),
+            None,
+        )
+        .unwrap();
+        let json = serde_json::to_string(&custom).unwrap();
+        assert!(json.contains(r#""type":"edge_ngram""#), "{json}");
+        assert!(json.contains(r#""min_gram":2"#), "{json}");
+        assert!(json.contains(r#""max_gram":12"#), "{json}");
+        assert!(!json.contains("preserve_original"), "{json}");
+        assert_eq!(serde_json::from_str::<AnalyzerSpec>(&json).unwrap(), custom);
+
+        let preserved = AnalyzerSpec::resolve(
+            &names(&["standard@2", "edge_ngram:2:8:preserve_original"]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            preserved.filters.last(),
+            Some(&TokenFilterSpec::EdgeNgram {
+                min_gram: 2,
+                max_gram: 8,
+                preserve_original: true,
+            })
+        );
+
+        for bad in [
+            "edge_ngram:0:5",
+            "edge_ngram:5:2",
+            "edge_ngram:1:65",
+            "edge_ngram:2",
+            "edge_ngram:2:5:wat",
+        ] {
+            assert!(
+                AnalyzerSpec::resolve(&names(&["standard@2", bad]), None).is_err(),
+                "{bad} should be rejected"
+            );
+        }
+
+        // segment_query_chains deduplicates chains that differ only by edge_ngram.
+        let base = AnalyzerSpec::resolve(&names(&["standard@2"]), None).unwrap();
+        let analysis = SegmentAnalysis {
+            default: base.clone(),
+            fields: BTreeMap::from([("name".into(), bare)]),
+            default_used: true,
+        };
+        assert_eq!(segment_query_chains(Some(&analysis)), vec![base]);
+    }
+
+    #[test]
+    fn cjk_dictionary_tokenizers_round_trip_footer_and_gate_on_feature() {
+        for (name, kind, dict) in [
+            ("chinese", TokenizerKind::Chinese, "cc-cedict"),
+            ("japanese", TokenizerKind::Japanese, "ipadic"),
+            ("korean", TokenizerKind::Korean, "ko-dic"),
+        ] {
+            let spec = AnalyzerSpec {
+                tokenizer: kind,
+                version: 0,
+                filters: vec![TokenFilterSpec::Lowercase],
+            };
+            let json = serde_json::to_string(&spec).unwrap();
+            assert!(
+                json.contains(&format!("\"tokenizer\":\"{name}\"")),
+                "{json}"
+            );
+            let back: AnalyzerSpec = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, spec);
+            assert_eq!(kind.dictionary_name(), Some(dict));
+            assert!(kind.requires_cjk_feature());
+
+            if cfg!(feature = "cjk") {
+                assert_eq!(AnalyzerSpec::resolve(&names(&[name]), None).unwrap(), spec);
+                assert_eq!(
+                    AnalyzerSpec::resolve(&names(&[&format!("{name}:{dict}")]), None).unwrap(),
+                    spec
+                );
+                assert!(spec.check_supported().is_ok());
+            } else {
+                let err = AnalyzerSpec::resolve(&names(&[name]), None).unwrap_err();
+                assert!(err.contains("cjk") && err.contains(dict), "{err}");
+                let err = spec.check_supported().unwrap_err();
+                assert!(
+                    matches!(err, crate::KoshaError::UnsupportedFeature(ref m) if m.contains("cjk") && m.contains(name)),
+                    "{err:?}"
+                );
+            }
+        }
+        // Unknown dictionaries always fail clearly regardless of feature flags.
+        for bad in [
+            "japanese:unidic",
+            "chinese:jieba",
+            "korean:unknown",
+            "cjk:foo",
+        ] {
+            let err = AnalyzerSpec::resolve(&names(&[bad]), None).unwrap_err();
+            assert!(err.contains("unknown"), "{bad}: {err}");
+        }
     }
 }

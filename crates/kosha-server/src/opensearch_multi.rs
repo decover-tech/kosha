@@ -146,11 +146,24 @@ pub(crate) fn search_multi(
         Ok(c) => c.unwrap_or_else(|| state.default_consistency()),
         Err(e) => return Err(bad_request(e)),
     };
-    let orig_query: SearchQuery = serde_json::from_value(Value::Object(request.clone()))
+    let mut orig_query: SearchQuery = serde_json::from_value(Value::Object(request.clone()))
         .map_err(|e| bad_request(format!("invalid search query: {e}")))?;
     orig_query
         .validate()
         .map_err(|e| bad_request(e.to_string()))?;
+    if let Some(principal) = crate::authz::current_principal() {
+        orig_query
+            .apply_dls_fls(
+                principal.mandatory_filter.as_deref(),
+                principal.excluded_fields.as_deref(),
+            )
+            .map_err(|msg| OsError {
+                status: 403,
+                kind: "security_exception",
+                reason: msg,
+            })?;
+    }
+    let orig_query = orig_query;
 
     if targets.is_empty() {
         let aggs = finish_aggregations(&orig_query, HashMap::new())
@@ -174,6 +187,7 @@ pub(crate) fn search_multi(
     let mut merged_aggs: HashMap<String, AggregationState> = HashMap::new();
     let mut total_hits: usize = 0;
     let mut any_gte = false;
+    let mut any_prefix_truncated = false;
     let mut skipped: usize = 0;
     let mut searched_count: usize = 0;
 
@@ -196,14 +210,24 @@ pub(crate) fn search_multi(
         };
         let manifest = &view.search;
         let tombstones = Some(&manifest.tombstones);
+        let resolved_synonyms = crate::synonyms::resolve_for_schema(
+            state,
+            &ns,
+            manifest.schema.as_ref(),
+            consistency == crate::unindexed::Consistency::Strong,
+        )
+        .unwrap_or_default();
         let (partial_result, partial_aggs) = state
             .searcher
-            .search_partial(&ns, manifest, &sub_query, tombstones)
+            .search_partial_with_synonyms(&ns, manifest, &sub_query, tombstones, &resolved_synonyms)
             .map_err(|e| bad_request(e.to_string()))?;
         searched_count += 1;
         total_hits = total_hits.saturating_add(partial_result.total_hits);
         if partial_result.total_hits_relation == TotalHitsRelation::Gte {
             any_gte = true;
+        }
+        if partial_result.prefix_expansions_truncated == Some(true) {
+            any_prefix_truncated = true;
         }
         for doc in partial_result.results {
             tagged_hits.push((target.clone(), doc));
@@ -236,6 +260,9 @@ pub(crate) fn search_multi(
         skipped,
     );
     response["took"] = json!(started.elapsed().as_millis() as u64);
+    if orig_query.has_prefix_expansion() {
+        response["kosha"] = json!({"prefix_expansions_truncated": any_prefix_truncated});
+    }
     Ok(response)
 }
 
@@ -349,12 +376,56 @@ fn sort_tagged_hits(hits: &mut [(String, ScoredDocument)], sort_specs: Option<&[
         return;
     };
     hits.sort_by(|(idx_a, a), (idx_b, b)| {
+        let mut val_idx = 0usize;
         for spec in specs {
+            if let Some(ref geo) = spec.geo_distance {
+                let va = a
+                    .sort
+                    .as_ref()
+                    .and_then(|s| s.get(val_idx))
+                    .and_then(serde_json::Value::as_f64);
+                let vb = b
+                    .sort
+                    .as_ref()
+                    .and_then(|s| s.get(val_idx))
+                    .and_then(serde_json::Value::as_f64);
+                let ord = match (va, vb) {
+                    (None, None) => Ordering::Equal,
+                    (None, Some(_)) => {
+                        if geo.missing_first() {
+                            Ordering::Less
+                        } else {
+                            Ordering::Greater
+                        }
+                    }
+                    (Some(_), None) => {
+                        if geo.missing_first() {
+                            Ordering::Greater
+                        } else {
+                            Ordering::Less
+                        }
+                    }
+                    (Some(x), Some(y)) => {
+                        let c = x.total_cmp(&y);
+                        if geo.is_descending() {
+                            c.reverse()
+                        } else {
+                            c
+                        }
+                    }
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+                val_idx += 1;
+                continue;
+            }
             for (field, opts) in &spec.fields {
                 let ord = compare_sort_field(a, b, field, opts);
                 if ord != Ordering::Equal {
                     return ord;
                 }
+                val_idx += 1;
             }
         }
         a.doc_id.0.cmp(&b.doc_id.0).then_with(|| idx_a.cmp(idx_b))

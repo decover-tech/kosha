@@ -8,9 +8,16 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+# Dictionary-backed Chinese (cc-cedict), Japanese (ipadic), and Korean (ko-dic)
+# morphological tokenizers (#814). Enabled in the server container image.
+cjk = ["kosha-core/cjk", "dep:lindera"]
+
 [dependencies]
 kosha-core = { path = "../kosha-core" }
 kosha-vector-spfresh = { path = "../kosha-vector-spfresh" }
+lindera = { version = "7.4", default-features = false, features = ["embed-cc-cedict", "embed-ipadic", "embed-ko-dic"], optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 instant-distance = "0.6"

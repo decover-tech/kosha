@@ -45,6 +45,8 @@ def answer(method, path, body):
         after = body.get("search_after")
         start = 0 if not after else next(i + 1 for i, p in enumerate(PATHS) if p == after[0])
         return page_of(PATHS, start, body["max_results"])
+    if bare.endswith("/read") and "bytes" in body:
+        return {"text": f"alpha\nneedle in {body['id']}\nomega", "byte_end": 30, "truncated": False}
     if bare.endswith("/documents"):
         return {"indexed_count": len(body["documents"])}
     if bare == "v1/namespaces" and method == "GET":
@@ -79,6 +81,7 @@ CASES = [
     ("glob", ("/docs/**/*.txt",), {"max_results": 5}),
     ("ls", ("/docs",), {}),
     ("read", (), {"path": "/docs/top.txt", "start_line": 2, "end_line": 4}),
+    ("grep", ("needle",), {"path_glob": "/docs/a/*", "max_docs": 3, "context": 1}),
     ("count", ({"term": {"type": "nda"}},), {}),
     ("aggregate", ({"by": {"terms": {"field": "type"}}},), {}),
     ("branch", ("exp",), {}),

@@ -60,11 +60,11 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use kosha_core::{Footer, KoshaError, MultiVectorField, StorageBackend};
+use kosha_core::{Footer, KoshaError, MultiVectorField};
 
 mod codebook;
 
@@ -202,17 +202,24 @@ impl MultiVectorBuilder {
         true
     }
 
-    /// Writes every field's `.bags` and `.ivf` and returns the footer
-    /// entries, in file-index order. Writes nothing when no bag was added.
-    pub(crate) fn write(
-        &self,
-        backend: &dyn StorageBackend,
-    ) -> Result<Vec<MultiVectorField>, KoshaError> {
+    /// Writes every field's `.bags` and `.ivf` into `dir` and returns the
+    /// footer entries, in file-index order. Writes nothing when no bag was
+    /// added. Both files are streamed: neither is held in memory whole
+    /// beside the tokens.
+    pub(crate) fn write(&self, dir: &Path) -> Result<Vec<MultiVectorField>, KoshaError> {
+        let streamed = |name: String, fill: &dyn Fn(&mut dyn Write) -> std::io::Result<()>| {
+            kosha_core::atomic_write_with(&dir.join(name), |tmp| {
+                let mut out = std::io::BufWriter::new(fs::File::create(tmp)?);
+                fill(&mut out)?;
+                out.into_inner().map_err(|e| e.into_error())?;
+                Ok(())
+            })
+        };
         let mut out = Vec::with_capacity(self.fields.len());
         for field in self.fields.iter().filter(|f| !f.docs.is_empty()) {
             let i = out.len();
-            backend.write(&bags_file(i), &encode_bags(field))?;
-            backend.write(&ivf_file(i), &encode_ivf(field)?)?;
+            streamed(bags_file(i), &|out| write_bags(field, out))?;
+            streamed(ivf_file(i), &|out| write_ivf(field, out))?;
             out.push(MultiVectorField {
                 name: field.name.clone(),
                 dim: field.dim as u32,
@@ -224,11 +231,8 @@ impl MultiVectorBuilder {
     }
 }
 
-fn encode_bags(field: &FieldBags) -> Vec<u8> {
+fn write_bags(field: &FieldBags, out: &mut dyn Write) -> std::io::Result<()> {
     let tokens = field.token_count();
-    let mut buf = Vec::with_capacity(
-        BAGS_HEADER_LEN as usize + field.docs.len() * 8 + field.tokens.len() * 4,
-    );
     for v in [
         MULTIVEC_BAGS_MAGIC,
         MULTIVEC_FORMAT_VERSION,
@@ -236,16 +240,16 @@ fn encode_bags(field: &FieldBags) -> Vec<u8> {
         field.docs.len() as u32,
         tokens as u32,
     ] {
-        buf.extend_from_slice(&v.to_le_bytes());
+        out.write_all(&v.to_le_bytes())?;
     }
     for &(doc_seq, start) in &field.docs {
-        buf.extend_from_slice(&doc_seq.to_le_bytes());
-        buf.extend_from_slice(&start.to_le_bytes());
+        out.write_all(&doc_seq.to_le_bytes())?;
+        out.write_all(&start.to_le_bytes())?;
     }
     for x in &field.tokens {
-        buf.extend_from_slice(&x.to_le_bytes());
+        out.write_all(&x.to_le_bytes())?;
     }
-    buf
+    Ok(())
 }
 
 /// Bytes of one `.ivf` posting entry for `dim`-dimensional tokens.
@@ -268,7 +272,9 @@ fn quantize(token: &[f32], out: &mut Vec<u8>) -> f32 {
     scale
 }
 
-fn encode_ivf(field: &FieldBags) -> Result<Vec<u8>, KoshaError> {
+/// The posting table first (each posting's offset follows from the fixed
+/// entry size), then the entries, one token at a time.
+fn write_ivf(field: &FieldBags, out: &mut dyn Write) -> std::io::Result<()> {
     let dim = field.dim;
     let codebook = codebook::Codebook::train(&field.tokens, dim);
     let assignment = codebook.assign(&field.tokens);
@@ -293,28 +299,33 @@ fn encode_ivf(field: &FieldBags) -> Result<Vec<u8>, KoshaError> {
     ] {
         table.extend_from_slice(&v.to_le_bytes());
     }
-    let starts: Vec<u32> = field.docs.iter().map(|d| d.1).collect();
-    let mut entries: Vec<u8> = Vec::with_capacity(field.token_count() * ivf_entry_len(dim));
-    for (centroid, members) in postings {
-        for x in centroid {
+    let mut entries_len = 0;
+    for (centroid, members) in &postings {
+        for x in *centroid {
             table.extend_from_slice(&x.to_le_bytes());
         }
-        let offset = (table_len + entries.len()) as u64;
+        let offset = (table_len + entries_len) as u64;
         table.extend_from_slice(&offset.to_le_bytes());
         table.extend_from_slice(&(members.len() as u32).to_le_bytes());
+        entries_len += members.len() * ivf_entry_len(dim);
+    }
+    debug_assert_eq!(table.len(), table_len);
+    out.write_all(&table)?;
+    let starts: Vec<u32> = field.docs.iter().map(|d| d.1).collect();
+    let mut entry = Vec::with_capacity(ivf_entry_len(dim));
+    for (_, members) in postings {
         for ordinal in members {
             let doc_seq = field.docs[starts.partition_point(|&s| s <= ordinal) - 1].0;
             let at = ordinal as usize * dim;
-            entries.extend_from_slice(&doc_seq.to_le_bytes());
-            let scale_at = entries.len();
-            entries.extend_from_slice(&[0; 4]);
-            let scale = quantize(&field.tokens[at..at + dim], &mut entries);
-            entries[scale_at..scale_at + 4].copy_from_slice(&scale.to_le_bytes());
+            entry.clear();
+            entry.extend_from_slice(&doc_seq.to_le_bytes());
+            entry.extend_from_slice(&[0; 4]);
+            let scale = quantize(&field.tokens[at..at + dim], &mut entry);
+            entry[4..8].copy_from_slice(&scale.to_le_bytes());
+            out.write_all(&entry)?;
         }
     }
-    debug_assert_eq!(table.len(), table_len);
-    table.extend_from_slice(&entries);
-    Ok(table)
+    Ok(())
 }
 
 // ─── Reader ────────────────────────────────────────────────────────────────

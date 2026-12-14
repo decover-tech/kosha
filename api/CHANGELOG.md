@@ -7,6 +7,144 @@ independent of the server's crate version; see `docs/api/versioning.md`.
 
 Sections: Added, Changed, Deprecated, Removed.
 
+## [1.18.0]
+
+### Added
+
+- Opt-in `return_read_token` on native document writes and `read_token` in
+  their responses for local, unsharded WAL-backed writers. POST search accepts
+  `read_after` and requires explicit manifest/tail coverage of that position;
+  it fails instead of falling back to an older view. See
+  [read snapshots](../docs/read-snapshots.md) for scope and rollout behavior.
+
+## [1.17.0]
+
+### Added
+
+- `Uint` and `Bytes` field types (#825). `field_type: "Uint"` takes a decimal
+  integer from 0 to 9223372036854775807 (larger values, signs and fractions
+  are rejected with 400) and is stored as a canonical `Integer`, so `term`,
+  `terms`, `range`, sorts and aggregations treat it as one. `field_type:
+  "Bytes"` takes base64 (standard or URL-safe alphabet, padded or not; other
+  values are rejected with 400), is stored and returned as standard padded
+  base64, and is never indexed: no filter, sort or aggregation sees it.
+- Non-negative integer document ids on every route that takes ids (#825):
+  `columns.id` on writes, the `ids` filter clause, `ids` and `items[].id` on
+  `/delete`, `ids` on `/exists` and on `/update`. As on documents, an integer
+  names the same document as its decimal string (`1` and `"1"`; in
+  `columns.id` they are duplicates).
+
+## [1.16.0]
+
+### Added
+
+- Native Euclidean (`euclidean_squared`) and dot-product (`dot_product`) vector
+  distance metrics (#815): `NamespaceSchema.embedding` (`{"distance_metric": ...}`)
+  and per-field `FieldSchema.embedding.distance_metric` (immutable once set;
+  changing a metric returns `400 invalid_argument`), native unnormalized SPFresh
+  k-means / coarse centroid / i8 / RaBitQ / f16 / f32 index storage and search,
+  `knn.scoring: "dot_product"`, and raw `ScoredDocument.distance` (`_distance`
+  on OpenSearch routes) with monotone `score = 1 / (1 + d^2)`.
+- Dictionary-backed CJK tokenizers (`chinese` / cc-cedict, `japanese` / ipadic,
+  `korean` / ko-dic) behind the optional `cjk` Cargo feature (#814), with
+  accurate byte-offset highlighting and explicit `501 not_implemented` when
+  requested on a server built without `cjk`.
+- Regex filter clause (`{"regex": {"field": "...", "value": "..."}}` and
+  `{"regex": {"<field>": "..."}}`) across `filter`, `knn.filter`, `/delete`,
+  and OpenSearch `regexp` queries (#813), bounded by `KOSHA_REGEX_MAX_LEN` and
+  accelerated via literal-prefix range pruning over sorted dictionary ordinals.
+- Organization-scoped IP allowlists (`GET`/`POST /v1/admin/orgs/{org}/ip-allowlist`)
+  with per-key override / inheritance, key-rotation preservation, RFC 9110
+  joined `X-Forwarded-For` parsing, and pre-authorization enforcement (#812).
+- Multi-cloud `ObjectStore` backend with native Google Cloud Storage JSON API v1
+  (`KOSHA_OBJECT_STORE=gcs`, `KOSHA_GCS_BUCKET`, `KOSHA_GCS_ENDPOINT`, GCP ADC
+  and GKE Workload Identity, resumable uploads, ranged reads, `ifGenerationMatch`
+  conditional writes, server-side `/rewriteTo/` copy, and `versions=true`
+  erasure) (#816).
+
+## [1.15.0]
+
+### Added
+
+- `PATCH /v1/namespaces/{namespace}/metadata` (#808): pins or unpins a
+  namespace to `replicas` dedicated warm query replicas (alongside the existing
+  `POST` alias), enforces per-plan `max_pinned_replicas`, and rejects pod disk
+  over-commit with `409 conflict`.
+- `NamespacePinning` status fields on `GET`/`POST`/`PATCH
+  /v1/namespaces/{namespace}/metadata` and `GET /v1/namespaces/{namespace}/stats`
+  (#808): `status` (`ready` | `warming` | `degraded` | `unconfigured`),
+  `ready_replicas`, `utilization` (queries/s per replica), and per-replica
+  `replica_states`.
+- Error code `private_network_required` (HTTP `403`, #807) for private-only
+  organization network policies enforced via AWS PrivateLink PROXY protocol v2
+  VPCE ID TLVs (`GET`/`POST /v1/admin/orgs/{org}/network-policy`).
+
+## [1.14.0]
+
+### Added
+
+- Version-checked deletes and direct ID deletes on
+  `POST /v1/namespaces/{namespace}/delete` (#948): accepts `ids` (with
+  optional `condition` + `versions` map) or `items: [{"id", "version"}]`
+  with `condition` (`field`, `op`: `lt` | `lte` | `eq`, `ref: "new"`),
+  returning per-item `results: [{"id", "status": "applied" | "skipped" | "unchanged"}]`.
+  Applied conditional deletes persist versioned tombstones in the WAL and
+  manifest (retained for `KOSHA_VERSIONED_TOMBSTONE_GRACE`, default `7d`,
+  pruned during compaction) so stale out-of-order upserts or replaces
+  cannot resurrect deleted IDs.
+- `"unchanged"` status in `WriteItemResult.status` (#948): retrying an
+  identical conditional `op: "lt"` upsert, replace, or version-checked
+  delete at the exact same version reports `"unchanged"` instead of
+  `"skipped"`.
+
+## [1.13.0]
+
+### Added
+
+- Tenant-scoped user-defined synonym sets (#947): `PUT /v1/synonyms/{name}`,
+  `GET /v1/synonyms` (paginated with `limit`, `after`, `prefix`),
+  `GET /v1/synonyms/{name}`, and `DELETE /v1/synonyms/{name}` (`409 Conflict`
+  when still referenced by any namespace schema). Supports Solr equivalence
+  (`a, b, c`) and explicit one-way (`a => b`) rules, including multi-word
+  phrases (up to 6 tokens), expanded at query time with Lucene-style blended
+  DF scoring.
+- Query-time `"synonym:<set>"` token filter in `FieldSchema.analyzer` and
+  `NamespaceSchema.default_analyzer`, plus optional query-time overrides
+  `FieldSchema.search_analyzer`, `FieldSchema.search_stopwords`,
+  `NamespaceSchema.default_search_analyzer`, and
+  `NamespaceSchema.default_search_stopwords` (#947). Changes take effect online
+  without reindexing existing segments.
+
+## [1.12.0]
+
+### Added
+
+- `match_bool_prefix` on `POST /v1/namespaces/{namespace}/search` (#945):
+  scored search-as-you-type query scoring leading tokens with BM25 and
+  expanding the last token as a prefix (with optional `fuzziness`,
+  `prefix_length`, `transpositions`, and `max_expansions`).
+- `match_phrase.last_as_prefix` and `match_phrase.max_expansions` (#945):
+  phrase-prefix matching on the last phrase token.
+- `prefix_expansions_truncated` in `SearchResponse` (#945): reports whether
+  prefix term expansion hit `max_expansions` in any segment.
+- Index-time-only `edge_ngram[:MIN:MAX[:preserve_original]]` token filter
+  in `FieldSchema.analyzer` (#945).
+- `POST /v1/namespaces/{namespace}/complete` (beta, #945): top-N distinct
+  values of a filterable string field matching a prefix, ranked by an
+  optional numeric `weight_field` (or live `doc_count`).
+
+## [1.11.0]
+
+### Added
+
+- `geo_bounding_box` (corner and edge forms, including antimeridian crossing)
+  and `geo_polygon` (point list or GeoJSON `Polygon` outer ring) filters on
+  `GeoPoint` fields, working in `filter`, `knn.filter`, and `/delete` (#944).
+- `_geo_distance` sort (`{"_geo_distance": {"<field>": {lat, lon}, "order": "asc", "unit": "km"}}`),
+  and `sort` values on `ScoredDocument` hits returning each hit's sort key
+  values (including computed distance in the requested unit) whenever `sort`
+  is specified (#944).
+
 ## [1.10.1]
 
 ### Added

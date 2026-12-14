@@ -31,6 +31,7 @@ use kosha_core::KoshaError;
 use kosha_segment::span_cache::{self, SpanHolds, SpanIndex};
 use rayon::prelude::*;
 
+use crate::cold_read_plan::RangeReadPlan;
 use crate::doc_spans::{RangeFetcher, ReadMode, SpanConfig};
 use crate::hydration_budget::{HydrationBudget, RequestHydration};
 use crate::posting_spans::{self, PostingSpanHydrator, MAX_RANGE_BYTES};
@@ -102,8 +103,6 @@ pub type DictBlockResolver<'a> =
 
 struct Pending {
     seg: usize,
-    start: u64,
-    len: u64,
 }
 
 impl DictSpanHydrator {
@@ -196,7 +195,10 @@ impl DictSpanHydrator {
             let index = SpanIndex::load(seg, "inverted.idx");
             let mut needed: Vec<(u64, u64)> = Vec::new();
             for span in spans {
-                let end = span.offset + span.len;
+                let Some(end) = span.offset.checked_add(span.len).filter(|_| span.len > 0) else {
+                    plan.missing = Some(format!("{rel}/{}", kosha_segment::INVERTED_PREFIX_FILE));
+                    return plan;
+                };
                 if !index.covers(span.offset, end) {
                     needed.push((span.offset, end));
                 }
@@ -204,13 +206,9 @@ impl DictSpanHydrator {
             if needed.is_empty() {
                 return plan;
             }
-            for (s, e) in span_cache::coalesce_capped(needed, coalesce_gap, MAX_RANGE_BYTES) {
+            for (s, e) in needed {
                 plan.reqs.push((format!("{rel}/inverted.idx"), s, e - s));
-                plan.pending.push(Pending {
-                    seg: i,
-                    start: s,
-                    len: e - s,
-                });
+                plan.pending.push(Pending { seg: i });
             }
             plan
         };
@@ -236,22 +234,27 @@ impl DictSpanHydrator {
         }
 
         out.rounds = 1;
-        let results = fetcher.fetch(&reqs);
+        let results = RangeReadPlan::new(&reqs, coalesce_gap, MAX_RANGE_BYTES).execute(fetcher);
         let mut seg_gets: HashMap<usize, (u64, u64)> = HashMap::new();
         let mut failed: HashSet<usize> = HashSet::new();
-        for (p, result) in pending.into_iter().zip(results) {
-            out.gets += 1;
+        let mut shed_segments = HashSet::new();
+        for fetched in results {
+            let read = fetched.read;
+            let p = &pending[read.consumers[0]];
+            let affected = || read.consumers.iter().map(|&i| pending[i].seg);
+            let attempted = u64::from(fetched.attempted);
+            out.gets += attempted;
             let heat = seg_gets.entry(p.seg).or_default();
-            heat.0 += 1;
-            match result {
-                Ok(bytes) if bytes.len() as u64 == p.len => {
-                    out.bytes += p.len;
-                    heat.1 += p.len;
+            heat.0 += attempted;
+            match fetched.result {
+                Ok(bytes) if bytes.len() as u64 == read.len => {
+                    out.bytes += read.len;
+                    heat.1 += read.len;
                     let hold = writes.persist(
                         &segments[p.seg],
                         rels[p.seg].as_deref().unwrap_or_default(),
                         "inverted.idx",
-                        p.start,
+                        read.start,
                         bytes,
                     );
                     if let Some(hold) = hold {
@@ -259,31 +262,30 @@ impl DictSpanHydrator {
                     }
                 }
                 Ok(bytes) => {
-                    eprintln!(
-                        "WARN: ranged read of {}/inverted.idx at {} returned {} bytes, expected {}; \
-                         fetching whole inverted.idx",
-                        segments[p.seg].display(),
-                        p.start,
-                        bytes.len(),
-                        p.len
-                    );
                     out.bytes += bytes.len() as u64;
-                    out.fallback_error
-                        .get_or_insert_with(|| format!("returned {} bytes", bytes.len()));
-                    failed.insert(p.seg);
+                    out.fallback_error.get_or_insert_with(|| {
+                        format!("returned {} bytes, expected {}", bytes.len(), read.len)
+                    });
+                    failed.extend(affected());
                 }
-                Err(KoshaError::Overloaded(_)) => out.shed = true,
+                Err(KoshaError::Overloaded(_)) => {
+                    out.shed = true;
+                    shed_segments.insert(segments[p.seg].clone());
+                }
                 Err(e) => {
                     out.fallback_error.get_or_insert_with(|| e.to_string());
-                    failed.insert(p.seg);
+                    failed.extend(affected());
                 }
             }
         }
 
         let mut failed: Vec<usize> = failed.into_iter().collect();
         failed.sort_unstable();
+        let mut fallback_segments = HashSet::new();
         for i in failed {
-            out.whole_fallback.push(segments[i].clone());
+            if !shed_segments.contains(&segments[i]) && fallback_segments.insert(&segments[i]) {
+                out.whole_fallback.push(segments[i].clone());
+            }
         }
 
         let mut heat = self.heat.lock().unwrap();
@@ -291,6 +293,9 @@ impl DictSpanHydrator {
         let mut segs: Vec<_> = seg_gets.into_iter().collect();
         segs.sort_by_key(|(i, _)| *i);
         for (i, (gets, bytes)) in segs {
+            if shed_segments.contains(&segments[i]) {
+                continue;
+            }
             let file_path = segments[i].join("inverted.idx");
             let h = heat.entry(file_path.clone()).or_default();
             h.gets += gets;
@@ -457,7 +462,14 @@ pub fn hydrate_pipelined(
                 let index = SpanIndex::load(&input.seg, "inverted.idx");
                 let mut needed: Vec<(u64, u64)> = Vec::new();
                 for span in spans {
-                    let end = span.offset + span.len;
+                    let Some(end) = span.offset.checked_add(span.len).filter(|_| span.len > 0)
+                    else {
+                        return PlanStep::MissingPrefix(format!(
+                            "{}/{}",
+                            input.rel,
+                            kosha_segment::INVERTED_PREFIX_FILE
+                        ));
+                    };
                     if !index.covers(span.offset, end) {
                         needed.push((span.offset, end));
                     }
@@ -465,9 +477,14 @@ pub fn hydrate_pipelined(
                 if needed.is_empty() {
                     Vec::new()
                 } else {
-                    span_cache::coalesce_capped(needed, dict_coalesce_gap, MAX_RANGE_BYTES)
+                    let requests: Vec<_> = needed
                         .into_iter()
-                        .map(|(s, e)| (s, e - s))
+                        .map(|(s, e)| (format!("{}/inverted.idx", input.rel), s, e - s))
+                        .collect();
+                    RangeReadPlan::new(&requests, dict_coalesce_gap, MAX_RANGE_BYTES)
+                        .reads()
+                        .iter()
+                        .map(|r| (r.start, r.len))
                         .collect()
                 }
             }
@@ -666,7 +683,11 @@ pub fn hydrate_pipelined(
                     let mut by_file: HashMap<String, Vec<(u64, u64)>> = HashMap::new();
                     let mut indexes: HashMap<String, SpanIndex> = HashMap::new();
                     for span in spans {
-                        let end = span.start + span.len;
+                        let Some(end) = span.start.checked_add(span.len).filter(|_| span.len > 0)
+                        else {
+                            out.missing = Some(format!("{rel_for_plan}/inverted.idx"));
+                            return out;
+                        };
                         let whole_local = std::fs::metadata(seg_for_plan.join(&span.file))
                             .is_ok_and(|m| m.is_file() && m.len() >= end && m.len() > 0);
                         let index = indexes
@@ -689,15 +710,15 @@ pub fn hydrate_pipelined(
                     }
                     let mut files: Vec<_> = by_file.into_iter().collect();
                     files.sort_by(|a, b| a.0.cmp(&b.0));
+                    let mut requests = Vec::new();
                     for (file, ranges) in files {
-                        for (s, e) in span_cache::coalesce_capped(
-                            ranges,
-                            posting_coalesce_gap,
-                            MAX_RANGE_BYTES,
-                        ) {
-                            out.reqs.push((file.clone(), s, e - s));
-                        }
+                        requests.extend(ranges.into_iter().map(|(s, e)| (file.clone(), s, e - s)));
                     }
+                    out.reqs = RangeReadPlan::new(&requests, posting_coalesce_gap, MAX_RANGE_BYTES)
+                        .reads()
+                        .iter()
+                        .map(|r| (r.path.clone(), r.start, r.len))
+                        .collect();
                     out
                 })
                 .await;
@@ -848,11 +869,13 @@ pub fn hydrate_pipelined(
             out.dict_rounds = 1;
             out.dict_gets += r.dict_gets;
             out.dict_bytes += r.dict_bytes;
-            if let Some(promo) = dict_hydrator.record_heat(seg, r.dict_gets, r.dict_bytes) {
-                out.dict_promote.push(promo);
+            if !r.shed {
+                if let Some(promo) = dict_hydrator.record_heat(seg, r.dict_gets, r.dict_bytes) {
+                    out.dict_promote.push(promo);
+                }
             }
         }
-        if r.dict_fallback {
+        if r.dict_fallback && !r.shed {
             out.dict_whole_fallback.push(seg.clone());
             if out.dict_fallback_error.is_none() {
                 out.dict_fallback_error = r.dict_fallback_error;
@@ -863,13 +886,15 @@ pub fn hydrate_pipelined(
             out.posting_gets += r.posting_gets;
             out.posting_bytes += r.posting_bytes;
         }
-        for (file, gets, bytes) in r.shard_heat {
-            if let Some(promo) = posting_hydrator.record_heat(seg, &file, gets, bytes) {
-                out.posting_promote.push(promo);
+        if !r.shed {
+            for (file, gets, bytes) in r.shard_heat {
+                if let Some(promo) = posting_hydrator.record_heat(seg, &file, gets, bytes) {
+                    out.posting_promote.push(promo);
+                }
             }
-        }
-        for file in r.posting_failed {
-            out.posting_whole_fallback.push((seg.clone(), file));
+            for file in r.posting_failed {
+                out.posting_whole_fallback.push((seg.clone(), file));
+            }
         }
         if out.posting_fallback_error.is_none() {
             out.posting_fallback_error = r.posting_fallback_error;
@@ -1388,6 +1413,122 @@ mod tests {
             "post-backfill cold search must never fetch whole inverted.idx"
         );
         assert_eq!(s3_query.gets_ending_with("/inverted.prefix").len(), 2);
+    }
+
+    #[test]
+    fn backfill_filter_columns_converts_legacy_v1_segments_online() {
+        // Build 2 legacy v1 (`filters.bin`) segments with several filter fields
+        // and upload them to FakeS3.
+        let writer_dir = temp_dir("fc-backfill-writer");
+        let writer_state = AppState::new(writer_dir.clone());
+        let ns = NamespaceId(TEST_NS.into());
+        for seg_i in 0..2usize {
+            let docs: Vec<Document> = (0..30usize)
+                .map(|j| Document {
+                    id: DocumentId(format!("fc-s{seg_i}-d{j:03}")),
+                    fields: vec![
+                        Field::text("text", format!("quartz contract word_{seg_i}_{j:03}")),
+                        Field::keyword("matterId", if j % 2 == 0 { "m1" } else { "m2" }),
+                        Field::keyword("custodian", format!("custodian_{seg_i}_{j:03}")),
+                        Field::keyword("unused_heavy", format!("heavy_payload_{seg_i}_{j:03}")),
+                    ],
+                })
+                .collect();
+            writer_state
+                .indexer
+                .index_documents(ns.clone(), docs)
+                .unwrap();
+            writer_state.indexer.flush_namespace(&ns).unwrap();
+        }
+        let manifest = writer_state.indexer.manifest_cloned(&ns).unwrap();
+        assert_eq!(manifest.segments.len(), 2);
+
+        let bucket_root = temp_dir("fc-backfill-bucket");
+        for entry in &manifest.segments {
+            let src = writer_dir.join(TEST_NS).join(&entry.segment_id.0);
+            let dst = bucket_root.join(TEST_NS).join(&entry.segment_id.0);
+            fs::create_dir_all(&dst).unwrap();
+            for file in fs::read_dir(&src).unwrap().flatten() {
+                if file.path().is_file() {
+                    fs::copy(file.path(), dst.join(file.file_name())).unwrap();
+                }
+            }
+            assert!(dst.join(kosha_core::FILTERS_BIN_FILE).is_file());
+            assert!(!dst.join(kosha_core::FILTERS_TOC_FILE).exists());
+        }
+        let s3 = FakeS3::start(bucket_root.clone());
+
+        // Run online columnar filter backfill via
+        // `POST /v1/admin/backfill-offset-tables` with `mode: "filter_columns"`.
+        let admin_node = cold_node(&s3, TEST_NS, manifest.clone());
+        admin_node.import_manifest(&ns, manifest.clone()).unwrap();
+        let body = serde_json::json!({
+            "namespace": TEST_NS,
+            "mode": "filter_columns",
+            "concurrency": 2,
+            "wait": true,
+        });
+        let resp = crate::handle_backfill_offset_tables(
+            body.to_string().as_bytes(),
+            crate::SERVICE_TENANT,
+            &admin_node,
+        );
+        let (_, resp_body) = resp.split_once("\r\n\r\n").unwrap();
+        let resp_json: serde_json::Value = serde_json::from_str(resp_body).unwrap();
+        assert_eq!(resp_json["status"], "completed", "{resp_json}");
+        assert_eq!(resp_json["mode"], "filter_columns", "{resp_json}");
+        assert_eq!(resp_json["converted"], 2, "{resp_json}");
+        assert_eq!(resp_json["failed"], 0, "{resp_json}");
+        assert_eq!(resp_json["published_shards"], 1, "{resp_json}");
+
+        let mut updated = admin_node.indexer.manifest_cloned(&ns).unwrap();
+        assert_eq!(updated.footer_crc32.len(), 2);
+        for entry in &updated.segments {
+            let seg_dir = bucket_root.join(TEST_NS).join(&entry.segment_id.0);
+            assert!(seg_dir.join(kosha_core::FILTERS_TOC_FILE).is_file());
+            assert!(
+                seg_dir.join(kosha_core::FILTERS_BIN_FILE).is_file(),
+                "legacy filters.bin stays intact for concurrent readers"
+            );
+        }
+
+        // Re-running is idempotent.
+        let resp2 = crate::handle_backfill_offset_tables(
+            body.to_string().as_bytes(),
+            crate::SERVICE_TENANT,
+            &admin_node,
+        );
+        let (_, resp2_body) = resp2.split_once("\r\n\r\n").unwrap();
+        let resp2_json: serde_json::Value = serde_json::from_str(resp2_body).unwrap();
+        assert_eq!(resp2_json["converted"], 0, "{resp2_json}");
+        assert_eq!(resp2_json["skipped"], 2, "{resp2_json}");
+
+        // Brand-new cold query pod serving the stripped updated manifest
+        // hydrates ONLY `filters.toc` + the `matterId` column (ZERO `filters.bin`
+        // and ZERO `custodian`/`unused_heavy` column files).
+        updated.segment_footers.clear();
+        let s3_query = FakeS3::start(bucket_root);
+        let query_node = cold_node(&s3_query, TEST_NS, updated);
+        let q = serde_json::json!({
+            "namespace": TEST_NS,
+            "query_text": "quartz",
+            "filter": {"term": {"matterId": "m1"}},
+            "max_results": 100,
+            "no_cache": true,
+        });
+        let (status, search_body) = post_search(&query_node, q);
+        assert_eq!(status, 200, "{search_body}");
+        assert_eq!(hit_ids(&search_body).len(), 30);
+        assert!(
+            s3_query.gets_ending_with("/filters.bin").is_empty(),
+            "post-backfill cold search must never fetch monolithic filters.bin"
+        );
+        assert_eq!(s3_query.gets_ending_with("/filters.toc").len(), 2);
+        assert_eq!(
+            s3_query.gets_ending_with(".col").len(),
+            2,
+            "must fetch only the single filtered column per segment"
+        );
     }
 
     #[test]

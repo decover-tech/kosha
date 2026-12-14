@@ -191,6 +191,10 @@ pub struct ApiKeyRecord {
     pub last_used_at: Option<i64>,
     /// Unix seconds.
     pub created_at: i64,
+    /// Optional mandatory DLS `FilterClause` JSON enforced on every query (#991).
+    pub mandatory_filter: Option<serde_json::Value>,
+    /// Optional FLS excluded field names stripped from every response (#991).
+    pub excluded_fields: Option<Vec<String>>,
 }
 
 /// The attributes of a key to create.
@@ -202,6 +206,10 @@ pub struct NewApiKey {
     pub namespaces: Option<Vec<String>>,
     /// Unix seconds; `None` never expires.
     pub expires_at: Option<i64>,
+    /// Optional mandatory DLS `FilterClause` JSON (#991).
+    pub mandatory_filter: Option<serde_json::Value>,
+    /// Optional FLS excluded field names (#991).
+    pub excluded_fields: Option<Vec<String>>,
 }
 
 /// What a key-granting caller may hand out (#346 tenant self-service): the
@@ -218,19 +226,36 @@ pub struct KeyAuthority {
     pub namespaces: Option<Vec<String>>,
     /// Unix seconds; `None` never expires.
     pub expires_at: Option<i64>,
+    /// Optional mandatory DLS filter inherited/enforced on child keys (#991).
+    pub mandatory_filter: Option<serde_json::Value>,
+    /// Optional FLS excluded fields inherited/unioned onto child keys (#991).
+    pub excluded_fields: Option<Vec<String>>,
 }
 
 impl KeyAuthority {
     /// Whether this authority could have issued `record`: same tenant, a
-    /// subset of its scopes and namespaces. Expiry is not compared: a
-    /// longer-lived key may still be revoked, and rotating it gives a
-    /// replacement bounded by [`Self::bound_expiry`]. Never an operator
-    /// credential.
+    /// subset of its scopes, namespaces, and at least as restrictive DLS/FLS
+    /// policy. Expiry is not compared: a longer-lived key may still be revoked,
+    /// and rotating it gives a replacement bounded by [`Self::bound_expiry`].
+    /// Never an operator credential.
     pub fn can_manage(&self, record: &ApiKeyRecord) -> bool {
+        let dls_ok = match &self.mandatory_filter {
+            None => true,
+            Some(mine) => record.mandatory_filter.as_ref() == Some(mine),
+        };
+        let fls_ok = match self.excluded_fields.as_deref() {
+            None | Some([]) => true,
+            Some(mine) => record
+                .excluded_fields
+                .as_deref()
+                .is_some_and(|theirs| mine.iter().all(|f| theirs.contains(f))),
+        };
         record.tenant_id == self.tenant
             && !is_operator_tenant_id(&record.tenant_id)
             && record.scopes.is_subset_of(self.scopes)
             && namespaces_within(record.namespaces.as_deref(), self.namespaces.as_deref())
+            && dls_ok
+            && fls_ok
     }
 
     /// The expiry a key issued under this authority gets: `requested`, or
@@ -258,6 +283,21 @@ impl KeyAuthority {
         namespaces: Option<Vec<String>>,
         expires_at: Option<i64>,
     ) -> Result<NewApiKey, String> {
+        self.grant_with_policy(description, scopes, namespaces, expires_at, None, None)
+    }
+
+    /// Like [`Self::grant`], also applying optional DLS `mandatory_filter` and
+    /// FLS `excluded_fields` while preventing privilege escalation past `self`
+    /// (#991).
+    pub fn grant_with_policy(
+        &self,
+        description: String,
+        scopes: Option<Scopes>,
+        namespaces: Option<Vec<String>>,
+        expires_at: Option<i64>,
+        mandatory_filter: Option<serde_json::Value>,
+        excluded_fields: Option<Vec<String>>,
+    ) -> Result<NewApiKey, String> {
         let scopes = scopes.unwrap_or(self.scopes);
         if !scopes.is_subset_of(self.scopes) {
             return Err(format!(
@@ -274,12 +314,36 @@ impl KeyAuthority {
                     .into(),
             );
         }
+        let mandatory_filter = match (&self.mandatory_filter, mandatory_filter) {
+            (None, child) => child,
+            (Some(parent), None) => Some(parent.clone()),
+            (Some(parent), Some(child)) if parent == &child => Some(parent.clone()),
+            (Some(parent), Some(child)) => Some(serde_json::json!({
+                "bool": { "must": [parent.clone(), child] }
+            })),
+        };
+        let excluded_fields = match (self.excluded_fields.as_deref(), excluded_fields) {
+            (None, child) => child,
+            (Some(parent), None) => Some(parent.to_vec()),
+            (Some(parent), Some(mut child)) => {
+                for f in parent {
+                    if !child.iter().any(|c| c == f) {
+                        child.push(f.clone());
+                    }
+                }
+                child.sort_unstable();
+                child.dedup();
+                Some(child)
+            }
+        };
         Ok(NewApiKey {
             tenant_id: self.tenant.clone(),
             description,
             scopes,
             namespaces,
             expires_at: self.bound_expiry(expires_at)?,
+            mandatory_filter,
+            excluded_fields,
         })
     }
 }
@@ -355,6 +419,8 @@ mod tests {
             scopes: Scopes::of(scopes),
             namespaces: namespaces.map(|ns| ns.iter().map(|n| n.to_string()).collect()),
             expires_at,
+            mandatory_filter: None,
+            excluded_fields: None,
         }
     }
 
@@ -368,6 +434,8 @@ mod tests {
             expires_at: None,
             last_used_at: None,
             created_at: 0,
+            mandatory_filter: None,
+            excluded_fields: None,
         }
     }
 

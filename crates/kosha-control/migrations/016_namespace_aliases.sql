@@ -1,10 +1,8 @@
 -- Phase S (#707): tenant-scoped namespace aliases for OpenSearch `_aliases`
 -- and index-pattern search across namespaces.
 --
--- Additive and idempotent. Embedded in the server binary and run at boot,
--- again whenever kosha.schema_migrations lacks its current text (see
--- kosha-control/src/postgres.rs). The index is guarded: CREATE INDEX IF NOT
--- EXISTS takes a SHARE lock on the table before it finds the index exists.
+-- Additive and idempotent: run at boot again whenever kosha.schema_migrations
+-- lacks its current text, so every statement is idempotent.
 
 CREATE TABLE IF NOT EXISTS kosha.namespace_aliases (
     tenant     TEXT        NOT NULL,

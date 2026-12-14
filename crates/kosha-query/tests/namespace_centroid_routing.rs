@@ -243,6 +243,7 @@ fn strong_tail_searches_keep_the_published_routing_snapshot_cached() {
     strong.segments.push(ManifestEntry {
         segment_id: tail,
         doc_count: footer.doc_count,
+        size_bytes: None,
         time_bounds: None,
         inverted_prefix_index: false,
     });
@@ -278,7 +279,7 @@ fn strong_tail_searches_keep_the_published_routing_snapshot_cached() {
 }
 
 #[test]
-fn namespace_lookup_keeps_probe_count_flat_and_recall_matches_the_old_plan() {
+fn namespace_lookup_preserves_the_probe_floor_and_recall_of_the_old_plan() {
     let root = tempfile::tempdir().unwrap();
     let ns = NamespaceId("routing".into());
     let idx = Indexer::new(root.path().into()).with_wal(false);
@@ -307,11 +308,12 @@ fn namespace_lookup_keeps_probe_count_flat_and_recall_matches_the_old_plan() {
         let q = query(vec![1.0, target, 0.0, 0.0]);
         let (routed_result, stats) = routed.search_with_stats(&ns, &big, &q, None).unwrap();
         let (old_result, old_stats) = old.search_with_stats(&ns, &big, &q, None).unwrap();
-        assert_eq!(stats.knn_postings_probed, small_stats.knn_postings_probed);
-        assert_eq!(
-            stats.knn_centroids_scanned,
-            small_stats.knn_centroids_scanned
+        assert_eq!(stats.knn_postings_probed, old_stats.knn_postings_probed);
+        assert!(
+            stats.knn_postings_probed >= 50,
+            "preserve the 5% floor on 1,000 centroids"
         );
+        assert!(stats.knn_centroids_scanned <= old_stats.knn_centroids_scanned);
         assert_eq!(old_stats.knn_centroids_scanned, 1000);
         let mut truth: Vec<_> = live
             .iter()
@@ -337,7 +339,7 @@ fn namespace_lookup_keeps_probe_count_flat_and_recall_matches_the_old_plan() {
             .count();
     }
     let (routed_recall, old_recall) = (total_routed as f64 / 50.0, total_old as f64 / 50.0);
-    eprintln!("10→1000 segments: 10→10 probes; recall@10: routed {routed_recall:.4}, current {old_recall:.4}");
+    eprintln!("equal-budget recall@10: routed {routed_recall:.4}, current {old_recall:.4}");
     assert!(old_recall >= 0.99);
     assert!((routed_recall - old_recall).abs() <= 0.005);
 
@@ -403,9 +405,7 @@ fn sharded_knn_uses_namespace_centroids() {
         .with_sharded_knn_centroids(false);
     let (res_off, stats_off) = off.search_with_stats(&root_ns, &merged, &q, None).unwrap();
 
-    let on = Searcher::new(root.path().into())
-        .with_knn_namespace_centroids(true)
-        .with_sharded_knn_centroids(true);
+    let on = Searcher::new(root.path().into());
     let (res_on, stats_on) = on.search_with_stats(&root_ns, &merged, &q, None).unwrap();
 
     // With sharded centroids enabled, only the matching orthant's centroids
@@ -421,6 +421,21 @@ fn sharded_knn_uses_namespace_centroids() {
     let ids_off: HashSet<_> = res_off.results.iter().map(|h| &h.doc_id).collect();
     let ids_on: HashSet<_> = res_on.results.iter().map(|h| &h.doc_id).collect();
     assert_eq!(ids_on, ids_off);
+    // A partially published shard set must use the baseline for the whole query.
+    let shard_ns = kosha_core::sharding::shard_namespace(&root_ns, 0);
+    std::fs::remove_file(root.path().join(&shard_ns.0).join(FILE_NAME)).unwrap();
+    let (fallback, stats) = Searcher::new(root.path().into())
+        .search_with_stats(&root_ns, &merged, &q, None)
+        .unwrap();
+    assert_eq!(
+        fallback
+            .results
+            .iter()
+            .map(|h| &h.doc_id)
+            .collect::<HashSet<_>>(),
+        ids_off
+    );
+    assert_eq!(stats.knn_centroids_scanned, stats_off.knn_centroids_scanned);
 }
 
 #[test]
@@ -505,4 +520,151 @@ fn knn_centroids_with_tombstones_recall_within_0_005() {
         (base_recall - routed_recall) <= 0.005,
         "tombstone-aware centroid recall dropped: routed={routed_recall:.4} base={base_recall:.4}"
     );
+}
+
+#[test]
+fn default_routing_preserves_floor_and_rejects_corrupt_metadata() {
+    let root = tempfile::tempdir().unwrap();
+    let ns = NamespaceId("routing-validation".into());
+    let idx = Indexer::new(root.path().into()).with_wal(false);
+    for i in 0..40 {
+        append(&idx, &ns, i * 20..(i + 1) * 20);
+    }
+    let manifest = commit(&idx, &ns);
+    let path = root.path().join(&ns.0).join(FILE_NAME);
+    let bytes = std::fs::read(&path).unwrap();
+    let mut q = query(vec![1.0, 0.0713, 0.0, 0.0]);
+    q.knn.as_mut().unwrap().num_candidates = 1;
+    q.knn.as_mut().unwrap().k = 1;
+    let baseline = Searcher::new(root.path().into()).with_knn_namespace_centroids(false);
+    let (expected, base_stats) = baseline
+        .search_with_stats(&ns, &manifest, &q, None)
+        .unwrap();
+    let ids = |result: &kosha_core::SearchResult| {
+        result
+            .results
+            .iter()
+            .map(|hit| hit.doc_id.clone())
+            .collect::<Vec<_>>()
+    };
+    let (actual, stats) = Searcher::new(root.path().into())
+        .search_with_stats(&ns, &manifest, &q, None)
+        .unwrap();
+    assert_eq!(ids(&actual), ids(&expected));
+    assert_eq!(stats.knn_postings_probed, base_stats.knn_postings_probed);
+    assert!(stats.knn_postings_probed >= 2);
+    let good: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let field = good["directory"]["fields"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+    let cell = good["directory"]["fields"][&field]["cells"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+    let segment = good["directory"]["fields"][&field]["cells"][&cell]["segments"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+    for corruption in 0..8 {
+        let mut bad = good.clone();
+        let entry =
+            &mut bad["directory"]["fields"][&field]["cells"][&cell]["segments"][&segment][0];
+        match corruption {
+            0 => entry["posting"] = 99.into(),
+            1 => entry["centroid"]["vector"] = serde_json::json!([1.0]),
+            2 => entry["centroid"]["radius"] = (-1.0).into(),
+            3 => {
+                bad["directory"]["fields"][&field]["cells"][&cell]["radii"] = serde_json::json!({})
+            }
+            4 => bad["version"] = (manifest.version + 1).into(),
+            5 => bad["directory"]["format"] = 999.into(),
+            _ => bad["directory"]["segments"]
+                .as_object_mut()
+                .unwrap()
+                .remove(&segment)
+                .map(|_| ())
+                .unwrap(),
+        }
+        if corruption == 6 {
+            std::fs::remove_file(&path).unwrap();
+        } else {
+            std::fs::write(&path, serde_json::to_vec(&bad).unwrap()).unwrap();
+        }
+        let (actual, stats) = Searcher::new(root.path().into())
+            .search_with_stats(&ns, &manifest, &q, None)
+            .unwrap();
+        assert_eq!(ids(&actual), ids(&expected), "corruption {corruption}");
+        assert_eq!(
+            stats.knn_centroids_scanned,
+            base_stats.knn_centroids_scanned
+        );
+    }
+    // A malformed checkpoint is rebuilt from immutable segment metadata.
+    idx.update_namespace_centroids(&ns, &manifest, None, None)
+        .unwrap();
+    assert_eq!(
+        snapshot(root.path(), &ns).directory,
+        rebuild(root.path(), &ns, &manifest)
+    );
+}
+
+#[test]
+fn incompatible_metrics_and_filtered_queries_keep_baseline_semantics() {
+    for metric in ["cosine", "euclidean_squared", "dot_product"] {
+        let root = tempfile::tempdir().unwrap();
+        let ns = NamespaceId(format!("fallback-{metric}"));
+        let idx = Indexer::new(root.path().into()).with_wal(false);
+        idx.set_initial_schema(
+            &ns,
+            serde_json::from_value(serde_json::json!({
+                "embedding": {"distance_metric": metric},
+                "fields": {"emb": {"type": "vector"}}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        for batch in 0..4 {
+            append(&idx, &ns, batch * 20..(batch + 1) * 20);
+        }
+        let manifest = commit(&idx, &ns);
+        let mut q = query(vec![1.0, 0.043, 0.0, 0.0]);
+        if metric == "cosine" {
+            q.knn.as_mut().unwrap().filter = Some(
+                serde_json::from_value(
+                    serde_json::json!({"ids": {"values": ["doc-00001", "doc-00042"]}}),
+                )
+                .unwrap(),
+            );
+        }
+        let (baseline, baseline_stats) = Searcher::new(root.path().into())
+            .with_knn_namespace_centroids(false)
+            .search_with_stats(&ns, &manifest, &q, None)
+            .unwrap();
+        let (default, default_stats) = Searcher::new(root.path().into())
+            .search_with_stats(&ns, &manifest, &q, None)
+            .unwrap();
+        assert!(!baseline.results.is_empty());
+        assert_eq!(
+            serde_json::to_value(default).unwrap(),
+            serde_json::to_value(baseline).unwrap()
+        );
+        assert_eq!(
+            default_stats.knn_centroids_scanned,
+            baseline_stats.knn_centroids_scanned
+        );
+        assert_eq!(
+            default_stats.knn_postings_probed,
+            baseline_stats.knn_postings_probed
+        );
+    }
 }

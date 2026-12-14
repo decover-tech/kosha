@@ -99,7 +99,9 @@ export function sortValueOf(value: string, descending: boolean): string {
  */
 export function cursorFor(hit: Hit, keys: string[], descending: boolean[] = []): string[] {
   const sortValues = (hit as { sort?: unknown }).sort;
-  if (Array.isArray(sortValues) && sortValues.length === keys.length) return sortValues.map(String);
+  if (Array.isArray(sortValues) && sortValues.length === keys.length) {
+    return sortValues.map((v) => (v == null ? "" : String(v)));
+  }
   return keys.map((k, i) => {
     if (k === "_id") return hit.doc_id ?? "";
     if (k === "_score") return String(hit.score ?? 0);

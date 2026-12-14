@@ -15,9 +15,9 @@ use super::{
     handle_search_post, handle_search_post_with_ns, handle_segment_gc, handle_stats, handle_whoami,
     http, is_create_namespace_route, is_list_namespaces_route, json_ok, legacy_route,
     namespace_deletion, opensearch_routes, operator_admin, org_admin, parse_method_and_path,
-    path_decode, routes, service_authorized, shard_forward, tenant_key_admin, tenant_namespace,
-    unindexed, url_decode, usage, usage_reconcile, valid_name_component, with_header, ApiError,
-    AppState, ErrorCode,
+    path_decode, routes, service_authorized, shard_forward, synonyms, tenant_key_admin,
+    tenant_namespace, unindexed, url_decode, usage, usage_reconcile, valid_name_component,
+    with_header, ApiError, AppState, ErrorCode,
 };
 
 /// Authorize before dispatch, including compatibility and internal routes.
@@ -97,17 +97,10 @@ fn route_checked(
                 "this route is operator-only: it cannot be called with an 'x-kosha-actor' header",
             );
         }
-        // Client IP allowlists (#812), audited like every other admin change.
+        // Client IP allowlists (#812), audited transactionally by ip_allowlist.
         if crate::ip_allowlist::is_route(path) {
-            let run = || {
-                crate::ip_allowlist::route_admin(request_line, headers, body, state)
-                    .unwrap_or_else(|| api_error(ErrorCode::MethodNotAllowed, "use GET or POST"))
-            };
-            return if method == "GET" {
-                run()
-            } else {
-                admin_audit::audited(&state.orgs, &operator, method, path, run)
-            };
+            return crate::ip_allowlist::route_admin(request_line, headers, body, &operator, state)
+                .unwrap_or_else(|| api_error(ErrorCode::MethodNotAllowed, "use GET or POST"));
         }
         // Per-operator admin credentials (#346).
         if let Some(response) = operator_admin::handle(method, path, body, &operator) {
@@ -359,6 +352,10 @@ pub(super) fn route_inner(
         return handle_search_post_with_ns(&ns, tenant, body, state);
     }
 
+    if let Some(ns) = extract_namespace(request_line, "POST /v1/namespaces/", "/complete") {
+        return crate::handle_complete_with_ns(&ns, tenant, body, state);
+    }
+
     if let Some(ns) = extract_namespace(request_line, "POST /v1/namespaces/", "/_debug/recall") {
         return crate::handle_debug_recall(&ns, tenant, body, state);
     }
@@ -387,7 +384,9 @@ pub(super) fn route_inner(
         return handle_put_schema_with_ns(&ns, tenant, body, state);
     }
 
-    if let Some(ns) = extract_namespace(request_line, "POST /v1/namespaces/", "/metadata") {
+    if let Some(ns) = extract_namespace(request_line, "POST /v1/namespaces/", "/metadata")
+        .or_else(|| extract_namespace(request_line, "PATCH /v1/namespaces/", "/metadata"))
+    {
         return crate::handle_put_metadata_with_ns(&ns, tenant, body, state);
     }
     if let Some(ns) = extract_namespace(request_line, "GET /v1/namespaces/", "/metadata") {
@@ -500,6 +499,11 @@ pub(super) fn route_inner(
 
     // Namespace exports (#347); the download streams from `dispatch`.
     if let Some(response) = exports::route(request_line, body, tenant, state) {
+        return response;
+    }
+
+    // Tenant-scoped user-defined synonym sets (#947).
+    if let Some(response) = synonyms::route(request_line, body, tenant, state) {
         return response;
     }
 

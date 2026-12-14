@@ -330,11 +330,13 @@ fn nested_paths<'a>(clause: &'a FilterClause, out: &mut Vec<&'a str>) {
     }
 }
 
-/// Whether `clause` holds a `prefix` or `glob`, which `check_filter`
+/// Whether `clause` holds a `prefix`, `glob`, or `regex`, which `check_filter`
 /// refuses on a numeric field.
 pub fn has_pattern_clause(clause: &FilterClause) -> bool {
     match clause {
-        FilterClause::Prefix { .. } | FilterClause::Glob { .. } => true,
+        FilterClause::Prefix { .. } | FilterClause::Glob { .. } | FilterClause::Regex { .. } => {
+            true
+        }
         FilterClause::Bool { bool: b } => b
             .must
             .iter()
@@ -355,6 +357,8 @@ fn filter_paths<'a>(clause: &'a FilterClause, out: &mut Vec<&'a str>) {
         FilterClause::Range { range } => out.extend(range.keys().map(String::as_str)),
         FilterClause::Exists { exists } => out.push(&exists.field),
         FilterClause::GeoDistance { geo_distance } => out.push(&geo_distance.field),
+        FilterClause::GeoBoundingBox { geo_bounding_box } => out.push(&geo_bounding_box.field),
+        FilterClause::GeoPolygon { geo_polygon } => out.push(&geo_polygon.field),
         FilterClause::Prefix { prefix } => out.push(&prefix.field),
         FilterClause::Glob { glob }
         | FilterClause::Regex {
@@ -413,6 +417,9 @@ impl SearchQuery {
             filter_paths(filter, &mut out);
         }
         for spec in &self.sort {
+            if let Some(ref geo) = spec.geo_distance {
+                out.push(&geo.field);
+            }
             out.extend(spec.fields.keys().map(String::as_str));
         }
         let mut names: Vec<&String> = self.aggs.keys().collect();

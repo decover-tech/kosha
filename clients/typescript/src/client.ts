@@ -28,6 +28,18 @@ import type {
 } from "./types.js";
 
 const KOSHA_OPTIONS = new Set(["apiKey", "baseUrl", "retry", "timeoutMs", "fetch", "headers"]);
+const RETRY_OPTION_KEYS = new Set(["maxAttempts", "baseDelayMs", "maxDelayMs", "maxRetryAfterMs", "totalBudgetMs"]);
+
+function validatePositiveNumber(name: string, v: unknown, integer = false): void {
+  if (typeof v !== "number" || !Number.isFinite(v) || v <= 0 || (integer && !Number.isInteger(v))) {
+    throw new KoshaConfigError(`${name} must be a positive ${integer ? "integer" : "number"}, got ${JSON.stringify(v)}`);
+  }
+}
+
+function validateNamespaceName(name: unknown): string {
+  if (typeof name !== "string" || !name.trim()) throw new KoshaConfigError("namespace name is empty");
+  return name;
+}
 
 export interface KoshaOptions {
   /** Tenant API key; defaults to the KOSHA_API_KEY environment variable. */
@@ -71,6 +83,19 @@ export class Kosha {
     if (!apiKey) throw new KoshaConfigError("no API key: pass apiKey or set KOSHA_API_KEY");
     if (!baseUrl) throw new KoshaConfigError("no server URL: pass baseUrl or set KOSHA_HOST");
     if (!/^https?:\/\//.test(baseUrl)) throw new KoshaConfigError(`server URL must start with http:// or https://, got ${baseUrl}`);
+    if (opts.timeoutMs !== undefined) validatePositiveNumber("timeoutMs", opts.timeoutMs);
+    if (opts.retry !== undefined) {
+      if (typeof opts.retry !== "object" || opts.retry === null || Array.isArray(opts.retry)) {
+        throw new KoshaConfigError("retry must be an object");
+      }
+      const badRetry = Object.keys(opts.retry).filter((k) => !RETRY_OPTION_KEYS.has(k));
+      if (badRetry.length > 0) throw new KoshaConfigError(`retry: unknown option(s) ${badRetry.join(", ")}`);
+      if (opts.retry.maxAttempts !== undefined) validatePositiveNumber("retry.maxAttempts", opts.retry.maxAttempts, true);
+      if (opts.retry.baseDelayMs !== undefined) validatePositiveNumber("retry.baseDelayMs", opts.retry.baseDelayMs);
+      if (opts.retry.maxDelayMs !== undefined) validatePositiveNumber("retry.maxDelayMs", opts.retry.maxDelayMs);
+      if (opts.retry.maxRetryAfterMs !== undefined) validatePositiveNumber("retry.maxRetryAfterMs", opts.retry.maxRetryAfterMs);
+      if (opts.retry.totalBudgetMs !== undefined) validatePositiveNumber("retry.totalBudgetMs", opts.retry.totalBudgetMs);
+    }
     this.transport = new Transport({
       baseUrl,
       apiKey,
@@ -83,7 +108,7 @@ export class Kosha {
 
   /** An immutable handle on one namespace that reads and writes ordinary documents. Sends nothing. */
   namespace<T extends Record<string, unknown> = Record<string, unknown>>(name: string, opts?: NamespaceOptions): Namespace<T> {
-    if (!name) throw new KoshaConfigError("namespace name is empty");
+    validateNamespaceName(name);
     return new Namespace<T>(this.transport, new NativeNamespace(this.transport, name), opts);
   }
 
@@ -93,6 +118,7 @@ export class Kosha {
   }
 
   createNamespace(name: string, schema?: NamespaceSchema, opts?: CallOptions): Promise<CreateNamespaceResponse> {
+    validateNamespaceName(name);
     const body: Record<string, unknown> = { namespace: name };
     if (schema !== undefined) body.schema = schema;
     return this.transport.request("POST", "/v1/namespaces", body, opts);
@@ -100,7 +126,7 @@ export class Kosha {
 
   /** Configures the shard count (1..=256) on an empty namespace before its first write. */
   setShards(name: string, shards: number, opts?: CallOptions): Promise<PutShardsResponse> {
-    if (!name) throw new KoshaConfigError("namespace name is empty");
+    validateNamespaceName(name);
     return new NativeNamespace(this.transport, name).setShards(shards, opts);
   }
 
@@ -119,6 +145,7 @@ export class Kosha {
   }
 
   deleteNamespace(name: string, opts?: CallOptions): Promise<DeleteNamespaceResponse> {
+    validateNamespaceName(name);
     return this.transport.request("DELETE", `/v1/namespaces/${encodeURIComponent(name)}`, undefined, opts);
   }
 

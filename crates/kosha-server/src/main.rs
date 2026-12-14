@@ -12,9 +12,7 @@
 
 use std::collections::HashMap;
 use std::net::TcpListener;
-#[cfg(feature = "s3")]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -54,18 +52,25 @@ mod boot_restore_tests;
 mod branching;
 mod cache_reads;
 mod compaction_sched;
+mod local_crypto;
 mod opensearch_byquery;
 mod opensearch_docs;
 mod opensearch_indices;
 mod opensearch_multi;
 mod opensearch_routes;
 mod opensearch_scroll;
+#[cfg(test)]
+mod phase_y_tests;
+mod pinning;
 mod placement;
+mod proxy_protocol;
 mod shard_forward;
 mod shard_split;
+mod synonyms;
 // Self-service console (#345): sign-up, sessions, OAuth/SSO, `/console`.
 #[cfg(all(test, feature = "s3"))]
 mod cache_startup_tests;
+mod cold_read_plan;
 mod console;
 mod console_crypto;
 mod console_dns;
@@ -75,6 +80,7 @@ mod console_saml;
 mod dashboard;
 mod delete_gate;
 mod deletion_purge;
+#[cfg(feature = "s3")]
 mod dict_spans;
 mod doc_read;
 mod doc_spans;
@@ -85,6 +91,7 @@ mod embedding;
 mod embedding_server_tests;
 mod exports;
 mod fair_admission;
+mod fd_limit;
 mod http;
 mod http_routes;
 #[cfg(feature = "s3")]
@@ -94,6 +101,7 @@ mod id_index_fetch_tests;
 mod ingest_stats;
 mod internal_tls;
 mod ip_allowlist;
+mod jwt_auth;
 #[cfg(all(test, feature = "s3"))]
 mod lazy_deletes_tests;
 mod mailer;
@@ -105,6 +113,8 @@ mod migrate;
 mod namespace_deletion;
 #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
 mod namespace_migrate;
+#[cfg(feature = "s3")]
+mod object_store;
 mod operator_admin;
 mod org_admin;
 #[cfg(all(test, feature = "s3"))]
@@ -161,6 +171,8 @@ mod shutdown;
 mod span_writes;
 mod tenant_key_admin;
 mod tenant_limits;
+#[cfg(test)]
+mod type_ahead_tests;
 mod unindexed;
 #[cfg(feature = "s3")]
 mod upload_gate;
@@ -170,6 +182,8 @@ mod usage_reconcile;
 mod usage_reconcile_tests;
 #[cfg(test)]
 mod usage_tests;
+#[cfg(test)]
+mod versioned_delete_tests;
 mod wal_indexer;
 mod warm;
 mod warm_run;
@@ -185,9 +199,11 @@ use http_routes::{
 #[cfg(feature = "s3")]
 use hydration_budget::{HydrationBudget, RequestHydration};
 use kosha_cache::Cache;
+#[cfg(test)]
+use kosha_core::IndexRequest;
 #[cfg(feature = "s3")]
 use kosha_core::{segment_may_contain_terms, TermBloomMode};
-use kosha_core::{ControlStore, IndexRequest, IndexResponse, KoshaError, NamespaceId, SearchQuery};
+use kosha_core::{ControlStore, IndexResponse, KoshaError, NamespaceId, SearchQuery};
 use kosha_core::{LocalStorage, StorageBackend};
 use kosha_query::DocStoreHydrator;
 #[cfg(feature = "s3")]
@@ -471,7 +487,7 @@ struct AppState {
     consistency_fallbacks: publish_lag::ThrottledWarn,
     publication_refusals: publish_lag::ThrottledWarn,
     /// Ceiling on concurrent `/search` executions
-    /// (`KOSHA_MAX_CONCURRENT_SEARCHES`, default 8). Complements the
+    /// (`KOSHA_MAX_CONCURRENT_SEARCHES`, default 32). Complements the
     /// searcher's own live-bytes admission gate (`kosha_query::MemoryLedger`):
     /// the ledger bounds pinned *segment* memory, while this bounds the
     /// per-request working memory the ledger can't see (candidate vectors,
@@ -592,6 +608,9 @@ struct AppState {
     knn_self_heals: Mutex<HashMap<(String, String), Instant>>,
     /// Whole-response cache for POST /search — see [`ResultCache`].
     result_cache: Mutex<ResultCache>,
+    /// Lazy bounded cache of tenant synonym sets referenced by active schemas
+    /// (#947) — see [`synonyms::SynonymCache`].
+    synonym_cache: synonyms::SynonymCache,
     /// Rerank providers (`SearchQuery.rerank`) and their metrics; see
     /// [`rerank`].
     rerankers: rerank::RerankRegistry,
@@ -721,6 +740,9 @@ struct AppState {
     /// `KOSHA_QUERY_POOL=pinned`: this pod is in the pinned pool; it keeps
     /// every pinned namespace warm and never forwards.
     pinned_pool: bool,
+    /// Pinned-pool runtime state (#808): membership config, cache-pin tracking,
+    /// per-namespace ready versions, QPS utilization, and routing cache.
+    pinning: pinning::PinningRuntime,
     /// Built once, lazily, only when `ingest_host` is set — no cost on the
     /// ingest pod. Bounded timeout, no built-in retry: a failed forward
     /// (e.g. the ingest pod mid-`Recreate` restart) fails fast and relies on
@@ -929,6 +951,11 @@ struct HydrationOutcome {
     bloom_pruned: bool,
     /// Coarse kNN pruning decided from the same footers as hydration.
     knn_pruned: Option<kosha_query::KnnPrunedSegments>,
+    /// Segments proven strictly worse than the global top-`k` on the primary
+    /// columnar sort key during filter-first hydration (#701), so their
+    /// `doc_store.offsets` were intentionally skipped and scoring runs them
+    /// count-only.
+    count_only_segments: std::collections::HashSet<kosha_core::SegmentId>,
     /// `true` when this request hit its hydration byte ceiling
     /// (`KOSHA_HYDRATE_REQUEST_MAX_BYTES`) or waited out the process-wide
     /// in-flight byte budget, and stopped fetching on purpose.
@@ -1084,8 +1111,38 @@ fn search_fully_cached(
 /// Vectors are verified per `knn.field` (#204): a kNN hydrates only the
 /// files of the vector column it searches, so a pass for one column says
 /// nothing about another's.
+/// Which per-segment scoring files a query actually reads (#701).
+/// Filter- and aggregation-only queries skip `inverted.idx` and (for
+/// zero-hit or count-only sorted segments) `doc_store.offsets` / `doc_store.bin`.
+#[cfg_attr(not(feature = "s3"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ScoringNeeds {
+    inverted: bool,
+    doc_access: bool,
+}
+
+impl ScoringNeeds {
+    #[cfg_attr(not(feature = "s3"), allow(dead_code))]
+    const ALL: Self = Self {
+        inverted: true,
+        doc_access: true,
+    };
+
+    #[cfg_attr(not(feature = "s3"), allow(dead_code))]
+    fn for_query(query: &SearchQuery) -> Self {
+        Self {
+            inverted: kosha_query::query_reads_inverted(query),
+            doc_access: kosha_query::query_reads_doc_offsets(query),
+        }
+    }
+}
+
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 struct HydrationVerdict {
+    /// A pass verified every segment's `inverted.idx` (or `inverted.prefix`).
+    inverted_verified: bool,
+    /// A pass verified every segment's `doc_store.offsets` (or `doc_store.bin`).
+    doc_access_verified: bool,
     /// A filter-needing pass verified every segment's `filters.bin` or
     /// `filters.toc`.
     filters_verified: bool,
@@ -1101,18 +1158,43 @@ impl HydrationVerdict {
     /// `needs_filters` is the query's filter column names, `None` when it
     /// needs no filter files at all. `knn_field` is the query's
     /// `knn.field`, `None` for a non-kNN query.
-    #[cfg_attr(not(feature = "s3"), allow(dead_code))]
+    #[cfg(test)]
     fn covers(&self, needs_filters: Option<&FilterFields>, knn_field: Option<&str>) -> bool {
+        self.covers_with_needs(needs_filters, knn_field, ScoringNeeds::ALL)
+    }
+
+    #[cfg_attr(not(feature = "s3"), allow(dead_code))]
+    fn covers_with_needs(
+        &self,
+        needs_filters: Option<&FilterFields>,
+        knn_field: Option<&str>,
+        needs: ScoringNeeds,
+    ) -> bool {
+        let scoring_ok = (!needs.inverted || self.inverted_verified)
+            && (!needs.doc_access || self.doc_access_verified);
         let filters_ok = needs_filters.is_none_or(|fields| {
             self.filters_verified && fields.is_subset(&self.filter_fields_verified)
         });
-        filters_ok && knn_field.is_none_or(|field| self.vector_fields_verified.contains(field))
+        scoring_ok
+            && filters_ok
+            && knn_field.is_none_or(|field| self.vector_fields_verified.contains(field))
     }
 
     /// Record what a successful, non-bloom-pruned pass for a query with
     /// these needs actually verified, merging with (not replacing) whatever
     /// was already known for this manifest version.
     fn merge(&mut self, needs_filters: Option<&FilterFields>, knn_field: Option<&str>) {
+        self.merge_with_needs(needs_filters, knn_field, ScoringNeeds::ALL);
+    }
+
+    fn merge_with_needs(
+        &mut self,
+        needs_filters: Option<&FilterFields>,
+        knn_field: Option<&str>,
+        needs: ScoringNeeds,
+    ) {
+        self.inverted_verified |= needs.inverted;
+        self.doc_access_verified |= needs.doc_access;
         if let Some(fields) = needs_filters {
             self.filters_verified = true;
             self.filter_fields_verified.extend(fields.iter().cloned());
@@ -1872,6 +1954,40 @@ fn write_publication_failure(context: &str, error: &KoshaError) -> WriteFailure 
     }
 }
 
+/// `response`, from the pod a shard write or delete was forwarded to, when
+/// that pod refused it because a delete of the namespace runs there
+/// (`namespace_deleting`). The delete gate covers one pod (`delete_gate`),
+/// so other shards of the same request may have been applied here: the
+/// answer must not say none was. It keeps the reason, says
+/// `details.outcome: "unknown"` (a write that may have taken effect), and
+/// is retryable only when replaying the request is harmless (`replay_safe`,
+/// [`WriteMode::replay_safe`]). Any other response is returned unchanged.
+fn forwarded_refusal(root: &NamespaceId, response: String, replay_safe: bool) -> String {
+    let deleting = response
+        .split_once("\r\n\r\n")
+        .and_then(|(_, body)| serde_json::from_str::<serde_json::Value>(body).ok())
+        .is_some_and(|body| body["details"]["reason"] == "namespace_deleting");
+    if !deleting {
+        return response;
+    }
+    let error = ApiError::new(
+        ErrorCode::Unavailable,
+        format!(
+            "write refused by the pod that owns a shard of namespace '{}': a delete of the \
+             namespace runs there. Other shards of this write may have been applied (outcome \
+             unknown)",
+            namespace_deletion::short_name(root)
+        ),
+    )
+    .detail("reason", "namespace_deleting")
+    .detail("outcome", "unknown");
+    if replay_safe {
+        error.retry_after(Duration::from_secs(1)).into_raw()
+    } else {
+        error.not_retryable().into_raw()
+    }
+}
+
 /// One answer for a write fanned out over shards. A failure on one shard
 /// while another shard applied its part (or may have) leaves the write as
 /// a whole possibly applied, whatever the failing shard's own answer was
@@ -2101,6 +2217,14 @@ pub(crate) fn server_error(context: &str, error: &KoshaError) -> String {
     match error {
         KoshaError::StorageUnavailable { .. } => storage_unavailable(context, error),
         KoshaError::ControlPlane(_) => control_store_unavailable(&format!("{context}: {error}")),
+        KoshaError::Io(io) if fd_limit::is_fd_exhausted(io) => {
+            ApiError::new(ErrorCode::Unavailable, format!("{context}: {error}"))
+                .redact(format!(
+                    "{context}: server file descriptor limit reached; retry"
+                ))
+                .detail("reason", "fd_exhausted")
+                .into_raw()
+        }
         _ => api_error(ErrorCode::Internal, &format!("{context}: {error}")),
     }
 }
@@ -2226,6 +2350,10 @@ struct StateOptions {
     /// Boot durability check instead of `KOSHA_BOOT_DURABILITY_SWEEP`.
     #[cfg(feature = "s3")]
     durability_sweep: Option<upload_journal::SweepMode>,
+    /// Versioned tombstone retention grace instead of
+    /// `KOSHA_VERSIONED_TOMBSTONE_GRACE` (tests, #948).
+    #[cfg(test)]
+    versioned_tombstone_grace: Option<Duration>,
 }
 
 fn fatal(message: &str) -> ! {
@@ -2233,11 +2361,8 @@ fn fatal(message: &str) -> ! {
     std::process::exit(1)
 }
 
-/// `KOSHA_WAL_MODE` (#236): `local` (default) keeps the WAL in
-/// `data_dir/_wal`; `s3` puts every group commit in the segment bucket
-/// before acknowledging it, under `_wal/{KOSHA_WAL_WRITER_ID}/`, so an
-/// acknowledged write survives losing the node. Only a node that accepts
-#[cfg(feature = "s3")]
+/// `KOSHA_WAL_STRIPES`: number of independent WAL stripes (`1..=64`, default 1).
+/// Works in both `KOSHA_WAL_MODE=local` and `KOSHA_WAL_MODE=s3`.
 fn wal_stripes_from_env() -> usize {
     std::env::var("KOSHA_WAL_STRIPES")
         .ok()
@@ -2257,9 +2382,10 @@ fn wal_stripe_writer_id(base: &str, stripe: usize, total: usize) -> String {
 }
 
 /// Build the durable WAL store(s) from `KOSHA_WAL_MODE` and `KOSHA_WAL_STRIPES`
-/// (Phase V.2). `None` means the default local directory WAL. Only a node that
-/// accepts writes uses it: a query pod forwards writes to ingest.
+/// (Phase V.2). Only a node that accepts writes uses it: a query pod forwards
+/// writes to ingest.
 fn wal_stores_from_env(
+    data_dir: &Path,
     role: role::Role,
     #[cfg(feature = "s3")] s3: Option<&s3_storage::S3Storage>,
 ) -> Option<Vec<Arc<dyn kosha_write::wal::WalStore>>> {
@@ -2269,10 +2395,36 @@ fn wal_stores_from_env(
         .to_ascii_lowercase();
     match mode.as_str() {
         "" | "local" => {
-            println!(
-                "WAL: local (KOSHA_WAL_MODE=local); acked writes are not S3-durable until flushed"
-            );
-            None
+            let stripes = wal_stripes_from_env();
+            let roll_bytes = kosha_write::wal::local_wal_roll_bytes_from_env();
+            let local_key = local_crypto::LocalEncryptionKey::from_env()
+                .unwrap_or_else(|e| fatal(&format!("local WAL encryption: {e}")));
+            if local_key.is_some() {
+                println!(
+                    "WAL: local encrypted (AES-256-GCM, KOSHA_LOCAL_ENCRYPTION_KEY configured, stripes={stripes}, roll_bytes={roll_bytes}); acked writes are not S3-durable until flushed"
+                );
+            } else {
+                println!(
+                    "WAL: local (KOSHA_WAL_MODE=local, stripes={stripes}, roll_bytes={roll_bytes}); acked writes are not S3-durable until flushed"
+                );
+            }
+            let mut stores: Vec<Arc<dyn kosha_write::wal::WalStore>> = Vec::with_capacity(stripes);
+            for stripe in 0..stripes {
+                let dir = if stripe == 0 {
+                    data_dir.join("_wal")
+                } else {
+                    data_dir.join("_wal").join(format!("s{stripe}"))
+                };
+                let local: Arc<dyn kosha_write::wal::WalStore> = Arc::new(
+                    kosha_write::wal::LocalWalStore::append_only(dir, roll_bytes),
+                );
+                let store: Arc<dyn kosha_write::wal::WalStore> = match &local_key {
+                    Some(key) => Arc::new(local_crypto::EncryptedWalStore::new(local, key.clone())),
+                    None => local,
+                };
+                stores.push(store);
+            }
+            Some(stores)
         }
         "s3" => {
             if role == role::Role::Query {
@@ -2289,7 +2441,7 @@ fn wal_stores_from_env(
             #[cfg(feature = "s3")]
             {
                 let Some(s3) = s3 else {
-                    fatal("KOSHA_WAL_MODE=s3 needs S3 storage (set KOSHA_S3_BUCKET)");
+                    fatal("KOSHA_WAL_MODE=s3 needs object storage (set KOSHA_S3_BUCKET or KOSHA_GCS_BUCKET)");
                 };
                 let writer = std::env::var("KOSHA_WAL_WRITER_ID")
                     .ok()
@@ -2312,15 +2464,16 @@ fn wal_stores_from_env(
                     if stripe == 0 {
                         if let Err(e) = store.verify_conditional_put() {
                             fatal(&format!(
-                                "KOSHA_WAL_MODE=s3: the object store must honor If-None-Match: * on \
-                                 PutObject so one writer owns each WAL key ({e})"
+                                "KOSHA_WAL_MODE=s3: the object store must honor conditional create-if-absent \
+                                 (If-None-Match: * on S3 / ifGenerationMatch=0 on GCS) so one writer owns each WAL key ({e})"
                             ));
                         }
                     }
                     stores.push(Arc::new(store));
                 }
+                let backend_label = if s3.is_gcs() { "gcs" } else { "s3" };
                 println!(
-                    "WAL: s3 (bucket={} prefix={} writer={writer} stripes={stripes}, timeout {timeout:?}); writes are acked after the S3 PUT",
+                    "WAL: {backend_label} (bucket={} prefix={} writer={writer} stripes={stripes}, timeout {timeout:?}); writes are acked after the object-store PUT",
                     s3.bucket(),
                     s3.prefix(),
                 );
@@ -2581,6 +2734,7 @@ impl AppState {
 
         let wal_stores = options.wal_store.map(|store| vec![store]).or_else(|| {
             wal_stores_from_env(
+                &data_dir,
                 role,
                 #[cfg(feature = "s3")]
                 s3_storage.as_ref(),
@@ -2606,7 +2760,15 @@ impl AppState {
             .with_max_concurrent_flush_writers(max_concurrent_flush_writers)
             .with_min_docs_per_flush_writer(min_docs_per_flush_writer)
             .with_buffered_upserts(buffered_upserts)
-            .with_compaction_policy(kosha_write::CompactionPolicy::from_env());
+            .with_compaction_policy(kosha_write::CompactionPolicy::from_env())
+            .with_segment_format_defaults(
+                kosha_write::SegmentFormatDefaults::server_defaults_from_env(),
+            );
+        #[cfg(test)]
+        let indexer = match options.versioned_tombstone_grace {
+            Some(grace) => indexer.with_versioned_tombstone_grace(grace),
+            None => indexer,
+        };
         let indexer = if role == role::Role::Indexer {
             indexer.with_max_concurrent_segment_builds(cores)
         } else {
@@ -2681,10 +2843,9 @@ impl AppState {
             searcher
         };
 
-        // ── Control plane: in-memory or Postgres ─────────────────────────
-        #[cfg_attr(not(feature = "postgres"), allow(unused_mut))]
+        // ── Control plane: local file or Postgres ────────────────────────
         let mut control_plane_kind: &'static str = "in-memory";
-        let control_store: Box<dyn ControlStore> = if let Some(store) = options.control_store {
+        let mut control_store: Box<dyn ControlStore> = if let Some(store) = options.control_store {
             store
         } else if let Ok(db_url) = std::env::var("DATABASE_URL") {
             #[cfg(feature = "postgres")]
@@ -2749,9 +2910,28 @@ impl AppState {
                 Box::new(kosha_control::Controller::new())
             }
         } else {
-            println!("control plane: in-memory (no DATABASE_URL)");
-            Box::new(kosha_control::Controller::new())
+            let state_path = data_dir.join("_control").join("state.json");
+            match kosha_control::FileControlStore::open(&state_path) {
+                Ok(store) => {
+                    control_plane_kind = "local";
+                    println!(
+                        "control plane: local ({}; no DATABASE_URL)",
+                        state_path.display()
+                    );
+                    Box::new(store)
+                }
+                Err(e) => {
+                    eprintln!(
+                        "FATAL: failed to open local control store at {}: {e}",
+                        state_path.display()
+                    );
+                    std::process::exit(1);
+                }
+            }
         };
+        if control_plane_kind != "postgres" {
+            synonyms::restore_local_synonyms(&data_dir, control_store.as_mut());
+        }
 
         // ── Restore manifests from the control store ───────────────────────
         // The Indexer starts empty on every boot; without this, previously
@@ -2921,6 +3101,10 @@ impl AppState {
             .ok()
             .filter(|u| !u.trim().is_empty() && query_role && !pinned_pool)
             .map(|u| pinned_pool_url_with_scheme(u.trim(), internal_tls::global().peer_scheme()));
+        let pinning = pinning::PinningRuntime::new(pinning::PinnedPoolConfig::from_env(
+            pinned_pool,
+            internal_tls::global().peer_scheme(),
+        ));
 
         // ── Writer lease (#254) ───────────────────────────────────────────
         let lease_ttl = options.writer_lease_ttl.unwrap_or_else(|| {
@@ -3206,7 +3390,7 @@ impl AppState {
             wal_round_bytes,
             #[cfg(test)]
             wal_round_hook: Mutex::new(None),
-            namespace_centroids_enabled: kosha_segment::namespace_centroids::enabled(),
+            namespace_centroids_enabled: kosha_segment::namespace_centroids::maintenance_enabled(),
             // `None` when `KOSHA_ADMIN_BOOTSTRAP_KEY` switches it off (#346).
             admin_auth_key: auth::bootstrap_admin_key(),
             orgs: org_admin::OrgBackend::from_env(),
@@ -3328,7 +3512,14 @@ impl AppState {
                 let permits = std::env::var("KOSHA_MAX_CONCURRENT_SEARCHES")
                     .ok()
                     .and_then(|v| v.parse().ok())
-                    .unwrap_or(8);
+                    .unwrap_or_else(|| {
+                        // Avoid keeping more CPU-bound searches runnable than
+                        // the host can execute. I/O-heavy deployments can raise
+                        // the existing override independently of lane width.
+                        std::thread::available_parallelism()
+                            .map_or(1, usize::from)
+                            .min(32)
+                    });
                 // Queue bound + wait cap: overload must shed, not pile up.
                 // Default queue depth is 4x the permits — enough to ride out
                 // a burst, far short of the two-minute queues that formed on
@@ -3383,6 +3574,9 @@ impl AppState {
             #[cfg(feature = "s3")]
             knn_self_heals: Mutex::new(HashMap::new()),
             result_cache: Mutex::new(result_cache),
+            synonym_cache: synonyms::SynonymCache::new(
+                manifest_follow::refresh_interval_from_env().unwrap_or(Duration::from_secs(5)),
+            ),
             rerankers: rerank::RerankRegistry::from_env(),
             embedders: embedding::EmbedderRegistry::from_env(),
             posting_blob_presence: Mutex::new(HashMap::new()),
@@ -3398,6 +3592,7 @@ impl AppState {
             ingest_host,
             pinned_pool_url,
             pinned_pool,
+            pinning,
             write_http_client,
             manifest_follow: manifest_follow::ManifestFollow::new(
                 manifest_follow::refresh_interval_from_env(),
@@ -3685,6 +3880,11 @@ impl AppState {
         // A namespace another thread is publishing is retried after one
         // idle-flush check interval (at least 50 ms), not spun on.
         let retry = idle_flush_tick(flush_max_age_from_env().unwrap_or_default());
+        // A namespace whose writer lease is held by another pod (e.g. during
+        // a rollout handoff) is retried on a bounded backoff instead of every
+        // idle-flush tick, so takeover stays prompt without hammering Postgres.
+        let fenced_retry = (self.writer_leases.renew_interval() / 5)
+            .clamp(Duration::from_millis(200), Duration::from_secs(2));
         for worker in 0..workers {
             let state = Arc::clone(self);
             state.flush_queue.note_worker_started();
@@ -3693,40 +3893,80 @@ impl AppState {
                 .spawn(move || loop {
                     let (ns, pass) = state.flush_queue.pop();
                     match pass {
-                        bg_flush::Pass::Flush => match flush_local_only(&state, &ns) {
-                            Ok(()) => {
-                                // Release the flush slot immediately and hand off S3
-                                // publication as an independent Pass::Publish so segment
-                                // N+1 can build on CPU while segment N uploads to S3.
-                                let needs_publish = state.publication_behind(&ns);
-                                state.flush_queue.finish_flush(&ns, needs_publish);
-                            }
-                            Err(error) => {
-                                eprintln!("background Flush of namespace {} failed: {error}", ns.0);
-                                state.flush_queue.finish_flush(&ns, false);
-                            }
-                        },
-                        bg_flush::Pass::Publish => {
-                            let outcome = state
-                                .try_publish_namespace(&ns)
-                                .map_err(|e| publication_error("publication failed", &e));
+                        bg_flush::Pass::Flush => {
+                            // A panic in one namespace must not kill the
+                            // worker or leave `ns` stuck in `flushing` forever.
+                            let outcome =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    flush_local_only(&state, &ns)
+                                }));
                             match outcome {
-                                Ok(true) => {}
+                                Ok(Ok(())) => {
+                                    // Release the flush slot immediately and hand off S3
+                                    // publication as an independent Pass::Publish so segment
+                                    // N+1 can build on CPU while segment N uploads to S3.
+                                    let needs_publish = state.publication_behind(&ns);
+                                    state.flush_queue.finish_flush(&ns, needs_publish);
+                                }
+                                Ok(Err(error)) => {
+                                    eprintln!(
+                                        "background Flush of namespace {} failed: {error}",
+                                        ns.0
+                                    );
+                                    state.flush_queue.finish_flush(&ns, false);
+                                }
+                                Err(payload) => {
+                                    eprintln!(
+                                        "ERROR: background Flush of namespace {} panicked: {}",
+                                        ns.0,
+                                        panic_payload_message(payload.as_ref())
+                                    );
+                                    state.flush_queue.finish_flush(&ns, false);
+                                }
+                            }
+                        }
+                        bg_flush::Pass::Publish => {
+                            let outcome =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    state.try_publish_namespace(&ns)
+                                }));
+                            match outcome {
+                                Ok(Ok(true)) => {}
                                 // Another thread (a write, `/flush`, a compaction)
                                 // is publishing `ns`, maybe from a snapshot older
                                 // than this pass's segment: publish again after it,
                                 // without holding this worker (shared by every
                                 // namespace) meanwhile.
-                                Ok(false) => state.flush_queue.defer(
+                                Ok(Ok(false)) => state.flush_queue.defer(
                                     &ns,
                                     bg_flush::Pass::Publish,
                                     Instant::now() + retry,
                                 ),
-                                Err(error) => {
+                                Ok(Err(error @ KoshaError::Fenced { .. })) => {
+                                    eprintln!(
+                                        "WARN: background Publish of namespace {} deferred \
+                                         ({error}); retrying in {} ms",
+                                        ns.0,
+                                        fenced_retry.as_millis()
+                                    );
+                                    state.flush_queue.defer(
+                                        &ns,
+                                        bg_flush::Pass::Publish,
+                                        Instant::now() + fenced_retry,
+                                    );
+                                }
+                                Ok(Err(error)) => {
                                     eprintln!(
                                         "background Publish of namespace {} failed: {error}",
                                         ns.0
                                     )
+                                }
+                                Err(payload) => {
+                                    eprintln!(
+                                        "ERROR: background Publish of namespace {} panicked: {}",
+                                        ns.0,
+                                        panic_payload_message(payload.as_ref())
+                                    );
                                 }
                             }
                             state.flush_queue.done_pass(&ns, bg_flush::Pass::Publish);
@@ -3806,6 +4046,26 @@ impl AppState {
                 }
             })
             .expect("failed to spawn ingest placement thread");
+    }
+
+    /// Background heartbeat and namespace reconciliation loop for pinned-pool
+    /// query pods (`KOSHA_QUERY_POOL=pinned`, #808).
+    fn spawn_pinned_pool_loop(self: &Arc<Self>) {
+        if !self.pinned_pool {
+            return;
+        }
+        let every = self.pinning.config.heartbeat;
+        let weak = Arc::downgrade(self);
+        std::thread::Builder::new()
+            .name("kosha-pinned-pool".into())
+            .spawn(move || {
+                while let Some(state) = weak.upgrade() {
+                    pinning::reconcile_pinned_pod(&state);
+                    drop(state);
+                    std::thread::sleep(every);
+                }
+            })
+            .expect("failed to spawn pinned pool thread");
     }
 
     /// Renew this writer's leases every TTL/3 (#254). A lease another
@@ -4621,8 +4881,28 @@ impl AppState {
                     self.metrics.record_namespace_load();
                 }
             }
+            let is_pinned_assigned = self.pinned_pool
+                && manifest
+                    .schema
+                    .as_ref()
+                    .and_then(|s| s.pinning)
+                    .is_some_and(|p| {
+                        let live = self
+                            .controller
+                            .lock()
+                            .unwrap()
+                            .list_live_pinned_members()
+                            .unwrap_or_default();
+                        pinning::is_assigned_to(
+                            &ns.0,
+                            p.replicas,
+                            &self.pinning.config.member_id,
+                            &live,
+                        )
+                    });
+            let mut pinned_prewarmed = false;
             if warm {
-                self.prewarm_followed_manifest(ns, &manifest);
+                pinned_prewarmed = self.prewarm_followed_manifest(ns, &manifest);
             }
             println!(
                 "manifest refreshed: ns={} version={} segments={}",
@@ -4634,6 +4914,20 @@ impl AppState {
                 self.indexer.restore_manifest_unloaded(ns.clone(), manifest);
             } else {
                 self.indexer.restore_manifest(ns.clone(), manifest);
+            }
+            if is_pinned_assigned && pinned_prewarmed {
+                pinning::hold_cache_pins(self, ns);
+                self.pinning.mark_local_ready(&ns.0, version);
+                let _ = self.controller.lock().unwrap().upsert_pinned_replica_state(
+                    &kosha_core::PinnedReplicaState {
+                        namespace: ns.0.clone(),
+                        member_id: self.pinning.config.member_id.clone(),
+                        ready: true,
+                        manifest_version: version,
+                        qps: self.pinning.qps.qps(&ns.0),
+                        updated_at_ms: pinning::unix_now_ms(),
+                    },
+                );
             }
         }
         self.manifest_follow.confirm(ns, version, observed_at);
@@ -4731,21 +5025,72 @@ impl AppState {
         Ok(())
     }
 
-    /// Fetch the scoring set of a manifest about to be installed, for
-    /// namespaces listed in `KOSHA_WARMUP_NAMESPACES` (same probe as boot
-    /// warmup's first phase). Fail-open: a miss only costs the first search
-    /// on the new version some latency.
-    fn prewarm_followed_manifest(&self, ns: &NamespaceId, manifest: &kosha_core::Manifest) {
+    /// Fetch segments of a manifest about to be installed, BEFORE the manifest
+    /// switch:
+    /// - For `KOSHA_WARMUP_NAMESPACES`, warms the scoring set (same probe as
+    ///   boot warmup's first phase).
+    /// - For pinned namespaces on a `pinned_pool` pod (#808), warms EVERY file
+    ///   of every segment (scoring, postings, doc_store, vectors, filters) so
+    ///   flush/compaction publishes incur zero cold window.
+    ///
+    /// Returns `true` when pinned pre-warming completed with zero missing files.
+    fn prewarm_followed_manifest(&self, ns: &NamespaceId, manifest: &kosha_core::Manifest) -> bool {
         #[cfg(feature = "s3")]
         {
+            if self.s3_storage.is_none() {
+                return false;
+            }
+            // Pinned-pool pre-warming before manifest swap (#808): warm all
+            // files of new segments before the active manifest advances.
+            if self.pinned_pool {
+                let root_ns = if kosha_core::sharding::shard_index_of(ns).is_some() {
+                    ns.0.rsplit_once('/')
+                        .map(|(r, _)| NamespaceId(r.to_string()))
+                        .unwrap_or_else(|| ns.clone())
+                } else {
+                    ns.clone()
+                };
+                let root_pinning = if root_ns == *ns {
+                    manifest.schema.as_ref().and_then(|s| s.pinning)
+                } else {
+                    self.controller
+                        .lock()
+                        .unwrap()
+                        .try_manifest_cloned(&root_ns)
+                        .ok()
+                        .flatten()
+                        .and_then(|m| m.schema.and_then(|s| s.pinning))
+                };
+                if let Some(p) = root_pinning {
+                    let live = self
+                        .controller
+                        .lock()
+                        .unwrap()
+                        .list_live_pinned_members()
+                        .unwrap_or_default();
+                    if pinning::is_assigned_to(
+                        &root_ns.0,
+                        p.replicas,
+                        &self.pinning.config.member_id,
+                        &live,
+                    ) {
+                        let mut m_clone = manifest.clone();
+                        let ok = self.warm_pinned_manifest_segments(self, ns, &mut m_clone);
+                        if ok {
+                            self.record_pinned_hydration_verdict(ns, &m_clone);
+                        }
+                        return ok;
+                    }
+                }
+            }
             // A shard (#207) is warmed when its sharded root is listed.
             let listed = self.warmup_namespaces.contains(&ns.0)
                 || kosha_core::sharding::shard_index_of(ns).is_some_and(|_| {
                     ns.0.rsplit_once('/')
                         .is_some_and(|(root, _)| self.warmup_namespaces.iter().any(|w| w == root))
                 });
-            if self.s3_storage.is_none() || !listed {
-                return;
+            if !listed {
+                return false;
             }
             let query = warmup_probe_query();
             let outcome = self.hydrate_segments_for_search(
@@ -4773,9 +5118,13 @@ impl AppState {
                     outcome.missing.len()
                 );
             }
+            false
         }
         #[cfg(not(feature = "s3"))]
-        let _ = (ns, manifest);
+        {
+            let _ = (ns, manifest);
+            false
+        }
     }
 
     /// Start the query-role manifest refresher (#232). Every
@@ -5563,7 +5912,7 @@ impl AppState {
         let ahead = uploading_ahead.elapsed();
         let lock = self.publication_lock(ns);
         let _guard = if wait {
-            lock.lock().unwrap()
+            lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
         } else {
             match lock.try_lock() {
                 Ok(guard) => guard,
@@ -5685,6 +6034,16 @@ impl AppState {
                 .iter()
                 .map(|shard| self.indexer.manifest_shared(shard))
                 .collect();
+        self.sharded_view_from(ns, root, shards)
+    }
+
+    /// Cache a merge of the exact shard manifests pinned by the caller.
+    fn sharded_view_from(
+        &self,
+        ns: &NamespaceId,
+        root: Arc<kosha_core::Manifest>,
+        shards: Vec<Option<Arc<kosha_core::Manifest>>>,
+    ) -> Arc<kosha_core::Manifest> {
         let mut views = self.shard_views.lock().unwrap();
         if let Some(view) = views.get(ns).filter(|v| v.is_current(&root, &shards)) {
             return Arc::clone(&view.merged);
@@ -7091,6 +7450,8 @@ impl AppState {
         concurrency: usize,
         request: &Arc<RequestHydration>,
     ) {
+        let plan = cold_read_plan::WholeFileReadPlan::new(files);
+        let files = plan.files();
         if files.is_empty() {
             return;
         }
@@ -7176,19 +7537,25 @@ impl AppState {
 
         // Stream peer-owned files concurrently with a bounded worker pool so a
         // stalled peer never blocks up to 10 s × N files serially. Any failed
-        // peer fetch falls back to S3.
-        if !peer_fetches.is_empty() {
+        // peer fetch falls back to S3. Skip peer polling once the request has
+        // already shed (e.g. crossed `KOSHA_HYDRATE_REQUEST_MAX_BYTES` in the
+        // S3 batch above): waiting 10 s per file for a peer that also shed can
+        // otherwise hang a doomed 429 request for minutes.
+        if !peer_fetches.is_empty() && !request.is_shed() {
             let next = std::sync::atomic::AtomicUsize::new(0);
             let fallbacks: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
             let workers = concurrency.clamp(1, 16).min(peer_fetches.len());
             std::thread::scope(|scope| {
                 for _ in 0..workers {
                     scope.spawn(|| loop {
+                        if request.is_shed() {
+                            break;
+                        }
                         let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let Some((peer_addr, path, size)) = peer_fetches.get(i) else {
                             break;
                         };
-                        match self.fetch_from_peer(peer_addr, path) {
+                        match self.fetch_from_peer_for_request(peer_addr, path, Some(request)) {
                             Ok(bytes) => {
                                 self.metrics
                                     .record_lease(metrics::LeaseOutcome::StreamedFromPeer);
@@ -7199,6 +7566,9 @@ impl AppState {
                                 // ceiling just because another replica happened
                                 // to own the lease.
                                 request.charge(bytes);
+                            }
+                            Err(KoshaError::Overloaded(_)) => {
+                                break;
                             }
                             Err(e) => {
                                 self.metrics.record_lease(metrics::LeaseOutcome::Timeout);
@@ -7213,7 +7583,7 @@ impl AppState {
                 }
             });
             let fallback_files = fallbacks.into_inner().unwrap();
-            if !fallback_files.is_empty() {
+            if !fallback_files.is_empty() && !request.is_shed() {
                 self.hydrate_from_s3_budgeted(s3, &fallback_files, concurrency, request);
             }
         }
@@ -7231,8 +7601,18 @@ impl AppState {
     /// when we ask. Gives up well before a caller would consider the whole
     /// request stuck — any error here is meant to be handled by falling
     /// back to fetching straight from S3, not by failing the request.
-    #[cfg(all(feature = "s3", feature = "postgres"))]
+    #[cfg(all(test, feature = "s3", feature = "postgres"))]
     fn fetch_from_peer(&self, peer_addr: &str, logical_path: &str) -> Result<u64, KoshaError> {
+        self.fetch_from_peer_for_request(peer_addr, logical_path, None)
+    }
+
+    #[cfg(all(feature = "s3", feature = "postgres"))]
+    fn fetch_from_peer_for_request(
+        &self,
+        peer_addr: &str,
+        logical_path: &str,
+        request: Option<&RequestHydration>,
+    ) -> Result<u64, KoshaError> {
         let Some(ref client) = self.peer_http_client else {
             return Err(KoshaError::NotFound(
                 "no peer HTTP client configured".into(),
@@ -7246,6 +7626,11 @@ impl AppState {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let mut delay = Duration::from_millis(100);
         loop {
+            if request.is_some_and(|r| r.is_shed()) {
+                return Err(KoshaError::Overloaded(format!(
+                    "peer fetch of {logical_path} skipped: request already shed"
+                )));
+            }
             let mut req = client.get(&url);
             if let Some(ref key) = self.internal_auth_key {
                 req = req.bearer_auth(key);
@@ -7257,6 +7642,11 @@ impl AppState {
                     });
                 }
                 Ok(resp) if resp.status().as_u16() == 404 => {
+                    if request.is_some_and(|r| r.is_shed()) {
+                        return Err(KoshaError::Overloaded(format!(
+                            "peer fetch of {logical_path} stopped: request shed while waiting"
+                        )));
+                    }
                     if std::time::Instant::now() >= deadline {
                         return Err(KoshaError::NotFound(format!(
                             "peer {peer_addr} never produced {logical_path} within budget"
@@ -7384,6 +7774,7 @@ impl AppState {
                 if let Ok(bytes) = std::fs::read(&path) {
                     if crc32fast::hash(&bytes) != expected {
                         let _ = std::fs::remove_file(&path);
+                        self.searcher.invalidate_segment(&ns.0, &entry.segment_id.0);
                     }
                 }
             }
@@ -7498,13 +7889,22 @@ impl AppState {
         manifest: &kosha_core::Manifest,
         query: &SearchQuery,
         request: &Arc<RequestHydration>,
-        search: Option<(&mut SegmentPins<'_>, &kosha_core::Manifest)>,
+        mut search: Option<(&mut SegmentPins<'_>, &kosha_core::Manifest)>,
         exact_quantized_vectors: bool,
     ) -> HydrationOutcome {
         // The query is analyzed per segment with the chains its footer
-        // records (#220), so which terms (and posting-blob shards) a
-        // segment needs depends on its footer.
-        let query_analysis = kosha_query::QueryAnalysis::new(query);
+        // records (#220), layered with any namespace `search_analyzer` /
+        // `synonym:<set>` overrides (#947), so which terms (and posting-blob
+        // shards) a segment needs depends on its footer and current schema.
+        let analysis_cfg = manifest.schema.as_ref().and_then(|s| s.resolve().ok());
+        let resolved_synonyms =
+            synonyms::resolve_for_schema(self, ns, manifest.schema.as_ref(), false)
+                .unwrap_or_default();
+        let query_analysis = kosha_query::QueryAnalysis::new_with_analysis(
+            query,
+            analysis_cfg.as_ref(),
+            &resolved_synonyms,
+        );
         let needs_bloom_check =
             query.has_prunable_filter() || kosha_query::term_bloom_prune_mode(query).is_some();
         // Single-vector kNN reads its column's index; late interaction
@@ -7512,6 +7912,7 @@ impl AppState {
         // vector column at all.
         let knn_field = single_vector_knn_field(query);
         let filter_fields = query_filter_fields(query);
+        let scoring_needs = ScoringNeeds::for_query(query);
         let all_seg_paths: Vec<PathBuf> = manifest
             .segments
             .iter()
@@ -7607,6 +8008,7 @@ impl AppState {
                 request,
                 true,
                 true,
+                scoring_needs,
             );
             drop(manifest_footers);
             // Parse and cache the footers that just landed alongside the
@@ -7658,9 +8060,11 @@ impl AppState {
             let stats_terms = if any_manifest_range_pruned && skip_stats_for_range {
                 None
             } else {
-                kosha_query::namespace_stats_terms_for_segments(
+                kosha_query::namespace_stats_terms_for_segments_with_analysis(
                     query,
                     seg_analysis_meta.iter().copied(),
+                    analysis_cfg.as_ref(),
+                    &resolved_synonyms,
                 )
                 .filter(|t| !t.is_empty())
             };
@@ -7686,7 +8090,7 @@ impl AppState {
                     })
                     .map(|(path, entry)| (path, segment_footer(entry))),
             );
-            if let Some((pins, _)) = search {
+            if let Some((pins, _)) = search.as_mut() {
                 pins.hold_all(to_hydrate.iter().chain(&stats_only));
             }
             // The filter files each segment needs for this query (#244): its
@@ -7705,16 +8109,95 @@ impl AppState {
                 }
             }
             let prefix_eligible = prefix_eligible_set(&manifest_footers);
-            let mut outcome = self.ensure_scoring_files_local_inner(
-                &to_hydrate,
-                knn_field,
-                &filter_files,
-                &manifest_footers,
-                &prefix_eligible,
-                request,
-                true,
-                false,
-            );
+            let two_phase_sort_prune = !scoring_needs.inverted
+                && scoring_needs.doc_access
+                && to_hydrate.len() > 1
+                && kosha_query::filter_only_column_sort_k(query).is_some();
+            let mut outcome = if two_phase_sort_prune {
+                // Phase 1 (#701): hydrate only the filter columns across the
+                // candidate segments (no `inverted.idx`, no `doc_store.offsets`).
+                let mut phase1 = self.ensure_scoring_files_local_inner(
+                    &to_hydrate,
+                    knn_field,
+                    &filter_files,
+                    &manifest_footers,
+                    &prefix_eligible,
+                    request,
+                    true,
+                    false,
+                    ScoringNeeds {
+                        inverted: false,
+                        doc_access: false,
+                    },
+                );
+                if phase1.missing.is_empty() && !request.is_shed() {
+                    let effective_tombstones = search
+                        .as_ref()
+                        .map_or(&manifest.tombstones, |(_, searched)| &searched.tombstones);
+                    let count_only = self.searcher.column_sort_count_only_segments(
+                        ns,
+                        manifest,
+                        query,
+                        effective_tombstones,
+                        |entry| {
+                            manifest
+                                .segment_footer_arc(&entry.segment_id)
+                                .or_else(|| fetched_footers.get(&entry.segment_id).cloned())
+                        },
+                    );
+                    let seg_id_by_path: HashMap<&PathBuf, &kosha_core::SegmentId> = all_seg_paths
+                        .iter()
+                        .zip(&manifest.segments)
+                        .map(|(p, e)| (p, &e.segment_id))
+                        .collect();
+                    let need_doc_paths: Vec<PathBuf> = to_hydrate
+                        .iter()
+                        .filter(|p| {
+                            seg_id_by_path
+                                .get(p)
+                                .is_none_or(|id| !count_only.contains(*id))
+                        })
+                        .cloned()
+                        .collect();
+                    // Phase 2 (#701): hydrate `doc_store.offsets` ONLY for the
+                    // few segments that can still contribute top-`k` hits.
+                    if !need_doc_paths.is_empty() {
+                        let phase2 = self.ensure_scoring_files_local_inner(
+                            &need_doc_paths,
+                            None,
+                            &HashMap::new(),
+                            &manifest_footers,
+                            &prefix_eligible,
+                            request,
+                            true,
+                            false,
+                            ScoringNeeds {
+                                inverted: false,
+                                doc_access: true,
+                            },
+                        );
+                        phase1.files_fetched += phase2.files_fetched;
+                        phase1.bytes_fetched += phase2.bytes_fetched;
+                        phase1.rounds += phase2.rounds;
+                        phase1.missing.extend(phase2.missing);
+                        phase1.shed |= phase2.shed;
+                    }
+                    phase1.count_only_segments = count_only;
+                }
+                phase1
+            } else {
+                self.ensure_scoring_files_local_inner(
+                    &to_hydrate,
+                    knn_field,
+                    &filter_files,
+                    &manifest_footers,
+                    &prefix_eligible,
+                    request,
+                    true,
+                    false,
+                    scoring_needs,
+                )
+            };
             if let Some(field) =
                 knn_field.filter(|_| !filter_files.is_empty() || exact_quantized_vectors)
             {
@@ -7758,67 +8241,82 @@ impl AppState {
                 )
             })
             .collect();
-        let posting_files = posting_blob_files_for_segments(
-            query,
-            &query_analysis,
-            seg_analysis_meta.iter().copied(),
-        );
-        let posting_terms =
-            posting_terms_for_segments(query, &query_analysis, seg_analysis_meta.iter().copied());
+        // If the scoring-set round already shed the request, stop here rather
+        // than running dictionary planning (which logs `cannot plan dictionary
+        // blocks` for every unhydrated `inverted.prefix`), late-interaction,
+        // or best-effort stats hydration on a doomed 429 request.
+        let (posting_files, posting_terms) = if scoring_needs.inverted && !request.is_shed() {
+            let posting_files = posting_blob_files_for_segments(
+                query,
+                &query_analysis,
+                seg_analysis_meta.iter().copied(),
+            );
+            let posting_terms = posting_terms_for_segments(
+                query,
+                &query_analysis,
+                seg_analysis_meta.iter().copied(),
+            );
 
-        let dict_and_postings = self.ensure_query_dict_and_postings(
-            ns,
-            manifest,
-            &to_hydrate,
-            &manifest_footers,
-            &posting_terms,
-            &posting_files,
-            needs_full_dict,
-            request,
-        );
-        outcome.files_fetched += dict_and_postings.files_fetched;
-        outcome.bytes_fetched += dict_and_postings.bytes_fetched;
-        outcome.missing.extend(dict_and_postings.missing);
-        outcome.rounds += dict_and_postings.rounds;
-        outcome.postings = dict_and_postings.postings;
+            let dict_and_postings = self.ensure_query_dict_and_postings(
+                ns,
+                manifest,
+                &to_hydrate,
+                &manifest_footers,
+                &posting_terms,
+                &posting_files,
+                needs_full_dict,
+                request,
+            );
+            outcome.files_fetched += dict_and_postings.files_fetched;
+            outcome.bytes_fetched += dict_and_postings.bytes_fetched;
+            outcome.missing.extend(dict_and_postings.missing);
+            outcome.rounds += dict_and_postings.rounds;
+            outcome.postings = dict_and_postings.postings;
+            (posting_files, posting_terms)
+        } else {
+            (Vec::new(), Vec::new())
+        };
         // Late interaction (#205) reads the queried field's bag store and
         // token index, which only some segments have (their footers say
         // which); single-vector kNN never fetches them.
-        if let Some(li_field) = late_interaction_knn_field(query) {
-            let scoring: std::collections::HashSet<&PathBuf> = to_hydrate.iter().collect();
-            let mut by_file: std::collections::BTreeMap<String, Vec<PathBuf>> = Default::default();
-            for (entry, seg_path) in manifest.segments.iter().zip(&all_seg_paths) {
-                if !scoring.contains(seg_path) {
-                    continue;
+        if !request.is_shed() {
+            if let Some(li_field) = late_interaction_knn_field(query) {
+                let scoring: std::collections::HashSet<&PathBuf> = to_hydrate.iter().collect();
+                let mut by_file: std::collections::BTreeMap<String, Vec<PathBuf>> =
+                    Default::default();
+                for (entry, seg_path) in manifest.segments.iter().zip(&all_seg_paths) {
+                    if !scoring.contains(seg_path) {
+                        continue;
+                    }
+                    let Some(i) = segment_footer(entry)
+                        .and_then(|f| f.multi_vectors.iter().position(|m| m.name == li_field))
+                    else {
+                        continue;
+                    };
+                    for file in [
+                        kosha_segment::multivec::bags_file(i),
+                        kosha_segment::multivec::ivf_file(i),
+                    ] {
+                        by_file.entry(file).or_default().push(seg_path.clone());
+                    }
                 }
-                let Some(i) = segment_footer(entry)
-                    .and_then(|f| f.multi_vectors.iter().position(|m| m.name == li_field))
-                else {
-                    continue;
-                };
-                for file in [
-                    kosha_segment::multivec::bags_file(i),
-                    kosha_segment::multivec::ivf_file(i),
-                ] {
-                    by_file.entry(file).or_default().push(seg_path.clone());
+                for (file, paths) in by_file {
+                    let (files, bytes) = self.ensure_files_local(&paths, &file, request);
+                    outcome.files_fetched += files;
+                    outcome.bytes_fetched += bytes;
+                    // Still missing: the search must not run (and the verdict
+                    // must not be cached) without them.
+                    outcome.missing.extend(
+                        paths
+                            .iter()
+                            .filter(|p| !file_present_nonempty(&p.join(&file)))
+                            .filter_map(|p| p.strip_prefix(&self.data_dir).ok())
+                            .map(|p| p.to_string_lossy().into_owned()),
+                    );
                 }
-            }
-            for (file, paths) in by_file {
-                let (files, bytes) = self.ensure_files_local(&paths, &file, request);
-                outcome.files_fetched += files;
-                outcome.bytes_fetched += bytes;
-                // Still missing: the search must not run (and the verdict
-                // must not be cached) without them.
-                outcome.missing.extend(
-                    paths
-                        .iter()
-                        .filter(|p| !file_present_nonempty(&p.join(&file)))
-                        .filter_map(|p| p.strip_prefix(&self.data_dir).ok())
-                        .map(|p| p.to_string_lossy().into_owned()),
-                );
             }
         }
-        if !stats_only.is_empty() {
+        if !stats_only.is_empty() && !request.is_shed() {
             // Best effort: whatever is still missing afterwards doesn't fail
             // the search. The searcher then can't read that segment's `df`
             // and scores the whole search with per-segment statistics
@@ -7836,6 +8334,7 @@ impl AppState {
                 request,
                 false, // best effort: a miss does not fail the search
                 false,
+                ScoringNeeds::ALL,
             );
             let stats_dp = self.ensure_query_dict_and_postings(
                 ns,
@@ -7932,6 +8431,7 @@ impl AppState {
             filter_files,
             manifest_footer,
             false,
+            ScoringNeeds::ALL,
         )
     }
 
@@ -7943,6 +8443,7 @@ impl AppState {
         filter_files: &[String],
         manifest_footer: Option<&kosha_core::Footer>,
         prefix_eligible: bool,
+        needs: ScoringNeeds,
     ) -> bool {
         Self::scoring_gap_with_prefix(
             seg_path,
@@ -7951,6 +8452,7 @@ impl AppState {
             filter_files,
             manifest_footer,
             prefix_eligible,
+            needs,
         )
         .is_none()
     }
@@ -7965,15 +8467,18 @@ impl AppState {
         filter_files: &'a [String],
         manifest_footer: Option<&kosha_core::Footer>,
         prefix_eligible: bool,
+        needs: ScoringNeeds,
     ) -> Option<ScoringGap<'a>> {
         if manifest_footer.is_none() && !file_present_nonempty(&seg_path.join("footer.json")) {
             return Some(ScoringGap::Footer);
         }
-        let inverted_ok = file_present_nonempty(&seg_path.join("inverted.idx"))
-            || (prefix_eligible
-                && file_present_nonempty(&seg_path.join(kosha_segment::INVERTED_PREFIX_FILE)));
-        if !inverted_ok {
-            return Some(ScoringGap::InvertedIdx);
+        if needs.inverted {
+            let inverted_ok = file_present_nonempty(&seg_path.join("inverted.idx"))
+                || (prefix_eligible
+                    && file_present_nonempty(&seg_path.join(kosha_segment::INVERTED_PREFIX_FILE)));
+            if !inverted_ok {
+                return Some(ScoringGap::InvertedIdx);
+            }
         }
         if let Some(f) = filter_files
             .iter()
@@ -7981,11 +8486,13 @@ impl AppState {
         {
             return Some(ScoringGap::FilterFile(f));
         }
-        let doc_access_ok = file_present_nonempty(&seg_path.join("doc_store.bin"))
-            || (file_present_nonempty(&seg_path.join("doc_store.offsets"))
-                && kosha_segment::doc_store_offsets_plausible(seg_path, manifest_footer));
-        if !doc_access_ok {
-            return Some(ScoringGap::DocAccess);
+        if needs.doc_access {
+            let doc_access_ok = file_present_nonempty(&seg_path.join("doc_store.bin"))
+                || (file_present_nonempty(&seg_path.join("doc_store.offsets"))
+                    && kosha_segment::doc_store_offsets_plausible(seg_path, manifest_footer));
+            if !doc_access_ok {
+                return Some(ScoringGap::DocAccess);
+            }
         }
         // `vector.offsets` is required only where it exists: legacy flat
         // segments never have one. A clustered segment without it is served
@@ -8130,6 +8637,7 @@ impl AppState {
             request,
             log_missing,
             false,
+            ScoringNeeds::ALL,
         )
     }
 
@@ -8145,6 +8653,7 @@ impl AppState {
         request: &Arc<RequestHydration>,
         log_missing: bool,
         assume_lazy_without_footer: bool,
+        needs: ScoringNeeds,
     ) -> HydrationOutcome {
         let Some(ref s3) = self.s3_storage else {
             return HydrationOutcome::default();
@@ -8166,6 +8675,7 @@ impl AppState {
                     filters_of(p),
                     manifest_footers.get(p).copied(),
                     is_prefix(p),
+                    needs,
                 );
                 // A search's segment found with its scoring files already local
                 // is a disk-cache hit for its tenant; one that must hydrate is a
@@ -8236,7 +8746,7 @@ impl AppState {
                     {
                         logical_paths.push((format!("{s3_prefix}/footer.json"), 0));
                     }
-                    if !file_present_nonempty(&seg_path.join("inverted.idx")) {
+                    if needs.inverted && !file_present_nonempty(&seg_path.join("inverted.idx")) {
                         if is_prefix(seg_path) {
                             if !file_present_nonempty(
                                 &seg_path.join(kosha_segment::INVERTED_PREFIX_FILE),
@@ -8263,30 +8773,34 @@ impl AppState {
                     // legacy (format_version 0) segments need the full
                     // doc_store.bin because eager open parses it. See
                     // `segment_is_lazy_capable` for how that is decided and
-                    // what it used to get wrong.
-                    let has_offsets = file_present_nonempty(&seg_path.join("doc_store.offsets"));
-                    let has_doc_store = file_present_nonempty(&seg_path.join("doc_store.bin"));
-                    let has_known_footer = manifest_footers.contains_key(seg_path)
-                        || file_present_nonempty(&seg_path.join("footer.json"));
-                    let lazy_capable = has_offsets
-                        || (assume_lazy_without_footer && !has_known_footer)
-                        || segment_is_lazy_capable(
-                            manifest_footers.get(seg_path).map(|f| f.format_version),
-                            || {
-                                SegmentReader::read_footer(seg_path)
-                                    .ok()
-                                    .map(|ft| ft.format_version)
-                            },
-                        );
-                    if lazy_capable {
-                        if !has_offsets {
-                            logical_paths.push((format!("{s3_prefix}/doc_store.offsets"), 0));
+                    // what it used to get wrong. Filter/agg-only queries that
+                    // need no hits (`!needs.doc_access`) skip both (#701).
+                    if needs.doc_access {
+                        let has_offsets =
+                            file_present_nonempty(&seg_path.join("doc_store.offsets"));
+                        let has_doc_store = file_present_nonempty(&seg_path.join("doc_store.bin"));
+                        let has_known_footer = manifest_footers.contains_key(seg_path)
+                            || file_present_nonempty(&seg_path.join("footer.json"));
+                        let lazy_capable = has_offsets
+                            || (assume_lazy_without_footer && !has_known_footer)
+                            || segment_is_lazy_capable(
+                                manifest_footers.get(seg_path).map(|f| f.format_version),
+                                || {
+                                    SegmentReader::read_footer(seg_path)
+                                        .ok()
+                                        .map(|ft| ft.format_version)
+                                },
+                            );
+                        if lazy_capable {
+                            if !has_offsets {
+                                logical_paths.push((format!("{s3_prefix}/doc_store.offsets"), 0));
+                            }
+                            if !has_doc_store {
+                                lazy_segments.push(seg_path);
+                            }
+                        } else if !has_doc_store {
+                            logical_paths.push((format!("{s3_prefix}/doc_store.bin"), 0));
                         }
-                        if !has_doc_store {
-                            lazy_segments.push(seg_path);
-                        }
-                    } else if !has_doc_store {
-                        logical_paths.push((format!("{s3_prefix}/doc_store.bin"), 0));
                     }
 
                     // Only the queried column's files (#204), as the segment's
@@ -8548,6 +9062,7 @@ impl AppState {
                 filters_of(p),
                 manifest_footers.get(p).copied(),
                 is_prefix(p),
+                needs,
             ) else {
                 continue;
             };
@@ -8646,14 +9161,24 @@ impl AppState {
             .zip(&footers)
             .filter_map(|(path, f)| f.as_deref().map(|footer| (path.clone(), footer)))
             .collect();
-        let query_analysis = kosha_query::QueryAnalysis::new(query);
+        let analysis_cfg = manifest.schema.as_ref().and_then(|s| s.resolve().ok());
+        let resolved_synonyms =
+            synonyms::resolve_for_schema(self, ns, manifest.schema.as_ref(), false)
+                .unwrap_or_default();
+        let query_analysis = kosha_query::QueryAnalysis::new_with_analysis(
+            query,
+            analysis_cfg.as_ref(),
+            &resolved_synonyms,
+        );
         let stats_terms =
             if any_manifest_range_pruned && kosha_query::range_prune_skips_bm25_stats() {
                 None
             } else {
-                kosha_query::namespace_stats_terms_for_segments(
+                kosha_query::namespace_stats_terms_for_segments_with_analysis(
                     query,
                     seg_analysis_meta.iter().copied(),
+                    analysis_cfg.as_ref(),
+                    &resolved_synonyms,
                 )
                 .filter(|t| !t.is_empty())
             };
@@ -8675,7 +9200,9 @@ impl AppState {
         let posting_terms =
             posting_terms_for_segments(query, &query_analysis, seg_analysis_meta.iter().copied());
         let needs_full_dict = query_needs_full_inverted_dict(query);
-        if posting_files.is_empty() && !needs_full_dict {
+        if !kosha_query::query_reads_inverted(query)
+            || (posting_files.is_empty() && !needs_full_dict)
+        {
             return HydrationOutcome::default();
         }
         let mut outcome = self.ensure_query_dict_and_postings(
@@ -10392,11 +10919,8 @@ fn redact_database_url(url: &str) -> String {
 
 // ─── Main ───────────────────────────────────────────────────────────────────
 
-/// The empty probe query boot warmup and the manifest refresher hydrate
-/// with: no terms, filters or kNN, so only the scoring scaffolding
-/// (`footer.json`, `inverted.idx`, `doc_store.offsets`) is fetched.
-#[cfg(any(feature = "s3", test))]
-fn warmup_probe_query() -> kosha_core::SearchQuery {
+/// Empty search query template used by boot warmup and internal DLS lookups.
+fn empty_search_query() -> kosha_core::SearchQuery {
     kosha_core::SearchQuery {
         sparse_knn: None,
         query_text: String::new(),
@@ -10410,6 +10934,7 @@ fn warmup_probe_query() -> kosha_core::SearchQuery {
         aggs: std::collections::HashMap::new(),
         wildcard: None,
         fuzzy: None,
+        match_bool_prefix: None,
         match_phrase: None,
         knn: None,
         exact_total_hits: None,
@@ -10426,6 +10951,80 @@ fn warmup_probe_query() -> kosha_core::SearchQuery {
         fields: Vec::new(),
         rerank: Default::default(),
     }
+}
+
+/// The empty probe query boot warmup and the manifest refresher hydrate
+/// with: no terms, filters or kNN, so only the scoring scaffolding
+/// (`footer.json`, `inverted.idx`, `doc_store.offsets`) is fetched.
+#[cfg(any(feature = "s3", test))]
+fn warmup_probe_query() -> kosha_core::SearchQuery {
+    empty_search_query()
+}
+
+/// Enforce production security invariants when `KOSHA_ENV=production` (or
+/// `prod`) is set (#991). Fails closed before opening listeners or loading
+/// keys so insecure defaults cannot slip into production deployments.
+pub(crate) fn check_production_hardening_from(
+    var: impl Fn(&str) -> Option<String>,
+) -> Result<(), String> {
+    let env_val = var("KOSHA_ENV").unwrap_or_default();
+    if !matches!(
+        env_val.trim().to_ascii_lowercase().as_str(),
+        "production" | "prod"
+    ) {
+        return Ok(());
+    }
+    let mut errors = Vec::new();
+    let norm = |name: &str| {
+        var(name)
+            .map(|v| v.trim().to_ascii_lowercase())
+            .filter(|v| !v.is_empty())
+    };
+    if norm("KOSHA_AUTH").as_deref() == Some("disabled") {
+        errors.push("KOSHA_AUTH=disabled is forbidden under KOSHA_ENV=production");
+    }
+    if norm("KOSHA_INTERNAL_TLS").as_deref() != Some("required") {
+        errors.push("KOSHA_INTERNAL_TLS=required must be set under KOSHA_ENV=production");
+    }
+    if norm("KOSHA_ADMIN_API_KEY").is_some()
+        && norm("KOSHA_ADMIN_BOOTSTRAP_KEY").as_deref() != Some("disabled")
+    {
+        errors.push(
+            "KOSHA_ADMIN_API_KEY requires KOSHA_ADMIN_BOOTSTRAP_KEY=disabled under KOSHA_ENV=production",
+        );
+    }
+    if matches!(
+        norm("KOSHA_LEGACY_ROUTES").as_deref(),
+        Some("on" | "1" | "true")
+    ) {
+        errors.push("KOSHA_LEGACY_ROUTES=on is forbidden under KOSHA_ENV=production");
+    }
+    if matches!(
+        norm("KOSHA_DELETION_PURGE_INTERVAL_MS").as_deref(),
+        Some("0" | "off" | "false")
+    ) {
+        errors
+            .push("KOSHA_DELETION_PURGE_INTERVAL_MS cannot be disabled under KOSHA_ENV=production");
+    }
+    if norm("KOSHA_S3_BUCKET").is_some()
+        && !matches!(norm("KOSHA_S3_SSE").as_deref(), Some("aes256" | "aws:kms"))
+    {
+        errors.push(
+            "KOSHA_S3_SSE=AES256 or KOSHA_S3_SSE=aws:kms is required when KOSHA_S3_BUCKET is set under KOSHA_ENV=production",
+        );
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "KOSHA_ENV=production startup hardening check failed:\n  - {}",
+            errors.join("\n  - ")
+        ))
+    }
+}
+
+fn check_production_hardening() -> Result<(), String> {
+    check_production_hardening_from(|name| std::env::var(name).ok())
 }
 
 fn main() {
@@ -10451,6 +11050,11 @@ fn main() {
         }
     }
 
+    // Enforce production hardening profile before opening sockets or loading
+    // keys (#991).
+    if let Err(message) = check_production_hardening() {
+        fatal(&message);
+    }
     // TLS to Postgres (#343): under KOSHA_INTERNAL_TLS=required a
     // DATABASE_URL that does not force TLS stops the pod here, before the
     // first connection (the API-key load just below).
@@ -10461,9 +11065,16 @@ fn main() {
     // pod exits instead of serving unauthenticated traffic.
     auth::init_global();
     private_network::global();
+    ip_allowlist::validate_trusted_proxies_env();
     // Freed memory goes back to the OS while idle, not only on the next
     // allocation (#785).
     println!("{}", memory::enable_background_purge());
+    // Raise soft RLIMIT_NOFILE before opening WAL/segments/listeners (#982).
+    let (fd_info, fd_warn) = fd_limit::raise_nofile_limit();
+    println!("{fd_info}");
+    if let Some(warn) = fd_warn {
+        eprintln!("WARN: {warn}");
+    }
 
     // Before anything else reads the environment: a pod whose KOSHA_ROLE
     // contradicts the rest of its configuration exits here (#254).
@@ -10551,6 +11162,7 @@ fn main() {
     }
     state.spawn_writer_lease_renewer();
     state.spawn_ingest_placement_loop();
+    state.spawn_pinned_pool_loop();
     state.spawn_manifest_refresher();
     #[cfg(feature = "s3")]
     state.spawn_background_durability_sweep();
@@ -10567,25 +11179,46 @@ fn main() {
     let listener = TcpListener::bind(&addr).expect("failed to bind HTTP listener");
     let config =
         http::Config::from_env(Duration::from_secs(io_timeout_secs), auth::max_body_bytes());
+    let private_listener = config.private_listen_addr.as_deref().map(|priv_addr| {
+        TcpListener::bind(priv_addr).unwrap_or_else(|e| {
+            fatal(&format!(
+                "failed to bind KOSHA_PRIVATE_LISTEN_ADDR={priv_addr}: {e}"
+            ))
+        })
+    });
     let scheme = if config.tls.is_some() {
         "https"
     } else {
         "http"
     };
-    println!(
-        "kosha-server role={role} listening on {scheme}://{addr} data_dir={data_dir} \
-         max_connections={} max_inflight={}",
-        config.max_connections, config.max_inflight
-    );
+    if let Some(priv_addr) = config.private_listen_addr.as_deref() {
+        println!(
+            "kosha-server role={role} listening on {scheme}://{addr} (private PROXY v2: {scheme}://{priv_addr}) \
+             data_dir={data_dir} max_connections={} max_inflight={}",
+            config.max_connections, config.max_inflight
+        );
+    } else {
+        println!(
+            "kosha-server role={role} listening on {scheme}://{addr} data_dir={data_dir} \
+             max_connections={} max_inflight={}",
+            config.max_connections, config.max_inflight
+        );
+    }
 
     let grace = config.shutdown_grace;
     let signalled = Arc::clone(&state);
-    if let Err(error) = serve_until(listener, Arc::clone(&state), config, async move {
-        http::os_shutdown_signal().await;
-        // No background build starts from here on; running ones finish
-        // while HTTP drains (see `shutdown`).
-        signalled.shutdown.begin();
-    }) {
+    if let Err(error) = serve_until_with_private(
+        listener,
+        private_listener,
+        Arc::clone(&state),
+        config,
+        async move {
+            http::os_shutdown_signal().await;
+            // No background build starts from here on; running ones finish
+            // while HTTP drains (see `shutdown`).
+            signalled.shutdown.begin();
+        },
+    ) {
         fatal(&format!("HTTP server failed: {error}"));
     }
     // SIGTERM/SIGINT: the listener is closed and in-flight requests are
@@ -10662,6 +11295,7 @@ fn finish_shutdown(state: &AppState, deadline: Instant) -> ShutdownReport {
         );
     }
     placement::shutdown_handoff(state, deadline);
+    pinning::shutdown_pinned_pod(state);
     let released = state.writer_leases.release_all(&state.controller);
     state.flush_usage_on_shutdown();
     ShutdownReport {
@@ -10703,18 +11337,28 @@ fn flush_buffered_until(state: &AppState, deadline: Instant) -> (usize, usize, u
                 done.insert(ns);
                 continue;
             }
-            match flush_and_publish_local(state, &ns, false) {
-                Ok(true) => flushed += 1,
+            // A panic flushing one namespace must not abort shutdown before
+            // `writer_leases.release_all` and `flush_usage_on_shutdown` run.
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                flush_and_publish_local(state, &ns, false)
+            })) {
+                Ok(Ok(true)) => flushed += 1,
                 // Another thread (a flush worker, a compaction) is
                 // publishing it: try again after it.
-                Ok(false) => {
+                Ok(Ok(false)) => {
                     busy = true;
                     continue;
                 }
-                Err(error) => eprintln!(
+                Ok(Err(error)) => eprintln!(
                     "WARN: shutdown: flush of namespace {} failed: {error}; its writes stay in \
                      the WAL",
                     ns.0
+                ),
+                Err(payload) => eprintln!(
+                    "ERROR: shutdown: flush of namespace {} panicked: {}; its writes stay in \
+                     the WAL",
+                    ns.0,
+                    panic_payload_message(payload.as_ref())
                 ),
             }
             done.insert(ns);
@@ -10782,14 +11426,25 @@ const SHUTDOWN_FLUSH_RETRY: Duration = Duration::from_millis(50);
 /// Serve HTTP on `listener` until `shutdown` resolves, then drain (see
 /// `http.rs`). Every request runs [`dispatch`] on the server's bounded
 /// blocking pool; the rayon scoring pool is untouched.
+#[cfg(test)]
 fn serve_until(
     listener: TcpListener,
     state: Arc<AppState>,
     config: http::Config,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
+    serve_until_with_private(listener, None, state, config, shutdown)
+}
+
+fn serve_until_with_private(
+    listener: TcpListener,
+    private_listener: Option<TcpListener>,
+    state: Arc<AppState>,
+    config: http::Config,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
     let handler: http::Handler = Arc::new(move |request| dispatch(&state, request));
-    http::run(listener, config, handler, shutdown)
+    http::run_with_private_listener(listener, private_listener, config, handler, shutdown)
 }
 
 /// Serve until the process exits, with the environment's HTTP settings.
@@ -10899,33 +11554,20 @@ fn dispatch_request(state: &AppState, request: http::Request) -> http::Response 
         tenant_key,
         acting_for,
     } = request_caller(state, &headers, &mut request_line, &body);
-    // Private-only organizations (#807): a tenant credential from outside
-    // the PrivateLink / PSC subnets is refused. Admin credentials, used
-    // from inside the cluster, are not subject to it.
-    if acting_for.is_none() {
-        if let Ok(tenant) = &authentication {
-            if let Err(denied) = private_network::global().check(tenant, &headers) {
-                authentication = Err(denied);
-            }
-        }
-    }
-    // Client IP allowlists (#812) bind tenant keys, not admin credentials.
+    // Private-only organizations (#807): enforce both pod-level CIDR policy
+    // and DB-backed org `network_policy` (private_only + allowed_vpce_ids).
+    // Admin and internal service credentials are never subject to it.
     if let (Some(principal), None) = (&tenant_key, &acting_for) {
-        if let Err(response) = ip_allowlist::check(
+        let trust_forwarded = (state.role == role::Role::Ingest || state.pinned_pool)
+            && (headers.contains_key(http::INTERNAL_CLIENT_CERT_HEADER)
+                || ip_allowlist::peer_is_trusted(&headers));
+        if let Err(denied) = private_network::check_request(
             &state.orgs,
             &principal.tenant,
-            principal.key_id.as_deref(),
             &headers,
+            trust_forwarded,
         ) {
-            let response = http::Response::from_raw(response);
-            log_request(
-                &request_line,
-                &principal.tenant,
-                body.len(),
-                &response,
-                started,
-            );
-            return response;
+            authentication = Err(denied);
         }
     }
     // The key's grant, for the handlers that narrow their answer to it
@@ -11017,21 +11659,34 @@ fn request_caller(
                 ))
             }
             Ok(principal) => {
-                // Before authorization, so the key's allow-list is checked
-                // against the namespace the request will actually reach.
-                if let Some(aliased) =
-                    pre_utf8_namespace_alias(request_line, &principal.tenant, state)
-                {
-                    *request_line = aliased;
-                }
-                let (method, path) = parse_method_and_path(request_line).unwrap_or(("", ""));
-                match authz::authorize(&principal, method, path, body) {
-                    Ok(()) => {
-                        let tenant = principal.tenant.clone();
-                        tenant_key = Some(principal);
-                        Ok(tenant)
+                // Client IP allowlists (#812): enforced in auth middleware
+                // ahead of namespace alias resolution and scope authorization,
+                // so a disallowed IP always receives 403 ip_not_allowed on
+                // every route class without leaking key scopes.
+                if let Err(denied) = ip_allowlist::check(
+                    &state.orgs,
+                    &principal.tenant,
+                    principal.key_id.as_deref(),
+                    headers,
+                ) {
+                    Err(denied)
+                } else {
+                    // Before authorization, so the key's allow-list is checked
+                    // against the namespace the request will actually reach.
+                    if let Some(aliased) =
+                        pre_utf8_namespace_alias(request_line, &principal.tenant, state)
+                    {
+                        *request_line = aliased;
                     }
-                    Err(message) => Err(api_error(ErrorCode::PermissionDenied, &message)),
+                    let (method, path) = parse_method_and_path(request_line).unwrap_or(("", ""));
+                    match authz::authorize(&principal, method, path, body) {
+                        Ok(()) => {
+                            let tenant = principal.tenant.clone();
+                            tenant_key = Some(principal);
+                            Ok(tenant)
+                        }
+                        Err(message) => Err(api_error(ErrorCode::PermissionDenied, &message)),
+                    }
                 }
             }
         }
@@ -12105,9 +12760,11 @@ fn search_namespace(request_line: &str) -> Option<&str> {
 }
 
 /// G31 (#808): on a shared-pool query pod, a search of a pinned namespace
-/// goes to the pinned pool (`KOSHA_PINNED_POOL_URL`). `None` = serve it
-/// here: not pinned, already forwarded once, or the pool is unreachable
-/// (counted in `kosha_pinned_fallback_total`).
+/// routes to one of its rendezvous-assigned pinned pods (preferring ready
+/// replicas, rotating round-robin; falling back to `KOSHA_PINNED_POOL_URL` when
+/// no dynamic members are registered). `None` = serve locally on the shared
+/// pool: not pinned, already forwarded once, or every assigned pinned pod is
+/// unreachable (counted in `kosha_pinned_fallback_total`, never returning 5xx).
 fn forward_pinned_search(
     state: &AppState,
     tenant: &str,
@@ -12118,7 +12775,6 @@ fn forward_pinned_search(
     if state.pinned_pool {
         return None;
     }
-    let url = state.pinned_pool_url.as_deref()?;
     let client = state.write_http_client.as_ref()?;
     if headers
         .keys()
@@ -12127,26 +12783,48 @@ fn forward_pinned_search(
         return None;
     }
     let ns = NamespaceId(tenant_namespace(tenant, search_namespace(request_line)?));
-    let pinned = state
+    let pinning_cfg = state
         .indexer
         .manifest_shared(&ns)
-        .is_some_and(|m| m.schema.as_ref().is_some_and(|s| s.pinning.is_some()));
-    if !pinned {
+        .and_then(|m| m.schema.as_ref().and_then(|s| s.pinning))
+        .or_else(|| {
+            state
+                .controller
+                .lock()
+                .unwrap()
+                .try_manifest_cloned(&ns)
+                .ok()
+                .flatten()
+                .and_then(|m| m.schema.and_then(|s| s.pinning))
+        })?;
+    let targets = pinning::route_targets(&ns, pinning_cfg.replicas, state);
+    if targets.is_empty() {
         return None;
     }
-    let mut headers = headers.clone();
-    headers.insert(PINNED_HOP_HEADER.into(), "1".into());
-    let response = forward_to_ingest(client, url, request_line, &headers, body);
-    if response.starts_with("HTTP/1.1 503") && response.contains("ingest_unreachable") {
-        PINNED_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        state.metrics.record_pinned_fallback();
+    let mut fwd_headers = headers.clone();
+    fwd_headers.insert(PINNED_HOP_HEADER.into(), "1".into());
+    for url in &targets {
+        let response = forward_to_ingest(client, url, request_line, &fwd_headers, body);
+        let is_transport_failure = response.starts_with("HTTP/1.1 503")
+            && response.contains("ingest_unreachable")
+            || response.starts_with("HTTP/1.1 502")
+            || response.starts_with("HTTP/1.1 504");
+        if !is_transport_failure {
+            return Some(response);
+        }
+        state.pinning.invalidate_members_cache();
         eprintln!(
-            "WARN: pinned pool {url} unreachable; serving {} on the shared pool",
+            "WARN: pinned replica {url} unreachable for {}; trying next replica or shared fallback",
             ns.0
         );
-        return None;
     }
-    Some(response)
+    PINNED_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    state.metrics.record_pinned_fallback();
+    eprintln!(
+        "WARN: all pinned replicas unreachable; serving {} on the shared pool",
+        ns.0
+    );
+    None
 }
 
 fn forward_to_ingest(
@@ -12175,6 +12853,8 @@ fn forward_to_ingest(
             || k.eq_ignore_ascii_case("content-length")
             || k.eq_ignore_ascii_case("x-request-id")
             || k.eq_ignore_ascii_case("x-forwarded-for")
+            || k.eq_ignore_ascii_case(http::FORWARDED_PRIVATE_INGRESS_HEADER)
+            || k.eq_ignore_ascii_case(http::FORWARDED_VPCE_ID_HEADER)
         {
             continue;
         }
@@ -12184,6 +12864,16 @@ fn forward_to_ingest(
     // allowlist check (#812); ingest believes it when it trusts this pod.
     if let Some(client) = ip_allowlist::forwarded_client(headers) {
         req = req.header("x-forwarded-for", client.to_string());
+    }
+    // Forward verified PrivateLink metadata to ingest / pinned pods (#807).
+    if headers
+        .get(http::PRIVATE_INGRESS_HEADER)
+        .is_some_and(|v| v == "1")
+    {
+        req = req.header(http::FORWARDED_PRIVATE_INGRESS_HEADER, "1");
+    }
+    if let Some(vpce_id) = headers.get(http::VPCE_ID_HEADER) {
+        req = req.header(http::FORWARDED_VPCE_ID_HEADER, vpce_id);
     }
     req = req.header("x-request-id", api_error::current_request_id());
     if !body.is_empty() {
@@ -12309,7 +12999,11 @@ fn admin_may_act_for_tenant(method: &str, path: &str) -> bool {
             | ("POST", "/v1/billing/checkout")
             | ("POST", "/v1/billing/portal")
             | ("GET", "/v1/usage")
-    )
+            | ("GET", "/v1/synonyms")
+    ) || matches!(method, "GET" | "PUT" | "DELETE")
+        && bare
+            .strip_prefix("/v1/synonyms/")
+            .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
 }
 
 /// For a request made with an admin credential: `Ok(None)` without
@@ -12330,7 +13024,7 @@ fn acting_tenant(
         return Err(api_error(
             ErrorCode::InvalidArgument,
             "x-kosha-tenant is accepted only on GET /v1/billing, POST /v1/billing/checkout, \
-             POST /v1/billing/portal and GET /v1/usage",
+             POST /v1/billing/portal, GET /v1/usage and /v1/synonyms routes",
         ));
     }
     let tenant = named.trim();
@@ -12555,7 +13249,7 @@ fn bare_namespace(request_line: &str, method: &str) -> Option<String> {
 
 /// Canonical schema field type names (`FieldSchema.type` in
 /// `proto/kosha/v1/kosha.proto`), by their historical enum number.
-const SCHEMA_FIELD_TYPES: [&str; 9] = [
+const SCHEMA_FIELD_TYPES: [&str; 10] = [
     "FIELD_TYPE_UNSPECIFIED",
     "FIELD_TYPE_TEXT",
     "FIELD_TYPE_KEYWORD",
@@ -12565,6 +13259,7 @@ const SCHEMA_FIELD_TYPES: [&str; 9] = [
     "FIELD_TYPE_BOOLEAN",
     "FIELD_TYPE_VECTOR",
     "FIELD_TYPE_SPARSE_VECTOR",
+    "FIELD_TYPE_GEO_POINT",
 ];
 
 fn parse_schema_field_type(value: &serde_json::Value) -> Option<&'static str> {
@@ -12614,12 +13309,15 @@ fn validate_embedding_schema_field_types(schema: &serde_json::Value) -> Result<(
 /// field's `stopwords`)
 /// and embedding declarations pass through unchanged.
 fn parse_namespace_schema(value: &serde_json::Value) -> Result<serde_json::Value, String> {
-    const EXTENSIONS: [&str; 5] = [
+    const EXTENSIONS: [&str; 8] = [
         "default_analyzer",
         "default_stopwords",
+        "default_search_analyzer",
+        "default_search_stopwords",
         "default_operator",
         "dynamic_mapping",
         "total_fields_limit",
+        "embedding",
     ];
     let obj = value
         .as_object()
@@ -12669,7 +13367,7 @@ fn parse_namespace_schema(value: &serde_json::Value) -> Result<serde_json::Value
                         .ok_or_else(|| format!("schema field '{name}': '{key}' must be a bool"))?;
                     canonical.insert(key.clone(), serde_json::json!(flag));
                 }
-                "analyzer" => {
+                "analyzer" | "search_analyzer" => {
                     let analyzers: Vec<String> = match v {
                         serde_json::Value::String(a) => vec![a.clone()],
                         serde_json::Value::Array(items) => items
@@ -12677,17 +13375,17 @@ fn parse_namespace_schema(value: &serde_json::Value) -> Result<serde_json::Value
                             .map(|a| a.as_str().map(str::to_owned))
                             .collect::<Option<_>>()
                             .ok_or_else(|| {
-                                format!("schema field '{name}': 'analyzer' must be strings")
+                                format!("schema field '{name}': '{key}' must be strings")
                             })?,
                         _ => {
                             return Err(format!(
-                                "schema field '{name}': 'analyzer' must be a list of strings"
+                                "schema field '{name}': '{key}' must be a list of strings"
                             ))
                         }
                     };
-                    canonical.insert("analyzer".into(), serde_json::json!(analyzers));
+                    canonical.insert(key.clone(), serde_json::json!(analyzers));
                 }
-                "stopwords" | "embedding" => {
+                "stopwords" | "search_stopwords" | "embedding" => {
                     canonical.insert(key.clone(), v.clone());
                 }
                 other => return Err(format!("schema field '{name}' has unknown key '{other}'")),
@@ -12778,9 +13476,17 @@ fn handle_create_namespace(body: &[u8], tenant: &str, state: &AppState) -> Strin
             }
         },
     };
-    let typed_schema: kosha_core::NamespaceSchema =
-        serde_json::from_value(schema.clone()).unwrap_or_default();
+    let typed_schema: kosha_core::NamespaceSchema = match serde_json::from_value(schema.clone()) {
+        Ok(s) => s,
+        Err(e) => return api_error(ErrorCode::InvalidArgument, &format!("invalid schema: {e}")),
+    };
+    if let Err(e) = typed_schema.resolve() {
+        return api_error(ErrorCode::InvalidArgument, &format!("invalid schema: {e}"));
+    }
     if let Err(e) = check_embedding_models(state, &typed_schema, None) {
+        return api_error(ErrorCode::InvalidArgument, &e);
+    }
+    if let Err(e) = synonyms::validate_schema_synonym_sets(state, tenant, &typed_schema) {
         return api_error(ErrorCode::InvalidArgument, &e);
     }
     let id = NamespaceId(tenant_namespace(tenant, name));
@@ -12835,7 +13541,7 @@ fn handle_create_namespace(body: &[u8], tenant: &str, state: &AppState) -> Strin
     drop(guard);
     let mut manifest = manifest;
     if typed_schema != kosha_core::NamespaceSchema::default() {
-        match state.indexer.set_schema(&id, typed_schema) {
+        match state.indexer.set_initial_schema(&id, typed_schema) {
             Ok(true) => {
                 if let Err(e) = state.publish_namespace(&id) {
                     return server_error("schema publication failed", &e);
@@ -12996,20 +13702,14 @@ fn check_field_values(documents: &[kosha_core::Document]) -> Result<(), String> 
 
 // ─── POST /index ────────────────────────────────────────────────────────────
 
-/// Base64 vector values (#822) become JSON arrays, and UUID fields (#825)
-/// canonical `Keyword`s, before anything reads them.
+/// Base64 vector values (#822) become JSON arrays, and `Uuid`, `Uint` and
+/// `Bytes` fields (#825) their stored forms (`kosha_core::normalize_written_field`),
+/// before anything reads them.
 fn normalize_base64_vectors(documents: &mut [kosha_core::Document]) -> Result<(), String> {
     for doc in documents {
         for field in &mut doc.fields {
-            if field.field_type == kosha_core::FieldType::Uuid {
-                field.value = kosha_core::canonical_uuid(&field.value).ok_or_else(|| {
-                    format!(
-                        "document {:?}: uuid field {:?}: {:?} is not a UUID",
-                        doc.id.0, field.name, field.value
-                    )
-                })?;
-                field.field_type = kosha_core::FieldType::Keyword;
-            }
+            kosha_core::normalize_written_field(field)
+                .map_err(|e| format!("document {:?}: {e}", doc.id.0))?;
             if field.field_type == kosha_core::FieldType::Vector {
                 kosha_core::normalize_vector_value(&mut field.value).map_err(|e| {
                     format!(
@@ -13033,6 +13733,8 @@ struct ServerIndexRequest {
     disable_backpressure: bool,
     #[serde(default)]
     append_only: bool,
+    #[serde(default)]
+    return_read_token: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -13045,6 +13747,8 @@ struct NamespacedIndexRequest {
     disable_backpressure: bool,
     #[serde(default)]
     append_only: bool,
+    #[serde(default)]
+    return_read_token: bool,
 }
 
 fn handle_index(body: &[u8], state: &AppState) -> String {
@@ -13056,22 +13760,24 @@ fn handle_index_with_mode(body: &[u8], state: &AppState, append_only: bool) -> S
         Ok(r) => r,
         Err(e) => return api_error(ErrorCode::InvalidArgument, &format!("invalid JSON: {e}")),
     };
-    match index_documents_direct(
+    match index_documents_with_token(
         request.namespace,
         request.documents,
         request.condition,
         request.disable_backpressure,
         append_only || request.append_only,
         state,
+        request.return_read_token,
     ) {
         Ok(resp) => json_ok(&resp),
-        Err(err_resp) => err_resp,
+        Err(err_resp) => err_resp.into_response(),
     }
 }
 
 /// Core indexing entrypoint shared by native HTTP `/documents`, legacy `/index`,
 /// and OpenSearch `_bulk` (`opensearch_docs::write_docs`) without redundant JSON
 /// round-trips. `Err` carries a ready-to-send HTTP error response.
+#[cfg(test)]
 pub(crate) fn index_documents_direct(
     ns: NamespaceId,
     documents: Vec<kosha_core::Document>,
@@ -13091,15 +13797,35 @@ pub(crate) fn index_documents_direct(
     .map_err(WriteError::into_response)
 }
 
-/// [`index_documents_direct`], keeping a failed sharded write's per-shard
+/// Core indexing entrypoint, keeping a failed sharded write's per-shard
 /// results ([`WriteError`]) for `_bulk`'s per-item statuses.
 pub(crate) fn index_documents(
+    ns: NamespaceId,
+    documents: Vec<kosha_core::Document>,
+    condition: Option<kosha_core::WriteCondition>,
+    disable_backpressure: bool,
+    append_only: bool,
+    state: &AppState,
+) -> Result<IndexResponse, WriteError> {
+    index_documents_with_token(
+        ns,
+        documents,
+        condition,
+        disable_backpressure,
+        append_only,
+        state,
+        false,
+    )
+}
+
+fn index_documents_with_token(
     ns: NamespaceId,
     mut documents: Vec<kosha_core::Document>,
     condition: Option<kosha_core::WriteCondition>,
     disable_backpressure: bool,
     append_only: bool,
     state: &AppState,
+    return_read_token: bool,
 ) -> Result<IndexResponse, WriteError> {
     if let Err(e) = normalize_base64_vectors(&mut documents) {
         return Err(api_error(ErrorCode::InvalidArgument, &e).into());
@@ -13111,6 +13837,22 @@ pub(crate) fn index_documents(
     // Its per-shard writes carry the token (`mode.entered`), so once in,
     // the write applies wholly; a refusal means none of it applied.
     let _gate = state.enter_write(&ns)?;
+    if return_read_token
+        && (!state.indexer.supports_read_tokens()
+            || state.indexer.shard_count(&ns).is_some()
+            || state.shard_forward.enabled
+            || state.placement.is_rendezvous()
+            || state.ingest_host.is_some()
+            || state.role == role::Role::Query
+            || (state.role == role::Role::Ingest
+                && state.wal_indexing == role::WalIndexingMode::Indexer))
+    {
+        return Err(api_error(
+            ErrorCode::InvalidArgument,
+            "return_read_token requires a local unsharded WAL-backed writer",
+        )
+        .into());
+    }
 
     let mut mode = write_mode(disable_backpressure, condition.as_ref());
     mode.entered = Some(_gate.token());
@@ -13121,6 +13863,9 @@ pub(crate) fn index_documents(
         let (count, results) =
             write_conditional_sharded(state, &ns, shards, condition, documents, false, mode)?;
         return Ok(IndexResponse {
+            read_token: return_read_token
+                .then(|| state.indexer.read_token(&ns))
+                .flatten(),
             indexed_count: count,
             namespace: ns,
             results: Some(results),
@@ -13131,11 +13876,20 @@ pub(crate) fn index_documents(
         .as_ref()
         .map(|m| m.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
     let results = match condition {
-        Some(ref condition) => Some(apply_condition(state, &ns, condition, &mut documents)?),
+        Some(ref condition) => Some(apply_condition(
+            state,
+            &ns,
+            condition,
+            false,
+            &mut documents,
+        )?),
         None => None,
     };
     if documents.is_empty() && results.is_some() {
         return Ok(IndexResponse {
+            read_token: return_read_token
+                .then(|| state.indexer.read_token(&ns))
+                .flatten(),
             indexed_count: 0,
             namespace: ns,
             results,
@@ -13155,6 +13909,9 @@ pub(crate) fn index_documents(
     record_routed_write(state, &ns, &logical_bytes, &vector_dimensions, &written);
     let count = written?;
     Ok(IndexResponse {
+        read_token: return_read_token
+            .then(|| state.indexer.read_token(&ns))
+            .flatten(),
         indexed_count: count,
         namespace: ns,
         results,
@@ -13221,8 +13978,13 @@ fn embed_documents(
             .iter()
             .map(|&(d, f)| documents[d].fields[f].value.as_str())
             .collect();
-        let vectors = embedding::embed_checked(embedder.as_ref(), spec, &texts)
-            .map_err(|e| api_error_status(e.status(), e.message()))?;
+        let vectors = embedding::embed_checked(
+            embedder.as_ref(),
+            spec,
+            &texts,
+            embedding::EmbedRole::Document,
+        )
+        .map_err(|e| api_error_status(e.status(), e.message()))?;
         for ((d, f), vector) in positions.into_iter().zip(vectors) {
             let value = &mut documents[d].fields[f];
             value.value = serde_json::to_string(&vector).unwrap_or_default();
@@ -13291,8 +14053,13 @@ fn resolve_knn_query_text(
         .embedders
         .get(&spec)
         .map_err(|e| api_error_status(e.status(), e.message()))?;
-    let mut vectors = embedding::embed_checked(embedder.as_ref(), &spec, &[text.as_str()])
-        .map_err(|e| api_error_status(e.status(), e.message()))?;
+    let mut vectors = embedding::embed_checked(
+        embedder.as_ref(),
+        &spec,
+        &[text.as_str()],
+        embedding::EmbedRole::Query,
+    )
+    .map_err(|e| api_error_status(e.status(), e.message()))?;
     knn.vector = vectors.pop().unwrap_or_default();
     knn.embedding_model = Some(spec.model);
     Ok(())
@@ -13504,7 +14271,7 @@ pub(crate) fn write_into_target(
     if let shard_forward::ForwardOutcome::Forwarded(res) =
         shard_forward::try_forward_write(state, root, target, &documents, replace, mode)
     {
-        return res;
+        return res.map_err(|response| forwarded_refusal(root, response, mode.replay_safe));
     }
     let write = if replace {
         replace_into
@@ -13570,7 +14337,9 @@ fn write_to_shards(
         let result = match shard_forward::try_forward_write(state, ns, &shard, &docs, replace, mode)
         {
             shard_forward::ForwardOutcome::Forwarded(Ok(n)) => Ok(n),
-            shard_forward::ForwardOutcome::Forwarded(Err(resp)) => Err(WriteFailure::from(resp)),
+            shard_forward::ForwardOutcome::Forwarded(Err(resp)) => Err(WriteFailure::from(
+                forwarded_refusal(ns, resp, mode.replay_safe),
+            )),
             shard_forward::ForwardOutcome::Local => write(state, &shard, docs, mode),
         };
         (shard, result.map(ShardWrite::plain))
@@ -14046,6 +14815,8 @@ fn index_into_with(
 #[derive(serde::Deserialize)]
 struct ExistsRequest {
     namespace: NamespaceId,
+    /// Strings or non-negative integers (#825).
+    #[serde(deserialize_with = "kosha_core::deserialize_document_ids")]
     ids: Vec<String>,
 }
 
@@ -14054,6 +14825,65 @@ fn handle_exists(body: &[u8], state: &AppState) -> String {
         Ok(r) => r,
         Err(e) => return api_error(ErrorCode::InvalidArgument, &format!("invalid JSON: {e}")),
     };
+
+    // Document-level security (#991): never leak existence of documents outside
+    // the principal's mandatory filter.
+    if let Some(mandatory) = authz::current_principal().and_then(|p| p.mandatory_filter) {
+        if request.ids.is_empty() {
+            return json_ok(&serde_json::json!({
+                "namespace": request.namespace.0,
+                "existing": Vec::<String>::new(),
+                "missing": Vec::<String>::new(),
+            }));
+        }
+        let view = match state.search_view(&request.namespace, unindexed::Consistency::Strong, None)
+        {
+            Ok(Some(v)) => v,
+            Ok(None) => return namespace_not_found(&request.namespace.0),
+            Err(resp) => return resp,
+        };
+        let mut existing = std::collections::HashSet::new();
+        for chunk in request.ids.chunks(kosha_core::DEFAULT_MAX_RESULTS.max(1)) {
+            let ids_clause = kosha_core::FilterClause::Ids {
+                ids: kosha_core::IdsFilter {
+                    values: chunk.to_vec(),
+                },
+            };
+            let filter = kosha_core::merge_mandatory_filter(Some(ids_clause), (*mandatory).clone());
+            let mut q = empty_search_query();
+            q.max_results = chunk.len();
+            q.filter = Some(filter);
+            q.source_includes = Some(Vec::new());
+            q.no_cache = Some(true);
+            match state.searcher.search(
+                &request.namespace,
+                &view.search,
+                &q,
+                Some(&view.search.tombstones),
+            ) {
+                Ok(res) => {
+                    for hit in res.results {
+                        existing.insert(hit.doc_id);
+                    }
+                }
+                Err(e) => return server_error("exists error", &e),
+            }
+        }
+        let mut present = Vec::new();
+        let mut missing = Vec::new();
+        for id in &request.ids {
+            if existing.contains(&kosha_core::DocumentId(id.clone())) {
+                present.push(id.clone());
+            } else {
+                missing.push(id.clone());
+            }
+        }
+        return json_ok(&serde_json::json!({
+            "namespace": request.namespace.0,
+            "existing": present,
+            "missing": missing,
+        }));
+    }
 
     let ids: Vec<kosha_core::DocumentId> = request
         .ids
@@ -14152,17 +14982,26 @@ fn conditional_write_mutex(namespace: &NamespaceId) -> Arc<Mutex<()>> {
 
 /// Evaluate `condition` against one target (unsharded namespace or one shard)
 /// under that target's [`conditional_write_mutex`].
-fn apply_condition_in(
+///
+/// Checks both live documents and active versioned delete tombstones (#948).
+/// Preserves the Phase V.1 fast path (columnar version-field lookup only) for
+/// normal writes, fetching full stored fields on demand only for `op: "lt"`
+/// candidates whose stored version equals the incoming version so identical
+/// retries can be reported as `"unchanged"`.
+pub(crate) fn apply_condition_in(
     state: &AppState,
     target: &NamespaceId,
     is_shard: bool,
     condition: &kosha_core::WriteCondition,
+    replace: bool,
     documents: &mut Vec<kosha_core::Document>,
 ) -> Result<Vec<kosha_core::WriteItemResult>, String> {
     let mut latest: HashMap<kosha_core::DocumentId, Vec<kosha_core::Field>> = HashMap::new();
+    let mut full_latest: HashMap<kosha_core::DocumentId, Vec<kosha_core::Field>> = HashMap::new();
+    let ids: Vec<kosha_core::DocumentId> = documents.iter().map(|d| d.id.clone()).collect();
+    let mut tombstones = state.indexer.versioned_tombstones_for(target, &ids);
     let skip_lookup = is_shard && state.indexer.manifest_version(target).is_none();
     if !skip_lookup {
-        let ids: Vec<kosha_core::DocumentId> = documents.iter().map(|d| d.id.clone()).collect();
         let existing = existing_ids_in(state, target, &ids)?;
         if !existing.is_empty() {
             if condition.not_exists {
@@ -14171,6 +15010,7 @@ fn apply_condition_in(
                 }
             } else {
                 let existing_ids: Vec<kosha_core::DocumentId> = existing.into_iter().collect();
+                hydrate_segments_for_condition_lookup(state, target, &existing_ids)?;
                 let found = state
                     .indexer
                     .latest_fields_for(target, &existing_ids, condition.field.as_deref())
@@ -14185,19 +15025,97 @@ fn apply_condition_in(
                         )
                     })?;
                 latest.extend(found);
+
+                // For `op: "lt"`, an identical retry at the exact same version
+                // reports `"unchanged"` (#948). Fetch full stored fields ONLY
+                // for existing ids where stored_version == incoming_version (or
+                // repeated ids in the same partial-replace batch) so normal
+                // writes keep the O(log N) columnar fast path.
+                if condition.op == Some(kosha_core::ConditionOp::Lt) {
+                    if let Some(field_name) = condition.field.as_deref() {
+                        let mut id_counts: HashMap<&kosha_core::DocumentId, usize> = HashMap::new();
+                        if replace {
+                            for doc in documents.iter() {
+                                *id_counts.entry(&doc.id).or_insert(0) += 1;
+                            }
+                        }
+                        let mut need_full: Vec<kosha_core::DocumentId> = Vec::new();
+                        let mut queued: std::collections::HashSet<&kosha_core::DocumentId> =
+                            std::collections::HashSet::new();
+                        for doc in documents.iter() {
+                            let Some(stored_fields) = latest.get(&doc.id) else {
+                                continue;
+                            };
+                            let duplicate_replace =
+                                replace && id_counts.get(&doc.id).copied().unwrap_or(0) > 1;
+                            let equal_version = stored_fields
+                                .iter()
+                                .rev()
+                                .find(|f| f.name == field_name)
+                                .zip(doc.fields.iter().rev().find(|f| f.name == field_name))
+                                .is_some_and(|(s, inc)| {
+                                    kosha_core::compare_condition_values(&s.value, &inc.value)
+                                        == Some(std::cmp::Ordering::Equal)
+                                });
+                            if (equal_version || duplicate_replace) && queued.insert(&doc.id) {
+                                need_full.push(doc.id.clone());
+                            }
+                        }
+                        if !need_full.is_empty() {
+                            let full = state
+                                .indexer
+                                .latest_fields_for(target, &need_full, None)
+                                .map_err(|e| {
+                                    write_error(
+                                        state,
+                                        target,
+                                        "condition lookup",
+                                        &e,
+                                        WriteMode::PLAIN,
+                                        WriteStage::Lookup,
+                                    )
+                                })?;
+                            for (id, fields) in full {
+                                latest.insert(id.clone(), fields.clone());
+                                full_latest.insert(id, fields);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
     let mut results = Vec::with_capacity(documents.len());
     let mut kept = Vec::with_capacity(documents.len());
     for doc in documents.drain(..) {
-        let applies = condition.holds(latest.get(&doc.id).map(Vec::as_slice), &doc.fields);
+        let stored = full_latest
+            .get(&doc.id)
+            .or_else(|| latest.get(&doc.id))
+            .map(Vec::as_slice);
+        let tombstone = if stored.is_some() {
+            None
+        } else {
+            tombstones.get(&doc.id)
+        };
+        let decision = condition.eval_upsert(stored, tombstone, &doc.fields, replace);
         results.push(kosha_core::WriteItemResult {
             id: doc.id.0.clone(),
-            status: if applies { "applied" } else { "skipped" }.into(),
+            status: decision.as_str().into(),
         });
-        if applies {
-            latest.insert(doc.id.clone(), doc.fields.clone());
+        if decision == kosha_core::WriteDecision::Applied {
+            tombstones.remove(&doc.id);
+            let next_fields = if replace {
+                match full_latest.get(&doc.id) {
+                    Some(prev) => {
+                        kosha_core::merge_document_fields(prev.clone(), doc.fields.clone())
+                    }
+                    None => doc.fields.clone(),
+                }
+            } else {
+                doc.fields.clone()
+            };
+            latest.insert(doc.id.clone(), next_fields.clone());
+            full_latest.insert(doc.id.clone(), next_fields);
             kept.push(doc);
         }
     }
@@ -14253,7 +15171,8 @@ fn write_conditional_sharded(
                 condition,
             )
         {
-            let (count, item_results) = res?;
+            let (count, item_results) =
+                res.map_err(|response| forwarded_refusal(root, response, mode.replay_safe))?;
             let paired: Vec<(usize, kosha_core::WriteItemResult)> =
                 indices.into_iter().zip(item_results).collect();
             return Ok::<(usize, Vec<(usize, kosha_core::WriteItemResult)>), String>((
@@ -14262,7 +15181,8 @@ fn write_conditional_sharded(
         }
         let lock = conditional_write_mutex(&shard_ns);
         let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let item_results = apply_condition_in(state, &shard_ns, true, condition, &mut shard_docs)?;
+        let item_results =
+            apply_condition_in(state, &shard_ns, true, condition, replace, &mut shard_docs)?;
         let count = if shard_docs.is_empty() {
             0
         } else {
@@ -14312,12 +15232,13 @@ fn apply_condition(
     state: &AppState,
     namespace: &NamespaceId,
     condition: &kosha_core::WriteCondition,
+    replace: bool,
     documents: &mut Vec<kosha_core::Document>,
 ) -> Result<Vec<kosha_core::WriteItemResult>, String> {
     condition
         .validate()
         .map_err(|e| api_error(ErrorCode::InvalidArgument, &e))?;
-    apply_condition_in(state, namespace, false, condition, documents)
+    apply_condition_in(state, namespace, false, condition, replace, documents)
 }
 
 fn existing_ids_in(
@@ -14345,23 +15266,20 @@ fn lookup_existing_ids(
     namespace: &NamespaceId,
     ids: &[kosha_core::DocumentId],
 ) -> Result<std::collections::HashSet<kosha_core::DocumentId>, (bool, String)> {
-    // Existence scans immutable segments, so materialize any S3-backed
-    // segment directories before entering the indexer lock. Batched across
-    // the whole manifest — see handle_index for why this isn't a per-segment
-    // loop.
+    // When `doc_id_fetcher` is installed (all S3-backed deployments),
+    // `Indexer::existing_ids` builds/updates the in-memory id index directly
+    // from each segment's tiny `DOC_ID_FILES` without downloading full
+    // segments or vector indexes. Only fall back to full-segment hydration
+    // when no doc-id fetcher is installed.
     #[cfg(feature = "s3")]
-    {
+    if !state.indexer.fetches_doc_ids() {
         if let Some(manifest) = state.indexer.manifest_cloned(namespace) {
             let paths: Vec<PathBuf> = manifest
                 .segments
                 .iter()
                 .map(|entry| manifest.segment_dir(&state.data_dir, namespace, &entry.segment_id))
                 .collect();
-            // Rewrite/lookup paths must see a segment's full fidelity,
-            // including vectors — unlike the search path, there's no
-            // per-call signal here for whether vectors matter, so always
-            // fetch them.
-            let outcome = state.ensure_segments_local(&paths, true);
+            let outcome = state.ensure_segments_local(&paths, false);
             if let Some(error) = hydration_error_response(&outcome) {
                 return Err((!outcome.shed && !outcome.missing.is_empty(), error));
             }
@@ -14375,27 +15293,384 @@ fn lookup_existing_ids(
     })
 }
 
+/// Hydrate only the specific flushed segments that hold `ids` before a
+/// conditional field lookup (`latest_fields_for`). Skips vector index files
+/// (`vector*.idx` / `vector*.offsets`) while keeping doc-store and filter
+/// columns local; retries once if a concurrent compaction retired a segment.
+fn hydrate_segments_for_condition_lookup(
+    state: &AppState,
+    namespace: &NamespaceId,
+    ids: &[kosha_core::DocumentId],
+) -> Result<(), String> {
+    #[cfg(feature = "s3")]
+    {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let version = state.indexer.published_version(namespace);
+        let first = hydrate_matched_segments_once(state, namespace, ids);
+        if matches!(&first, Err((true, _)))
+            && state.ingest_host.is_none()
+            && state.refresh_write_manifest(namespace).is_ok()
+            && state.indexer.published_version(namespace) > version
+        {
+            return hydrate_matched_segments_once(state, namespace, ids)
+                .map_err(|(_, response)| response);
+        }
+        first.map_err(|(_, response)| response)
+    }
+    #[cfg(not(feature = "s3"))]
+    {
+        let _ = (state, namespace, ids);
+        Ok(())
+    }
+}
+
+#[cfg(feature = "s3")]
+fn hydrate_matched_segments_once(
+    state: &AppState,
+    namespace: &NamespaceId,
+    ids: &[kosha_core::DocumentId],
+) -> Result<(), (bool, String)> {
+    let paths = state
+        .indexer
+        .segment_paths_for_ids(namespace, ids)
+        .map_err(|e| {
+            (
+                matches!(e, KoshaError::SegmentNotFound(_)),
+                server_error("condition lookup", &e),
+            )
+        })?;
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let outcome = state.ensure_segments_local(&paths, false);
+    if let Some(error) = hydration_error_response(&outcome) {
+        return Err((!outcome.shed && !outcome.missing.is_empty(), error));
+    }
+    Ok(())
+}
+
 // ─── POST /replace ──────────────────────────────────────────────────────────
 
-fn handle_replace(body: &[u8], state: &AppState) -> String {
-    let request: IndexRequest = match serde_json::from_slice(body) {
-        Ok(request) => request,
-        Err(error) => {
-            return api_error(
-                ErrorCode::InvalidArgument,
-                &format!("invalid JSON: {error}"),
-            )
+#[derive(Debug, serde::Deserialize)]
+struct WireReplaceField {
+    name: String,
+    #[serde(default)]
+    field_type: Option<kosha_core::FieldType>,
+    #[serde(default)]
+    value: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct WireReplaceDoc {
+    id: kosha_core::DocumentId,
+    #[serde(default)]
+    fields: Vec<WireReplaceField>,
+    #[serde(default)]
+    remove_fields: Vec<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct WireReplaceRequest {
+    namespace: NamespaceId,
+    documents: Vec<WireReplaceDoc>,
+    #[serde(default)]
+    condition: Option<kosha_core::WriteCondition>,
+    #[serde(default)]
+    disable_backpressure: bool,
+    /// When `true`, skip documents whose `id` does not currently exist rather
+    /// than creating a new document (#983).
+    #[serde(default)]
+    if_exists: bool,
+    /// Request-level field names to remove from every document in the batch (#983).
+    #[serde(default)]
+    remove_fields: Vec<String>,
+}
+
+struct ParsedReplaceRequest {
+    namespace: NamespaceId,
+    items: Vec<(kosha_core::Document, Vec<String>)>,
+    condition: Option<kosha_core::WriteCondition>,
+    disable_backpressure: bool,
+    if_exists: bool,
+    has_removals: bool,
+}
+
+fn parse_replace_request(body: &[u8]) -> Result<ParsedReplaceRequest, String> {
+    let raw: WireReplaceRequest = serde_json::from_slice(body).map_err(|error| {
+        api_error(
+            ErrorCode::InvalidArgument,
+            &format!("invalid JSON: {error}"),
+        )
+    })?;
+    if raw.if_exists && raw.condition.as_ref().is_some_and(|c| c.not_exists) {
+        return Err(api_error(
+            ErrorCode::InvalidArgument,
+            "if_exists cannot be combined with condition.not_exists",
+        ));
+    }
+    let mut items = Vec::with_capacity(raw.documents.len());
+    let mut has_removals = !raw.remove_fields.is_empty();
+    for doc in raw.documents {
+        let mut fields = Vec::with_capacity(doc.fields.len());
+        let mut removals = raw.remove_fields.clone();
+        removals.extend(doc.remove_fields);
+        for field in doc.fields {
+            match field.value {
+                None => {
+                    if field.name.is_empty() {
+                        return Err(api_error(
+                            ErrorCode::InvalidArgument,
+                            "field name cannot be empty",
+                        ));
+                    }
+                    removals.push(field.name);
+                }
+                Some(value) => {
+                    let Some(field_type) = field.field_type else {
+                        return Err(api_error(
+                            ErrorCode::InvalidArgument,
+                            &format!(
+                                "document '{}' field '{}' requires field_type when value is non-null",
+                                doc.id.0, field.name
+                            ),
+                        ));
+                    };
+                    fields.push(kosha_core::Field {
+                        name: field.name,
+                        field_type,
+                        value,
+                    });
+                }
+            }
         }
+        if !removals.is_empty() {
+            has_removals = true;
+        }
+        items.push((kosha_core::Document { id: doc.id, fields }, removals));
+    }
+    Ok(ParsedReplaceRequest {
+        namespace: raw.namespace,
+        items,
+        condition: raw.condition,
+        disable_backpressure: raw.disable_backpressure,
+        if_exists: raw.if_exists,
+        has_removals,
+    })
+}
+
+fn reconcile_replace_results(
+    base: &mut [kosha_core::WriteItemResult],
+    kept_indices: &[usize],
+    atomic_results: &[kosha_core::WriteItemResult],
+) {
+    for (&orig_idx, atomic) in kept_indices.iter().zip(atomic_results.iter()) {
+        if atomic.status != kosha_core::WriteDecision::Applied.as_str() {
+            if let Some(slot) = base.get_mut(orig_idx) {
+                slot.status = atomic.status.clone();
+            }
+        }
+    }
+}
+
+/// Execute `/replace` with `if_exists` and/or per-doc `remove_fields` on a
+/// single target (unsharded namespace or one shard) (#983).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_replace_in_target(
+    state: &AppState,
+    root: &NamespaceId,
+    target: &NamespaceId,
+    is_shard: bool,
+    mut items: Vec<(kosha_core::Document, Vec<String>)>,
+    if_exists: bool,
+    condition: Option<&kosha_core::WriteCondition>,
+    mode: WriteMode,
+) -> Result<(usize, Vec<kosha_core::WriteItemResult>), String> {
+    if let Some(response) = read_only_rejection(state, root) {
+        return Err(response);
+    }
+    let cond_mu = condition.map(|_| conditional_write_mutex(target));
+    let _cond_guard = cond_mu
+        .as_ref()
+        .map(|m| m.lock().unwrap_or_else(|p| p.into_inner()));
+
+    let mut cond_results: Option<Vec<kosha_core::WriteItemResult>> = None;
+    let mut kept_indices: Vec<usize> = (0..items.len()).collect();
+
+    if let Some(cond) = condition {
+        cond.validate()
+            .map_err(|e| api_error(ErrorCode::InvalidArgument, &e))?;
+        let mut docs_only: Vec<kosha_core::Document> =
+            items.iter().map(|(d, _)| d.clone()).collect();
+        let mut results = apply_condition_in(state, target, is_shard, cond, true, &mut docs_only)?;
+        let mut kept_items = Vec::with_capacity(docs_only.len());
+        let mut next_indices = Vec::with_capacity(docs_only.len());
+        for (idx, (res, item)) in results.iter_mut().zip(items).enumerate() {
+            if res.status == kosha_core::WriteDecision::Applied.as_str() {
+                kept_items.push(item);
+                next_indices.push(idx);
+            }
+        }
+        items = kept_items;
+        kept_indices = next_indices;
+        cond_results = Some(results);
+        if items.is_empty() {
+            return Ok((0, cond_results.unwrap_or_default()));
+        }
+    }
+
+    let mut docs_for_checks: Vec<kosha_core::Document> =
+        items.iter().map(|(d, _)| d.clone()).collect();
+    if let Some(shards) = state.indexer.shard_count(root) {
+        pin_sharded_vector_dims(state, root, shards, &docs_for_checks)?;
+    }
+    check_document_write(state, root, &docs_for_checks)?;
+    let logical_bytes = usage::documents_logical_bytes(&docs_for_checks);
+    embed_documents(state, root, &mut docs_for_checks)?;
+    check_embedded_dims(state, root, &docs_for_checks)?;
+    let vector_dimensions = state
+        .usage
+        .as_ref()
+        .map_or(0, |_| usage::documents_vector_dimensions(&docs_for_checks));
+    for ((doc, _), embedded) in items.iter_mut().zip(docs_for_checks) {
+        *doc = embedded;
+    }
+
+    let (written, atomic_results) = if let Some((tenant, limits)) = write_limits(state, root) {
+        if let Some(max) = limits.bytes_per_namespace {
+            state.tenant_limits.with_storage_admission(&tenant, || {
+                let docs_ref: Vec<kosha_core::Document> =
+                    items.iter().map(|(d, _)| d.clone()).collect();
+                check_namespace_storage(state, root, &tenant, max, &docs_ref, true)?;
+                replace_into_with_options(state, target, items, if_exists, mode)
+                    .map_err(|f| f.render(mode))
+            })?
+        } else {
+            replace_into_with_options(state, target, items, if_exists, mode)
+                .map_err(|f| f.render(mode))?
+        }
+    } else {
+        replace_into_with_options(state, target, items, if_exists, mode)
+            .map_err(|f| f.render(mode))?
     };
-    if let Err(response) = check_field_values(&request.documents) {
+
+    if written > 0 {
+        state.metrics.record_indexed(written as u64);
+        if let Some(meter) = state.usage.as_ref() {
+            meter.record_write(root, logical_bytes, written as u64, vector_dimensions);
+        }
+    }
+
+    let final_results = match cond_results {
+        Some(mut results) => {
+            reconcile_replace_results(&mut results, &kept_indices, &atomic_results);
+            results
+        }
+        None => atomic_results,
+    };
+    Ok((written, final_results))
+}
+
+fn replace_with_options_sharded(
+    state: &AppState,
+    root: &NamespaceId,
+    shards: u32,
+    items: Vec<(kosha_core::Document, Vec<String>)>,
+    if_exists: bool,
+    condition: Option<&kosha_core::WriteCondition>,
+    mode: WriteMode,
+) -> Result<(usize, Vec<kosha_core::WriteItemResult>), WriteError> {
+    if let Some(cond) = condition {
+        cond.validate()
+            .map_err(|e| api_error(ErrorCode::InvalidArgument, &e))?;
+    }
+    if let Some(response) = read_only_rejection(state, root) {
+        return Err(response.into());
+    }
+    let total_docs = items.len();
+    type ShardReplaceItem = (usize, kosha_core::Document, Vec<String>);
+    let mut grouped: std::collections::BTreeMap<u32, Vec<ShardReplaceItem>> = Default::default();
+    for (idx, (doc, removals)) in items.into_iter().enumerate() {
+        let shard = kosha_core::sharding::shard_for_document(&doc.id.0, shards);
+        grouped.entry(shard).or_default().push((idx, doc, removals));
+    }
+    let groups: Vec<(NamespaceId, Vec<ShardReplaceItem>)> = grouped
+        .into_iter()
+        .map(|(s, docs)| (kosha_core::sharding::shard_namespace(root, s), docs))
+        .collect();
+    if let Some(response) = sharded_write_backpressure(state, groups.iter().map(|(s, _)| s), mode) {
+        return Err(response.into());
+    }
+    let shard_names: Vec<NamespaceId> = groups.iter().map(|(s, _)| s.clone()).collect();
+    let per_shard = fan_out_shards(groups, |(shard_ns, shard_items)| {
+        let indices: Vec<usize> = shard_items.iter().map(|(i, _, _)| *i).collect();
+        let docs: Vec<kosha_core::Document> =
+            shard_items.iter().map(|(_, d, _)| d.clone()).collect();
+        let removals: Vec<Vec<String>> = shard_items.iter().map(|(_, _, r)| r.clone()).collect();
+        if let shard_forward::ForwardOutcome::Forwarded(res) =
+            shard_forward::try_forward_replace_with_options(
+                state, root, &shard_ns, &docs, &removals, if_exists, mode, condition,
+            )
+        {
+            let (count, item_results) =
+                res.map_err(|response| forwarded_refusal(root, response, mode.replay_safe))?;
+            let paired: Vec<(usize, kosha_core::WriteItemResult)> =
+                indices.into_iter().zip(item_results).collect();
+            return Ok::<(usize, Vec<(usize, kosha_core::WriteItemResult)>), String>((
+                count, paired,
+            ));
+        }
+        let paired_items: Vec<(kosha_core::Document, Vec<String>)> =
+            docs.into_iter().zip(removals).collect();
+        let (count, item_results) = apply_replace_in_target(
+            state,
+            root,
+            &shard_ns,
+            true,
+            paired_items,
+            if_exists,
+            condition,
+            mode,
+        )?;
+        let paired: Vec<(usize, kosha_core::WriteItemResult)> =
+            indices.into_iter().zip(item_results).collect();
+        Ok::<(usize, Vec<(usize, kosha_core::WriteItemResult)>), String>((count, paired))
+    });
+    let results = shard_names
+        .into_iter()
+        .zip(per_shard)
+        .map(|(shard, result)| {
+            let result = result.map(|(count, items)| ShardWrite { count, items });
+            (shard, result.map_err(WriteFailure::from))
+        })
+        .collect();
+    let mut total_written = 0usize;
+    let mut paired = Vec::with_capacity(total_docs);
+    for written in collect_shard_writes(shards, mode, results)? {
+        total_written += written.count;
+        paired.extend(written.items);
+    }
+    paired.sort_by_key(|(idx, _)| *idx);
+    let ordered = paired.into_iter().map(|(_, item)| item).collect();
+    Ok((total_written, ordered))
+}
+
+fn handle_replace(body: &[u8], state: &AppState) -> String {
+    let parsed = match parse_replace_request(body) {
+        Ok(parsed) => parsed,
+        Err(response) => return response,
+    };
+    let mut documents: Vec<kosha_core::Document> =
+        parsed.items.iter().map(|(d, _)| d.clone()).collect();
+    if let Err(response) = check_field_values(&documents) {
         return response;
     }
-    let namespace = request.namespace;
-    let mut documents = request.documents;
     if let Err(e) = normalize_base64_vectors(&mut documents) {
         return api_error(ErrorCode::InvalidArgument, &e);
     }
-    let mut mode = write_mode(request.disable_backpressure, request.condition.as_ref());
+    let namespace = parsed.namespace;
+    let mut mode = write_mode(parsed.disable_backpressure, parsed.condition.as_ref());
     // The root's delete gate (`delete_gate`), held across the routing (the
     // shard count is read below), the vector-dims pin, any condition check
     // and the fan-out: a write routed before a DELETE cannot land after it.
@@ -14405,13 +15680,60 @@ fn handle_replace(body: &[u8], state: &AppState) -> String {
         Err(response) => return response,
     };
     mode.entered = Some(_gate.token());
+
+    if parsed.if_exists || parsed.has_removals {
+        let items: Vec<(kosha_core::Document, Vec<String>)> = documents
+            .into_iter()
+            .zip(parsed.items.into_iter().map(|(_, r)| r))
+            .collect();
+        let report_results = parsed.condition.is_some() || parsed.if_exists;
+        if let Some(shards) = state.indexer.shard_count(&namespace) {
+            return match replace_with_options_sharded(
+                state,
+                &namespace,
+                shards,
+                items,
+                parsed.if_exists,
+                parsed.condition.as_ref(),
+                mode,
+            ) {
+                Ok((count, results)) => json_ok(&IndexResponse {
+                    read_token: None,
+                    indexed_count: count,
+                    namespace,
+                    results: report_results.then_some(results),
+                }),
+                Err(error) => error.into_response(),
+            };
+        }
+        return match apply_replace_in_target(
+            state,
+            &namespace,
+            &namespace,
+            false,
+            items,
+            parsed.if_exists,
+            parsed.condition.as_ref(),
+            mode,
+        ) {
+            Ok((count, results)) => json_ok(&IndexResponse {
+                read_token: None,
+                indexed_count: count,
+                namespace,
+                results: report_results.then_some(results),
+            }),
+            Err(response) => response,
+        };
+    }
+
     if let (Some(ref condition), Some(shards)) =
-        (&request.condition, state.indexer.shard_count(&namespace))
+        (&parsed.condition, state.indexer.shard_count(&namespace))
     {
         return match write_conditional_sharded(
             state, &namespace, shards, condition, documents, true, mode,
         ) {
             Ok((count, results)) => json_ok(&IndexResponse {
+                read_token: None,
                 indexed_count: count,
                 namespace,
                 results: Some(results),
@@ -14419,16 +15741,16 @@ fn handle_replace(body: &[u8], state: &AppState) -> String {
             Err(error) => error.into_response(),
         };
     }
-    let conditional_mu = request
+    let conditional_mu = parsed
         .condition
         .as_ref()
         .map(|_| conditional_write_mutex(&namespace));
     let _conditional = conditional_mu
         .as_ref()
         .map(|m| m.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
-    let results = match request.condition {
+    let results = match parsed.condition {
         Some(ref condition) => {
-            match apply_condition(state, &namespace, condition, &mut documents) {
+            match apply_condition(state, &namespace, condition, true, &mut documents) {
                 Ok(results) => Some(results),
                 Err(response) => return response,
             }
@@ -14437,6 +15759,7 @@ fn handle_replace(body: &[u8], state: &AppState) -> String {
     };
     if documents.is_empty() && results.is_some() {
         return json_ok(&IndexResponse {
+            read_token: None,
             indexed_count: 0,
             namespace,
             results,
@@ -14467,12 +15790,62 @@ fn handle_replace(body: &[u8], state: &AppState) -> String {
     );
     match written {
         Ok(count) => json_ok(&IndexResponse {
+            read_token: None,
             indexed_count: count,
             namespace,
             results,
         }),
         Err(error) => error.into_response(),
     }
+}
+
+/// `POST /replace` with atomic `if_exists` and/or per-doc `remove_fields` for
+/// one (unsharded or shard) namespace (#983).
+fn replace_into_with_options(
+    state: &AppState,
+    namespace: &NamespaceId,
+    items: Vec<(kosha_core::Document, Vec<String>)>,
+    if_exists: bool,
+    mode: WriteMode,
+) -> Result<(usize, Vec<kosha_core::WriteItemResult>), WriteFailure> {
+    let namespace = namespace.clone();
+    let _gate = state.ensure_writable_within(&namespace, mode.entered)?;
+    if let Some(response) = state
+        .unindexed_backpressure(&namespace)
+        .filter(|_| !mode.skip_backpressure)
+    {
+        return Err(response.into());
+    }
+
+    hydrate_replacement_segments(state, &namespace)?;
+
+    let (count, results) = {
+        let indexer = &state.indexer;
+        match indexer.replace_documents_with_options(namespace.clone(), items, if_exists) {
+            Ok(outcome) => outcome,
+            Err(KoshaError::InvalidQuery(message)) => {
+                return Err(api_error(ErrorCode::InvalidArgument, &message).into())
+            }
+            Err(error) => {
+                return Err(write_failure(
+                    state,
+                    &namespace,
+                    "replacement error",
+                    &error,
+                    WriteStage::Append,
+                ))
+            }
+        }
+    };
+    if count == 0 {
+        return Ok((0, results));
+    }
+    state.ensure_namespace_registered(&namespace);
+    if let Err(e) = state.publish_namespace(&namespace) {
+        return Err(write_publication_failure("publication failed", &e));
+    }
+
+    Ok((count, results))
 }
 
 /// `POST /replace` for one (unsharded or shard) namespace. `Err` carries a
@@ -14780,10 +16153,11 @@ fn run_idle_flush_tick(
         if state.flush_queue.active() {
             if pending {
                 state.flush_queue.push(&ns);
-            } else {
+                flushed.push(ns);
+            } else if !state.flush_queue.is_deferred(&ns) {
                 state.flush_queue.push_publish(&ns);
+                flushed.push(ns);
             }
-            flushed.push(ns);
             continue;
         }
         match flush_and_publish(state, &ns, false) {
@@ -14798,7 +16172,165 @@ fn run_idle_flush_tick(
     flushed
 }
 
-// ─── POST /delete (delete by query) ──────────────────────────────────────────
+// ─── POST /delete (delete by query, IDs, or version-checked IDs) ────────────
+
+enum DeleteTarget {
+    Filter(kosha_core::FilterClause),
+    Ids(Vec<kosha_core::DocumentId>),
+    Versioned {
+        condition: kosha_core::WriteCondition,
+        items: Vec<kosha_core::VersionedDeleteItem>,
+    },
+}
+
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("unknown panic")
+}
+
+fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+fn parse_delete_version(val: &serde_json::Value, context: &str) -> Result<String, String> {
+    match val {
+        serde_json::Value::String(s) => {
+            if s.is_empty() {
+                Err(format!("{context}: version must not be empty"))
+            } else {
+                Ok(s.clone())
+            }
+        }
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Ok(i.to_string())
+            } else if let Some(u) = n.as_u64() {
+                Ok(u.to_string())
+            } else if let Some(f) = n.as_f64().filter(|f| f.is_finite()) {
+                Ok(f.to_string())
+            } else {
+                Err(format!(
+                    "{context}: version must be a finite number or string"
+                ))
+            }
+        }
+        _ => Err(format!("{context}: version must be a string or number")),
+    }
+}
+
+fn parse_delete_target(body_val: &serde_json::Value) -> Result<DeleteTarget, String> {
+    let filter_val = body_val.get("filter").or_else(|| body_val.get("query"));
+    let ids_val = body_val.get("ids");
+    let items_val = body_val.get("items");
+    let condition_val = body_val.get("condition");
+    let versions_val = body_val.get("versions");
+
+    if let Some(v) = filter_val {
+        if ids_val.is_some()
+            || items_val.is_some()
+            || condition_val.is_some()
+            || versions_val.is_some()
+        {
+            return Err(
+                "cannot combine 'filter'/'query' with 'ids', 'items', 'condition', or 'versions'"
+                    .into(),
+            );
+        }
+        let filter: kosha_core::FilterClause =
+            serde_json::from_value(v.clone()).map_err(|e| format!("invalid filter: {e}"))?;
+        return Ok(DeleteTarget::Filter(filter));
+    }
+
+    if ids_val.is_some() && items_val.is_some() {
+        return Err("cannot specify both 'ids' and 'items'".into());
+    }
+
+    if let Some(items_raw) = items_val {
+        if versions_val.is_some() {
+            return Err("cannot combine 'items' with 'versions'".into());
+        }
+        let condition: kosha_core::WriteCondition = match condition_val {
+            Some(v) => {
+                serde_json::from_value(v.clone()).map_err(|e| format!("invalid condition: {e}"))?
+            }
+            None => return Err("conditional delete with 'items' requires 'condition'".into()),
+        };
+        condition.validate_for_delete()?;
+        let cond_field = condition.field.as_deref().unwrap_or("version");
+        let arr = items_raw
+            .as_array()
+            .ok_or_else(|| "'items' must be an array".to_string())?;
+        if arr.is_empty() {
+            return Err("'items' must not be empty".into());
+        }
+        let mut items = Vec::with_capacity(arr.len());
+        for (i, item) in arr.iter().enumerate() {
+            let obj = item
+                .as_object()
+                .ok_or_else(|| format!("items[{i}] must be an object"))?;
+            let id = obj
+                .get("id")
+                .and_then(kosha_core::DocumentId::from_json)
+                .filter(|id| !id.0.is_empty())
+                .ok_or_else(|| format!("items[{i}]: missing non-empty 'id'"))?;
+            let ver_val = obj
+                .get("version")
+                .or_else(|| obj.get(cond_field))
+                .ok_or_else(|| format!("items[{i}]: missing 'version'"))?;
+            let version = parse_delete_version(ver_val, &format!("items[{i}]"))?;
+            items.push(kosha_core::VersionedDeleteItem { id, version });
+        }
+        return Ok(DeleteTarget::Versioned { condition, items });
+    }
+
+    if let Some(ids_raw) = ids_val {
+        let arr = ids_raw
+            .as_array()
+            .ok_or_else(|| "'ids' must be an array".to_string())?;
+        if arr.is_empty() {
+            return Err("'ids' must not be empty".into());
+        }
+        let mut ids = Vec::with_capacity(arr.len());
+        for (i, entry) in arr.iter().enumerate() {
+            // A non-negative integer names the same document as its
+            // decimal string (#825).
+            let id = kosha_core::DocumentId::from_json(entry)
+                .filter(|id| !id.0.is_empty())
+                .ok_or_else(|| {
+                    format!("ids[{i}] must be a non-empty string or a non-negative integer")
+                })?;
+            ids.push(id);
+        }
+        if condition_val.is_some() || versions_val.is_some() {
+            let condition: kosha_core::WriteCondition = match condition_val {
+                Some(v) => serde_json::from_value(v.clone())
+                    .map_err(|e| format!("invalid condition: {e}"))?,
+                None => return Err("'versions' requires 'condition'".into()),
+            };
+            condition.validate_for_delete()?;
+            let versions_map = versions_val.and_then(|v| v.as_object()).ok_or_else(|| {
+                "conditional delete with 'ids' requires 'versions' object".to_string()
+            })?;
+            let mut items = Vec::with_capacity(ids.len());
+            for id in ids {
+                let ver_val = versions_map
+                    .get(&id.0)
+                    .ok_or_else(|| format!("missing version for id '{}'", id.0))?;
+                let version = parse_delete_version(ver_val, &format!("versions['{}']", id.0))?;
+                items.push(kosha_core::VersionedDeleteItem { id, version });
+            }
+            return Ok(DeleteTarget::Versioned { condition, items });
+        }
+        return Ok(DeleteTarget::Ids(ids));
+    }
+
+    Err("missing 'filter', 'query', 'ids', or 'items'".into())
+}
 
 fn handle_delete(body: &[u8], state: &AppState) -> String {
     let body_val: serde_json::Value = match serde_json::from_slice(body) {
@@ -14821,62 +16353,391 @@ fn handle_delete(body: &[u8], state: &AppState) -> String {
         Ok(gate) => gate,
         Err(response) => return response,
     };
-
-    // Extract filter from body — supports ES-style "query" field.
-    let filter_val = body_val.get("filter").or_else(|| body_val.get("query"));
-    let filter: kosha_core::FilterClause = match filter_val {
-        Some(v) => match serde_json::from_value(v.clone()) {
-            Ok(f) => f,
-            Err(e) => {
-                return api_error(ErrorCode::InvalidArgument, &format!("invalid filter: {e}"))
-            }
-        },
-        None => return api_error(ErrorCode::InvalidArgument, "missing 'filter' or 'query'"),
+    let target = match parse_delete_target(&body_val) {
+        Ok(t) => t,
+        Err(e) => return api_error(ErrorCode::InvalidArgument, &e),
     };
-
-    // Each (shard) namespace meters its own deletes as soon as they are
-    // applied (#348), so a later publish failure or another shard's error
-    // cannot drop deletes that did happen.
-    let deleted = match state.indexer.shard_count(&ns) {
-        None => delete_in(state, &ns, &ns, &filter, Some(_gate.token())),
-        // A sharded namespace (#207, sharding v2 P1-1 / P2-3): delete across all
-        // existing or peer-owned shards in parallel and sum counts.
-        Some(shards) => {
-            let active: Vec<NamespaceId> = kosha_core::sharding::shard_namespaces(&ns, shards)
-                .into_iter()
-                .filter(|shard| {
-                    state.indexer.manifest_version(shard).is_some()
-                        || shard_forward::resolve_peer_address(state, shard).is_some()
-                })
-                .collect();
-            let results = fan_out_shards(active, |shard| {
-                match shard_forward::try_forward_delete(state, &ns, &shard, &filter) {
-                    shard_forward::ForwardOutcome::Forwarded(res) => res,
-                    shard_forward::ForwardOutcome::Local => {
-                        delete_in(state, &shard, &ns, &filter, Some(_gate.token()))
-                    }
+    // Document-level security (#991): scope deletes to the principal's
+    // mandatory filter so a restricted credential cannot delete hidden rows.
+    let target =
+        if let Some(mandatory) = authz::current_principal().and_then(|p| p.mandatory_filter) {
+            match target {
+                DeleteTarget::Filter(filter) => DeleteTarget::Filter(
+                    kosha_core::merge_mandatory_filter(Some(filter), (*mandatory).clone()),
+                ),
+                DeleteTarget::Ids(ids) => {
+                    let ids_clause = kosha_core::FilterClause::Ids {
+                        ids: kosha_core::IdsFilter {
+                            values: ids.into_iter().map(|id| id.0).collect(),
+                        },
+                    };
+                    DeleteTarget::Filter(kosha_core::merge_mandatory_filter(
+                        Some(ids_clause),
+                        (*mandatory).clone(),
+                    ))
                 }
-            });
-            // A delete by filter is replay-safe: a retry deletes what is
-            // still there.
-            combine_shard_responses(results, |(count, _)| *count > 0, WriteMode::PLAIN).map(
-                |per_shard| {
-                    per_shard
-                        .into_iter()
-                        .fold((0usize, 0u64), |(c, b), (count, bytes)| {
-                            (c + count, b + bytes)
-                        })
-                },
-            )
+                DeleteTarget::Versioned { .. } => {
+                    return api_error(
+                        ErrorCode::PermissionDenied,
+                        "versioned deletes are not permitted with a document-level security filter",
+                    );
+                }
+            }
+        } else {
+            target
+        };
+
+    match target {
+        DeleteTarget::Filter(filter) => {
+            // Each (shard) namespace meters its own deletes as soon as they are
+            // applied (#348), so a later publish failure or another shard's error
+            // cannot drop deletes that did happen.
+            let deleted = match state.indexer.shard_count(&ns) {
+                None => delete_in(state, &ns, &ns, &filter, Some(_gate.token())),
+                // A sharded namespace (#207, sharding v2 P1-1 / P2-3): delete across all
+                // existing or peer-owned shards in parallel and sum counts.
+                Some(shards) => {
+                    let active: Vec<NamespaceId> =
+                        kosha_core::sharding::shard_namespaces(&ns, shards)
+                            .into_iter()
+                            .filter(|shard| {
+                                state.indexer.manifest_version(shard).is_some()
+                                    || shard_forward::resolve_peer_address(state, shard).is_some()
+                            })
+                            .collect();
+                    let results = fan_out_shards(active, |shard| {
+                        match shard_forward::try_forward_delete(state, &ns, &shard, &filter) {
+                            // A delete by filter is harmless to replay.
+                            shard_forward::ForwardOutcome::Forwarded(res) => {
+                                res.map_err(|response| forwarded_refusal(&ns, response, true))
+                            }
+                            shard_forward::ForwardOutcome::Local => {
+                                delete_in(state, &shard, &ns, &filter, Some(_gate.token()))
+                            }
+                        }
+                    });
+                    // A delete by filter is replay-safe: a retry deletes what is
+                    // still there.
+                    combine_shard_responses(results, |(count, _)| *count > 0, WriteMode::PLAIN).map(
+                        |per_shard| {
+                            per_shard
+                                .into_iter()
+                                .fold((0usize, 0u64), |(c, b), (count, bytes)| {
+                                    (c + count, b + bytes)
+                                })
+                        },
+                    )
+                }
+            };
+            match deleted {
+                Ok((count, _bytes)) => json_ok(&serde_json::json!({
+                    "deleted": count,
+                    "namespace": ns.0,
+                })),
+                Err(response) => response,
+            }
         }
-    };
-    match deleted {
-        Ok((count, _bytes)) => json_ok(&serde_json::json!({
-            "deleted": count,
-            "namespace": ns.0,
-        })),
-        Err(response) => response,
+        DeleteTarget::Ids(ids) => {
+            let deleted = match state.indexer.shard_count(&ns) {
+                None => delete_ids_in(state, &ns, &ns, false, &ids, Some(_gate.token())),
+                Some(shards) => {
+                    let mut grouped: std::collections::BTreeMap<u32, Vec<kosha_core::DocumentId>> =
+                        Default::default();
+                    for id in ids {
+                        let shard = kosha_core::sharding::shard_for_document(&id.0, shards);
+                        grouped.entry(shard).or_default().push(id);
+                    }
+                    let groups: Vec<(NamespaceId, Vec<kosha_core::DocumentId>)> = grouped
+                        .into_iter()
+                        .map(|(s, ids)| (kosha_core::sharding::shard_namespace(&ns, s), ids))
+                        .filter(|(shard, _)| {
+                            state.indexer.manifest_version(shard).is_some()
+                                || shard_forward::resolve_peer_address(state, shard).is_some()
+                        })
+                        .collect();
+                    let results = fan_out_shards(groups, |(shard, shard_ids)| {
+                        match shard_forward::try_forward_delete_ids(state, &ns, &shard, &shard_ids)
+                        {
+                            shard_forward::ForwardOutcome::Forwarded(res) => {
+                                res.map_err(|response| forwarded_refusal(&ns, response, true))
+                            }
+                            shard_forward::ForwardOutcome::Local => delete_ids_in(
+                                state,
+                                &shard,
+                                &ns,
+                                true,
+                                &shard_ids,
+                                Some(_gate.token()),
+                            ),
+                        }
+                    });
+                    combine_shard_responses(results, |(count, _)| *count > 0, WriteMode::PLAIN).map(
+                        |per_shard| {
+                            per_shard
+                                .into_iter()
+                                .fold((0usize, 0u64), |(c, b), (count, bytes)| {
+                                    (c + count, b + bytes)
+                                })
+                        },
+                    )
+                }
+            };
+            match deleted {
+                Ok((count, _bytes)) => json_ok(&serde_json::json!({
+                    "deleted": count,
+                    "namespace": ns.0,
+                })),
+                Err(response) => response,
+            }
+        }
+        DeleteTarget::Versioned { condition, items } => {
+            let outcome = match state.indexer.shard_count(&ns) {
+                None => delete_versioned_in(
+                    state,
+                    &ns,
+                    &ns,
+                    false,
+                    &condition,
+                    &items,
+                    Some(_gate.token()),
+                )
+                .map(|(deleted, _bytes, results)| (deleted, results)),
+                Some(shards) => delete_versioned_sharded(
+                    state,
+                    &ns,
+                    shards,
+                    &condition,
+                    items,
+                    Some(_gate.token()),
+                ),
+            };
+            match outcome {
+                Ok((count, results)) => json_ok(&serde_json::json!({
+                    "deleted": count,
+                    "namespace": ns.0,
+                    "results": results,
+                })),
+                Err(response) => response,
+            }
+        }
     }
+}
+
+/// Unconditional delete by IDs in one (unsharded or shard) namespace and publish.
+pub(crate) fn delete_ids_in(
+    state: &AppState,
+    ns: &NamespaceId,
+    metered_as: &NamespaceId,
+    is_shard: bool,
+    ids: &[kosha_core::DocumentId],
+    entered: Option<delete_gate::Entered>,
+) -> Result<(usize, u64), String> {
+    let _gate = state.ensure_writable_within(ns, entered)?;
+    if state.indexer.manifest_version(ns).is_none() && state.indexer.unindexed_usage(ns).0 == 0 {
+        return if is_shard {
+            Ok((0, 0))
+        } else {
+            Err(namespace_not_found(&ns.0))
+        };
+    }
+    let lock = conditional_write_mutex(ns);
+    let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+    let _ = existing_ids_in(state, ns, ids)?;
+    let outcome = state
+        .indexer
+        .delete_by_ids_measured(ns, ids, Vec::new())
+        .map_err(|e| server_error("delete error", &e))?;
+    if outcome.documents > 0 {
+        if let Some(meter) = state.usage.as_ref() {
+            meter.record_delete(metered_as, outcome.documents as u64, outcome.stored_bytes);
+        }
+        if let Err(e) = state.publish_namespace(ns) {
+            return Err(publication_error("deletion publication failed", &e));
+        }
+    }
+    Ok((outcome.documents, outcome.stored_bytes))
+}
+
+/// Version-checked delete by IDs in one (unsharded or shard) namespace (#948).
+///
+/// Acquires the same [`conditional_write_mutex`] as conditional upserts and
+/// replaces so check-and-write and check-and-delete never interleave on the
+/// same target. Persists versioned tombstones for every applied item even when
+/// no live document exists yet (preventing late stale writes from resurrecting
+/// deleted IDs).
+pub(crate) fn delete_versioned_in(
+    state: &AppState,
+    ns: &NamespaceId,
+    metered_as: &NamespaceId,
+    is_shard: bool,
+    condition: &kosha_core::WriteCondition,
+    items: &[kosha_core::VersionedDeleteItem],
+    entered: Option<delete_gate::Entered>,
+) -> Result<(usize, u64, Vec<kosha_core::WriteItemResult>), String> {
+    condition
+        .validate_for_delete()
+        .map_err(|e| api_error(ErrorCode::InvalidArgument, &e))?;
+    let _gate = state.ensure_writable_within(ns, entered)?;
+    if is_shard {
+        shard_forward::seed_shard_schema_from_root(state, metered_as, ns);
+    }
+    let lock = conditional_write_mutex(ns);
+    let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+
+    let ids: Vec<kosha_core::DocumentId> = items.iter().map(|it| it.id.clone()).collect();
+    let mut latest: HashMap<kosha_core::DocumentId, Vec<kosha_core::Field>> = HashMap::new();
+    let mut tombstones = state.indexer.versioned_tombstones_for(ns, &ids);
+    let skip_lookup =
+        state.indexer.manifest_version(ns).is_none() && state.indexer.unindexed_usage(ns).0 == 0;
+    if !skip_lookup {
+        let existing = existing_ids_in(state, ns, &ids)?;
+        if !existing.is_empty() {
+            let existing_ids: Vec<kosha_core::DocumentId> = existing.into_iter().collect();
+            hydrate_segments_for_condition_lookup(state, ns, &existing_ids)?;
+            let found = state
+                .indexer
+                .latest_fields_for(ns, &existing_ids, condition.field.as_deref())
+                .map_err(|e| {
+                    write_error(
+                        state,
+                        ns,
+                        "delete condition lookup",
+                        &e,
+                        WriteMode::PLAIN,
+                        WriteStage::Lookup,
+                    )
+                })?;
+            latest.extend(found);
+        }
+    }
+
+    let field_name = condition.field.as_deref().unwrap_or("version").to_owned();
+    let now_ms = unix_now_ms();
+    let mut results = Vec::with_capacity(items.len());
+    let mut applied_by_id: std::collections::BTreeMap<
+        String,
+        (kosha_core::DocumentId, kosha_core::VersionedTombstone),
+    > = std::collections::BTreeMap::new();
+    for item in items {
+        let stored = latest.get(&item.id).map(Vec::as_slice);
+        let tombstone = if stored.is_some() {
+            None
+        } else {
+            tombstones.get(&item.id)
+        };
+        let decision = condition.eval_delete(stored, tombstone, &item.version);
+        results.push(kosha_core::WriteItemResult {
+            id: item.id.0.clone(),
+            status: decision.as_str().into(),
+        });
+        if decision == kosha_core::WriteDecision::Applied {
+            latest.remove(&item.id);
+            let tomb = kosha_core::VersionedTombstone {
+                field: field_name.clone(),
+                version: item.version.clone(),
+                deleted_at_ms: now_ms,
+            };
+            tombstones.insert(item.id.clone(), tomb.clone());
+            applied_by_id.insert(item.id.0.clone(), (item.id.clone(), tomb));
+        }
+    }
+
+    if applied_by_id.is_empty() {
+        return Ok((0, 0, results));
+    }
+
+    if state.ensure_namespace_registered(ns) == registered::Registration::Created
+        && state.indexer.published_version(ns).is_some_and(|v| v > 0)
+    {
+        let pub_lock = state.publication_lock(ns);
+        let _pub_guard = pub_lock.lock().unwrap();
+        if state.discard_if_deleted_elsewhere(ns) {
+            state.ensure_namespace_registered(ns);
+        }
+    }
+
+    let applied_ids: Vec<kosha_core::DocumentId> =
+        applied_by_id.values().map(|(id, _)| id.clone()).collect();
+    let applied_tombstones: Vec<(kosha_core::DocumentId, kosha_core::VersionedTombstone)> =
+        applied_by_id.into_values().collect();
+
+    let outcome = state
+        .indexer
+        .delete_by_ids_measured(ns, &applied_ids, applied_tombstones)
+        .map_err(|e| server_error("delete error", &e))?;
+    if outcome.documents > 0 {
+        if let Some(meter) = state.usage.as_ref() {
+            meter.record_delete(metered_as, outcome.documents as u64, outcome.stored_bytes);
+        }
+    }
+    if let Err(e) = state.publish_namespace(ns) {
+        return Err(publication_error("deletion publication failed", &e));
+    }
+    Ok((outcome.documents, outcome.stored_bytes, results))
+}
+
+/// Version-checked delete across a sharded namespace (#948): routes every item
+/// to its target shard (including shards with no documents yet, so tombstones
+/// block late upserts), executes in parallel, and reassembles `results` in the
+/// caller's original request order.
+fn delete_versioned_sharded(
+    state: &AppState,
+    root: &NamespaceId,
+    shards: u32,
+    condition: &kosha_core::WriteCondition,
+    items: Vec<kosha_core::VersionedDeleteItem>,
+    entered: Option<delete_gate::Entered>,
+) -> Result<(usize, Vec<kosha_core::WriteItemResult>), String> {
+    let total_items = items.len();
+    let mut grouped: std::collections::BTreeMap<
+        u32,
+        Vec<(usize, kosha_core::VersionedDeleteItem)>,
+    > = Default::default();
+    for (idx, item) in items.into_iter().enumerate() {
+        let shard = kosha_core::sharding::shard_for_document(&item.id.0, shards);
+        grouped.entry(shard).or_default().push((idx, item));
+    }
+    let groups: Vec<(NamespaceId, Vec<(usize, kosha_core::VersionedDeleteItem)>)> = grouped
+        .into_iter()
+        .map(|(s, items)| (kosha_core::sharding::shard_namespace(root, s), items))
+        .collect();
+    let per_shard = fan_out_shards(groups, |(shard_ns, shard_items)| {
+        let indices: Vec<usize> = shard_items.iter().map(|(i, _)| *i).collect();
+        let raw_items: Vec<kosha_core::VersionedDeleteItem> =
+            shard_items.into_iter().map(|(_, it)| it).collect();
+        let (deleted, item_results) = match shard_forward::try_forward_versioned_delete(
+            state, root, &shard_ns, condition, &raw_items,
+        ) {
+            shard_forward::ForwardOutcome::Forwarded(res) => {
+                let (d, _bytes, results) =
+                    res.map_err(|response| forwarded_refusal(root, response, true))?;
+                (d, results)
+            }
+            shard_forward::ForwardOutcome::Local => {
+                let (d, _bytes, results) = delete_versioned_in(
+                    state, &shard_ns, root, true, condition, &raw_items, entered,
+                )?;
+                (d, results)
+            }
+        };
+        let paired: Vec<(usize, kosha_core::WriteItemResult)> =
+            indices.into_iter().zip(item_results).collect();
+        Ok::<(usize, Vec<(usize, kosha_core::WriteItemResult)>), String>((deleted, paired))
+    });
+    let combined = combine_shard_responses(
+        per_shard,
+        |(deleted, items)| *deleted > 0 || items.iter().any(|(_, r)| r.status == "applied"),
+        WriteMode::PLAIN,
+    )?;
+    let mut total_deleted = 0usize;
+    let mut paired = Vec::with_capacity(total_items);
+    for (deleted, items) in combined {
+        total_deleted += deleted;
+        paired.extend(items);
+    }
+    paired.sort_by_key(|(idx, _)| *idx);
+    let ordered = paired.into_iter().map(|(_, r)| r).collect();
+    Ok((total_deleted, ordered))
 }
 
 /// Delete by query in one (unsharded or shard) namespace and publish.
@@ -15073,7 +16934,7 @@ fn add_manifest_follow_stats(state: &AppState, ns: &NamespaceId, entry: &mut ser
 // ─── POST /search (JSON body, supports filters) ─────────────────────────────
 
 fn handle_search_post(body: &[u8], state: &AppState) -> String {
-    query_pool::run_search(|| observe_search(state, |obs| search_post(body, state, obs)))
+    observe_search(state, |obs| search_post(body, state, obs))
 }
 
 fn search_post(body: &[u8], state: &AppState, obs: &SearchObservation) -> String {
@@ -15123,10 +16984,50 @@ fn search_post_in(
             Err(e) => return api_error(ErrorCode::InvalidArgument, &e),
         };
 
+    let read_after: Option<kosha_core::snapshot::ReadToken> = match body_val.get("read_after") {
+        None => None,
+        Some(value) => match serde_json::from_value(value.clone()) {
+            Ok(token) => Some(token),
+            Err(e) => {
+                return api_error(
+                    ErrorCode::InvalidArgument,
+                    &format!("invalid read_after: {e}"),
+                )
+            }
+        },
+    };
+    if let Some(token) = &read_after {
+        if let Err(msg) = token.validate_for(&ns) {
+            return api_error(ErrorCode::InvalidArgument, msg);
+        }
+        if pinned.is_some() {
+            return api_error(
+                ErrorCode::InvalidArgument,
+                "read_after is not supported in msearch items",
+            );
+        }
+        if body_val
+            .get("consistency")
+            .and_then(|v| v.as_str())
+            .and_then(unindexed::Consistency::parse)
+            == Some(unindexed::Consistency::Eventual)
+        {
+            return api_error(
+                ErrorCode::InvalidArgument,
+                "read_after cannot be combined with eventual consistency",
+            );
+        }
+    }
     // Read-your-writes (#255): whether to also search unindexed writes.
     let consistency = match unindexed::Consistency::from_json(body_val.get("consistency")) {
         Ok(c) => c.unwrap_or_else(|| state.default_consistency()),
         Err(e) => return api_error(ErrorCode::InvalidArgument, &e),
+    };
+
+    let consistency = if read_after.is_some() {
+        unindexed::Consistency::Strong
+    } else {
+        consistency
     };
 
     if body_val.pointer("/rank_by/rrf").is_some() && body_val.get("query_text").is_none() {
@@ -15146,6 +17047,29 @@ fn search_post_in(
     if let Err(e) = query.validate() {
         return search_error_response(&e);
     }
+    // Enforce document- and field-level security (#991) BEFORE result-cache
+    // keying so restricted and unrestricted principals never share cache rows.
+    if let Some(principal) = authz::current_principal() {
+        if let Some(excluded) = principal.excluded_fields.as_deref() {
+            for spec in &compute {
+                if kosha_core::field_is_excluded(&spec.field, excluded) {
+                    return api_error(
+                        ErrorCode::PermissionDenied,
+                        &format!(
+                            "compute field '{}' is excluded by this credential's field-level security policy",
+                            spec.field
+                        ),
+                    );
+                }
+            }
+        }
+        if let Err(msg) = query.apply_dls_fls(
+            principal.mandatory_filter.as_deref(),
+            principal.excluded_fields.as_deref(),
+        ) {
+            return api_error(ErrorCode::PermissionDenied, &msg);
+        }
+    }
     // `knn.query_text` becomes `knn.vector` here (#209), before the cache
     // key and the searcher see the query.
     let subqueries = match &mut query.rank_by {
@@ -15162,13 +17086,17 @@ fn search_post_in(
         }
     }
     if let Some(default) = namespace_default_operator(state, &ns, max_staleness) {
-        if query.operator.is_none() && !query.query_text.trim().is_empty() {
+        if query.operator.is_none()
+            && (!query.query_text.trim().is_empty() || query.match_bool_prefix.is_some())
+        {
             query.operator = Some(default);
         }
         // RRF legs carry their own text and operator (#682).
         if let Some(kosha_core::RankBy::Fusion(fusion)) = &mut query.rank_by {
             for leg in &mut fusion.rrf.queries {
-                if leg.operator.is_none() && !leg.query_text.trim().is_empty() {
+                if leg.operator.is_none()
+                    && (!leg.query_text.trim().is_empty() || leg.match_bool_prefix.is_some())
+                {
                     leg.operator = Some(default);
                 }
             }
@@ -15208,12 +17136,20 @@ fn search_post_in(
     let view: &unindexed::SearchView = match pinned {
         Some(view) => view,
         None => {
-            owned_view = match state.search_view_for_query(
-                &ns,
-                consistency,
-                max_staleness,
-                Some(first_stage.as_ref().unwrap_or(&query)),
-            ) {
+            let resolved = match &read_after {
+                Some(token) => state.search_view_after(
+                    &ns,
+                    token,
+                    Some(first_stage.as_ref().unwrap_or(&query)),
+                ),
+                None => state.search_view_for_query(
+                    &ns,
+                    consistency,
+                    max_staleness,
+                    Some(first_stage.as_ref().unwrap_or(&query)),
+                ),
+            };
+            owned_view = match resolved {
                 Ok(Some(view)) => view,
                 Ok(None) => return namespace_not_found(&ns.0),
                 Err(response) => return response,
@@ -15236,6 +17172,19 @@ fn search_post_in(
         first_stage
     };
     let search_query = first_stage.as_ref().unwrap_or(&query);
+
+    let force_fresh_synonyms =
+        consistency == unindexed::Consistency::Strong || max_staleness == Some(Duration::ZERO);
+    let resolved_synonyms = match synonyms::resolve_for_schema(
+        state,
+        &ns,
+        searched.schema.as_ref(),
+        force_fresh_synonyms,
+    ) {
+        Ok(syns) => syns,
+        Err(e) => return server_error("synonym resolution failed", &e),
+    };
+    let synonym_fp = kosha_core::synonyms::synonyms_revision_fingerprint(&resolved_synonyms);
 
     let time_dependent = retention_straddling
         || query
@@ -15260,6 +17209,9 @@ fn search_post_in(
                 .collect();
             generations.sort_unstable();
             canonical.push_str(&serde_json::to_string(&generations).unwrap());
+            if !synonym_fp.is_empty() {
+                canonical.push_str(&synonym_fp);
+            }
             (ns.0.clone(), manifest.version, canonical)
         })
     } else {
@@ -15283,8 +17235,10 @@ fn search_post_in(
                 // A kNN-degraded answer is never inserted (see `cacheable`
                 // below), but a hit must not claim a degraded body warm
                 // either way.
+                let total_ms = t_request.elapsed().as_secs_f64() * 1e3;
                 let timings = dashboard::SearchTimings {
-                    total_ms: t_request.elapsed().as_secs_f64() * 1e3,
+                    total_ms,
+                    exec_ms: total_ms,
                     cached: true,
                     fully_cached: !degraded,
                     ..Default::default()
@@ -15338,6 +17292,7 @@ fn search_post_in(
         // need one of them; `covers` enforces that per-file-class check
         // instead of trusting a flat "namespace hydrated" bool.
         let needs_filters = query_filter_fields(search_query);
+        let scoring_needs = ScoringNeeds::for_query(search_query);
         let exact_quantized_vectors = fused
             && state.s3_storage.is_some()
             && search_query
@@ -15354,7 +17309,9 @@ fn search_post_in(
                 .lock()
                 .unwrap()
                 .get(&verdict_key)
-                .is_some_and(|v| v.covers(needs_filters.as_ref(), needs_vectors));
+                .is_some_and(|v| {
+                    v.covers_with_needs(needs_filters.as_ref(), needs_vectors, scoring_needs)
+                });
         let outcome = if cached_covers {
             // The cached verdict can only ever cover the *static* scoring
             // set (footers/TOCs/offsets/filters). Posting blobs are fetched
@@ -15412,13 +17369,17 @@ fn search_post_in(
                     .is_none_or(|pruned| pruned.is_empty())
                 && outcome.exact_knn_headers_missing == 0
             {
+                let verified_needs = ScoringNeeds {
+                    inverted: scoring_needs.inverted,
+                    doc_access: scoring_needs.doc_access && outcome.count_only_segments.is_empty(),
+                };
                 state
                     .completed_hydrations
                     .lock()
                     .unwrap()
                     .entry(verdict_key)
                     .or_default()
-                    .merge(needs_filters.as_ref(), needs_vectors);
+                    .merge_with_needs(needs_filters.as_ref(), needs_vectors, verified_needs);
             }
             outcome
         };
@@ -15485,10 +17446,6 @@ fn search_post_in(
         let stats = state.hydrate_page_docs(pages, &hydration_request, &rid, mode);
         page_fetch.lock().unwrap().add(&stats);
     };
-    #[cfg(feature = "s3")]
-    let doc_store_hydrator: DocStoreHydrator<'_> = Some(&ensure_doc_store);
-    #[cfg(not(feature = "s3"))]
-    let doc_store_hydrator: DocStoreHydrator<'_> = None;
     // kNN postings a segment probes but does not hold: fetched by range
     // into the span cache, on the same accountant (#245).
     #[cfg(feature = "s3")]
@@ -15524,15 +17481,26 @@ fn search_post_in(
         search_query
     };
 
-    match state.searcher.search_with_hydrators_and_pruning(
-        &ns,
-        searched,
-        effective_query,
-        tombstones,
-        doc_store_hydrator,
-        vector_fetch,
-        hydration.knn_pruned.as_ref(),
-    ) {
+    // Admission and initial hydration happen on the caller. Only admitted
+    // searches enter a lane; queued requests must not park scoring workers.
+    let scored = query_pool::run_search(|| {
+        #[cfg(feature = "s3")]
+        let doc_store_hydrator: DocStoreHydrator<'_> = Some(&ensure_doc_store);
+        #[cfg(not(feature = "s3"))]
+        let doc_store_hydrator: DocStoreHydrator<'_> = None;
+        state.searcher.search_with_hydrators_plan_and_synonyms(
+            &ns,
+            searched,
+            effective_query,
+            tombstones,
+            doc_store_hydrator,
+            vector_fetch,
+            hydration.knn_pruned.as_ref(),
+            (!hydration.count_only_segments.is_empty()).then_some(&hydration.count_only_segments),
+            &resolved_synonyms,
+        )
+    });
+    match scored {
         Ok((mut result, phases)) => {
             // Scoring is done; a reranker round trip must not hold a
             // scoring slot.
@@ -15572,6 +17540,9 @@ fn search_post_in(
                 phases.score_wall_ms,
                 result.knn_degraded_segments.unwrap_or(0),
             );
+            if state.pinned_pool {
+                state.pinning.qps.record(&ns.0);
+            }
             state.record_search_access(&ns, manifest, search_query, &phases, &hydration);
             state.record_cache_reads(&ns, manifest, search_query, &phases, cache_read_at);
             #[cfg(feature = "s3")]
@@ -15623,10 +17594,13 @@ fn search_post_in(
                     state.rerankers.record(&call);
                 }
             }
+            let total_ms = t_request.elapsed().as_secs_f64() * 1e3;
             let timings = dashboard::SearchTimings {
-                total_ms: t_request.elapsed().as_secs_f64() * 1e3,
+                total_ms,
+                exec_ms: (total_ms - queue_ms).max(0.0),
                 hydrate_ms,
                 queue_ms,
+                queue_wait_ms: queue_ms,
                 admit_ms: phases.admit_wall_ms,
                 bm25_stats_ms: phases.bm25_stats_ms,
                 score_ms: phases.score_wall_ms,
@@ -15683,12 +17657,12 @@ fn search_post_in(
                 if want_timings {
                     return with_search_timings(body, &timings);
                 }
-                return json_ok(&body);
+                return with_queue_wait_header(json_ok(&body), timings.queue_ms);
             }
             if want_timings {
                 return with_search_timings(response_body_json(&resp), &timings);
             }
-            resp
+            with_queue_wait_header(resp, timings.queue_ms)
         }
         Err(e) => {
             // A search failure (segment file IO error after eviction, or
@@ -15845,7 +17819,8 @@ fn search_plan(
     let text = !query.query_text.trim().is_empty()
         || query.match_phrase.is_some()
         || query.wildcard.is_some()
-        || query.fuzzy.is_some();
+        || query.fuzzy.is_some()
+        || query.match_bool_prefix.is_some();
     // `rank`/`rank_by`/multi-retriever RRF run their own lexical and vector
     // retrievers, so report both sections for them.
     let rrf = query.multi_rrf().is_some();
@@ -15873,6 +17848,7 @@ fn search_plan(
                 kosha_query::Bm25StatsUsed::Segment => "segment",
                 kosha_query::Bm25StatsUsed::SegmentFallback => "segment_fallback",
             },
+            "prefix_expansions_truncated": result.prefix_expansions_truncated,
         })),
         "knn": knn.then(|| serde_json::json!({
             "mode": phases.knn_mode.map(|mode| mode.as_str()),
@@ -15895,7 +17871,28 @@ fn with_search_timings(mut body: serde_json::Value, timings: &dashboard::SearchT
     if let Some(obj) = body.as_object_mut() {
         obj.insert("timings".into(), serde_json::json!(timings));
     }
-    json_ok(&body)
+    let resp = json_ok(&body);
+    insert_http_header(
+        resp,
+        "x-kosha-queue-wait-ms",
+        &format!("{:.2}", timings.queue_ms),
+    )
+}
+
+fn with_queue_wait_header(resp: String, queue_ms: f64) -> String {
+    if queue_ms > 0.0 {
+        insert_http_header(resp, "x-kosha-queue-wait-ms", &format!("{queue_ms:.2}"))
+    } else {
+        resp
+    }
+}
+
+fn insert_http_header(resp: String, name: &str, value: &str) -> String {
+    if let Some((head, body)) = resp.split_once("\r\n\r\n") {
+        format!("{head}\r\n{name}: {value}\r\n\r\n{body}")
+    } else {
+        resp
+    }
 }
 
 /// Whole-response cache for `POST /search` — see the cache block in
@@ -16169,7 +18166,7 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
         (Err(e), _) | (_, Err(e)) => return api_error(ErrorCode::InvalidArgument, &e),
     };
 
-    let query = SearchQuery {
+    let mut query = SearchQuery {
         sparse_knn: None,
         query_text,
         max_results,
@@ -16182,6 +18179,7 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
         aggs: std::collections::HashMap::new(),
         wildcard: None,
         fuzzy: None,
+        match_bool_prefix: None,
         match_phrase: None,
         knn: None,
         exact_total_hits: None,
@@ -16211,6 +18209,15 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
     if let Err(e) = query.validate() {
         return search_error_response(&e);
     }
+    if let Some(principal) = authz::current_principal() {
+        if let Err(msg) = query.apply_dls_fls(
+            principal.mandatory_filter.as_deref(),
+            principal.excluded_fields.as_deref(),
+        ) {
+            return api_error(ErrorCode::PermissionDenied, &msg);
+        }
+    }
+    let query = query;
     let consistency = match params.get("consistency") {
         None => state.default_consistency(),
         Some(raw) => match unindexed::Consistency::parse(raw) {
@@ -16272,6 +18279,7 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
         // bool.
         let verdict_key = (ns.0.clone(), manifest.version);
         let needs_filters = query_filter_fields(&query);
+        let scoring_needs = ScoringNeeds::for_query(&query);
         let needs_vectors_key = knn_verdict_key(&query);
         let needs_vectors = needs_vectors_key.as_deref();
         let cached_covers = state
@@ -16279,7 +18287,9 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
             .lock()
             .unwrap()
             .get(&verdict_key)
-            .is_some_and(|v| v.covers(needs_filters.as_ref(), needs_vectors));
+            .is_some_and(|v| {
+                v.covers_with_needs(needs_filters.as_ref(), needs_vectors, scoring_needs)
+            });
         let outcome = if cached_covers {
             // Posting blobs are per-query and outside the cached verdict —
             // see `handle_search_post` for the full rationale.
@@ -16309,13 +18319,17 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
                     .is_none_or(|pruned| pruned.is_empty())
                 && outcome.exact_knn_headers_missing == 0
             {
+                let verified_needs = ScoringNeeds {
+                    inverted: scoring_needs.inverted,
+                    doc_access: scoring_needs.doc_access && outcome.count_only_segments.is_empty(),
+                };
                 state
                     .completed_hydrations
                     .lock()
                     .unwrap()
                     .entry(verdict_key)
                     .or_default()
-                    .merge(needs_filters.as_ref(), needs_vectors);
+                    .merge_with_needs(needs_filters.as_ref(), needs_vectors, verified_needs);
             }
             outcome
         };
@@ -16353,10 +18367,6 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
         let stats = state.hydrate_page_docs(pages, &hydration_request, &rid, state.doc_read_mode);
         page_fetch.lock().unwrap().add(&stats);
     };
-    #[cfg(feature = "s3")]
-    let doc_store_hydrator: DocStoreHydrator<'_> = Some(&ensure_doc_store);
-    #[cfg(not(feature = "s3"))]
-    let doc_store_hydrator: DocStoreHydrator<'_> = None;
     // kNN postings a segment probes but does not hold: fetched by range
     // into the span cache, on the same accountant (#245).
     #[cfg(feature = "s3")]
@@ -16378,15 +18388,31 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
     #[cfg(not(feature = "s3"))]
     let vector_fetch: Option<kosha_query::VectorSpanFetch<'_>> = None;
 
-    match state.searcher.search_with_hydrators_and_pruning(
-        &ns,
-        searched,
-        &query,
-        tombstones,
-        doc_store_hydrator,
-        vector_fetch,
-        hydration.knn_pruned.as_ref(),
-    ) {
+    let resolved_synonyms =
+        match synonyms::resolve_for_schema(state, &ns, searched.schema.as_ref(), false) {
+            Ok(syns) => syns,
+            Err(e) => return server_error("synonym resolution failed", &e),
+        };
+    // Admission and initial hydration happen on the caller. Only admitted
+    // searches enter a lane; queued requests must not park scoring workers.
+    let scored = query_pool::run_search(|| {
+        #[cfg(feature = "s3")]
+        let doc_store_hydrator: DocStoreHydrator<'_> = Some(&ensure_doc_store);
+        #[cfg(not(feature = "s3"))]
+        let doc_store_hydrator: DocStoreHydrator<'_> = None;
+        state.searcher.search_with_hydrators_plan_and_synonyms(
+            &ns,
+            searched,
+            &query,
+            tombstones,
+            doc_store_hydrator,
+            vector_fetch,
+            hydration.knn_pruned.as_ref(),
+            (!hydration.count_only_segments.is_empty()).then_some(&hydration.count_only_segments),
+            &resolved_synonyms,
+        )
+    });
+    match scored {
         Ok((mut result, phases)) => {
             result.exhaustive_search_count = view.exhaustive_search_count();
             result.consistency_fallback = view.fallback.clone();
@@ -16522,16 +18548,17 @@ fn handle_index_with_ns_mode(
     // Falls back to the `Value` path for column-oriented payloads (`"columns"`)
     // or malformed requests so error messages remain identical.
     if let Ok(req) = serde_json::from_slice::<NamespacedIndexRequest>(body) {
-        return match index_documents_direct(
+        return match index_documents_with_token(
             NamespaceId(scoped_ns),
             req.documents,
             req.condition,
             req.disable_backpressure,
             append_only || req.append_only,
             state,
+            req.return_read_token,
         ) {
             Ok(resp) => json_ok(&resp),
-            Err(err_resp) => err_resp,
+            Err(err_resp) => err_resp.into_response(),
         };
     }
     let body_val: serde_json::Value = match serde_json::from_slice(body) {
@@ -16585,13 +18612,19 @@ fn columns_to_documents(mut body: serde_json::Value) -> Result<serde_json::Value
     let rows = ids.len();
     let mut seen = std::collections::HashSet::with_capacity(rows);
     for id in ids {
-        match id.as_str() {
-            Some(id) if !id.is_empty() => {
-                if !seen.insert(id) {
-                    return Err(format!("duplicate id {id:?} in `columns`"));
+        // `1` and `"1"` are one id (#825), so they are duplicates here too.
+        match kosha_core::DocumentId::from_json(id) {
+            Some(id) if !id.0.is_empty() => {
+                if !seen.insert(id.0.clone()) {
+                    return Err(format!("duplicate id {:?} in `columns`", id.0));
                 }
             }
-            _ => return Err("every `columns.id` must be a non-empty string".into()),
+            _ => {
+                return Err(
+                    "every `columns.id` must be a non-empty string or a non-negative integer"
+                        .into(),
+                )
+            }
         }
     }
     let mut fields = Vec::new();
@@ -16728,6 +18761,18 @@ fn handle_put_schema_with_ns(
     if let Err(e) = schema.validate_embeddings() {
         return api_error(ErrorCode::InvalidArgument, &format!("invalid schema: {e}"));
     }
+    // Distance metric is fixed at namespace creation (#815): changing it on an
+    // existing namespace is always a 400 (never online and never a 409).
+    if let Some(existing_manifest) = state.indexer.manifest_shared(&ns) {
+        let old_schema = existing_manifest
+            .schema
+            .as_ref()
+            .cloned()
+            .unwrap_or_default();
+        if let Some(conflict) = old_schema.distance_metric_conflict(&schema) {
+            return api_error(ErrorCode::InvalidArgument, &conflict);
+        }
+    }
     // Model pinning (#209): a field's embedding model cannot change while
     // vectors of the old one are indexed. Checked on every shard before
     // any manifest changes, so a refused change leaves none half-applied.
@@ -16755,6 +18800,9 @@ fn handle_put_schema_with_ns(
         &schema,
         previous.as_ref().and_then(|m| m.schema.as_ref()),
     ) {
+        return api_error(ErrorCode::InvalidArgument, &e);
+    }
+    if let Err(e) = synonyms::validate_schema_synonym_sets(state, tenant, &schema) {
         return api_error(ErrorCode::InvalidArgument, &e);
     }
     // Refused while a delete of it runs here (`delete_gate`); held to the answer.
@@ -16975,14 +19023,25 @@ fn handle_put_shards_with_ns(
 }
 
 /// `GET /v1/namespaces/{ns}/schema` — the namespace schema, `{}` if none.
-/// The namespace's pinning (G31, #808) as `/metadata` reports it.
-fn pinning_json(pinning: Option<kosha_core::Pinning>, state: &AppState) -> serde_json::Value {
-    match pinning {
-        Some(p) => serde_json::json!({
-            "replicas": p.replicas,
-            "pool": if state.pinned_pool_url.is_some() { "pinned" } else { "unconfigured" },
-        }),
-        None => serde_json::Value::Null,
+/// The namespace's pinning (G31, #808) as `/metadata` and `/stats` report it.
+fn pinning_json(
+    ns: &NamespaceId,
+    manifest_version: u64,
+    pinning: Option<kosha_core::Pinning>,
+    state: &AppState,
+) -> serde_json::Value {
+    pinning::pinning_status_json(ns, manifest_version, pinning, state)
+}
+
+/// Total stored bytes of `ns` (summing shards when `ns` is sharded).
+fn pinned_namespace_bytes(state: &AppState, ns: &NamespaceId) -> u64 {
+    if let Some(shards) = state.indexer.shard_count(ns) {
+        kosha_core::sharding::shard_namespaces(ns, shards)
+            .iter()
+            .map(|shard| usage::namespace_stored_bytes(state, shard).unwrap_or(0))
+            .fold(0u64, u64::saturating_add)
+    } else {
+        usage::namespace_stored_bytes(state, ns).unwrap_or(0)
     }
 }
 
@@ -16995,15 +19054,21 @@ fn handle_get_metadata_with_ns(namespace: &str, tenant: &str, state: &AppState) 
     match state.indexer.manifest_shared(&ns) {
         Some(manifest) => json_ok(&serde_json::json!({
             "namespace": namespace,
-            "pinning": pinning_json(manifest.schema.as_ref().and_then(|s| s.pinning), state),
+            "pinning": pinning_json(
+                &ns,
+                manifest.version,
+                manifest.schema.as_ref().and_then(|s| s.pinning),
+                state,
+            ),
         })),
         None => namespace_not_found(&ns.0),
     }
 }
 
-/// `POST /v1/namespaces/{ns}/metadata` with `{"pinning": {"replicas": N}}`
+/// `PATCH`/`POST /v1/namespaces/{ns}/metadata` with `{"pinning": {"replicas": N}}`
 /// (G31, #808): reserve `N` dedicated query replicas for the namespace.
-/// `N = 0` or `"pinning": null` unpins.
+/// `N = 0` or `"pinning": null` unpins. Enforces per-plan replica limits and
+/// rejects pod disk over-commit with `409 Conflict`.
 fn handle_put_metadata_with_ns(
     namespace: &str,
     tenant: &str,
@@ -17019,6 +19084,22 @@ fn handle_put_metadata_with_ns(
         Ok(pinning) => pinning,
         Err(e) => return api_error(ErrorCode::InvalidArgument, &e),
     };
+    // Enforce per-plan replica cap when configured (#808).
+    if let Some(p) = pinning {
+        if let Some(plan_max) = state.tenant_limits.max_pinned_replicas(tenant) {
+            if p.replicas > plan_max {
+                return ApiError::new(
+                    ErrorCode::PermissionDenied,
+                    format!(
+                        "pinning.replicas ({}) exceeds plan limit ({plan_max})",
+                        p.replicas
+                    ),
+                )
+                .detail("max_pinned_replicas", plan_max)
+                .into_raw();
+            }
+        }
+    }
     // Refused while a delete of it runs here (`delete_gate`); held to the answer.
     let _gate = match state.enter_write(&ns) {
         Ok(gate) => gate,
@@ -17027,13 +19108,76 @@ fn handle_put_metadata_with_ns(
     let Some(manifest) = state.indexer.manifest_shared(&ns) else {
         return namespace_not_found(&ns.0);
     };
+    // Over-commit check (#808): pinned bytes exceeding assigned pod disk
+    // capacity returns `409 Conflict` instead of silently evicting later.
+    if let Some(p) = pinning {
+        let live_members = state
+            .controller
+            .lock()
+            .unwrap()
+            .list_live_pinned_members()
+            .unwrap_or_default();
+        let fallback_cap = if state.pinning.config.capacity_override_bytes > 0 {
+            state.pinning.config.capacity_override_bytes
+        } else if state.pinned_pool {
+            state.cache.max_bytes().unwrap_or(0)
+        } else {
+            0
+        };
+        if !live_members.is_empty() || fallback_cap > 0 {
+            let target_bytes = pinned_namespace_bytes(state, &ns);
+            let all_ns = state.controller.lock().unwrap().list_namespaces();
+            let mut other_pinned: Vec<(String, u32, u64)> = Vec::new();
+            for other in all_ns {
+                if other == ns || kosha_core::sharding::shard_index_of(&other).is_some() {
+                    continue;
+                }
+                let other_p = state
+                    .controller
+                    .lock()
+                    .unwrap()
+                    .try_manifest_cloned(&other)
+                    .ok()
+                    .flatten()
+                    .and_then(|m| m.schema.and_then(|s| s.pinning))
+                    .or_else(|| {
+                        state
+                            .indexer
+                            .manifest_shared(&other)
+                            .and_then(|m| m.schema.as_ref().and_then(|s| s.pinning))
+                    });
+                if let Some(op) = other_p {
+                    let bytes = pinned_namespace_bytes(state, &other);
+                    other_pinned.push((other.0, op.replicas, bytes));
+                }
+            }
+            if let Err(over) = pinning::check_overcommit(
+                &ns.0,
+                p.replicas,
+                target_bytes,
+                &other_pinned,
+                &live_members,
+                fallback_cap,
+            ) {
+                return ApiError::new(ErrorCode::Conflict, over.to_string())
+                    .detail("member_id", over.member_id)
+                    .detail("required_bytes", over.required_bytes)
+                    .detail("capacity_bytes", over.capacity_bytes)
+                    .into_raw();
+            }
+        }
+    }
     let mut schema = manifest.schema.clone().unwrap_or_default();
+    let mut version = manifest.version;
     if schema.pinning != pinning {
         schema.pinning = pinning;
         match state.indexer.set_schema(&ns, schema) {
             Ok(true) => {
                 if let Err(e) = state.publish_namespace(&ns) {
                     return publication_error("publication failed", &e);
+                }
+                if let Some(updated) = state.indexer.manifest_shared(&ns) {
+                    version = updated.version;
                 }
             }
             Ok(false) => {}
@@ -17042,7 +19186,7 @@ fn handle_put_metadata_with_ns(
     }
     json_ok(&serde_json::json!({
         "namespace": namespace,
-        "pinning": pinning_json(pinning, state),
+        "pinning": pinning_json(&ns, version, pinning, state),
     }))
 }
 
@@ -17096,10 +19240,8 @@ fn handle_search_post_with_ns(
 ) -> String {
     // Observed here rather than through `handle_search_post`, so a body
     // rejected before it reaches the search is still counted.
-    let response = query_pool::run_search(|| {
-        observe_search(state, |obs| {
-            search_post_with_ns(namespace, tenant, body, state, obs)
-        })
+    let response = observe_search(state, |obs| {
+        search_post_with_ns(namespace, tenant, body, state, obs)
     });
     maybe_sample_recall(namespace, tenant, body, &response, state);
     response
@@ -17183,15 +19325,13 @@ fn maybe_sample_recall(
             // Not through `observe_search`: the replay is not a tenant query
             // and is neither metered nor counted in the search metrics.
             let body = query.to_string();
-            let exact = query_pool::run_search(|| {
-                search_post_with_ns(
-                    &namespace,
-                    &tenant,
-                    body.as_bytes(),
-                    &state,
-                    &SearchObservation::default(),
-                )
-            });
+            let exact = search_post_with_ns(
+                &namespace,
+                &tenant,
+                body.as_bytes(),
+                &state,
+                &SearchObservation::default(),
+            );
             if let Some(exact) = response_doc_ids(&exact) {
                 if let Some(recall) = recall_at(&ann, &exact) {
                     let found = (recall * exact.len() as f64).round() as usize;
@@ -17346,21 +19486,20 @@ fn msearch_one(
     state: &AppState,
     view: &unindexed::SearchView,
 ) -> serde_json::Value {
-    let response =
-        if query.get("consistency").is_some() || query.get("max_staleness_seconds").is_some() {
-            api_error(
-                ErrorCode::InvalidArgument,
-                "set 'consistency' and 'max_staleness_seconds' on the msearch body: \
+    let response = if query.get("consistency").is_some()
+        || query.get("max_staleness_seconds").is_some()
+    {
+        api_error(
+            ErrorCode::InvalidArgument,
+            "set 'consistency' and 'max_staleness_seconds' on the msearch body: \
              every query of a batch reads one snapshot",
-            )
-        } else {
-            match scope_body_to_namespace(query.clone(), scoped_ns) {
-                Ok(body) => query_pool::run_search(|| {
-                    observe_search(state, |obs| search_post_in(&body, state, obs, Some(view)))
-                }),
-                Err(response) => response,
-            }
-        };
+        )
+    } else {
+        match scope_body_to_namespace(query.clone(), scoped_ns) {
+            Ok(body) => observe_search(state, |obs| search_post_in(&body, state, obs, Some(view))),
+            Err(response) => response,
+        }
+    };
     let status = response
         .split(' ')
         .nth(1)
@@ -17391,6 +19530,184 @@ fn search_post_with_ns(
         Err(resp) => return resp,
     };
     search_post(&modified_body, state, obs)
+}
+
+/// `POST /v1/namespaces/{namespace}/complete` (#945): return the top-N
+/// distinct values of a filterable string field matching a prefix, ranked by
+/// an optional numeric `weight_field` (or live document count).
+pub(crate) fn handle_complete_with_ns(
+    namespace: &str,
+    tenant: &str,
+    body: &[u8],
+    state: &AppState,
+) -> String {
+    let scoped_ns = tenant_namespace(tenant, namespace);
+    let mut body_val: serde_json::Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(_) => return api_error(ErrorCode::InvalidArgument, "invalid JSON"),
+    };
+    let Some(obj) = body_val.as_object_mut() else {
+        return api_error(
+            ErrorCode::InvalidArgument,
+            "request body must be a JSON object",
+        );
+    };
+    obj.remove("namespace");
+    let consistency_val = obj.remove("consistency");
+    let consistency = match unindexed::Consistency::from_json(consistency_val.as_ref()) {
+        Ok(c) => c.unwrap_or_else(|| state.default_consistency()),
+        Err(e) => return api_error(ErrorCode::InvalidArgument, &e),
+    };
+    let staleness_val = obj.remove("max_staleness_seconds");
+    let max_staleness = match manifest_follow::parse_max_staleness(staleness_val.as_ref()) {
+        Ok(v) => v,
+        Err(e) => return api_error(ErrorCode::InvalidArgument, &e),
+    };
+    let mut req: kosha_core::CompleteRequest = match serde_json::from_value(body_val) {
+        Ok(r) => r,
+        Err(e) => {
+            return api_error(
+                ErrorCode::InvalidQuery,
+                &format!("invalid complete query: {e}"),
+            )
+        }
+    };
+    if let Err(e) = req.validate() {
+        return api_error(ErrorCode::InvalidQuery, &e);
+    }
+    // Enforce DLS/FLS on `/complete` (#991).
+    if let Some(principal) = authz::current_principal() {
+        if let Some(excluded) = principal.excluded_fields.as_deref() {
+            if kosha_core::field_is_excluded(&req.field, excluded) {
+                return api_error(
+                    ErrorCode::PermissionDenied,
+                    &format!(
+                        "field '{}' is excluded by this credential's field-level security policy",
+                        req.field
+                    ),
+                );
+            }
+            if let Some(ref wf) = req.weight_field {
+                if kosha_core::field_is_excluded(wf, excluded) {
+                    return api_error(
+                        ErrorCode::PermissionDenied,
+                        &format!(
+                            "weight_field '{}' is excluded by this credential's field-level security policy",
+                            wf
+                        ),
+                    );
+                }
+            }
+        }
+        if let Some(mandatory) = principal.mandatory_filter.as_deref() {
+            req.filter = Some(kosha_core::merge_mandatory_filter(
+                req.filter.take(),
+                mandatory.clone(),
+            ));
+        }
+    }
+    let ns = NamespaceId(scoped_ns);
+    let view = match state.search_view(&ns, consistency, max_staleness) {
+        Ok(Some(v)) => v,
+        Ok(None) => return namespace_not_found(&ns.0),
+        Err(resp) => return resp,
+    };
+    if let Some(ref schema) = view.base.schema {
+        if schema.store_only(&req.field) {
+            return api_error(
+                ErrorCode::InvalidQuery,
+                &format!("field {:?} is store-only (indexed: false)", req.field),
+            );
+        }
+        if let Some(ref wf) = req.weight_field {
+            if schema.store_only(wf) {
+                return api_error(
+                    ErrorCode::InvalidQuery,
+                    &format!("weight_field {:?} is store-only (indexed: false)", wf),
+                );
+            }
+        }
+    }
+    #[cfg(feature = "s3")]
+    if state.s3_storage.is_some() {
+        // Hydrate only the filter columns needed by `/complete` (`field`,
+        // optional `weight_field`, and any fields in `filter`).
+        let mut sort = vec![kosha_core::SortSpec {
+            fields: HashMap::from([(
+                req.field.clone(),
+                kosha_core::SortOrder {
+                    order: "asc".into(),
+                    missing: None,
+                },
+            )]),
+            geo_distance: None,
+        }];
+        if let Some(ref wf) = req.weight_field {
+            sort.push(kosha_core::SortSpec {
+                fields: HashMap::from([(
+                    wf.clone(),
+                    kosha_core::SortOrder {
+                        order: "desc".into(),
+                        missing: None,
+                    },
+                )]),
+                geo_distance: None,
+            });
+        }
+        let hydration_query = SearchQuery {
+            query_text: String::new(),
+            max_results: 0,
+            from: 0,
+            bm25_params: Default::default(),
+            filter: req.filter.clone(),
+            sort,
+            search_after: None,
+            highlight: None,
+            aggs: HashMap::new(),
+            wildcard: None,
+            fuzzy: None,
+            match_bool_prefix: None,
+            match_phrase: None,
+            knn: None,
+            sparse_knn: None,
+            exact_total_hits: None,
+            total_hits_cap: None,
+            operator: None,
+            no_cache: Some(true),
+            collapse: None,
+            limit_per: None,
+            source_includes: None,
+            source_excludes: None,
+            rank: None,
+            mode: None,
+            fields: Vec::new(),
+            rank_by: None,
+            rerank: None,
+        };
+        let hydration_request = Arc::new(RequestHydration::new(state.hydrate_request_max_bytes));
+        let mut segment_pins = state.pin_search_footers(&ns, &view.base);
+        let outcome = state.hydrate_segments_for_search(
+            &ns,
+            &view.base,
+            &hydration_query,
+            &hydration_request,
+            Some((&mut segment_pins, &view.search)),
+        );
+        if let Some(resp) = hydration_error_response(&outcome) {
+            return resp;
+        }
+    }
+    let mut res =
+        match state
+            .searcher
+            .complete(&ns, &view.search, &req, Some(&view.search.tombstones))
+        {
+            Ok(r) => r,
+            Err(KoshaError::InvalidQuery(msg)) => return api_error(ErrorCode::InvalidQuery, &msg),
+            Err(e) => return api_error(ErrorCode::Internal, &format!("complete error: {e}")),
+        };
+    res.exhaustive_search_count = view.exhaustive_search_count();
+    json_ok(&res)
 }
 
 fn handle_flush_with_ns(namespace: &str, tenant: &str, body: &[u8], state: &AppState) -> String {
@@ -17684,11 +20001,13 @@ fn handle_namespace_stats(namespace: &str, tenant: &str, state: &AppState) -> St
         "version": manifest.version,
         "manifest_version": manifest.version,
     });
-    if let Some(manifest) = state
-        .indexer
-        .manifest_shared(&NamespaceId(tenant_namespace(tenant, namespace)))
-    {
-        body["pinning"] = pinning_json(manifest.schema.as_ref().and_then(|s| s.pinning), state);
+    if let Some(manifest) = state.indexer.manifest_shared(&root_id) {
+        body["pinning"] = pinning_json(
+            &root_id,
+            manifest.version,
+            manifest.schema.as_ref().and_then(|s| s.pinning),
+            state,
+        );
     }
     // This pod's flush and publish figures, when it writes the namespace (#785).
     if let Some(ingest) = state.ingest_stats.namespace(&root_id) {
@@ -17911,6 +20230,20 @@ fn handle_backfill_offset_tables(body: &[u8], tenant: &str, state: &AppState) ->
             .unwrap_or(false);
     if inverted_prefix_mode {
         return handle_backfill_inverted_prefix(&req, ns, &manifest, state);
+    }
+    let filter_columns_mode = req
+        .get("mode")
+        .and_then(|v| v.as_str())
+        .is_some_and(|m| m.eq_ignore_ascii_case("filter_columns"));
+    if filter_columns_mode {
+        return handle_backfill_filter_columns(&req, ns, &manifest, state);
+    }
+    let prune_placeholders_mode = req
+        .get("mode")
+        .and_then(|v| v.as_str())
+        .is_some_and(|m| m.eq_ignore_ascii_case("prune_placeholder_vectors"));
+    if prune_placeholders_mode {
+        return handle_backfill_prune_placeholder_vectors(&req, ns, &manifest, state);
     }
     let total = manifest.segments.len();
 
@@ -18357,6 +20690,732 @@ fn handle_backfill_inverted_prefix(
     }))
 }
 
+/// In-place v1 (`filters.bin`) -> v2 columnar (`filters.toc` + `filters-NNN.col`)
+/// backfill for existing segments (`POST /v1/admin/backfill-offset-tables` with
+/// `{"namespace": "...", "mode": "filter_columns"}`).
+///
+/// Expands sharded namespaces automatically across all `_shard-XXXX` shards,
+/// downloads only `footer.json` and `filters.bin` per segment, rewrites them in
+/// place with [`SegmentReader::rewrite_filters_to_columnar`], uploads
+/// `filters-*.col` -> `filters.toc` -> `footer.json` + `_COMMIT` in safe reader
+/// order (leaving `filters.bin` intact for older manifest readers), and
+/// publishes updated manifests with `footer_crc32` so query pods switch to
+/// per-column hydration automatically.
+fn handle_backfill_filter_columns(
+    req: &serde_json::Value,
+    ns: NamespaceId,
+    root_manifest: &kosha_core::Manifest,
+    state: &AppState,
+) -> String {
+    let concurrency = req
+        .get("concurrency")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(8)
+        .clamp(1, 32) as usize;
+    let wait = req.get("wait").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    let targets: Vec<NamespaceId> = match state.indexer.shard_count(&ns) {
+        Some(shards) => {
+            let mut v = kosha_core::sharding::shard_namespaces(&ns, shards);
+            if !root_manifest.segments.is_empty() {
+                v.insert(0, ns.clone());
+            }
+            v
+        }
+        None => vec![ns.clone()],
+    };
+    let total_segments: usize = targets
+        .iter()
+        .filter_map(|t| state.indexer.manifest_cloned(t))
+        .map(|m| m.segments.len())
+        .sum();
+
+    let ns_name = ns.0.clone();
+    let job_key = format!("fc:{ns_name}");
+    {
+        let mut jobs = state.backfill_jobs.lock().unwrap();
+        if !jobs.insert(job_key.clone()) {
+            return json_ok(&serde_json::json!({
+                "namespace": ns_name,
+                "mode": "filter_columns",
+                "status": "already_running",
+                "shards": targets.len(),
+                "segments": total_segments,
+            }));
+        }
+    }
+
+    let shards_count = targets.len();
+    let run_ns_name = ns_name.clone();
+    let run_job_key = job_key.clone();
+    let run = move |state: &AppState| -> (usize, usize, usize, usize) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let converted = AtomicUsize::new(0);
+        let skipped = AtomicUsize::new(0);
+        let failed = AtomicUsize::new(0);
+        let mut published_shards = 0usize;
+
+        for shard_ns in &targets {
+            let Some(manifest) = state.indexer.manifest_cloned(shard_ns) else {
+                continue;
+            };
+            let shard_total = manifest.segments.len();
+            if shard_total == 0 {
+                continue;
+            }
+            let next_idx = AtomicUsize::new(0);
+            let updated_footers: Mutex<Vec<(kosha_core::Footer, u32)>> = Mutex::new(Vec::new());
+            let worker_count = concurrency.min(shard_total);
+
+            std::thread::scope(|scope| {
+                for _ in 0..worker_count {
+                    scope.spawn(|| loop {
+                        let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if i >= shard_total {
+                            break;
+                        }
+                        let entry = &manifest.segments[i];
+                        if manifest.is_inherited_segment(shard_ns, &entry.segment_id)
+                            || manifest
+                                .segment_footer(&entry.segment_id)
+                                .is_some_and(|f| f.filter_columns.is_some())
+                        {
+                            skipped.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        let seg_path =
+                            manifest.segment_dir(&state.data_dir, shard_ns, &entry.segment_id);
+
+                        #[cfg(feature = "s3")]
+                        let already_in_s3 = state
+                            .s3_storage
+                            .as_ref()
+                            .map(|s3| {
+                                let rel = manifest.segment_rel_dir(shard_ns, &entry.segment_id);
+                                s3.list_with_sizes(&rel)
+                                    .map(|files| {
+                                        files
+                                            .iter()
+                                            .any(|(n, _)| n == kosha_core::FILTERS_TOC_FILE)
+                                    })
+                                    .unwrap_or(false)
+                            })
+                            .unwrap_or(false);
+                        #[cfg(not(feature = "s3"))]
+                        let already_in_s3 =
+                            seg_path.join(kosha_core::FILTERS_TOC_FILE).is_file();
+
+                        if already_in_s3 {
+                            #[cfg(feature = "s3")]
+                            {
+                                let req = RequestHydration::unlimited();
+                                state.ensure_files_local(
+                                    std::slice::from_ref(&seg_path),
+                                    "footer.json",
+                                    &req,
+                                );
+                            }
+                            if let (Ok(footer), Ok(bytes)) = (
+                                SegmentReader::read_footer(&seg_path),
+                                std::fs::read(seg_path.join("footer.json")),
+                            ) {
+                                if footer.filter_columns.is_some() {
+                                    updated_footers
+                                        .lock()
+                                        .unwrap()
+                                        .push((footer, crc32fast::hash(&bytes)));
+                                    skipped.fetch_add(1, Ordering::Relaxed);
+                                    continue;
+                                }
+                            }
+                        }
+
+                        #[cfg(feature = "s3")]
+                        {
+                            let req = RequestHydration::unlimited();
+                            state.ensure_files_local(
+                                std::slice::from_ref(&seg_path),
+                                "footer.json",
+                                &req,
+                            );
+                            state.ensure_files_local(
+                                std::slice::from_ref(&seg_path),
+                                kosha_core::FILTERS_BIN_FILE,
+                                &req,
+                            );
+                        }
+
+                        match SegmentReader::rewrite_filters_to_columnar(&seg_path) {
+                            Ok(None) => {
+                                if let (Ok(footer), Ok(bytes)) = (
+                                    SegmentReader::read_footer(&seg_path),
+                                    std::fs::read(seg_path.join("footer.json")),
+                                ) {
+                                    updated_footers
+                                        .lock()
+                                        .unwrap()
+                                        .push((footer, crc32fast::hash(&bytes)));
+                                }
+                                skipped.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Ok(Some(written_files)) => {
+                                // Safe reader upload order: `filters-*.col` first,
+                                // then `filters.toc`, then `footer.json` + `_COMMIT`.
+                                #[cfg(feature = "s3")]
+                                {
+                                    let file_refs: Vec<&str> =
+                                        written_files.iter().map(String::as_str).collect();
+                                    if let Err(e) = state.sync_files_to_s3(&seg_path, &file_refs) {
+                                        failed.fetch_add(1, Ordering::Relaxed);
+                                        eprintln!(
+                                            "WARN: backfill-filter-columns: ns={} segment={} S3 sync failed: {e}",
+                                            shard_ns.0, entry.segment_id.0
+                                        );
+                                        continue;
+                                    }
+                                    if let Ok(rel) = seg_path.strip_prefix(&state.data_dir) {
+                                        let rel = rel.to_string_lossy();
+                                        for name in &written_files {
+                                            state.cache.note_external_write(&format!("{rel}/{name}"));
+                                        }
+                                    }
+                                }
+                                #[cfg(not(feature = "s3"))]
+                                let _ = &written_files;
+                                match (
+                                    SegmentReader::read_footer(&seg_path),
+                                    std::fs::read(seg_path.join("footer.json")),
+                                ) {
+                                    (Ok(footer), Ok(bytes)) => {
+                                        updated_footers
+                                            .lock()
+                                            .unwrap()
+                                            .push((footer, crc32fast::hash(&bytes)));
+                                        let n = converted.fetch_add(1, Ordering::Relaxed) + 1;
+                                        println!(
+                                            "backfill-filter-columns progress: ns={} segment={} ({n}/{total_segments}) ok",
+                                            shard_ns.0, entry.segment_id.0
+                                        );
+                                    }
+                                    _ => {
+                                        failed.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                failed.fetch_add(1, Ordering::Relaxed);
+                                eprintln!(
+                                    "WARN: backfill-filter-columns failed: ns={} segment={}: {e}",
+                                    shard_ns.0, entry.segment_id.0
+                                );
+                            }
+                        }
+                    });
+                }
+            });
+
+            let footers = updated_footers.into_inner().unwrap();
+            if !footers.is_empty() && state.indexer.replace_segment_footers(shard_ns, footers) > 0 {
+                let fenced = !matches!(state.role, role::Role::Indexer);
+                let publish_res = {
+                    let lock = state.publication_lock(shard_ns);
+                    let _guard = lock.lock().unwrap();
+                    state.publish_locked(shard_ns, fenced, Duration::ZERO, |_| Ok(()))
+                };
+                match publish_res {
+                    Ok(()) => published_shards += 1,
+                    Err(e) => {
+                        eprintln!(
+                            "WARN: backfill-filter-columns: manifest publish failed for {}: {e}",
+                            shard_ns.0
+                        );
+                    }
+                }
+            }
+        }
+
+        let done = converted.load(Ordering::Relaxed);
+        let skip = skipped.load(Ordering::Relaxed);
+        let fail = failed.load(Ordering::Relaxed);
+        println!(
+            "backfill-filter-columns complete: ns={} converted={done} skipped={skip} failed={fail} published_shards={published_shards} total={total_segments}",
+            run_ns_name
+        );
+        state.backfill_jobs.lock().unwrap().remove(&run_job_key);
+        (done, skip, fail, published_shards)
+    };
+
+    if wait {
+        let (done, skip, fail, published_shards) = run(state);
+        return json_ok(&serde_json::json!({
+            "namespace": ns_name,
+            "mode": "filter_columns",
+            "status": "completed",
+            "shards": shards_count,
+            "segments": total_segments,
+            "converted": done,
+            "skipped": skip,
+            "failed": fail,
+            "published_shards": published_shards,
+        }));
+    }
+
+    let Some(job_state) = state.self_ref.upgrade() else {
+        state.backfill_jobs.lock().unwrap().remove(&job_key);
+        return api_error(
+            ErrorCode::Internal,
+            "server not initialized for background jobs",
+        );
+    };
+    std::thread::spawn(move || {
+        run(&job_state);
+    });
+
+    json_ok(&serde_json::json!({
+        "namespace": ns_name,
+        "mode": "filter_columns",
+        "status": "started",
+        "shards": shards_count,
+        "segments": total_segments,
+        "concurrency": concurrency,
+    }))
+}
+
+/// Online placeholder-vector pruning for existing segments
+/// (`POST /v1/admin/backfill-offset-tables` with
+/// `{"namespace": "...", "mode": "prune_placeholder_vectors"}`).
+///
+/// Expands sharded namespaces automatically across all `_shard-XXXX` shards,
+/// downloads only `footer.json` and `<offsets_file>` per segment, drops pure
+/// `e1 = [1.0, 0.0, ...]` placeholder postings without reading `vector.idx`,
+/// fetches only the remaining candidate posting byte spans via coalesced ranged
+/// GETs, writes the pruned vector column to an immutable `slot + 1` filename
+/// (`vector.<slot>.idx` + `vector.<slot>.offsets`) or removes the empty column
+/// from `footer.vector_fields`, uploads in safe reader order, and publishes
+/// updated manifests with `footer_crc32`.
+fn handle_backfill_prune_placeholder_vectors(
+    req: &serde_json::Value,
+    ns: NamespaceId,
+    root_manifest: &kosha_core::Manifest,
+    state: &AppState,
+) -> String {
+    let concurrency = req
+        .get("concurrency")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(8)
+        .clamp(1, 32) as usize;
+    let field = req
+        .get("field")
+        .and_then(|v| v.as_str())
+        .unwrap_or("vector")
+        .to_string();
+    let force = req.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+    let wait = req.get("wait").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    let targets: Vec<NamespaceId> = match state.indexer.shard_count(&ns) {
+        Some(shards) => {
+            let mut v = kosha_core::sharding::shard_namespaces(&ns, shards);
+            if !root_manifest.segments.is_empty() {
+                v.insert(0, ns.clone());
+            }
+            v
+        }
+        None => vec![ns.clone()],
+    };
+    let total_segments: usize = targets
+        .iter()
+        .filter_map(|t| state.indexer.manifest_cloned(t))
+        .map(|m| m.segments.len())
+        .sum();
+
+    let ns_name = ns.0.clone();
+    let job_key = format!("ppv:{ns_name}:{field}");
+    {
+        let mut jobs = state.backfill_jobs.lock().unwrap();
+        if !jobs.insert(job_key.clone()) {
+            return json_ok(&serde_json::json!({
+                "namespace": ns_name,
+                "mode": "prune_placeholder_vectors",
+                "field": field,
+                "status": "already_running",
+                "shards": targets.len(),
+                "segments": total_segments,
+            }));
+        }
+    }
+
+    let shards_count = targets.len();
+    let run_ns_name = ns_name.clone();
+    let run_job_key = job_key.clone();
+    let run_field = field.clone();
+    let run = move |state: &AppState| -> (usize, usize, usize, usize, u64, u64) {
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+        let converted = AtomicUsize::new(0);
+        let skipped = AtomicUsize::new(0);
+        let failed = AtomicUsize::new(0);
+        let vectors_before = AtomicU64::new(0);
+        let vectors_after = AtomicU64::new(0);
+        let mut published_shards = 0usize;
+
+        for shard_ns in &targets {
+            let Some(manifest) = state.indexer.manifest_cloned(shard_ns) else {
+                continue;
+            };
+            let shard_total = manifest.segments.len();
+            if shard_total == 0 {
+                continue;
+            }
+            let next_idx = AtomicUsize::new(0);
+            let updated_footers: Mutex<Vec<(kosha_core::Footer, u32)>> = Mutex::new(Vec::new());
+            let worker_count = concurrency.min(shard_total);
+
+            std::thread::scope(|scope| {
+                for _ in 0..worker_count {
+                    scope.spawn(|| loop {
+                        let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if i >= shard_total {
+                            break;
+                        }
+                        let entry = &manifest.segments[i];
+                        if manifest.is_inherited_segment(shard_ns, &entry.segment_id) {
+                            skipped.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        // Fast skip if manifest's cached footer already shows no
+                        // matching f32 vector field.
+                        if let Some(footer) = manifest.segment_footer(&entry.segment_id) {
+                            let has_col = footer.vector_fields.iter().flatten().any(|m| {
+                                m.name == run_field
+                                    && m.quantization == kosha_core::VectorQuantization::F32
+                                    && m.offsets
+                            });
+                            if !has_col {
+                                skipped.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            }
+                        }
+                        let seg_path =
+                            manifest.segment_dir(&state.data_dir, shard_ns, &entry.segment_id);
+                        #[cfg(feature = "s3")]
+                        let rel = manifest.segment_rel_dir(shard_ns, &entry.segment_id);
+
+                        #[cfg(feature = "s3")]
+                        {
+                            let req = RequestHydration::unlimited();
+                            state.ensure_files_local(
+                                std::slice::from_ref(&seg_path),
+                                "footer.json",
+                                &req,
+                            );
+                        }
+                        let Ok(footer) = SegmentReader::read_footer(&seg_path) else {
+                            failed.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        };
+                        let Some(offsets_file) = footer
+                            .vector_fields
+                            .iter()
+                            .flatten()
+                            .find(|m| {
+                                m.name == run_field
+                                    && m.quantization == kosha_core::VectorQuantization::F32
+                                    && m.offsets
+                            })
+                            .map(|m| m.offsets_file())
+                        else {
+                            skipped.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        };
+                        #[cfg(feature = "s3")]
+                        let offsets_was_local = seg_path.join(&offsets_file).is_file();
+                        #[cfg(feature = "s3")]
+                        if !offsets_was_local {
+                            let req = RequestHydration::unlimited();
+                            state.ensure_files_local(
+                                std::slice::from_ref(&seg_path),
+                                &offsets_file,
+                                &req,
+                            );
+                        }
+
+                        let plan = match SegmentReader::plan_prune_placeholder_vectors(
+                            &seg_path,
+                            &run_field,
+                            force,
+                        ) {
+                            Ok(Some(plan)) => plan,
+                            Ok(None) => {
+                                #[cfg(feature = "s3")]
+                                if !offsets_was_local {
+                                    let _ = std::fs::remove_file(seg_path.join(&offsets_file));
+                                }
+                                skipped.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            }
+                            Err(e) => {
+                                #[cfg(feature = "s3")]
+                                if !offsets_was_local {
+                                    let _ = std::fs::remove_file(seg_path.join(&offsets_file));
+                                }
+                                failed.fetch_add(1, Ordering::Relaxed);
+                                eprintln!(
+                                    "WARN: prune-placeholder-vectors plan failed: ns={} segment={}: {e}",
+                                    shard_ns.0, entry.segment_id.0
+                                );
+                                continue;
+                            }
+                        };
+
+                        // Fetch only candidate posting byte ranges (zero S3 GETs
+                        // when every posting in the segment is a pure placeholder).
+                        type FetchedSpan = ((u64, u64), Vec<u8>);
+                        let merged_ranges = kosha_segment::span_cache::coalesce_capped(
+                            plan.candidate_ranges.clone(),
+                            64 * 1024,
+                            posting_spans::MAX_RANGE_BYTES,
+                        );
+                        let fetched_spans: Result<Vec<FetchedSpan>, KoshaError> =
+                            if merged_ranges.is_empty() {
+                                Ok(Vec::new())
+                            } else if seg_path.join(&plan.idx_file).is_file() {
+                                use std::io::{Read, Seek, SeekFrom};
+                                (|| -> Result<Vec<FetchedSpan>, KoshaError> {
+                                    let mut f = std::fs::File::open(seg_path.join(&plan.idx_file))?;
+                                    let mut out = Vec::with_capacity(merged_ranges.len());
+                                    for &(s, e) in &merged_ranges {
+                                        let mut buf = vec![0u8; (e - s) as usize];
+                                        f.seek(SeekFrom::Start(s))?;
+                                        f.read_exact(&mut buf)?;
+                                        out.push(((s, e), buf));
+                                    }
+                                    Ok(out)
+                                })()
+                            } else {
+                                #[cfg(feature = "s3")]
+                                {
+                                    if let Some(ref s3) = state.s3_storage {
+                                        let reqs: Vec<(String, u64, u64)> = merged_ranges
+                                            .iter()
+                                            .map(|&(s, e)| {
+                                                (format!("{rel}/{}", plan.idx_file), s, e - s)
+                                            })
+                                            .collect();
+                                        let unlimited = RequestHydration::unlimited();
+                                        let results = s3.read_ranges(
+                                            &reqs,
+                                            state.ranged_get_concurrency,
+                                            Some(&state.hydration_budget),
+                                            &unlimited,
+                                        );
+                                        merged_ranges
+                                            .iter()
+                                            .copied()
+                                            .zip(results)
+                                            .map(|(span, res)| res.map(|bytes| (span, bytes)))
+                                            .collect()
+                                    } else {
+                                        Err(KoshaError::NotFound(format!(
+                                            "{}/{} missing locally without S3",
+                                            seg_path.display(),
+                                            plan.idx_file
+                                        )))
+                                    }
+                                }
+                                #[cfg(not(feature = "s3"))]
+                                {
+                                    Err(KoshaError::NotFound(format!(
+                                        "{}/{} missing locally",
+                                        seg_path.display(),
+                                        plan.idx_file
+                                    )))
+                                }
+                            };
+
+                        let fetched_spans = match fetched_spans {
+                            Ok(v) => v,
+                            Err(e) => {
+                                #[cfg(feature = "s3")]
+                                if !offsets_was_local {
+                                    let _ = std::fs::remove_file(seg_path.join(&offsets_file));
+                                }
+                                failed.fetch_add(1, Ordering::Relaxed);
+                                eprintln!(
+                                    "WARN: prune-placeholder-vectors range fetch failed: ns={} segment={}: {e}",
+                                    shard_ns.0, entry.segment_id.0
+                                );
+                                continue;
+                            }
+                        };
+
+                        let lookup_range = |start: u64, end: u64| -> Result<Vec<u8>, KoshaError> {
+                            for ((s, e), bytes) in &fetched_spans {
+                                if start >= *s && end <= *e {
+                                    let lo = (start - *s) as usize;
+                                    let hi = (end - *s) as usize;
+                                    return Ok(bytes[lo..hi].to_vec());
+                                }
+                            }
+                            Err(KoshaError::CorruptSegment(format!(
+                                "range {start}..{end} not covered by fetched spans"
+                            )))
+                        };
+
+                        let res = match SegmentReader::apply_prune_placeholder_vectors(
+                            &seg_path,
+                            &plan,
+                            lookup_range,
+                        ) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                #[cfg(feature = "s3")]
+                                if !offsets_was_local {
+                                    let _ = std::fs::remove_file(seg_path.join(&offsets_file));
+                                }
+                                failed.fetch_add(1, Ordering::Relaxed);
+                                eprintln!(
+                                    "WARN: prune-placeholder-vectors apply failed: ns={} segment={}: {e}",
+                                    shard_ns.0, entry.segment_id.0
+                                );
+                                continue;
+                            }
+                        };
+                        drop(fetched_spans);
+
+                        #[cfg(feature = "s3")]
+                        {
+                            let file_refs: Vec<&str> =
+                                res.written_files.iter().map(String::as_str).collect();
+                            if let Err(e) = state.sync_files_to_s3(&seg_path, &file_refs) {
+                                failed.fetch_add(1, Ordering::Relaxed);
+                                eprintln!(
+                                    "WARN: prune-placeholder-vectors S3 sync failed: ns={} segment={}: {e}",
+                                    shard_ns.0, entry.segment_id.0
+                                );
+                                continue;
+                            }
+                            // Remove downloaded/written temporary vector files on
+                            // the ingest pod so mega-matter backfills stay
+                            // bounded in disk usage (query pods hydrate from S3).
+                            if !offsets_was_local {
+                                let _ = std::fs::remove_file(seg_path.join(&offsets_file));
+                            }
+                            for name in &res.written_files {
+                                if name != "footer.json" {
+                                    let _ = std::fs::remove_file(seg_path.join(name));
+                                }
+                            }
+                            if let Ok(rel_dir) = seg_path.strip_prefix(&state.data_dir) {
+                                state.cache.note_external_write(&format!(
+                                    "{}/footer.json",
+                                    rel_dir.to_string_lossy()
+                                ));
+                            }
+                        }
+
+                        match (
+                            SegmentReader::read_footer(&seg_path),
+                            std::fs::read(seg_path.join("footer.json")),
+                        ) {
+                            (Ok(footer), Ok(bytes)) => {
+                                updated_footers
+                                    .lock()
+                                    .unwrap()
+                                    .push((footer, crc32fast::hash(&bytes)));
+                                vectors_before.fetch_add(u64::from(res.old_vectors), Ordering::Relaxed);
+                                vectors_after.fetch_add(u64::from(res.kept_vectors), Ordering::Relaxed);
+                                let n = converted.fetch_add(1, Ordering::Relaxed) + 1;
+                                println!(
+                                    "prune-placeholder-vectors progress: ns={} segment={} ({n}/{total_segments}) vectors={}->{} postings={}->{} slot={:?}",
+                                    shard_ns.0,
+                                    entry.segment_id.0,
+                                    res.old_vectors,
+                                    res.kept_vectors,
+                                    res.old_postings,
+                                    res.kept_postings,
+                                    res.new_slot,
+                                );
+                            }
+                            _ => {
+                                failed.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    });
+                }
+            });
+
+            let footers = updated_footers.into_inner().unwrap();
+            if !footers.is_empty() && state.indexer.replace_segment_footers(shard_ns, footers) > 0 {
+                let fenced = !matches!(state.role, role::Role::Indexer);
+                let publish_res = {
+                    let lock = state.publication_lock(shard_ns);
+                    let _guard = lock.lock().unwrap();
+                    state.publish_locked(shard_ns, fenced, Duration::ZERO, |_| Ok(()))
+                };
+                match publish_res {
+                    Ok(()) => published_shards += 1,
+                    Err(e) => {
+                        eprintln!(
+                            "WARN: prune-placeholder-vectors: manifest publish failed for {}: {e}",
+                            shard_ns.0
+                        );
+                    }
+                }
+            }
+        }
+
+        let done = converted.load(Ordering::Relaxed);
+        let skip = skipped.load(Ordering::Relaxed);
+        let fail = failed.load(Ordering::Relaxed);
+        let vb = vectors_before.load(Ordering::Relaxed);
+        let va = vectors_after.load(Ordering::Relaxed);
+        println!(
+            "prune-placeholder-vectors complete: ns={} field={} converted={done} skipped={skip} failed={fail} published_shards={published_shards} total={total_segments} vectors={vb}->{va}",
+            run_ns_name, run_field
+        );
+        state.backfill_jobs.lock().unwrap().remove(&run_job_key);
+        (done, skip, fail, published_shards, vb, va)
+    };
+
+    if wait {
+        let (done, skip, fail, published_shards, vb, va) = run(state);
+        return json_ok(&serde_json::json!({
+            "namespace": ns_name,
+            "mode": "prune_placeholder_vectors",
+            "field": field,
+            "status": "completed",
+            "shards": shards_count,
+            "segments": total_segments,
+            "converted": done,
+            "skipped": skip,
+            "failed": fail,
+            "published_shards": published_shards,
+            "vectors_before": vb,
+            "vectors_after": va,
+        }));
+    }
+
+    let Some(job_state) = state.self_ref.upgrade() else {
+        state.backfill_jobs.lock().unwrap().remove(&job_key);
+        return api_error(
+            ErrorCode::Internal,
+            "server not initialized for background jobs",
+        );
+    };
+    std::thread::spawn(move || {
+        run(&job_state);
+    });
+
+    json_ok(&serde_json::json!({
+        "namespace": ns_name,
+        "mode": "prune_placeholder_vectors",
+        "field": field,
+        "status": "started",
+        "shards": shards_count,
+        "segments": total_segments,
+        "concurrency": concurrency,
+    }))
+}
+
 /// POST /v1/admin/gc — garbage-collect superseded segments and deletion
 /// generations from the object store (#239).
 ///
@@ -18416,18 +21475,29 @@ fn handle_segment_gc(body: &[u8], state: &AppState) -> String {
         now_ms: unix_millis(),
         referenced_elsewhere: None,
     };
-    let reports = state.run_segment_gc(&namespaces, &config);
+    let mut reports = state.run_segment_gc(&namespaces, &config);
     let sum = |f: fn(&kosha_core::gc::NamespaceGcReport) -> u64| reports.iter().map(f).sum::<u64>();
+    let total_candidates = sum(|r| r.candidates.len() as u64);
+    let reclaimable_bytes = sum(|r| r.reclaimable_bytes);
+    let segments_deleted = sum(|r| r.segments_deleted as u64);
+    let deletion_vectors_deleted = sum(|r| r.deletion_vectors_deleted as u64);
+    let bytes_reclaimed = sum(|r| r.bytes_reclaimed);
+    let aborted_namespaces = reports.iter().filter(|r| r.aborted.is_some()).count();
+    if req.summary_only {
+        for r in &mut reports {
+            r.candidates.clear();
+        }
+    }
     json_ok(&serde_json::json!({
         "dry_run": req.dry_run,
         "grace_seconds": grace.as_secs(),
         "orphan_grace_seconds": orphan_grace.as_secs(),
-        "candidates": sum(|r| r.candidates.len() as u64),
-        "reclaimable_bytes": sum(|r| r.reclaimable_bytes),
-        "segments_deleted": sum(|r| r.segments_deleted as u64),
-        "deletion_vectors_deleted": sum(|r| r.deletion_vectors_deleted as u64),
-        "bytes_reclaimed": sum(|r| r.bytes_reclaimed),
-        "aborted_namespaces": reports.iter().filter(|r| r.aborted.is_some()).count(),
+        "candidates": total_candidates,
+        "reclaimable_bytes": reclaimable_bytes,
+        "segments_deleted": segments_deleted,
+        "deletion_vectors_deleted": deletion_vectors_deleted,
+        "bytes_reclaimed": bytes_reclaimed,
+        "aborted_namespaces": aborted_namespaces,
         "namespaces": reports,
         "stats": state.gc_stats.to_json(
             state.indexer.retired_segment_count(),
@@ -18694,8 +21764,8 @@ fn compact_one(
         let spawned = std::thread::Builder::new()
             .name("kosha-compaction-job".into())
             .spawn(move || {
-                let _build = build;
                 let _lease_guard = lease_guard;
+                let _build = build;
                 run_compaction_job(&job_state, &ns_clone, opts, &spawned_job_id)
             });
         if let Err(e) = spawned {
@@ -18708,12 +21778,11 @@ fn compact_one(
         return Ok(response);
     }
 
-    let lease_guard = holds_compaction_lease.then(|| CompactionLeaseGuard {
+    let _lease_guard = holds_compaction_lease.then(|| CompactionLeaseGuard {
         state,
         ns: ns.clone(),
     });
     let outcome = run_compaction_job(state, ns, opts, &job_id);
-    drop(lease_guard);
     drop(build);
     match outcome {
         Ok(outcome) => Ok(serde_json::json!({
@@ -18749,7 +21818,8 @@ fn handle_compaction_status(state: &AppState) -> String {
         .into_iter()
         .filter_map(|ns| {
             let manifest = state.indexer.manifest_cloned(&ns)?;
-            let needs = kosha_write::needs_compaction(&manifest, state.indexer.compaction_policy());
+            let needs = kosha_write::needs_compaction(&manifest, state.indexer.compaction_policy())
+                || state.indexer.has_expired_versioned_tombstones(&manifest);
             Some((
                 compaction_sched::Candidate {
                     namespace: ns,
@@ -18980,6 +22050,14 @@ impl CompactionStorage for AppState {
             ns_cache.retain(|id, _| live_ids.contains(id));
             ns_cache.clone()
         };
+        // Seed from persisted ManifestEntry::size_bytes so a freshly started
+        // indexer pod skips cold S3 LIST calls for segments that already record
+        // their byte size in the manifest.
+        for entry in &manifest.segments {
+            if let Some(bytes) = entry.size_bytes.filter(|&b| b > 0) {
+                remote.entry(entry.segment_id.clone()).or_insert(bytes);
+            }
+        }
 
         #[cfg(feature = "s3")]
         if let Some(ref s3) = self.s3_storage {
@@ -19404,6 +22482,15 @@ fn compaction_pass_with(
         }
     }
 
+    if !outcome.merged && state.indexer.prune_expired_versioned_tombstones(ns) > 0 {
+        let publish = if state.role == role::Role::Indexer {
+            state.publish_namespace_unfenced(ns)
+        } else {
+            state.publish_namespace(ns)
+        };
+        publish.map_err(|e| format!("publication failed: {e}"))?;
+    }
+
     outcome.segments_after = state
         .indexer
         .manifest_cloned(ns)
@@ -19527,7 +22614,8 @@ fn run_compaction_scheduler_tick(state: &Arc<AppState>, now: Instant) -> Vec<Nam
         .filter_map(|ns| {
             let manifest = state.indexer.manifest_cloned(&ns)?;
             Some(compaction_sched::Candidate {
-                needs_compaction: kosha_write::needs_compaction(&manifest, &policy),
+                needs_compaction: kosha_write::needs_compaction(&manifest, &policy)
+                    || state.indexer.has_expired_versioned_tombstones(&manifest),
                 manifest_version: manifest.version,
                 namespace: ns,
             })
@@ -19582,8 +22670,8 @@ fn run_compaction_scheduler_tick(state: &Arc<AppState>, now: Instant) -> Vec<Nam
         let spawned = std::thread::Builder::new()
             .name("kosha-compaction-job".into())
             .spawn(move || {
-                let _build = build;
                 let _lease_guard = lease_guard;
+                let _build = build;
                 let _ = run_compaction_job(&job_state, &job_ns, opts, &spawned_job_id);
             });
         if let Err(e) = spawned {
@@ -19613,6 +22701,7 @@ fn manifest_from_footers(footers: Vec<kosha_core::Footer>) -> kosha_core::Manife
         segments.push(kosha_core::ManifestEntry {
             segment_id: footer.segment_id.clone(),
             doc_count: footer.doc_count,
+            size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
         });
@@ -19752,6 +22841,18 @@ fn handle_import_namespace(body: &[u8], _tenant: &str, state: &AppState) -> Stri
         }
 
         let mut manifest = manifest_from_footers(footers);
+        // Best-effort: record S3 segment sizes on imported ManifestEntries so
+        // dashboards and usage metering know byte sizes immediately without
+        // waiting for a future compaction or S3 listing.
+        if let Ok(sizes) = s3.segment_sizes(&ns.0, |_| true) {
+            for entry in &mut manifest.segments {
+                if let Some(&bytes) = sizes.get(&entry.segment_id.0) {
+                    if bytes > 0 {
+                        entry.size_bytes = Some(bytes);
+                    }
+                }
+            }
+        }
         // Footers carry each segment's analysis, so search needs nothing
         // else; keep a schema this node already knows for future writes.
         manifest.schema = state
@@ -19910,11 +23011,13 @@ fn query_filter_fields(query: &SearchQuery) -> Option<FilterFields> {
 fn query_needs_full_inverted_dict(query: &SearchQuery) -> bool {
     query.wildcard.is_some()
         || query.fuzzy.is_some()
+        || query.has_prefix_expansion()
         || token_filter_terms_for_query(query).is_none()
         || query.rrf_subqueries().is_some_and(|mut subs| {
             subs.any(|sub| {
                 sub.wildcard.is_some()
                     || sub.fuzzy.is_some()
+                    || sub.has_prefix_expansion()
                     || token_filter_terms_for_query(&sub).is_none()
             })
         })
@@ -19956,7 +23059,7 @@ fn posting_terms_for_segments<'a>(
     analysis: &kosha_query::QueryAnalysis,
     segments: impl IntoIterator<Item = (Option<&'a kosha_core::SegmentAnalysis>, bool)>,
 ) -> Vec<String> {
-    if query.wildcard.is_some() || query.fuzzy.is_some() {
+    if query.wildcard.is_some() || query.fuzzy.is_some() || query.has_prefix_expansion() {
         return Vec::new();
     }
     // A token filter's prefix expands per segment, like a wildcard.
@@ -20017,9 +23120,9 @@ fn posting_blob_files_for_segments<'a>(
     analysis: &kosha_query::QueryAnalysis,
     segments: impl IntoIterator<Item = (Option<&'a kosha_core::SegmentAnalysis>, bool)>,
 ) -> Vec<String> {
-    // Wildcard and fuzzy (#201) terms are only known once each segment's
-    // dictionary is expanded: every shard may hold one.
-    if query.wildcard.is_some() || query.fuzzy.is_some() {
+    // Wildcard, fuzzy (#201) and prefix-expanding (#945) terms are only known
+    // once each segment's dictionary is expanded: every shard may hold one.
+    if query.wildcard.is_some() || query.fuzzy.is_some() || query.has_prefix_expansion() {
         return kosha_segment::all_posting_blob_files();
     }
     // So may a token filter's prefix.
@@ -20510,7 +23613,14 @@ fn search_error_response(e: &KoshaError) -> String {
                 .into_raw()
         }
         KoshaError::StorageUnavailable { .. } => storage_unavailable("search error", e),
+        KoshaError::Io(io) if fd_limit::is_fd_exhausted(io) => {
+            ApiError::new(ErrorCode::Unavailable, format!("search error: {e}"))
+                .redact("search error: server file descriptor limit reached; retry")
+                .detail("reason", "fd_exhausted")
+                .into_raw()
+        }
         KoshaError::NotFound(_) => api_error(ErrorCode::NotFound, &e.to_string()),
+        KoshaError::UnsupportedFeature(_) => api_error(ErrorCode::NotImplemented, &e.to_string()),
         // Internal I/O, serde and segment text (local paths among it) goes
         // to the log keyed by request id, never to the caller (ADR-350 §b).
         KoshaError::SegmentNotFound(_)
@@ -21095,6 +24205,42 @@ mod tests {
         fn remove_ingest_member(&mut self, member_id: &str) -> Result<(), KoshaError> {
             ControlStore::remove_ingest_member(&mut *self.inner.lock().unwrap(), member_id)
         }
+        fn heartbeat_pinned_member(
+            &mut self,
+            member: &kosha_core::PinnedMember,
+            ttl: Duration,
+        ) -> Result<(), KoshaError> {
+            ControlStore::heartbeat_pinned_member(&mut *self.inner.lock().unwrap(), member, ttl)
+        }
+        fn list_live_pinned_members(&self) -> Result<Vec<kosha_core::PinnedMember>, KoshaError> {
+            ControlStore::list_live_pinned_members(&*self.inner.lock().unwrap())
+        }
+        fn remove_pinned_member(&mut self, member_id: &str) -> Result<(), KoshaError> {
+            ControlStore::remove_pinned_member(&mut *self.inner.lock().unwrap(), member_id)
+        }
+        fn upsert_pinned_replica_state(
+            &mut self,
+            state: &kosha_core::PinnedReplicaState,
+        ) -> Result<(), KoshaError> {
+            ControlStore::upsert_pinned_replica_state(&mut *self.inner.lock().unwrap(), state)
+        }
+        fn remove_pinned_replica_state(
+            &mut self,
+            namespace: &str,
+            member_id: &str,
+        ) -> Result<(), KoshaError> {
+            ControlStore::remove_pinned_replica_state(
+                &mut *self.inner.lock().unwrap(),
+                namespace,
+                member_id,
+            )
+        }
+        fn list_pinned_replica_states(
+            &self,
+            namespace: &str,
+        ) -> Result<Vec<kosha_core::PinnedReplicaState>, KoshaError> {
+            ControlStore::list_pinned_replica_states(&*self.inner.lock().unwrap(), namespace)
+        }
         fn compare_and_swap_manifest_fenced(
             &mut self,
             id: &NamespaceId,
@@ -21118,6 +24264,50 @@ mod tests {
             ops: Vec<kosha_core::ManifestCasOp>,
         ) -> Result<(), KoshaError> {
             ControlStore::compare_and_swap_manifests_batch(&mut *self.inner.lock().unwrap(), ops)
+        }
+        fn put_synonym_set(
+            &mut self,
+            tenant: &str,
+            name: &str,
+            rules: Vec<String>,
+        ) -> Result<kosha_core::SynonymSet, KoshaError> {
+            ControlStore::put_synonym_set(&mut *self.inner.lock().unwrap(), tenant, name, rules)
+        }
+        fn get_synonym_set(
+            &self,
+            tenant: &str,
+            name: &str,
+        ) -> Result<Option<kosha_core::SynonymSet>, KoshaError> {
+            ControlStore::get_synonym_set(&*self.inner.lock().unwrap(), tenant, name)
+        }
+        fn get_synonym_sets(
+            &self,
+            tenant: &str,
+            names: &[String],
+        ) -> Result<std::collections::BTreeMap<String, kosha_core::SynonymSet>, KoshaError>
+        {
+            ControlStore::get_synonym_sets(&*self.inner.lock().unwrap(), tenant, names)
+        }
+        fn list_synonym_sets(
+            &self,
+            tenant: &str,
+            prefix: Option<&str>,
+            after: Option<&str>,
+            limit: usize,
+        ) -> Result<(Vec<kosha_core::SynonymSetSummary>, bool), KoshaError> {
+            ControlStore::list_synonym_sets(
+                &*self.inner.lock().unwrap(),
+                tenant,
+                prefix,
+                after,
+                limit,
+            )
+        }
+        fn delete_synonym_set(&mut self, tenant: &str, name: &str) -> Result<bool, KoshaError> {
+            ControlStore::delete_synonym_set(&mut *self.inner.lock().unwrap(), tenant, name)
+        }
+        fn delete_tenant_synonym_sets(&mut self, tenant: &str) -> Result<u64, KoshaError> {
+            ControlStore::delete_tenant_synonym_sets(&mut *self.inner.lock().unwrap(), tenant)
         }
     }
 
@@ -21577,6 +24767,7 @@ mod tests {
                 "body": {"type": "text", "indexed": true, "analyzer": ["standard"]},
                 "sku": {"type": "FIELD_TYPE_KEYWORD", "stored": true},
                 "qty": {"field_type": 3},
+                "location": {"type": "geo_point"},
             }}}),
         );
         assert_eq!(status_of(&with_schema), 200, "{with_schema}");
@@ -21586,10 +24777,11 @@ mod tests {
                 "body": {"type": "FIELD_TYPE_TEXT", "indexed": true, "stored": false, "analyzer": ["standard"]},
                 "sku": {"type": "FIELD_TYPE_KEYWORD", "indexed": true, "stored": true, "analyzer": []},
                 "qty": {"type": "FIELD_TYPE_INTEGER", "indexed": true, "stored": false, "analyzer": []},
+                "location": {"type": "FIELD_TYPE_GEO_POINT", "indexed": true, "stored": false, "analyzer": []},
             }, "honours_indexed": true})
         );
         for bad_schema in [
-            serde_json::json!({"fields": {"x": {"type": "geo_point"}}}),
+            serde_json::json!({"fields": {"x": {"type": "geo_shape"}}}),
             serde_json::json!({"fields": {"x": {"type": 99}}}),
             serde_json::json!({"fields": {"x": {"typo": true}}}),
             serde_json::json!({"fields": {"x": {"indexed": "yes"}}}),
@@ -23178,6 +26370,7 @@ mod tests {
             segments: vec![kosha_core::ManifestEntry {
                 segment_id: kosha_core::SegmentId(segment.into()),
                 doc_count: 1,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -23506,6 +26699,16 @@ mod tests {
         );
         assert!(numeric.starts_with("HTTP/1.1 400"), "{numeric}");
         assert!(numeric.contains("numeric field"), "{numeric}");
+        let regex_numeric = handle_search_post(
+            br#"{"namespace":"prefix-delete","query_text":"hello",
+                 "filter":{"regex":{"field":"page","value":"^1"}}}"#,
+            &state,
+        );
+        assert!(regex_numeric.starts_with("HTTP/1.1 400"), "{regex_numeric}");
+        assert!(
+            regex_numeric.contains("regex filter on `page`"),
+            "{regex_numeric}"
+        );
 
         for filter in [
             r#"{"prefix": {"path": 7}}"#,
@@ -23551,6 +26754,242 @@ mod tests {
         let rest = total(&state);
         assert!(rest.contains("\"total_hits\":1"), "{rest}");
         assert!(rest.contains("\"a2\""), "{rest}");
+    }
+
+    #[test]
+    fn regex_filter_spans_segments_and_unindexed_tail_and_rejects_store_only_and_bad_patterns() {
+        let state = AppState::new(test_dir());
+        let create = handle_create_namespace(
+            br#"{
+                "namespace": "regex-tail",
+                "schema": {
+                    "fields": {
+                        "path": {"type": "Keyword", "indexed": true},
+                        "raw_note": {"type": "Text", "indexed": false, "stored": true}
+                    }
+                }
+            }"#,
+            "default",
+            &state,
+        );
+        assert!(create.starts_with("HTTP/1.1 200"), "{create}");
+
+        let ns = NamespaceId(tenant_namespace("default", "regex-tail"));
+        // Batch 1 -> flushed into a segment.
+        state
+            .indexer
+            .index_documents(
+                ns.clone(),
+                vec![
+                    Document {
+                        id: DocumentId("s1".into()),
+                        fields: vec![
+                            Field::text("body", "rust compiler"),
+                            Field::keyword("path", "src/core/lib.rs"),
+                            Field::text("raw_note", "secret1"),
+                        ],
+                    },
+                    Document {
+                        id: DocumentId("s2".into()),
+                        fields: vec![
+                            Field::text("body", "rust guide"),
+                            Field::keyword("path", "docs/readme.md"),
+                            Field::text("raw_note", "secret2"),
+                        ],
+                    },
+                ],
+            )
+            .unwrap();
+        state.indexer.flush_namespace(&ns).unwrap();
+
+        // Batch 2 -> stays in the unindexed tail (not flushed).
+        state
+            .indexer
+            .index_documents(
+                ns.clone(),
+                vec![
+                    Document {
+                        id: DocumentId("t1".into()),
+                        fields: vec![
+                            Field::text("body", "rust server"),
+                            Field::keyword("path", "src/server/main.rs"),
+                            Field::text("raw_note", "secret3"),
+                        ],
+                    },
+                    Document {
+                        id: DocumentId("t2".into()),
+                        fields: vec![
+                            Field::text("body", "python sdk"),
+                            Field::keyword("path", "clients/python/app.py"),
+                            Field::text("raw_note", "secret4"),
+                        ],
+                    },
+                ],
+            )
+            .unwrap();
+
+        // Filter-only strong search (exercises inline tail + flushed segment).
+        let r = handle_search_post_with_ns(
+            "regex-tail",
+            "default",
+            br#"{"query_text":"","consistency":"strong","no_cache":true,
+                 "filter":{"regex":{"field":"path","value":"^src/.*\\.rs$","case_insensitive":false}}}"#,
+            &state,
+        );
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        let body: serde_json::Value =
+            serde_json::from_str(r.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let mut hit_ids: Vec<&str> = body["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["doc_id"].as_str().unwrap())
+            .collect();
+        hit_ids.sort();
+        assert_eq!(hit_ids, vec!["s1", "t1"]);
+
+        // Lexical + regex strong search (exercises transient tail segment + flushed segment).
+        let r = handle_search_post_with_ns(
+            "regex-tail",
+            "default",
+            br#"{"query_text":"rust","consistency":"strong","no_cache":true,
+                 "filter":{"regex":{"field":"path","value":"\\.(RS|MD)$","case_insensitive":true}}}"#,
+            &state,
+        );
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        let body: serde_json::Value =
+            serde_json::from_str(r.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let mut hit_ids: Vec<&str> = body["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["doc_id"].as_str().unwrap())
+            .collect();
+        hit_ids.sort();
+        assert_eq!(hit_ids, vec!["s1", "s2", "t1"]);
+
+        // Store-only field (indexed: false -> no filter column) returns 400.
+        let r = handle_search_post_with_ns(
+            "regex-tail",
+            "default",
+            br#"{"query_text":"","filter":{"regex":{"field":"raw_note","value":"^secret"}}}"#,
+            &state,
+        );
+        assert!(r.starts_with("HTTP/1.1 400"), "{r}");
+        assert!(r.contains("raw_note"), "{r}");
+
+        // Invalid pattern, look-around, backreference, and oversize pattern return 400 naming field.
+        let long_pat = "a".repeat(kosha_core::MAX_REGEX_PATTERN_BYTES + 1);
+        for bad_pat in ["(", "a(?=b)", r"(a)\1", &long_pat] {
+            let req = serde_json::json!({
+                "query_text": "",
+                "filter": {"regex": {"field": "path", "value": bad_pat, "case_insensitive": false}}
+            });
+            let r = handle_search_post_with_ns(
+                "default",
+                "regex-tail",
+                req.to_string().as_bytes(),
+                &state,
+            );
+            assert!(r.starts_with("HTTP/1.1 400"), "{bad_pat}: {r}");
+            assert!(r.contains("path"), "{bad_pat}: {r}");
+        }
+
+        // Delete by regex works across flushed segments and tail.
+        let del = handle_delete_with_ns(
+            "regex-tail",
+            "default",
+            br#"{"filter":{"regex":{"field":"path","value":"^src/.*\\.rs$"}}}"#,
+            &state,
+        );
+        assert!(del.starts_with("HTTP/1.1 200"), "{del}");
+        let after = handle_search_post_with_ns(
+            "regex-tail",
+            "default",
+            br#"{"query_text":"","consistency":"strong","no_cache":true,"filter":{"match_all":{}}}"#,
+            &state,
+        );
+        assert!(after.starts_with("HTTP/1.1 200"), "{after}");
+        let body: serde_json::Value =
+            serde_json::from_str(after.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let mut remaining: Vec<&str> = body["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["doc_id"].as_str().unwrap())
+            .collect();
+        remaining.sort();
+        assert_eq!(remaining, vec!["s2", "t2"]);
+    }
+
+    #[test]
+    fn cjk_schema_validation_unknown_dictionary_and_search_highlighting() {
+        let state = AppState::new(test_dir());
+        let create = handle_create_namespace(br#"{"namespace":"cjk-http"}"#, "default", &state);
+        assert!(create.starts_with("HTTP/1.1 200"), "{create}");
+
+        // Unknown dictionary feature -> clear 400 at schema update.
+        let bad = handle_put_schema_with_ns(
+            "cjk-http",
+            "default",
+            br#"{"fields":{"body":{"type":"Text","analyzer":["japanese:unidic"]}}}"#,
+            &state,
+        );
+        assert!(bad.starts_with("HTTP/1.1 400"), "{bad}");
+        assert!(bad.contains("unknown dictionary"), "{bad}");
+
+        let put_ja = handle_put_schema_with_ns(
+            "cjk-http",
+            "default",
+            br#"{"fields":{"body":{"type":"Text","analyzer":["japanese"]}}}"#,
+            &state,
+        );
+        if !cfg!(feature = "cjk") {
+            assert!(put_ja.starts_with("HTTP/1.1 400"), "{put_ja}");
+            assert!(put_ja.contains("cjk"), "{put_ja}");
+            let err_resp = search_error_response(&KoshaError::UnsupportedFeature(
+                "tokenizer \"japanese\" requires cjk".into(),
+            ));
+            assert!(err_resp.starts_with("HTTP/1.1 501"), "{err_resp}");
+            assert!(err_resp.contains("japanese"), "{err_resp}");
+            return;
+        }
+
+        assert!(put_ja.starts_with("HTTP/1.1 200"), "{put_ja}");
+        let idx = handle_index_with_ns(
+            "cjk-http",
+            "default",
+            r#"{"documents":[
+                {"id":"1","fields":[{"name":"body","field_type":"Text","value":"東京都に住んでいる"}]},
+                {"id":"2","fields":[{"name":"body","field_type":"Text","value":"関東の京都へ行く"}]}
+            ]}"#
+            .as_bytes(),
+            &state,
+        );
+        assert!(idx.starts_with("HTTP/1.1 200"), "{idx}");
+        let flush = handle_flush_with_ns("cjk-http", "default", b"", &state);
+        assert!(flush.starts_with("HTTP/1.1 200"), "{flush}");
+
+        let search = handle_search_post_with_ns(
+            "cjk-http",
+            "default",
+            r#"{"query_text":"東京","fields":["body"],"highlight":{"pre_tags":["<mark>"],"post_tags":["</mark>"],"fields":{"body":{}}}}"#
+                .as_bytes(),
+            &state,
+        );
+        assert!(search.starts_with("HTTP/1.1 200"), "{search}");
+        let body: serde_json::Value =
+            serde_json::from_str(search.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let results = body["results"].as_array().unwrap();
+        assert_eq!(results.len(), 1, "{search}");
+        assert_eq!(results[0]["doc_id"], "1");
+        assert!(
+            results[0]["highlight"]["body"][0]
+                .as_str()
+                .unwrap()
+                .contains("<mark>東京</mark>"),
+            "{search}"
+        );
     }
 
     /// Finding 37: Elasticsearch-style callers send JSON booleans in `term`
@@ -24660,11 +28099,47 @@ mod tests {
             r#","rank_by":{"functions":[{"field_value":{"field":"votes"}}],"bogus":1}"#,
             r#","rank_by":{"functions":[{"field_value":{"field":"votes"}}]},"sort":[{"published":{"order":"desc"}}]"#,
             r#","filter":{"geo_distance":{"distance":"far","loc":"0,0"}}"#,
+            r#","filter":{"geo_bounding_box":{"loc":{"top":10,"left":0,"bottom":20,"right":10}}}"#,
+            r#","filter":{"geo_polygon":{"loc":{"points":[{"lat":0,"lon":0},{"lat":1,"lon":1}]}}}"#,
+            r#","filter":{"geo_polygon":{"loc":{"type":"Polygon","coordinates":[[[0,0],[10,0],[10,10],[0,10],[0,0]],[[2,2],[4,2],[4,4],[2,4],[2,2]]]}}}"#,
+            r#","sort":[{"_geo_distance":{"loc":{"lat":0,"lon":0},"unit":"parsecs"}}]"#,
+            r#","sort":[{"_geo_distance":{"loc":{"lat":91,"lon":0}}}]"#,
+            r#","rank_by":{"functions":[{"field_value":{"field":"votes"}}]},"sort":[{"_geo_distance":{"loc":{"lat":48.85,"lon":2.35}}}]"#,
         ] {
             let body = format!(r#"{{"namespace":"rankns","query_text":"breach"{bad}}}"#);
             let resp = handle_search_post(body.as_bytes(), &state);
             assert!(resp.starts_with("HTTP/1.1 400"), "{bad}: {resp}");
         }
+
+        // Issue #944: geo_bounding_box, geo_polygon, _geo_distance sort with
+        // hit sort values, and delete-by-query with geo_bounding_box / geo_polygon.
+        let paris_box = r#","filter":{"geo_bounding_box":{"loc":{"top_left":{"lat":49.5,"lon":1.5},"bottom_right":{"lat":48.0,"lon":3.5}}}}"#;
+        assert_eq!(order(&post(paris_box)), ["recent"]);
+        let berlin_poly = r#","filter":{"geo_polygon":{"loc":{"type":"Polygon","coordinates":[[[12.0,51.5],[15.0,51.5],[15.0,53.5],[12.0,53.5],[12.0,51.5]]]}}}"#;
+        assert_eq!(order(&post(berlin_poly)), ["old"]);
+        let by_dist = post(
+            r#","sort":[{"_geo_distance":{"loc":{"lat":48.8566,"lon":2.3522},"order":"asc","unit":"km"}}]"#,
+        );
+        assert_eq!(order(&by_dist), ["recent", "old"]);
+        let d0 = by_dist["results"][0]["sort"][0].as_f64().unwrap();
+        let d1 = by_dist["results"][1]["sort"][0].as_f64().unwrap();
+        assert!(d0 < 1e-6, "expected ~0km for Paris, got {d0}");
+        assert!(
+            (d1 - 877.5).abs() < 5.0,
+            "expected ~877km for Berlin, got {d1}"
+        );
+
+        // Delete-by-query with geo_bounding_box deletes only the Berlin doc.
+        let del_body = serde_json::json!({
+            "namespace": "rankns",
+            "filter": {"geo_bounding_box": {"loc": {"top": 53.0, "left": 12.5, "bottom": 52.0, "right": 14.0}}}
+        });
+        let del_resp = handle_delete(del_body.to_string().as_bytes(), &state);
+        assert!(del_resp.starts_with("HTTP/1.1 200"), "{del_resp}");
+        let del_json: serde_json::Value =
+            serde_json::from_str(&del_resp[del_resp.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+        assert_eq!(del_json["deleted"], 1);
+        assert_eq!(order(&post("")), ["recent"]);
     }
 
     /// `_debug/recall` (#805) scores the index against `knn.exact`: an
@@ -24741,6 +28216,227 @@ mod tests {
         assert!(routed.starts_with("HTTP/1.1 200"), "{routed}");
         let missing = handle_debug_recall("nope", "test", br#"{"field":"emb"}"#, &state);
         assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
+    }
+
+    /// #815 end-to-end HTTP test: creating a namespace with
+    /// `embedding.distance_metric = "euclidean_squared"`, rejecting metric
+    /// changes with 400 (both empty and non-empty namespaces, and from default
+    /// cosine), returning `score = 1 / (1 + d²)` + `distance = d²` (and
+    /// `_score` / `_distance` via OpenSearch `/_search`), and verifying indexed
+    /// recall >= 0.95 via `_debug/recall`.
+    #[test]
+    fn euclidean_distance_metric_http_end_to_end_recall_and_immutability() {
+        let state = test_state();
+        let headers = HashMap::new();
+
+        // 1. Invalid metric at creation -> 400 (and namespace not created).
+        let bad_create = route(
+            "POST /v1/namespaces HTTP/1.1\r\n",
+            &headers,
+            br#"{"namespace":"badl2","schema":{"embedding":{"distance_metric":"euclidean"}}}"#,
+            "test",
+            &state,
+        );
+        assert!(bad_create.starts_with("HTTP/1.1 400"), "{bad_create}");
+        assert!(state
+            .indexer
+            .manifest_version(&NamespaceId("test/badl2".into()))
+            .is_none());
+
+        // 2. Default namespace (cosine) cannot switch to euclidean_squared -> 400.
+        let cos_create = route(
+            "POST /v1/namespaces HTTP/1.1\r\n",
+            &headers,
+            br#"{"namespace":"cosfixed"}"#,
+            "test",
+            &state,
+        );
+        assert!(cos_create.starts_with("HTTP/1.1 200"), "{cos_create}");
+        let flip_cos = route(
+            "POST /v1/namespaces/cosfixed/schema HTTP/1.1\r\n",
+            &headers,
+            br#"{"embedding":{"distance_metric":"euclidean_squared"}}"#,
+            "test",
+            &state,
+        );
+        assert!(flip_cos.starts_with("HTTP/1.1 400"), "{flip_cos}");
+        assert!(
+            response_body_json(&flip_cos)["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("distance_metric"),
+            "{flip_cos}"
+        );
+
+        // 3. Create euclidean_squared namespace; changing metric while empty -> 400.
+        let l2_create = route(
+            "POST /v1/namespaces HTTP/1.1\r\n",
+            &headers,
+            br#"{"namespace":"euclidns","schema":{"embedding":{"distance_metric":"euclidean_squared"},"fields":{"emb":{"type":"vector"}}}}"#,
+            "test",
+            &state,
+        );
+        assert!(l2_create.starts_with("HTTP/1.1 200"), "{l2_create}");
+
+        for attempt in [
+            r#"{"embedding":{"distance_metric":"cosine"}}"#,
+            r#"{"embedding":{"distance_metric":"dot_product"}}"#,
+            r#"{"fields":{"emb":{"type":"vector"}}}"#,
+        ] {
+            let resp = route(
+                "POST /v1/namespaces/euclidns/schema HTTP/1.1\r\n",
+                &headers,
+                attempt.as_bytes(),
+                "test",
+                &state,
+            );
+            assert!(
+                resp.starts_with("HTTP/1.1 400"),
+                "changing metric ({attempt}) must be 400, got: {resp}"
+            );
+        }
+
+        // Non-metric schema evolution keeping the same distance_metric succeeds.
+        let add_field = route(
+            "POST /v1/namespaces/euclidns/schema HTTP/1.1\r\n",
+            &headers,
+            br#"{"embedding":{"distance_metric":"euclidean_squared"},"fields":{"emb":{"type":"vector"},"tag":{"type":"keyword"}}}"#,
+            "test",
+            &state,
+        );
+        assert!(add_field.starts_with("HTTP/1.1 200"), "{add_field}");
+
+        // 4. Ingest 240 varying-norm clustered docs across 2 flushed segments.
+        let ns = NamespaceId("test/euclidns".into());
+        let mut rng: u64 = 0xD00D_8150;
+        let mut next = || -> f32 {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((rng >> 40) as f32 / (1u64 << 23) as f32) * 2.0 - 1.0
+        };
+        let dim = 16usize;
+        let centers: Vec<Vec<f32>> = (0..8)
+            .map(|c| {
+                let s = 0.5 + c as f32 * 1.2;
+                (0..dim).map(|_| next() * s).collect()
+            })
+            .collect();
+        for batch in 0..2usize {
+            let mut docs = Vec::with_capacity(120);
+            for i in 0..120usize {
+                let idx = batch * 120 + i;
+                let v: Vec<f32> = if idx == 0 {
+                    // Exact match at [1, 0, ...]
+                    let mut v = vec![0.0f32; dim];
+                    v[0] = 1.0;
+                    v
+                } else if idx == 1 {
+                    // Same direction, 10x norm: cosine tie, far in L2 (d² = 81).
+                    let mut v = vec![0.0f32; dim];
+                    v[0] = 10.0;
+                    v
+                } else if idx == 2 {
+                    // Slightly tilted near [1, 0, ...]: d² = 0.0125.
+                    let mut v = vec![0.0f32; dim];
+                    v[0] = 1.05;
+                    v[1] = 0.1;
+                    v
+                } else {
+                    centers[idx % centers.len()]
+                        .iter()
+                        .map(|x| x + next() * 0.25)
+                        .collect()
+                };
+                docs.push(Document {
+                    id: DocumentId(format!("d{idx}")),
+                    fields: vec![
+                        Field::keyword("tag", if idx % 2 == 0 { "even" } else { "odd" }),
+                        Field::vector("emb", v),
+                    ],
+                });
+            }
+            state.indexer.index_documents(ns.clone(), docs).unwrap();
+            state.indexer.flush_namespace(&ns).unwrap();
+            state.publish_namespace(&ns).unwrap();
+        }
+
+        // Changing metric AFTER docs are indexed is still 400 (NOT 409).
+        let flip_after = route(
+            "POST /v1/namespaces/euclidns/schema HTTP/1.1\r\n",
+            &headers,
+            br#"{"embedding":{"distance_metric":"cosine"},"fields":{"emb":{"type":"vector"}}}"#,
+            "test",
+            &state,
+        );
+        assert!(
+            flip_after.starts_with("HTTP/1.1 400"),
+            "changing metric after indexing must be 400 (not 409): {flip_after}"
+        );
+
+        // 5. Native search returns `_score = 1 / (1 + d²)` and `distance = d²`,
+        // ranking d0 (d²=0) then d2 (d²=0.0125) ahead of collinear d1 (d²=81).
+        let mut qv = vec![0.0f32; dim];
+        qv[0] = 1.0;
+        let search_body = serde_json::json!({
+            "query_text": "",
+            "knn": {"field": "emb", "vector": qv, "k": 5, "num_candidates": 64}
+        });
+        let search_resp = route(
+            "POST /v1/namespaces/euclidns/search HTTP/1.1\r\n",
+            &headers,
+            search_body.to_string().as_bytes(),
+            "test",
+            &state,
+        );
+        assert!(search_resp.starts_with("HTTP/1.1 200"), "{search_resp}");
+        let sv = response_body_json(&search_resp);
+        assert_eq!(sv["results"][0]["doc_id"], "d0", "{sv}");
+        assert_eq!(sv["results"][1]["doc_id"], "d2", "{sv}");
+        assert!((sv["results"][0]["score"].as_f64().unwrap() - 1.0).abs() < 1e-4);
+        assert!((sv["results"][0]["distance"].as_f64().unwrap() - 0.0).abs() < 1e-4);
+        let d2_tilted = sv["results"][1]["distance"].as_f64().unwrap();
+        assert!((d2_tilted - 0.0125).abs() < 1e-4, "{sv}");
+        assert!(
+            (sv["results"][1]["score"].as_f64().unwrap() - 1.0 / (1.0 + d2_tilted)).abs() < 1e-4
+        );
+
+        // 6. OpenSearch `/_search` exposes `_score = 1 / (1 + d²)` and `_distance = d²`.
+        let os_body = serde_json::json!({
+            "size": 3,
+            "query": {"knn": {"emb": {"vector": qv, "k": 3}}}
+        });
+        let os_resp = route(
+            "POST /opensearch/euclidns/_search HTTP/1.1\r\n",
+            &headers,
+            os_body.to_string().as_bytes(),
+            "test",
+            &state,
+        );
+        assert!(os_resp.starts_with("HTTP/1.1 200"), "{os_resp}");
+        let osv = response_body_json(&os_resp);
+        let os_hits = osv["hits"]["hits"].as_array().unwrap();
+        assert_eq!(os_hits[0]["_id"], "d0", "{osv}");
+        assert!((os_hits[0]["_score"].as_f64().unwrap() - 1.0).abs() < 1e-4);
+        assert!((os_hits[0]["_distance"].as_f64().unwrap() - 0.0).abs() < 1e-4);
+        assert_eq!(os_hits[1]["_id"], "d2", "{osv}");
+        assert!((os_hits[1]["_distance"].as_f64().unwrap() - 0.0125).abs() < 1e-4);
+
+        // 7. `_debug/recall` over sampled vectors achieves >= 0.95 recall.
+        let recall_resp = route(
+            "POST /v1/namespaces/euclidns/_debug/recall HTTP/1.1\r\n",
+            &headers,
+            br#"{"field":"emb","num":20,"top_k":10,"num_candidates":64}"#,
+            "test",
+            &state,
+        );
+        assert!(recall_resp.starts_with("HTTP/1.1 200"), "{recall_resp}");
+        let rv = response_body_json(&recall_resp);
+        let avg_recall = rv["avg_recall"].as_f64().unwrap();
+        assert!(
+            avg_recall >= 0.95,
+            "expected euclidean recall >= 0.95 via _debug/recall, got {avg_recall} ({rv})"
+        );
     }
 
     #[test]
@@ -25539,6 +29235,8 @@ mod tests {
             description: String::new(),
             scopes: kosha_control::Scopes::ALL,
             namespaces: None,
+            mandatory_filter: None,
+            excluded_fields: None,
             expires_at: None,
             last_used_at: None,
             created_at: 0,
@@ -25583,6 +29281,10 @@ mod tests {
             "POST /v1/billing/checkout",
             "POST /v1/billing/portal",
             "GET /v1/usage?from=2026-11-01",
+            "GET /v1/synonyms",
+            "GET /v1/synonyms/dishes",
+            "PUT /v1/synonyms/dishes",
+            "DELETE /v1/synonyms/dishes",
         ] {
             let caller = caller_for(&state, "sk-alice", Some("acme"), line);
             assert_eq!(caller.authentication, Ok("acme".into()), "{line}");
@@ -25715,6 +29417,8 @@ mod tests {
             description: String::new(),
             scopes: kosha_control::Scopes::ALL,
             namespaces: None,
+            mandatory_filter: None,
+            excluded_fields: None,
             expires_at,
             last_used_at: None,
             created_at: 0,
@@ -26330,6 +30034,39 @@ mod tests {
         assert!(since.is_empty());
     }
 
+    #[test]
+    fn idle_flush_tick_respects_deferred_publish_retry() {
+        let state = test_state();
+        state.flush_queue.note_worker_started();
+        let ns = NamespaceId("deferred-pub".into());
+        index_one(&state, &ns.0, "d1");
+        state.indexer.flush_namespace(&ns).unwrap();
+        assert!(state.publication_behind(&ns));
+
+        let max_age = Duration::from_millis(1000);
+        let t0 = Instant::now();
+        let mut since = HashMap::new();
+        assert!(run_idle_flush_tick(&state, &mut since, max_age, t0).is_empty());
+
+        // Defer publish-only retry into the future: idle-flush must not re-enqueue it.
+        state.flush_queue.defer(
+            &ns,
+            bg_flush::Pass::Publish,
+            Instant::now() + Duration::from_secs(60),
+        );
+        assert!(
+            run_idle_flush_tick(&state, &mut since, max_age, t0 + max_age).is_empty(),
+            "active publish deferral should not be bypassed by idle-flush"
+        );
+
+        // New pending documents still enqueue a Flush despite a publish deferral.
+        index_one(&state, &ns.0, "d2");
+        assert_eq!(
+            run_idle_flush_tick(&state, &mut since, max_age, t0 + max_age),
+            vec![ns.clone()]
+        );
+    }
+
     /// Publish wedge (12-03): a flush worker that pops a namespace another
     /// thread is publishing must not wait out that publication. With one
     /// busy namespace queued per worker (`KOSHA_FLUSH_WORKERS`), the next
@@ -26872,18 +30609,21 @@ mod tests {
                 kosha_core::ManifestEntry {
                     segment_id: kosha_core::SegmentId("seg-1".into()),
                     doc_count: 10,
+                    size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
                 },
                 kosha_core::ManifestEntry {
                     segment_id: kosha_core::SegmentId("seg-2".into()),
                     doc_count: 10,
+                    size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
                 },
                 kosha_core::ManifestEntry {
                     segment_id: kosha_core::SegmentId("seg-3".into()),
                     doc_count: 10,
+                    size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
                 },
@@ -29567,6 +33307,7 @@ mod tests {
             segments: vec![kosha_core::ManifestEntry {
                 segment_id: kosha_core::SegmentId("seg-1".into()),
                 doc_count: 10,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -29596,6 +33337,7 @@ mod tests {
             aggs: std::collections::HashMap::new(),
             wildcard: None,
             fuzzy: None,
+            match_bool_prefix: None,
             match_phrase: None,
             knn: None,
             exact_total_hits: None,
@@ -29684,8 +33426,59 @@ mod tests {
         let none = fields(&[]);
         let mut v = HydrationVerdict::default();
         assert!(
+            !v.covers(None, None),
+            "an empty verdict has not verified inverted/doc_store yet"
+        );
+        assert!(
+            v.covers_with_needs(
+                None,
+                None,
+                ScoringNeeds {
+                    inverted: false,
+                    doc_access: false,
+                },
+            ),
+            "a query needing no file classes is covered even before inverted/doc_store are verified"
+        );
+        // A filter/agg-only pass (inverted=false, doc_access=false) must NOT
+        // cover lexical (`inverted=true`) or hit-returning (`doc_access=true`) queries.
+        v.merge_with_needs(
+            Some(&fields(&["@timestamp"])),
+            None,
+            ScoringNeeds {
+                inverted: false,
+                doc_access: false,
+            },
+        );
+        assert!(v.covers_with_needs(
+            Some(&fields(&["@timestamp"])),
+            None,
+            ScoringNeeds {
+                inverted: false,
+                doc_access: false,
+            },
+        ));
+        assert!(
+            !v.covers_with_needs(
+                Some(&fields(&["@timestamp"])),
+                None,
+                ScoringNeeds {
+                    inverted: false,
+                    doc_access: true,
+                },
+            ),
+            "filter/agg-only verdict must not claim doc_store.offsets are verified"
+        );
+        assert!(
+            !v.covers(Some(&fields(&["@timestamp"])), None),
+            "filter/agg-only verdict must not claim inverted.idx is verified"
+        );
+
+        let mut v = HydrationVerdict::default();
+        v.merge(None, None);
+        assert!(
             v.covers(None, None),
-            "a query needing neither file class is trivially covered by any verdict"
+            "a query needing neither filters nor vectors is covered after inverted+doc_access merge"
         );
         assert!(
             !v.covers(Some(&none), None),
@@ -29717,6 +33510,94 @@ mod tests {
             !v.covers(None, Some("other_emb")),
             "verifying one vector column's files must not cover a kNN on another (#204)"
         );
+    }
+
+    #[cfg(feature = "s3")]
+    #[test]
+    fn scoring_complete_respects_selective_scoring_needs() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let seg = std::env::temp_dir().join(format!("kosha-selective-scoring-{nanos}"));
+        std::fs::create_dir_all(&seg).unwrap();
+        std::fs::write(seg.join("footer.json"), b"{}").unwrap();
+        std::fs::write(seg.join("filters.toc"), b"toc").unwrap();
+        std::fs::write(seg.join("filters-000.col"), b"col").unwrap();
+        let filter_files = vec!["filters.toc".to_string(), "filters-000.col".to_string()];
+
+        // Filter/agg-only needs neither inverted.idx nor doc_store.offsets.
+        assert!(AppState::scoring_complete_with_prefix(
+            &seg,
+            None,
+            false,
+            &filter_files,
+            None,
+            false,
+            ScoringNeeds {
+                inverted: false,
+                doc_access: false,
+            },
+        ));
+        // Requiring doc_access fails until doc_store.bin or plausible doc_store.offsets exists.
+        assert!(!AppState::scoring_complete_with_prefix(
+            &seg,
+            None,
+            false,
+            &filter_files,
+            None,
+            false,
+            ScoringNeeds {
+                inverted: false,
+                doc_access: true,
+            },
+        ));
+        // Requiring inverted fails until inverted.idx exists.
+        assert!(!AppState::scoring_complete_with_prefix(
+            &seg,
+            None,
+            false,
+            &filter_files,
+            None,
+            false,
+            ScoringNeeds {
+                inverted: true,
+                doc_access: false,
+            },
+        ));
+        std::fs::write(seg.join("doc_store.bin"), b"docs").unwrap();
+        assert!(AppState::scoring_complete_with_prefix(
+            &seg,
+            None,
+            false,
+            &filter_files,
+            None,
+            false,
+            ScoringNeeds {
+                inverted: false,
+                doc_access: true,
+            },
+        ));
+        assert!(!AppState::scoring_complete_with_prefix(
+            &seg,
+            None,
+            false,
+            &filter_files,
+            None,
+            false,
+            ScoringNeeds::ALL,
+        ));
+        std::fs::write(seg.join("inverted.idx"), b"inv").unwrap();
+        assert!(AppState::scoring_complete_with_prefix(
+            &seg,
+            None,
+            false,
+            &filter_files,
+            None,
+            false,
+            ScoringNeeds::ALL,
+        ));
+        let _ = std::fs::remove_dir_all(&seg);
     }
 
     /// #244: columnar segments hydrate only the columns a query names, so a
@@ -29854,6 +33735,7 @@ mod tests {
             segments: vec![kosha_core::ManifestEntry {
                 segment_id: kosha_core::SegmentId("seg".into()),
                 doc_count: 2000,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -29915,6 +33797,7 @@ mod tests {
             segments: vec![kosha_core::ManifestEntry {
                 segment_id: kosha_core::SegmentId("seg-1".into()),
                 doc_count: 10,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -29944,6 +33827,7 @@ mod tests {
             aggs: std::collections::HashMap::new(),
             wildcard: None,
             fuzzy: None,
+            match_bool_prefix: None,
             match_phrase: None,
             knn: None,
             exact_total_hits: None,
@@ -30004,6 +33888,7 @@ mod tests {
                     missing: None,
                 },
             )]),
+            geo_distance: None,
         }];
         chunk_lookup.search_after = Some(vec!["0".to_string()]);
         let needs_filters_2 = query_filter_fields(&chunk_lookup);
@@ -30042,6 +33927,7 @@ mod tests {
                     missing: None,
                 },
             )]),
+            geo_distance: None,
         }];
         let needs_filters_3 = query_filter_fields(&sorted_unfiltered);
         let needs_vectors_3 = sorted_unfiltered.knn.as_ref().map(|knn| knn.field.as_str());
@@ -33436,6 +37322,7 @@ mod tests {
             aggs: std::collections::HashMap::new(),
             wildcard: None,
             fuzzy: None,
+            match_bool_prefix: None,
             match_phrase: None,
             knn: None,
             exact_total_hits: None,
@@ -33733,6 +37620,17 @@ mod tests {
         // Row bodies pass through untouched.
         let row = serde_json::json!({"documents": []});
         assert_eq!(columns_to_documents(row.clone()).unwrap(), row);
+        // Numeric ids (#825) pass through as sent; the document parser reads
+        // them as their decimal strings.
+        let numeric =
+            columns_to_documents(serde_json::json!({"columns": {"id": [1, u64::MAX]}})).unwrap();
+        assert_eq!(
+            numeric,
+            serde_json::json!({"documents": [
+                {"id": 1, "fields": []},
+                {"id": u64::MAX, "fields": []}
+            ]})
+        );
         for (bad, why) in [
             (
                 serde_json::json!({"columns": {"id": ["a"], "t": ["x", "y"]}, "types": {"t": "Text"}}),
@@ -33751,8 +37649,12 @@ mod tests {
                 "`id` array",
             ),
             (
-                serde_json::json!({"columns": {"id": [1]}}),
-                "non-empty string",
+                serde_json::json!({"columns": {"id": [-1]}}),
+                "non-empty string or a non-negative integer",
+            ),
+            (
+                serde_json::json!({"columns": {"id": [1, "1"]}}),
+                "duplicate id \"1\"",
             ),
             (
                 serde_json::json!({"columns": {"id": ["a"]}, "types": {"t": "Text"}}),
@@ -33867,6 +37769,128 @@ mod tests {
             .iter()
             .map(|hit| hit["doc_id"].as_str().unwrap().to_string())
             .collect()
+    }
+
+    #[test]
+    fn read_snapshot_token_survives_tail_cache_and_publication() {
+        let store = outage_store();
+        let (ingest, query) = read_your_writes_pods(&store, |_, _| {});
+        let ns = "tenant/snapshot-token";
+        let response = handle_index_with_ns(
+            "snapshot-token",
+            "tenant",
+            &serde_json::to_vec(&serde_json::json!({
+                "return_read_token": true,
+                "documents": [ryw_doc("a", "hello snapshot", "x")]
+            }))
+            .unwrap(),
+            &ingest,
+        );
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let body: serde_json::Value =
+            serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let token = body["read_token"].clone();
+        assert!(token["wal_sequence"].as_u64().unwrap() > 0);
+        let request =
+            serde_json::json!({"namespace": ns, "query_text": "hello", "read_after": token});
+        for _ in 0..2 {
+            assert_eq!(hit_ids(&ryw_search(&query, request.clone())), ["a"]);
+        }
+        let token: kosha_core::snapshot::ReadToken = serde_json::from_value(token).unwrap();
+        let pinned = query
+            .search_view_after(&NamespaceId(ns.into()), &token, None)
+            .unwrap()
+            .unwrap();
+        assert!(pinned.snapshots[0].coverage.covers(&token));
+        assert!(!pinned.tails.is_empty());
+        let pinned_version = pinned.base.version;
+        flush_and_publish_namespace(&ingest, &NamespaceId(ns.into())).unwrap();
+        assert_eq!(hit_ids(&ryw_search(&query, request.clone())), ["a"]);
+        assert_eq!(pinned.base.version, pinned_version);
+        assert!(pinned.snapshots[0].coverage.covers(&token));
+        let published = query
+            .search_view_after(&NamespaceId(ns.into()), &token, None)
+            .unwrap()
+            .unwrap();
+        assert!(published.tails.is_empty());
+        assert!(published.snapshots[0].coverage.covers(&token));
+
+        let mut bad = request.clone();
+        bad["consistency"] = "eventual".into();
+        assert!(handle_search_post(bad.to_string().as_bytes(), &query).starts_with("HTTP/1.1 400"));
+        bad = request.clone();
+        bad["read_after"]["namespace"] = "another-tenant/snapshot-token".into();
+        assert!(handle_search_post(bad.to_string().as_bytes(), &query).starts_with("HTTP/1.1 400"));
+        bad = request.clone();
+        bad["read_after"]["wal_sequence"] = u64::MAX.into();
+        let unavailable = handle_search_post(bad.to_string().as_bytes(), &query);
+        assert!(unavailable.starts_with("HTTP/1.1 503"), "{unavailable}");
+        assert!(unavailable.contains("read_snapshot_unavailable"));
+        // An old cached success cannot satisfy a stronger token.
+        assert_eq!(hit_ids(&ryw_search(&query, request.clone())), ["a"]);
+        let deleted = handle_delete_namespace("snapshot-token", "tenant", &ingest);
+        assert!(deleted.starts_with("HTTP/1.1 200"), "{deleted}");
+        ryw_index(&ingest, ns, vec![ryw_doc("b", "hello recreated", "x")]);
+        let retired = handle_search_post(request.to_string().as_bytes(), &query);
+        assert!(retired.starts_with("HTTP/1.1 409"), "{retired}");
+    }
+
+    #[test]
+    fn read_snapshot_old_writer_cannot_prove_unpublished_coverage() {
+        let store = outage_store();
+        let (ingest, mut query) = read_your_writes_pods(&store, |_, _| {});
+        let ns = NamespaceId("tenant/snapshot-old-writer".into());
+        ryw_index(&ingest, &ns.0, vec![ryw_doc("a", "hello", "x")]);
+        let token = ingest.indexer.read_token(&ns).unwrap();
+        let fetch = query.unindexed.fetcher.take().unwrap();
+        query.unindexed.fetcher = Some(Box::new(move |ns, version, known| {
+            let mut tail = fetch(ns, version, known)?;
+            tail.wal_frontier = None;
+            Ok(tail)
+        }));
+        let response = handle_search_post(
+            serde_json::json!({
+                "namespace": ns, "query_text": "hello", "read_after": token
+            })
+            .to_string()
+            .as_bytes(),
+            &query,
+        );
+        assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+        // Legacy strong behavior remains available during a rolling upgrade.
+        assert_eq!(
+            hit_ids(&ryw_search(
+                &query,
+                serde_json::json!({
+                    "namespace": ns, "query_text": "hello"
+                })
+            )),
+            ["a"]
+        );
+        flush_and_publish_namespace(&ingest, &ns).unwrap();
+        assert!(query
+            .search_view_after(&ns, &token, None)
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn read_snapshot_issuance_rejects_shards_before_mutation() {
+        let store = outage_store();
+        let (ingest, _) = read_your_writes_pods(&store, |_, _| {});
+        let ns = NamespaceId("tenant/snapshot-sharded".into());
+        ingest.indexer.set_shard_count(&ns, 2).unwrap();
+        let response = handle_index(
+            serde_json::json!({
+                "namespace": ns, "return_read_token": true,
+                "documents": [ryw_doc("a", "hello", "x")]
+            })
+            .to_string()
+            .as_bytes(),
+            &ingest,
+        );
+        assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+        assert_eq!(ingest.indexer.pending_doc_count(&ns), 0);
     }
 
     /// #255 acceptance: `/index` then an immediate strong search on a query
@@ -34198,8 +38222,19 @@ mod tests {
         ryw_index(&ingest, ns, vec![ryw_doc("a", "pending words", "x")]);
         flush_and_publish_namespace(&ingest, &ns_id).unwrap();
         ryw_index(&ingest, ns, vec![ryw_doc("b", "pending words", "x")]);
+        let token = ingest.indexer.read_token(&ns_id).unwrap();
         // Flushed locally, not published.
         ingest.indexer.flush_namespace(&ns_id).unwrap();
+        let strict = handle_search_post(
+            serde_json::json!({
+                "namespace": ns, "query_text": "pending", "read_after": token
+            })
+            .to_string()
+            .as_bytes(),
+            &query,
+        );
+        assert!(strict.starts_with("HTTP/1.1 503"), "{strict}");
+        assert!(strict.contains("read_snapshot_unavailable"));
 
         let pending = ryw_search(
             &query,
@@ -34451,6 +38486,166 @@ mod tests {
         assert_eq!(hits["results"][0]["doc_id"], "1", "{hits}");
         let hits = search("123e4567-e89b-12d3-a456-426614174001");
         assert_eq!(hits["results"][0]["doc_id"], u64::MAX.to_string(), "{hits}");
+    }
+
+    /// #825: `Uint` values are validated and stored as `Integer`s, so
+    /// `term`, `terms` and `range` match them in a segment and in the
+    /// unflushed tail alike; `Bytes` values are stored as canonical base64,
+    /// come back with their documents and are never filterable.
+    #[test]
+    fn uint_and_bytes_fields_are_normalized_and_stored() {
+        let state = test_state();
+        let ns = "tenant/uint-bytes";
+        let index = |id: &str, n: &str, blob: &str| {
+            let body = serde_json::json!({
+                "namespace": ns,
+                "documents": [{ "id": id, "fields": [
+                    { "name": "text", "field_type": "Text", "value": "alpha" },
+                    { "name": "n", "field_type": "Uint", "value": n },
+                    { "name": "blob", "field_type": "Bytes", "value": blob },
+                ]}],
+            });
+            handle_index(body.to_string().as_bytes(), &state)
+        };
+        // In a segment: flushed before the tail is written.
+        let ok = index("seg-max", "9223372036854775807", "AAEC_w");
+        assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+        assert!(index("seg-7", "+007", "AA").starts_with("HTTP/1.1 200"));
+        flush_and_publish_namespace(&state, &NamespaceId(ns.into())).unwrap();
+        // In the tail: written after the flush and left there.
+        assert!(index("tail-0", "0", "AQ==").starts_with("HTTP/1.1 200"));
+        assert!(index("tail-7", "7", "AQ").starts_with("HTTP/1.1 200"));
+        // Refused, saying why: above i64::MAX, negative, not base64.
+        for (n, blob, why) in [
+            (
+                "9223372036854775808",
+                "AQ==",
+                "9223372036854775807, the largest",
+            ),
+            ("-1", "AQ==", "is not an unsigned integer"),
+            ("1", "not base64!", "the value is not base64"),
+        ] {
+            let bad = index("bad", n, blob);
+            assert!(
+                bad.starts_with("HTTP/1.1 400") && bad.contains(why),
+                "{bad}"
+            );
+        }
+        let search = |filter: serde_json::Value| {
+            let body = serde_json::json!({
+                "namespace": ns,
+                "query_text": "alpha",
+                "consistency": "strong",
+                "no_cache": true,
+                "filter": filter,
+            });
+            let body = response_body_json(&handle_search_post(body.to_string().as_bytes(), &state));
+            let mut ids: Vec<String> = body["results"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{body}"))
+                .iter()
+                .map(|hit| hit["doc_id"].as_str().unwrap().to_string())
+                .collect();
+            ids.sort();
+            (ids, body)
+        };
+        let (ids, _) = search(serde_json::json!({ "term": { "n": "7" } }));
+        assert_eq!(ids, ["seg-7", "tail-7"]);
+        let (ids, _) =
+            search(serde_json::json!({ "terms": { "n": ["0", "9223372036854775807"] } }));
+        assert_eq!(ids, ["seg-max", "tail-0"]);
+        let (ids, _) = search(serde_json::json!({
+            "range": { "n": { "gt": "0", "lt": "9223372036854775807" } }
+        }));
+        assert_eq!(ids, ["seg-7", "tail-7"]);
+        // Bytes have no filter column, in a segment or the tail ...
+        let (ids, _) = search(serde_json::json!({ "exists": { "field": "blob" } }));
+        assert!(ids.is_empty(), "{ids:?}");
+        let (ids, _) = search(serde_json::json!({ "term": { "blob": "AQ==" } }));
+        assert!(ids.is_empty(), "{ids:?}");
+        // ... but come back, canonical, with their documents.
+        let (ids, body) = search(serde_json::json!({ "match_all": {} }));
+        assert_eq!(ids, ["seg-7", "seg-max", "tail-0", "tail-7"]);
+        for hit in body["results"].as_array().unwrap() {
+            let field = |name: &str| {
+                hit["fields"]
+                    .as_array()
+                    .and_then(|fields| fields.iter().find(|f| f["name"] == name))
+                    .cloned()
+                    .unwrap_or_else(|| panic!("no {name}: {hit}"))
+            };
+            let (n, blob) = match hit["doc_id"].as_str().unwrap() {
+                "seg-max" => ("9223372036854775807", "AAEC/w=="),
+                "seg-7" => ("7", "AA=="),
+                "tail-0" => ("0", "AQ=="),
+                _ => ("7", "AQ=="),
+            };
+            assert_eq!(field("n")["field_type"], "Integer", "{hit}");
+            assert_eq!(field("n")["value"], n, "{hit}");
+            assert_eq!(field("blob")["field_type"], "Bytes", "{hit}");
+            assert_eq!(field("blob")["value"], blob, "{hit}");
+        }
+    }
+
+    /// #825: wherever a document id is accepted, a non-negative integer
+    /// names the same document as its decimal string.
+    #[test]
+    fn numeric_ids_are_accepted_wherever_ids_are() {
+        use serde_json::json;
+        let state = test_state();
+        let ns = "tenant/numeric-ids";
+        for id in [json!(1), json!("2"), json!(u64::MAX)] {
+            let body = json!({
+                "namespace": ns,
+                "documents": [{ "id": id, "fields": [
+                    { "name": "text", "field_type": "Text", "value": "alpha" },
+                ]}],
+            });
+            let ok = handle_index(body.to_string().as_bytes(), &state);
+            assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+        }
+        flush_and_publish_namespace(&state, &NamespaceId(ns.into())).unwrap();
+        let exists = |ids: serde_json::Value| {
+            let body = json!({ "namespace": ns, "ids": ids });
+            handle_exists(body.to_string().as_bytes(), &state)
+        };
+        let found = response_body_json(&exists(json!(["1", 2, u64::MAX, 3])));
+        assert_eq!(
+            found["existing"],
+            json!(["1", "2", u64::MAX.to_string()]),
+            "{found}"
+        );
+        assert_eq!(found["missing"], json!(["3"]), "{found}");
+        let refused = exists(json!([-1]));
+        assert!(refused.starts_with("HTTP/1.1 400"), "{refused}");
+
+        let body = json!({
+            "namespace": ns,
+            "query_text": "alpha",
+            "no_cache": true,
+            "filter": { "ids": { "values": [1, "2"] } },
+        });
+        let hits = response_body_json(&handle_search_post(body.to_string().as_bytes(), &state));
+        let mut ids: Vec<&str> = hits["results"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{hits}"))
+            .iter()
+            .map(|hit| hit["doc_id"].as_str().unwrap())
+            .collect();
+        ids.sort();
+        assert_eq!(ids, ["1", "2"]);
+
+        let delete = |body: serde_json::Value| handle_delete(body.to_string().as_bytes(), &state);
+        let bad = delete(json!({ "namespace": ns, "ids": [1.5] }));
+        assert!(
+            bad.starts_with("HTTP/1.1 400") && bad.contains("non-negative integer"),
+            "{bad}"
+        );
+        let ok = delete(json!({ "namespace": ns, "ids": [1, u64::MAX] }));
+        assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+        flush_and_publish_namespace(&state, &NamespaceId(ns.into())).unwrap();
+        let found = response_body_json(&exists(json!([1, 2, u64::MAX])));
+        assert_eq!(found["existing"], json!(["2"]), "{found}");
     }
 
     #[test]
@@ -34779,6 +38974,34 @@ mod tests {
                         || dest.exists()
                         || !warm_run::warm_fetches(manifest, seg, &name)
                     {
+                        continue;
+                    }
+                    o.bytes += fs::copy(f.path(), &dest).unwrap();
+                    o.files += 1;
+                }
+            }
+            o
+        }
+
+        fn warm_pinned_extras(
+            &self,
+            ns: &NamespaceId,
+            _manifest: &kosha_core::Manifest,
+            segments: &[String],
+        ) -> warm_run::BatchOutcome {
+            let mut o = warm_run::BatchOutcome::default();
+            for seg in segments {
+                let from = self.remote.join(&ns.0).join(seg);
+                let to = self.local.join(&ns.0).join(seg);
+                fs::create_dir_all(&to).unwrap();
+                for f in fs::read_dir(&from).unwrap().flatten() {
+                    let name = f.file_name().to_string_lossy().into_owned();
+                    let is_extra = name == kosha_core::FILTERS_BIN_FILE
+                        || kosha_core::is_filter_column_file(&name)
+                        || name == kosha_segment::DOC_VECTORS_FILE
+                        || name == "sort_keys.bin";
+                    let dest = to.join(&name);
+                    if !is_extra || !f.path().is_file() || dest.exists() {
                         continue;
                     }
                     o.bytes += fs::copy(f.path(), &dest).unwrap();
@@ -35763,16 +39986,14 @@ mod tests {
         assert_eq!(remaining["total_hits"], 0);
     }
 
-    /// A write fanned out over two local shards, one of them at its
-    /// unindexed cap: the backlog pre-check (`sharded_write_backpressure`,
-    /// #935) refuses it whole before any shard applies, so the 429 says
-    /// nothing applied (no `outcome`) and stays retryable, for a scripted
-    /// update and a `not_exists` write too. Before the pre-check, shard 0
-    /// applied and the 429 said `outcome: "unknown"` (#887); that answer
-    /// is still what a shard failing after another applied gets
-    /// (`combine_shard_writes`; a forwarded shard, `shard_forward` tests).
+    /// A write fanned out over two shards that applied on one and was shed
+    /// (429, unindexed backlog) on the other may have taken effect: it says
+    /// `outcome: "unknown"`, and a scripted update or a `not_exists` write,
+    /// which a replay would apply twice or report `skipped`, is no longer
+    /// retryable. A plain upsert stays retryable (replay-safe). Before, the
+    /// shed shard's own retryable 429 answered for the whole write.
     #[test]
-    fn a_sharded_write_shed_on_a_local_shard_is_refused_whole() {
+    fn a_sharded_write_with_a_backlogged_shard_is_refused_whole() {
         let mut state = test_state();
         shard_v1(
             &state,
@@ -35833,57 +40054,34 @@ mod tests {
             (json_body(&response), retry_after)
         };
 
-        // Scripted update over shards 0 and 1: refused whole.
+        // The backlog pre-check refuses each write whole before any shard
+        // applies it, so even writes that are not replay-safe stay
+        // retryable and report no unknown outcome.
         let script = serde_json::json!({"source": "ctx._source.rank += 1"});
-        let (body, retry_after) = call(
-            "POST /v1/namespaces/split/update",
-            serde_json::json!({"ids": [a, b], "script": script}),
-        );
-        assert_eq!(body["code"], "overloaded", "{body}");
-        assert_eq!(body["details"]["reason"], "unindexed_backlog", "{body}");
-        assert!(body["details"].get("outcome").is_none(), "{body}");
-        assert_eq!(body["retryable"], true, "{body}");
-        assert!(retry_after, "{body}");
-
-        // A `not_exists` conditional write: refused whole.
-        let (body, retry_after) = call(
-            "POST /v1/namespaces/split/documents",
-            serde_json::json!({
-                "documents": [doc(&on_shard(0, 1)), doc(&on_shard(1, 2))],
-                "condition": {"not_exists": true},
-            }),
-        );
-        assert!(body["details"].get("outcome").is_none(), "{body}");
-        assert_eq!(body["retryable"], true, "{body}");
-        assert!(retry_after, "{body}");
-
-        // A plain upsert: refused whole.
-        let (body, retry_after) = call(
-            "POST /v1/namespaces/split/documents",
-            serde_json::json!({"documents": [doc(&on_shard(0, 2)), doc(&on_shard(1, 3))]}),
-        );
-        assert!(body["details"].get("outcome").is_none(), "{body}");
-        assert_eq!(body["retryable"], true, "{body}");
-        assert!(retry_after, "{body}");
-
-        // Shard 0 applied none of them: `a` keeps its rank, and the two
-        // shard-0 documents of the refused writes do not exist.
-        let hits = shard_v1(
-            &state,
-            "POST /v1/namespaces/split/search",
-            serde_json::json!({"query_text": "contract", "max_results": 100}),
-        );
-        let ids: Vec<&str> = hits["results"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|h| h["doc_id"].as_str())
-            .collect();
-        assert!(ids.contains(&a.as_str()), "{hits}");
-        assert!(
-            !ids.contains(&on_shard(0, 1).as_str()) && !ids.contains(&on_shard(0, 2).as_str()),
-            "{hits}"
-        );
+        for (line, body) in [
+            (
+                "POST /v1/namespaces/split/update",
+                serde_json::json!({"ids": [a, b], "script": script}),
+            ),
+            (
+                "POST /v1/namespaces/split/documents",
+                serde_json::json!({
+                    "documents": [doc(&on_shard(0, 1)), doc(&on_shard(1, 2))],
+                    "condition": {"not_exists": true},
+                }),
+            ),
+            (
+                "POST /v1/namespaces/split/documents",
+                serde_json::json!({"documents": [doc(&on_shard(0, 2)), doc(&on_shard(1, 3))]}),
+            ),
+        ] {
+            let (body, retry_after) = call(line, body);
+            assert_eq!(body["code"], "overloaded", "{body}");
+            assert_eq!(body["details"]["reason"], "unindexed_backlog", "{body}");
+            assert!(body["details"].get("outcome").is_none(), "{body}");
+            assert_eq!(body["retryable"], true, "{body}");
+            assert!(retry_after, "{body}");
+        }
 
         // Nothing applied anywhere: the shard's own answer, unchanged.
         let (body, retry_after) = call(
@@ -36233,6 +40431,36 @@ mod tests {
         assert_eq!(strong["total_hits"], 40, "{strong}");
         assert_eq!(strong["exhaustive_search_count"], 20, "{strong}");
         assert_eq!(count("eventual"), 20);
+        let ns = NamespaceId("acme/live".into());
+        let pinned = state
+            .search_view(&ns, unindexed::Consistency::Eventual, None)
+            .unwrap()
+            .unwrap();
+        let cached = state
+            .search_view(&ns, unindexed::Consistency::Eventual, None)
+            .unwrap()
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&pinned.base, &cached.base),
+            "preserve merge-cache reuse"
+        );
+        assert_eq!(pinned.snapshots.len(), 4);
+        for shard in &pinned.snapshots {
+            let original = state
+                .indexer
+                .manifest_shared(&shard.coverage.namespace)
+                .unwrap();
+            assert!(
+                Arc::ptr_eq(&shard._manifest, &original),
+                "pin original shard Arcs for reclamation"
+            );
+        }
+        let versions: Vec<_> = pinned
+            .snapshots
+            .iter()
+            .map(|s| s.coverage.manifest_version)
+            .collect();
+
         shard_v1(
             &state,
             "POST /v1/namespaces/live/flush",
@@ -36240,6 +40468,14 @@ mod tests {
         );
         assert_eq!(count("strong"), 40);
         assert_eq!(count("eventual"), 40);
+        assert_eq!(
+            versions,
+            pinned
+                .snapshots
+                .iter()
+                .map(|s| s._manifest.version)
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]
@@ -38074,7 +42310,7 @@ mod tests {
     }
 
     /// #835: an msearch whose queries all wait for a scoring slot leaves
-    /// rayon's global pool free, so the searches holding the slots (whose
+    /// both bounded lanes and rayon's global pool free, so slot holders (whose
     /// `bm25_stats` and scoring passes run on that pool) still finish.
     /// Before, the waiting queries parked one per pool worker and the pool
     /// ran nothing until their queue timeout shed them.
@@ -38100,15 +42336,17 @@ mod tests {
             let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
             wait_for_waiters(state, pool_threads.min(cores));
 
-            // Every global pool worker must be free to run this.
+            // Both the bounded lanes and every global worker must remain
+            // runnable while msearch callers wait for admission.
             let (tx, rx) = std::sync::mpsc::channel();
             scope.spawn(move || {
+                query_pool::run_search(|| ());
                 rayon::broadcast(|_| ());
                 let _ = tx.send(());
             });
             let pool_free = rx.recv_timeout(Duration::from_secs(5)).is_ok();
             drop(held);
-            assert!(pool_free, "msearch waiters hold rayon's global pool");
+            assert!(pool_free, "msearch waiters hold scoring workers");
 
             let batch = batch.join().unwrap();
             assert_eq!(status_of(&batch), 200, "{batch}");
@@ -38434,7 +42672,12 @@ mod tests {
     #[test]
     fn without_limits_config_nothing_is_limited() {
         let state = test_state();
-        assert!(!state.tenant_limits.enabled());
+        // #989: built-in fallback QPS/concurrency caps are active by default,
+        // while namespace/doc/write quotas remain unset so normal traffic passes.
+        assert_eq!(
+            state.tenant_limits.limits("acme"),
+            tenant_limits::default_fallback_limits()
+        );
         for i in 0..30 {
             let created = as_tenant(
                 &state,
@@ -38698,6 +42941,148 @@ mod internal_tls_tests {
             "ingest should rebase on demand when requested version is ahead"
         );
         assert_eq!(tail.manifest_version, v1 + 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_replace_if_exists_and_null_field_removal() {
+        let dir =
+            std::env::temp_dir().join(format!("kosha-http-replace-983-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = AppState::new(dir.clone());
+        let ns = "dev/replace-983";
+
+        // Index one document.
+        let idx_body = serde_json::json!({
+            "namespace": ns,
+            "documents": [{
+                "id": "doc-1",
+                "fields": [
+                    {"name": "tag", "field_type": "Keyword", "value": "secret"},
+                    {"name": "title", "field_type": "Text", "value": "hello world"}
+                ]
+            }]
+        });
+        let r = handle_index(&serde_json::to_vec(&idx_body).unwrap(), &state);
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+
+        // Replace with if_exists=true: doc-1 updated + `tag` removed via value:null; ghost skipped.
+        let rep_body = serde_json::json!({
+            "namespace": ns,
+            "if_exists": true,
+            "documents": [
+                {
+                    "id": "doc-1",
+                    "fields": [
+                        {"name": "tag", "value": null},
+                        {"name": "state", "field_type": "Keyword", "value": "clean"}
+                    ]
+                },
+                {
+                    "id": "ghost-1",
+                    "fields": [
+                        {"name": "state", "field_type": "Keyword", "value": "phantom"}
+                    ]
+                }
+            ]
+        });
+        let r = handle_replace(&serde_json::to_vec(&rep_body).unwrap(), &state);
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        let body: serde_json::Value =
+            serde_json::from_str(r.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["indexed_count"], 1);
+        assert_eq!(body["results"][0]["id"], "doc-1");
+        assert_eq!(body["results"][0]["status"], "applied");
+        assert_eq!(body["results"][1]["id"], "ghost-1");
+        assert_eq!(body["results"][1]["status"], "skipped");
+
+        // Confirm ghost-1 was NOT created.
+        let ex_body = serde_json::json!({"namespace": ns, "ids": ["doc-1", "ghost-1"]});
+        let r = handle_exists(&serde_json::to_vec(&ex_body).unwrap(), &state);
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        let ex: serde_json::Value =
+            serde_json::from_str(r.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(ex["existing"], serde_json::json!(["doc-1"]));
+
+        // Confirm `tag` no longer matches filter search, while `state=clean` matches doc-1.
+        let q_removed = serde_json::json!({
+            "namespace": ns,
+            "query_text": "",
+            "filter": {"term": {"tag": "secret"}}
+        });
+        let r = handle_search_post(&serde_json::to_vec(&q_removed).unwrap(), &state);
+        let j: serde_json::Value =
+            serde_json::from_str(r.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(j["results"].as_array().unwrap().len(), 0);
+
+        let q_state = serde_json::json!({
+            "namespace": ns,
+            "query_text": "",
+            "filter": {"term": {"state": "clean"}}
+        });
+        let r = handle_search_post(&serde_json::to_vec(&q_state).unwrap(), &state);
+        let j: serde_json::Value =
+            serde_json::from_str(r.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(j["results"].as_array().unwrap().len(), 1);
+        assert_eq!(j["results"][0]["doc_id"], "doc-1");
+
+        // Contradictory if_exists + condition.not_exists -> 400.
+        let bad = serde_json::json!({
+            "namespace": ns,
+            "if_exists": true,
+            "condition": {"not_exists": true},
+            "documents": [{"id": "doc-1", "fields": []}]
+        });
+        let r = handle_replace(&serde_json::to_vec(&bad).unwrap(), &state);
+        assert!(r.starts_with("HTTP/1.1 400"), "{r}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn standalone_local_control_store_survives_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "kosha-standalone-restart-984-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ns = "dev/survive-984";
+
+        // Boot 1: index + flush + verify searchable.
+        {
+            let state = AppState::new(dir.clone());
+            let idx_body = serde_json::json!({
+                "namespace": ns,
+                "documents": [{
+                    "id": "d1",
+                    "fields": [
+                        {"name": "content", "field_type": "Text", "value": "fiduciary duty contract"}
+                    ]
+                }]
+            });
+            let r = handle_index(&serde_json::to_vec(&idx_body).unwrap(), &state);
+            assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+            let fl_body = serde_json::json!({"namespace": ns});
+            let r = handle_flush(&serde_json::to_vec(&fl_body).unwrap(), &state);
+            assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        }
+
+        // Boot 2: fresh AppState on the same KOSHA_DATA_DIR (no DATABASE_URL).
+        {
+            let state = AppState::new(dir.clone());
+            let q_body = serde_json::json!({
+                "namespace": ns,
+                "query_text": "fiduciary",
+                "fields": ["content"]
+            });
+            let r = handle_search_post(&serde_json::to_vec(&q_body).unwrap(), &state);
+            assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+            let j: serde_json::Value =
+                serde_json::from_str(r.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(j["results"].as_array().unwrap().len(), 1);
+            assert_eq!(j["results"][0]["doc_id"], "d1");
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

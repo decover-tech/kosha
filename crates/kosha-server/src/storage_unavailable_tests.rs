@@ -649,7 +649,12 @@ fn uploaded_segments(n: usize) -> (FakeS3, kosha_core::Manifest) {
 #[test]
 fn a_transient_size_listing_failure_fails_the_compaction_pass() {
     for segments in [2, 65] {
-        let (s3, manifest) = uploaded_segments(segments);
+        let (s3, mut manifest) = uploaded_segments(segments);
+        // Exercise legacy manifests that require LIST; current writers publish
+        // size_bytes and correctly bypass remote sizing altogether.
+        for entry in &mut manifest.segments {
+            entry.size_bytes = None;
+        }
         let ns = NamespaceId(NS.into());
         let node = |name: &str| {
             let state = s3.attach_fast_retry(AppState::new(temp_dir(name)));

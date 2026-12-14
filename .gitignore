@@ -52,6 +52,8 @@ kubeconfig*
 *.tfstate.*
 *.tfvars
 !*.tfvars.example
+**/.terraform/
+**/.terraform.lock.hcl
 credentials.json
 service-account*.json
 .npmrc

@@ -387,6 +387,8 @@ pub struct SearchDiagnostics {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub knn_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_expansions_truncated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rerank_degraded: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rerank_degraded_reason: Option<String>,

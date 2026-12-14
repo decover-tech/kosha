@@ -57,6 +57,143 @@ from typing import Dict, Iterable, List, Optional, Tuple
 
 ASCII_PUNCT = "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~"
 NUMERIC_TYPES = ("Integer", "Float")
+EARTH_RADIUS_M = 6_371_008.771_4
+GEO_UNIT_METERS = {
+    "": 1.0,
+    "m": 1.0,
+    "meters": 1.0,
+    "km": 1_000.0,
+    "kilometers": 1_000.0,
+    "cm": 0.01,
+    "mm": 0.001,
+    "mi": 1_609.344,
+    "miles": 1_609.344,
+    "yd": 0.9144,
+    "yards": 0.9144,
+    "ft": 0.3048,
+    "feet": 0.3048,
+    "in": 0.0254,
+    "inch": 0.0254,
+    "inches": 0.0254,
+    "nmi": 1_852.0,
+    "NM": 1_852.0,
+    "nauticalmiles": 1_852.0,
+}
+
+
+def _parse_geo_point(v) -> Optional[Tuple[float, float]]:
+    if isinstance(v, dict) and "lat" in v and "lon" in v:
+        return float(v["lat"]), float(v["lon"])
+    if isinstance(v, (list, tuple)) and len(v) == 2:
+        return float(v[1]), float(v[0])
+    if isinstance(v, str) and "," in v:
+        a, b = v.split(",", 1)
+        try:
+            return float(a.strip()), float(b.strip())
+        except ValueError:
+            return None
+    return None
+
+
+def _parse_distance_meters(v) -> float:
+    if isinstance(v, (int, float)):
+        return float(v)
+    s = str(v).strip()
+    i = 0
+    while i < len(s) and s[i] in "0123456789.+-eE":
+        i += 1
+    return float(s[:i].strip()) * GEO_UNIT_METERS[s[i:].strip()]
+
+
+def haversine_meters(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2.0) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2.0) ** 2
+    return 2.0 * EARTH_RADIUS_M * math.asin(min(1.0, math.sqrt(a)))
+
+
+def _ring_contains(ring: List[Tuple[float, float]], py: float, px: float) -> bool:
+    eps = 1e-12
+    inside = False
+    n = len(ring)
+    j = n - 1
+    for i in range(n):
+        yi, xi = ring[i]
+        yj, xj = ring[j]
+        if (
+            min(xi, xj) - eps <= px <= max(xi, xj) + eps
+            and min(yi, yj) - eps <= py <= max(yi, yj) + eps
+        ):
+            dx, dy = xj - xi, yj - yi
+            if abs((px - xi) * dy - (py - yi) * dx) <= eps * max(1.0, math.hypot(dx, dy)):
+                return True
+        if (yi > py) != (yj > py):
+            x_int = xi + (py - yi) * (xj - xi) / (yj - yi)
+            if px < x_int:
+                inside = not inside
+        j = i
+    return inside
+
+
+def _polygon_points(spec) -> List[Tuple[float, float]]:
+    if isinstance(spec, list):
+        pts = [_parse_geo_point(p) for p in spec]
+    elif isinstance(spec, dict) and "points" in spec:
+        pts = [_parse_geo_point(p) for p in spec["points"]]
+    elif isinstance(spec, dict) and spec.get("type") == "Polygon":
+        pts = [(float(p[1]), float(p[0])) for p in spec["coordinates"][0]]
+    else:
+        raise ValueError("bad geo_polygon spec %r" % (spec,))
+    pts = [p for p in pts if p is not None]
+    while len(pts) > 1 and pts[-1] == pts[0]:
+        pts.pop()
+    return pts
+
+
+def _polygon_contains(pts: List[Tuple[float, float]], lat: float, lon: float) -> bool:
+    n = len(pts)
+    crosses = any(abs(pts[(i + 1) % n][1] - pts[i][1]) > 180.0 for i in range(n))
+    if not crosses:
+        return _ring_contains(pts, lat, lon)
+    ring = [pts[0]]
+    cur_lon = pts[0][1]
+    for plat, plon in pts[1:]:
+        d = plon - cur_lon
+        while d > 180.0:
+            d -= 360.0
+        while d < -180.0:
+            d += 360.0
+        cur_lon += d
+        ring.append((plat, cur_lon))
+    return (
+        _ring_contains(ring, lat, lon)
+        or _ring_contains(ring, lat, lon + 360.0)
+        or _ring_contains(ring, lat, lon - 360.0)
+    )
+
+
+def _doc_geo_points(doc: "Doc", field: str) -> List[Tuple[float, float]]:
+    out = []
+    for _kind, val in doc.values(field):
+        pt = _parse_geo_point(val)
+        if pt is not None:
+            out.append(pt)
+    return out
+
+
+def geo_distance_sort_value(doc: "Doc", spec: Dict) -> Optional[float]:
+    options = {"order", "unit", "missing", "mode", "distance_type", "ignore_unmapped"}
+    ((field, raw_origin),) = [(k, v) for k, v in spec.items() if k not in options]
+    olat, olon = _parse_geo_point(raw_origin)
+    pts = _doc_geo_points(doc, field)
+    if not pts:
+        return None
+    per = GEO_UNIT_METERS[spec.get("unit", "m")]
+    dists = [haversine_meters(olat, olon, lat, lon) / per for lat, lon in pts]
+    mode = spec.get("mode")
+    pick_max = (mode == "max") if mode else (spec.get("order", "asc") == "desc")
+    return max(dists) if pick_max else min(dists)
 
 
 def tokenize(text: str) -> List[str]:
@@ -173,6 +310,40 @@ def matches(clause: Dict, doc: Doc) -> bool:
     if key == "range":
         (field, bound), = body.items()
         return any(_in_range(val, kind, bound) for kind, val in doc.values(field))
+    if key == "geo_distance":
+        dist_m = _parse_distance_meters(body["distance"])
+        ((field, raw_origin),) = [
+            (k, v) for k, v in body.items() if k not in ("distance", "distance_type", "validation_method")
+        ]
+        olat, olon = _parse_geo_point(raw_origin)
+        return any(
+            haversine_meters(olat, olon, lat, lon) <= dist_m
+            for lat, lon in _doc_geo_points(doc, field)
+        )
+    if key == "geo_bounding_box":
+        ((field, raw_box),) = [
+            (k, v) for k, v in body.items() if k not in ("validation_method", "type", "ignore_unmapped")
+        ]
+        if "top_left" in raw_box:
+            top, left = _parse_geo_point(raw_box["top_left"])
+            bottom, right = _parse_geo_point(raw_box["bottom_right"])
+        else:
+            top, left, bottom, right = (
+                float(raw_box["top"]),
+                float(raw_box["left"]),
+                float(raw_box["bottom"]),
+                float(raw_box["right"]),
+            )
+        for lat, lon in _doc_geo_points(doc, field):
+            if bottom <= lat <= top and ((left <= lon <= right) if left <= right else (lon >= left or lon <= right)):
+                return True
+        return False
+    if key == "geo_polygon":
+        ((field, raw_poly),) = [
+            (k, v) for k, v in body.items() if k not in ("validation_method", "ignore_unmapped")
+        ]
+        pts = _polygon_points(raw_poly)
+        return any(_polygon_contains(pts, lat, lon) for lat, lon in _doc_geo_points(doc, field))
     if key == "bool":
         if not all(matches(c, doc) for c in body.get("must", [])):
             return False
@@ -325,6 +496,16 @@ def sort_key(hit, sort: List[Dict]):
     key = []
     for spec in sort:
         (field, order), = spec.items()
+        if field == "_geo_distance":
+            dist = geo_distance_sort_value(doc, order)
+            missing_first = order.get("missing") == "_first"
+            if dist is None:
+                key.append(0 if missing_first else 2)
+                key.append(0.0)
+            else:
+                key.append(1)
+                key.append(_Desc(dist) if order.get("order", "asc") == "desc" else dist)
+            continue
         if field == "_score":
             v = score
         elif field == "_id":
@@ -346,8 +527,11 @@ def cursor_for(hit, sort: List[Dict]) -> Optional[List[str]]:
     doc_id, score, doc = hit
     out = []
     for spec in sort:
-        (field,) = spec.keys()
-        if field == "_id":
+        (field, order), = spec.items()
+        if field == "_geo_distance":
+            dist = geo_distance_sort_value(doc, order)
+            out.append("" if dist is None else repr(dist))
+        elif field == "_id":
             out.append(doc_id)
         elif field == "_score":
             out.append(repr(score))

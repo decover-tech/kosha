@@ -695,6 +695,7 @@ fn limits_of(quotas: &PlanQuotas) -> TenantLimits {
         vector_dims: quotas.vector_dims,
         max_body_bytes: quotas.max_body_bytes,
         weight: quotas.weight,
+        max_pinned_replicas: quotas.max_pinned_replicas,
     }
 }
 

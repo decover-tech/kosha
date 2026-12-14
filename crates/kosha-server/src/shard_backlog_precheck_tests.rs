@@ -333,7 +333,7 @@ fn bulk_items_report_their_own_shard_when_a_write_partly_applies() {
         .iter()
         .map(|id| format!("{{\"index\":{{\"_id\":\"{id}\"}}}}\n{{\"text\":\"payload\"}}\n"))
         .collect();
-    let (status, response) = opensearch_docs::bulk(
+    let (status, response) = bulk(
         "big",
         body.as_bytes(),
         &serde_json::Map::new(),
@@ -383,7 +383,7 @@ fn bulk_items_report_their_own_shard_when_a_write_partly_applies() {
         .chain([seed])
         .map(|id| format!("{{\"create\":{{\"_id\":\"{id}\"}}}}\n{{\"text\":\"payload\"}}\n"))
         .collect();
-    let (_, response) = opensearch_docs::bulk(
+    let (_, response) = bulk(
         "big",
         body.as_bytes(),
         &serde_json::Map::new(),
@@ -481,4 +481,16 @@ fn a_lagging_shard_this_pod_may_not_write_is_answered_as_such() {
     assert_ne!(status, 429, "{refused}");
     assert_ne!(body["details"]["reason"], "publication_backlog", "{body}");
     assert_eq!(landed(&state, &root, &ids), vec![0; SHARDS as usize]);
+}
+
+/// `_bulk` on `index`, its response parsed.
+fn bulk(
+    index: &str,
+    body: &[u8],
+    params: &serde_json::Map<String, serde_json::Value>,
+    tenant: &str,
+    state: &AppState,
+) -> Result<(u16, serde_json::Value), opensearch_routes::OsError> {
+    let (status, response) = opensearch_docs::bulk_raw(index, body, params, tenant, state)?;
+    Ok((status, serde_json::from_str(&response).unwrap()))
 }

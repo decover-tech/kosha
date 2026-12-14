@@ -1,0 +1,12 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kosha-config
+  namespace: kosha
+data:
+  KOSHA_OBJECT_STORE: "gcs"
+  # Set KOSHA_GCS_BUCKET and KOSHA_S3_PREFIX in your overlay or deploy pipeline.
+  # KOSHA_GCS_BUCKET: "your-kosha-segments-bucket"
+  # KOSHA_S3_PREFIX: "kosha/"
+  # Optional CMEK (per-tenant or default): set KOSHA_S3_SSE="aws:kms" and
+  # KOSHA_S3_SSE_KMS_KEY_ID="projects/<P>/locations/<L>/keyRings/<R>/cryptoKeys/<K>".

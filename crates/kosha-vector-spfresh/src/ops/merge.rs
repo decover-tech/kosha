@@ -33,7 +33,7 @@ pub(crate) fn merge_posting(
 
     // `posting_id`'s slot is now `None`, so it's naturally excluded from the
     // neighbor search without needing an explicit exclude list.
-    let target_id = nearest_active_posting(&index.postings, &this_centroid)
+    let target_id = nearest_active_posting(&index.postings, &this_centroid, index.config.metric)
         .expect("active_posting_count() > 1 was checked above");
     let target = index.postings[target_id].as_ref().unwrap();
     let old_target_centroid = target.centroid.clone();

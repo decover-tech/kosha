@@ -27,7 +27,11 @@ Scenarios, in order (each check id starts with the scenario name):
                       then one with its local volume wiped (S3 WAL #236, boot
                       reconciliation)
   h  query-restart    query pod restarted with an empty cache serves
-                      everything from S3
+                      everything from S3 / GCS
+  i  branching        copy-on-write branch creation, divergent writes on the
+                      branch leaving the parent untouched, and branch deletion
+  j  exports          async namespace export (gzip JSONL) -> download part ->
+                      exact live doc id parity with the oracle (when KOSHA_EXPORTS=on)
 
 a, b, f, e, c and h share one namespace and check every answer exactly
 against the conformance reference model (scripts/conformance/oracle.py):
@@ -515,6 +519,104 @@ class Suite:
         self.wait_ready(self.query)
         self.checkpoint("h.query-restart-cold", [self.query])
 
+    def i_branching(self) -> None:
+        branch_name = self.ingest.ns + "-br"
+        encoded_ns = urllib.parse.quote(self.ingest.ns, safe="")
+        encoded_br = urllib.parse.quote(branch_name, safe="")
+        status, out = self.ingest.call(
+            "POST",
+            "/v1/namespaces/%s/branch" % encoded_ns,
+            {"name": branch_name},
+        )
+        self.record("i.branch-create", status in (200, 201), "HTTP %s %s" % (status, out))
+        if status not in (200, 201):
+            return
+
+        # Branch initially matches parent doc count on both pods.
+        want_parent = len(self.oracle.live_docs())
+        for pod in self.pods():
+            bp = pod.scoped(branch_name)
+            took = poll_until(lambda: bp.total({"match_all": {}})[1] == want_parent, CONVERGE_TIMEOUT)
+            self.record("i.branch-initial-parity@%s" % pod.name, took is not None, "want %d" % want_parent)
+
+        # Write a unique document to the branch only; parent must stay untouched.
+        extra = {
+            "id": "branch-only-0001",
+            "fields": [
+                {"name": "slot", "field_type": "Keyword", "value": "branch-only-0001"},
+                {"name": "body", "field_type": "Text", "value": "divergent branch write check"},
+            ],
+        }
+        br_ingest = self.ingest.scoped(branch_name)
+        br_ingest.index([extra])
+        br_ingest.flush()
+        for pod in self.pods():
+            bp = pod.scoped(branch_name)
+            took = poll_until(lambda: bp.total({"term": {"slot": "branch-only-0001"}})[1] == 1, CONVERGE_TIMEOUT)
+            self.record("i.branch-write-visible@%s" % pod.name, took is not None)
+            _, parent_seen = pod.total({"term": {"slot": "branch-only-0001"}})
+            self.record("i.parent-untouched@%s" % pod.name, parent_seen == 0, "parent saw %s" % parent_seen)
+
+        # Delete branch and confirm parent remains intact.
+        status, out = self.ingest.call("DELETE", "/v1/namespaces/%s/branch" % encoded_br)
+        self.record("i.branch-delete", status == 200, "HTTP %s %s" % (status, out))
+        for pod in self.pods():
+            _, parent_total = pod.total({"match_all": {}})
+            self.record("i.parent-intact-after-delete@%s" % pod.name, parent_total == want_parent, "got %s want %d" % (parent_total, want_parent))
+
+    def j_exports(self) -> None:
+        import gzip
+
+        encoded_ns = urllib.parse.quote(self.ingest.ns, safe="")
+        status, out = self.ingest.raw("POST", "/v1/namespaces/%s/exports" % encoded_ns, {"include_vectors": False})
+        if status == 404 and "KOSHA_EXPORTS" in json.dumps(out):
+            print("  j  skipped (KOSHA_EXPORTS is off)")
+            return
+        self.record("j.export-start", status == 202 and bool(out.get("id")), "HTTP %s %s" % (status, out))
+        if status != 202 or not out.get("id"):
+            return
+        export_id = out["id"]
+        final_rec: Dict = {}
+
+        def done() -> bool:
+            st, rec = self.ingest.call("GET", "/v1/namespaces/%s/exports/%s" % (encoded_ns, export_id))
+            if st == 200 and isinstance(rec, dict):
+                final_rec.clear()
+                final_rec.update(rec)
+                return rec.get("state") in ("completed", "failed")
+            return False
+
+        took = poll_until(done, 60.0, interval=0.25)
+        self.record(
+            "j.export-completed",
+            took is not None and final_rec.get("state") == "completed",
+            "state=%s" % final_rec.get("state"),
+        )
+        if final_rec.get("state") != "completed":
+            return
+
+        parts = final_rec.get("parts") or []
+        self.record("j.export-has-parts", len(parts) >= 1, "parts=%d" % len(parts))
+        exported_ids = set()
+        for part_idx in range(len(parts)):
+            url = "%s/v1/namespaces/%s/exports/%s/download?part=%d" % (self.query.host, encoded_ns, export_id, part_idx)
+            req = urllib.request.Request(url, method="GET")
+            req.add_header("Authorization", "Bearer " + self.query.api_key)
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                raw_gz = resp.read()
+            lines = gzip.decompress(raw_gz).decode("utf-8").splitlines()
+            for line in lines:
+                if line.strip():
+                    exported_ids.add(json.loads(line)["id"])
+        want_ids = set(self.oracle.live_docs().keys())
+        self.record(
+            "j.export-doc-parity",
+            exported_ids == want_ids,
+            "exported %d, want %d" % (len(exported_ids), len(want_ids)),
+        )
+        del_st, _ = self.ingest.call("DELETE", "/v1/namespaces/%s/exports/%s" % (encoded_ns, export_id))
+        self.record("j.export-delete", del_st in (200, 204), "HTTP %s" % del_st)
+
     def run(self) -> None:
         print("namespace %s, seed %d, %d queries + %d walks per checkpoint, pods: %s" % (self.ingest.ns, self.seed, len(self.qs), len(self.walks), ", ".join("%s=%s" % (p.name, p.host) for p in self.pods())))
         steps = [
@@ -526,6 +628,8 @@ class Suite:
             ("e", self.e_compaction),
             ("c", self.c_ingest_restart),
             ("h", self.h_query_restart),
+            ("i", self.i_branching),
+            ("j", self.j_exports),
         ]
         only = set(self.args.only.split(",")) if self.args.only else None
         for key, fn in steps:

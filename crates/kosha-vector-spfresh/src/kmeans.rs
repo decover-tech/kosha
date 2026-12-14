@@ -4,7 +4,7 @@
 //! balanced clustering algorithm" for this step without giving its detail;
 //! this is a concrete, from-scratch stand-in — see README.md.
 
-use crate::point::{cosine_distance, mean_vector};
+use crate::point::{l2_squared, mean_vector, metric_distance, DistanceMetric};
 use crate::rng::DeterministicRng;
 use crate::ClusterIndexConfig;
 
@@ -43,14 +43,22 @@ pub(crate) fn balanced_bisect(
 
     // 1. Seed: a random point, then its farthest point (deterministic
     // lowest-id tie-break so results are reproducible across runs).
+    // For DotProduct, raw -dot can be negative even for distinct vectors, so
+    // pick the farthest seed by squared L2 distance (also guarantees the
+    // degenerate identical-vectors check works reliably).
+    let metric = cfg.metric;
+    let seed_dist = |a: &[f32], b: &[f32]| match metric {
+        DistanceMetric::DotProduct => l2_squared(a, b),
+        _ => metric_distance(metric, a, b),
+    };
     let idx_a = rng.next_usize(n);
     let mut idx_b = if idx_a == 0 { 1 } else { 0 };
-    let mut best_dist = cosine_distance(members[idx_a].1, members[idx_b].1);
+    let mut best_dist = seed_dist(members[idx_a].1, members[idx_b].1);
     for i in 0..n {
         if i == idx_a {
             continue;
         }
-        let d = cosine_distance(members[idx_a].1, members[i].1);
+        let d = seed_dist(members[idx_a].1, members[i].1);
         if d > best_dist || (d == best_dist && members[i].0 < members[idx_b].0) {
             best_dist = d;
             idx_b = i;
@@ -58,7 +66,7 @@ pub(crate) fn balanced_bisect(
     }
 
     if best_dist <= 0.0 {
-        // Degenerate: every vector is (numerically) identical in direction —
+        // Degenerate: every vector is (numerically) identical under the metric —
         // k-means has nothing to separate on. Split by index order instead
         // of looping forever trying to find a real separation.
         return index_order_split(members, dim);
@@ -72,8 +80,8 @@ pub(crate) fn balanced_bisect(
     for iter in 0..cfg.max_kmeans_iters {
         let mut new_assign = vec![false; n];
         for (i, (_, v)) in members.iter().enumerate() {
-            let da = cosine_distance(&centroid_a, v);
-            let db = cosine_distance(&centroid_b, v);
+            let da = metric_distance(metric, &centroid_a, v);
+            let db = metric_distance(metric, &centroid_b, v);
             new_assign[i] = db < da;
         }
 
@@ -87,9 +95,9 @@ pub(crate) fn balanced_bisect(
                 (&centroid_b, false)
             };
             let mut far = 0;
-            let mut far_dist = cosine_distance(surviving_centroid, members[0].1);
+            let mut far_dist = metric_distance(metric, surviving_centroid, members[0].1);
             for (i, (_, v)) in members.iter().enumerate().skip(1) {
-                let d = cosine_distance(surviving_centroid, v);
+                let d = metric_distance(metric, surviving_centroid, v);
                 if d >= far_dist {
                     far_dist = d;
                     far = i;
@@ -154,9 +162,9 @@ pub(crate) fn balanced_bisect(
             // rather than on every comparator call.
             let mut scored: Vec<(usize, f32)> = larger
                 .iter()
-                .map(|&i| (i, cosine_distance(&larger_centroid, members[i].1)))
+                .map(|&i| (i, metric_distance(metric, &larger_centroid, members[i].1)))
                 .collect();
-            scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+            scored.sort_by(|a, b| b.1.total_cmp(&a.1));
             larger.clear();
             larger.extend(scored.into_iter().map(|(i, _)| i));
             let diff = larger.len() as isize - smaller.len() as isize;

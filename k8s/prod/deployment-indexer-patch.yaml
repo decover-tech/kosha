@@ -9,6 +9,34 @@ metadata:
 spec:
   template:
     spec:
+      # Dedicated 64 GiB r6i.2xlarge pool (decover-tech/infra#179). Only deploy
+      # once the kosha-query EKS node group is active and Ready.
+      nodeSelector:
+        workload: kosha-query
+      tolerations:
+        - key: workload
+          operator: Equal
+          value: kosha-query
+          effect: NoSchedule
+      # Spread indexers away from kosha-query pods (and across nodes) so
+      # 16 GiB compaction spikes don't co-locate with 32 GiB query pods.
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: kosha
+                    role: query
+                topologyKey: kubernetes.io/hostname
+            - weight: 50
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: kosha
+                    role: indexer
+                topologyKey: kubernetes.io/hostname
       securityContext:
         fsGroup: 10001
         fsGroupChangePolicy: OnRootMismatch
@@ -25,6 +53,11 @@ spec:
               value: "64"
             - name: KOSHA_UPLOAD_CONCURRENCY
               value: "64"
+            # Columnar filter index (#244): compacted segments emit per-column
+            # filters-NNN.col + filters.toc so query pods hydrate only the
+            # columns each query filters on instead of monolithic filters.bin.
+            - name: KOSHA_FILTERS_WRITE_VERSION
+              value: "2"
             # Bound scratch disk on the 100Gi EBS volume so hydrated inputs or
             # published outputs can never accumulate to ENOSPC.
             - name: KOSHA_CACHE_MAX_BYTES

@@ -149,6 +149,7 @@ pub fn merge_shard_manifests_for(
     struct SharedEntry {
         merged_id: SegmentId,
         doc_count: u32,
+        size_bytes: Option<u64>,
         time_bounds: Option<[i64; 2]>,
         inverted_prefix_index: bool,
         external_home: Option<NamespaceId>,
@@ -241,6 +242,7 @@ pub fn merge_shard_manifests_for(
                         SharedEntry {
                             merged_id,
                             doc_count: entry.doc_count,
+                            size_bytes: entry.size_bytes,
                             time_bounds: entry.time_bounds,
                             inverted_prefix_index: entry.inverted_prefix_index,
                             external_home,
@@ -260,6 +262,9 @@ pub fn merge_shard_manifests_for(
                     }
                     if existing.footer_crc32.is_none() {
                         existing.footer_crc32 = shard_crc;
+                    }
+                    if existing.size_bytes.is_none() {
+                        existing.size_bytes = entry.size_bytes;
                     }
                     if existing.time_bounds.is_none() {
                         existing.time_bounds = entry.time_bounds;
@@ -287,6 +292,7 @@ pub fn merge_shard_manifests_for(
         merged.segments.push(ManifestEntry {
             segment_id: item.merged_id.clone(),
             doc_count: item.doc_count,
+            size_bytes: item.size_bytes,
             time_bounds: item.time_bounds,
             inverted_prefix_index: item.inverted_prefix_index,
         });
@@ -414,6 +420,7 @@ mod tests {
         shard.segments = vec![ManifestEntry {
             segment_id: SegmentId("s".into()),
             doc_count: 3,
+            size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
         }];
@@ -447,6 +454,7 @@ mod tests {
                 segments: vec![ManifestEntry {
                     segment_id: shared_seg.clone(),
                     doc_count: 100,
+                    size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
                 }],
@@ -490,6 +498,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: seg_s0.clone(),
                 doc_count: 10,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -503,6 +512,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: seg_s0.clone(),
                 doc_count: 10,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],
@@ -555,6 +565,7 @@ mod tests {
                 segments: vec![ManifestEntry {
                     segment_id: seg.clone(),
                     doc_count: 12,
+                    size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
                 }],
@@ -596,5 +607,32 @@ mod tests {
             merged.tombstone_bitmaps.get(&seg).map(|bm| bm.len()),
             Some(3)
         );
+    }
+
+    #[test]
+    fn merge_shard_manifests_preserves_size_bytes() {
+        let root_ns = NamespaceId("acme/docs".into());
+        let root = Manifest {
+            version: 1,
+            shards: Some(2),
+            ..Default::default()
+        };
+        let s0 = Arc::new(Manifest {
+            version: 2,
+            segments: vec![
+                ManifestEntry::new(SegmentId("seg-a".into()), 10).with_size_bytes(Some(4_096))
+            ],
+            ..Default::default()
+        });
+        let s1 = Arc::new(Manifest {
+            version: 3,
+            segments: vec![
+                ManifestEntry::new(SegmentId("seg-b".into()), 20).with_size_bytes(Some(8_192))
+            ],
+            ..Default::default()
+        });
+        let merged = merge_shard_manifests_for(Some(&root_ns), &root, &[Some(s0), Some(s1)]);
+        let sizes: Vec<Option<u64>> = merged.segments.iter().map(|e| e.size_bytes).collect();
+        assert_eq!(sizes, vec![Some(4_096), Some(8_192)]);
     }
 }

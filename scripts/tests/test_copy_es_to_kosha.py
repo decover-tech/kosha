@@ -345,7 +345,8 @@ def test_schema_and_types_from_the_mapping(env):
     assert fields["emb"]["type"] == "FIELD_TYPE_VECTOR"
     assert fields["name"]["analyzer"] == ["whitespace"]
     assert "analyzer" not in fields["notes"]  # no Kosha "english": the default
-    assert "dimensions" not in fields and "location" not in fields
+    assert fields["location"]["type"] == "FIELD_TYPE_GEO_POINT"
+    assert "dimensions" not in fields
     assert len(stored["docs"]) == 25
 
     doc = by_name(stored["docs"]["p03"])
@@ -359,6 +360,7 @@ def test_schema_and_types_from_the_mapping(env):
     # a keyword list is multi-valued
     assert doc["tags"] == [("Keyword", "lighting"), ("Keyword", "desk")]
     assert doc["emb"][0][0] == "Vector"
+    assert doc["location"] == [("GeoPoint", json.dumps({"lat": 40.0, "lon": -70.0}))]
     # unmapped in the schema: typed from the JSON shape
     assert doc["dimensions"] == [("Keyword", json.dumps({"w": 3}))]
     assert by_name(stored["docs"]["p02"])["released"] == [("Date", "2026-01-03")]
@@ -379,6 +381,22 @@ def test_without_a_mapping_values_are_typed_like_the_client(env):
     stored = FakeKosha.namespaces["products"]
     assert stored["schema"] is None
     assert by_name(stored["docs"]["p03"])["sku"] == [("Text", "LMP-003")]
+
+
+def test_geo_point_values():
+    types = {"loc": "GeoPoint"}
+
+    def conv(v):
+        return [(f["field_type"], f["value"]) for f in copy.source_to_fields({"loc": v}, types)]
+
+    assert conv({"lat": 40.5, "lon": -70}) == [("GeoPoint", '{"lat": 40.5, "lon": -70}')]
+    # ES's [lon, lat] array is one point, not two values
+    assert conv([-70.0, 40.5]) == [("GeoPoint", "[-70.0, 40.5]")]
+    assert conv("40.5,-70") == [("GeoPoint", "40.5,-70")]
+    # a list of points is multi-valued
+    assert conv([{"lat": 1, "lon": 2}, "3,4"]) == [("GeoPoint", '{"lat": 1, "lon": 2}'), ("GeoPoint", "3,4")]
+    # forms the server does not parse (geohash) fall back to the JSON shape
+    assert conv("drm3btev3e86")[0][0] != "GeoPoint"
 
 
 def test_field_type_table_matches_the_client():

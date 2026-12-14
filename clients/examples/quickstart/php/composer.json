@@ -1,0 +1,10 @@
+{
+    "name": "decover/kosha-quickstart",
+    "description": "Kosha PHP SDK quickstart example",
+    "type": "project",
+    "license": "Apache-2.0",
+    "require": {
+        "php": ">=8.1",
+        "decover/kosha": "^0.1.0"
+    }
+}

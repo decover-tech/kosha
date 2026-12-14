@@ -37,6 +37,15 @@ spec:
   template:
     spec:
       terminationGracePeriodSeconds: 75
+      # Dedicated 64 GiB r6i.2xlarge pool (decover-tech/infra#179). Only deploy
+      # once the kosha-query EKS node group is active and Ready.
+      nodeSelector:
+        workload: kosha-query
+      tolerations:
+        - key: workload
+          operator: Equal
+          value: kosha-query
+          effect: NoSchedule
       # The image runs as uid 10001; a fresh EBS volume's root is root-owned.
       securityContext:
         fsGroup: 10001
@@ -55,16 +64,17 @@ spec:
             periodSeconds: 5
             failureThreshold: 2
           env:
-            # Parsed-segment cache (RAM). See the stage patch for why
-            # SC 16 + C 4 = W 20.
+            # Parsed-segment cache (RAM) sized for 64 GiB r6i.2xlarge nodes so
+            # 776-segment mega-matters (Haven Health) stay resident without
+            # LRU thrashing. Preserves SC (32) + C (4) <= W (40) <= limit (56).
             - name: KOSHA_SEGMENT_CACHE_MAX_BYTES
-              value: "17179869184"
+              value: "34359738368"
             # Disk cache on the pod's EBS volume (100Gi, below).
             - name: KOSHA_CACHE_MAX_BYTES
               value: "68719476736"
             # Live-bytes admission watermark (RAM): queue/429 instead of OOM.
             - name: KOSHA_SEGMENT_LIVE_MAX_BYTES
-              value: "21474836480"
+              value: "42949672960"
             - name: KOSHA_VECTOR_POSTINGS_CACHE_MAX_BYTES
               value: "4294967296"
             # No KOSHA_WARMUP_NAMESPACES on purpose: Decover keeps every
@@ -76,19 +86,31 @@ spec:
               value: "1"
             - name: KOSHA_WARMUP_BUDGET_BYTES
               value: "12G"
+            # Allow a single cold mega-matter query (e.g. 200M-chunk sharded
+            # namespace with 776 segments: ~9.3 GiB text/filter scoring set or
+            # ~19.6 GiB kNN vector.offsets) to hydrate cleanly on the 64 GiB
+            # r6i.2xlarge pool while staying well below the 64 GiB disk cache.
             - name: KOSHA_HYDRATE_REQUEST_MAX_BYTES
-              value: "8589934592"
+              value: "25769803776"
+            # Double the default 1 GiB process-wide in-flight hydration byte
+            # budget on 12.5 Gbps r6i.2xlarge nodes (bodies stream to disk).
+            - name: KOSHA_HYDRATE_BYTE_BUDGET
+              value: "2147483648"
+            # Align server-side search deadline with Decover's 60 s query
+            # timeout so cold mega-matter hydration/scoring is not shed at 30 s.
+            - name: KOSHA_SEARCH_DEADLINE_MS
+              value: "55000"
             # In-flight searches get 60 s to finish after SIGTERM.
             - name: KOSHA_HTTP_SHUTDOWN_GRACE_SECS
               value: "60"
           resources:
             requests:
-              cpu: "2"
+              cpu: "4"
               memory: "16Gi"
               ephemeral-storage: "10Gi"
             limits:
-              cpu: "4"
-              memory: "32Gi"
+              cpu: "7"
+              memory: "56Gi"
               ephemeral-storage: "40Gi"
       volumes:
         # Per-pod EBS volume instead of emptyDir: a full cache cannot fill the

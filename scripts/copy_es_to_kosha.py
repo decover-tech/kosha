@@ -79,7 +79,7 @@ _MIN_VECTOR_DIM = 8
 # Elasticsearch mapping type -> proto FieldType name (the namespace schema).
 # Mirror of kosha_client IndexOps._FIELD_TYPES_FROM_ES; the smoke test
 # (scripts/tests/test_copy_es_to_kosha.py) fails if they drift. Types not
-# listed (object, nested, geo_point, ...) are left out of the schema.
+# listed (object, nested, geo_shape, ip, ...) are left out of the schema.
 FIELD_TYPES_FROM_ES = {
     "text": "FIELD_TYPE_TEXT",
     "match_only_text": "FIELD_TYPE_TEXT",
@@ -98,6 +98,7 @@ FIELD_TYPES_FROM_ES = {
     "boolean": "FIELD_TYPE_BOOLEAN",
     "knn_vector": "FIELD_TYPE_VECTOR",
     "dense_vector": "FIELD_TYPE_VECTOR",
+    "geo_point": "FIELD_TYPE_GEO_POINT",
 }
 
 # Analyzers Elasticsearch and Kosha both have under the same name; any other
@@ -114,6 +115,7 @@ _DOC_FIELD_TYPES = {
     "FIELD_TYPE_DATE": "Date",
     "FIELD_TYPE_BOOLEAN": "Boolean",
     "FIELD_TYPE_VECTOR": "Vector",
+    "FIELD_TYPE_GEO_POINT": "GeoPoint",
 }
 
 # Kosha statuses worth retrying: load shedding, and an unavailable or
@@ -456,7 +458,29 @@ def _typed_value(v, field_type: str) -> str | None:
         if isinstance(v, (list, tuple)) and v and all(_is_number(x) for x in v):
             return json.dumps(list(v))
         return None
+    if field_type == "GeoPoint":
+        # The forms the server parses (kosha_core::rank::parse_geo_str):
+        # {"lat": .., "lon": ..} and [lon, lat] as JSON text, or "lat,lon".
+        # Geohash and WKT strings are not among them: None, so the value
+        # falls back to its JSON shape rather than being dropped.
+        if isinstance(v, dict) and set(v) == {"lat", "lon"} and all(_is_number(v[c]) for c in ("lat", "lon")):
+            return json.dumps({"lat": v["lat"], "lon": v["lon"]})
+        if _is_geo_array(v):
+            return json.dumps(list(v))
+        if isinstance(v, str):
+            lat, sep, lon = v.partition(",")
+            try:
+                float(lat), float(lon)
+            except ValueError:
+                return None
+            return v.strip() if sep else None
+        return None
     return None
+
+
+def _is_geo_array(v) -> bool:
+    """ES's [lon, lat] form: one point, not a list of two values."""
+    return isinstance(v, (list, tuple)) and len(v) == 2 and all(_is_number(x) for x in v)
 
 
 def source_to_fields(source: dict, types: dict[str, str] | None = None) -> list[dict]:
@@ -474,7 +498,8 @@ def source_to_fields(source: dict, types: dict[str, str] | None = None) -> list[
             continue
         field_type = types.get(k)
         if field_type is not None and v is not None:
-            values = v if isinstance(v, list) and field_type != "Vector" else [v]
+            one_value = field_type == "Vector" or (field_type == "GeoPoint" and _is_geo_array(v))
+            values = v if isinstance(v, list) and not one_value else [v]
             typed = [_typed_value(x, field_type) for x in values]
             if all(t is not None for t in typed):
                 fields.extend(_field(k, t, field_type) for t in typed)

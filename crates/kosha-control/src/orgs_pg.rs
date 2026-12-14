@@ -3,9 +3,9 @@
 //! [`PgStore`]. The rules are in `orgs`; nothing here decides anything.
 
 use crate::orgs::{
-    ApiKey, AuditEvent, IdempotencyRecord, Member, NewAuditEvent, OrgError, OrgStore, OrgTx,
-    Organization, Project, Role, TenantLink, User, IDEMPOTENCY_EXISTS, MAX_LIST, ORG_EXISTS,
-    PROJECT_EXISTS, TENANT_LINKED, USER_EXISTS,
+    ApiKey, AuditEvent, IdempotencyRecord, Member, NewAuditEvent, OrgError, OrgNetworkPolicy,
+    OrgStore, OrgTx, Organization, Project, Role, TenantLink, User, IDEMPOTENCY_EXISTS, MAX_LIST,
+    ORG_EXISTS, PROJECT_EXISTS, TENANT_LINKED, USER_EXISTS,
 };
 use crate::PgStore;
 
@@ -14,7 +14,7 @@ use crate::PgStore;
 /// [`OrgError::Unavailable`], a retryable 503; anything else a store
 /// failure (500).
 pub(crate) fn store_error(e: sqlx::Error) -> OrgError {
-    if crate::postgres::unavailable_pg_error(&e) {
+    if crate::postgres::transient_pg_error(&e) {
         OrgError::Unavailable(e.to_string())
     } else {
         OrgError::Store(e.to_string())
@@ -383,6 +383,93 @@ impl OrgTx for PgTx<'_> {
             .block_on(query.execute(&mut *self.tx))
             .map(|_| ())
             .map_err(store_error)
+    }
+
+    fn api_key_tenant(&mut self, key_hash: &str) -> Result<Option<String>, OrgError> {
+        let row: Option<(String,)> = self
+            .rt
+            .block_on(
+                sqlx::query_as("SELECT tenant_id FROM kosha.api_keys WHERE key_hash = $1")
+                    .bind(key_hash)
+                    .fetch_optional(&mut *self.tx),
+            )
+            .map_err(store_error)?;
+        Ok(row.map(|(tenant_id,)| tenant_id))
+    }
+
+    fn org_network_policy(&mut self, org_id: &str) -> Result<OrgNetworkPolicy, OrgError> {
+        let row: Option<(bool, Vec<String>)> = self
+            .rt
+            .block_on(
+                sqlx::query_as(
+                    "SELECT private_only, allowed_vpce_ids \
+                     FROM kosha.org_network_policies WHERE org_id = $1",
+                )
+                .bind(org_id)
+                .fetch_optional(&mut *self.tx),
+            )
+            .map_err(store_error)?;
+        Ok(row
+            .map(|(private_only, allowed_vpce_ids)| OrgNetworkPolicy {
+                private_only,
+                allowed_vpce_ids,
+            })
+            .unwrap_or_default())
+    }
+
+    fn put_org_network_policy(
+        &mut self,
+        org_id: &str,
+        policy: &OrgNetworkPolicy,
+    ) -> Result<(), OrgError> {
+        let query = if !policy.private_only && policy.allowed_vpce_ids.is_empty() {
+            sqlx::query("DELETE FROM kosha.org_network_policies WHERE org_id = $1").bind(org_id)
+        } else {
+            sqlx::query(
+                "INSERT INTO kosha.org_network_policies \
+                 (org_id, private_only, allowed_vpce_ids, updated_at) \
+                 VALUES ($1, $2, $3, now()) \
+                 ON CONFLICT (org_id) DO UPDATE SET \
+                     private_only = EXCLUDED.private_only, \
+                     allowed_vpce_ids = EXCLUDED.allowed_vpce_ids, \
+                     updated_at = now()",
+            )
+            .bind(org_id)
+            .bind(policy.private_only)
+            .bind(&policy.allowed_vpce_ids)
+        };
+        self.rt
+            .block_on(query.execute(&mut *self.tx))
+            .map(|_| ())
+            .map_err(store_error)
+    }
+
+    fn tenant_network_policy(
+        &mut self,
+        tenant_id: &str,
+    ) -> Result<Option<(String, OrgNetworkPolicy)>, OrgError> {
+        let row: Option<(String, Option<bool>, Option<Vec<String>>)> = self
+            .rt
+            .block_on(
+                sqlx::query_as(
+                    "SELECT t.org_id, p.private_only, p.allowed_vpce_ids \
+                     FROM kosha.tenants t \
+                     LEFT JOIN kosha.org_network_policies p ON p.org_id = t.org_id \
+                     WHERE t.tenant_id = $1",
+                )
+                .bind(tenant_id)
+                .fetch_optional(&mut *self.tx),
+            )
+            .map_err(store_error)?;
+        Ok(row.map(|(org_id, private_only, allowed_vpce_ids)| {
+            (
+                org_id,
+                OrgNetworkPolicy {
+                    private_only: private_only.unwrap_or(false),
+                    allowed_vpce_ids: allowed_vpce_ids.unwrap_or_default(),
+                },
+            )
+        }))
     }
 
     fn insert_tenant(&mut self, tenant: &TenantLink) -> Result<(), OrgError> {

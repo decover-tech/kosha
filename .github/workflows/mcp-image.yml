@@ -27,7 +27,14 @@ env:
   IMAGE: decoverai/kosha-mcp
 
 jobs:
+  # Whole-tree secret scan of the commit being shipped (a few seconds). The
+  # deploy/publish jobs below wait for it and stop if it fails.
+  secret-scan:
+    name: Secret scan
+    uses: ./.github/workflows/secrets.yml
+
   build-and-push:
+    needs: secret-scan
     name: Docker Hub decoverai/kosha-mcp:main
     runs-on: ubuntu-latest
     steps:

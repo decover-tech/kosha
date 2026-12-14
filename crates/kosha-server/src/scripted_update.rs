@@ -23,6 +23,8 @@ use crate::AppState;
 #[serde(deny_unknown_fields)]
 struct UpdateRequest {
     namespace: NamespaceId,
+    /// Strings or non-negative integers (#825).
+    #[serde(deserialize_with = "kosha_core::deserialize_document_ids")]
     ids: Vec<String>,
     #[serde(default)]
     script: Option<ScriptSpec>,
@@ -154,6 +156,13 @@ fn typed_fields(source: &Map<String, Value>, types: &HashMap<String, FieldType>)
                     // type: it is stored as Text.
                     Some(FieldType::Keyword) if serde_json::from_str::<Value>(s).is_err() => {
                         FieldType::Keyword
+                    }
+                    // Still stored only (#825) while the value is the
+                    // canonical base64 a read returns; otherwise it is text.
+                    Some(FieldType::Bytes)
+                        if kosha_core::canonical_bytes(s).as_deref() == Some(s.as_str()) =>
+                    {
+                        FieldType::Bytes
                     }
                     _ => FieldType::Text,
                 },
@@ -385,10 +394,7 @@ fn apply_update_target(
             .usage
             .as_ref()
             .map_or(0, |_| crate::usage::documents_vector_dimensions(&documents));
-        let mode = crate::WriteMode {
-            entered,
-            ..update_mode(script.is_some())
-        };
+        let mode = update_mode(script.is_some(), entered);
         let n = crate::write_into_target(state, root, target, documents, false, mode)?;
         state.metrics.record_indexed(n as u64);
         if let Some(meter) = state.usage.as_ref() {
@@ -513,7 +519,7 @@ pub(crate) fn handle_update(body: &[u8], state: &AppState) -> String {
                         Some(_gate.token()),
                     )
                 });
-                let mode = update_mode(script_source.is_some());
+                let mode = update_mode(script_source.is_some(), None);
                 let applied = |items: &Vec<(usize, UpdateItem)>| {
                     items
                         .iter()
@@ -544,12 +550,12 @@ pub(crate) fn handle_update(body: &[u8], state: &AppState) -> String {
 
 /// The [`crate::WriteMode`] of an update: a script replayed after it took
 /// effect applies twice; merging the same `doc` again changes nothing.
-fn update_mode(scripted: bool) -> crate::WriteMode {
+fn update_mode(scripted: bool, entered: Option<crate::delete_gate::Entered>) -> crate::WriteMode {
     crate::WriteMode {
         skip_backpressure: false,
         replay_safe: !scripted,
         append_only: false,
-        entered: None,
+        entered,
     }
 }
 

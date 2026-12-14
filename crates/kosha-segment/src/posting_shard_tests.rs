@@ -275,8 +275,8 @@ fn raw_whole_shard_terms_are_positioned_reads() {
     let expected = reader.postings("w7").unwrap().to_vec();
     // A corrupt span past the file end is a read failure, not a panic or
     // a huge allocation.
-    let split = match &reader.inverted {
-        InvertedAccess::Split(split) => split,
+    let split = match reader.inverted.get() {
+        Some(InvertedAccess::Split(split)) => split,
         _ => panic!("split"),
     };
     let blob = split.open_posting_blob(0).unwrap();

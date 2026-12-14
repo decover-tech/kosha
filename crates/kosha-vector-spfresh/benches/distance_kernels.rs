@@ -17,8 +17,8 @@
 
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use kosha_vector_spfresh::{
-    dot, dot_lanes, encode_rabitq, normalize_in_place, DeterministicRng, RaBitQCode,
-    RaBitQEstimator, RaBitQQuery, RaBitQRotation,
+    dot, dot_lanes, encode_rabitq, l2_squared, l2_squared_lanes, normalize_in_place,
+    DeterministicRng, RaBitQCode, RaBitQEstimator, RaBitQQuery, RaBitQRotation,
 };
 
 const DIM: usize = 1024;
@@ -33,6 +33,16 @@ fn unit(rng: &mut DeterministicRng, dim: usize) -> Vec<f32> {
 
 fn dot_scalar(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+fn l2_squared_scalar(a: &[f32], b: &[f32]) -> f32 {
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| {
+            let d = x - y;
+            d * d
+        })
+        .sum()
 }
 
 fn bench_dot(c: &mut Criterion) {
@@ -61,6 +71,29 @@ fn bench_dot(c: &mut Criterion) {
     case!("dot_lanes_32", dot_lanes::<32>);
     case!("dot_lanes_64", dot_lanes::<64>);
     group.finish();
+
+    let mut l2_group = c.benchmark_group("l2_squared_f32_1024x256");
+    l2_group.throughput(Throughput::Elements(POSTING as u64));
+    macro_rules! l2_case {
+        ($name:expr, $f:expr) => {
+            l2_group.bench_function($name, |b| {
+                b.iter(|| {
+                    let mut s = 0.0f32;
+                    for v in entries.chunks_exact(DIM) {
+                        s += $f(black_box(&q), v);
+                    }
+                    s
+                })
+            });
+        };
+    }
+    l2_case!("l2_scalar", l2_squared_scalar);
+    l2_case!("l2_current_8_lanes", l2_squared);
+    l2_case!("l2_lanes_8", l2_squared_lanes::<8>);
+    l2_case!("l2_lanes_16", l2_squared_lanes::<16>);
+    l2_case!("l2_lanes_32", l2_squared_lanes::<32>);
+    l2_case!("l2_lanes_64", l2_squared_lanes::<64>);
+    l2_group.finish();
 }
 
 fn bench_rabitq(c: &mut Criterion) {

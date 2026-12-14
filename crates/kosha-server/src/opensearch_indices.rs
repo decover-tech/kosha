@@ -14,21 +14,38 @@ use crate::opensearch_routes::{native, OsError};
 use crate::AppState;
 
 type Done = Result<(u16, Value), OsError>;
+type InlineSynonymSets = BTreeMap<String, Vec<String>>;
 
-const BUILTIN_ANALYZERS: [(&str, &[&str]); 4] = [
+const BUILTIN_ANALYZERS: [(&str, &[&str]); 8] = [
     ("standard", &["standard"]),
     ("whitespace", &["whitespace"]),
     ("keyword", &["keyword"]),
     ("english", &["standard", "stop", "stem"]),
+    ("cjk", &["cjk"]),
+    ("chinese", &["chinese"]),
+    ("japanese", &["japanese"]),
+    ("korean", &["korean"]),
 ];
-const TOKENIZERS: [&str; 4] = ["standard", "whitespace", "keyword", "path_hierarchy"];
+const TOKENIZERS: [&str; 8] = [
+    "standard",
+    "whitespace",
+    "keyword",
+    "path_hierarchy",
+    "cjk",
+    "chinese",
+    "japanese",
+    "korean",
+];
 const STEMMER_LANGUAGES: [&str; 4] = ["english", "porter", "light_english", "minimal_english"];
 
 fn builtin(name: &str) -> Option<Vec<Value>> {
-    BUILTIN_ANALYZERS
-        .iter()
-        .find(|(n, _)| *n == name)
-        .map(|(_, chain)| chain.iter().map(|s| json!(s)).collect())
+    if let Some((_, chain)) = BUILTIN_ANALYZERS.iter().find(|(n, _)| *n == name) {
+        return Some(chain.iter().map(|s| json!(s)).collect());
+    }
+    if kosha_core::analysis::STEM_LANGUAGES.contains(&name) {
+        return Some(vec![json!(name)]);
+    }
+    None
 }
 
 fn field_type_from_es(es: &str) -> Option<&'static str> {
@@ -79,9 +96,37 @@ fn es_type(field: &Map<String, Value>) -> Option<&'static str> {
     }
 }
 
+/// Sanitize an OpenSearch `(index, filter)` pair into a valid tenant synonym
+/// set name `_es_{index}_{filter}` (<= 120 ASCII `[A-Za-z0-9._-]`, #947).
+fn inline_synonym_set_name(index: &str, filter: &str) -> String {
+    let sanitize = |s: &str| -> String {
+        s.bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
+                    b as char
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    };
+    let mut name = format!("_es_{}_{}", sanitize(index), sanitize(filter));
+    if name.len() > kosha_core::MAX_SYNONYM_SET_NAME_BYTES {
+        name.truncate(kosha_core::MAX_SYNONYM_SET_NAME_BYTES);
+    }
+    name
+}
+
 /// A mapping's `analyzer` name as a `FieldSchema` analyzer chain (and
-/// `stopwords`), resolving `settings.analysis` custom analyzers.
-fn analyzer_chain(name: &str, analysis: &Value) -> Result<Map<String, Value>, Unsupported> {
+/// `stopwords`), resolving `settings.analysis` custom analyzers. Inline
+/// `synonym` / `synonym_graph` filters populate `inline_synonyms` keyed by
+/// their generated `_es_{index}_{filter}` set name (#947).
+fn analyzer_chain(
+    name: &str,
+    analysis: &Value,
+    index: &str,
+    inline_synonyms: &mut InlineSynonymSets,
+) -> Result<Map<String, Value>, Unsupported> {
     let mut out = Map::new();
     let Some(custom) = analysis.get("analyzer").and_then(|a| a.get(name)) else {
         out.insert(
@@ -105,11 +150,30 @@ fn analyzer_chain(name: &str, analysis: &Value) -> Result<Map<String, Value>, Un
             )));
         };
         if let Some(setting) = custom.get("stopwords") {
-            if !chain.contains(&json!("stop")) {
-                chain.push(json!("stop"));
-            }
-            if let Some(words) = stopwords(setting, name)? {
-                out.insert("stopwords".into(), json!(words));
+            let has_stop = chain.iter().any(|v| {
+                v.as_str().is_some_and(|s| {
+                    s == "stop"
+                        || s.starts_with("stop_")
+                        || kosha_core::analysis::STEM_LANGUAGES.contains(&s)
+                })
+            });
+            match stopwords(setting, name)? {
+                StopwordsSetting::DefaultEnglish => {
+                    if !has_stop {
+                        chain.push(json!("stop"));
+                    }
+                }
+                StopwordsSetting::Language(lang) => {
+                    if !has_stop {
+                        chain.push(json!(format!("stop_{lang}")));
+                    }
+                }
+                StopwordsSetting::Words(words) => {
+                    if !has_stop {
+                        chain.push(json!("stop"));
+                    }
+                    out.insert("stopwords".into(), json!(words));
+                }
             }
         }
         out.insert("analyzer".into(), Value::Array(chain));
@@ -130,30 +194,62 @@ fn analyzer_chain(name: &str, analysis: &Value) -> Result<Map<String, Value>, Un
         .and_then(Value::as_str)
         .unwrap_or("standard")
         .to_string();
+    let mut trailing_edge_ngram: Option<String> = None;
     if let Some(spec) = analysis
         .get("tokenizer")
         .and_then(|t| t.get(&tokenizer))
         .and_then(Value::as_object)
     {
-        let path = spec.get("type") == Some(&json!("path_hierarchy"))
-            && spec.get("delimiter").is_none_or(|d| d == "/");
-        let mut options: Vec<&String> = spec
-            .keys()
-            .filter(|k| *k != "type" && !(path && *k == "delimiter"))
-            .collect();
-        if !options.is_empty() {
-            options.sort();
-            return Err(Unsupported::new(format!(
-                "tokenizer '{tokenizer}' option(s) {options:?}"
-            )));
+        let tok_type = spec.get("type").and_then(Value::as_str).unwrap_or("");
+        if matches!(tok_type, "edge_ngram" | "edgeNGram") {
+            let mut options: Vec<&String> = spec
+                .keys()
+                .filter(|k| !matches!(k.as_str(), "type" | "min_gram" | "max_gram" | "token_chars"))
+                .collect();
+            if !options.is_empty() {
+                options.sort();
+                return Err(Unsupported::new(format!(
+                    "tokenizer '{tokenizer}' option(s) {options:?}"
+                )));
+            }
+            let min_gram = parse_gram_bound(spec.get("min_gram"), 1, "min_gram", &tokenizer)?;
+            let max_gram = parse_gram_bound(spec.get("max_gram"), 2, "max_gram", &tokenizer)?;
+            if min_gram == 0 || max_gram < min_gram || max_gram > 64 {
+                return Err(Unsupported::new(format!(
+                    "tokenizer '{tokenizer}' invalid min_gram={min_gram} max_gram={max_gram}"
+                )));
+            }
+            let has_token_chars = spec
+                .get("token_chars")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty());
+            tokenizer = if has_token_chars {
+                "standard@2".into()
+            } else {
+                "keyword".into()
+            };
+            trailing_edge_ngram = Some(format!("edge_ngram:{min_gram}:{max_gram}"));
+        } else {
+            let path =
+                tok_type == "path_hierarchy" && spec.get("delimiter").is_none_or(|d| d == "/");
+            let mut options: Vec<&String> = spec
+                .keys()
+                .filter(|k| *k != "type" && !(path && *k == "delimiter"))
+                .collect();
+            if !options.is_empty() {
+                options.sort();
+                return Err(Unsupported::new(format!(
+                    "tokenizer '{tokenizer}' option(s) {options:?}"
+                )));
+            }
+            tokenizer = tok_type.to_string();
         }
-        tokenizer = spec
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
     }
-    if !TOKENIZERS.contains(&tokenizer.as_str()) {
+    if tokenizer == "edge_ngram" || tokenizer == "edgeNGram" {
+        tokenizer = "keyword".into();
+        trailing_edge_ngram = Some("edge_ngram:1:2".into());
+    }
+    if !TOKENIZERS.contains(&tokenizer.as_str()) && tokenizer != "standard@2" {
         return Err(Unsupported::new(format!("tokenizer '{tokenizer}'")));
     }
     let mut chain = vec![json!(tokenizer)];
@@ -180,33 +276,194 @@ fn analyzer_chain(name: &str, analysis: &Value) -> Result<Map<String, Value>, Un
             .to_lowercase();
         match kind.as_str() {
             "lowercase" => chain.push(json!("lowercase")),
+            "asciifolding" => chain.push(json!("asciifolding")),
             "stop" => {
-                chain.push(json!("stop"));
                 if let Some(setting) = spec.and_then(|s| s.get("stopwords")) {
-                    if let Some(words) = stopwords(setting, &f)? {
-                        out.insert("stopwords".into(), json!(words));
+                    match stopwords(setting, &f)? {
+                        StopwordsSetting::DefaultEnglish => chain.push(json!("stop")),
+                        StopwordsSetting::Language(lang) => {
+                            chain.push(json!(format!("stop_{lang}")))
+                        }
+                        StopwordsSetting::Words(words) => {
+                            chain.push(json!("stop"));
+                            out.insert("stopwords".into(), json!(words));
+                        }
                     }
+                } else {
+                    chain.push(json!("stop"));
                 }
             }
             "porter_stem" => chain.push(json!("stem")),
             "stemmer" | "snowball" if STEMMER_LANGUAGES.contains(&language.as_str()) => {
                 chain.push(json!("stem"))
             }
+            "stemmer" | "snowball"
+                if kosha_core::analysis::STEM_LANGUAGES.contains(&language.as_str()) =>
+            {
+                chain.push(json!(format!("stem_{language}")))
+            }
+            "edge_ngram" | "edgeNGram" => {
+                let (min_gram, max_gram, preserve_original) =
+                    if let Some(s) = spec.and_then(Value::as_object) {
+                        let mut extra: Vec<&String> = s
+                            .keys()
+                            .filter(|k| {
+                                !matches!(
+                                    k.as_str(),
+                                    "type" | "min_gram" | "max_gram" | "preserve_original"
+                                )
+                            })
+                            .collect();
+                        if !extra.is_empty() {
+                            extra.sort();
+                            return Err(Unsupported::new(format!(
+                                "token filter '{f}' option(s) {extra:?}"
+                            )));
+                        }
+                        let min_g = parse_gram_bound(s.get("min_gram"), 1, "min_gram", &f)?;
+                        let max_g = parse_gram_bound(s.get("max_gram"), 2, "max_gram", &f)?;
+                        let po = s
+                            .get("preserve_original")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        (min_g, max_g, po)
+                    } else {
+                        (1, 2, false)
+                    };
+                if min_gram == 0 || max_gram < min_gram || max_gram > 64 {
+                    return Err(Unsupported::new(format!(
+                        "token filter '{f}' invalid min_gram={min_gram} max_gram={max_gram}"
+                    )));
+                }
+                let encoded = if preserve_original {
+                    format!("edge_ngram:{min_gram}:{max_gram}:preserve_original")
+                } else {
+                    format!("edge_ngram:{min_gram}:{max_gram}")
+                };
+                chain.push(json!(encoded));
+            }
+            "synonym" | "synonym_graph" => {
+                let Some(s) = spec.and_then(Value::as_object) else {
+                    return Err(Unsupported::new(format!(
+                        "token filter '{f}': synonym filter requires 'synonyms' or 'synonyms_set'"
+                    )));
+                };
+                let mut extra: Vec<&String> = s
+                    .keys()
+                    .filter(|k| {
+                        !matches!(
+                            k.as_str(),
+                            "type"
+                                | "synonyms"
+                                | "synonyms_set"
+                                | "lenient"
+                                | "updateable"
+                                | "expand"
+                        )
+                    })
+                    .collect();
+                if !extra.is_empty() {
+                    extra.sort();
+                    return Err(Unsupported::new(format!(
+                        "token filter '{f}' option(s) {extra:?}"
+                    )));
+                }
+                if s.get("expand").and_then(Value::as_bool) == Some(false) {
+                    return Err(Unsupported::new(format!(
+                        "token filter '{f}' option expand=false (use explicit 'a, b => a' rules)"
+                    )));
+                }
+                if let Some(set_name) = s.get("synonyms_set").and_then(Value::as_str) {
+                    if let Err(err) = kosha_core::synonyms::validate_synonym_set_name(set_name) {
+                        return Err(Unsupported::new(format!(
+                            "token filter '{f}' invalid synonyms_set: {err}"
+                        )));
+                    }
+                    chain.push(json!(format!("synonym:{set_name}")));
+                } else if let Some(arr) = s.get("synonyms").and_then(Value::as_array) {
+                    let mut rules = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let Some(line) = item.as_str() else {
+                            return Err(Unsupported::new(format!(
+                                "token filter '{f}': 'synonyms' entries must be strings"
+                            )));
+                        };
+                        rules.push(line.to_string());
+                    }
+                    if let Err(err) = kosha_core::synonyms::parse_solr_rules(&rules) {
+                        return Err(Unsupported::new(format!(
+                            "token filter '{f}': invalid synonym rules: {err}"
+                        )));
+                    }
+                    let set_name = inline_synonym_set_name(index, &f);
+                    inline_synonyms.insert(set_name.clone(), rules);
+                    chain.push(json!(format!("synonym:{set_name}")));
+                } else {
+                    return Err(Unsupported::new(format!(
+                        "token filter '{f}': synonym filter requires 'synonyms' or 'synonyms_set'"
+                    )));
+                }
+            }
             _ => return Err(Unsupported::new(format!("token filter '{f}'"))),
         }
+    }
+    if let Some(ng) = trailing_edge_ngram {
+        chain.push(json!(ng));
     }
     out.insert("analyzer".into(), Value::Array(chain));
     Ok(out)
 }
 
-/// A `stopwords` setting as a word list; `None` for the English default.
-/// Named sets other than `_english_` and `_none_` are refused rather than
-/// replaced by English.
-fn stopwords(setting: &Value, name: &str) -> Result<Option<Vec<String>>, Unsupported> {
+fn parse_gram_bound(
+    val: Option<&Value>,
+    default: u32,
+    field: &str,
+    name: &str,
+) -> Result<u32, Unsupported> {
+    match val {
+        None => Ok(default),
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| Unsupported::new(format!("{field} in '{name}'"))),
+        Some(Value::String(s)) => s
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| Unsupported::new(format!("{field} in '{name}'"))),
+        Some(_) => Err(Unsupported::new(format!("{field} in '{name}'"))),
+    }
+}
+
+enum StopwordsSetting {
+    DefaultEnglish,
+    Language(&'static str),
+    Words(Vec<String>),
+}
+
+/// A `stopwords` setting as a word list, `_english_`, `_none_`, or a supported
+/// built-in language stopword set (`_<language>_`, #946). Unknown named sets
+/// are refused rather than silently replaced by English.
+fn stopwords(setting: &Value, name: &str) -> Result<StopwordsSetting, Unsupported> {
     match setting {
-        Value::Array(words) => Ok(Some(words.iter().map(text).collect())),
-        Value::String(s) if s == "_english_" => Ok(None),
-        Value::String(s) if s == "_none_" => Ok(Some(Vec::new())),
+        Value::Array(words) => Ok(StopwordsSetting::Words(words.iter().map(text).collect())),
+        Value::String(s) if s == "_english_" => Ok(StopwordsSetting::DefaultEnglish),
+        Value::String(s) if s == "_none_" => Ok(StopwordsSetting::Words(Vec::new())),
+        Value::String(s) => {
+            if let Some(lang) = s
+                .strip_prefix('_')
+                .and_then(|rest| rest.strip_suffix('_'))
+                .and_then(|lang| {
+                    kosha_core::analysis::STEM_LANGUAGES
+                        .iter()
+                        .copied()
+                        .find(|&known| known == lang)
+                })
+            {
+                Ok(StopwordsSetting::Language(lang))
+            } else {
+                Err(Unsupported::new(format!("stopwords {s} in '{name}'")))
+            }
+        }
         other => Err(Unsupported::new(format!("stopwords {other} in '{name}'"))),
     }
 }
@@ -251,10 +508,22 @@ fn settings_dynamic_mapping(settings: &Value) -> Option<String> {
 
 /// `NamespaceSchema` for the plain fields of an OpenSearch `mappings`;
 /// `None` when nothing translates.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn schema_from_mappings(
     mappings: Option<&Value>,
     settings: Option<&Value>,
 ) -> Result<Option<Value>, Unsupported> {
+    schema_from_mappings_with_synonyms("default", mappings, settings).map(|(schema, _)| schema)
+}
+
+/// Like [`schema_from_mappings`], also returning any inline `synonym` /
+/// `synonym_graph` filter rules to upsert as tenant synonym sets
+/// `_es_{index}_{filter}` before creating the namespace (#947).
+pub(crate) fn schema_from_mappings_with_synonyms(
+    index: &str,
+    mappings: Option<&Value>,
+    settings: Option<&Value>,
+) -> Result<(Option<Value>, InlineSynonymSets), Unsupported> {
     let null = Value::Null;
     let settings = settings.unwrap_or(&null);
     let analysis = settings
@@ -263,6 +532,7 @@ pub(crate) fn schema_from_mappings(
         .unwrap_or(&null);
     let total_fields_limit = settings_total_fields_limit(settings);
     let dynamic_mapping = settings_dynamic_mapping(settings);
+    let mut inline_synonyms: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let properties = mappings
         .and_then(|m| m.get("properties"))
         .and_then(Value::as_object);
@@ -298,8 +568,21 @@ pub(crate) fn schema_from_mappings(
                 .map(|_| "default")
         });
         if let (Some("FIELD_TYPE_TEXT"), Some(analyzer)) = (Some(field_type), analyzer) {
-            for (k, v) in analyzer_chain(analyzer, analysis)? {
+            for (k, v) in analyzer_chain(analyzer, analysis, index, &mut inline_synonyms)? {
                 field[k] = v;
+            }
+        }
+        if field_type == "FIELD_TYPE_TEXT" {
+            if let Some(search_analyzer) = spec.get("search_analyzer").and_then(Value::as_str) {
+                for (k, v) in
+                    analyzer_chain(search_analyzer, analysis, index, &mut inline_synonyms)?
+                {
+                    match k.as_str() {
+                        "analyzer" => field["search_analyzer"] = v,
+                        "stopwords" => field["search_stopwords"] = v,
+                        _ => {}
+                    }
+                }
             }
         }
         fields.insert(name.clone(), field);
@@ -314,8 +597,42 @@ pub(crate) fn schema_from_mappings(
             }
         }
     }
-    if fields.is_empty() && total_fields_limit.is_none() && dynamic_mapping.is_none() {
-        return Ok(None);
+    let default_search = if analysis
+        .get("analyzer")
+        .and_then(|a| a.get("default_search"))
+        .is_some()
+    {
+        Some(analyzer_chain(
+            "default_search",
+            analysis,
+            index,
+            &mut inline_synonyms,
+        )?)
+    } else {
+        None
+    };
+    let default_index = if fields.is_empty()
+        && analysis
+            .get("analyzer")
+            .and_then(|a| a.get("default"))
+            .is_some()
+    {
+        Some(analyzer_chain(
+            "default",
+            analysis,
+            index,
+            &mut inline_synonyms,
+        )?)
+    } else {
+        None
+    };
+    if fields.is_empty()
+        && total_fields_limit.is_none()
+        && dynamic_mapping.is_none()
+        && default_search.is_none()
+        && default_index.is_none()
+    {
+        return Ok((None, inline_synonyms));
     }
     let mut out = Map::new();
     out.insert("fields".into(), Value::Object(fields));
@@ -325,7 +642,23 @@ pub(crate) fn schema_from_mappings(
     if let Some(mode) = dynamic_mapping {
         out.insert("dynamic_mapping".into(), json!(mode));
     }
-    Ok(Some(Value::Object(out)))
+    if let Some(def) = default_index {
+        if let Some(a) = def.get("analyzer") {
+            out.insert("default_analyzer".into(), a.clone());
+        }
+        if let Some(sw) = def.get("stopwords") {
+            out.insert("default_stopwords".into(), sw.clone());
+        }
+    }
+    if let Some(def_s) = default_search {
+        if let Some(a) = def_s.get("analyzer") {
+            out.insert("default_search_analyzer".into(), a.clone());
+        }
+        if let Some(sw) = def_s.get("stopwords") {
+            out.insert("default_search_stopwords".into(), sw.clone());
+        }
+    }
+    Ok((Some(Value::Object(out)), inline_synonyms))
 }
 
 /// OpenSearch `properties` for exactly the fields a schema declares.
@@ -353,6 +686,21 @@ pub(crate) fn properties(schema: &Value) -> Map<String, Value> {
                 .find(|(_, c)| c.iter().map(|s| json!(s)).collect::<Vec<_>>() == chain)
                 .map(|(n, _)| json!(n));
             entry.insert("analyzer".into(), named.unwrap_or_else(|| chain[0].clone()));
+        }
+        let search_chain = field
+            .get("search_analyzer")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if es == Some("text") && !search_chain.is_empty() {
+            let named = BUILTIN_ANALYZERS
+                .iter()
+                .find(|(_, c)| c.iter().map(|s| json!(s)).collect::<Vec<_>>() == search_chain)
+                .map(|(n, _)| json!(n));
+            entry.insert(
+                "search_analyzer".into(),
+                named.unwrap_or_else(|| search_chain[0].clone()),
+            );
         }
         props.insert(name.clone(), Value::Object(entry));
     }
@@ -390,7 +738,25 @@ fn settings(index: &str) -> Value {
 
 pub(crate) fn create(index: &str, body: &Value, tenant: &str, state: &AppState) -> Done {
     let mut request = json!({"namespace": index});
-    if let Some(schema) = schema_from_mappings(body.get("mappings"), body.get("settings"))? {
+    let (schema, inline_synonyms) =
+        schema_from_mappings_with_synonyms(index, body.get("mappings"), body.get("settings"))?;
+    if !inline_synonyms.is_empty() && exists(index, tenant, state) == 200 {
+        return Err(OsError {
+            status: 400,
+            kind: "resource_already_exists_exception",
+            reason: format!("index [{index}] already exists"),
+        });
+    }
+    for (set_name, rules) in &inline_synonyms {
+        crate::synonyms::upsert_synonym_set(state, tenant, set_name, rules.clone()).map_err(
+            |e| OsError {
+                status: 400,
+                kind: "illegal_argument_exception",
+                reason: e.to_string(),
+            },
+        )?;
+    }
+    if let Some(schema) = schema {
         request["schema"] = schema;
     }
     match native(&crate::handle_create_namespace(
@@ -441,7 +807,8 @@ fn es_type_for_field_type(name: &str, ft: FieldType) -> &'static str {
     match ft {
         FieldType::Text => "text",
         FieldType::Keyword | FieldType::Uuid => "keyword",
-        FieldType::Integer => "long",
+        FieldType::Integer | FieldType::Uint => "long",
+        FieldType::Bytes => "binary",
         FieldType::Float => "double",
         FieldType::Date => "date",
         FieldType::Boolean => "boolean",
@@ -1336,10 +1703,164 @@ mod tests {
                 "filter": {"s": {"type": "stop", "stopwords": words}}}});
             schema_from_mappings(Some(&mappings), Some(&settings))
         };
-        assert!(stop(json!("_french_")).is_err());
+        assert!(stop(json!("_klingon_")).is_err());
+        let sinhala_sw = stop(json!("_sinhala_")).unwrap().unwrap();
+        assert_eq!(
+            sinhala_sw["fields"]["t"]["analyzer"],
+            json!(["standard", "stop_sinhala"])
+        );
+        let tamil_sw = stop(json!("_tamil_")).unwrap().unwrap();
+        assert_eq!(
+            tamil_sw["fields"]["t"]["analyzer"],
+            json!(["standard", "stop_tamil"])
+        );
         let none = stop(json!("_none_")).unwrap().unwrap();
         assert_eq!(none["fields"]["t"]["stopwords"], json!([]));
         let english = stop(json!("_english_")).unwrap().unwrap();
         assert!(english["fields"]["t"].get("stopwords").is_none());
+    }
+
+    #[test]
+    fn language_analyzers_and_filters_translate_in_mappings() {
+        let mappings = json!({"properties": {
+            "title_si": {"type": "text", "analyzer": "sinhala"},
+            "title_ta": {"type": "text", "analyzer": "tamil_custom"},
+            "body_si": {"type": "text", "analyzer": "si_custom"}
+        }});
+        let settings = json!({"analysis": {
+            "filter": {
+                "si_stop": {"type": "stop", "stopwords": "_sinhala_"},
+                "si_stem": {"type": "stemmer", "language": "sinhala"}
+            },
+            "analyzer": {
+                "tamil_custom": {"type": "tamil", "stopwords": ["ஒரு"]},
+                "si_custom": {"type": "custom", "tokenizer": "standard", "filter": ["lowercase", "si_stop", "si_stem"]}
+            }
+        }});
+        let schema = schema_from_mappings(Some(&mappings), Some(&settings))
+            .unwrap()
+            .unwrap();
+        assert_eq!(schema["fields"]["title_si"]["analyzer"], json!(["sinhala"]));
+        assert_eq!(schema["fields"]["title_ta"]["analyzer"], json!(["tamil"]));
+        assert_eq!(schema["fields"]["title_ta"]["stopwords"], json!(["ஒரு"]));
+        assert_eq!(
+            schema["fields"]["body_si"]["analyzer"],
+            json!(["standard", "lowercase", "stop_sinhala", "stem_sinhala"])
+        );
+    }
+
+    #[test]
+    fn edge_ngram_filter_and_tokenizer_translate_in_mappings() {
+        let mappings = json!({"properties": {
+            "name": {"type": "text", "analyzer": "autocomplete", "search_analyzer": "standard"},
+            "tag": {"type": "text", "analyzer": "tok_ac"}
+        }});
+        let settings = json!({"analysis": {
+            "filter": {
+                "ac_filter": {"type": "edge_ngram", "min_gram": 2, "max_gram": 15}
+            },
+            "tokenizer": {
+                "ac_tok": {"type": "edge_ngram", "min_gram": 1, "max_gram": 12, "token_chars": ["letter", "digit"]}
+            },
+            "analyzer": {
+                "autocomplete": {"type": "custom", "tokenizer": "standard", "filter": ["lowercase", "asciifolding", "ac_filter"]},
+                "tok_ac": {"type": "custom", "tokenizer": "ac_tok", "filter": ["lowercase"]}
+            }
+        }});
+        let schema = schema_from_mappings(Some(&mappings), Some(&settings))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            schema["fields"]["name"]["analyzer"],
+            json!(["standard", "lowercase", "asciifolding", "edge_ngram:2:15"])
+        );
+        assert_eq!(
+            schema["fields"]["tag"]["analyzer"],
+            json!(["standard@2", "lowercase", "edge_ngram:1:12"])
+        );
+    }
+
+    #[test]
+    fn multilingual_documented_examples_end_to_end_http() {
+        use std::collections::HashMap;
+        let dir = crate::tests::test_dir();
+        let state = AppState::new(dir);
+        let call = |line: &str, body: Value| -> (u16, Value) {
+            let raw = serde_json::to_vec(&body).unwrap();
+            let resp = crate::http_routes::route(
+                &format!("{line} HTTP/1.1\r\n"),
+                &HashMap::new(),
+                &raw,
+                "acme",
+                &state,
+            );
+            let status: u16 = resp.get(9..12).and_then(|c| c.parse().ok()).unwrap_or(0);
+            let body_str = resp.split("\r\n\r\n").nth(1).unwrap_or("");
+            let parsed = serde_json::from_str(body_str)
+                .unwrap_or_else(|e| panic!("status={status} non-JSON ({e}): {body_str}"));
+            (status, parsed)
+        };
+
+        // Exact schema example from docs/reference/features.md ("Multilingual and mixed-script text").
+        let (st, _) = call(
+            "POST /v1/namespaces",
+            json!({
+                "namespace": "catalog",
+                "schema": {
+                    "fields": {
+                        "title_en": {"analyzer": ["english"]},
+                        "title_si": {"analyzer": ["sinhala"]},
+                        "title_ta": {"analyzer": ["tamil"]},
+                        "body":     {"analyzer": ["standard@2", "lowercase", "asciifolding"]}
+                    },
+                    "default_analyzer": ["standard@2", "lowercase", "asciifolding"]
+                }
+            }),
+        );
+        assert_eq!(st, 200);
+
+        let (st, _) = call(
+            "POST /v1/namespaces/catalog/documents",
+            json!({
+                "documents": [
+                    {"id": "si-1", "fields": [{"name": "title_si", "field_type": "Text", "value": "නගර ආහාර"}]},
+                    {"id": "ta-1", "fields": [{"name": "title_ta", "field_type": "Text", "value": "உணவு கடை"}]},
+                    {"id": "en-1", "fields": [{"name": "title_en", "field_type": "Text", "value": "running recipes"}]},
+                    {"id": "mix-1", "fields": [{"name": "body", "field_type": "Text", "value": "Café Kōttu කොත්තු கொத்து"}]}
+                ]
+            }),
+        );
+        assert_eq!(st, 200);
+
+        // Verify both strong (unindexed tail) and eventual (flushed segment) paths.
+        for consistency in ["strong", "eventual"] {
+            if consistency == "eventual" {
+                let (st, _) = call("POST /v1/namespaces/catalog/flush", json!({}));
+                assert_eq!(st, 200);
+            }
+            for (q, expected) in [
+                ("නගරයේ සහ ආහාරය", "si-1"),
+                ("உணவுகள் மற்றும் கடைகள்", "ta-1"),
+                ("the running recipe", "en-1"),
+                ("cafe kottu කොත්තු", "mix-1"),
+            ] {
+                let (st, resp) = call(
+                    "POST /v1/namespaces/catalog/search",
+                    json!({
+                        "query_text": q,
+                        "fields": ["title_en^2", "title_si^2", "title_ta^2", "body"],
+                        "max_results": 10,
+                        "consistency": consistency
+                    }),
+                );
+                assert_eq!(st, 200, "query {q:?} ({consistency}): {resp}");
+                let hits = resp["results"].as_array().unwrap();
+                assert_eq!(
+                    hits.first().and_then(|h| h["doc_id"].as_str()),
+                    Some(expected),
+                    "query {q:?} ({consistency}): {resp}"
+                );
+            }
+        }
     }
 }

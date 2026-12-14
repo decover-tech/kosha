@@ -721,6 +721,8 @@ mod postgres {
                 description: "pre-orgs".to_string(),
                 scopes: kosha_control::Scopes::ALL,
                 namespaces: None,
+                mandatory_filter: None,
+                excluded_fields: None,
                 expires_at: None,
             })
             .unwrap()
@@ -744,6 +746,8 @@ mod postgres {
             description: "ops".to_string(),
             scopes: kosha_control::Scopes::of(&[kosha_control::Scope::Read]),
             namespaces: Some(vec!["docs".to_string()]),
+            mandatory_filter: None,
+            excluded_fields: None,
             expires_at: Some(4_102_444_800),
         };
         let unlinked = store.create_api_key(&operator_key).unwrap();

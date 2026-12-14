@@ -3,7 +3,7 @@
 
 use crate::centroid_probe::probe;
 use crate::error::VectorIndexError;
-use crate::point::cosine_distance;
+use crate::point::metric_similarity;
 use crate::ClusterIndex;
 
 pub(crate) fn search(
@@ -21,14 +21,15 @@ pub(crate) fn search(
         return Ok(Vec::new());
     }
 
-    let candidate_postings = probe(&index.postings, query, index.config.nprobe);
+    let metric = index.config.metric;
+    let candidate_postings = probe(&index.postings, query, index.config.nprobe, metric);
     let mut scored: Vec<(u32, f32)> = Vec::new();
     for pid in candidate_postings {
         let posting = index.postings[pid]
             .as_ref()
             .expect("probe only returns active postings");
         for e in posting.live_entries() {
-            scored.push((e.id, 1.0 - cosine_distance(query, &e.vector)));
+            scored.push((e.id, metric_similarity(metric, query, &e.vector)));
         }
     }
 
@@ -37,8 +38,8 @@ pub(crate) fn search(
         return Ok(Vec::new());
     }
     // Descending by similarity.
-    scored.select_nth_unstable_by(n - 1, |a, b| b.1.partial_cmp(&a.1).unwrap());
+    scored.select_nth_unstable_by(n - 1, |a, b| b.1.total_cmp(&a.1));
     scored.truncate(n);
-    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1));
     Ok(scored)
 }

@@ -19,6 +19,13 @@ s3 = [
 ]
 postgres = ["kosha-control/postgres"]
 onnx = ["dep:tract-onnx", "dep:tokenizers"]
+# Dictionary-backed CJK tokenizers (cc-cedict / ipadic / ko-dic, #814).
+cjk = [
+    "kosha-core/cjk",
+    "kosha-segment/cjk",
+    "kosha-query/cjk",
+    "kosha-write/cjk",
+]
 migrate = [
     "s3",
     "postgres",
@@ -99,8 +106,8 @@ rustls-platform-verifier = "=0.7.0"
 # XML tokenizer for SAML 2.0 SP metadata and assertions (#546). Pure Rust,
 # zero unsafe, already in the workspace lockfile.
 xmlparser = "0.13.6"
-# KOSHA_SEARCH_THREADS_PER_QUERY (query_pool.rs): a per-search thread pool
-# (#698 research knob); also the one-thread pool in the posting_spans tests.
+# Bounded shared search lanes (query_pool.rs); also the one-thread pool
+# in the posting_spans tests.
 rayon = { workspace = true }
 
 # Cache writeback control (writeback.rs): start writing a freshly filled
@@ -115,6 +122,9 @@ rayon = { workspace = true }
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 tikv-jemallocator = "0.6"
 tikv-jemalloc-ctl = { version = "0.6", features = ["stats"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", default-features = false, features = ["std", "process"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", default-features = false, features = ["std", "fs"] }

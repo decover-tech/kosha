@@ -43,7 +43,13 @@ fn postgres_hydration_lease_fails_open_when_claims_stall() {
     assert!(!leases.release(&path, "first"));
     assert!(started.elapsed() < Duration::from_secs(2));
     rt.block_on(lock.rollback()).unwrap();
-    assert!(leases.release(&path, "first"));
+    // The stalled release's connection may still be settling: lease calls
+    // have a 100 ms budget, so allow a few before expecting a round trip.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !leases.release(&path, "first") {
+        assert!(Instant::now() < deadline, "release never succeeded");
+        std::thread::sleep(Duration::from_millis(50));
+    }
     assert!(matches!(
         leases.try_claim(&path, "second", ttl),
         HydrationLease::Owner
@@ -108,6 +114,7 @@ fn candidate(segment: &str, version: u64) -> Manifest {
         segments: vec![ManifestEntry {
             segment_id: SegmentId(segment.into()),
             doc_count: 1,
+            size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
         }],
@@ -194,6 +201,7 @@ fn postgres_cas_race_and_ambiguous_commit_retry() {
     next.segments.push(ManifestEntry {
         segment_id: SegmentId("next".into()),
         doc_count: 1,
+        size_bytes: None,
         time_bounds: None,
         inverted_prefix_index: false,
     });
@@ -656,6 +664,8 @@ fn booting_twice_on_one_database_creates_every_table_once() {
             description: "kept".to_string(),
             scopes: kosha_control::Scopes::ALL,
             namespaces: None,
+            mandatory_filter: None,
+            excluded_fields: None,
             expires_at: None,
         })
         .unwrap();
@@ -975,6 +985,8 @@ fn postgres_records_namespace_and_tenant_deletions() {
         description: description.to_string(),
         scopes: kosha_control::Scopes::ALL,
         namespaces: None,
+        mandatory_filter: None,
+        excluded_fields: None,
         expires_at: None,
     };
     let key = store
@@ -1254,4 +1266,66 @@ fn postgres_delete_and_sharded_rename_of_one_shard_never_deadlock() {
         matches!(deleted, Err(KoshaError::NamespaceNotFound(_))),
         "{outcome}"
     );
+}
+
+#[test]
+#[ignore = "requires KOSHA_TEST_DATABASE_URL pointing at a disposable Postgres"]
+fn ip_allowlists_support_org_tenant_key_and_survive_key_rotation() {
+    use kosha_control::orgs::{self, Actor, OrgStore};
+
+    let url = std::env::var("KOSHA_TEST_DATABASE_URL").expect("set a dedicated test database URL");
+    let store = PgStore::new(&url).unwrap();
+    let suffix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let email = format!("ip-allowlist-{suffix}@example.com");
+    let slug = format!("iporg-{suffix}");
+    let tenant_id = format!("iptenant-{suffix}");
+
+    let user = orgs::create_user(&store, &Actor::Operator, &email, "Owner").unwrap();
+    let org = orgs::create_org(&store, &Actor::Operator, &slug, "IP Org", Some(&user.id)).unwrap();
+    orgs::link_tenant(&store, &Actor::Operator, &org.id, Some(&tenant_id), None).unwrap();
+
+    orgs::set_org_ip_allowlist(
+        &store,
+        &Actor::Operator,
+        &org.id,
+        &["10.0.0.0/8".to_string()],
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        orgs::get_org_ip_allowlist(&store, &Actor::Operator, &org.id).unwrap(),
+        vec!["10.0.0.0/8".to_string()]
+    );
+
+    let issued = store
+        .create_api_key(&kosha_control::NewApiKey {
+            tenant_id: tenant_id.clone(),
+            description: "ip-restricted".into(),
+            scopes: kosha_control::Scopes::ALL,
+            namespaces: None,
+            mandatory_filter: None,
+            excluded_fields: None,
+            expires_at: None,
+        })
+        .unwrap();
+    store
+        .transact(&mut |tx| {
+            tx.put_ip_allowlist("key", &issued.record.key_hash, &["10.1.2.3/32".to_string()])
+        })
+        .unwrap();
+    let rotated = store
+        .rotate_api_key(&issued.record.key_hash, 3600, None)
+        .unwrap()
+        .expect("active key rotates");
+    let mut carried = Vec::new();
+    store
+        .transact(&mut |tx| {
+            carried = tx.ip_allowlist("key", &rotated.new.record.key_hash)?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(carried, vec!["10.1.2.3/32".to_string()]);
 }

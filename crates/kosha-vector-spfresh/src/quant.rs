@@ -63,6 +63,15 @@ pub fn dot_i8(q: &[f32], codes: &[i8], scale: f32) -> f32 {
     s * scale
 }
 
+/// Estimated squared Euclidean distance `‖q - v‖² ≈ ‖q‖² + ‖v‖² - 2·⟨q, v̂⟩`
+/// using the exact stored squared norms of both vectors and [`dot_i8`] for the
+/// cross term (#815). Accumulation of the three terms uses `f64` to avoid
+/// cancellation when `‖q‖` and `‖v‖` are large.
+pub fn l2_squared_i8(q: &[f32], q_norm_sq: f32, codes: &[i8], scale: f32, v_norm_sq: f32) -> f32 {
+    let cross = f64::from(dot_i8(q, codes, scale));
+    (f64::from(q_norm_sq) + f64::from(v_norm_sq) - 2.0 * cross).max(0.0) as f32
+}
+
 /// Quantizes a query to i16 codes in `-max_code..=max_code`, one symmetric
 /// scale for the vector (`scale = max|x_i| / max_code`), for
 /// [`dot_i16_i8`]. A zero or non-finite query gets scale `0.0` and
@@ -198,5 +207,34 @@ mod tests {
         let scale = quantize_i8(&[f32::NAN, 0.5, f32::INFINITY, -0.25], &mut codes);
         assert_eq!(codes, vec![0, 127, 0, -64]);
         assert!((scale - 0.5 / 127.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn l2_squared_i8_stays_within_strict_error_bound_for_varying_norms() {
+        let mut rng = crate::DeterministicRng::new(23);
+        let mut codes = Vec::new();
+        for dim in [1, 7, 8, 9, 64, 384, 1023] {
+            for norm_scale in [0.1f32, 1.0, 5.0, 25.0] {
+                let q: Vec<f32> = (0..dim)
+                    .map(|_| rng.next_f32_range(-1.0, 1.0) * norm_scale)
+                    .collect();
+                let v: Vec<f32> = (0..dim)
+                    .map(|_| rng.next_f32_range(-1.0, 1.0) * (norm_scale * 0.7 + 0.5))
+                    .collect();
+                let scale = quantize_i8(&v, &mut codes);
+                let q_norm_sq = dot(&q, &q);
+                let v_norm_sq = dot(&v, &v);
+                let est = l2_squared_i8(&q, q_norm_sq, &codes, scale, v_norm_sq);
+                let exact = crate::point::l2_squared(&q, &v);
+                let q_l1: f32 = q.iter().map(|x| x.abs()).sum();
+                // Each coordinate error is <= scale/2, so |<q, v - v^>| <= 0.5 * scale * ||q||_1,
+                // and |d2 - d2_est| <= 2 * |<q, v - v^>| <= scale * ||q||_1 (plus f32 rounding).
+                let bound = scale * q_l1 + 1e-3 * (1.0 + exact);
+                assert!(
+                    (est - exact).abs() <= bound,
+                    "dim {dim} norm_scale {norm_scale}: |{est} - {exact}| > {bound}"
+                );
+            }
+        }
     }
 }

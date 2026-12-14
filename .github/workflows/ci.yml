@@ -8,6 +8,13 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+# A new push to a PR cancels the PR's older run, which tests a superseded
+# commit and, on one Tachyon host, takes room from the new run. Runs on main
+# always finish.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   # The public API contract (#350, ADR-350 §d): the proto lints, the
   # checked-in OpenAPI documents are exactly what `make openapi` generates
@@ -17,7 +24,7 @@ jobs:
   # and apispec are pinned in tools/codegen/go.mod.
   api-contract:
     name: api contract
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.KOSHA_RUNNER_SMALL || 'tachyon-ubuntu-24.04-2x' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -92,7 +99,7 @@ jobs:
 
   fmt:
     name: rustfmt
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.KOSHA_RUNNER_SMALL || 'tachyon-ubuntu-24.04-2x' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@v1
@@ -103,7 +110,7 @@ jobs:
 
   clippy:
     name: clippy
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.KOSHA_RUNNER || 'tachyon-ubuntu-24.04-4x' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@v1
@@ -115,7 +122,7 @@ jobs:
 
   test:
     name: test
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.KOSHA_RUNNER || 'tachyon-ubuntu-24.04-4x' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@v1
@@ -144,7 +151,7 @@ jobs:
 
   python-client:
     name: python client
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.KOSHA_RUNNER_SMALL || 'tachyon-ubuntu-24.04-2x' }}
     defaults:
       run:
         working-directory: clients/python
@@ -178,9 +185,21 @@ jobs:
         run: |
           curl -fsSL https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2Fv5.4.3/kustomize_v5.4.3_linux_amd64.tar.gz \
             | sudo tar -xz -C /usr/local/bin kustomize
-          for overlay in k8s/base k8s/stage k8s/prod k8s/saas k8s/ingest-worker; do
+          for overlay in k8s/base k8s/stage k8s/prod k8s/saas k8s/saas-privatelink k8s/ingest-worker; do
             kustomize build "$overlay" > /dev/null
           done
+      # PrivateLink Terraform module (#807): validate + plan with mock credentials.
+      - name: Terraform validate and plan (PrivateLink)
+        working-directory: deploy/terraform/privatelink/test-plan
+        run: |
+          if ! command -v terraform >/dev/null 2>&1; then
+            curl -fsSL https://releases.hashicorp.com/terraform/1.9.8/terraform_1.9.8_linux_amd64.zip -o /tmp/tf.zip
+            unzip -qo /tmp/tf.zip -d /tmp/tf && sudo mv /tmp/tf/terraform /usr/local/bin/terraform
+            rm -rf /tmp/tf /tmp/tf.zip
+          fi
+          terraform init -backend=false -input=false
+          terraform validate
+          terraform plan -refresh=false -input=false -no-color
       # The ES -> Kosha copy script against a stub Elasticsearch and a fake
       # Kosha, including every command in docs/migration/from-elasticsearch.md.
       - name: Copy script smoke test
@@ -191,7 +210,7 @@ jobs:
   # cargo bench is invoked — fast and deterministic.
   bench-hook:
     name: bench hook tests
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.KOSHA_RUNNER_SMALL || 'tachyon-ubuntu-24.04-2x' }}
     steps:
       - uses: actions/checkout@v4
       - run: bash scripts/test_commit_bench_section.sh
@@ -201,7 +220,7 @@ jobs:
   # Full history so the cited commits can be verified.
   guarantees:
     name: guarantees page
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.KOSHA_RUNNER_SMALL || 'tachyon-ubuntu-24.04-2x' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -213,9 +232,11 @@ jobs:
   # let it break on main.
   docker:
     name: docker build
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.KOSHA_RUNNER || 'tachyon-ubuntu-24.04-4x' }}
     steps:
       - uses: actions/checkout@v4
+      - name: Reset Docker and bound retained build cache
+        run: scripts/ci/docker_reset.sh
       - run: docker build -t kosha:ci .
       # The README's 60-second quickstart, commands read from README.md,
       # against the image just built and this checkout's Python client. The

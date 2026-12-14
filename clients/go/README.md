@@ -14,11 +14,17 @@ the checked-in OpenAPI document (`api/openapi/v1/kosha.openapi.json`).
 - `BulkIndex`: batching by count and bytes, bounded concurrency, per-batch
   failures.
 
-## Compatibility
+## Compatibility & Versioning
 
-| SDK | API | kosha-server | Go |
-|---|---|---|---|
-| 0.2 (preview) | `/v1` | any server with `/v1`; error codes and `retryable` need API contract 0.10.0 or later (#350) | 1.25+ |
+| SDK | Status | API | kosha-server | Go |
+|---|---|---|---|---|
+| 0.2.x | GA | `/v1` | any server with `/v1`; error codes and `retryable` need API contract 0.10.0 or later (#350) | 1.25+ |
+
+### SemVer & stability guarantees
+
+- Follows Go module Semantic Versioning: minor releases are strictly additive across the exported `clients/SDK.md` API and never add third-party dependencies outside the Go standard library (enforced in CI by `go list -m all`).
+- Unknown fields and error codes returned by newer `/v1` servers are ignored cleanly without breaking older clients (`clients/conformance/cases/compat.json`).
+- Breaking changes require a new major module path (`/v2`) and at least 90 days' deprecation notice in `CHANGELOG.md`.
 
 ## Use
 

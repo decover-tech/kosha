@@ -29,6 +29,8 @@ patches:
   - path: deployment-indexer-patch.yaml
   # Indexer floor until the HPA scales on compaction backlog (#785).
   - path: hpa-indexer-patch.yaml
+  # Daily S3 segment GC enabled in real delete + summary-only mode.
+  - path: cronjob-segment-gc-patch.yaml
   # Admin credential for /v1/admin/* (create API keys, compaction), same
   # wiring scripts/kosha_cluster.py applies. Optional: pods start without it.
   - target:
@@ -51,4 +53,4 @@ images:
     # Pinned, never `latest`: with imagePullPolicy IfNotPresent a floating
     # tag leaves nodes on whatever version they cached first, so one
     # Deployment can run two releases at once. Bump this with each release.
-    newTag: "0.7.0"
+    newTag: "0.9.0"

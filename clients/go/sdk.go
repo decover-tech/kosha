@@ -7,6 +7,7 @@ import (
 	"iter"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 )
 
@@ -69,7 +70,7 @@ func newNamespace(native *NativeNamespace, base nsConfig, opts []NamespaceOption
 	if n.err == nil && cfg.consistency != "" && cfg.consistency != ConsistencyStrong && cfg.consistency != ConsistencyEventual {
 		n.err = configErrorf("consistency must be %q or %q", ConsistencyStrong, ConsistencyEventual)
 	}
-	if n.err == nil && native.name == "" {
+	if n.err == nil && strings.TrimSpace(native.name) == "" {
 		n.err = configErrorf("namespace name is empty")
 	}
 	return n
@@ -127,15 +128,35 @@ func (n *Namespace) Create(ctx context.Context, schema *NamespaceSchema, existOK
 		return false, n.err
 	}
 	_, err = n.native.c.CreateNamespace(ctx, n.Name(), schema, opts...)
-	if existOK && errors.Is(err, ErrConflict) {
+	var apiErr *Error
+	if existOK && errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusConflict && (apiErr.Code == "already_exists" || apiErr.Code == "unknown") {
 		return false, nil
 	}
 	return err == nil, err
 }
 
+// GetSchema returns the namespace's schema.
+func (n *Namespace) GetSchema(ctx context.Context, opts ...CallOption) (*GetSchemaResponse, error) {
+	if n.err != nil {
+		return nil, n.err
+	}
+	return n.native.GetSchema(ctx, opts...)
+}
+
 // PutSchema declares field types and embedding configuration; repeatable.
 func (n *Namespace) PutSchema(ctx context.Context, schema NamespaceSchema, opts ...CallOption) (*PutSchemaResponse, error) {
+	if n.err != nil {
+		return nil, n.err
+	}
 	return n.native.PutSchema(ctx, schema, opts...)
+}
+
+// Drop deletes this namespace and all of its documents.
+func (n *Namespace) Drop(ctx context.Context, opts ...CallOption) (*DeleteNamespaceResponse, error) {
+	if n.err != nil {
+		return nil, n.err
+	}
+	return n.native.c.DeleteNamespace(ctx, n.Name(), opts...)
 }
 
 // SetShards configures the shard count (1..=256) before the first write.
@@ -178,12 +199,15 @@ func (n *Namespace) BulkUpsert(ctx context.Context, docs iter.Seq[Doc], opts Bul
 	if n.err != nil {
 		return nil, n.err
 	}
+	bctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	var encErr error
 	wire := func(yield func(Document) bool) {
 		for d := range docs {
 			w, err := EncodeDocument(d, n.types, false)
 			if err != nil {
 				encErr = err
+				cancel()
 				return
 			}
 			if !yield(w) {
@@ -191,7 +215,7 @@ func (n *Namespace) BulkUpsert(ctx context.Context, docs iter.Seq[Doc], opts Bul
 			}
 		}
 	}
-	r, err := n.native.BulkIndexSeq(ctx, wire, opts, callOpts...)
+	r, err := n.native.BulkIndexSeq(bctx, wire, opts, callOpts...)
 	if encErr != nil {
 		return r, encErr
 	}
@@ -227,7 +251,7 @@ func (n *Namespace) DeleteWhere(ctx context.Context, filter Filter, opts ...Call
 	var r struct {
 		Deleted int64 `json:"deleted"`
 	}
-	err := n.post(ctx, "delete", map[string]any{"filter": filter}, &r, opts)
+	err := n.post(ctx, "delete", map[string]any{"filter": NormalizeFilter(filter)}, &r, opts)
 	return r.Deleted, err
 }
 
@@ -241,17 +265,57 @@ func (n *Namespace) Flush(ctx context.Context, opts ...CallOption) (*FlushRespon
 
 // Stats reports the namespace's document count and storage.
 func (n *Namespace) Stats(ctx context.Context, opts ...CallOption) (*StatsResponse, error) {
+	if n.err != nil {
+		return nil, n.err
+	}
 	return n.native.Stats(ctx, opts...)
+}
+
+// GetOptions configures a GetWithOptions call.
+type GetOptions struct {
+	Select      []string
+	Consistency Consistency
 }
 
 // Get returns the stored document; found is false when there is none with this id.
 func (n *Namespace) Get(ctx context.Context, id string, opts ...CallOption) (doc Doc, found bool, err error) {
+	return n.GetWithOptions(ctx, id, GetOptions{}, opts...)
+}
+
+// GetWithOptions returns the stored document with optional field projection and read consistency.
+func (n *Namespace) GetWithOptions(ctx context.Context, id string, o GetOptions, opts ...CallOption) (doc Doc, found bool, err error) {
+	if n.err != nil {
+		return nil, false, n.err
+	}
 	if id == "" {
 		return nil, false, configErrorf("id is empty")
 	}
 	body := map[string]any{
 		"query_text": "", "filter": map[string]any{"match_all": map[string]any{}}, "max_results": 1,
 		"sort": []any{map[string]any{"_id": map[string]any{"order": "desc"}}}, "search_after": []string{id + "\x00"},
+	}
+	if len(o.Select) > 0 {
+		sel := make([]string, 0, len(o.Select)+1)
+		hasID := false
+		for _, f := range o.Select {
+			if f == "" {
+				return nil, false, configErrorf("select fields must be non-empty strings")
+			}
+			if f == "id" {
+				hasID = true
+			}
+			sel = append(sel, f)
+		}
+		if !hasID {
+			sel = append(sel, "id")
+		}
+		body["source_includes"] = sel
+	}
+	if o.Consistency != "" {
+		if o.Consistency != ConsistencyStrong && o.Consistency != ConsistencyEventual {
+			return nil, false, configErrorf("consistency must be %q or %q", ConsistencyStrong, ConsistencyEventual)
+		}
+		body["consistency"] = o.Consistency
 	}
 	r, err := n.run(ctx, body, opts)
 	if err != nil {
@@ -267,6 +331,9 @@ func (n *Namespace) Get(ctx context.Context, id string, opts ...CallOption) (doc
 
 // Exists reports which ids are stored.
 func (n *Namespace) Exists(ctx context.Context, ids []string, opts ...CallOption) (*ExistsResponse, error) {
+	if n.err != nil {
+		return nil, n.err
+	}
 	if _, err := idList(ids); err != nil {
 		return nil, err
 	}
@@ -333,14 +400,24 @@ func SearchBody(text string, o SearchOptions) (map[string]any, error) {
 	}
 	b := map[string]any{"query_text": text, "max_results": limit}
 	if o.Filter != nil {
-		b["filter"] = o.Filter
+		b["filter"] = NormalizeFilter(o.Filter)
 	} else if text == "" {
 		b["filter"] = map[string]any{"match_all": map[string]any{}}
 	}
 	if o.Fields != nil {
+		for _, f := range o.Fields {
+			if f == "" {
+				return nil, configErrorf("Fields must contain non-empty strings")
+			}
+		}
 		b["fields"] = o.Fields
 	}
 	if o.Select != nil {
+		for _, f := range o.Select {
+			if f == "" {
+				return nil, configErrorf("Select must contain non-empty strings")
+			}
+		}
 		b["source_includes"] = o.Select
 	}
 	if o.Offset > 0 {
@@ -363,6 +440,9 @@ func SearchBody(text string, o SearchOptions) (map[string]any, error) {
 	if len(o.Highlight) > 0 {
 		f := map[string]any{}
 		for _, h := range o.Highlight {
+			if h == "" {
+				return nil, configErrorf("Highlight must contain non-empty strings")
+			}
 			f[h] = map[string]any{}
 		}
 		b["highlight"] = map[string]any{"fields": f}
@@ -439,17 +519,23 @@ func knnClause(field, text string, vector []float64, k, numCandidates int, filte
 	if k < 1 {
 		return nil, configErrorf("K must be >= 1")
 	}
+	if numCandidates < 0 {
+		return nil, configErrorf("NumCandidates must be >= 0")
+	}
 	c := map[string]any{"field": field, "k": k}
 	if text != "" {
 		c["query_text"] = text
 	} else {
+		if len(vector) == 0 {
+			return nil, configErrorf("Vector must be non-empty")
+		}
 		c["vector"] = vector
 	}
 	if numCandidates > 0 {
 		c["num_candidates"] = numCandidates
 	}
 	if filter != nil {
-		c["filter"] = filter
+		c["filter"] = NormalizeFilter(filter)
 	}
 	return c, nil
 }
@@ -490,6 +576,12 @@ type HybridOptions struct {
 func (n *Namespace) HybridSearch(ctx context.Context, text, field string, o HybridOptions, opts ...CallOption) (*SearchResult, error) {
 	if text == "" {
 		return nil, configErrorf("hybrid search needs the lexical text")
+	}
+	if o.Vector != nil && o.SemanticText != "" {
+		return nil, configErrorf("HybridSearch accepts at most one of Vector and SemanticText")
+	}
+	if o.RankConstant < 0 {
+		return nil, configErrorf("RankConstant must be >= 0")
 	}
 	b, err := SearchBody(text, SearchOptions{Limit: o.Limit, Filter: o.Filter, Select: o.Select, Rerank: o.Rerank, Consistency: o.Consistency})
 	if err != nil {
@@ -560,11 +652,15 @@ func (n *Namespace) Iterate(ctx context.Context, text string, o SearchOptions, p
 			fail(n.err)
 			return
 		}
-		if o.Offset != 0 || o.Rerank != nil || o.Highlight != nil {
+		if o.Offset != 0 || o.Rerank != nil || o.Highlight != nil || o.Limit < 0 {
 			fail(configErrorf("Iterate pages with a cursor; Offset, Rerank and Highlight are not supported (use Search)"))
 			return
 		}
-		if pageSize <= 0 {
+		if pageSize < 0 {
+			fail(configErrorf("pageSize must be >= 0"))
+			return
+		}
+		if pageSize == 0 {
 			pageSize = DefaultPageSize
 		}
 		o.Limit = pageSize
@@ -576,7 +672,11 @@ func (n *Namespace) Iterate(ctx context.Context, text string, o SearchOptions, p
 			fail(err)
 			return
 		}
-		raw, _ := json.Marshal(b)
+		raw, err := json.Marshal(b)
+		if err != nil {
+			fail(configErrorf("encoding iterate request: %v", err))
+			return
+		}
 		var req SearchRequest
 		if err := json.Unmarshal(raw, &req); err != nil {
 			fail(err)
@@ -614,7 +714,13 @@ type SearchOutcome struct {
 // (not a server batch). Outcomes are in input order; one failure does not
 // fail the others. Cancel ctx to stop them all.
 func (n *Namespace) SearchMany(ctx context.Context, queries []SearchQuery, concurrency int, opts ...CallOption) ([]SearchOutcome, error) {
-	if concurrency <= 0 {
+	if n.err != nil {
+		return nil, n.err
+	}
+	if concurrency < 0 {
+		return nil, configErrorf("concurrency must be >= 0")
+	}
+	if concurrency == 0 {
 		concurrency = 4
 	}
 	if concurrency > MaxSearchManyConcurrency {
@@ -632,13 +738,18 @@ func (n *Namespace) SearchMany(ctx context.Context, queries []SearchQuery, concu
 	sem := make(chan struct{}, concurrency)
 	var wg sync.WaitGroup
 	for i := range bodies {
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			out[i] = SearchOutcome{Index: i, Err: ctx.Err()}
+			continue
+		}
 		wg.Add(1)
-		sem <- struct{}{}
-		go func() {
+		go func(idx int) {
 			defer func() { <-sem; wg.Done() }()
-			r, err := n.run(ctx, bodies[i], opts)
-			out[i] = SearchOutcome{Index: i, Result: r, Err: err}
-		}()
+			r, err := n.run(ctx, bodies[idx], opts)
+			out[idx] = SearchOutcome{Index: idx, Result: r, Err: err}
+		}(i)
 	}
 	wg.Wait()
 	return out, nil
@@ -647,7 +758,10 @@ func (n *Namespace) SearchMany(ctx context.Context, queries []SearchQuery, concu
 // CreateBranch makes a copy-on-write branch and returns its handle.
 // Sharded namespaces cannot be branched; the server's error is returned.
 func (n *Namespace) CreateBranch(ctx context.Context, name string, opts ...CallOption) (*Namespace, error) {
-	if name == "" {
+	if n.err != nil {
+		return nil, n.err
+	}
+	if strings.TrimSpace(name) == "" {
 		return nil, configErrorf("branch name is empty")
 	}
 	if err := n.post(ctx, "branch", map[string]any{"name": name}, nil, opts); err != nil {

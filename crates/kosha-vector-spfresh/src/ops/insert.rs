@@ -30,7 +30,7 @@ pub(crate) fn insert(
             entries: Vec::new(),
         })
     } else {
-        probe(&index.postings, &vector, 1)[0]
+        probe(&index.postings, &vector, 1, index.config.metric)[0]
     };
 
     index.postings[target]

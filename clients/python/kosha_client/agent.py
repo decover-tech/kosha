@@ -2,7 +2,7 @@
 
 ``AgentTools`` is the thin SDK behind the ``kosha-mcp`` server: one method
 per tool an agent calls (``search``, ``semantic_search``, ``filter``,
-``glob``, ``read``, ``count``, ``aggregate``, ``branch``, ``list_branches``,
+``glob``, ``read``, ``grep``, ``count``, ``aggregate``, ``branch``, ``list_branches``,
 ``index_documents``, and the account calls ``account``, ``list_indexes``,
 ``create_index``, ``delete_index``, ``usage``, ``billing_link``,
 ``create_api_key``),
@@ -37,6 +37,15 @@ DEFAULT_SNIPPET_CHARS = 500
 DEFAULT_PATH_FIELD = "path"
 # The field ``kosha-ingest`` stores extracted text in.
 DEFAULT_TEXT_FIELD = "body"
+
+# grep budgets: lines are cut to GREP_LINE_CHARS in results; each document is
+# read GREP_CHUNK_BYTES at a time and at most GREP_DOC_BYTES of it searched.
+GREP_MAX_PATTERN_CHARS = 1024
+GREP_MAX_CONTEXT = 10
+GREP_MAX_MATCHES = 200
+GREP_LINE_CHARS = 300
+GREP_CHUNK_BYTES = 256 * 1024
+GREP_DOC_BYTES = 4 * 1024 * 1024
 
 
 class _Call(NamedTuple):
@@ -396,6 +405,142 @@ class AgentTools:
 
     read = _tool(_read)
 
+    def _grep(
+        self,
+        pattern: str,
+        namespace: str | None = None,
+        path_glob: str | None = None,
+        filter: dict | None = None,
+        query: str | None = None,
+        field: str | None = None,
+        regex: bool = False,
+        case_insensitive: bool = False,
+        context: int = 2,
+        max_matches: int = 50,
+        max_docs: int = 50,
+        search_after: list | None = None,
+    ) -> Steps:
+        """Lines of document text matching ``pattern``, with ``context``
+        lines around each, as ``grep -n -C`` prints them (``12:`` a match,
+        ``13-`` context, ``--`` a gap). ``pattern`` is a fixed string unless
+        ``regex`` (RE2 syntax: linear time, no backreferences or
+        look-around).
+
+        The documents searched are those matching ``path_glob`` and
+        ``filter``, in path order, ``max_docs`` per call: a result with
+        ``next_search_after`` has more to scan, so pass it back. With
+        ``query``, they are instead the top ``max_docs`` BM25 hits for it
+        (within the same scope), which narrows a large index fast but only
+        finds lines in documents that match the query."""
+        matcher = _line_matcher(pattern, regex, case_insensitive)
+        context = max(0, min(int(context), GREP_MAX_CONTEXT))
+        match_budget = max(1, min(int(max_matches), GREP_MAX_MATCHES))
+        doc_budget = self._cap(max_docs)
+        text_field = field or self.text_field
+
+        clauses: list[dict] = []
+        if path_glob:
+            clauses.append({"glob": {self.path_field: {"value": path_glob}}})
+        if filter:
+            clauses.append(filter)
+        scope = clauses[0] if len(clauses) == 1 else {"bool": {"must": clauses}} if clauses else None
+
+        sort_keys = [self.path_field, "_id"]
+        if query:
+            body = self._body(query, scope, doc_budget)
+        else:
+            body = self._body("", scope or {"match_all": {}}, doc_budget)
+            body["sort"] = [{k: {"order": "asc"}} for k in sort_keys]
+            if search_after:
+                body["search_after"] = [str(v) for v in search_after]
+        body["source_includes"] = [self.path_field]
+        res = yield self._post(namespace, "search", body)
+        candidates = res.get("results", [])
+
+        files: list[dict[str, Any]] = []
+        shown = scanned = 0
+        skipped: list[str] = []
+        stopped_at: dict | None = None
+        for raw in candidates:
+            if shown >= match_budget:
+                stopped_at = raw
+                break
+            scanned += 1
+            doc_id = raw.get("doc_id", "")
+            path = next((f.get("value") for f in raw.get("fields", []) if f.get("name") == self.path_field), None)
+            try:
+                text, cut = yield from self._read_all(namespace, doc_id, text_field)
+            except KoshaRequestError as e:
+                if e.status_code in (400, 404):
+                    # No such field on this document (or it is not text).
+                    skipped.append(doc_id)
+                    continue
+                raise
+            lines = text.split("\n")
+            if text.endswith("\n"):
+                lines.pop()  # a final newline ends the last line; no line follows it
+            hits = [i for i, line in enumerate(lines) if matcher(line)]
+            if not hits:
+                continue
+            shown_here = hits[: match_budget - shown]
+            shown += len(shown_here)
+            entry: dict[str, Any] = {
+                "id": doc_id,
+                "match_count": len(hits),
+                "lines": _grep_block(lines, shown_here, set(hits), context),
+            }
+            if path is not None:
+                entry["path"] = path
+            if len(shown_here) < len(hits):
+                entry["more_matches"] = len(hits) - len(shown_here)
+            if cut:
+                entry["searched_bytes"] = GREP_DOC_BYTES
+            files.append(entry)
+
+        out: dict[str, Any] = {
+            "files": files,
+            "matched_lines_shown": shown,
+            "scanned_docs": scanned,
+        }
+        if skipped:
+            out["skipped_docs"] = skipped
+        if not query:
+            # Resume after the last document actually scanned.
+            last = None
+            if stopped_at is not None:
+                idx = candidates.index(stopped_at)
+                last = candidates[idx - 1] if idx > 0 else None
+            elif len(candidates) >= doc_budget:
+                last = candidates[-1]
+            if last is not None:
+                out["next_search_after"] = _sort_values(last, sort_keys, [False, False])
+        out["truncated"] = stopped_at is not None or "next_search_after" in out or any(
+            "more_matches" in f for f in files
+        )
+        return out
+
+    grep = _tool(_grep)
+
+    def _read_all(self, namespace: str | None, doc_id: str, field: str) -> Steps:
+        """A document field's text, chunk by chunk, up to GREP_DOC_BYTES;
+        returns ``(text, cut)``."""
+        parts: list[str] = []
+        start = read = 0
+        while True:
+            res = yield self._post(
+                namespace,
+                "read",
+                {"id": str(doc_id), "field": field, "bytes": {"start": start}, "max_bytes": GREP_CHUNK_BYTES},
+            )
+            parts.append(res.get("text") or "")
+            read += GREP_CHUNK_BYTES
+            end = res.get("byte_end")
+            if not res.get("truncated") or end is None or int(end) <= start:
+                return "".join(parts), False
+            if read >= GREP_DOC_BYTES:
+                return "".join(parts), True
+            start = int(end)
+
     def _count(
         self,
         filter: dict | None = None,
@@ -713,6 +858,52 @@ def _async_tool(name: str) -> Callable[..., Any]:
 for _name in _TOOLS:
     setattr(AsyncAgentTools, _name, _async_tool(_name))
 del _name
+
+
+def _line_matcher(pattern: str, regex: bool, case_insensitive: bool) -> Callable[[str], bool]:
+    """A predicate for one line. Regexes use RE2, never Python's ``re``: a
+    backtracking engine lets one pattern like ``(a+)+$`` stall the process,
+    and the hosted MCP server serves every tenant from one event loop."""
+    if not isinstance(pattern, str) or not pattern:
+        raise KoshaConfigError("grep: `pattern` must be a non-empty string")
+    if len(pattern) > GREP_MAX_PATTERN_CHARS:
+        raise KoshaConfigError(f"grep: `pattern` is longer than {GREP_MAX_PATTERN_CHARS} characters")
+    if not regex:
+        if case_insensitive:
+            needle = pattern.casefold()
+            return lambda line: needle in line.casefold()
+        return lambda line: pattern in line
+    try:
+        import re2  # type: ignore[import-not-found]
+    except ImportError:
+        raise KoshaConfigError(
+            "grep: `regex` needs the google-re2 package (pip install 'kosha-client[mcp]'); "
+            "or search for a fixed string"
+        ) from None
+    try:
+        compiled = re2.compile(("(?i)" if case_insensitive else "") + pattern)
+    except Exception as e:  # noqa: BLE001 - re2 raises its own error type
+        raise KoshaConfigError(f"grep: invalid RE2 pattern: {e}") from None
+    return lambda line: compiled.search(line) is not None
+
+
+def _grep_block(lines: list[str], shown: list[int], matched: set[int], context: int) -> str:
+    """``grep -n -C`` output for the ``shown`` match indexes: ``N:`` a
+    matching line, ``N-`` context, ``--`` between non-adjacent groups (with
+    no context, matches only, as plain ``grep -n`` prints them)."""
+    out: list[str] = []
+    last = -1
+    for i in shown:
+        lo, hi = max(0, i - context), min(len(lines) - 1, i + context)
+        if context and last >= 0 and lo > last + 1:
+            out.append("--")
+        for j in range(max(lo, last + 1), hi + 1):
+            line = lines[j].rstrip("\r")
+            if len(line) > GREP_LINE_CHARS:
+                line = line[:GREP_LINE_CHARS] + "…"
+            out.append(f"{j + 1}{':' if j in matched else '-'}{line}")
+        last = max(last, hi)
+    return "\n".join(out)
 
 
 def _sort_values(raw: dict, keys: list[str], descending: list[bool]) -> list[str]:

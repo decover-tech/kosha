@@ -38,6 +38,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use kosha_core::snapshot::{ReadSnapshot, ReadToken};
 use kosha_core::{KoshaError, Manifest, ManifestEntry, NamespaceId, SegmentId};
 use kosha_write::UnindexedTail;
 
@@ -199,6 +200,8 @@ fn filter_can_inline(clause: &kosha_core::FilterClause) -> bool {
         | FilterClause::Ids { .. }
         | FilterClause::Exists { .. }
         | FilterClause::GeoDistance { .. }
+        | FilterClause::GeoBoundingBox { .. }
+        | FilterClause::GeoPolygon { .. }
         | FilterClause::Prefix { .. }
         | FilterClause::Glob { .. }
         | FilterClause::Regex { .. } => true,
@@ -221,27 +224,32 @@ pub fn query_can_inline_tail(query: &kosha_core::SearchQuery) -> bool {
     // If sorting is requested alongside explicit `_source` field filtering,
     // verify every sort field stays present on the materialized hits so
     // `merge_inline_tail` can compare flushed and tail hits accurately.
+    let field_kept = |f: &str| {
+        if f == "_score" || f == "_id" {
+            return true;
+        }
+        let base = kosha_core::base_field_name(f);
+        let inc = query
+            .source_includes
+            .as_deref()
+            .is_none_or(|list| list.iter().any(|p| p == f || p == base));
+        let exc = query
+            .source_excludes
+            .as_deref()
+            .is_some_and(|list| list.iter().any(|p| p == f || p == base));
+        inc && !exc
+    };
     let sort_fields_available = query.sort.iter().all(|spec| {
-        spec.fields.keys().all(|f| {
-            if f == "_score" || f == "_id" {
-                return true;
-            }
-            let base = kosha_core::base_field_name(f);
-            let inc = query
-                .source_includes
-                .as_deref()
-                .is_none_or(|list| list.iter().any(|p| p == f || p == base));
-            let exc = query
-                .source_excludes
-                .as_deref()
-                .is_some_and(|list| list.iter().any(|p| p == f || p == base));
-            inc && !exc
-        })
+        spec.geo_distance
+            .as_ref()
+            .is_none_or(|geo| field_kept(&geo.field))
+            && spec.fields.keys().all(|f| field_kept(f))
     });
     sort_fields_available
         && query.query_text.trim().is_empty()
         && query.wildcard.is_none()
         && query.fuzzy.is_none()
+        && query.match_bool_prefix.is_none()
         && query.match_phrase.is_none()
         && query.knn.is_none()
         && query.sparse_knn.is_none()
@@ -290,7 +298,8 @@ fn build_inline_filter_store(
                             .push((doc_seq, kosha_core::rank::canonical_geo(lat, lon)));
                     }
                 }
-                FieldType::Integer => {
+                // As in `kosha_segment::SegmentWriter` (#825).
+                FieldType::Integer | FieldType::Uint => {
                     if let Ok(v) = field.value.parse::<i64>() {
                         store
                             .integer_fields
@@ -319,7 +328,8 @@ fn build_inline_filter_store(
                             .push((doc_seq, field.value.clone()));
                     }
                 }
-                FieldType::Vector | FieldType::SparseVector => {}
+                // `Bytes` is stored only (#825): no filter column here either.
+                FieldType::Vector | FieldType::SparseVector | FieldType::Bytes => {}
             }
         }
     }
@@ -476,7 +486,9 @@ fn inline_sort_val(hit: &kosha_core::ScoredDocument, field: &str, desc: bool) ->
             continue;
         }
         match f.field_type {
-            kosha_core::FieldType::Integer | kosha_core::FieldType::Float => {
+            kosha_core::FieldType::Integer
+            | kosha_core::FieldType::Uint
+            | kosha_core::FieldType::Float => {
                 let val = f
                     .value
                     .parse::<f64>()
@@ -486,7 +498,10 @@ fn inline_sort_val(hit: &kosha_core::ScoredDocument, field: &str, desc: bool) ->
                     .unwrap_or_else(|| InlineSortVal::Str(f.value.clone()));
                 offer(val);
             }
-            kosha_core::FieldType::Vector | kosha_core::FieldType::SparseVector => {}
+            // Segments give `Bytes` (#825) no column, so nothing sorts by it.
+            kosha_core::FieldType::Vector
+            | kosha_core::FieldType::SparseVector
+            | kosha_core::FieldType::Bytes => {}
             _ => {
                 if f.value.starts_with('[') {
                     if let Some(elements) = kosha_core::list_elements(&f.value) {
@@ -505,6 +520,59 @@ fn inline_sort_val(hit: &kosha_core::ScoredDocument, field: &str, desc: bool) ->
     best.unwrap_or(InlineSortVal::Missing)
 }
 
+fn inline_geo_distance(
+    fields: &[kosha_core::Field],
+    geo: &kosha_core::GeoDistanceSort,
+) -> Option<f64> {
+    let base = kosha_core::base_field_name(&geo.field);
+    let pick_max = geo.pick_max();
+    let mut best: Option<f64> = None;
+    for f in fields {
+        if f.name != geo.field && f.name != base {
+            continue;
+        }
+        if let Some((lat, lon)) = kosha_core::rank::parse_geo_str(&f.value) {
+            let d = geo.distance(lat, lon);
+            best = Some(match best {
+                None => d,
+                Some(cur) if pick_max => cur.max(d),
+                Some(cur) => cur.min(d),
+            });
+        }
+    }
+    best
+}
+
+fn inline_hit_sort_values(
+    hit: &kosha_core::ScoredDocument,
+    sort: &[kosha_core::SortSpec],
+) -> Option<Vec<serde_json::Value>> {
+    if sort.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(sort.len());
+    for spec in sort {
+        if let Some(ref geo) = spec.geo_distance {
+            out.push(match inline_geo_distance(&hit.fields, geo) {
+                Some(d) if d.is_finite() => serde_json::json!(d),
+                _ => serde_json::Value::Null,
+            });
+            continue;
+        }
+        for (field, order) in &spec.fields {
+            let desc = order.order.eq_ignore_ascii_case("desc");
+            let v = match inline_sort_val(hit, field, desc) {
+                InlineSortVal::Missing => serde_json::Value::Null,
+                InlineSortVal::Num(n) if n.is_finite() => serde_json::json!(n),
+                InlineSortVal::Num(_) => serde_json::Value::Null,
+                InlineSortVal::Str(s) => serde_json::Value::String(s),
+            };
+            out.push(v);
+        }
+    }
+    Some(out)
+}
+
 fn cmp_inline_hits(
     a: &kosha_core::ScoredDocument,
     b: &kosha_core::ScoredDocument,
@@ -512,6 +580,41 @@ fn cmp_inline_hits(
 ) -> std::cmp::Ordering {
     use std::cmp::Ordering as Ord;
     for spec in sort {
+        if let Some(ref geo) = spec.geo_distance {
+            let desc = geo.is_descending();
+            let missing_first = geo.missing_first();
+            let va = inline_geo_distance(&a.fields, geo);
+            let vb = inline_geo_distance(&b.fields, geo);
+            let ord = match (va, vb) {
+                (None, None) => Ord::Equal,
+                (None, Some(_)) => {
+                    if missing_first {
+                        Ord::Less
+                    } else {
+                        Ord::Greater
+                    }
+                }
+                (Some(_), None) => {
+                    if missing_first {
+                        Ord::Greater
+                    } else {
+                        Ord::Less
+                    }
+                }
+                (Some(x), Some(y)) => {
+                    let c = x.total_cmp(&y);
+                    if desc {
+                        c.reverse()
+                    } else {
+                        c
+                    }
+                }
+            };
+            if ord != Ord::Equal {
+                return ord;
+            }
+            continue;
+        }
         for (field, order) in &spec.fields {
             let desc = order.order.eq_ignore_ascii_case("desc");
             let missing_first = order.missing_first().unwrap_or(!desc);
@@ -591,7 +694,7 @@ pub fn merge_inline_tail(
                 query.source_includes.as_deref(),
                 query.source_excludes.as_deref(),
             );
-            tail_hits.push(kosha_core::ScoredDocument {
+            let mut hit = kosha_core::ScoredDocument {
                 doc_id: doc.id.clone(),
                 score: 1.0,
                 fields,
@@ -600,7 +703,11 @@ pub fn merge_inline_tail(
                 rank_details: None,
                 fused_score: None,
                 rerank_score: None,
-            });
+                sort: None,
+                distance: None,
+            };
+            hit.sort = inline_hit_sort_values(&hit, &query.sort);
+            tail_hits.push(hit);
         }
     }
     result.total_hits = result.total_hits.saturating_add(tail_matched);
@@ -712,7 +819,24 @@ impl TailSegment {
 }
 
 /// What one search runs over.
+pub struct PinnedSnapshot {
+    pub coverage: ReadSnapshot,
+    // Keep each original shard manifest alive, not just the merged manifest:
+    // indexer reclamation tracks these original Arcs through weak references.
+    pub _manifest: Arc<Manifest>,
+}
+
+impl PinnedSnapshot {
+    fn new(namespace: &NamespaceId, manifest: &Arc<Manifest>) -> Self {
+        Self {
+            coverage: ReadSnapshot::from_manifest(namespace.clone(), manifest),
+            _manifest: Arc::clone(manifest),
+        }
+    }
+}
+
 pub struct SearchView {
+    pub snapshots: Vec<PinnedSnapshot>,
     /// The manifest snapshot: hydration, caches and the result-cache key.
     pub base: Arc<Manifest>,
     /// What the searcher scores: `base`, or `base` plus the tail.
@@ -1075,7 +1199,7 @@ impl AppState {
             return Ok(None);
         };
         let Some(shards) = root.shards.filter(|&n| n > 1) else {
-            return self.namespace_view(namespace, consistency, allow_inline);
+            return self.namespace_view(namespace, consistency, allow_inline, None);
         };
         let shard_ids = kosha_core::sharding::shard_namespaces(namespace, shards);
         for shard in &shard_ids {
@@ -1083,8 +1207,18 @@ impl AppState {
                 .map_err(|e| crate::search_error_response(&e))?;
         }
         if consistency == Consistency::Eventual {
-            let merged = self.sharded_view(namespace, root);
+            let bases: Vec<_> = shard_ids
+                .iter()
+                .map(|ns| self.indexer.manifest_shared(ns))
+                .collect();
+            let snapshots = shard_ids
+                .iter()
+                .zip(&bases)
+                .filter_map(|(ns, base)| base.as_ref().map(|base| PinnedSnapshot::new(ns, base)))
+                .collect();
+            let merged = self.sharded_view_from(namespace, root, bases);
             return Ok(Some(SearchView {
+                snapshots,
                 search: Arc::clone(&merged),
                 base: merged,
                 tails: Vec::new(),
@@ -1098,9 +1232,11 @@ impl AppState {
         let mut searched: Vec<Option<Arc<Manifest>>> = Vec::with_capacity(shard_ids.len());
         let mut tails = Vec::new();
         let mut fallback = None;
+        let mut snapshots = Vec::new();
         for shard in &shard_ids {
-            match self.namespace_view(shard, consistency, allow_inline)? {
+            match self.namespace_view(shard, consistency, allow_inline, None)? {
                 Some(view) => {
+                    snapshots.extend(view.snapshots);
                     bases.push(Some(view.base));
                     searched.push(Some(view.search));
                     tails.extend(view.tails);
@@ -1127,11 +1263,51 @@ impl AppState {
             ))
         };
         Ok(Some(SearchView {
+            snapshots,
             base,
             search,
             tails,
             fallback,
         }))
+    }
+
+    /// Read at least the acknowledged position in `token`. Unlike legacy
+    /// strong reads, this path cannot return a publication fallback.
+    pub fn search_view_after(
+        &self,
+        namespace: &NamespaceId,
+        token: &ReadToken,
+        query: Option<&kosha_core::SearchQuery>,
+    ) -> Result<Option<SearchView>, String> {
+        token
+            .validate_for(namespace)
+            .map_err(|msg| crate::api_error(crate::ErrorCode::InvalidArgument, msg))?;
+        self.validate_read_token_incarnation(token)?;
+        self.ensure_query_manifest_fresh(namespace, Some(Duration::ZERO))
+            .map_err(|e| crate::search_error_response(&e))?;
+        let allow_inline =
+            inline_tail_scan_max_docs() > 0 && query.is_some_and(query_can_inline_tail);
+        let view =
+            self.namespace_view(namespace, Consistency::Strong, allow_inline, Some(token))?;
+        // Also fence a remote delete/recreate that raced acquisition.
+        self.validate_read_token_incarnation(token)?;
+        Ok(view)
+    }
+
+    fn validate_read_token_incarnation(&self, token: &ReadToken) -> Result<(), String> {
+        let retired = self
+            .controller
+            .lock()
+            .unwrap()
+            .retired_version(&token.namespace)
+            .map_err(|e| crate::search_error_response(&e))?;
+        if token.is_retired(retired) {
+            return Err(crate::api_error(
+                crate::ErrorCode::Conflict,
+                "read token refers to a deleted namespace incarnation",
+            ));
+        }
+        Ok(())
     }
 
     /// [`Self::search_view`] of one ordinary (or shard) namespace, whose
@@ -1141,8 +1317,10 @@ impl AppState {
         namespace: &NamespaceId,
         consistency: Consistency,
         allow_inline: bool,
+        required: Option<&ReadToken>,
     ) -> Result<Option<SearchView>, String> {
         let plain = |base: Arc<Manifest>| SearchView {
+            snapshots: vec![PinnedSnapshot::new(namespace, &base)],
             search: Arc::clone(&base),
             base,
             tails: Vec::new(),
@@ -1166,6 +1344,17 @@ impl AppState {
             let Some(base) = self.indexer.manifest_shared(namespace) else {
                 return Ok(None);
             };
+            if let Some(token) = required {
+                if base.shards.is_some_and(|n| n > 1) {
+                    return Err(crate::api_error(
+                        crate::ErrorCode::InvalidArgument,
+                        "read_after currently requires an unsharded namespace",
+                    ));
+                }
+                if ReadSnapshot::from_manifest(namespace.clone(), &base).covers(token) {
+                    return Ok(Some(plain(base)));
+                }
+            }
             let cached = if allow_inline {
                 self.unindexed
                     .inline_tails
@@ -1217,10 +1406,30 @@ impl AppState {
                 }
                 continue;
             }
+            let mut snapshot = ReadSnapshot::from_manifest(namespace.clone(), &base);
+            if let Some(frontier) = &tail.wal_frontier {
+                for (origin, sequence) in frontier {
+                    let covered = snapshot.wal_checkpoints.entry(origin.clone()).or_default();
+                    *covered = (*covered).max(*sequence);
+                }
+            }
+            snapshot.tail_fingerprint = Some(tail.fingerprint.clone());
+            if required.is_some_and(|token| !snapshot.covers(token)) {
+                last_mismatch = Some((tail.manifest_version, base.version));
+                // Publication can advance without changing the cached tail's
+                // data. Refresh both sides before retrying its coverage proof.
+                if self.ingest_host.is_some() {
+                    self.refresh_query_namespace(namespace, false)
+                        .map_err(|e| crate::search_error_response(&e))?;
+                }
+                continue;
+            }
             if tail.not_modified {
                 match cached {
                     Some(cached) if cached.fingerprint == tail.fingerprint => {
-                        return self.view_with_tail(namespace, base, cached).map(Some);
+                        return self
+                            .view_with_tail(namespace, base, cached, snapshot)
+                            .map(Some);
                     }
                     // Evicted meanwhile: ask again for the full tail.
                     _ => continue,
@@ -1228,11 +1437,15 @@ impl AppState {
             }
             if tail.is_empty() {
                 self.drop_cached_tail(namespace);
-                return Ok(Some(plain(base)));
+                let mut view = plain(base);
+                view.snapshots[0].coverage = snapshot;
+                return Ok(Some(view));
             }
             if allow_inline && tail.documents.len() <= inline_tail_scan_max_docs() {
                 let inline = self.install_inline_tail(namespace, tail);
-                return self.view_with_tail(namespace, base, inline).map(Some);
+                return self
+                    .view_with_tail(namespace, base, inline, snapshot)
+                    .map(Some);
             }
             let built = self.install_tail(namespace, &base, tail).map_err(|e| {
                 crate::server_error(
@@ -1243,7 +1456,17 @@ impl AppState {
                     &e,
                 )
             })?;
-            return self.view_with_tail(namespace, base, built).map(Some);
+            return self
+                .view_with_tail(namespace, base, built, snapshot)
+                .map(Some);
+        }
+        if required.is_some() {
+            return Err(crate::ApiError::new(
+                crate::ErrorCode::Unavailable,
+                "read_after coverage is not available before the publication wait deadline",
+            )
+            .detail("reason", "read_snapshot_unavailable")
+            .into_raw());
         }
         let (writer, local) = last_mismatch.unwrap_or_default();
         // The writer and this node still disagree on the manifest version:
@@ -1280,11 +1503,16 @@ impl AppState {
         namespace: &NamespaceId,
         base: Arc<Manifest>,
         tail: Arc<TailSegment>,
+        snapshot: ReadSnapshot,
     ) -> Result<SearchView, String> {
         let search = tail
             .manifest_over(&base, &self.data_dir, namespace)
             .map_err(|e| crate::search_error_response(&e))?;
         Ok(SearchView {
+            snapshots: vec![PinnedSnapshot {
+                coverage: snapshot,
+                _manifest: Arc::clone(&base),
+            }],
             base,
             search,
             tails: vec![tail],
@@ -1635,6 +1863,8 @@ mod tests {
                 rank_details: None,
                 fused_score: None,
                 rerank_score: None,
+                sort: None,
+                distance: None,
             }],
             total_hits: 1,
             total_hits_relation: TotalHitsRelation::Eq,
@@ -1646,6 +1876,7 @@ mod tests {
             knn_filtered_candidates: None,
             exhaustive_search_count: 0,
             consistency_fallback: None,
+            prefix_expansions_truncated: None,
         };
 
         let tail = Arc::new(vec![
@@ -1700,6 +1931,7 @@ mod tests {
                     missing: None,
                 },
             )]),
+            geo_distance: None,
         }];
         assert!(query_can_inline_tail(&q));
         let mut empty = SearchResult {
@@ -1714,6 +1946,7 @@ mod tests {
             knn_filtered_candidates: None,
             exhaustive_search_count: 0,
             consistency_fallback: None,
+            prefix_expansions_truncated: None,
         };
         merge_inline_tail(&mut empty, &[tail], &q, 0, 10).unwrap();
         assert_eq!(empty.total_hits, 2);
@@ -1773,6 +2006,7 @@ mod tests {
                 knn_filtered_candidates: None,
                 exhaustive_search_count: 0,
                 consistency_fallback: None,
+                prefix_expansions_truncated: None,
             };
             merge_inline_tail(&mut res, &[Arc::clone(&tail)], &q, 0, 10).unwrap();
             res.results

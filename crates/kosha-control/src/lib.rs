@@ -16,6 +16,8 @@ use kosha_core::{ControlStore, KoshaError, Manifest, NamespaceId};
 
 mod deletion;
 mod export;
+mod file_store;
+pub use file_store::FileControlStore;
 
 mod namespace_rename;
 pub use namespace_rename::{rekey_manifest_references, NamespaceRename, RenameOutcome};
@@ -86,6 +88,12 @@ pub struct Controller {
     /// Live ingest members (sharding v2 P2-1), the in-memory twin of
     /// `kosha.ingest_members`.
     ingest_members: HashMap<String, (kosha_core::IngestMember, Instant)>,
+    /// Live pinned query pool members (#808), the in-memory twin of
+    /// `kosha.pinned_members`.
+    pinned_members: HashMap<String, (kosha_core::PinnedMember, Instant)>,
+    /// Per-replica readiness state of pinned namespaces (#808), the in-memory
+    /// twin of `kosha.pinned_replica_state`: `(namespace, member_id) -> state`.
+    pinned_replica_states: BTreeMap<(String, String), kosha_core::PinnedReplicaState>,
     /// Deletion records (#347), the in-memory twin of
     /// `kosha.deletion_records`.
     deletions: deletion::DeletionLog,
@@ -94,6 +102,9 @@ pub struct Controller {
     /// Tenant-scoped namespace aliases (#707), the in-memory twin of
     /// `kosha.namespace_aliases`: `(tenant, alias) -> {tenant-relative ns}`.
     aliases: HashMap<(String, String), BTreeSet<String>>,
+    /// Tenant-scoped synonym sets (#947), the in-memory twin of
+    /// `kosha.synonym_sets`: `(tenant, set_name) -> SynonymSet`.
+    synonym_sets: BTreeMap<(String, String), kosha_core::SynonymSet>,
 }
 
 /// One namespace's writer lease.
@@ -117,9 +128,12 @@ impl Controller {
             retired: HashMap::new(),
             writer_leases: HashMap::new(),
             ingest_members: HashMap::new(),
+            pinned_members: HashMap::new(),
+            pinned_replica_states: BTreeMap::new(),
             deletions: deletion::DeletionLog::default(),
             exports: export::ExportLog::default(),
             aliases: HashMap::new(),
+            synonym_sets: BTreeMap::new(),
         }
     }
 
@@ -188,6 +202,116 @@ impl Controller {
         for key in empty_keys {
             self.aliases.remove(&key);
         }
+    }
+
+    pub fn put_synonym_set(
+        &mut self,
+        tenant: &str,
+        name: &str,
+        rules: Vec<String>,
+    ) -> Result<kosha_core::SynonymSet, KoshaError> {
+        kosha_core::synonyms::validate_synonym_set_name(name).map_err(KoshaError::InvalidQuery)?;
+        let (normalized, rule_count) = kosha_core::synonyms::validate_and_normalize_rules(&rules)
+            .map_err(KoshaError::InvalidQuery)?;
+        let key = (tenant.to_string(), name.to_string());
+        if !self.synonym_sets.contains_key(&key) {
+            let existing_count = self
+                .synonym_sets
+                .range((tenant.to_string(), String::new())..)
+                .take_while(|((t, _), _)| t == tenant)
+                .count();
+            if existing_count >= kosha_core::MAX_SYNONYM_SETS_PER_TENANT {
+                return Err(KoshaError::InvalidQuery(format!(
+                    "tenant has reached the maximum of {} synonym sets",
+                    kosha_core::MAX_SYNONYM_SETS_PER_TENANT
+                )));
+            }
+        }
+        let revision = kosha_core::synonyms::synonym_set_revision(&normalized);
+        let updated_at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+        let set = kosha_core::SynonymSet {
+            name: name.to_string(),
+            rules: normalized,
+            rule_count,
+            revision,
+            updated_at_ms,
+        };
+        self.synonym_sets.insert(key, set.clone());
+        Ok(set)
+    }
+
+    pub fn get_synonym_set(&self, tenant: &str, name: &str) -> Option<kosha_core::SynonymSet> {
+        self.synonym_sets
+            .get(&(tenant.to_string(), name.to_string()))
+            .cloned()
+    }
+
+    pub fn list_synonym_sets(
+        &self,
+        tenant: &str,
+        prefix: Option<&str>,
+        after: Option<&str>,
+        limit: usize,
+    ) -> (Vec<kosha_core::SynonymSetSummary>, bool) {
+        let cap = limit.clamp(1, kosha_core::MAX_SYNONYM_LIST_LIMIT);
+        let start_name = match (prefix, after) {
+            (Some(p), Some(a)) => {
+                if a > p {
+                    a.to_string()
+                } else {
+                    p.to_string()
+                }
+            }
+            (Some(p), None) => p.to_string(),
+            (None, Some(a)) => a.to_string(),
+            (None, None) => String::new(),
+        };
+        let mut page = Vec::new();
+        let mut has_more = false;
+        for ((t, name), set) in self.synonym_sets.range((tenant.to_string(), start_name)..) {
+            if t != tenant {
+                break;
+            }
+            if let Some(a) = after {
+                if name.as_str() <= a {
+                    continue;
+                }
+            }
+            if let Some(p) = prefix {
+                if !name.starts_with(p) {
+                    break;
+                }
+            }
+            if page.len() == cap {
+                has_more = true;
+                break;
+            }
+            page.push(kosha_core::SynonymSetSummary::from(set));
+        }
+        (page, has_more)
+    }
+
+    pub fn delete_synonym_set(&mut self, tenant: &str, name: &str) -> bool {
+        self.synonym_sets
+            .remove(&(tenant.to_string(), name.to_string()))
+            .is_some()
+    }
+
+    pub fn delete_tenant_synonym_sets(&mut self, tenant: &str) -> u64 {
+        let keys: Vec<(String, String)> = self
+            .synonym_sets
+            .range((tenant.to_string(), String::new())..)
+            .take_while(|((t, _), _)| t == tenant)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let count = keys.len() as u64;
+        for key in keys {
+            self.synonym_sets.remove(&key);
+        }
+        count
     }
 
     /// Delete a namespace, keeping its retired version. See
@@ -429,6 +553,60 @@ impl Controller {
     /// See [`ControlStore::remove_ingest_member`].
     pub fn remove_ingest_member(&mut self, member_id: &str) {
         self.ingest_members.remove(member_id);
+    }
+
+    /// See [`ControlStore::heartbeat_pinned_member`].
+    pub fn heartbeat_pinned_member(&mut self, member: &kosha_core::PinnedMember, ttl: Duration) {
+        self.pinned_members.insert(
+            member.member_id.clone(),
+            (member.clone(), Instant::now() + ttl),
+        );
+    }
+
+    /// See [`ControlStore::list_live_pinned_members`].
+    pub fn list_live_pinned_members(&self) -> Vec<kosha_core::PinnedMember> {
+        let now = Instant::now();
+        let mut live: Vec<kosha_core::PinnedMember> = self
+            .pinned_members
+            .values()
+            .filter(|(_, exp)| *exp > now)
+            .map(|(m, _)| m.clone())
+            .collect();
+        live.sort_by(|a, b| a.member_id.cmp(&b.member_id));
+        live
+    }
+
+    /// See [`ControlStore::remove_pinned_member`].
+    pub fn remove_pinned_member(&mut self, member_id: &str) {
+        self.pinned_members.remove(member_id);
+        self.pinned_replica_states
+            .retain(|(_, m), _| m != member_id);
+    }
+
+    /// See [`ControlStore::upsert_pinned_replica_state`].
+    pub fn upsert_pinned_replica_state(&mut self, state: &kosha_core::PinnedReplicaState) {
+        self.pinned_replica_states.insert(
+            (state.namespace.clone(), state.member_id.clone()),
+            state.clone(),
+        );
+    }
+
+    /// See [`ControlStore::remove_pinned_replica_state`].
+    pub fn remove_pinned_replica_state(&mut self, namespace: &str, member_id: &str) {
+        self.pinned_replica_states
+            .remove(&(namespace.to_string(), member_id.to_string()));
+    }
+
+    /// See [`ControlStore::list_pinned_replica_states`].
+    pub fn list_pinned_replica_states(
+        &self,
+        namespace: &str,
+    ) -> Vec<kosha_core::PinnedReplicaState> {
+        self.pinned_replica_states
+            .iter()
+            .filter(|((ns, _), _)| ns == namespace)
+            .map(|(_, s)| s.clone())
+            .collect()
     }
 
     /// See [`ControlStore::renew_writer_lease`].
@@ -752,6 +930,36 @@ impl ControlStore for Controller {
         self.remove_aliases_for_namespace(tenant, namespace);
         Ok(())
     }
+    fn put_synonym_set(
+        &mut self,
+        tenant: &str,
+        name: &str,
+        rules: Vec<String>,
+    ) -> Result<kosha_core::SynonymSet, KoshaError> {
+        self.put_synonym_set(tenant, name, rules)
+    }
+    fn get_synonym_set(
+        &self,
+        tenant: &str,
+        name: &str,
+    ) -> Result<Option<kosha_core::SynonymSet>, KoshaError> {
+        Ok(self.get_synonym_set(tenant, name))
+    }
+    fn list_synonym_sets(
+        &self,
+        tenant: &str,
+        prefix: Option<&str>,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<kosha_core::SynonymSetSummary>, bool), KoshaError> {
+        Ok(self.list_synonym_sets(tenant, prefix, after, limit))
+    }
+    fn delete_synonym_set(&mut self, tenant: &str, name: &str) -> Result<bool, KoshaError> {
+        Ok(self.delete_synonym_set(tenant, name))
+    }
+    fn delete_tenant_synonym_sets(&mut self, tenant: &str) -> Result<u64, KoshaError> {
+        Ok(self.delete_tenant_synonym_sets(tenant))
+    }
     fn acquire_writer_lease(
         &mut self,
         id: &NamespaceId,
@@ -789,6 +997,42 @@ impl ControlStore for Controller {
     fn remove_ingest_member(&mut self, member_id: &str) -> Result<(), KoshaError> {
         self.remove_ingest_member(member_id);
         Ok(())
+    }
+    fn heartbeat_pinned_member(
+        &mut self,
+        member: &kosha_core::PinnedMember,
+        ttl: Duration,
+    ) -> Result<(), KoshaError> {
+        self.heartbeat_pinned_member(member, ttl);
+        Ok(())
+    }
+    fn list_live_pinned_members(&self) -> Result<Vec<kosha_core::PinnedMember>, KoshaError> {
+        Ok(self.list_live_pinned_members())
+    }
+    fn remove_pinned_member(&mut self, member_id: &str) -> Result<(), KoshaError> {
+        self.remove_pinned_member(member_id);
+        Ok(())
+    }
+    fn upsert_pinned_replica_state(
+        &mut self,
+        state: &kosha_core::PinnedReplicaState,
+    ) -> Result<(), KoshaError> {
+        self.upsert_pinned_replica_state(state);
+        Ok(())
+    }
+    fn remove_pinned_replica_state(
+        &mut self,
+        namespace: &str,
+        member_id: &str,
+    ) -> Result<(), KoshaError> {
+        self.remove_pinned_replica_state(namespace, member_id);
+        Ok(())
+    }
+    fn list_pinned_replica_states(
+        &self,
+        namespace: &str,
+    ) -> Result<Vec<kosha_core::PinnedReplicaState>, KoshaError> {
+        Ok(self.list_pinned_replica_states(namespace))
     }
     fn renew_writer_lease(
         &mut self,
@@ -835,6 +1079,7 @@ mod tests {
         manifest.segments.push(ManifestEntry {
             segment_id: kosha_core::SegmentId(segment.into()),
             doc_count: 1,
+            size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
         });
@@ -1266,6 +1511,7 @@ mod tests {
                 segments: vec![ManifestEntry {
                     segment_id: kosha_core::SegmentId("tenant_idx-000000".into()),
                     doc_count: 7,
+                    size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
                 }],
@@ -1327,6 +1573,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: kosha_core::SegmentId("seg-001".into()),
                 doc_count: 10,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             }],

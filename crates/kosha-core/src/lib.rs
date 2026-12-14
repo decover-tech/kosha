@@ -6,9 +6,13 @@ pub mod export;
 pub mod fields;
 pub mod fuzzy;
 pub mod gc;
+pub mod geo;
+pub mod prefix;
 pub mod rank;
 pub mod schema_evolution;
+pub mod snapshot;
 pub mod stopwords;
+pub mod synonyms;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -29,14 +33,26 @@ pub mod sharding;
 pub mod split;
 pub mod tenancy;
 pub use analysis::{
-    AnalysisConfig, AnalyzerSpec, DynamicMappingMode, EmbeddingSpec, FieldSchema, NamespaceSchema,
-    Pinning, RetentionPolicy, SegmentAnalysis, TimePartitionConfig, TokenFilterSpec, TokenizerKind,
-    MAX_PINNED_REPLICAS,
+    AnalysisConfig, AnalyzerSpec, DistanceMetric, DynamicMappingMode, EmbeddingSpec, FieldSchema,
+    NamespaceEmbeddingSpec, NamespaceSchema, Pinning, RetentionPolicy, SegmentAnalysis,
+    TimePartitionConfig, TokenFilterSpec, TokenizerKind, MAX_PINNED_REPLICAS,
 };
 pub use docset::{check_filter, evaluate_filter, DocSet};
 pub use fields::{FieldBoost, FieldIndex, FieldStats, ALL_FIELD};
 pub use fuzzy::{Fuzziness, FuzzyQuery};
+pub use geo::{GeoBoundingBoxFilter, GeoDistanceSort, GeoPolygonFilter, GeoSortMode};
+pub use prefix::{
+    CompleteRequest, CompleteResponse, CompleteWeightAgg, CompletionItem, MatchBoolPrefixQuery,
+    PrefixExpandResult, PrefixExpansion, DEFAULT_COMPLETE_SIZE, DEFAULT_PREFIX_MAX_EXPANSIONS,
+    MAX_COMPLETE_SCAN_TERMS, MAX_COMPLETE_SIZE, MAX_PREFIX_MAX_EXPANSIONS,
+};
 pub use rank::{CompiledRankBy, RankBySpec};
+pub use synonyms::{
+    ResolvedSynonyms, SynonymAlt, SynonymLookup, SynonymRule, SynonymSet, SynonymSetSummary,
+    SynonymSlot, DEFAULT_SYNONYM_LIST_LIMIT, MAX_SYNONYM_EXPANSIONS_PER_TOKEN,
+    MAX_SYNONYM_LIST_LIMIT, MAX_SYNONYM_PHRASE_TOKENS, MAX_SYNONYM_RULES_PER_SET,
+    MAX_SYNONYM_RULE_BYTES, MAX_SYNONYM_SETS_PER_TENANT, MAX_SYNONYM_SET_NAME_BYTES,
+};
 
 /// Live writer-lease holder metadata for a namespace or shard (sharding v2 P2-1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +70,35 @@ pub struct IngestMember {
     pub address: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wal_writer_id: Option<String>,
+}
+
+/// One live pinned query pod registered in `kosha.pinned_members` (#808).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedMember {
+    pub member_id: String,
+    pub address: String,
+    /// Usable disk cache capacity in bytes (`0` means unconstrained).
+    #[serde(default)]
+    pub capacity_bytes: u64,
+    /// Advisory pinned bytes currently held locally on this pod.
+    #[serde(default)]
+    pub used_bytes: u64,
+}
+
+/// Per-replica readiness and utilization state of a pinned namespace on one
+/// pinned query pod (`kosha.pinned_replica_state`, #808).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PinnedReplicaState {
+    pub namespace: String,
+    pub member_id: String,
+    pub ready: bool,
+    pub manifest_version: u64,
+    /// Observed queries per second handled by this replica for `namespace`.
+    #[serde(default)]
+    pub qps: f64,
+    /// Unix epoch milliseconds when this row was last updated.
+    #[serde(default)]
+    pub updated_at_ms: u64,
 }
 
 /// One namespace entry in an atomic multi-row manifest CAS batch
@@ -228,6 +273,59 @@ pub trait ControlStore: Send + Sync {
     fn remove_ingest_member(&mut self, member_id: &str) -> Result<(), KoshaError> {
         let _ = member_id;
         Ok(())
+    }
+
+    // ── Pinned query pool membership and readiness (#808) ─────────────────
+
+    /// Record or refresh a pinned query pod's membership heartbeat
+    /// (`kosha.pinned_members`, #808).
+    fn heartbeat_pinned_member(
+        &mut self,
+        member: &PinnedMember,
+        ttl: std::time::Duration,
+    ) -> Result<(), KoshaError> {
+        let _ = (member, ttl);
+        Ok(())
+    }
+
+    /// All pinned query pods with unexpired heartbeats, ordered by `member_id`.
+    fn list_live_pinned_members(&self) -> Result<Vec<PinnedMember>, KoshaError> {
+        Ok(Vec::new())
+    }
+
+    /// Remove a pinned query pod (and its replica states) on graceful shutdown.
+    fn remove_pinned_member(&mut self, member_id: &str) -> Result<(), KoshaError> {
+        let _ = member_id;
+        Ok(())
+    }
+
+    /// Record a pinned replica's readiness and QPS for `state.namespace`.
+    fn upsert_pinned_replica_state(
+        &mut self,
+        state: &PinnedReplicaState,
+    ) -> Result<(), KoshaError> {
+        let _ = state;
+        Ok(())
+    }
+
+    /// Remove a pinned replica's readiness state for `namespace` (on unpin or
+    /// rendezvous reassignment).
+    fn remove_pinned_replica_state(
+        &mut self,
+        namespace: &str,
+        member_id: &str,
+    ) -> Result<(), KoshaError> {
+        let _ = (namespace, member_id);
+        Ok(())
+    }
+
+    /// Per-replica readiness states for `namespace`, ordered by `member_id`.
+    fn list_pinned_replica_states(
+        &self,
+        namespace: &str,
+    ) -> Result<Vec<PinnedReplicaState>, KoshaError> {
+        let _ = namespace;
+        Ok(Vec::new())
     }
 
     /// Extend `holder`'s lease on `id` to `ttl` from now. `Ok(false)` when
@@ -606,6 +704,68 @@ pub trait ControlStore: Send + Sync {
     ) -> Result<(), KoshaError> {
         Ok(())
     }
+
+    // ── Tenant-scoped synonym sets (#947) ─────────────────────────────────
+
+    /// Create or replace a named synonym set for `tenant`.
+    fn put_synonym_set(
+        &mut self,
+        _tenant: &str,
+        _name: &str,
+        _rules: Vec<String>,
+    ) -> Result<SynonymSet, KoshaError> {
+        Err(KoshaError::ControlPlane(
+            "this control store holds no synonym sets".into(),
+        ))
+    }
+
+    /// Fetch one synonym set by `(tenant, name)`.
+    fn get_synonym_set(
+        &self,
+        _tenant: &str,
+        _name: &str,
+    ) -> Result<Option<SynonymSet>, KoshaError> {
+        Ok(None)
+    }
+
+    /// Fetch a batch of named synonym sets for `tenant` (used on the query path
+    /// to resolve only the sets referenced by an active namespace schema).
+    fn get_synonym_sets(
+        &self,
+        tenant: &str,
+        names: &[String],
+    ) -> Result<std::collections::BTreeMap<String, SynonymSet>, KoshaError> {
+        let mut out = std::collections::BTreeMap::new();
+        for name in names {
+            if let Some(set) = self.get_synonym_set(tenant, name)? {
+                out.insert(name.clone(), set);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Paginated listing of synonym sets for `tenant`, ordered by `name`.
+    /// Returns `(page, has_more)`.
+    fn list_synonym_sets(
+        &self,
+        _tenant: &str,
+        _prefix: Option<&str>,
+        _after: Option<&str>,
+        _limit: usize,
+    ) -> Result<(Vec<SynonymSetSummary>, bool), KoshaError> {
+        Ok((Vec::new(), false))
+    }
+
+    /// Delete one synonym set by `(tenant, name)`. Returns `true` if removed.
+    fn delete_synonym_set(&mut self, _tenant: &str, _name: &str) -> Result<bool, KoshaError> {
+        Ok(false)
+    }
+
+    /// Delete every synonym set belonging to `tenant` (used by tenant erasure).
+    /// Returns the number of sets removed.
+    fn delete_tenant_synonym_sets(&mut self, _tenant: &str) -> Result<u64, KoshaError> {
+        Ok(0)
+    }
 }
 
 /// The manifest version a new incarnation of a namespace starts at, given
@@ -654,6 +814,30 @@ impl<'de> Deserialize<'de> for DocumentId {
     }
 }
 
+impl DocumentId {
+    /// The id a JSON value names (#825): a string as it is, a non-negative
+    /// integer as its decimal string, so `1` and `"1"` name the same
+    /// document wherever an id is accepted. `None` for anything else
+    /// (a negative or fractional number, `null`, an array or object).
+    pub fn from_json(value: &serde_json::Value) -> Option<DocumentId> {
+        match value {
+            serde_json::Value::String(id) => Some(DocumentId(id.clone())),
+            serde_json::Value::Number(n) => n.as_u64().map(|id| DocumentId(id.to_string())),
+            _ => None,
+        }
+    }
+}
+
+/// `deserialize_with` for a list of document ids (#825): each may be a
+/// string or a non-negative integer, as [`DocumentId`] accepts, and comes
+/// back as the id's string form.
+pub fn deserialize_document_ids<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+    let ids = Vec::<DocumentId>::deserialize(deserializer)?;
+    Ok(ids.into_iter().map(|id| id.0).collect())
+}
+
 /// Canonical form of a UUID field value (#825): lowercase, hyphenated.
 /// Accepts any case, with or without hyphens or surrounding braces.
 pub fn canonical_uuid(value: &str) -> Option<String> {
@@ -679,6 +863,89 @@ pub fn canonical_uuid(value: &str) -> Option<String> {
     ))
 }
 
+/// The largest `Uint` field value (#825) a write accepts: integer filter
+/// columns hold `i64`, so a larger value could be stored but never
+/// filtered, sorted or aggregated on.
+pub const MAX_UINT_FIELD_VALUE: u64 = i64::MAX as u64;
+
+/// The value of a `Uint` field (#825): decimal digits, optionally with
+/// surrounding whitespace and a leading `+`, from 0 to `u64::MAX`. No
+/// sign, fraction, exponent or empty value.
+pub fn parse_uint(value: &str) -> Option<u64> {
+    let trimmed = value.trim();
+    let digits = trimmed.strip_prefix('+').unwrap_or(trimmed);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// Canonical form of a `Bytes` field value (#825): standard, padded
+/// base64 (RFC 4648 section 4). Accepts the standard or the URL-safe
+/// alphabet, padded or not, with surrounding whitespace; `None` when the
+/// value is not base64.
+pub fn canonical_bytes(value: &str) -> Option<String> {
+    use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD};
+    use base64::engine::DecodePaddingMode;
+    use base64::Engine as _;
+    const LENIENT: GeneralPurposeConfig =
+        GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent);
+    const STANDARD_LENIENT: GeneralPurpose =
+        GeneralPurpose::new(&base64::alphabet::STANDARD, LENIENT);
+    const URL_SAFE_LENIENT: GeneralPurpose =
+        GeneralPurpose::new(&base64::alphabet::URL_SAFE, LENIENT);
+    let trimmed = value.trim();
+    let bytes = STANDARD_LENIENT
+        .decode(trimmed)
+        .or_else(|_| URL_SAFE_LENIENT.decode(trimmed))
+        .ok()?;
+    Some(STANDARD.encode(bytes))
+}
+
+/// Bring a written field to the form it is stored in (#825), before
+/// anything reads it: a `Uuid` becomes a canonical lowercase hyphenated
+/// `Keyword`, a `Uint` a canonical decimal `Integer` (refused above
+/// [`MAX_UINT_FIELD_VALUE`]), and a `Bytes` value canonical padded
+/// base64. Other fields are left as they are. The error names the field
+/// and its value; the caller adds the document.
+pub fn normalize_written_field(field: &mut Field) -> Result<(), String> {
+    match field.field_type {
+        FieldType::Uuid => {
+            field.value = canonical_uuid(&field.value).ok_or_else(|| {
+                format!(
+                    "uuid field {:?}: {:?} is not a UUID",
+                    field.name, field.value
+                )
+            })?;
+            field.field_type = FieldType::Keyword;
+        }
+        FieldType::Uint => {
+            let value = parse_uint(&field.value).ok_or_else(|| {
+                format!(
+                    "uint field {:?}: {:?} is not an unsigned integer",
+                    field.name, field.value
+                )
+            })?;
+            if value > MAX_UINT_FIELD_VALUE {
+                return Err(format!(
+                    "uint field {:?}: {value} is above {MAX_UINT_FIELD_VALUE}, the largest \
+                     value an integer filter column holds; store identifiers such as \
+                     64-bit hashes as a Keyword",
+                    field.name
+                ));
+            }
+            field.value = value.to_string();
+            field.field_type = FieldType::Integer;
+        }
+        FieldType::Bytes => {
+            field.value = canonical_bytes(&field.value)
+                .ok_or_else(|| format!("bytes field {:?}: the value is not base64", field.name))?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 // ─── Document model ────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -702,6 +969,16 @@ pub enum FieldType {
     /// hyphenated form and stored as a `Keyword`. Filters compare it as a
     /// keyword, so `term`/`terms` must use that canonical form.
     Uuid,
+    /// An unsigned integer (#825). Accepted on writes only: validated (0 to
+    /// [`MAX_UINT_FIELD_VALUE`]), canonicalized to its decimal digits and
+    /// stored as an `Integer`, so filters, sorts and aggregations treat it
+    /// as one.
+    Uint,
+    /// Arbitrary bytes (#825), sent as base64 and stored as canonical padded
+    /// base64. Stored only: never tokenized and never in a filter column,
+    /// so it is returned with the document but no filter, sort or
+    /// aggregation sees it.
+    Bytes,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -950,6 +1227,14 @@ pub enum FilterClause {
     /// A `GeoPoint` field within `distance` of a point (issue #212).
     GeoDistance {
         geo_distance: GeoDistanceFilter,
+    },
+    /// A `GeoPoint` field inside a latitude/longitude bounding box (issue #944).
+    GeoBoundingBox {
+        geo_bounding_box: GeoBoundingBoxFilter,
+    },
+    /// A `GeoPoint` field inside a simple polygon or GeoJSON `Polygon` (issue #944).
+    GeoPolygon {
+        geo_polygon: GeoPolygonFilter,
     },
     /// A `Text` field holds all (or any) of a list of indexed tokens. See
     /// [`ContainsTokensFilter`].
@@ -1368,6 +1653,8 @@ impl FilterClause {
             Self::Range { range } => range.keys().for_each(|k| f(k)),
             Self::Exists { exists } => f(&exists.field),
             Self::GeoDistance { geo_distance } => f(&geo_distance.field),
+            Self::GeoBoundingBox { geo_bounding_box } => f(&geo_bounding_box.field),
+            Self::GeoPolygon { geo_polygon } => f(&geo_polygon.field),
             Self::Prefix { prefix } => f(&prefix.field),
             Self::Glob { glob }
             | Self::Regex {
@@ -1711,11 +1998,22 @@ impl GlobFilter {
         pattern: impl Into<String>,
         case_insensitive: bool,
     ) -> Result<Self, String> {
+        Self::regex_with_max_len(field, pattern, case_insensitive, regex_max_len())
+    }
+
+    /// Like [`Self::regex`] with an explicit byte-length cap (for tests and
+    /// custom limits).
+    pub fn regex_with_max_len(
+        field: impl Into<String>,
+        pattern: impl Into<String>,
+        case_insensitive: bool,
+        max_len: usize,
+    ) -> Result<Self, String> {
         let field = field.into();
         let pattern = pattern.into();
-        if pattern.len() > MAX_REGEX_PATTERN_BYTES {
+        if pattern.len() > max_len {
             return Err(format!(
-                "regex `{field}`: pattern longer than {MAX_REGEX_PATTERN_BYTES} bytes"
+                "regex `{field}`: pattern longer than {max_len} bytes"
             ));
         }
         let matcher = regex::RegexBuilder::new(&pattern)
@@ -1783,38 +2081,124 @@ impl<'de> Deserialize<'de> for RegexFilter {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let value = serde_json::Value::deserialize(deserializer)?;
         let (field, pattern, case_insensitive) =
-            parse_field_pattern(&value, "regex", "^src/.*\\.rs$")
-                .map_err(serde::de::Error::custom)?;
+            parse_regex_clause(&value).map_err(serde::de::Error::custom)?;
         GlobFilter::regex(field, pattern, case_insensitive)
             .map(RegexFilter)
             .map_err(serde::de::Error::custom)
     }
 }
 
-/// The longest `regex` pattern accepted.
+/// Parses either wire shape for `regex` (#813):
+/// - Explicit form: `{"field": "path", "value": "^src/.*\\.rs$", "case_insensitive": false}`
+/// - Shorthand / longhand form (matching `prefix`/`glob`):
+///   `{"path": "^src/.*\\.rs$"}` or `{"path": {"value": "^src/.*\\.rs$", "case_insensitive": true}}`.
+fn parse_regex_clause(value: &serde_json::Value) -> Result<(String, String, bool), String> {
+    if let Some(obj) = value.as_object() {
+        if obj.len() >= 2 && obj.contains_key("field") && obj.contains_key("value") {
+            let field = obj
+                .get("field")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "regex `field` must be a non-empty string".to_string())?;
+            let pattern = obj
+                .get("value")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| format!("regex `{field}`.value must be a string"))?;
+            let mut case_insensitive = false;
+            for (k, v) in obj {
+                match k.as_str() {
+                    "field" | "value" => {}
+                    "case_insensitive" => {
+                        case_insensitive = v.as_bool().ok_or_else(|| {
+                            format!("regex `{field}`.case_insensitive must be a boolean, got {v}")
+                        })?;
+                    }
+                    other => {
+                        return Err(format!(
+                            "unknown regex option `{other}` for field `{field}`, \
+                             expected: field, value, case_insensitive"
+                        ));
+                    }
+                }
+            }
+            return Ok((field.to_string(), pattern.to_string(), case_insensitive));
+        }
+    }
+    parse_field_pattern(value, "regex", "^src/.*\\.rs$")
+}
+
+/// Default longest `regex` pattern accepted (overridable via `KOSHA_REGEX_MAX_LEN`).
 pub const MAX_REGEX_PATTERN_BYTES: usize = 1024;
 /// The compiled-program size limit of a `regex` filter.
 const REGEX_SIZE_LIMIT: usize = 1 << 20;
 
-/// The text every match of a `^`-anchored, case-sensitive regex starts
+/// Configured maximum `regex` pattern length in bytes (`KOSHA_REGEX_MAX_LEN`,
+/// default [`MAX_REGEX_PATTERN_BYTES`]).
+pub fn regex_max_len() -> usize {
+    static MAX_LEN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX_LEN.get_or_init(|| {
+        std::env::var("KOSHA_REGEX_MAX_LEN")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(MAX_REGEX_PATTERN_BYTES)
+    })
+}
+
+/// Whether `pattern` contains an unescaped `|` at group depth 0 (outside any
+/// `(...)` or `[...]`). A top-level alternation can start matches from either
+/// branch, so a single anchored literal prefix cannot be read off the start.
+fn has_top_level_alternation(pattern: &str) -> bool {
+    let mut chars = pattern.chars();
+    let mut depth = 0usize;
+    let mut in_class = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                let _ = chars.next();
+            }
+            '[' if !in_class => in_class = true,
+            ']' if in_class => in_class = false,
+            '(' if !in_class => depth += 1,
+            ')' if !in_class => depth = depth.saturating_sub(1),
+            '|' if !in_class && depth == 0 => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The text every match of a `^`- or `\A`-anchored, case-sensitive regex starts
 /// with; empty when there is none to use.
 fn regex_literal_prefix(pattern: &str) -> String {
-    let Some(rest) = pattern.strip_prefix('^') else {
+    let rest = if let Some(r) = pattern.strip_prefix('^') {
+        r
+    } else if let Some(r) = pattern.strip_prefix(r"\A") {
+        r
+    } else {
         return String::new();
     };
-    if pattern.contains('|') {
+    if has_top_level_alternation(rest) {
         return String::new();
     }
     let mut prefix = String::new();
-    for c in rest.chars() {
+    let mut chars = rest.chars().peekable();
+    while let Some(c) = chars.next() {
         match c {
-            // The character before a quantifier may be absent (`c+*`,
-            // `c{0}`), so it is not part of the prefix.
+            // A quantifier may make the preceding literal optional (`c?`,
+            // `c*`, `c{0}`, or chained `c+*`), so pop it and stop.
             '?' | '*' | '{' | '+' => {
                 prefix.pop();
                 break;
             }
-            '.' | '^' | '$' | '(' | ')' | '[' | ']' | '}' | '|' | '\\' => break,
+            '.' | '^' | '$' | '(' | ')' | '[' | ']' | '}' | '|' => break,
+            '\\' => match chars.next() {
+                // Escaped ASCII punctuation/metacharacter is a single literal char.
+                Some(esc) if esc.is_ascii_punctuation() => prefix.push(esc),
+                // Character classes (\d, \w, \s, \p, ...), hex/unicode escapes,
+                // or assertions stop prefix extraction cleanly.
+                _ => break,
+            },
             c => prefix.push(c),
         }
     }
@@ -2036,7 +2420,7 @@ impl<'de> Deserialize<'de> for FilterValue {
 }
 
 /// Clause keys `FilterClause` accepts, as reported in parse errors.
-const FILTER_CLAUSE_KEYS: [&str; 14] = [
+const FILTER_CLAUSE_KEYS: [&str; 16] = [
     "term",
     "terms",
     "range",
@@ -2044,6 +2428,8 @@ const FILTER_CLAUSE_KEYS: [&str; 14] = [
     "match_all",
     "exists",
     "geo_distance",
+    "geo_bounding_box",
+    "geo_polygon",
     "prefix",
     "glob",
     "regex",
@@ -2148,6 +2534,12 @@ impl<'de> Deserialize<'de> for FilterClause {
             "geo_distance" => Ok(FilterClause::GeoDistance {
                 geo_distance: body(inner)?,
             }),
+            "geo_bounding_box" => Ok(FilterClause::GeoBoundingBox {
+                geo_bounding_box: body(inner)?,
+            }),
+            "geo_polygon" => Ok(FilterClause::GeoPolygon {
+                geo_polygon: body(inner)?,
+            }),
             "prefix" => Ok(FilterClause::Prefix {
                 prefix: body(inner)?,
             }),
@@ -2218,8 +2610,9 @@ impl<'de> Deserialize<'de> for FilterClause {
                         " — scored full-text matching is not part of the \
                          filter language; use the query text instead. To \
                          filter on indexed tokens use `contains_tokens` or \
-                         `contains_token_sequence`; for a keyword prefix or \
-                         path pattern, use `prefix` or `glob`"
+                         `contains_token_sequence`; for a keyword prefix, \
+                         path pattern, or regular expression, use `prefix`, \
+                         `glob`, or `regex`"
                     }
                     "span_near" | "span_term" | "span_or" | "intervals" => {
                         " — positional queries are the `spans` clause, e.g. \
@@ -2311,6 +2704,9 @@ fn default_minimum_should_match() -> usize {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IdsFilter {
+    /// Document ids; on the wire each may also be a non-negative integer
+    /// (#825), which names the same document as its decimal string.
+    #[serde(deserialize_with = "deserialize_document_ids")]
     pub values: Vec<String>,
 }
 
@@ -2335,10 +2731,58 @@ impl SortOrder {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct SortSpec {
-    #[serde(flatten)]
     pub fields: std::collections::HashMap<String, SortOrder>,
+    /// A `_geo_distance` sort entry (issue #944). Mutually exclusive with
+    /// `fields` on the wire.
+    pub geo_distance: Option<GeoDistanceSort>,
+}
+
+impl SortSpec {
+    pub fn geo_distance(spec: GeoDistanceSort) -> Self {
+        Self {
+            fields: std::collections::HashMap::new(),
+            geo_distance: Some(spec),
+        }
+    }
+}
+
+impl Serialize for SortSpec {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        if let Some(ref geo) = self.geo_distance {
+            let mut map = serializer.serialize_map(Some(1))?;
+            map.serialize_entry("_geo_distance", geo)?;
+            return map.end();
+        }
+        self.fields.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for SortSpec {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+        let mut obj = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
+        if let Some(raw_geo) = obj.remove("_geo_distance") {
+            if !obj.is_empty() {
+                return Err(D::Error::custom(
+                    "_geo_distance sort must be its own sort entry without sibling fields",
+                ));
+            }
+            let geo: GeoDistanceSort = serde_json::from_value(raw_geo).map_err(D::Error::custom)?;
+            return Ok(Self {
+                fields: std::collections::HashMap::new(),
+                geo_distance: Some(geo),
+            });
+        }
+        let fields: std::collections::HashMap<String, SortOrder> =
+            serde_json::from_value(serde_json::Value::Object(obj)).map_err(D::Error::custom)?;
+        Ok(Self {
+            fields,
+            geo_distance: None,
+        })
+    }
 }
 
 /// A search request's `highlight` clause (#195).
@@ -2636,9 +3080,22 @@ pub struct MatchPhraseQuery {
     /// with the best). Overrides `field` when non-empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fields: Vec<String>,
+    /// Expand the last analyzed token of `phrase` as a prefix
+    /// (`match_phrase_prefix`, #945).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub last_as_prefix: bool,
+    /// Most dictionary terms the last phrase token expands to per segment
+    /// when `last_as_prefix` is true (default 50, max 1024).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_expansions: Option<usize>,
 }
 
 impl MatchPhraseQuery {
+    /// Effective `max_expansions` when `last_as_prefix` is true.
+    pub fn effective_max_expansions(&self) -> usize {
+        self.max_expansions.unwrap_or(DEFAULT_PREFIX_MAX_EXPANSIONS)
+    }
+
     /// The specific fields the phrase is restricted to, or `None` when it
     /// may occur in any field (`_all`, `*`, or no field named).
     pub fn restricted_fields(&self) -> Option<Vec<String>> {
@@ -2914,6 +3371,54 @@ fn reject_unsupported_percentiles_options(body: &serde_json::Value) -> Result<()
 /// Maximum nesting depth of bucket sub-aggregations (#706).
 pub const MAX_AGG_DEPTH: usize = 4;
 
+/// Default hard cap on `terms.size` and `composite.size` (#989).
+/// Override with `KOSHA_MAX_AGG_BUCKETS` (`0` disables).
+pub const DEFAULT_MAX_AGG_BUCKETS: usize = 10_000;
+
+/// Default hard cap on `max_results` and `from + max_results` (#989).
+/// Override with `KOSHA_MAX_RESULTS` (`0` disables).
+pub const DEFAULT_MAX_RESULTS: usize = 10_000;
+
+/// Default hard cap on `knn.k` (#989).
+/// Override with `KOSHA_MAX_KNN_K` (`0` disables).
+pub const DEFAULT_MAX_KNN_K: usize = 10_000;
+
+/// Default hard cap on `knn.num_candidates` (#989).
+/// Override with `KOSHA_MAX_KNN_NUM_CANDIDATES` (`0` disables).
+pub const DEFAULT_MAX_KNN_NUM_CANDIDATES: usize = 10_000;
+
+fn env_cap_usize(var: &str, default: usize) -> usize {
+    std::env::var(var)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(default)
+}
+
+pub fn max_agg_buckets_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| env_cap_usize("KOSHA_MAX_AGG_BUCKETS", DEFAULT_MAX_AGG_BUCKETS))
+}
+
+pub fn max_results_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| env_cap_usize("KOSHA_MAX_RESULTS", DEFAULT_MAX_RESULTS))
+}
+
+pub fn max_knn_k_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| env_cap_usize("KOSHA_MAX_KNN_K", DEFAULT_MAX_KNN_K))
+}
+
+pub fn max_knn_num_candidates_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        env_cap_usize(
+            "KOSHA_MAX_KNN_NUM_CANDIDATES",
+            DEFAULT_MAX_KNN_NUM_CANDIDATES,
+        )
+    })
+}
+
 /// Aggregation type keys `Aggregation` accepts, as reported in parse errors.
 const AGGREGATION_KEYS: [&str; 16] = [
     "terms",
@@ -3033,7 +3538,24 @@ impl Aggregation {
             }
         }
         let in_nested = in_nested || matches!(self, Aggregation::Nested { .. });
+        let max_buckets = max_agg_buckets_cap();
         match self {
+            Aggregation::Terms { terms, .. } => {
+                if max_buckets > 0 && terms.size > max_buckets {
+                    return Err(in_agg(format!(
+                        "`terms.size` ({}) exceeds maximum of {max_buckets}",
+                        terms.size
+                    )));
+                }
+            }
+            Aggregation::Composite { composite, .. } => {
+                if max_buckets > 0 && composite.size > max_buckets {
+                    return Err(in_agg(format!(
+                        "`composite.size` ({}) exceeds maximum of {max_buckets}",
+                        composite.size
+                    )));
+                }
+            }
             Aggregation::Histogram { histogram, .. } => histogram.validate().map_err(in_agg)?,
             Aggregation::DateHistogram { date_histogram, .. } => {
                 date_histogram.validate().map_err(in_agg)?
@@ -3083,7 +3605,13 @@ fn reject_unsupported_histogram_options(
     let Some(obj) = body.as_object() else {
         return Ok(());
     };
+    // `date_histogram` takes `format` (it sets `key_as_string`; see
+    // `AggDateHistogram::format`). A numeric `histogram`'s `format` is a
+    // Java DecimalFormat pattern, which Kosha does not implement.
     for option in ["keyed", "order", "missing", "format"] {
+        if option == "format" && kind == "date_histogram" {
+            continue;
+        }
         if obj.contains_key(option) {
             return Err(format!(
                 "in `{kind}` aggregation: `{option}` is not supported yet (buckets are sorted \
@@ -3446,6 +3974,16 @@ pub trait StorageBackend: std::fmt::Debug + Send + Sync {
     fn write(&self, path: &str, data: &[u8]) -> Result<(), KoshaError>;
     fn exists(&self, path: &str) -> bool;
     fn delete(&self, path: &str) -> Result<(), KoshaError>;
+    /// Delete a batch of objects. Backends that support native bulk delete
+    /// (such as S3 `DeleteObjects`, up to 1,000 keys per call) override this
+    /// for high-throughput segment GC; the default falls back to sequential
+    /// [`StorageBackend::delete`] calls.
+    fn delete_batch(&self, paths: &[String]) -> Result<(), KoshaError> {
+        for path in paths {
+            self.delete(path)?;
+        }
+        Ok(())
+    }
     fn list(&self, path: &str) -> Result<Vec<String>, KoshaError>;
     fn create_dir_all(&self, path: &str) -> Result<(), KoshaError>;
 
@@ -3671,6 +4209,30 @@ impl StorageBackend for LocalStorage {
 
 // ─── WAL (Write-Ahead Log) types ──────────────────────────────────────────
 
+/// Recorded version of a conditionally deleted document (#948).
+///
+/// Kept on [`Manifest::versioned_tombstones`] (and WAL records until
+/// published) so a late, out-of-order conditional upsert or delete at an
+/// older version cannot resurrect or overwrite a newer deletion. Expired
+/// tombstones are pruned during compaction once `deleted_at_ms` is older
+/// than `KOSHA_VERSIONED_TOMBSTONE_GRACE`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionedTombstone {
+    /// Name of the version field checked by the delete condition (e.g. `"version"`).
+    pub field: String,
+    /// Version value at which the document was deleted.
+    pub version: String,
+    /// Wall-clock time (Unix milliseconds) when this tombstone was recorded.
+    pub deleted_at_ms: u64,
+}
+
+/// One `(id, version)` pair in a version-checked `POST /delete` request (#948).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionedDeleteItem {
+    pub id: DocumentId,
+    pub version: String,
+}
+
 /// A single WAL record: a batch of documents for one namespace at a point in time.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -3679,6 +4241,9 @@ pub struct WalRecord {
     pub documents: Vec<Document>,
     #[serde(default)]
     pub deleted_ids: Vec<DocumentId>,
+    /// Versioned tombstones carried by a conditional delete record (#948).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub versioned_deletes: Vec<(DocumentId, VersionedTombstone)>,
     pub timestamp: u64,
 }
 
@@ -3693,6 +4258,7 @@ impl WalRecord {
             namespace,
             documents,
             deleted_ids: Vec::new(),
+            versioned_deletes: Vec::new(),
             timestamp,
         }
     }
@@ -3965,6 +4531,11 @@ pub struct FilterColumnStats {
     pub min_epoch_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_epoch_ms: Option<i64>,
+    /// Numeric `[min_lat, max_lat, min_lon, max_lon]` bounding box when every
+    /// term in a string column parses as a `GeoPoint` (#944). Enables segment
+    /// pruning for `geo_bounding_box`, `geo_polygon`, and `geo_distance`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geo_bounds: Option<[f64; 4]>,
 }
 
 /// Longest string min/max kept in [`FilterColumnStats`].
@@ -4103,6 +4674,11 @@ pub struct VectorFieldMeta {
     /// every footer written before #464 omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub radius_reference: Option<VectorRadiusReference>,
+    /// Distance metric this column was clustered and encoded under (#815).
+    /// Omitted for `cosine` so existing cosine footers stay byte-identical;
+    /// legacy footers without this field deserialize as `cosine`.
+    #[serde(default, skip_serializing_if = "DistanceMetric::is_cosine")]
+    pub distance_metric: DistanceMetric,
 }
 
 /// Median and p90 posting radius (cosine distance) of a vector index
@@ -4708,6 +5284,24 @@ fn segment_filter_may_match(
             None => true, // no column stats (filters.bin segment) — cannot prune
         };
     }
+    if let FilterClause::GeoBoundingBox { geo_bounding_box } = filter {
+        return match columns {
+            Some(columns) => geo_box_may_match(columns, geo_bounding_box),
+            None => true,
+        };
+    }
+    if let FilterClause::GeoPolygon { geo_polygon } = filter {
+        return match columns {
+            Some(columns) => geo_polygon_may_match(columns, geo_polygon),
+            None => true,
+        };
+    }
+    if let FilterClause::GeoDistance { geo_distance } = filter {
+        return match columns {
+            Some(columns) => geo_distance_may_match(columns, geo_distance),
+            None => true,
+        };
+    }
     if let FilterClause::Bool { bool: b } = filter {
         for child in &b.must {
             if !segment_filter_may_match(child, blooms, columns) {
@@ -4753,14 +5347,17 @@ fn segment_filter_may_match(
                     })
         }
         // Handled above.
-        FilterClause::Range { .. } | FilterClause::Bool { .. } => true,
+        FilterClause::Range { .. }
+        | FilterClause::Bool { .. }
+        | FilterClause::GeoBoundingBox { .. }
+        | FilterClause::GeoPolygon { .. }
+        | FilterClause::GeoDistance { .. } => true,
         // A bloom answers "is this exact value present?", which says
         // nothing about values that merely start with a prefix, so `prefix`
         // and `glob` never prune.
         FilterClause::MatchAll { .. }
         | FilterClause::Ids { .. }
         | FilterClause::Exists { .. }
-        | FilterClause::GeoDistance { .. }
         | FilterClause::Prefix { .. }
         | FilterClause::Glob { .. }
         | FilterClause::Regex { .. }
@@ -4778,6 +5375,53 @@ fn segment_filter_may_match(
 /// each looked up by exact name and then by [`base_field_name`]. A bound
 /// that does not parse as the column's type is ignored, as there. Unknown
 /// stats, or a field with no column, never prune.
+/// Widen segment geo bounds by two ULPs so JSON float round-tripping in a
+/// reloaded footer never prunes a segment holding its own boundary point.
+fn widened_geo_bounds(columns: &[FilterColumnMeta], field: &str) -> Option<(f64, f64, f64, f64)> {
+    let column = find_column(columns, field, FilterColumnKind::String)?;
+    let [min_lat, max_lat, min_lon, max_lon] = column.stats.geo_bounds?;
+    if !(min_lat.is_finite() && max_lat.is_finite() && min_lon.is_finite() && max_lon.is_finite()) {
+        return None;
+    }
+    Some((
+        min_lat.next_down().next_down().max(-90.0),
+        max_lat.next_up().next_up().min(90.0),
+        min_lon.next_down().next_down().max(-180.0),
+        max_lon.next_up().next_up().min(180.0),
+    ))
+}
+
+fn geo_box_may_match(columns: &[FilterColumnMeta], bbox: &GeoBoundingBoxFilter) -> bool {
+    let Some((min_lat, max_lat, min_lon, max_lon)) = widened_geo_bounds(columns, &bbox.field)
+    else {
+        return true;
+    };
+    bbox.overlaps_bounds(min_lat, max_lat, min_lon, max_lon)
+}
+
+fn geo_polygon_may_match(columns: &[FilterColumnMeta], poly: &GeoPolygonFilter) -> bool {
+    let Some((min_lat, max_lat, min_lon, max_lon)) = widened_geo_bounds(columns, &poly.field)
+    else {
+        return true;
+    };
+    poly.overlaps_bounds(min_lat, max_lat, min_lon, max_lon)
+}
+
+fn geo_distance_may_match(columns: &[FilterColumnMeta], geo: &GeoDistanceFilter) -> bool {
+    let Some((min_lat, max_lat, min_lon, max_lon)) = widened_geo_bounds(columns, &geo.field) else {
+        return true;
+    };
+    geo::geo_distance_overlaps_bounds(
+        geo.lat,
+        geo.lon,
+        geo.distance,
+        min_lat,
+        max_lat,
+        min_lon,
+        max_lon,
+    )
+}
+
 fn range_may_match(columns: &[FilterColumnMeta], field: &str, bound: &RangeBound) -> bool {
     let find = |kind| find_column(columns, field, kind);
     if let Some(column) = find(FilterColumnKind::Integer) {
@@ -5085,6 +5729,13 @@ fn string_range_may_match(stats: &FilterColumnStats, bound: &RangeBound) -> bool
 pub struct ManifestEntry {
     pub segment_id: SegmentId,
     pub doc_count: u32,
+    /// Total serialized byte size of the files in this segment directory at
+    /// flush, compaction, or import time. Omitted when `None` (0 B overhead on
+    /// legacy manifests). Serialized as `"size_bytes"` so control-plane queries
+    /// (dashboard, `owned_segment_bytes`, compaction planning) can sum live
+    /// storage directly from manifests without listing object storage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
     /// Compact persisted `[min_epoch_ms, max_epoch_ms]` for the namespace's
     /// designated time field (`Manifest::effective_time_field`, #702).
     /// Omitted on non-time-series segments (0 B); ~34 B/seg when populated.
@@ -5104,6 +5755,7 @@ impl ManifestEntry {
         Self {
             segment_id,
             doc_count,
+            size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
         }
@@ -5121,9 +5773,18 @@ impl ManifestEntry {
         Self {
             segment_id: footer.segment_id.clone(),
             doc_count: footer.doc_count,
+            size_bytes: None,
             time_bounds,
             inverted_prefix_index: footer.inverted_prefix_index,
         }
+    }
+
+    /// Attach a measured on-disk or object-store byte size, treating `0` as
+    /// unknown (`None`) so an empty or unreadable directory never masks a real
+    /// segment size.
+    pub fn with_size_bytes(mut self, size_bytes: Option<u64>) -> Self {
+        self.size_bytes = size_bytes.filter(|&b| b > 0);
+        self
     }
 }
 /// Highest `Manifest::min_reader_version` this binary understands (sharding v2
@@ -5183,6 +5844,11 @@ pub struct Manifest {
     /// Durable deletions, shared by ingest and query replicas.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub tombstones: HashMap<SegmentId, std::collections::HashSet<u32>>,
+    /// Versioned tombstones recorded by conditional deletes (#948):
+    /// `doc_id -> VersionedTombstone`. Omitted when empty so namespaces
+    /// without conditional deletes keep byte-identical manifests.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub versioned_tombstones: std::collections::BTreeMap<String, VersionedTombstone>,
     /// Immutable deletion generations keyed by segment. `tombstones` remains
     /// readable for legacy manifests and is populated in memory by readers.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -5254,6 +5920,8 @@ struct RawManifest {
     #[serde(default)]
     tombstones: HashMap<SegmentId, std::collections::HashSet<u32>>,
     #[serde(default)]
+    versioned_tombstones: std::collections::BTreeMap<String, VersionedTombstone>,
+    #[serde(default)]
     deletion_vectors: HashMap<SegmentId, deletes::DeletionVector>,
     #[serde(default)]
     deletion_snapshot: Option<deletes::DeletionSnapshot>,
@@ -5291,6 +5959,7 @@ impl TryFrom<RawManifest> for Manifest {
             wal_origin: raw.wal_origin,
             wal_checkpoints: raw.wal_checkpoints,
             tombstones: raw.tombstones,
+            versioned_tombstones: raw.versioned_tombstones,
             deletion_vectors: raw.deletion_vectors,
             deletion_snapshot: raw.deletion_snapshot,
             schema: raw.schema,
@@ -5393,6 +6062,7 @@ impl Manifest {
             wal_origin: None,
             wal_checkpoints: Default::default(),
             tombstones: Default::default(),
+            versioned_tombstones: Default::default(),
             deletion_vectors: Default::default(),
             deletion_snapshot: None,
             schema: None,
@@ -5731,14 +6401,15 @@ pub enum KnnScoring {
     /// of token vectors, and the score is the sum over query tokens of the
     /// best cosine similarity against any of the document's tokens.
     LateInteraction,
-    /// Squared Euclidean distance on the raw vectors (#815): candidates
-    /// come from the cosine index and are rescored exactly from
-    /// `doc_vectors.bin`, `_score = 1 / (1 + d²)`.
+    /// Squared Euclidean distance on the raw vectors (#815): `_score = 1 / (1 + d²)`,
+    /// raw squared distance returned in `distance` (`_distance` in OpenSearch).
     EuclideanSquared,
+    /// Raw inner (dot) product on unnormalized vectors (#815).
+    DotProduct,
 }
 
 impl KnnQuery {
-    /// Whether this query is ranked by Euclidean distance (#815).
+    /// Whether this query explicitly asks for Euclidean scoring (#815).
     pub fn is_euclidean(&self) -> bool {
         self.scoring == Some(KnnScoring::EuclideanSquared)
     }
@@ -5747,7 +6418,9 @@ impl KnnQuery {
     pub fn is_late_interaction(&self) -> bool {
         match self.scoring {
             Some(KnnScoring::LateInteraction) => true,
-            Some(KnnScoring::Cosine | KnnScoring::EuclideanSquared) => false,
+            Some(KnnScoring::Cosine | KnnScoring::EuclideanSquared | KnnScoring::DotProduct) => {
+                false
+            }
             None => self.vectors.is_some(),
         }
     }
@@ -5764,6 +6437,17 @@ impl KnnQuery {
 
     /// Shape checks that need no segment. An `Err` is a client error.
     pub fn validate(&self) -> Result<(), String> {
+        let max_k = max_knn_k_cap();
+        if max_k > 0 && self.k > max_k {
+            return Err(format!("knn.k ({}) exceeds maximum of {max_k}", self.k));
+        }
+        let max_nc = max_knn_num_candidates_cap();
+        if max_nc > 0 && self.num_candidates > max_nc {
+            return Err(format!(
+                "knn.num_candidates ({}) exceeds maximum of {max_nc}",
+                self.num_candidates
+            ));
+        }
         if let Some(ref text) = self.query_text {
             // Exactly one of vector / vectors / query_text.
             if !self.vector.is_empty() || self.vectors.is_some() {
@@ -5922,10 +6606,16 @@ pub struct SearchQuery {
     /// Typo-tolerant term matching (issue #201): each token of
     /// `fuzzy.value` matches the terms within `fuzziness` edits of it. A
     /// lexical retriever of its own, so it cannot be combined with
-    /// `query_text`, `wildcard` or `match_phrase`; it can be the lexical
-    /// leg of a hybrid request. See [`fuzzy`].
+    /// `query_text`, `wildcard`, `match_phrase` or `match_bool_prefix`; it
+    /// can be the lexical leg of a hybrid request. See [`fuzzy`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fuzzy: Option<FuzzyQuery>,
+    /// Scored search-as-you-type prefix query (issue #945): leading tokens
+    /// score with BM25 and the last token expands as a prefix (with optional
+    /// fuzziness). A lexical retriever of its own; can be the lexical leg of
+    /// a hybrid request. See [`prefix`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_bool_prefix: Option<MatchBoolPrefixQuery>,
     #[serde(default)]
     pub match_phrase: Option<MatchPhraseQuery>,
     #[serde(default)]
@@ -6221,6 +6911,8 @@ pub struct RrfSubquery {
     #[serde(default)]
     pub fuzzy: Option<FuzzyQuery>,
     #[serde(default)]
+    pub match_bool_prefix: Option<MatchBoolPrefixQuery>,
+    #[serde(default)]
     pub knn: Option<KnnQuery>,
     #[serde(default)]
     pub filter: Option<FilterClause>,
@@ -6401,6 +7093,8 @@ impl SearchQuery {
             leg.wildcard.clone_from(&subquery.wildcard);
             leg.match_phrase.clone_from(&subquery.match_phrase);
             leg.fuzzy.clone_from(&subquery.fuzzy);
+            leg.match_bool_prefix
+                .clone_from(&subquery.match_bool_prefix);
             leg.knn.clone_from(&subquery.knn);
             leg.filter = intersect_filters(self.filter.clone(), subquery.filter.clone());
             if let Some(knn) = &mut leg.knn {
@@ -6466,7 +7160,8 @@ impl SearchQuery {
             let lexical_retrievers = usize::from(!leg.query_text.trim().is_empty())
                 + usize::from(leg.wildcard.is_some())
                 + usize::from(leg.match_phrase.is_some())
-                + usize::from(leg.fuzzy.is_some());
+                + usize::from(leg.fuzzy.is_some())
+                + usize::from(leg.match_bool_prefix.is_some());
             if lexical_retrievers > 1
                 || leg.has_lexical_query() == leg.knn.is_some()
                 || (!leg.has_lexical_query() && (!leg.fields.is_empty() || leg.operator.is_some()))
@@ -6482,13 +7177,30 @@ impl SearchQuery {
     }
 
     pub fn multi_rrf_sorts_by_id(&self) -> bool {
-        matches!(self.sort.as_slice(), [spec] if spec.fields.len() == 1
+        matches!(self.sort.as_slice(), [spec] if spec.geo_distance.is_none()
+            && spec.fields.len() == 1
             && spec.fields.get("_id").is_some_and(|order| order.order == "asc"))
     }
 
     /// Request-level checks that do not need any segment: currently the
     /// BM25 parameter ranges. An `Err` is a client error (HTTP 400).
     pub fn validate(&self) -> Result<(), KoshaError> {
+        let max_res = max_results_cap();
+        if max_res > 0 {
+            if self.max_results > max_res {
+                return Err(KoshaError::InvalidQuery(format!(
+                    "max_results ({}) exceeds maximum of {max_res}",
+                    self.max_results
+                )));
+            }
+            let window = self.from.saturating_add(self.max_results);
+            if window > max_res {
+                return Err(KoshaError::InvalidQuery(format!(
+                    "from + max_results ({window}) exceeds maximum of {max_res}; \
+                     use search_after for deep pagination"
+                )));
+            }
+        }
         self.bm25_params
             .validate()
             .map_err(KoshaError::InvalidQuery)?;
@@ -6522,12 +7234,28 @@ impl SearchQuery {
             if !self.query_text.trim().is_empty()
                 || self.wildcard.is_some()
                 || self.match_phrase.is_some()
+                || self.match_bool_prefix.is_some()
                 || !self.fields.is_empty()
             {
                 return Err(KoshaError::InvalidQuery(
                     "fuzzy is a lexical query of its own; it cannot be combined with \
-                     query_text, fields, wildcard or match_phrase (restrict it with \
-                     fuzzy.field)"
+                     query_text, fields, wildcard, match_phrase or match_bool_prefix \
+                     (restrict it with fuzzy.field)"
+                        .into(),
+                ));
+            }
+        }
+        if let Some(ref mbp) = self.match_bool_prefix {
+            mbp.validate().map_err(KoshaError::InvalidQuery)?;
+            if !self.query_text.trim().is_empty()
+                || self.wildcard.is_some()
+                || self.match_phrase.is_some()
+                || !self.fields.is_empty()
+            {
+                return Err(KoshaError::InvalidQuery(
+                    "match_bool_prefix is a lexical query of its own; it cannot be combined with \
+                     query_text, fields, wildcard, match_phrase or fuzzy (restrict it with \
+                     match_bool_prefix.field / fields)"
                         .into(),
                 ));
             }
@@ -6547,6 +7275,18 @@ impl SearchQuery {
                 if name.contains('^') || (name.contains('*') && name.trim() != "*") {
                     return Err(KoshaError::InvalidQuery(format!(
                         "match_phrase field {name:?}: boosts and field patterns are not supported"
+                    )));
+                }
+            }
+            if let Some(max) = phrase.max_expansions {
+                if !phrase.last_as_prefix {
+                    return Err(KoshaError::InvalidQuery(
+                        "match_phrase.max_expansions requires last_as_prefix: true".into(),
+                    ));
+                }
+                if max == 0 || max > MAX_PREFIX_MAX_EXPANSIONS {
+                    return Err(KoshaError::InvalidQuery(format!(
+                        "match_phrase.max_expansions must be between 1 and {MAX_PREFIX_MAX_EXPANSIONS}, got {max}"
                     )));
                 }
             }
@@ -6787,6 +7527,7 @@ impl SearchQuery {
             Some(self.query_text.as_str()),
             self.match_phrase.as_ref().map(|p| p.phrase.as_str()),
             self.fuzzy.as_ref().map(|f| f.value.as_str()),
+            self.match_bool_prefix.as_ref().map(|p| p.query.as_str()),
         ]
         .into_iter()
         .flatten()
@@ -6819,12 +7560,13 @@ impl SearchQuery {
     }
 
     /// True when the request has a lexical retriever: query text, a
-    /// wildcard or a phrase. A filter alone is not one.
+    /// wildcard, a phrase, fuzzy or match_bool_prefix. A filter alone is not one.
     pub fn has_lexical_query(&self) -> bool {
         !self.query_text.trim().is_empty()
             || self.wildcard.is_some()
             || self.match_phrase.is_some()
             || self.fuzzy.is_some()
+            || self.match_bool_prefix.is_some()
             || self.composite_rank().is_some()
     }
 
@@ -6833,6 +7575,18 @@ impl SearchQuery {
             || self.wildcard.is_some()
             || self.match_phrase.is_some()
             || self.fuzzy.is_some()
+            || self.match_bool_prefix.is_some()
+    }
+
+    /// True when the request expands a last-token prefix against segment
+    /// dictionaries (`match_bool_prefix`, or `match_phrase` with
+    /// `last_as_prefix: true`) (#945).
+    pub fn has_prefix_expansion(&self) -> bool {
+        self.match_bool_prefix.is_some()
+            || self
+                .match_phrase
+                .as_ref()
+                .is_some_and(|mp| mp.last_as_prefix)
     }
 
     /// The parsed `fields` list, or `None` when `query_text` searches the
@@ -6964,9 +7718,11 @@ impl SearchQuery {
             || self.sparse_knn.is_some()
             || !self.aggs.is_empty()
             || self.sort.iter().any(|spec| {
-                spec.fields
-                    .keys()
-                    .any(|field| field != "_score" && field != "_id")
+                spec.geo_distance.is_some()
+                    || spec
+                        .fields
+                        .keys()
+                        .any(|field| field != "_score" && field != "_id")
             })
     }
 
@@ -7016,6 +7772,9 @@ impl SearchQuery {
             rank_by.fields().for_each(&mut add);
         }
         for spec in &self.sort {
+            if let Some(ref geo) = spec.geo_distance {
+                add(&geo.field);
+            }
             for field in spec.fields.keys() {
                 if field != "_score" && field != "_id" {
                     add(field);
@@ -7143,6 +7902,211 @@ impl SearchQuery {
     }
 }
 
+/// Combine an optional request filter with a mandatory document-level security
+/// (DLS) filter using logical AND (`bool.must`) (#991).
+pub fn merge_mandatory_filter(
+    existing: Option<FilterClause>,
+    mandatory: FilterClause,
+) -> FilterClause {
+    match existing {
+        None => mandatory,
+        Some(existing) => FilterClause::Bool {
+            bool: BoolFilter {
+                must: vec![existing, mandatory],
+                must_not: Vec::new(),
+                should: Vec::new(),
+                minimum_should_match: 0,
+            },
+        },
+    }
+}
+
+/// Whether `field` (or its base field when `.keyword`/`.raw` is used) is
+/// barred by a principal's field-level security (FLS) `excluded_fields` list (#991).
+pub fn field_is_excluded(field: &str, excluded: &[String]) -> bool {
+    let base = base_field_name(field);
+    excluded.iter().any(|pat| {
+        field_pattern_matches(pat, field)
+            || field_pattern_matches(pat, base)
+            || field_pattern_matches(base_field_name(pat), base)
+    })
+}
+
+fn agg_references_excluded_field<'a>(agg: &'a Aggregation, excluded: &[String]) -> Option<&'a str> {
+    let direct: Vec<&str> = match agg {
+        Aggregation::Terms { terms, .. } => vec![terms.field.as_str()],
+        Aggregation::Cardinality { cardinality } => vec![cardinality.field.as_str()],
+        Aggregation::Composite { composite, .. } => composite
+            .sources
+            .iter()
+            .flat_map(|s| s.source.values().map(|t| t.terms.field.as_str()))
+            .collect(),
+        Aggregation::Min { min } => vec![min.field.as_str()],
+        Aggregation::Max { max } => vec![max.field.as_str()],
+        Aggregation::Sum { sum } => vec![sum.field.as_str()],
+        Aggregation::Avg { avg } => vec![avg.field.as_str()],
+        Aggregation::ValueCount { value_count } => vec![value_count.field.as_str()],
+        Aggregation::Percentiles { percentiles } => vec![percentiles.field.as_str()],
+        Aggregation::Stats { stats } => vec![stats.field.as_str()],
+        Aggregation::ExtendedStats { extended_stats } => vec![extended_stats.field.as_str()],
+        Aggregation::Histogram { histogram, .. } => vec![histogram.field.as_str()],
+        Aggregation::DateHistogram { date_histogram, .. } => vec![date_histogram.field.as_str()],
+        Aggregation::Nested { nested, .. } => vec![nested.path.as_str()],
+        Aggregation::Filters { .. } | Aggregation::ReverseNested { .. } => Vec::new(),
+    };
+    if let Some(hit) = direct.into_iter().find(|f| field_is_excluded(f, excluded)) {
+        return Some(hit);
+    }
+    if let Some(subs) = agg.sub_aggregations() {
+        for sub in subs.values() {
+            if let Some(hit) = agg_references_excluded_field(sub, excluded) {
+                return Some(hit);
+            }
+        }
+    }
+    None
+}
+
+impl SearchQuery {
+    /// Enforce document-level security (`mandatory_filter`) and field-level
+    /// security (`excluded_fields`) on this search query (#991).
+    ///
+    /// Must be called BEFORE caching (`canonical_query_for_cache`) and before
+    /// execution so results for restricted callers cannot bypass filters, leak
+    /// excluded fields via `_source`/highlights/aggregations/sort/collapse, or
+    /// collide in the result cache with unrestricted callers.
+    pub fn apply_dls_fls(
+        &mut self,
+        mandatory_filter: Option<&FilterClause>,
+        excluded_fields: Option<&[String]>,
+    ) -> Result<(), String> {
+        if let Some(excluded) = excluded_fields.filter(|e| !e.is_empty()) {
+            let check_filter = |f: &FilterClause| -> Result<(), String> {
+                let mut forbidden: Option<String> = None;
+                f.for_each_field(&mut |field| {
+                    if forbidden.is_none() && field_is_excluded(field, excluded) {
+                        forbidden = Some(field.to_string());
+                    }
+                });
+                f.for_each_token_field(&mut |field| {
+                    if forbidden.is_none() && field_is_excluded(field, excluded) {
+                        forbidden = Some(field.to_string());
+                    }
+                });
+                if let Some(field) = forbidden {
+                    return Err(format!("filter references excluded field '{field}'"));
+                }
+                Ok(())
+            };
+            if let Some(ref f) = self.filter {
+                check_filter(f)?;
+            }
+            if let Some(RankBy::Fusion(ref fusion)) = self.rank_by {
+                for sub in &fusion.rrf.queries {
+                    if let Some(ref f) = sub.filter {
+                        check_filter(f)?;
+                    }
+                    if let Some(ref knn) = sub.knn {
+                        if field_is_excluded(&knn.field, excluded) {
+                            return Err(format!(
+                                "knn subquery references excluded field '{}'",
+                                knn.field
+                            ));
+                        }
+                    }
+                    for field in &sub.fields {
+                        let base = field.split('^').next().unwrap_or(field);
+                        if field_is_excluded(base, excluded) {
+                            return Err(format!("subquery references excluded field '{base}'"));
+                        }
+                    }
+                }
+            }
+            for field in &self.fields {
+                let base = field.split('^').next().unwrap_or(field);
+                if field_is_excluded(base, excluded) {
+                    return Err(format!("query references excluded field '{base}'"));
+                }
+            }
+            if let Some(ref knn) = self.knn {
+                if field_is_excluded(&knn.field, excluded) {
+                    return Err(format!("knn references excluded field '{}'", knn.field));
+                }
+            }
+            if let Some(ref sparse) = self.sparse_knn {
+                if field_is_excluded(&sparse.field, excluded) {
+                    return Err(format!(
+                        "sparse_knn references excluded field '{}'",
+                        sparse.field
+                    ));
+                }
+            }
+            if let Some(ref rerank) = self.rerank {
+                if field_is_excluded(&rerank.field, excluded) {
+                    return Err(format!(
+                        "rerank references excluded field '{}'",
+                        rerank.field
+                    ));
+                }
+            }
+            for agg in self.aggs.values() {
+                if let Some(field) = agg_references_excluded_field(agg, excluded) {
+                    return Err(format!("aggregation references excluded field '{field}'"));
+                }
+            }
+            if let Some(ref c) = self.collapse {
+                if field_is_excluded(&c.field, excluded) {
+                    return Err(format!("collapse references excluded field '{}'", c.field));
+                }
+            }
+            if let Some(ref lp) = self.limit_per {
+                if field_is_excluded(&lp.field, excluded) {
+                    return Err(format!(
+                        "limit_per references excluded field '{}'",
+                        lp.field
+                    ));
+                }
+            }
+            for spec in &self.sort {
+                for field in spec.fields.keys() {
+                    if field != "_score" && field != "_id" && field_is_excluded(field, excluded) {
+                        return Err(format!("sort references excluded field '{field}'"));
+                    }
+                }
+                if let Some(ref geo) = spec.geo_distance {
+                    if field_is_excluded(&geo.field, excluded) {
+                        return Err(format!(
+                            "geo_distance sort references excluded field '{}'",
+                            geo.field
+                        ));
+                    }
+                }
+            }
+            let target = self.source_excludes.get_or_insert_with(Vec::new);
+            for field in excluded {
+                if !target.iter().any(|existing| existing == field) {
+                    target.push(field.clone());
+                }
+            }
+            if let Some(ref mut hl) = self.highlight {
+                hl.fields.retain(|f| !field_is_excluded(&f.name, excluded));
+            }
+        }
+        if let Some(mandatory) = mandatory_filter {
+            self.filter = Some(merge_mandatory_filter(
+                self.filter.take(),
+                mandatory.clone(),
+            ));
+            if let Some(RankBy::Fusion(ref mut fusion)) = self.rank_by {
+                for sub in &mut fusion.rrf.queries {
+                    sub.filter = Some(merge_mandatory_filter(sub.filter.take(), mandatory.clone()));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Whether `field` matches a `_source` pattern, where `*` matches any run
 /// of characters.
 pub fn field_pattern_matches(pattern: &str, field: &str) -> bool {
@@ -7184,6 +8148,9 @@ mod field_pattern_tests {
 /// True when `sort` orders by score, best first (ties by `_id`): no sort,
 /// `[_score desc]` or `[_score desc, _id asc]`.
 pub fn sort_is_by_score(sort: &[SortSpec]) -> bool {
+    if sort.iter().any(|spec| spec.geo_distance.is_some()) {
+        return false;
+    }
     let keys: Vec<(&str, &str)> = sort
         .iter()
         .flat_map(|spec| spec.fields.iter())
@@ -7237,6 +8204,17 @@ pub struct ScoredDocument {
     /// first-stage score).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rerank_score: Option<f64>,
+    /// Values this hit sorted by, in `SearchQuery::sort` order (#944).
+    /// Set whenever `SearchQuery::sort` is non-empty; for `_geo_distance`,
+    /// holds the numeric distance in the requested `unit` (or `null` if the
+    /// hit lacks the field).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sort: Option<Vec<serde_json::Value>>,
+    /// Raw vector distance for kNN hits (#815): squared L2 distance `d²` for
+    /// `euclidean_squared`, `1 - cos` for `cosine`, `-dot` for `dot_product`.
+    /// Omitted on non-kNN hits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distance: Option<f64>,
 }
 
 /// Whether `SearchResult.total_hits` is the exact match count or a capped
@@ -7306,6 +8284,12 @@ pub struct SearchResult {
     /// Says why. Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consistency_fallback: Option<String>,
+    /// Set on prefix-expanding queries (`match_bool_prefix`, or `match_phrase`
+    /// with `last_as_prefix: true`) (#945): `Some(true)` when at least one
+    /// segment capped prefix term expansion at `max_expansions`, `Some(false)`
+    /// when every matching dictionary term was scored. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_expansions_truncated: Option<bool>,
 }
 
 // ─── Indexing types ────────────────────────────────────────────────────────
@@ -7325,6 +8309,9 @@ pub struct IndexRequest {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexResponse {
+    /// Opt-in lower-bound token for native local unsharded writes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_token: Option<snapshot::ReadToken>,
     pub indexed_count: usize,
     pub namespace: NamespaceId,
     /// Per document, in request order, when the request had a `condition`.
@@ -7332,12 +8319,147 @@ pub struct IndexResponse {
     pub results: Option<Vec<WriteItemResult>>,
 }
 
-/// One document's outcome under a conditional write (#729).
+/// One document's outcome under a conditional write or delete (#729, #948).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WriteItemResult {
     pub id: String,
-    /// `applied` or `skipped` (the condition did not hold).
+    /// `applied`, `skipped`, or `unchanged` (idempotent retry at the same version).
     pub status: String,
+}
+
+/// Decision for one document under a conditional write or delete (#729, #948).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteDecision {
+    Applied,
+    Skipped,
+    Unchanged,
+}
+
+impl WriteDecision {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Applied => "applied",
+            Self::Skipped => "skipped",
+            Self::Unchanged => "unchanged",
+        }
+    }
+}
+
+/// Compare two condition values using Kosha's conditional-write ordering:
+/// exact `i128` integers first (so nanosecond versions do not lose precision),
+/// then finite `f64` numbers, else raw string order.
+pub fn compare_condition_values(old: &str, new: &str) -> Option<std::cmp::Ordering> {
+    let (a, b) = (old.trim(), new.trim());
+    match (a.parse::<i128>(), b.parse::<i128>()) {
+        (Ok(a), Ok(b)) => Some(a.cmp(&b)),
+        _ => match (a.parse::<f64>(), b.parse::<f64>()) {
+            (Ok(a), Ok(b)) => a.partial_cmp(&b),
+            _ => Some(old.cmp(new)),
+        },
+    }
+}
+
+/// Whether `order` satisfies `op` (`stored op incoming`).
+pub fn condition_op_holds(op: ConditionOp, order: Option<std::cmp::Ordering>) -> bool {
+    use std::cmp::Ordering::{Equal, Less};
+    matches!(
+        (op, order),
+        (ConditionOp::Lt, Some(Less))
+            | (ConditionOp::Lte, Some(Less | Equal))
+            | (ConditionOp::Eq, Some(Equal))
+    )
+}
+
+/// Merge a partial patch into a stored document's fields (same semantics as
+/// `POST /replace`): matching field names replace in place; new names append.
+pub fn merge_document_fields(mut base: Vec<Field>, patch: Vec<Field>) -> Vec<Field> {
+    for field in patch {
+        if let Some(existing) = base
+            .iter_mut()
+            .find(|candidate| candidate.name == field.name)
+        {
+            *existing = field;
+        } else {
+            base.push(field);
+        }
+    }
+    base
+}
+
+/// Remove every field listed in `remove_fields` from `base`, then merge `patch`
+/// into the remaining fields (#983).
+pub fn merge_document_fields_with_removals(
+    mut base: Vec<Field>,
+    patch: Vec<Field>,
+    remove_fields: &[String],
+) -> Vec<Field> {
+    if !remove_fields.is_empty() {
+        base.retain(|candidate| !remove_fields.iter().any(|r| r == &candidate.name));
+    }
+    merge_document_fields(base, patch)
+}
+
+fn parse_vector_f32(raw: &str) -> Option<Vec<f32>> {
+    serde_json::from_str::<Vec<f32>>(raw).ok()
+}
+
+fn field_values_equal(a: &Field, b: &Field) -> bool {
+    if a.name != b.name || a.field_type != b.field_type {
+        return false;
+    }
+    if a.value == b.value {
+        return true;
+    }
+    if a.field_type == FieldType::Vector {
+        if let (Some(va), Some(vb)) = (parse_vector_f32(&a.value), parse_vector_f32(&b.value)) {
+            return va.len() == vb.len()
+                && va
+                    .iter()
+                    .zip(vb.iter())
+                    .all(|(x, y)| x.to_bits() == y.to_bits() || (*x - *y).abs() <= 1e-6);
+        }
+    }
+    false
+}
+
+/// Whether two documents hold the same fields regardless of field ordering
+/// (used for conditional-write retry detection, #948).
+pub fn fields_equal(a: &[Field], b: &[Field]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    fn field_sort_key(f: &Field) -> (&str, u8, &str) {
+        let ty = match f.field_type {
+            FieldType::Text => 0u8,
+            FieldType::Keyword => 1,
+            FieldType::Integer => 2,
+            FieldType::Float => 3,
+            FieldType::Date => 4,
+            FieldType::Boolean => 5,
+            FieldType::Vector => 6,
+            FieldType::GeoPoint => 7,
+            FieldType::SparseVector => 8,
+            FieldType::Uuid => 9,
+            FieldType::Uint => 10,
+            FieldType::Bytes => 11,
+        };
+        (f.name.as_str(), ty, f.value.as_str())
+    }
+    let mut sa: Vec<&Field> = a.iter().collect();
+    let mut sb: Vec<&Field> = b.iter().collect();
+    sa.sort_by(|x, y| field_sort_key(x).cmp(&field_sort_key(y)));
+    sb.sort_by(|x, y| field_sort_key(x).cmp(&field_sort_key(y)));
+    sa.iter()
+        .zip(sb.iter())
+        .all(|(x, y)| field_values_equal(x, y))
+}
+
+fn last_field_value<'a>(fields: &'a [Field], name: &str) -> Option<&'a str> {
+    fields
+        .iter()
+        .rev()
+        .find(|f| f.name == name)
+        .map(|f| f.value.as_str())
 }
 
 /// A conditional write (#729): `{"field": "version", "op": "lt", "ref":
@@ -7389,6 +8511,27 @@ impl WriteCondition {
         }
     }
 
+    /// Validate this condition for a version-checked `POST /delete` (#948).
+    /// Deletes require a comparison (`lt` / `lte` / `eq`), never `not_exists`.
+    pub fn validate_for_delete(&self) -> Result<(&str, ConditionOp), String> {
+        self.validate()?;
+        if self.not_exists {
+            return Err(
+                "delete condition does not support not_exists; use {\"field\", \"op\": lt|lte|eq, \"ref\": \"new\"}"
+                    .into(),
+            );
+        }
+        let field = self
+            .field
+            .as_deref()
+            .filter(|f| !f.trim().is_empty())
+            .ok_or_else(|| "delete condition needs a non-empty field".to_string())?;
+        let op = self
+            .op
+            .ok_or_else(|| "delete condition needs op: lt|lte|eq".to_string())?;
+        Ok((field, op))
+    }
+
     /// Whether `new` may be written over `existing`, the latest committed
     /// fields of its id (`None`: no live document).
     pub fn holds(&self, existing: Option<&[Field]>, new: &[Field]) -> bool {
@@ -7401,33 +8544,130 @@ impl WriteCondition {
         let (Some(field), Some(op)) = (self.field.as_deref(), self.op) else {
             return false;
         };
-        let value = |fields: &[Field]| {
-            fields
-                .iter()
-                .rev()
-                .find(|f| f.name == field)
-                .map(|f| f.value.clone())
-        };
-        let (Some(old), Some(new)) = (value(existing), value(new)) else {
+        let (Some(old), Some(new)) = (
+            last_field_value(existing, field),
+            last_field_value(new, field),
+        ) else {
             return false;
         };
-        // Integers exactly (nanosecond versions do not fit an f64's 53
-        // bits), then other numbers, then text.
-        let (a, b) = (old.trim(), new.trim());
-        let order = match (a.parse::<i128>(), b.parse::<i128>()) {
-            (Ok(a), Ok(b)) => Some(a.cmp(&b)),
-            _ => match (a.parse::<f64>(), b.parse::<f64>()) {
-                (Ok(a), Ok(b)) => a.partial_cmp(&b),
-                _ => Some(old.cmp(&new)),
-            },
+        condition_op_holds(op, compare_condition_values(old, new))
+    }
+
+    /// Whether `new` may resurrect an id that currently holds a
+    /// [`VersionedTombstone`] (no live document, #948).
+    pub fn holds_against_tombstone(&self, tombstone: &VersionedTombstone, new: &[Field]) -> bool {
+        if self.not_exists {
+            return true;
+        }
+        let (Some(field), Some(op)) = (self.field.as_deref(), self.op) else {
+            return false;
         };
-        use std::cmp::Ordering::{Equal, Less};
-        matches!(
-            (op, order),
-            (ConditionOp::Lt, Some(Less))
-                | (ConditionOp::Lte, Some(Less | Equal))
-                | (ConditionOp::Eq, Some(Equal))
-        )
+        if tombstone.field != field {
+            return true;
+        }
+        let Some(incoming) = last_field_value(new, field) else {
+            return false;
+        };
+        condition_op_holds(op, compare_condition_values(&tombstone.version, incoming))
+    }
+
+    /// Evaluate a conditional upsert or partial replace against both live
+    /// fields and any [`VersionedTombstone`] (#729, #948).
+    ///
+    /// Returns [`WriteDecision::Unchanged`] when an `lt` write retries at the
+    /// exact same version and produces identical fields to the stored live
+    /// document.
+    pub fn eval_upsert(
+        &self,
+        live_fields: Option<&[Field]>,
+        tombstone: Option<&VersionedTombstone>,
+        incoming: &[Field],
+        replace: bool,
+    ) -> WriteDecision {
+        if self.not_exists {
+            return if live_fields.is_some() {
+                WriteDecision::Skipped
+            } else {
+                WriteDecision::Applied
+            };
+        }
+        let (Some(field), Some(op)) = (self.field.as_deref(), self.op) else {
+            return WriteDecision::Skipped;
+        };
+        if let Some(existing) = live_fields {
+            let (Some(old), Some(new_val)) = (
+                last_field_value(existing, field),
+                last_field_value(incoming, field),
+            ) else {
+                return WriteDecision::Skipped;
+            };
+            let order = compare_condition_values(old, new_val);
+            if condition_op_holds(op, order) {
+                return WriteDecision::Applied;
+            }
+            if op == ConditionOp::Lt && order == Some(std::cmp::Ordering::Equal) {
+                let identical = if replace {
+                    fields_equal(
+                        existing,
+                        &merge_document_fields(existing.to_vec(), incoming.to_vec()),
+                    )
+                } else {
+                    fields_equal(existing, incoming)
+                };
+                return if identical {
+                    WriteDecision::Unchanged
+                } else {
+                    WriteDecision::Skipped
+                };
+            }
+            return WriteDecision::Skipped;
+        }
+        if let Some(tomb) = tombstone {
+            return if self.holds_against_tombstone(tomb, incoming) {
+                WriteDecision::Applied
+            } else {
+                WriteDecision::Skipped
+            };
+        }
+        WriteDecision::Applied
+    }
+
+    /// Evaluate a version-checked delete against the current live fields or
+    /// [`VersionedTombstone`] for an id (#948).
+    pub fn eval_delete(
+        &self,
+        live_fields: Option<&[Field]>,
+        tombstone: Option<&VersionedTombstone>,
+        incoming_version: &str,
+    ) -> WriteDecision {
+        let (Some(field), Some(op)) = (self.field.as_deref(), self.op) else {
+            return WriteDecision::Skipped;
+        };
+        if let Some(existing) = live_fields {
+            let Some(old) = last_field_value(existing, field) else {
+                return WriteDecision::Skipped;
+            };
+            let order = compare_condition_values(old, incoming_version);
+            return if condition_op_holds(op, order) {
+                WriteDecision::Applied
+            } else {
+                WriteDecision::Skipped
+            };
+        }
+        if let Some(tomb) = tombstone {
+            if tomb.field == field {
+                let order = compare_condition_values(&tomb.version, incoming_version);
+                if order == Some(std::cmp::Ordering::Equal) {
+                    return WriteDecision::Unchanged;
+                }
+                return if condition_op_holds(op, order) {
+                    WriteDecision::Applied
+                } else {
+                    WriteDecision::Skipped
+                };
+            }
+        }
+        WriteDecision::Applied
     }
 }
 
@@ -7502,6 +8742,10 @@ pub enum KoshaError {
         /// `details.outcome` (`not_applied` / `unknown`).
         maybe_applied: bool,
     },
+    /// The segment or request requires a compile-time Cargo feature (such as
+    /// `cjk` for Lindera Chinese/Japanese/Korean tokenizers, #814) that is not
+    /// enabled in this binary. Surfaces loudly (HTTP 501 `not_implemented`).
+    UnsupportedFeature(String),
 }
 
 impl std::fmt::Display for KoshaError {
@@ -7521,12 +8765,28 @@ impl std::fmt::Display for KoshaError {
             Self::ControlPlane(msg) => write!(f, "control plane unavailable: {msg}"),
             Self::ManifestCommitNotAttempted(msg) => write!(f, "manifest commit not attempted: {msg}"),
             Self::InvalidQuery(msg) => write!(f, "invalid query: {msg}"),
-            Self::Fenced { namespace, token, current } => write!(f,
-                "writer fenced for {}: presented fencing token {token}, current token {current}; \
-                 another writer owns this namespace", namespace.0),
+            Self::Fenced { namespace, token, current } => match (*token, *current) {
+                (0, 0) => write!(
+                    f,
+                    "writer fenced for {}: lease is held by another writer (this writer holds no lease)",
+                    namespace.0
+                ),
+                (token, 0) => write!(
+                    f,
+                    "writer fenced for {}: previously held fencing token {token}; lease is now held by another writer",
+                    namespace.0
+                ),
+                (token, current) => write!(
+                    f,
+                    "writer fenced for {}: presented fencing token {token}, current token {current}; \
+                     another writer owns this namespace",
+                    namespace.0
+                ),
+            },
             Self::StorageUnavailable { message, .. } => {
                 write!(f, "object store unavailable: {message}")
             }
+            Self::UnsupportedFeature(msg) => write!(f, "unsupported feature: {msg}"),
         }
     }
 }
@@ -8010,6 +9270,105 @@ mod tests {
         assert!(eq.holds(Some(&old), &old));
     }
 
+    #[test]
+    fn versioned_delete_and_retry_decisions() {
+        let lt = WriteCondition {
+            field: Some("version".into()),
+            op: Some(ConditionOp::Lt),
+            reference: Some("new".into()),
+            not_exists: false,
+        };
+        let v5 = [Field::integer("version", 5), Field::text("body", "hello")];
+        let v5_reordered = [Field::text("body", "hello"), Field::integer("version", 5)];
+        let v5_diff = [Field::integer("version", 5), Field::text("body", "changed")];
+        let v8 = [Field::integer("version", 8), Field::text("body", "newer")];
+        let tomb7 = VersionedTombstone {
+            field: "version".into(),
+            version: "7".into(),
+            deleted_at_ms: 1000,
+        };
+
+        // Upsert retries at same version: identical fields => Unchanged, different => Skipped.
+        assert_eq!(
+            lt.eval_upsert(Some(&v5), None, &v5_reordered, false),
+            WriteDecision::Unchanged
+        );
+        assert_eq!(
+            lt.eval_upsert(Some(&v5), None, &v5_diff, false),
+            WriteDecision::Skipped
+        );
+        // Partial replace retry producing identical merged doc => Unchanged.
+        assert_eq!(
+            lt.eval_upsert(Some(&v5), None, &[Field::integer("version", 5)], true),
+            WriteDecision::Unchanged
+        );
+        assert_eq!(
+            lt.eval_upsert(
+                Some(&v5),
+                None,
+                &[Field::integer("version", 5), Field::text("body", "other")],
+                true
+            ),
+            WriteDecision::Skipped
+        );
+
+        // Versioned tombstone blocks older or same-version upsert, allows newer upsert.
+        assert_eq!(
+            lt.eval_upsert(None, Some(&tomb7), &v5, false),
+            WriteDecision::Skipped
+        );
+        assert_eq!(
+            lt.eval_upsert(
+                None,
+                Some(&tomb7),
+                &[Field::integer("version", 7), Field::text("body", "same")],
+                false
+            ),
+            WriteDecision::Skipped
+        );
+        assert_eq!(
+            lt.eval_upsert(None, Some(&tomb7), &v8, false),
+            WriteDecision::Applied
+        );
+
+        // Versioned delete against live doc, tombstone, and absent doc.
+        assert_eq!(lt.eval_delete(Some(&v5), None, "7"), WriteDecision::Applied);
+        assert_eq!(lt.eval_delete(Some(&v5), None, "5"), WriteDecision::Skipped);
+        assert_eq!(lt.eval_delete(Some(&v5), None, "3"), WriteDecision::Skipped);
+        assert_eq!(
+            lt.eval_delete(None, Some(&tomb7), "7"),
+            WriteDecision::Unchanged
+        );
+        assert_eq!(
+            lt.eval_delete(None, Some(&tomb7), "5"),
+            WriteDecision::Skipped
+        );
+        assert_eq!(
+            lt.eval_delete(None, Some(&tomb7), "9"),
+            WriteDecision::Applied
+        );
+        assert_eq!(lt.eval_delete(None, None, "7"), WriteDecision::Applied);
+
+        // `not_exists` is rejected for delete.
+        let ne = WriteCondition {
+            field: None,
+            op: None,
+            reference: None,
+            not_exists: true,
+        };
+        assert!(ne.validate_for_delete().is_err());
+
+        // Manifest JSON round-trip preserves versioned_tombstones and omits when empty.
+        let mut m = Manifest::empty(1);
+        assert!(!serde_json::to_string(&m)
+            .unwrap()
+            .contains("versioned_tombstones"));
+        m.versioned_tombstones.insert("doc-1".into(), tomb7.clone());
+        let json = serde_json::to_string(&m).unwrap();
+        let back: Manifest = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.versioned_tombstones.get("doc-1"), Some(&tomb7));
+    }
+
     use super::*;
 
     fn highlight(json: serde_json::Value) -> Result<HighlightConfig, String> {
@@ -8237,6 +9596,7 @@ mod tests {
                 .map(|id| ManifestEntry {
                     segment_id: SegmentId(id.to_string()),
                     doc_count: 1_000,
+                    size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
                 })
@@ -8247,6 +9607,7 @@ mod tests {
             wal_origin: None,
             wal_checkpoints: Default::default(),
             tombstones: Default::default(),
+            versioned_tombstones: Default::default(),
             deletion_vectors: Default::default(),
             deletion_snapshot: None,
             branch: None,
@@ -8391,6 +9752,7 @@ mod tests {
             non_finite: false,
             min_epoch_ms: Some(day1_start),
             max_epoch_ms: Some(day1_end),
+            geo_bounds: None,
         };
         let bound: RangeBound =
             serde_json::from_value(serde_json::json!({"gte": "2026-12-01T20:00:00-08:00"}))
@@ -8549,6 +9911,7 @@ mod tests {
             non_finite: false,
             min_epoch_ms: None,
             max_epoch_ms: None,
+            geo_bounds: None,
         }
     }
 
@@ -8678,6 +10041,94 @@ mod tests {
             "must_not": [{"range": {"status": {"gte": "0"}}}]}}))
         .unwrap();
         assert!(footer_may_match(&must_not, &footer));
+    }
+
+    #[test]
+    fn footer_may_match_prunes_geo_on_geo_bounds() {
+        let nyc_stats = FilterColumnStats {
+            values: 100,
+            docs: 100,
+            distinct: 100,
+            geo_bounds: Some([40.5, 40.9, -74.2, -73.7]),
+            ..Default::default()
+        };
+        let nyc = range_footer(vec![("loc", FilterColumnKind::String, nyc_stats)]);
+
+        let clause = |v: serde_json::Value| -> FilterClause { serde_json::from_value(v).unwrap() };
+
+        // Overlapping box keeps NYC segment; Paris box prunes it (for both search and delete).
+        let nyc_box = clause(serde_json::json!({
+            "geo_bounding_box": {"loc": {"top_left": {"lat": 41.0, "lon": -74.5}, "bottom_right": {"lat": 40.6, "lon": -73.8}}}
+        }));
+        let paris_box = clause(serde_json::json!({
+            "geo_bounding_box": {"loc": {"top": 49.0, "left": 2.0, "bottom": 48.5, "right": 2.6}}
+        }));
+        assert!(footer_may_match(&nyc_box, &nyc));
+        assert!(!footer_may_match(&paris_box, &nyc));
+        assert!(!footer_stats_may_match(&paris_box, &nyc));
+
+        // Antimeridian box prunes NYC (lon ~ -74) but keeps Tokyo (lon ~ 139..140 -> wait, check Fiji lon 175).
+        let fiji_box = clause(serde_json::json!({
+            "geo_bounding_box": {"loc": {"top": 50.0, "left": 170.0, "bottom": -50.0, "right": -170.0}}
+        }));
+        assert!(!footer_may_match(&fiji_box, &nyc));
+        let fiji_stats = FilterColumnStats {
+            geo_bounds: Some([-18.5, -17.5, -179.0, -177.0]),
+            ..Default::default()
+        };
+        let fiji = range_footer(vec![("loc", FilterColumnKind::String, fiji_stats)]);
+        assert!(footer_may_match(&fiji_box, &fiji));
+
+        // Polygon and geo_distance also prune on geo_bounds.
+        let paris_poly = clause(serde_json::json!({
+            "geo_polygon": {"loc": {"points": [{"lat": 48.8, "lon": 2.2}, {"lat": 48.8, "lon": 2.5}, {"lat": 49.0, "lon": 2.35}]}}
+        }));
+        assert!(!footer_may_match(&paris_poly, &nyc));
+        let nyc_poly = clause(serde_json::json!({
+            "geo_polygon": {"loc": {"type": "Polygon", "coordinates": [[[-74.3, 40.4], [-73.6, 40.4], [-73.6, 41.0], [-74.3, 41.0], [-74.3, 40.4]]]}}
+        }));
+        assert!(footer_may_match(&nyc_poly, &nyc));
+
+        let paris_dist = clause(serde_json::json!({
+            "geo_distance": {"distance": "50km", "loc": {"lat": 48.8566, "lon": 2.3522}}
+        }));
+        assert!(!footer_may_match(&paris_dist, &nyc));
+        let nyc_dist = clause(serde_json::json!({
+            "geo_distance": {"distance": "50km", "loc": {"lat": 40.7128, "lon": -74.0060}}
+        }));
+        assert!(footer_may_match(&nyc_dist, &nyc));
+
+        // Missing geo_bounds never prunes.
+        let no_geo = range_footer(vec![(
+            "loc",
+            FilterColumnKind::String,
+            FilterColumnStats::default(),
+        )]);
+        assert!(footer_may_match(&paris_box, &no_geo));
+
+        // SearchQuery::filter_column_fields & validate with _geo_distance sort.
+        let q: SearchQuery = serde_json::from_value(serde_json::json!({
+            "query_text": "coffee",
+            "filter": {"bool": {"must": [
+                {"geo_bounding_box": {"loc_a": {"top": 41.0, "left": -75.0, "bottom": 40.0, "right": -73.0}}},
+                {"geo_polygon": {"loc_b": {"points": [{"lat": 40.0, "lon": -75.0}, {"lat": 40.0, "lon": -73.0}, {"lat": 41.0, "lon": -74.0}]}}}
+            ]}},
+            "sort": [{"_geo_distance": {"loc_c": {"lat": 40.7, "lon": -74.0}, "order": "asc", "unit": "km"}}]
+        }))
+        .unwrap();
+        assert!(q.validate().is_ok());
+        assert!(!sort_is_by_score(&q.sort));
+        let cols: Vec<String> = q.filter_column_fields().into_iter().collect();
+        assert_eq!(cols, vec!["loc_a", "loc_b", "loc_c"]);
+
+        // rank_by rejects _geo_distance sort.
+        let bad: SearchQuery = serde_json::from_value(serde_json::json!({
+            "query_text": "coffee",
+            "rank_by": {"functions": [{"field_value": {"field": "rating"}}]},
+            "sort": [{"_geo_distance": {"loc": {"lat": 40.7, "lon": -74.0}}}]
+        }))
+        .unwrap();
+        assert!(matches!(bad.validate(), Err(KoshaError::InvalidQuery(_))));
     }
 
     /// Stats that cannot bound every value a range compares never prune:
@@ -9501,7 +10952,11 @@ mod aggregation_parsing {
             ),
             (
                 r#"{"date_histogram":{"field":"t","fixed_interval":"1h","format":"yyyy"}}"#,
-                "`format` is not supported yet",
+                "`format` \"yyyy\" is not supported yet",
+            ),
+            (
+                r##"{"histogram":{"field":"n","interval":10,"format":"#.##"}}"##,
+                "in `histogram` aggregation: `format` is not supported yet",
             ),
             (
                 r#"{"date_histogram":{"field":"t","fixed_interval":"1h","offset":"soon"}}"#,
@@ -9734,6 +11189,73 @@ mod euclidean_knn_tests {
         .unwrap();
         assert!(bag.validate().is_err());
     }
+
+    #[test]
+    fn footer_distance_metric_round_trips_and_legacy_defaults_to_cosine() {
+        // Legacy footer without `distance_metric` parses as cosine and omits it on write.
+        let legacy: VectorFieldMeta =
+            serde_json::from_str(r#"{"name": "emb", "dim": 8, "count": 10, "slot": 0}"#).unwrap();
+        assert_eq!(legacy.distance_metric, DistanceMetric::Cosine);
+        let serialized_legacy = serde_json::to_string(&legacy).unwrap();
+        assert!(
+            !serialized_legacy.contains("distance_metric"),
+            "cosine must omit distance_metric for byte-identical legacy footers: {serialized_legacy}"
+        );
+
+        // Non-cosine metrics round-trip faithfully.
+        for (metric, expected_str) in [
+            (DistanceMetric::EuclideanSquared, "euclidean_squared"),
+            (DistanceMetric::DotProduct, "dot_product"),
+        ] {
+            let mut meta = legacy.clone();
+            meta.distance_metric = metric;
+            let json = serde_json::to_string(&meta).unwrap();
+            assert!(json.contains(expected_str), "{json}");
+            let back: VectorFieldMeta = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, meta);
+        }
+    }
+
+    #[test]
+    fn schema_distance_metric_validation_and_conflict() {
+        let euclid: NamespaceSchema = serde_json::from_value(serde_json::json!({
+            "embedding": {"distance_metric": "euclidean_squared"},
+            "fields": {"emb": {"type": "vector"}}
+        }))
+        .unwrap();
+        let cfg = euclid.resolve().unwrap();
+        assert_eq!(
+            cfg.distance_metric_for("emb"),
+            DistanceMetric::EuclideanSquared
+        );
+        assert_eq!(
+            cfg.distance_metric_for("other"),
+            DistanceMetric::EuclideanSquared
+        );
+
+        let cosine = NamespaceSchema::default();
+        assert!(cosine.distance_metric_conflict(&euclid).is_some());
+        assert!(euclid.distance_metric_conflict(&cosine).is_some());
+        assert!(euclid.distance_metric_conflict(&euclid).is_none());
+
+        // Per-field metric-only spec works without model/dims, and invalid metric fails.
+        let per_field: NamespaceSchema = serde_json::from_value(serde_json::json!({
+            "fields": {
+                "emb": {"type": "vector", "embedding": {"distance_metric": "dot_product"}}
+            }
+        }))
+        .unwrap();
+        let cfg = per_field.resolve().unwrap();
+        assert_eq!(cfg.distance_metric_for("emb"), DistanceMetric::DotProduct);
+        assert_eq!(cfg.distance_metric_for("other"), DistanceMetric::Cosine);
+        assert!(per_field.embedded_fields().next().is_none());
+
+        let bad: NamespaceSchema = serde_json::from_value(serde_json::json!({
+            "embedding": {"distance_metric": "euclidean"}
+        }))
+        .unwrap();
+        assert!(bad.resolve().is_err());
+    }
 }
 
 #[cfg(test)]
@@ -9816,5 +11338,255 @@ mod id_and_uuid_tests {
         ] {
             assert_eq!(canonical_uuid(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn uints_parse_the_whole_u64_range() {
+        assert_eq!(parse_uint("0"), Some(0));
+        assert_eq!(parse_uint(" +007 "), Some(7));
+        assert_eq!(parse_uint("9223372036854775807"), Some(i64::MAX as u64));
+        assert_eq!(parse_uint("9223372036854775808"), Some(1 << 63));
+        assert_eq!(parse_uint("18446744073709551615"), Some(u64::MAX));
+        for bad in [
+            "",
+            "+",
+            "-1",
+            "-0",
+            "1.0",
+            "1e3",
+            "0x10",
+            "1 2",
+            "++1",
+            "18446744073709551616",
+        ] {
+            assert_eq!(parse_uint(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn bytes_canonicalize_to_padded_standard_base64_and_round_trip() {
+        use base64::Engine as _;
+        let raw: Vec<u8> = (0..=255u8).collect();
+        let canonical = base64::engine::general_purpose::STANDARD.encode(&raw);
+        let url_safe_unpadded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&raw);
+        assert_ne!(canonical, url_safe_unpadded);
+        for form in [
+            canonical.clone(),
+            format!(" {canonical}\n"),
+            canonical.trim_end_matches('=').to_string(),
+            url_safe_unpadded,
+        ] {
+            let got = canonical_bytes(&form).unwrap();
+            assert_eq!(got, canonical, "{form}");
+            let back = base64::engine::general_purpose::STANDARD
+                .decode(&got)
+                .unwrap();
+            assert_eq!(back, raw);
+        }
+        assert_eq!(canonical_bytes("").as_deref(), Some(""));
+        assert_eq!(canonical_bytes("AQ").as_deref(), Some("AQ=="));
+        // Not base64: a stray character, a mix of the two alphabets, a
+        // length no encoding produces, padding in the middle.
+        for bad in ["AQ$=", "+-==", "A", "AQ==AQ==", "QQ=Q"] {
+            assert_eq!(canonical_bytes(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn written_fields_normalize_to_their_stored_form() {
+        let field = |field_type: FieldType, value: &str| Field {
+            name: "f".into(),
+            field_type,
+            value: value.into(),
+        };
+        let normalized = |mut f: Field| normalize_written_field(&mut f).map(|()| f);
+
+        let uint = normalized(field(FieldType::Uint, "+0042")).unwrap();
+        assert_eq!(
+            (uint.field_type, uint.value.as_str()),
+            (FieldType::Integer, "42")
+        );
+        let max = normalized(field(FieldType::Uint, "9223372036854775807")).unwrap();
+        assert_eq!(max.value, i64::MAX.to_string());
+        let err = normalized(field(FieldType::Uint, "18446744073709551615")).unwrap_err();
+        assert!(
+            err.contains("\"f\"") && err.contains("9223372036854775807"),
+            "{err}"
+        );
+        let err = normalized(field(FieldType::Uint, "-1")).unwrap_err();
+        assert!(err.contains("not an unsigned integer"), "{err}");
+
+        let uuid = normalized(field(FieldType::Uuid, "123E4567E89B12D3A456426614174000")).unwrap();
+        assert_eq!(uuid.field_type, FieldType::Keyword);
+        assert_eq!(uuid.value, "123e4567-e89b-12d3-a456-426614174000");
+        assert!(normalized(field(FieldType::Uuid, "nope")).is_err());
+
+        let bytes = normalized(field(FieldType::Bytes, "AQI")).unwrap();
+        assert_eq!(
+            (bytes.field_type, bytes.value.as_str()),
+            (FieldType::Bytes, "AQI=")
+        );
+        let err = normalized(field(FieldType::Bytes, "not base64!")).unwrap_err();
+        assert!(err.contains("bytes field"), "{err}");
+
+        let text = normalized(field(FieldType::Text, " As Sent ")).unwrap();
+        assert_eq!(
+            (text.field_type, text.value.as_str()),
+            (FieldType::Text, " As Sent ")
+        );
+    }
+
+    #[test]
+    fn ids_accept_strings_and_non_negative_integers() {
+        use serde_json::json;
+        // `1` and `"1"` are one id, on documents and in id lists alike.
+        assert_eq!(
+            DocumentId::from_json(&json!(1)),
+            Some(DocumentId("1".into()))
+        );
+        assert_eq!(
+            DocumentId::from_json(&json!("1")),
+            Some(DocumentId("1".into()))
+        );
+        assert_eq!(
+            DocumentId::from_json(&json!(u64::MAX)),
+            Some(DocumentId(u64::MAX.to_string()))
+        );
+        for bad in [
+            json!(-1),
+            json!(1.5),
+            json!(null),
+            json!([1]),
+            json!({"id": 1}),
+        ] {
+            assert_eq!(DocumentId::from_json(&bad), None, "{bad}");
+        }
+        let doc: DocumentId = serde_json::from_value(json!(u64::MAX)).unwrap();
+        assert_eq!(doc.0, "18446744073709551615");
+
+        let ids: FilterClause =
+            serde_json::from_value(json!({"ids": {"values": [1, "b", u64::MAX]}})).unwrap();
+        let FilterClause::Ids { ids } = ids else {
+            panic!("expected an ids clause");
+        };
+        assert_eq!(ids.values, ["1", "b", "18446744073709551615"]);
+        // Serialized back, the ids are strings, as before.
+        assert_eq!(
+            serde_json::to_value(&ids).unwrap(),
+            json!({"values": ["1", "b", "18446744073709551615"]})
+        );
+        for bad in [json!([-1]), json!([1.5]), json!([null])] {
+            let err = serde_json::from_value::<FilterClause>(json!({"ids": {"values": bad}}))
+                .unwrap_err();
+            assert!(err.to_string().contains("document id"), "{err}");
+        }
+    }
+
+    #[test]
+    fn hard_query_caps_reject_unbounded_sizes_and_accept_boundaries() {
+        // max_results boundary
+        let ok: SearchQuery =
+            serde_json::from_str(r#"{"query_text":"a","max_results":10000}"#).unwrap();
+        assert!(ok.validate().is_ok());
+
+        let bad_max: SearchQuery =
+            serde_json::from_str(r#"{"query_text":"a","max_results":10001}"#).unwrap();
+        assert!(bad_max.validate().is_err());
+
+        let bad_window: SearchQuery =
+            serde_json::from_str(r#"{"query_text":"a","from":9995,"max_results":10}"#).unwrap();
+        assert!(bad_window.validate().is_err());
+
+        // knn.k and knn.num_candidates boundaries
+        let ok_knn: SearchQuery = serde_json::from_str(
+            r#"{"query_text":"","knn":{"field":"v","vector":[1.0,0.0],"k":10000,"num_candidates":10000}}"#,
+        )
+        .unwrap();
+        assert!(ok_knn.validate().is_ok());
+
+        let bad_k: SearchQuery = serde_json::from_str(
+            r#"{"query_text":"","knn":{"field":"v","vector":[1.0,0.0],"k":10001,"num_candidates":100}}"#,
+        )
+        .unwrap();
+        assert!(bad_k.validate().is_err());
+
+        let bad_nc: SearchQuery = serde_json::from_str(
+            r#"{"query_text":"","knn":{"field":"v","vector":[1.0,0.0],"k":10,"num_candidates":10001}}"#,
+        )
+        .unwrap();
+        assert!(bad_nc.validate().is_err());
+
+        // terms.size and composite.size boundaries
+        let bad_terms: SearchQuery = serde_json::from_str(
+            r#"{"query_text":"","aggs":{"t":{"terms":{"field":"k","size":10001}}}}"#,
+        )
+        .unwrap();
+        assert!(bad_terms.validate().is_err());
+
+        let bad_comp: SearchQuery = serde_json::from_str(
+            r#"{"query_text":"","aggs":{"c":{"composite":{"size":10001,"sources":[{"a":{"terms":{"field":"k"}}}]}}}}"#,
+        )
+        .unwrap();
+        assert!(bad_comp.validate().is_err());
+    }
+
+    #[test]
+    fn fenced_error_display_distinguishes_unacquired_and_stale_tokens() {
+        let ns = NamespaceId("t/idx".into());
+        let unacquired = KoshaError::Fenced {
+            namespace: ns.clone(),
+            token: 0,
+            current: 0,
+        }
+        .to_string();
+        assert!(unacquired.contains("holds no lease"), "{unacquired}");
+        assert!(!unacquired.contains("token 0"), "{unacquired}");
+
+        let lost_unknown_current = KoshaError::Fenced {
+            namespace: ns.clone(),
+            token: 2,
+            current: 0,
+        }
+        .to_string();
+        assert!(
+            lost_unknown_current.contains("previously held fencing token 2"),
+            "{lost_unknown_current}"
+        );
+        assert!(
+            !lost_unknown_current.contains("current token 0"),
+            "{lost_unknown_current}"
+        );
+
+        let stale = KoshaError::Fenced {
+            namespace: ns,
+            token: 2,
+            current: 5,
+        }
+        .to_string();
+        assert!(
+            stale.contains("presented fencing token 2, current token 5"),
+            "{stale}"
+        );
+    }
+
+    #[test]
+    fn manifest_entry_size_bytes_serde_roundtrip_and_backcompat() {
+        // Legacy manifests omit "size_bytes"; deserialize as None and omit on re-serialize.
+        let legacy: ManifestEntry =
+            serde_json::from_str(r#"{"segment_id":"seg-1","doc_count":42}"#).unwrap();
+        assert_eq!(legacy.size_bytes, None);
+        let reserialized = serde_json::to_string(&legacy).unwrap();
+        assert!(!reserialized.contains("size_bytes"), "{reserialized}");
+
+        // Zero is normalized to None so empty/unreadable dirs do not mask real sizes.
+        let zero = ManifestEntry::new(SegmentId("seg-0".into()), 1).with_size_bytes(Some(0));
+        assert_eq!(zero.size_bytes, None);
+
+        // Positive sizes persist under exact JSON key `"size_bytes"` and round-trip cleanly.
+        let sized = ManifestEntry::new(SegmentId("seg-2".into()), 10).with_size_bytes(Some(98_765));
+        let json = serde_json::to_string(&sized).unwrap();
+        assert!(json.contains(r#""size_bytes":98765"#), "{json}");
+        let decoded: ManifestEntry = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.size_bytes, Some(98_765));
     }
 }

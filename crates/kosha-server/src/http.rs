@@ -41,7 +41,7 @@ use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{ready, Context, Poll};
 use std::time::Duration;
 
@@ -69,9 +69,34 @@ pub(crate) const INTERNAL_CLIENT_POOL_IDLE: Duration = Duration::from_secs(10);
 
 // ─── Request / response ─────────────────────────────────────────────────────
 
-/// The pseudo-header carrying the TCP peer's IP address to the handler.
-/// Set by the server on every request; a client cannot supply it.
+/// The pseudo-header carrying the TCP peer's IP address (or the PROXY protocol
+/// v2 source IP when present) to the handler. Set by the server on every
+/// request; a client cannot supply it.
 pub(crate) const PEER_IP_HEADER: &str = "x-kosha-peer-ip";
+
+/// The pseudo-header carrying the raw TCP socket peer IP address (the NLB ENI
+/// address when PROXY protocol v2 is in use). Set by the server; a client
+/// cannot supply it.
+pub(crate) const PROXY_PEER_IP_HEADER: &str = "x-kosha-proxy-peer-ip";
+
+/// The pseudo-header carrying the AWS VPC endpoint ID extracted from a PROXY
+/// protocol v2 AWS TLV (`0xEA` / subtype `0x01`), when present (#807).
+/// Always stripped/overwritten by the server so external clients cannot spoof it.
+pub(crate) const VPCE_ID_HEADER: &str = "x-kosha-vpce-id";
+
+/// Set to `"1"` when the connection arrived over a verified PROXY protocol v2
+/// proxied connection (#807). Always stripped/overwritten by the server.
+pub(crate) const PRIVATE_INGRESS_HEADER: &str = "x-kosha-private-ingress";
+
+/// Set to `"1"` when the connection presented a verified internal TLS client
+/// certificate (`KOSHA_TLS_CLIENT_CA_PATH`). Always stripped/overwritten by
+/// the server.
+pub(crate) const INTERNAL_CLIENT_CERT_HEADER: &str = "x-kosha-internal-client-cert";
+
+/// Forwarded PrivateLink metadata sent by a query pod to an internal ingest or
+/// pinned-pool pod. Ignored on public-facing query pods.
+pub(crate) const FORWARDED_VPCE_ID_HEADER: &str = "x-kosha-forwarded-vpce-id";
+pub(crate) const FORWARDED_PRIVATE_INGRESS_HEADER: &str = "x-kosha-forwarded-private-ingress";
 
 /// One parsed request, handed to the synchronous [`Handler`].
 #[derive(Debug, Clone)]
@@ -385,6 +410,10 @@ pub(crate) struct Config {
     pub max_connections: usize,
     /// Requests running a handler at once (`KOSHA_HTTP_MAX_INFLIGHT`).
     pub max_inflight: usize,
+    /// Optional per-namespace cap on concurrent requests
+    /// (`KOSHA_HTTP_MAX_INFLIGHT_PER_NAMESPACE`). Prevents one slow namespace
+    /// from saturating all global `KOSHA_HTTP_MAX_INFLIGHT` permits.
+    pub max_inflight_per_namespace: Option<usize>,
     /// Time to receive a request's headers, counted from when the server
     /// starts waiting for them. On a kept-alive connection that includes
     /// the idle time since the previous response, so this is also the
@@ -404,6 +433,14 @@ pub(crate) struct Config {
     /// (`KOSHA_TLS_CLIENT_CA_PATH`). Requires `tls`. Set, `/internal/*`
     /// needs a verified client certificate.
     pub client_ca: Option<PathBuf>,
+    /// PROXY protocol v2 requirement on the main HTTP listener
+    /// (`KOSHA_PROXY_PROTOCOL`: `off` | `v2` | `required`).
+    pub proxy_protocol: crate::proxy_protocol::ProxyProtocolMode,
+    /// Optional dedicated PrivateLink listen address (`KOSHA_PRIVATE_LISTEN_ADDR`,
+    /// e.g. `0.0.0.0:8443`). Connections accepted on this listener ALWAYS
+    /// require a valid PROXY protocol v2 header, leaving the main `:8080`
+    /// listener free for kubelet probes, metrics, and public ingress.
+    pub private_listen_addr: Option<String>,
     /// Async worker threads; they only do socket I/O.
     pub worker_threads: usize,
 }
@@ -420,12 +457,15 @@ impl Config {
         Self {
             max_connections: 1024,
             max_inflight: 256,
+            max_inflight_per_namespace: None,
             header_timeout: io_timeout.min(Duration::from_secs(30)),
             io_timeout,
             shutdown_grace: Duration::from_secs(25),
             max_body_bytes,
             tls: None,
             client_ca: None,
+            proxy_protocol: crate::proxy_protocol::ProxyProtocolMode::Off,
+            private_listen_addr: None,
             worker_threads: cpus.clamp(2, 4),
         }
     }
@@ -439,6 +479,9 @@ impl Config {
         }
         if let Some(n) = env_u64("KOSHA_HTTP_MAX_INFLIGHT").filter(|n| *n > 0) {
             config.max_inflight = n as usize;
+        }
+        if let Some(n) = env_u64("KOSHA_HTTP_MAX_INFLIGHT_PER_NAMESPACE") {
+            config.max_inflight_per_namespace = if n > 0 { Some(n as usize) } else { None };
         }
         if let Some(secs) = env_u64("KOSHA_HTTP_IDLE_TIMEOUT_SECS").filter(|n| *n > 0) {
             config.header_timeout = Duration::from_secs(secs);
@@ -471,6 +514,17 @@ impl Config {
             );
             std::process::exit(1);
         }
+        config.proxy_protocol = crate::proxy_protocol::ProxyProtocolMode::parse(
+            std::env::var("KOSHA_PROXY_PROTOCOL").ok().as_deref(),
+        )
+        .unwrap_or_else(|e| {
+            eprintln!("FATAL: {e}");
+            std::process::exit(2);
+        });
+        config.private_listen_addr = std::env::var("KOSHA_PRIVATE_LISTEN_ADDR")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
         config
     }
 }
@@ -543,20 +597,120 @@ pub(crate) async fn os_shutdown_signal() {
     }
 }
 
+/// Dedicated in-flight slots reserved for `GET /metrics` scrapes so Prometheus
+/// and operators stay reachable even when all `KOSHA_HTTP_MAX_INFLIGHT` slots
+/// are saturated.
+const METRICS_MAX_INFLIGHT: usize = 8;
+
+/// Extracts the target namespace from `/v1/namespaces/{ns}/...` routes for
+/// per-namespace inflight isolation. Returns `None` for non-namespaced routes
+/// (e.g., `/metrics`, `/internal/*`, `/v1/admin/*`, `/v1/namespaces`).
+fn inflight_namespace_key(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("/v1/namespaces/")?;
+    let (ns, tail) = rest.split_once('/')?;
+    if ns.is_empty() || tail.is_empty() {
+        return None;
+    }
+    Some(ns)
+}
+
+/// Releases a per-namespace inflight permit and prunes the map entry once idle
+/// so long-running servers with many namespaces do not accumulate semaphores.
+struct NamespaceInflightPermit {
+    key: String,
+    cap: usize,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    map: Arc<Mutex<HashMap<String, Arc<Semaphore>>>>,
+}
+
+impl Drop for NamespaceInflightPermit {
+    fn drop(&mut self) {
+        drop(self.permit.take());
+        if let Ok(mut guard) = self.map.lock() {
+            let remove = guard.get(&self.key).is_some_and(|sem| {
+                Arc::strong_count(sem) == 1 && sem.available_permits() == self.cap
+            });
+            if remove {
+                guard.remove(&self.key);
+            }
+        }
+    }
+}
+
 struct Shared {
     config: Config,
     handler: Handler,
     inflight: Arc<Semaphore>,
+    metrics_inflight: Arc<Semaphore>,
+    ns_inflight: Arc<Mutex<HashMap<String, Arc<Semaphore>>>>,
     tls: Option<tokio_rustls::TlsAcceptor>,
     /// `/internal/*` needs a verified client certificate
     /// (`KOSHA_TLS_CLIENT_CA_PATH`).
     client_auth: bool,
 }
 
+impl Shared {
+    fn try_acquire_namespace_permit(
+        &self,
+        path: &str,
+    ) -> Result<Option<NamespaceInflightPermit>, ()> {
+        let Some(cap) = self.config.max_inflight_per_namespace.filter(|c| *c > 0) else {
+            return Ok(None);
+        };
+        let Some(ns) = inflight_namespace_key(path) else {
+            return Ok(None);
+        };
+        let sem = {
+            let mut guard = self.ns_inflight.lock().unwrap_or_else(|p| p.into_inner());
+            Arc::clone(
+                guard
+                    .entry(ns.to_string())
+                    .or_insert_with(|| Arc::new(Semaphore::new(cap))),
+            )
+        };
+        match sem.try_acquire_owned() {
+            Ok(permit) => Ok(Some(NamespaceInflightPermit {
+                key: ns.to_string(),
+                cap,
+                permit: Some(permit),
+                map: Arc::clone(&self.ns_inflight),
+            })),
+            Err(_) => Err(()),
+        }
+    }
+}
+
+/// Connection-scoped metadata derived from the TCP socket, PROXY protocol v2
+/// header, and TLS client certificate.
+#[derive(Debug, Clone)]
+struct ConnectionMeta {
+    /// Effective client IP (PROXY v2 source IP when present, else TCP peer).
+    peer: std::net::IpAddr,
+    /// Raw TCP socket peer IP (the NLB/proxy IP when PROXY v2 is used).
+    tcp_peer: std::net::IpAddr,
+    client_cert: bool,
+    via_proxy_v2: bool,
+    vpce_id: Option<String>,
+}
+
 /// Serve `listener` until `shutdown` resolves, then drain. Blocks the
 /// calling thread; builds and owns its runtime.
+#[cfg(test)]
 pub(crate) fn run(
     listener: std::net::TcpListener,
+    config: Config,
+    handler: Handler,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> io::Result<()> {
+    run_with_private_listener(listener, None, config, handler, shutdown)
+}
+
+/// Serve `listener` (using `config.proxy_protocol`) and an optional dedicated
+/// PrivateLink `private_listener` (which always enforces PROXY protocol v2)
+/// until `shutdown` resolves, then drain both.
+pub(crate) fn run_with_private_listener(
+    listener: std::net::TcpListener,
+    private_listener: Option<std::net::TcpListener>,
     config: Config,
     handler: Handler,
     shutdown: impl Future<Output = ()> + Send + 'static,
@@ -568,33 +722,52 @@ pub(crate) fn run(
     let client_auth = tls.is_some() && config.client_ca.is_some();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(config.worker_threads)
-        // Handlers take at most `max_inflight` of these; the rest serve
-        // tokio's own file I/O (streamed file bodies).
-        .max_blocking_threads(config.max_inflight + 16)
+        // Handlers take at most `max_inflight` (+ reserved metrics slots) of
+        // these; the rest serve tokio's own file I/O (streamed file bodies).
+        .max_blocking_threads(config.max_inflight + METRICS_MAX_INFLIGHT + 16)
         .thread_name("kosha-http")
         .enable_all()
         .build()?;
     let shared = Arc::new(Shared {
         inflight: Arc::new(Semaphore::new(config.max_inflight)),
+        metrics_inflight: Arc::new(Semaphore::new(METRICS_MAX_INFLIGHT)),
+        ns_inflight: Arc::new(Mutex::new(HashMap::new())),
         config,
         handler,
         tls,
         client_auth,
     });
-    let result = runtime.block_on(accept_loop(listener, shared, shutdown));
+    let result = runtime.block_on(accept_loop(listener, private_listener, shared, shutdown));
     // Handlers still running past the grace period are abandoned, not
     // waited for: the process is on its way out.
     runtime.shutdown_background();
     result
 }
 
+async fn accept_one(
+    listener: Option<&tokio::net::TcpListener>,
+) -> io::Result<(tokio::net::TcpStream, std::net::SocketAddr)> {
+    match listener {
+        Some(l) => l.accept().await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn accept_loop(
     listener: std::net::TcpListener,
+    private_listener: Option<std::net::TcpListener>,
     shared: Arc<Shared>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> io::Result<()> {
     listener.set_nonblocking(true)?;
     let listener = tokio::net::TcpListener::from_std(listener)?;
+    let private_listener = match private_listener {
+        Some(l) => {
+            l.set_nonblocking(true)?;
+            Some(tokio::net::TcpListener::from_std(l)?)
+        }
+        None => None,
+    };
     let max_connections = shared
         .config
         .max_connections
@@ -604,39 +777,49 @@ async fn accept_loop(
     let (stop_tx, stop_rx) = watch::channel(false);
     tokio::pin!(shutdown);
 
+    let main_proxy_mode = shared.config.proxy_protocol;
     loop {
-        tokio::select! {
+        let accepted = tokio::select! {
             () = &mut shutdown => break,
-            accepted = listener.accept() => match accepted {
-                Ok((tcp, peer)) => {
-                    tcp.set_nodelay(true).ok();
-                    let shared = Arc::clone(&shared);
-                    match Arc::clone(&connections).try_acquire_owned() {
-                        Ok(permit) => {
-                            let stop = stop_rx.clone();
-                            tokio::spawn(async move {
-                                accept_connection(tcp, peer.ip(), shared, Some(stop)).await;
-                                drop(permit);
-                            });
-                        }
-                        // Over the connection cap: one 503, then close.
-                        // A task, not a thread, and short-lived.
-                        Err(_) => {
-                            tokio::spawn(accept_connection(tcp, peer.ip(), shared, None));
-                        }
+            res = listener.accept() => res.map(|(tcp, peer)| (tcp, peer, main_proxy_mode)),
+            res = accept_one(private_listener.as_ref()) => {
+                res.map(|(tcp, peer)| (
+                    tcp,
+                    peer,
+                    crate::proxy_protocol::ProxyProtocolMode::Required,
+                ))
+            }
+        };
+        match accepted {
+            Ok((tcp, peer, proxy_mode)) => {
+                tcp.set_nodelay(true).ok();
+                let shared = Arc::clone(&shared);
+                match Arc::clone(&connections).try_acquire_owned() {
+                    Ok(permit) => {
+                        let stop = stop_rx.clone();
+                        tokio::spawn(async move {
+                            accept_connection(tcp, peer.ip(), proxy_mode, shared, Some(stop)).await;
+                            drop(permit);
+                        });
+                    }
+                    // Over the connection cap: one 503, then close.
+                    // A task, not a thread, and short-lived.
+                    Err(_) => {
+                        tokio::spawn(accept_connection(tcp, peer.ip(), proxy_mode, shared, None));
                     }
                 }
-                Err(e) => {
-                    // Typically EMFILE under a connection flood; back off
-                    // instead of spinning on the error.
-                    eprintln!("accept error: {e}");
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            },
+            }
+            Err(e) => {
+                // Typically EMFILE under a connection flood; back off
+                // instead of spinning on the error.
+                eprintln!("accept error: {e}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
         }
     }
 
     drop(listener);
+    drop(private_listener);
     let grace = shared.config.shutdown_grace;
     println!(
         "http: shutting down; draining connections for up to {}s",
@@ -654,14 +837,42 @@ async fn accept_loop(
     Ok(())
 }
 
-/// TLS handshake (if configured), then serve the connection. `stop` is
-/// `None` for an over-capacity connection, which only gets a 503.
+/// Optional PROXY protocol v2 preamble, optional TLS handshake, then serve the
+/// connection. `stop` is `None` for an over-capacity connection, which only
+/// gets a 503.
 async fn accept_connection(
-    tcp: tokio::net::TcpStream,
-    peer: std::net::IpAddr,
+    mut tcp: tokio::net::TcpStream,
+    socket_peer: std::net::IpAddr,
+    proxy_mode: crate::proxy_protocol::ProxyProtocolMode,
     shared: Arc<Shared>,
     stop: Option<watch::Receiver<bool>>,
 ) {
+    let (peer, via_proxy_v2, vpce_id) = match proxy_mode {
+        crate::proxy_protocol::ProxyProtocolMode::Off => (socket_peer, false, None),
+        crate::proxy_protocol::ProxyProtocolMode::Required => {
+            let parsed = tokio::time::timeout(
+                shared.config.header_timeout,
+                crate::proxy_protocol::read_v2_header(&mut tcp),
+            )
+            .await;
+            match parsed {
+                Ok(Ok(hdr)) => {
+                    let is_proxied = hdr.command == crate::proxy_protocol::ProxyCommand::Proxy;
+                    let effective_peer = if is_proxied {
+                        hdr.src_ip.unwrap_or(socket_peer)
+                    } else {
+                        socket_peer
+                    };
+                    let vpce = if is_proxied { hdr.vpce_id } else { None };
+                    (effective_peer, is_proxied, vpce)
+                }
+                // Missing, truncated, malformed, or timed-out PROXY v2 header:
+                // drop the connection immediately before TLS/HTTP.
+                Ok(Err(_)) | Err(_) => return,
+            }
+        }
+    };
+
     match shared.tls.clone() {
         Some(acceptor) => {
             // A failed or stalled handshake just drops the socket.
@@ -675,10 +886,26 @@ async fn accept_connection(
                     .1
                     .peer_certificates()
                     .is_some_and(|certs| !certs.is_empty());
-                serve_connection(tls, shared, stop, client_cert, peer).await;
+                let meta = ConnectionMeta {
+                    peer,
+                    tcp_peer: socket_peer,
+                    client_cert,
+                    via_proxy_v2,
+                    vpce_id,
+                };
+                serve_connection(tls, shared, stop, meta).await;
             }
         }
-        None => serve_connection(tcp, shared, stop, false, peer).await,
+        None => {
+            let meta = ConnectionMeta {
+                peer,
+                tcp_peer: socket_peer,
+                client_cert: false,
+                via_proxy_v2,
+                vpce_id,
+            };
+            serve_connection(tcp, shared, stop, meta).await;
+        }
     }
 }
 
@@ -686,16 +913,18 @@ async fn serve_connection<I>(
     io: I,
     shared: Arc<Shared>,
     stop: Option<watch::Receiver<bool>>,
-    client_cert: bool,
-    peer: std::net::IpAddr,
+    meta: ConnectionMeta,
 ) where
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let over_capacity = stop.is_none();
+    let meta = Arc::new(meta);
     let service = {
         let shared = Arc::clone(&shared);
+        let meta = Arc::clone(&meta);
         service_fn(move |request| {
             let shared = Arc::clone(&shared);
+            let meta = Arc::clone(&meta);
             async move {
                 let response = if over_capacity {
                     busy(
@@ -705,7 +934,7 @@ async fn serve_connection<I>(
                     )
                     .with_header("connection", "close")
                 } else {
-                    handle_request(request, &shared, client_cert, peer).await
+                    handle_request(request, &shared, &meta).await
                 };
                 Ok::<_, Infallible>(response.into_hyper())
             }
@@ -768,11 +997,10 @@ fn request_id_of<B>(request: &hyper::Request<B>) -> String {
 async fn handle_request(
     request: hyper::Request<Incoming>,
     shared: &Shared,
-    client_cert: bool,
-    peer: std::net::IpAddr,
+    meta: &ConnectionMeta,
 ) -> Response {
     let request_id = request_id_of(&request);
-    let response = answer(request, shared, client_cert, peer, &request_id).await;
+    let response = answer(request, shared, meta, &request_id).await;
     stamp_api_headers(response, &request_id)
 }
 
@@ -789,8 +1017,7 @@ fn stamp_api_headers(mut response: Response, request_id: &str) -> Response {
 async fn answer(
     request: hyper::Request<Incoming>,
     shared: &Shared,
-    client_cert: bool,
-    peer: std::net::IpAddr,
+    meta: &ConnectionMeta,
     request_id: &str,
 ) -> Response {
     let config = &shared.config;
@@ -803,7 +1030,7 @@ async fn answer(
             .with_header("x-request-id", request_id)
             .with_header("kosha-api-version", crate::api_error::API_VERSION);
     }
-    if shared.client_auth && !client_cert && path.starts_with("/internal/") {
+    if shared.client_auth && !meta.client_cert && path.starts_with("/internal/") {
         return Response::error_code_with_id(
             ErrorCode::PermissionDenied,
             "/internal/* requires a client certificate (KOSHA_TLS_CLIENT_CA_PATH)",
@@ -822,12 +1049,41 @@ async fn answer(
         return too_large(len, config.max_body_bytes, request_id);
     }
 
-    let Ok(permit) = Arc::clone(&shared.inflight).try_acquire_owned() else {
-        return busy(
-            "server at request capacity (KOSHA_HTTP_MAX_INFLIGHT)",
-            "inflight_limit",
-            request_id,
-        );
+    let is_metrics =
+        request.method() == hyper::Method::GET && (path == "/metrics" || path == "/v1/metrics");
+    let ns_permit = if is_metrics {
+        None
+    } else {
+        match shared.try_acquire_namespace_permit(path) {
+            Ok(permit) => permit,
+            Err(()) => {
+                return busy(
+                    "namespace at request capacity (KOSHA_HTTP_MAX_INFLIGHT_PER_NAMESPACE)",
+                    "namespace_inflight_limit",
+                    request_id,
+                );
+            }
+        }
+    };
+
+    let permit = if is_metrics {
+        match Arc::clone(&shared.metrics_inflight).try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                return busy("metrics at request capacity", "inflight_limit", request_id);
+            }
+        }
+    } else {
+        match Arc::clone(&shared.inflight).try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                return busy(
+                    "server at request capacity (KOSHA_HTTP_MAX_INFLIGHT)",
+                    "inflight_limit",
+                    request_id,
+                );
+            }
+        }
     };
 
     let (parts, body) = request.into_parts();
@@ -912,15 +1168,40 @@ async fn answer(
 
     let mut headers = HashMap::with_capacity(parts.headers.len());
     for (name, value) in &parts.headers {
-        headers.insert(
-            name.as_str().to_string(),
-            String::from_utf8_lossy(value.as_bytes()).trim().to_string(),
-        );
+        let key = name.as_str();
+        let val = String::from_utf8_lossy(value.as_bytes()).trim().to_string();
+        // RFC 9110 §5.3: multiple X-Forwarded-For header lines concatenate in
+        // wire order with ", " so trusted-proxy parsing sees the full chain.
+        if key == "x-forwarded-for" {
+            headers
+                .entry(key.to_string())
+                .and_modify(|existing: &mut String| {
+                    existing.push_str(", ");
+                    existing.push_str(&val);
+                })
+                .or_insert(val);
+        } else {
+            headers.insert(key.to_string(), val);
+        }
     }
-    // The connection's peer address, for the console's per-IP attempt
-    // limits (#345). Always the server's own value: one a client sent
-    // under this name is replaced.
-    headers.insert(PEER_IP_HEADER.to_string(), peer.to_string());
+    // Strip server-owned pseudo-headers so an external client can never spoof
+    // peer IP, PrivateLink VPCE ID, or internal TLS client cert state.
+    headers.remove(PEER_IP_HEADER);
+    headers.remove(PROXY_PEER_IP_HEADER);
+    headers.remove(VPCE_ID_HEADER);
+    headers.remove(PRIVATE_INGRESS_HEADER);
+    headers.remove(INTERNAL_CLIENT_CERT_HEADER);
+    headers.insert(PEER_IP_HEADER.to_string(), meta.peer.to_string());
+    headers.insert(PROXY_PEER_IP_HEADER.to_string(), meta.tcp_peer.to_string());
+    if meta.via_proxy_v2 {
+        headers.insert(PRIVATE_INGRESS_HEADER.to_string(), "1".to_string());
+    }
+    if let Some(vpce) = &meta.vpce_id {
+        headers.insert(VPCE_ID_HEADER.to_string(), vpce.clone());
+    }
+    if meta.client_cert {
+        headers.insert(INTERNAL_CLIENT_CERT_HEADER.to_string(), "1".to_string());
+    }
     // The handler (`dispatch`) takes its id from this header, so a request
     // that came without one keeps the id chosen here.
     headers.insert("x-request-id".to_string(), request_id.to_string());
@@ -936,6 +1217,7 @@ async fn answer(
     let handler = Arc::clone(&shared.handler);
     let job = tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        let _ns_permit = ns_permit;
         handler(request)
     });
     match job.await {
@@ -1704,5 +1986,177 @@ mod tests {
             decode_bounded_gzip(&gzip_bytes, payload.len() - 1),
             Err(DecodeBodyError::TooLarge)
         ));
+    }
+
+    #[test]
+    fn repeated_x_forwarded_for_headers_concatenate_and_peer_ip_cannot_be_spoofed() {
+        use std::io::{Read, Write};
+
+        let server = TestServer::start(
+            test_config(),
+            Arc::new(|req: Request| {
+                let body = serde_json::json!({
+                    "xff": req.headers.get("x-forwarded-for"),
+                    "peer": req.headers.get(PEER_IP_HEADER),
+                })
+                .to_string();
+                Response::json(200, body)
+            }),
+        );
+        let mut raw = std::net::TcpStream::connect(server.addr).unwrap();
+        write!(
+            raw,
+            "GET /v1/echo HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             X-Forwarded-For: 203.0.113.9\r\n\
+             X-Forwarded-For: 10.0.0.5\r\n\
+             {PEER_IP_HEADER}: 198.51.100.99\r\n\
+             Connection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut resp = String::new();
+        raw.read_to_string(&mut resp).unwrap();
+        let (_, body) = resp.split_once("\r\n\r\n").unwrap();
+        let v: serde_json::Value = serde_json::from_slice(body.as_bytes()).unwrap();
+        assert_eq!(v["xff"], "203.0.113.9, 10.0.0.5");
+        assert_eq!(v["peer"], "127.0.0.1");
+    }
+
+    #[test]
+    fn inflight_namespace_key_parses_namespace_routes() {
+        assert_eq!(
+            inflight_namespace_key("/v1/namespaces/acme/documents"),
+            Some("acme")
+        );
+        assert_eq!(
+            inflight_namespace_key("/v1/namespaces/default%2Fprod-m-123/search"),
+            Some("default%2Fprod-m-123")
+        );
+        assert_eq!(inflight_namespace_key("/v1/namespaces"), None);
+        assert_eq!(inflight_namespace_key("/v1/namespaces/"), None);
+        assert_eq!(inflight_namespace_key("/v1/namespaces/acme/"), None);
+        assert_eq!(inflight_namespace_key("/metrics"), None);
+        assert_eq!(inflight_namespace_key("/healthz"), None);
+        assert_eq!(inflight_namespace_key("/internal/segment/a/b"), None);
+        assert_eq!(inflight_namespace_key("/v1/admin/gc"), None);
+    }
+
+    #[test]
+    fn metrics_is_exempt_from_global_inflight_limit() {
+        let mut config = test_config();
+        config.max_inflight = 1;
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let entered_h = Arc::clone(&entered);
+        let release_h = Arc::clone(&release);
+        let handler: Handler = Arc::new(move |req: Request| {
+            if req.target == "/v1/slow" {
+                entered_h.wait();
+                release_h.wait();
+            }
+            Response::json(200, format!(r#"{{"target":"{}"}}"#, req.target))
+        });
+        let server = TestServer::start(config, handler);
+
+        let addr = server.addr;
+        let slow = std::thread::spawn(move || {
+            let mut s = connect(addr);
+            s.write_all(b"GET /v1/slow HTTP/1.1\r\nhost: x\r\n\r\n")
+                .unwrap();
+            let (head, _) = read_response(&mut s).unwrap();
+            assert_eq!(status(&head), 200, "{head}");
+        });
+        entered.wait();
+
+        // Main handler slots are full: another normal request gets 503.
+        let mut blocked = connect(server.addr);
+        blocked
+            .write_all(b"GET /v1/other HTTP/1.1\r\nhost: x\r\n\r\n")
+            .unwrap();
+        let (head, body) = read_response(&mut blocked).unwrap();
+        assert_eq!(status(&head), 503, "{head}");
+        assert!(
+            String::from_utf8_lossy(&body).contains("KOSHA_HTTP_MAX_INFLIGHT"),
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+
+        // `/metrics` stays reachable via its dedicated semaphore.
+        let mut metrics = connect(server.addr);
+        metrics
+            .write_all(b"GET /metrics HTTP/1.1\r\nhost: x\r\n\r\n")
+            .unwrap();
+        let (m_head, _) = read_response(&mut metrics).unwrap();
+        assert_eq!(status(&m_head), 200, "{m_head}");
+
+        release.wait();
+        slow.join().unwrap();
+    }
+
+    #[test]
+    fn per_namespace_inflight_limit_isolates_slow_namespace() {
+        let mut config = test_config();
+        config.max_inflight = 4;
+        config.max_inflight_per_namespace = Some(1);
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let entered_h = Arc::clone(&entered);
+        let release_h = Arc::clone(&release);
+        let handler: Handler = Arc::new(move |req: Request| {
+            if req.target == "/v1/namespaces/slow-ns/documents" {
+                entered_h.wait();
+                release_h.wait();
+            }
+            Response::json(200, format!(r#"{{"target":"{}"}}"#, req.target))
+        });
+        let server = TestServer::start(config, handler);
+
+        let addr = server.addr;
+        let slow = std::thread::spawn(move || {
+            let mut s = connect(addr);
+            s.write_all(
+                b"POST /v1/namespaces/slow-ns/documents HTTP/1.1\r\nhost: x\r\ncontent-length: 2\r\n\r\n{}",
+            )
+            .unwrap();
+            let (head, _) = read_response(&mut s).unwrap();
+            assert_eq!(status(&head), 200, "{head}");
+        });
+        entered.wait();
+
+        // A second concurrent request to `slow-ns` hits the per-namespace cap.
+        let mut same_ns = connect(server.addr);
+        same_ns
+            .write_all(
+                b"POST /v1/namespaces/slow-ns/documents HTTP/1.1\r\nhost: x\r\ncontent-length: 2\r\n\r\n{}",
+            )
+            .unwrap();
+        let (head, body) = read_response(&mut same_ns).unwrap();
+        assert_eq!(status(&head), 503, "{head}");
+        let body_str = String::from_utf8_lossy(&body);
+        assert!(
+            body_str.contains("namespace_inflight_limit"),
+            "expected namespace_inflight_limit detail, got: {body_str}"
+        );
+
+        // An unrelated namespace still succeeds with global capacity untouched.
+        let mut healthy = connect(server.addr);
+        healthy
+            .write_all(
+                b"POST /v1/namespaces/healthy-ns/documents HTTP/1.1\r\nhost: x\r\ncontent-length: 2\r\n\r\n{}",
+            )
+            .unwrap();
+        let (ok_head, _) = read_response(&mut healthy).unwrap();
+        assert_eq!(status(&ok_head), 200, "{ok_head}");
+
+        release.wait();
+        slow.join().unwrap();
+
+        // After the slow request completes, `slow-ns` accepts requests again.
+        let mut after = connect(server.addr);
+        after
+            .write_all(b"GET /v1/namespaces/slow-ns/stats HTTP/1.1\r\nhost: x\r\n\r\n")
+            .unwrap();
+        let (after_head, _) = read_response(&mut after).unwrap();
+        assert_eq!(status(&after_head), 200, "{after_head}");
     }
 }

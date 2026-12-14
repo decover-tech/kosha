@@ -39,9 +39,11 @@ const CONNECT_CODES = new Set([
   "ECONNREFUSED",
   "ENOTFOUND",
   "EAI_AGAIN",
+  "EAI_NONAME",
   "EHOSTUNREACH",
   "ENETUNREACH",
   "UND_ERR_CONNECT_TIMEOUT",
+  "ERR_TLS_HANDSHAKE_TIMEOUT",
 ]);
 
 function errorCode(err: unknown): string | undefined {
@@ -98,7 +100,7 @@ export class Transport {
     if (payload !== undefined) headers["Content-Type"] = "application/json";
     const maxAttempts = Math.max(1, opts.maxAttempts ?? this.retry.maxAttempts);
     const timeoutMs = opts.timeoutMs ?? this.timeoutMs;
-    const started = Date.now();
+    const started = performance.now();
 
     for (let attempt = 1; ; attempt++) {
       opts.signal?.throwIfAborted();
@@ -108,10 +110,12 @@ export class Transport {
       let error: KoshaError;
       let retry: boolean;
       let serverDelay: number | undefined;
+      let lastStatus = 0;
       try {
         const res = await this.fetchImpl(url, { method, headers, body: payload, signal });
+        lastStatus = res.status;
         const text = await res.text();
-        if (res.ok) return (text === "" ? {} : JSON.parse(text)) as T;
+        if (res.ok) return (text.trim() === "" ? {} : JSON.parse(text)) as T;
         let parsed: unknown = text;
         try {
           parsed = JSON.parse(text);
@@ -124,7 +128,7 @@ export class Transport {
       } catch (err) {
         if (opts.signal?.aborted) throw opts.signal.reason;
         if (err instanceof SyntaxError) {
-          throw new KoshaError({ status: 200, message: `invalid JSON in response: ${err.message}`, attempts: attempt, cause: err });
+          throw new KoshaError({ status: lastStatus || 200, message: `invalid JSON in response: ${err.message}`, attempts: attempt, cause: err });
         }
         const replaySafe = idempotent || opts.retryNonIdempotent === true;
         if (timeout.aborted) {
@@ -146,7 +150,7 @@ export class Transport {
       } else {
         delay = backoffMs(attempt - 1, this.retry);
       }
-      if (Date.now() - started + delay > this.retry.totalBudgetMs) throw error;
+      if (performance.now() - started + delay > this.retry.totalBudgetMs) throw error;
       await sleep(delay, opts.signal);
     }
   }

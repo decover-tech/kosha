@@ -320,6 +320,7 @@ pub(crate) fn certify_segment(
         aggs: HashMap::new(),
         total_hits,
         hits_capped: single_list.is_none(),
+        prefix_expansions_truncated: false,
         knn_segment_degraded: None,
         knn_failed_segment: None,
     }))

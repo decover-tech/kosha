@@ -97,6 +97,13 @@ export const MAX_SEARCH_MANY_CONCURRENCY = 32;
 
 const CALL_KEYS = ["signal", "timeoutMs", "maxAttempts", "retryNonIdempotent", "headers"];
 const SEARCH_KEYS = new Set([...CALL_KEYS, "filter", "fields", "select", "limit", "offset", "sort", "highlight", "highlightTags", "operator", "rerank", "consistency", "exactTotal", "timings"]);
+const CREATE_KEYS = new Set([...CALL_KEYS, "schema", "existOk"]);
+const GET_KEYS = new Set([...CALL_KEYS, "select", "consistency"]);
+const SEMANTIC_KEYS = new Set([...CALL_KEYS, "text", "vector", "k", "numCandidates", "filter", "select", "rerank", "consistency"]);
+const HYBRID_KEYS = new Set([...CALL_KEYS, "vector", "semanticText", "k", "limit", "filter", "select", "rerank", "rankConstant", "consistency"]);
+const COUNT_KEYS = new Set([...CALL_KEYS, "text", "exact", "consistency"]);
+const AGGREGATE_KEYS = new Set([...CALL_KEYS, "filter", "text", "consistency"]);
+const SEARCH_MANY_KEYS = new Set(["concurrency", "signal"]);
 const RERANK_KEYS = new Set(["provider", "model", "field", "query", "top_n", "timeout_ms"]);
 
 export function checkKeys(what: string, opts: object | undefined, allowed: Set<string>): void {
@@ -115,8 +122,10 @@ function intAtLeast(name: string, v: unknown, min: number): number {
   return v;
 }
 
-function strings(name: string, v: unknown): string[] {
-  if (!Array.isArray(v) || !v.every((s) => typeof s === "string" && s)) throw new KoshaConfigError(`${name} must be an array of non-empty strings`);
+function strings(name: string, v: unknown, nonEmpty = false): string[] {
+  if (!Array.isArray(v) || (nonEmpty && v.length === 0) || !v.every((s) => typeof s === "string" && s)) {
+    throw new KoshaConfigError(`${name} must be ${nonEmpty ? "a non-empty" : "an"} array of non-empty strings`);
+  }
   return v as string[];
 }
 
@@ -127,7 +136,11 @@ function consistency(v: unknown): Consistency | undefined {
 
 function sortSpec(v: SortSpec | SortSpec[]): Record<string, unknown>[] {
   return (Array.isArray(v) ? v : [v]).map((e) => {
-    if (typeof e === "string") return { [e.replace(/^-/, "")]: { order: e.startsWith("-") ? "desc" : "asc" } };
+    if (typeof e === "string") {
+      const field = e.replace(/^-/, "");
+      if (!field) throw new KoshaConfigError(`sort entries are "field", "-field" or { field: { order } }, got ${JSON.stringify(e)}`);
+      return { [field]: { order: e.startsWith("-") ? "desc" : "asc" } };
+    }
     if (isRecord(e) && Object.keys(e).length === 1) return e;
     throw new KoshaConfigError(`sort entries are "field", "-field" or { field: { order } }, got ${JSON.stringify(e)}`);
   });
@@ -168,7 +181,7 @@ export function searchBody(text: string, o: SearchOptions = {}): SearchRequest {
   if (o.select !== undefined) body.source_includes = strings("select", o.select);
   if (intAtLeast("offset", o.offset ?? 0, 0) > 0) body.from = o.offset;
   if (o.sort !== undefined) body.sort = sortSpec(o.sort);
-  if (o.highlight !== undefined) body.highlight = { fields: Object.fromEntries(strings("highlight", o.highlight).map((f) => [f, {}])) };
+  if (o.highlight !== undefined) body.highlight = { fields: Object.fromEntries(strings("highlight", o.highlight, true).map((f) => [f, {}])) };
   if (o.highlightTags !== undefined) {
     if (o.highlight === undefined) throw new KoshaConfigError("highlightTags needs highlight (the fields to highlight)");
     const tags = o.highlightTags;
@@ -237,6 +250,7 @@ export class Namespace<T extends Record<string, unknown> = Record<string, unknow
 
   /** A handle with more field types or another default consistency. */
   withOptions(opts: NamespaceOptions): Namespace<T> {
+    checkKeys("withOptions", opts, new Set(["types", "consistency"]));
     const c = opts.consistency ?? this.consistency;
     return new Namespace<T>(this.transport, this.native, { types: { ...this.types, ...(opts.types ?? {}) }, ...(c ? { consistency: c } : {}) });
   }
@@ -265,6 +279,7 @@ export class Namespace<T extends Record<string, unknown> = Record<string, unknow
   // Setup
   /** Creates the namespace; an existing one is not an error unless `existOk` is false. */
   async create(opts: { schema?: Record<string, unknown>; existOk?: boolean } & CallOptions = {}): Promise<{ created: boolean }> {
+    checkKeys("create", opts, CREATE_KEYS);
     const body: Record<string, unknown> = { namespace: this.name };
     if (opts.schema !== undefined) body.schema = opts.schema;
     try {
@@ -274,6 +289,11 @@ export class Namespace<T extends Record<string, unknown> = Record<string, unknow
       if ((opts.existOk ?? true) && e instanceof KoshaError && e.status === 409 && (e.code === "already_exists" || e.code === "unknown")) return { created: false };
       throw e;
     }
+  }
+
+  /** Deletes this namespace and all of its documents. */
+  drop(o?: CallOptions) {
+    return this.transport.request("DELETE", this.path(), undefined, callOpts(o));
   }
 
   getSchema(o?: CallOptions) {
@@ -334,6 +354,7 @@ export class Namespace<T extends Record<string, unknown> = Record<string, unknow
   // Reads
   /** The stored document, or `undefined` if there is none with this id. */
   async get(id: string | number, o: { select?: string[]; consistency?: Consistency } & CallOptions = {}): Promise<T | undefined> {
+    checkKeys("get", o, GET_KEYS);
     const docId = documentId({ id });
     const body: Record<string, unknown> = {
       query_text: "",
@@ -360,6 +381,7 @@ export class Namespace<T extends Record<string, unknown> = Record<string, unknow
 
   /** kNN search by `vector`, or by `text` embedded with the namespace's configured model. */
   semanticSearch(field: string, o: SemanticOptions): Promise<SearchResult<T>> {
+    checkKeys("semanticSearch", o, SEMANTIC_KEYS);
     const k = o.k ?? 10;
     const body = searchBody("", {
       limit: k,
@@ -375,7 +397,11 @@ export class Namespace<T extends Record<string, unknown> = Record<string, unknow
 
   /** Lexical + kNN fused with RRF; the kNN side embeds `text` unless `vector` or `semanticText` is given. */
   hybridSearch(text: string, field: string, o: HybridOptions = {}): Promise<SearchResult<T>> {
+    checkKeys("hybridSearch", o, HYBRID_KEYS);
     if (typeof text !== "string" || !text) throw new KoshaConfigError("hybrid search needs the lexical text");
+    if (o.vector !== undefined && o.semanticText !== undefined) {
+      throw new KoshaConfigError("hybridSearch accepts at most one of vector and semanticText");
+    }
     const body = searchBody(text, {
       limit: o.limit ?? 10,
       ...(o.filter ? { filter: o.filter } : {}),
@@ -392,6 +418,7 @@ export class Namespace<T extends Record<string, unknown> = Record<string, unknow
 
   /** `exact: false` may stop at the server's cap; the result then says `exact: false` (a lower bound). */
   async count(filter?: Filter, o: { text?: string; exact?: boolean; consistency?: Consistency } & CallOptions = {}) {
+    checkKeys("count", o, COUNT_KEYS);
     const body = searchBody(o.text ?? "", { limit: 0, ...(filter ? { filter } : {}), ...(o.consistency ? { consistency: o.consistency } : {}) }) as Record<string, unknown>;
     body.exact_total_hits = o.exact ?? true;
     const r = await this.run(body as SearchRequest, o);
@@ -399,6 +426,7 @@ export class Namespace<T extends Record<string, unknown> = Record<string, unknow
   }
 
   aggregate(aggs: Record<string, Filter>, o: { filter?: Filter; text?: string; consistency?: Consistency } & CallOptions = {}): Promise<SearchResult<T>> {
+    checkKeys("aggregate", o, AGGREGATE_KEYS);
     if (!isRecord(aggs) || Object.keys(aggs).length === 0) throw new KoshaConfigError("aggregate needs named aggregations");
     const body = searchBody(o.text ?? "", { limit: 0, ...(o.filter ? { filter: o.filter } : {}), ...(o.consistency ? { consistency: o.consistency } : {}) }) as Record<string, unknown>;
     body.aggs = aggs;
@@ -421,12 +449,15 @@ export class Namespace<T extends Record<string, unknown> = Record<string, unknow
    * the others. `signal` cancels every query.
    */
   async searchMany(queries: (string | SearchQuery)[], opts: { concurrency?: number; signal?: AbortSignal } = {}): Promise<SearchOutcome<T>[]> {
+    checkKeys("searchMany", opts, SEARCH_MANY_KEYS);
     const limit = intAtLeast("concurrency", opts.concurrency ?? 4, 1);
     if (limit > MAX_SEARCH_MANY_CONCURRENCY) throw new KoshaConfigError(`concurrency is at most ${MAX_SEARCH_MANY_CONCURRENCY}`);
     const prepared = queries.map((q) => {
-      if (typeof q === "string") return { text: q, o: {} as SearchOptions };
-      const { text = "", ...o } = q;
-      return { text, o: { ...o, ...(opts.signal && !o.signal ? { signal: opts.signal } : {}) } };
+      if (typeof q === "string") return { text: q, o: opts.signal ? ({ signal: opts.signal } as SearchOptions) : ({} as SearchOptions) };
+      if (!isRecord(q)) throw new KoshaConfigError("searchMany queries must be strings or query objects");
+      const { text = "", ...o } = q as SearchQuery;
+      const mergedSignal = opts.signal && o.signal ? AbortSignal.any([opts.signal, o.signal]) : (o.signal ?? opts.signal);
+      return { text, o: { ...o, ...(mergedSignal ? { signal: mergedSignal } : {}) } };
     });
     const bodies = prepared.map(({ text, o }) => searchBody(text, o));
     const out: SearchOutcome<T>[] = new Array(prepared.length);
@@ -453,7 +484,7 @@ export class Namespace<T extends Record<string, unknown> = Record<string, unknow
   // Branches
   /** A copy-on-write branch; returns its handle. Sharded namespaces cannot be branched (the server's error is thrown). */
   async createBranch(name: string, o?: CallOptions): Promise<Namespace<T>> {
-    if (!name) throw new KoshaConfigError("branch name is empty");
+    if (typeof name !== "string" || !name.trim()) throw new KoshaConfigError("branch name is empty");
     await this.post("branch", { name }, o);
     const native = new (this.native.constructor as new (t: Transport, n: string) => NativeNamespace)(this.transport, name);
     return new Namespace<T>(this.transport, native, { types: this.types, ...(this.consistency ? { consistency: this.consistency } : {}) });

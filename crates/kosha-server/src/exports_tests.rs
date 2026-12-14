@@ -158,7 +158,12 @@ fn upload_urls_must_be_https_and_public() {
         false,
     )
     .unwrap();
-    assert_eq!(ok.addr, "93.184.216.34:8443".parse().unwrap());
+    assert_eq!(
+        ok.addr,
+        "93.184.216.34:8443"
+            .parse::<std::net::SocketAddr>()
+            .unwrap()
+    );
     assert!(validate_upload_url("https://[2606:2800:220:1::1]/x", false).is_ok());
     // Loopback over http only with the test switch.
     assert!(validate_upload_url("http://127.0.0.1:9/x", true).is_ok());

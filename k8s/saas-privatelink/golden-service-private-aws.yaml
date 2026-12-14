@@ -1,0 +1,21 @@
+apiVersion: v1
+kind: Service
+metadata:
+  annotations:
+    service.beta.kubernetes.io/aws-load-balancer-cross-zone-load-balancing-enabled: "true"
+    service.beta.kubernetes.io/aws-load-balancer-nlb-target-type: ip
+    service.beta.kubernetes.io/aws-load-balancer-proxy-protocol: '*'
+    service.beta.kubernetes.io/aws-load-balancer-scheme: internal
+    service.beta.kubernetes.io/aws-load-balancer-subnets: REPLACE_WITH_PRIVATELINK_SUBNET_IDS
+    service.beta.kubernetes.io/aws-load-balancer-type: external
+  name: kosha-private-aws
+  namespace: kosha-saas
+spec:
+  ports:
+  - name: https
+    port: 443
+    targetPort: private
+  selector:
+    app: kosha
+    role: query
+  type: LoadBalancer

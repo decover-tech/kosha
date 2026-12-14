@@ -24,9 +24,11 @@ use std::path::Path;
 
 use kosha_core::branch::BranchInfo;
 use kosha_core::deletes::{DeletionSnapshot, DeletionVector};
-use kosha_core::sharding::{shard_namespace, shard_namespaces, MAX_SHARDS};
+use kosha_core::sharding::{shard_for_document, shard_namespace, shard_namespaces, MAX_SHARDS};
 use kosha_core::split::{grow_targets_for_old_shard, has_live_docs, RoaringBitmap};
-use kosha_core::{KoshaError, Manifest, ManifestCasOp, ManifestEntry, NamespaceId, SegmentId};
+use kosha_core::{
+    KoshaError, Manifest, ManifestCasOp, ManifestEntry, NamespaceId, SegmentId, VersionedTombstone,
+};
 
 use crate::{api_error, publication_error, read_only_rejection, server_error, AppState, ErrorCode};
 
@@ -391,6 +393,16 @@ pub(crate) fn split_nonempty_namespace(
             });
             local_replacements.push((root.clone(), new_root));
 
+            let mut shard_versioned_tombstones: HashMap<u32, BTreeMap<String, VersionedTombstone>> =
+                HashMap::new();
+            for (doc_id, tomb) in &final_root.versioned_tombstones {
+                let target = shard_for_document(doc_id, shards);
+                shard_versioned_tombstones
+                    .entry(target)
+                    .or_default()
+                    .insert(doc_id.clone(), tomb.clone());
+            }
+
             for (i, shard_ns) in shard_ids.iter().enumerate() {
                 let shard_idx = i as u32;
                 let expected_ver = expected_shard_vers[i];
@@ -439,6 +451,9 @@ pub(crate) fn split_nonempty_namespace(
                     wal_origin: None,
                     wal_checkpoints: Default::default(),
                     tombstones,
+                    versioned_tombstones: shard_versioned_tombstones
+                        .remove(&shard_idx)
+                        .unwrap_or_default(),
                     deletion_vectors: Default::default(),
                     deletion_snapshot: None,
                     schema: final_root.schema.clone(),
@@ -631,6 +646,7 @@ pub(crate) fn grow_sharded_namespace(
                 masks: HashMap<SegmentId, RoaringBitmap>,
                 footer_crc32: HashMap<SegmentId, u32>,
                 footers: HashMap<SegmentId, std::sync::Arc<kosha_core::Footer>>,
+                versioned_tombstones: BTreeMap<String, VersionedTombstone>,
             }
             impl NewShardAccum {
                 fn new() -> Self {
@@ -641,6 +657,7 @@ pub(crate) fn grow_sharded_namespace(
                         masks: HashMap::new(),
                         footer_crc32: HashMap::new(),
                         footers: HashMap::new(),
+                        versioned_tombstones: BTreeMap::new(),
                     }
                 }
                 fn add_segment(
@@ -702,7 +719,8 @@ pub(crate) fn grow_sharded_namespace(
                 let Some(old_manifest) = snapshots.get(old_ns) else {
                     continue;
                 };
-                if old_manifest.segments.is_empty() {
+                if old_manifest.segments.is_empty() && old_manifest.versioned_tombstones.is_empty()
+                {
                     continue;
                 }
                 upload_manifest_now(state, old_ns, old_manifest)?;
@@ -715,6 +733,17 @@ pub(crate) fn grow_sharded_namespace(
                 let mut kept_homes: HashMap<SegmentId, NamespaceId> = HashMap::new();
                 let mut kept_crc: HashMap<SegmentId, u32> = HashMap::new();
                 let mut kept_footers = HashMap::new();
+                let mut kept_versioned_tombstones: BTreeMap<String, VersionedTombstone> =
+                    BTreeMap::new();
+                for (doc_id, tomb) in &old_manifest.versioned_tombstones {
+                    let target = shard_for_document(doc_id, new_shards);
+                    if target == old_idx {
+                        kept_versioned_tombstones.insert(doc_id.clone(), tomb.clone());
+                    } else if let Some(acc) = new_accum.get_mut(&target) {
+                        acc.versioned_tombstones
+                            .insert(doc_id.clone(), tomb.clone());
+                    }
+                }
                 let mut retired = old_manifest.retired.clone();
                 let next_old_ver = old_manifest.version.max(expected_ver) + 1;
 
@@ -824,6 +853,7 @@ pub(crate) fn grow_sharded_namespace(
                     wal_origin: old_manifest.wal_origin.clone(),
                     wal_checkpoints: old_manifest.wal_checkpoints.clone(),
                     tombstones: kept_tombstones,
+                    versioned_tombstones: kept_versioned_tombstones,
                     deletion_vectors: Default::default(),
                     deletion_snapshot: None,
                     schema: final_root
@@ -895,6 +925,7 @@ pub(crate) fn grow_sharded_namespace(
                     wal_origin: None,
                     wal_checkpoints: Default::default(),
                     tombstones,
+                    versioned_tombstones: acc.versioned_tombstones,
                     deletion_vectors: Default::default(),
                     deletion_snapshot: None,
                     schema: final_root.schema.clone(),

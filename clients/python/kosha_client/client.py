@@ -39,9 +39,12 @@ logger = logging.getLogger(__name__)
 # Clauses ``_to_filter`` translates, in filter or query context.
 FILTER_KINDS = frozenset({
     "match_all", "term", "terms", "range", "exists", "prefix", "bool", "ids", "nested",
+    "geo_distance", "geo_bounding_box", "geo_polygon",
 })
 # Full-text leaves ``_text_leaf`` translates.
-TEXT_QUERY_KINDS = frozenset({"match", "multi_match", "match_phrase", "wildcard"})
+TEXT_QUERY_KINDS = frozenset({
+    "match", "multi_match", "match_phrase", "match_phrase_prefix", "match_bool_prefix", "wildcard",
+})
 # Positional queries ``_span_filter`` translates to a ``spans`` filter (#716).
 SPAN_QUERY_KINDS = frozenset({
     "span_term", "span_near", "span_or", "span_multi", "span_not", "span_first", "intervals",
@@ -709,6 +712,15 @@ class KoshaClient:
         if kind == "prefix":
             return cls._prefix_filter(clause, spec)
 
+        if kind == "geo_distance":
+            return cls._geo_distance_filter(clause, spec)
+
+        if kind == "geo_bounding_box":
+            return cls._geo_bounding_box_filter(clause, spec)
+
+        if kind == "geo_polygon":
+            return cls._geo_polygon_filter(clause, spec)
+
         if kind == "nested":
             # One element of the objects at `path` has to pass the inner
             # query on its own (#717). It runs as a filter: `score_mode`
@@ -978,8 +990,40 @@ class KoshaClient:
         return out, operator
 
     @classmethod
+    def _parse_max_expansions(cls, raw: Any) -> int:
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            try:
+                if isinstance(raw, bool):
+                    raise ValueError
+                val = int(raw)
+            except (TypeError, ValueError):
+                raise cls._unsupported(f"max_expansions {raw!r}") from None
+        else:
+            val = raw
+        if val < 1:
+            raise cls._unsupported(f"max_expansions {raw!r} (must be >= 1)")
+        return val
+
+    @classmethod
+    def _parse_bool_prefix_options(cls, value: dict, out: dict) -> None:
+        out["operator"] = str(value.get("operator", "or")).lower()
+        if "fuzziness" in value and value["fuzziness"] is not None:
+            fz = value["fuzziness"]
+            if isinstance(fz, str) and fz.isdigit():
+                fz = int(fz)
+            out["fuzziness"] = fz
+        if "prefix_length" in value and value["prefix_length"] is not None:
+            out["prefix_length"] = int(value["prefix_length"])
+        if "max_expansions" in value and value["max_expansions"] is not None:
+            out["max_expansions"] = cls._parse_max_expansions(value["max_expansions"])
+        if "fuzzy_transpositions" in value and value["fuzzy_transpositions"] is not None:
+            out["transpositions"] = bool(value["fuzzy_transpositions"])
+        elif "transpositions" in value and value["transpositions"] is not None:
+            out["transpositions"] = bool(value["transpositions"])
+
+    @classmethod
     def _text_leaf(cls, clause: dict) -> tuple[str, Any] | None:
-        """``("text"|"phrase"|"wildcard", payload)`` for a full-text leaf.
+        """``("text"|"phrase"|"match_bool_prefix"|"wildcard", payload)`` for a full-text leaf.
 
         A text payload is ``(text, operator, fields)``: ``fields`` are the
         Kosha field specs (``"title^2"``) the clause searches, ``()`` for
@@ -1009,14 +1053,70 @@ class KoshaClient:
         if kind == "multi_match":
             spec = spec or {}
             kind_of = spec.get("type", "best_fields")
-            if kind_of not in ("best_fields", "most_fields", "cross_fields"):
-                raise cls._unsupported(f"multi_match type {kind_of!r}")
             fields = tuple(str(f) for f in cls._as_list(spec.get("fields")))
-            return "text", (
-                str(spec.get("query", "")),
-                str(spec.get("operator", "or")).lower(),
-                () if any(cls._is_all_fields(f) for f in fields) else fields,
-            )
+            fields = () if any(cls._is_all_fields(f) for f in fields) else fields
+            if kind_of in ("best_fields", "most_fields", "cross_fields"):
+                return "text", (
+                    str(spec.get("query", "")),
+                    str(spec.get("operator", "or")).lower(),
+                    fields,
+                )
+            if kind_of == "bool_prefix":
+                extra = set(spec) - {
+                    "query", "fields", "type", "operator", "fuzziness",
+                    "prefix_length", "max_expansions", "fuzzy_transpositions",
+                    "transpositions", "boost", "_name",
+                }
+                if extra:
+                    raise cls._unsupported(f"multi_match option(s) {sorted(extra)}")
+                out: dict = {"query": str(spec.get("query", ""))}
+                if len(fields) == 1:
+                    out["field"] = fields[0]
+                elif fields:
+                    out["fields"] = list(fields)
+                else:
+                    out["field"] = ""
+                cls._parse_bool_prefix_options(spec, out)
+                return "match_bool_prefix", out
+            if kind_of == "phrase_prefix":
+                extra = set(spec) - {
+                    "query", "fields", "type", "slop", "max_expansions", "boost", "_name",
+                }
+                if extra:
+                    raise cls._unsupported(f"multi_match option(s) {sorted(extra)}")
+                plain_fields = list(dict.fromkeys(f.split("^", 1)[0] for f in fields))
+                out = {
+                    "field": plain_fields[0] if plain_fields else "",
+                    "phrase": str(spec.get("query", "")),
+                    "slop": int(spec.get("slop", 0) or 0),
+                    "last_as_prefix": True,
+                }
+                if len(plain_fields) > 1:
+                    out["fields"] = plain_fields
+                if spec.get("max_expansions") is not None:
+                    out["max_expansions"] = cls._parse_max_expansions(spec["max_expansions"])
+                return "phrase", out
+            raise cls._unsupported(f"multi_match type {kind_of!r}")
+        if kind == "match_bool_prefix":
+            for field, value in (spec or {}).items():
+                out = {}
+                if isinstance(value, dict):
+                    extra = set(value) - {
+                        "query", "operator", "fuzziness", "prefix_length",
+                        "max_expansions", "fuzzy_transpositions", "transpositions",
+                        "boost", "_name",
+                    }
+                    if extra:
+                        raise cls._unsupported(f"match_bool_prefix option(s) {sorted(extra)}")
+                    out["field"] = cls._field_spec(field, value.get("boost", 1))
+                    out["query"] = str(value.get("query", ""))
+                    cls._parse_bool_prefix_options(value, out)
+                else:
+                    out["field"] = "" if cls._is_all_fields(field) else field
+                    out["query"] = str(value)
+                    out["operator"] = "or"
+                return "match_bool_prefix", out
+            return None
         if kind == "match_phrase":
             for field, value in (spec or {}).items():
                 if isinstance(value, dict):
@@ -1026,6 +1126,28 @@ class KoshaClient:
                         "slop": int(value.get("slop", 0) or 0),
                     }
                 return "phrase", {"field": field, "phrase": str(value), "slop": 0}
+            return None
+        if kind == "match_phrase_prefix":
+            for field, value in (spec or {}).items():
+                if isinstance(value, dict):
+                    extra = set(value) - {"query", "slop", "max_expansions", "boost", "_name"}
+                    if extra:
+                        raise cls._unsupported(f"match_phrase_prefix option(s) {sorted(extra)}")
+                    out = {
+                        "field": field,
+                        "phrase": str(value.get("query", "")),
+                        "slop": int(value.get("slop", 0) or 0),
+                        "last_as_prefix": True,
+                    }
+                    if value.get("max_expansions") is not None:
+                        out["max_expansions"] = cls._parse_max_expansions(value["max_expansions"])
+                    return "phrase", out
+                return "phrase", {
+                    "field": field,
+                    "phrase": str(value),
+                    "slop": 0,
+                    "last_as_prefix": True,
+                }
             return None
         if kind == "wildcard":
             for field, value in (spec or {}).items():
@@ -1099,6 +1221,7 @@ class KoshaClient:
             "required_text": [],   # [(text, operator, fields)] every one must match
             "any_text": [],        # [(text, operator, fields)] at least one must match
             "phrase": None,
+            "match_bool_prefix": None,
             "wildcard": None,
             "knn": None,
             "fuzzy": None,         # ({FuzzyQuery}, operator)
@@ -1190,6 +1313,8 @@ class KoshaClient:
                 for name in dict.fromkeys(names)
             ]
         elif what == "phrase":
+            if payload.get("last_as_prefix"):
+                raise cls._unsupported("a match_phrase_prefix clause inside a boolean text query")
             names = payload.get("fields") or [payload["field"]]
             clauses = []
             for name in names:
@@ -1197,6 +1322,26 @@ class KoshaClient:
                 if payload.get("slop"):
                     body["slop"] = int(payload["slop"])
                 clauses.append({"contains_token_sequence": body})
+        elif what == "match_bool_prefix":
+            if "fuzziness" in payload:
+                raise cls._unsupported("a fuzzy match_bool_prefix clause inside a boolean text query")
+            mode = "all" if payload.get("operator") == "and" else "any"
+            raw_fields = payload.get("fields") or [payload.get("field", "")]
+            names = [
+                "_all" if cls._is_all_fields(f) else f.split("^", 1)[0]
+                for f in raw_fields
+            ]
+            clauses = [
+                {
+                    "contains_tokens": {
+                        "field": name,
+                        "text": payload["query"],
+                        "mode": mode,
+                        "last_as_prefix": True,
+                    }
+                }
+                for name in dict.fromkeys(names)
+            ]
         else:
             raise cls._unsupported(f"a {what} clause inside a boolean text query")
         if len(clauses) == 1:
@@ -1253,6 +1398,15 @@ class KoshaClient:
                 for name in payload.get("fields") or [payload["field"]]:
                     if w > 0 and payload["phrase"].strip():
                         out.append({"bm25": {"field": name, "query": payload["phrase"]}, "weight": w})
+            elif what == "match_bool_prefix":
+                w = weight * cls._clause_boost(clause)
+                qtext = payload.get("query", "")
+                raw_fields = payload.get("fields") or [payload.get("field", "")]
+                for spec_ in raw_fields:
+                    name, _, boost = spec_.partition("^")
+                    fw = w * float(boost or 1)
+                    if fw > 0 and qtext.strip():
+                        out.append({"bm25": {"field": name or "_all", "query": qtext}, "weight": fw})
             return
         if kind != "bool":
             return
@@ -1317,6 +1471,12 @@ class KoshaClient:
                     # No terms: matches nothing (OpenSearch's default
                     # `zero_terms_query: none`), not everything.
                     plan["match_none"] = True
+            elif what == "match_bool_prefix":
+                if not payload.get("query", "").strip():
+                    if required:
+                        plan["match_none"] = True
+                else:
+                    cls._set_once(plan, "match_bool_prefix", payload)
             else:
                 cls._set_once(plan, what, payload)
             return
@@ -1396,9 +1556,41 @@ class KoshaClient:
                 plan["required_text"].append(distinct[0])
             else:
                 plan["any_text"].extend(distinct)
+        elif what == "match_bool_prefix":
+            same = {
+                (
+                    p.get("query"),
+                    p.get("operator"),
+                    p.get("fuzziness"),
+                    p.get("prefix_length"),
+                    p.get("max_expansions"),
+                    p.get("transpositions"),
+                )
+                for _, p in leaves
+            }
+            if len(same) > 1:
+                raise cls._unsupported("a should group of different match_bool_prefix clauses")
+            chosen = dict(leaves[0][1])
+            fields_list: list[str] = []
+            for _, p in leaves:
+                if p.get("fields"):
+                    fields_list.extend(p["fields"])
+                elif p.get("field"):
+                    fields_list.append(p["field"])
+            fields_list = list(dict.fromkeys(fields_list))
+            if len(fields_list) > 1:
+                chosen.pop("field", None)
+                chosen["fields"] = fields_list
+            cls._set_once(plan, "match_bool_prefix", chosen)
         else:
             same = {
-                (p.get("phrase", p.get("pattern")), p.get("slop", 0)) for _, p in leaves
+                (
+                    p.get("phrase", p.get("pattern")),
+                    p.get("slop", 0),
+                    bool(p.get("last_as_prefix", False)),
+                    p.get("max_expansions"),
+                )
+                for _, p in leaves
             }
             if len(same) > 1:
                 raise cls._unsupported(f"a should group of different {what} clauses")
@@ -1596,6 +1788,10 @@ class KoshaClient:
         text, operator, fields = cls._resolve_text(plan)
         if plan["phrase"] and text:
             raise cls._unsupported("a phrase and separate query text in one query")
+        if plan["match_bool_prefix"] and (
+            text or plan["phrase"] or plan["wildcard"] or plan["fuzzy"]
+        ):
+            raise cls._unsupported("match_bool_prefix combined with another lexical query")
 
         search_after = body.get("search_after")
         kosha: dict = {
@@ -1629,6 +1825,8 @@ class KoshaClient:
             kosha["knn"] = plan["knn"]
         if plan.get("fuzzy"):
             kosha["fuzzy"], kosha["operator"] = plan["fuzzy"]
+        if plan.get("match_bool_prefix"):
+            kosha["match_bool_prefix"] = plan["match_bool_prefix"]
         if plan.get("script_score"):
             # Every hit of the inner query is scored by similarity in
             # OpenSearch; Kosha returns the nearest ones, so ask for at
@@ -1638,7 +1836,13 @@ class KoshaClient:
             kosha["knn"]["num_candidates"] = max(kosha["knn"]["num_candidates"], depth)
         if plan.get("match_none"):
             kosha["filter"] = {"bool": {"must_not": [{"match_all": {}}]}}
-        if not any(kosha.get(k) for k in ("query_text", "filter", "match_phrase", "wildcard", "knn", "fuzzy")):
+        if not any(
+            kosha.get(k)
+            for k in (
+                "query_text", "filter", "match_phrase", "match_bool_prefix",
+                "wildcard", "knn", "fuzzy",
+            )
+        ):
             # `match_all` or no query: every document, as in OpenSearch. A
             # Kosha search with neither text nor a filter matches nothing.
             kosha["filter"] = {"match_all": {}}
@@ -1913,6 +2117,257 @@ class KoshaClient:
             out[name] = translated
         return out
 
+    _GEO_UNITS = frozenset({
+        "m", "meters", "km", "kilometers", "cm", "mm",
+        "mi", "miles", "yd", "yards", "ft", "feet",
+        "in", "inch", "inches", "nmi", "NM", "nauticalmiles",
+    })
+    _MAX_GEO_POLYGON_VERTICES = 10_000
+
+    @classmethod
+    def _finite_geo_num(cls, value: Any) -> float | None:
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, (int, float)):
+            x = float(value)
+        elif isinstance(value, str):
+            try:
+                x = float(value.strip())
+            except ValueError:
+                return None
+        else:
+            return None
+        if x != x or x in (float("inf"), float("-inf")):
+            return None
+        return x
+
+    @classmethod
+    def _parse_geo_point(cls, value: Any) -> tuple[float, float] | None:
+        if isinstance(value, dict):
+            if set(value) != {"lat", "lon"}:
+                return None
+            lat = cls._finite_geo_num(value.get("lat"))
+            lon = cls._finite_geo_num(value.get("lon"))
+        elif isinstance(value, (list, tuple)) and len(value) == 2:
+            lon = cls._finite_geo_num(value[0]) if not isinstance(value[0], str) else None
+            lat = cls._finite_geo_num(value[1]) if not isinstance(value[1], str) else None
+        elif isinstance(value, str):
+            s = value.strip()
+            if s.startswith("{") or s.startswith("["):
+                try:
+                    return cls._parse_geo_point(json.loads(s))
+                except ValueError:
+                    return None
+            if "," not in s:
+                return None
+            a, b = s.split(",", 1)
+            lat = cls._finite_geo_num(a)
+            lon = cls._finite_geo_num(b)
+        else:
+            return None
+        if lat is None or lon is None or not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+            return None
+        return (lat, lon)
+
+    @classmethod
+    def _valid_geo_distance(cls, value: Any) -> bool:
+        if isinstance(value, bool):
+            return False
+        if isinstance(value, (int, float)):
+            x = float(value)
+            return x == x and x >= 0.0 and x != float("inf")
+        if isinstance(value, str):
+            s = value.strip()
+            m = re.match(r"^([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)\s*([A-Za-z]*)$", s)
+            if not m:
+                return False
+            num = float(m.group(1))
+            unit = m.group(2)
+            return num == num and num >= 0.0 and num != float("inf") and (unit == "" or unit in cls._GEO_UNITS)
+        return False
+
+    @classmethod
+    def _geo_distance_filter(cls, clause: dict, spec: Any) -> dict:
+        if not isinstance(spec, dict) or "distance" not in spec:
+            raise cls._unsupported(f"geo_distance without distance {clause!r}")
+        distance = spec["distance"]
+        if not cls._valid_geo_distance(distance):
+            raise cls._unsupported(f"geo_distance distance {distance!r}")
+        ignored = {"distance", "distance_type", "validation_method", "ignore_unmapped", "_name", "boost"}
+        fields = [(k, v) for k, v in spec.items() if k not in ignored]
+        if len(fields) != 1 or not isinstance(fields[0][0], str) or not fields[0][0].strip():
+            raise cls._unsupported(f"geo_distance clause {clause!r}")
+        field, raw_pt = fields[0]
+        pt = cls._parse_geo_point(raw_pt)
+        if pt is None:
+            raise cls._unsupported(f"geo_distance point {raw_pt!r}")
+        return {"geo_distance": {"distance": distance, field: {"lat": pt[0], "lon": pt[1]}}}
+
+    @classmethod
+    def _geo_bounding_box_filter(cls, clause: dict, spec: Any) -> dict:
+        if not isinstance(spec, dict):
+            raise cls._unsupported(f"geo_bounding_box clause {clause!r}")
+        ignored = {"validation_method", "type", "ignore_unmapped", "_name", "boost"}
+        fields = [(k, v) for k, v in spec.items() if k not in ignored]
+        if len(fields) != 1 or not isinstance(fields[0][0], str) or not fields[0][0].strip():
+            raise cls._unsupported(f"geo_bounding_box clause {clause!r}")
+        field, raw_box = fields[0]
+        if not isinstance(raw_box, dict):
+            raise cls._unsupported(f"geo_bounding_box {raw_box!r}")
+        if "top_left" in raw_box or "bottom_right" in raw_box:
+            if set(raw_box) != {"top_left", "bottom_right"}:
+                raise cls._unsupported(f"geo_bounding_box corners {raw_box!r}")
+            tl = cls._parse_geo_point(raw_box["top_left"])
+            br = cls._parse_geo_point(raw_box["bottom_right"])
+            if tl is None or br is None:
+                raise cls._unsupported(f"geo_bounding_box corners {raw_box!r}")
+            top, left = tl
+            bottom, right = br
+        elif "top_right" in raw_box or "bottom_left" in raw_box:
+            if set(raw_box) != {"top_right", "bottom_left"}:
+                raise cls._unsupported(f"geo_bounding_box corners {raw_box!r}")
+            tr = cls._parse_geo_point(raw_box["top_right"])
+            bl = cls._parse_geo_point(raw_box["bottom_left"])
+            if tr is None or bl is None:
+                raise cls._unsupported(f"geo_bounding_box corners {raw_box!r}")
+            top, right = tr
+            bottom, left = bl
+        else:
+            extra = set(raw_box) - {"top", "left", "bottom", "right"}
+            if extra:
+                raise cls._unsupported(f"geo_bounding_box option(s) {sorted(extra)}")
+            if set(raw_box) != {"top", "left", "bottom", "right"}:
+                raise cls._unsupported(f"geo_bounding_box bounds {raw_box!r}")
+            top = cls._finite_geo_num(raw_box["top"])
+            left = cls._finite_geo_num(raw_box["left"])
+            bottom = cls._finite_geo_num(raw_box["bottom"])
+            right = cls._finite_geo_num(raw_box["right"])
+            if (
+                top is None or bottom is None or left is None or right is None
+                or not (-90.0 <= top <= 90.0 and -90.0 <= bottom <= 90.0)
+                or not (-180.0 <= left <= 180.0 and -180.0 <= right <= 180.0)
+            ):
+                raise cls._unsupported(f"geo_bounding_box bounds {raw_box!r}")
+        if top < bottom:
+            raise cls._unsupported(f"geo_bounding_box top ({top}) < bottom ({bottom})")
+        return {
+            "geo_bounding_box": {
+                field: {
+                    "top_left": {"lat": top, "lon": left},
+                    "bottom_right": {"lat": bottom, "lon": right},
+                }
+            }
+        }
+
+    @classmethod
+    def _geo_polygon_filter(cls, clause: dict, spec: Any) -> dict:
+        if not isinstance(spec, dict):
+            raise cls._unsupported(f"geo_polygon clause {clause!r}")
+        ignored = {"validation_method", "ignore_unmapped", "_name", "boost"}
+        fields = [(k, v) for k, v in spec.items() if k not in ignored]
+        if len(fields) != 1 or not isinstance(fields[0][0], str) or not fields[0][0].strip():
+            raise cls._unsupported(f"geo_polygon clause {clause!r}")
+        field, raw = fields[0]
+        points: list[tuple[float, float]] = []
+        if isinstance(raw, list):
+            raw_pts = raw
+        elif isinstance(raw, dict) and "points" in raw:
+            extra = set(raw) - {"points"}
+            if extra:
+                raise cls._unsupported(f"geo_polygon option(s) {sorted(extra)}")
+            if not isinstance(raw["points"], list):
+                raise cls._unsupported(f"geo_polygon points {raw['points']!r}")
+            raw_pts = raw["points"]
+        elif isinstance(raw, dict) and "type" in raw:
+            if raw.get("type") != "Polygon":
+                raise cls._unsupported(f"geo_polygon GeoJSON type {raw.get('type')!r}")
+            extra = set(raw) - {"type", "coordinates"}
+            if extra:
+                raise cls._unsupported(f"geo_polygon GeoJSON option(s) {sorted(extra)}")
+            coords = raw.get("coordinates")
+            if not isinstance(coords, list) or len(coords) != 1 or not isinstance(coords[0], list):
+                raise cls._unsupported("geo_polygon GeoJSON requires a single outer ring without holes")
+            outer = coords[0]
+            if len(outer) > cls._MAX_GEO_POLYGON_VERTICES + 1:
+                raise cls._unsupported("geo_polygon exceeds vertex limit")
+            for pos in outer:
+                if not isinstance(pos, (list, tuple)) or len(pos) != 2:
+                    raise cls._unsupported(f"geo_polygon GeoJSON position {pos!r}")
+                if isinstance(pos[0], (bool, str)) or isinstance(pos[1], (bool, str)):
+                    raise cls._unsupported(f"geo_polygon GeoJSON position {pos!r}")
+                lon = cls._finite_geo_num(pos[0])
+                lat = cls._finite_geo_num(pos[1])
+                if lon is None or lat is None or not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+                    raise cls._unsupported(f"geo_polygon coordinate {pos!r}")
+                points.append((lat, lon))
+            raw_pts = None
+        else:
+            raise cls._unsupported(f"geo_polygon {raw!r}")
+        if raw_pts is not None:
+            if len(raw_pts) > cls._MAX_GEO_POLYGON_VERTICES + 1:
+                raise cls._unsupported("geo_polygon exceeds vertex limit")
+            for item in raw_pts:
+                pt = cls._parse_geo_point(item)
+                if pt is None:
+                    raise cls._unsupported(f"geo_polygon point {item!r}")
+                points.append(pt)
+        while len(points) > 1 and points[-1] == points[0]:
+            points.pop()
+        if len(points) < 3 or len(points) > cls._MAX_GEO_POLYGON_VERTICES:
+            raise cls._unsupported(
+                f"geo_polygon requires between 3 and {cls._MAX_GEO_POLYGON_VERTICES} vertices, got {len(points)}"
+            )
+        return {
+            "geo_polygon": {
+                field: {"points": [{"lat": lat, "lon": lon} for lat, lon in points]}
+            }
+        }
+
+    @classmethod
+    def _geo_distance_sort(cls, spec: Any) -> dict:
+        if not isinstance(spec, dict):
+            raise cls._unsupported(f"_geo_distance sort {spec!r}")
+        options = {"order", "unit", "missing", "mode", "distance_type", "ignore_unmapped"}
+        fields = [(k, v) for k, v in spec.items() if k not in options]
+        if len(fields) != 1 or not isinstance(fields[0][0], str) or not fields[0][0].strip():
+            raise cls._unsupported(f"_geo_distance sort {spec!r}")
+        field, raw_pt = fields[0]
+        if field in ("_id", "_score", "_geo_distance"):
+            raise cls._unsupported(f"_geo_distance sort field {field!r}")
+        pt = cls._parse_geo_point(raw_pt)
+        if pt is None:
+            raise cls._unsupported(f"_geo_distance sort point {raw_pt!r}")
+        raw_order = spec.get("order")
+        if raw_order is None:
+            order = "asc"
+        elif isinstance(raw_order, str) and raw_order.lower() in ("asc", "desc"):
+            order = raw_order.lower()
+        else:
+            raise cls._unsupported(f"_geo_distance sort order {raw_order!r}")
+        raw_unit = spec.get("unit")
+        if raw_unit is None:
+            unit = "m"
+        elif isinstance(raw_unit, str) and raw_unit.strip() in cls._GEO_UNITS:
+            unit = raw_unit.strip()
+        else:
+            raise cls._unsupported(f"_geo_distance sort unit {raw_unit!r}")
+        out: dict[str, Any] = {field: {"lat": pt[0], "lon": pt[1]}, "order": order, "unit": unit}
+        if spec.get("missing") is not None:
+            if spec["missing"] not in ("_first", "_last"):
+                raise cls._unsupported(f"_geo_distance sort missing {spec['missing']!r}")
+            out["missing"] = spec["missing"]
+        if spec.get("mode") is not None:
+            m = spec["mode"]
+            if not isinstance(m, str) or m.lower() not in ("min", "max"):
+                raise cls._unsupported(f"_geo_distance sort mode {m!r}")
+            out["mode"] = m.lower()
+        if spec.get("distance_type") is not None:
+            if spec["distance_type"] not in ("arc", "plane"):
+                raise cls._unsupported(f"_geo_distance sort distance_type {spec['distance_type']!r}")
+        if spec.get("ignore_unmapped") is not None and not isinstance(spec["ignore_unmapped"], bool):
+            raise cls._unsupported(f"_geo_distance sort ignore_unmapped {spec['ignore_unmapped']!r}")
+        return {"_geo_distance": out}
+
     @staticmethod
     def _extract_sort(body: dict | None) -> list[dict] | None:
         """Translate OpenSearch ``sort`` into Kosha ``SortSpec`` objects.
@@ -1937,6 +2392,11 @@ class KoshaClient:
             if isinstance(entry, str):
                 entry = {entry: "asc"}
             if not isinstance(entry, dict):
+                continue
+            if "_geo_distance" in entry:
+                if len(entry) != 1:
+                    raise KoshaClient._unsupported(f"_geo_distance sort with sibling fields {entry!r}")
+                out.append(KoshaClient._geo_distance_sort(entry["_geo_distance"]))
                 continue
             spec: dict[str, dict[str, str]] = {}
             for field, val in entry.items():
@@ -1986,6 +2446,9 @@ class KoshaClient:
                 "_score": score,
                 "_source": source,
             }
+            # Raw vector distance for kNN hits (#815).
+            if k_hit.get("distance") is not None:
+                hit["_distance"] = k_hit["distance"]
             # Reranked requests: the search-stage score (RRF for hybrid)
             # and the reranker's score; ``_score`` is the latter unless
             # the rerank degraded.
@@ -2003,16 +2466,20 @@ class KoshaClient:
             if sort:
                 # The values this hit sorted by, in sort-key order: what a
                 # caller passes back as ``search_after`` for the next page.
-                values = []
-                for spec in sort:
-                    for field in spec:
-                        if field == "_id":
-                            values.append(doc_id)
-                        elif field == "_score":
-                            values.append(score)
-                        else:
-                            values.append(source.get(field))
-                hit["sort"] = values
+                native_sort = k_hit.get("sort")
+                if isinstance(native_sort, list):
+                    hit["sort"] = list(native_sort)
+                else:
+                    values = []
+                    for spec in sort:
+                        for field in spec:
+                            if field == "_id":
+                                values.append(doc_id)
+                            elif field == "_score":
+                                values.append(score)
+                            else:
+                                values.append(source.get(field))
+                    hit["sort"] = values
             if collapse_field:
                 base = collapse_field
                 for suffix in (".keyword", ".raw"):
@@ -3113,7 +3580,7 @@ class IndexOps:
         self._client = client
 
     # Elasticsearch mapping type -> proto ``FieldType`` name. Types not
-    # listed here (object, nested, geo_point, ...) have no Kosha equivalent
+    # listed here (geo_shape, ip, ...) have no Kosha equivalent
     # and are left out of the schema rather than guessed.
     _FIELD_TYPES_FROM_ES = {
         "text": "FIELD_TYPE_TEXT",
@@ -3133,6 +3600,7 @@ class IndexOps:
         "boolean": "FIELD_TYPE_BOOLEAN",
         "knn_vector": "FIELD_TYPE_VECTOR",
         "dense_vector": "FIELD_TYPE_VECTOR",
+        "geo_point": "FIELD_TYPE_GEO_POINT",
     }
 
     @staticmethod
@@ -3143,17 +3611,53 @@ class IndexOps:
             ignore = (ignore,)
         return {int(code) for code in ignore}
 
+    _LANGUAGE_ANALYZERS = (
+        "arabic",
+        "danish",
+        "dutch",
+        "english",
+        "finnish",
+        "french",
+        "german",
+        "greek",
+        "hungarian",
+        "italian",
+        "norwegian",
+        "portuguese",
+        "romanian",
+        "russian",
+        "sinhala",
+        "spanish",
+        "swedish",
+        "tamil",
+        "turkish",
+    )
     _BUILTIN_ANALYZERS = {
         "standard": ["standard"],
         "whitespace": ["whitespace"],
         "keyword": ["keyword"],
         "english": ["standard", "stop", "stem"],
+        **{lang: [lang] for lang in _LANGUAGE_ANALYZERS if lang != "english"},
     }
     _TOKENIZERS = ("standard", "whitespace", "keyword", "path_hierarchy")
     _STEMMER_LANGUAGES = ("english", "porter", "light_english", "minimal_english")
 
+    @staticmethod
+    def _inline_synonym_set_name(index: str, filt: str) -> str:
+        def _clean(s: str) -> str:
+            return "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in s)
+
+        return f"_es_{_clean(index)}_{_clean(filt)}"[:120]
+
     @classmethod
-    def _analyzer_chain(cls, name: str, analysis: Any) -> dict:
+    def _analyzer_chain(
+        cls,
+        name: str,
+        analysis: Any,
+        *,
+        index_name: str = "default",
+        inline_synonyms: dict[str, list[str]] | None = None,
+    ) -> dict:
         """A mapping's ``analyzer`` name as a ``FieldSchema`` ``analyzer``
         chain (and ``stopwords``), resolving ``settings.analysis`` custom
         analyzers. A name that is neither is passed through for the server
@@ -3173,7 +3677,10 @@ class IndexOps:
             chain = list(cls._BUILTIN_ANALYZERS[kind])
             words = custom.get("stopwords")
             if isinstance(words, list):
-                if "stop" not in chain:
+                if "stop" not in chain and not any(
+                    isinstance(c, str) and (c.startswith("stop_") or c in cls._LANGUAGE_ANALYZERS)
+                    for c in chain
+                ):
                     chain.append("stop")
                 return {"analyzer": chain, "stopwords": [str(w) for w in words]}
             return {"analyzer": chain}
@@ -3181,17 +3688,38 @@ class IndexOps:
         if unknown:
             raise KoshaClient._unsupported(f"analyzer {name!r} option(s) {sorted(unknown)}")
         tokenizer = custom.get("tokenizer", "standard")
+        trailing_edge_ngram: str | None = None
         spec = (analysis.get("tokenizer") or {}).get(tokenizer)
         if isinstance(spec, dict):
-            options = set(spec) - {"type"}
-            if spec.get("type") == "path_hierarchy" and spec.get("delimiter", "/") == "/":
-                options -= {"delimiter"}
-            if options:
-                raise KoshaClient._unsupported(
-                    f"tokenizer {tokenizer!r} option(s) {sorted(options)}"
-                )
-            tokenizer = spec.get("type")
-        if tokenizer not in cls._TOKENIZERS:
+            tok_type = spec.get("type")
+            if tok_type in ("edge_ngram", "edgeNGram"):
+                options = set(spec) - {"type", "min_gram", "max_gram", "token_chars"}
+                if options:
+                    raise KoshaClient._unsupported(
+                        f"tokenizer {tokenizer!r} option(s) {sorted(options)}"
+                    )
+                min_g = int(spec.get("min_gram", 1))
+                max_g = int(spec.get("max_gram", 2))
+                if min_g < 1 or max_g < min_g or max_g > 64:
+                    raise KoshaClient._unsupported(
+                        f"tokenizer {tokenizer!r} invalid min_gram={min_g} max_gram={max_g}"
+                    )
+                token_chars = spec.get("token_chars")
+                tokenizer = "standard@2" if token_chars else "keyword"
+                trailing_edge_ngram = f"edge_ngram:{min_g}:{max_g}"
+            else:
+                options = set(spec) - {"type"}
+                if tok_type == "path_hierarchy" and spec.get("delimiter", "/") == "/":
+                    options -= {"delimiter"}
+                if options:
+                    raise KoshaClient._unsupported(
+                        f"tokenizer {tokenizer!r} option(s) {sorted(options)}"
+                    )
+                tokenizer = tok_type
+        if tokenizer in ("edge_ngram", "edgeNGram"):
+            tokenizer = "keyword"
+            trailing_edge_ngram = "edge_ngram:1:2"
+        if tokenizer not in cls._TOKENIZERS and tokenizer != "standard@2":
             raise KoshaClient._unsupported(f"tokenizer {tokenizer!r}")
         chain, out = [tokenizer], {}
         filters = custom.get("filter", [])
@@ -3200,88 +3728,215 @@ class IndexOps:
             kind = spec.get("type") if isinstance(spec, dict) else f
             if kind == "lowercase":
                 chain.append("lowercase")
+            elif kind == "asciifolding":
+                chain.append("asciifolding")
             elif kind == "stop":
-                chain.append("stop")
                 words = spec.get("stopwords") if isinstance(spec, dict) else None
-                if isinstance(words, list):
-                    out["stopwords"] = [str(w) for w in words]
-            elif kind == "porter_stem" or (
-                kind in ("stemmer", "snowball")
-                and str((spec or {}).get("language", (spec or {}).get("name", "english"))).lower()
-                in cls._STEMMER_LANGUAGES
-            ):
+                if isinstance(words, str) and words.startswith("_") and words.endswith("_"):
+                    lang = words[1:-1].lower()
+                    if lang == "english":
+                        chain.append("stop")
+                    elif lang == "none":
+                        chain.append("stop")
+                        out["stopwords"] = []
+                    elif lang in cls._LANGUAGE_ANALYZERS:
+                        chain.append(f"stop_{lang}")
+                    else:
+                        raise KoshaClient._unsupported(f"stopwords {words!r} in {f!r}")
+                else:
+                    chain.append("stop")
+                    if isinstance(words, list):
+                        out["stopwords"] = [str(w) for w in words]
+            elif kind == "porter_stem":
                 chain.append("stem")
+            elif kind in ("stemmer", "snowball"):
+                lang = str((spec or {}).get("language", (spec or {}).get("name", "english"))).lower()
+                if lang in cls._STEMMER_LANGUAGES:
+                    chain.append("stem")
+                elif lang in cls._LANGUAGE_ANALYZERS:
+                    chain.append(f"stem_{lang}")
+                else:
+                    raise KoshaClient._unsupported(f"token filter {f!r}")
+            elif kind in ("edge_ngram", "edgeNGram"):
+                if isinstance(spec, dict):
+                    extra = set(spec) - {"type", "min_gram", "max_gram", "preserve_original"}
+                    if extra:
+                        raise KoshaClient._unsupported(
+                            f"token filter {f!r} option(s) {sorted(extra)}"
+                        )
+                    min_g = int(spec.get("min_gram", 1))
+                    max_g = int(spec.get("max_gram", 2))
+                    po = bool(spec.get("preserve_original", False))
+                else:
+                    min_g, max_g, po = 1, 2, False
+                if min_g < 1 or max_g < min_g or max_g > 64:
+                    raise KoshaClient._unsupported(
+                        f"token filter {f!r} invalid min_gram={min_g} max_gram={max_g}"
+                    )
+                encoded = f"edge_ngram:{min_g}:{max_g}:preserve_original" if po else f"edge_ngram:{min_g}:{max_g}"
+                chain.append(encoded)
+            elif kind in ("synonym", "synonym_graph"):
+                if not isinstance(spec, dict):
+                    raise KoshaClient._unsupported(
+                        f"token filter {f!r}: synonym filter requires 'synonyms' or 'synonyms_set'"
+                    )
+                extra = set(spec) - {
+                    "type",
+                    "synonyms",
+                    "synonyms_set",
+                    "lenient",
+                    "updateable",
+                    "expand",
+                }
+                if extra:
+                    raise KoshaClient._unsupported(
+                        f"token filter {f!r} option(s) {sorted(extra)}"
+                    )
+                if spec.get("expand") is False:
+                    raise KoshaClient._unsupported(
+                        f"token filter {f!r} option expand=false (use explicit 'a, b => a' rules)"
+                    )
+                set_ref = spec.get("synonyms_set")
+                raw_rules = spec.get("synonyms")
+                if isinstance(set_ref, str) and set_ref:
+                    chain.append(f"synonym:{set_ref}")
+                elif isinstance(raw_rules, list):
+                    rules = [str(r) for r in raw_rules]
+                    set_name = cls._inline_synonym_set_name(index_name, f)
+                    if inline_synonyms is not None:
+                        inline_synonyms[set_name] = rules
+                    chain.append(f"synonym:{set_name}")
+                else:
+                    raise KoshaClient._unsupported(
+                        f"token filter {f!r}: synonym filter requires 'synonyms' or 'synonyms_set'"
+                    )
             else:
                 raise KoshaClient._unsupported(f"token filter {f!r}")
+        if trailing_edge_ngram is not None:
+            chain.append(trailing_edge_ngram)
         return {"analyzer": chain, **out}
 
     @classmethod
-    def _schema_from_mappings(cls, mappings: Any, settings: Any = None) -> dict | None:
+    def _schema_from_mappings(
+        cls,
+        mappings: Any,
+        settings: Any = None,
+        *,
+        index_name: str = "default",
+        inline_synonyms: dict[str, list[str]] | None = None,
+    ) -> dict | None:
         """``NamespaceSchema`` for the plain fields of an ES ``mappings``.
 
         Each top-level property with a type Kosha has (see
         ``_FIELD_TYPES_FROM_ES``) becomes a ``FieldSchema``: ``index: false``
-        maps to ``indexed: false``, a text field's ``analyzer`` becomes its
-        chain (see ``_analyzer_chain``). A ``keyword`` multi-field
-        (``fields: {keyword: {type: keyword}}``) is declared as
-        ``name.keyword``: searches read it from its parent's exact values.
-        An ``object`` or ``nested`` property becomes a keyword field holding
-        the JSON of its values (``get_mapping`` then reports ``keyword``).
-        Other multi-fields and unknown types are skipped. ``None`` when
-        nothing translates.
+        maps to ``indexed: false``, a text field's ``analyzer`` and
+        ``search_analyzer`` become its chains (see ``_analyzer_chain``). A
+        ``keyword`` multi-field (``fields: {keyword: {type: keyword}}``) is
+        declared as ``name.keyword``: searches read it from its parent's exact
+        values. An ``object`` or ``nested`` property becomes a keyword field
+        holding the JSON of its values (``get_mapping`` then reports
+        ``keyword``). Other multi-fields and unknown types are skipped.
+        ``None`` when nothing translates.
         """
         settings = settings if isinstance(settings, dict) else {}
         analysis = settings.get("analysis") or (settings.get("index") or {}).get("analysis")
-        if not isinstance(mappings, dict):
-            return None
-        properties = mappings.get("properties")
-        if not isinstance(properties, dict):
-            return None
+        analyzers = analysis.get("analyzer") if isinstance(analysis, dict) else None
+        analyzers = analyzers if isinstance(analyzers, dict) else {}
+        properties = mappings.get("properties") if isinstance(mappings, dict) else None
         fields: dict[str, dict] = {}
-        for name, spec in properties.items():
-            if not isinstance(spec, dict):
-                continue
-            es_type = spec.get("type", "object" if "properties" in spec else "")
-            if es_type in ("nested", "object"):
-                # Object values are stored as their JSON text in a keyword
-                # field, which `nested` queries and aggregations walk
-                # element by element (#717).
-                fields[name] = {"type": "FIELD_TYPE_KEYWORD", "indexed": True, "stored": True}
-                continue
-            field_type = cls._FIELD_TYPES_FROM_ES.get(str(spec.get("type", "")))
-            if field_type is None:
-                logger.info(
-                    "IndexOps.create: mapping for %r (type %r) has no Kosha "
-                    "equivalent; left out of the schema",
-                    name,
-                    spec.get("type", "object"),
-                )
-                continue
-            field = {
-                "type": field_type,
-                "indexed": spec.get("index", True) is not False,
-                "stored": True,
-            }
-            analyzer = spec.get("analyzer")
-            if field_type == "FIELD_TYPE_TEXT" and isinstance(analyzer, str):
-                field.update(cls._analyzer_chain(analyzer, analysis))
-            fields[name] = field
-            subs = spec.get("fields")
-            for sub, sub_spec in (subs if isinstance(subs, dict) else {}).items():
-                if isinstance(sub_spec, dict) and sub_spec.get("type") == "keyword":
-                    fields[f"{name}.{sub}"] = {
-                        "type": "FIELD_TYPE_KEYWORD",
-                        "indexed": True,
-                        "stored": True,
-                    }
-                else:
+        if isinstance(properties, dict):
+            for name, spec in properties.items():
+                if not isinstance(spec, dict):
+                    continue
+                es_type = spec.get("type", "object" if "properties" in spec else "")
+                if es_type in ("nested", "object"):
+                    # Object values are stored as their JSON text in a keyword
+                    # field, which `nested` queries and aggregations walk
+                    # element by element (#717).
+                    fields[name] = {"type": "FIELD_TYPE_KEYWORD", "indexed": True, "stored": True}
+                    continue
+                field_type = cls._FIELD_TYPES_FROM_ES.get(str(spec.get("type", "")))
+                if field_type is None:
                     logger.info(
-                        "IndexOps.create: multi-field %r of %r has no Kosha "
+                        "IndexOps.create: mapping for %r (type %r) has no Kosha "
                         "equivalent; left out of the schema",
-                        sub,
                         name,
+                        spec.get("type", "object"),
                     )
-        return {"fields": fields} if fields else None
+                    continue
+                field = {
+                    "type": field_type,
+                    "indexed": spec.get("index", True) is not False,
+                    "stored": True,
+                }
+                analyzer = spec.get("analyzer")
+                if analyzer is None and "default" in analyzers:
+                    analyzer = "default"
+                if field_type == "FIELD_TYPE_TEXT" and isinstance(analyzer, str):
+                    field.update(
+                        cls._analyzer_chain(
+                            analyzer,
+                            analysis,
+                            index_name=index_name,
+                            inline_synonyms=inline_synonyms,
+                        )
+                    )
+                search_analyzer = spec.get("search_analyzer")
+                if field_type == "FIELD_TYPE_TEXT" and isinstance(search_analyzer, str):
+                    resolved_sa = cls._analyzer_chain(
+                        search_analyzer,
+                        analysis,
+                        index_name=index_name,
+                        inline_synonyms=inline_synonyms,
+                    )
+                    if "analyzer" in resolved_sa:
+                        field["search_analyzer"] = resolved_sa["analyzer"]
+                    if "stopwords" in resolved_sa:
+                        field["search_stopwords"] = resolved_sa["stopwords"]
+                fields[name] = field
+                subs = spec.get("fields")
+                for sub, sub_spec in (subs if isinstance(subs, dict) else {}).items():
+                    if isinstance(sub_spec, dict) and sub_spec.get("type") == "keyword":
+                        fields[f"{name}.{sub}"] = {
+                            "type": "FIELD_TYPE_KEYWORD",
+                            "indexed": True,
+                            "stored": True,
+                        }
+                    else:
+                        logger.info(
+                            "IndexOps.create: multi-field %r of %r has no Kosha "
+                            "equivalent; left out of the schema",
+                            sub,
+                            name,
+                        )
+        out: dict[str, Any] = {}
+        if fields:
+            out["fields"] = fields
+        if "default_search" in analyzers:
+            resolved_ds = cls._analyzer_chain(
+                "default_search",
+                analysis,
+                index_name=index_name,
+                inline_synonyms=inline_synonyms,
+            )
+            out.setdefault("fields", fields)
+            if "analyzer" in resolved_ds:
+                out["default_search_analyzer"] = resolved_ds["analyzer"]
+            if "stopwords" in resolved_ds:
+                out["default_search_stopwords"] = resolved_ds["stopwords"]
+        if not fields and "default" in analyzers:
+            resolved_d = cls._analyzer_chain(
+                "default",
+                analysis,
+                index_name=index_name,
+                inline_synonyms=inline_synonyms,
+            )
+            out.setdefault("fields", fields)
+            if "analyzer" in resolved_d:
+                out["default_analyzer"] = resolved_d["analyzer"]
+            if "stopwords" in resolved_d:
+                out["default_stopwords"] = resolved_d["stopwords"]
+        return out or None
 
     @classmethod
     def _mapping_rules(cls, schema: Any) -> dict:
@@ -3304,7 +3959,8 @@ class IndexOps:
 
     _FIELD_NAME_KEYS = ("field", "fields", "default_field", "sort")
     _FIELD_KEYED_KINDS = (
-        "term", "terms", "range", "prefix", "wildcard", "fuzzy", "regexp", "match", "match_phrase",
+        "term", "terms", "range", "prefix", "wildcard", "fuzzy", "regexp",
+        "match", "match_phrase", "match_phrase_prefix", "match_bool_prefix",
     )
 
     @classmethod
@@ -3361,10 +4017,18 @@ class IndexOps:
         """
         ns = self._client._resolve_ns(index)
         request: dict[str, Any] = {"namespace": ns}
+        inline_synonyms: dict[str, list[str]] = {}
         schema = self._schema_from_mappings(
-            (body or {}).get("mappings"), (body or {}).get("settings")
+            (body or {}).get("mappings"),
+            (body or {}).get("settings"),
+            index_name=ns,
+            inline_synonyms=inline_synonyms,
         )
         self._client.__dict__.get("_mapping_cache", {}).pop(ns, None)
+        if inline_synonyms:
+            for set_name, rules in inline_synonyms.items():
+                encoded = urllib.parse.quote(set_name, safe="")
+                self._client._transport.request("PUT", f"v1/synonyms/{encoded}", {"rules": rules})
         if schema is not None:
             request["schema"] = schema
         if (body or {}).get("settings"):

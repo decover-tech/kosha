@@ -53,25 +53,30 @@ conformance workflow runs the wire check against a live stack.
 
 ## Clients from the spec
 
-The TypeScript and Go SDKs (#351, ADR-351) take their **types** from the
-public OpenAPI 3 document; their transport, retries, pagination and bulk
-helpers are hand-written:
+Every non-Python SDK (#351, #757, #760–#764; see ADR-351 and
+[ADR-762](../../docs/adr/ADR-762-multi-language-sdk-generation.md)) takes its
+**wire models** from the public OpenAPI 3 document while keeping transport,
+retries (`RETRY.md`), pagination, bulk batching, and the ordinary-document
+facade (`clients/SDK.md`) hand-written:
 
 ```
 proto/kosha/v1/*.proto
   -> make openapi   -> api/openapi/v1/kosha.openapi.json (checked in)
   -> make clients-gen
-       -> clients/typescript/src/generated/schema.ts   (openapi-typescript, pinned in package-lock.json)
-       -> clients/go/zz_generated_types.go             (oapi-codegen models only, pinned in clients/go/tools/go.mod)
-       -> clients/rust/src/generated.rs                (clients/rust/tools/gen_types.py, stdlib Python)
+       -> clients/typescript/src/generated/schema.ts                             (openapi-typescript, pinned in package-lock.json)
+       -> clients/go/zz_generated_types.go                                       (oapi-codegen models only, pinned in clients/go/tools/go.mod)
+       -> clients/rust/src/generated.rs                                          (clients/rust/tools/gen_types.py, stdlib Python)
+       -> clients/java/src/main/java/com/decoverai/kosha/generated/WireModels.java (clients/java/tools/gen_types.py, stdlib Python)
+       -> clients/ruby/lib/kosha/generated.rb                                    (clients/ruby/tools/gen_types.py, stdlib Python)
+       -> clients/dotnet/src/Decover.Kosha/Generated/WireModels.g.cs             (clients/dotnet/tools/gen_types.py, stdlib Python)
+       -> clients/php/src/Generated/WireModels.php                               (clients/php/tools/gen_types.py, stdlib Python)
 ```
 
-Both outputs are committed; `make clients-gen-check` (CI: `clients.yml`)
+All generated outputs are committed; `make clients-gen-check` (CI: `clients.yml`)
 regenerates them and fails on drift. A proto change that renames a schema
-therefore breaks the SDKs' hand-written alias files (`src/types.ts`,
-`types.go`) at build time instead of changing their public API silently.
-The shared conformance suite in `clients/conformance` pins behaviour across
-the Python, TypeScript and Go SDKs.
+therefore breaks the SDKs at build time instead of changing their public API
+silently. The shared conformance suite in `clients/conformance` pins behaviour
+across all eight official SDKs.
 
 Other languages can generate from the same document, for example
 `npx openapi-typescript api/openapi/v1/kosha.openapi.json -o kosha.d.ts`.

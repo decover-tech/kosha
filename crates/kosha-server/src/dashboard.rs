@@ -56,8 +56,12 @@ fn flag_enabled(value: Option<&str>) -> bool {
 #[derive(Debug, Clone, Copy, Default, serde::Serialize)]
 pub struct SearchTimings {
     pub total_ms: f64,
+    /// Execution time excluding admission queue wait (`total_ms - queue_ms`, #988).
+    pub exec_ms: f64,
     pub hydrate_ms: f64,
     pub queue_ms: f64,
+    /// Explicit alias for `queue_ms` exposing admission queue wait (#988).
+    pub queue_wait_ms: f64,
     pub admit_ms: f64,
     pub bm25_stats_ms: f64,
     pub score_ms: f64,
@@ -103,6 +107,7 @@ pub struct QuerySample {
     /// Unix milliseconds when the search finished.
     pub at_ms: u64,
     pub total_ms: f64,
+    pub queue_ms: f64,
     pub hydrate_ms: f64,
     pub score_ms: f64,
     pub hits: usize,
@@ -118,6 +123,7 @@ impl QuerySample {
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_millis() as u64),
             total_ms: timings.total_ms,
+            queue_ms: timings.queue_ms,
             hydrate_ms: timings.hydrate_ms,
             score_ms: timings.score_ms,
             hits,

@@ -147,12 +147,17 @@ fn public_routes_match_spec() {
         allowed.sort_unstable();
         allowed.dedup();
         assert!(allowed.contains(&route.method));
-        let response = call(&state, route.surface, "PATCH", &path);
-        assert_eq!(status_of(&response), 405, "PATCH {path}: {response}");
+        let disallowed = if allowed.contains(&"PATCH") {
+            "PUT"
+        } else {
+            "PATCH"
+        };
+        let response = call(&state, route.surface, disallowed, &path);
+        assert_eq!(status_of(&response), 405, "{disallowed} {path}: {response}");
         assert_eq!(
             header_of(&response, "allow"),
             Some(allowed.join(", ").as_str()),
-            "PATCH {path}"
+            "{disallowed} {path}"
         );
     }
 }

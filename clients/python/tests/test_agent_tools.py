@@ -334,3 +334,144 @@ def test_ls_composes_extra_filter_and_respects_limit():
     assert out["total_entries"] == 2
     assert len(out["entries"]) == 1
     assert out["truncated"] is True
+
+
+# ── grep ──────────────────────────────────────────────────────────────────
+
+DOCS = {
+    "d1": ("/src/a.py", "import os\n\ndef main():\n    os.exit(1)  # TODO fix\n\n\n\n\nx = 1\n# todo: later\n"),
+    "d2": ("/src/b.py", "nothing here\n"),
+    "d3": ("/src/c.py", "TODO one\nTODO two\nTODO three\n"),
+}
+
+
+class GrepTransport:
+    """Answers search with DOCS (sorted by path) and read with byte cuts of
+    ``chunk`` bytes."""
+
+    def __init__(self, docs=DOCS, chunk=None, missing=()):
+        self.docs, self.chunk, self.missing, self.calls = docs, chunk, set(missing), []
+
+    def request(self, method, path, body=None, headers=None):  # noqa: ANN001
+        self.calls.append((method, path, body))
+        if path.endswith("/search"):
+            rows = sorted(self.docs.items(), key=lambda kv: (kv[1][0], kv[0]))
+            after = body.get("search_after")
+            if after:
+                rows = [r for r in rows if (r[1][0], r[0]) > (after[0], after[1])]
+            rows = rows[: body["max_results"]]
+            return {
+                "results": [
+                    {"doc_id": i, "score": 0.0, "fields": [{"name": "path", "field_type": "Keyword", "value": p}]}
+                    for i, (p, _) in rows
+                ],
+                "total_hits": len(rows),
+            }
+        assert path.endswith("/read")
+        if body["id"] in self.missing:
+            from kosha_client import KoshaRequestError
+
+            raise KoshaRequestError(404, "not_found", {"code": "not_found"})
+        data = self.docs[body["id"]][1].encode()
+        start = body["bytes"]["start"]
+        end = len(data) if self.chunk is None else min(len(data), start + self.chunk)
+        return {"text": data[start:end].decode(), "byte_end": end, "truncated": end < len(data)}
+
+
+def grep_tools(**kw):
+    c = KoshaClient("http://kosha.test", api_key="k")
+    c._transport = GrepTransport(**kw)
+    return AgentTools(c, namespace="docs"), c._transport
+
+
+def test_grep_prints_matches_with_context_like_grep_n_c():
+    t, tr = grep_tools()
+    out = t.grep("TODO", context=1)
+    assert out["files"] == [
+        {"id": "d1", "path": "/src/a.py", "match_count": 1, "lines": "3-def main():\n4:    os.exit(1)  # TODO fix\n5-"},
+        {"id": "d3", "path": "/src/c.py", "match_count": 3, "lines": "1:TODO one\n2:TODO two\n3:TODO three"},
+    ]
+    assert out["matched_lines_shown"] == 4 and out["scanned_docs"] == 3
+    assert out["truncated"] is False and "next_search_after" not in out
+    search = tr.calls[0][2]
+    assert search["sort"] == [{"path": {"order": "asc"}}, {"_id": {"order": "asc"}}]
+    assert search["filter"] == {"match_all": {}}
+    assert search["source_includes"] == ["path"]
+
+
+def test_grep_separates_distant_groups_and_ignores_case():
+    t, _ = grep_tools()
+    out = t.grep("todo", case_insensitive=True, context=1, path_glob="/src/a.py")
+    assert out["files"][0]["lines"] == "3-def main():\n4:    os.exit(1)  # TODO fix\n5-\n--\n9-x = 1\n10:# todo: later"
+
+
+def test_grep_regex_uses_re2():
+    pytest.importorskip("re2")  # the mcp/hosted extras install it; a bare install may not
+    t, _ = grep_tools()
+    out = t.grep(r"^TODO (one|three)$", regex=True, context=0)
+    assert [f["lines"] for f in out["files"]] == ["1:TODO one\n3:TODO three"]
+    # Catastrophic for a backtracking engine; linear in RE2.
+    t2, _ = grep_tools(docs={"d": ("/x", "a" * 20000 + "b")})
+    assert t2.grep("(a+)+$", regex=True)["files"] == []
+    with pytest.raises(KoshaConfigError, match="RE2"):
+        t.grep(r"(a)\1", regex=True)
+    with pytest.raises(KoshaConfigError):
+        t.grep("")
+
+
+def test_grep_regex_without_re2_says_how_to_get_it(monkeypatch):
+    import sys
+
+    monkeypatch.setitem(sys.modules, "re2", None)  # import re2 -> ImportError
+    t, _ = grep_tools()
+    with pytest.raises(KoshaConfigError, match="google-re2"):
+        t.grep("a+", regex=True)
+    assert t.grep("TODO one", context=0)["files"][0]["lines"] == "1:TODO one"
+
+
+def test_grep_scopes_by_glob_filter_and_query():
+    t, tr = grep_tools()
+    t.grep("x", path_glob="/src/**/*.py", filter={"term": {"lang": "py"}})
+    assert tr.calls[0][2]["filter"] == {
+        "bool": {"must": [{"glob": {"path": {"value": "/src/**/*.py"}}}, {"term": {"lang": "py"}}]}
+    }
+    t.grep("x", query="exit handling", max_docs=5)
+    body = [c for c in tr.calls if c[1].endswith("/search")][-1][2]
+    assert body["query_text"] == "exit handling" and "sort" not in body and body["max_results"] == 5
+
+
+def test_grep_caps_matches_and_pages_by_documents():
+    t, _ = grep_tools()
+    out = t.grep("TODO", max_matches=2, context=0)
+    # d1 shows its one match, d3 shows one of three; nothing after d3 so no cursor.
+    assert [f.get("more_matches") for f in out["files"]] == [None, 2]
+    assert out["truncated"] is True
+    page1 = t.grep("TODO", max_docs=2, context=0)
+    assert page1["next_search_after"] == ["/src/b.py", "d2"]
+    page2 = t.grep("TODO", max_docs=2, context=0, search_after=page1["next_search_after"])
+    assert [f["id"] for f in page2["files"]] == ["d3"] and "next_search_after" not in page2
+
+
+def test_grep_stops_early_and_resumes_at_the_first_unscanned_doc():
+    docs = {f"d{i}": (f"/f{i}", "hit\n") for i in range(5)}
+    t, _ = grep_tools(docs=docs)
+    out = t.grep("hit", max_matches=2)
+    assert [f["id"] for f in out["files"]] == ["d0", "d1"]
+    assert out["scanned_docs"] == 2 and out["next_search_after"] == ["/f1", "d1"]
+
+
+def test_grep_reads_long_documents_in_chunks_and_skips_missing_fields():
+    text = "".join(f"line {i}\n" for i in range(100))
+    t, tr = grep_tools(docs={"d1": ("/a", text), "d2": ("/b", "line 7\n")}, chunk=64, missing={"d2"})
+    out = t.grep("line 77", context=0)
+    assert out["files"] == [{"id": "d1", "path": "/a", "match_count": 1, "lines": "78:line 77"}]
+    assert out["skipped_docs"] == ["d2"]
+    reads = [c[2] for c in tr.calls if c[1].endswith("/read")]
+    assert reads[0] == {"id": "d1", "field": "body", "bytes": {"start": 0}, "max_bytes": 256 * 1024}
+    assert [r["bytes"]["start"] for r in reads if r["id"] == "d1"][:3] == [0, 64, 128]
+
+
+def test_grep_cuts_long_lines():
+    t, _ = grep_tools(docs={"d": ("/m", "k" + "x" * 1000)})
+    line = t.grep("k")["files"][0]["lines"]
+    assert line == "1:k" + "x" * 299 + "…"

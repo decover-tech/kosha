@@ -193,10 +193,13 @@ pub fn requirement(method: &str, path: &str) -> Requirement {
         };
         let ns = crate::path_decode(ns);
         let scope = match (method, action) {
-            ("POST", "search" | "msearch" | "read" | "exists" | "hint_cache_warm") => Read,
+            ("POST", "search" | "msearch" | "complete" | "read" | "exists" | "hint_cache_warm") => {
+                Read
+            }
             ("GET", "schema" | "branches" | "stats" | "metadata") => Read,
             ("POST", "documents" | "replace" | "update" | "flush" | "delete") => Write,
             ("POST", "schema" | "shards" | "metadata") => Admin,
+            ("PATCH", "metadata") => Admin,
             ("DELETE", "branch") => Admin,
             ("POST", "branch") => return scoped(Admin, Target::PathAndBody(ns, "name")),
             _ => return Requirement::Unknown,
@@ -219,6 +222,18 @@ pub fn requirement(method: &str, path: &str) -> Requirement {
         // Self-service billing (#349): putting a payment method on file
         // moves the tenant to a paid plan, so it takes the admin scope.
         ("POST", "/v1/billing/checkout" | "/v1/billing/portal") => scoped(Admin, Target::Tenant),
+        // Tenant-scoped synonym sets (#947).
+        ("GET", "/v1/synonyms") => scoped(Read, Target::Tenant),
+        ("GET", p)
+            if p.starts_with("/v1/synonyms/") && !p["/v1/synonyms/".len()..].contains('/') =>
+        {
+            scoped(Read, Target::Tenant)
+        }
+        ("PUT" | "DELETE", p)
+            if p.starts_with("/v1/synonyms/") && !p["/v1/synonyms/".len()..].contains('/') =>
+        {
+            scoped(Admin, Target::Tenant)
+        }
         // Stripe's deliveries carry a signature, not a key; `dispatch`
         // answers them before authentication.
         ("POST", "/v1/billing/webhooks/stripe") => Requirement::Open,
@@ -290,6 +305,31 @@ pub fn authorize(
             principal.scopes.names().join(", ")
         ));
     }
+    // DLS/FLS-restricted credentials cannot dump raw namespaces via exports or
+    // run unchecked document mutations that could bypass row/field visibility (#991).
+    if principal.has_dls_or_fls() {
+        let bare = path.split('?').next().unwrap_or(path);
+        if crate::exports::parse_route(method, path).is_some() {
+            return Err(
+                "this credential carries document-level or field-level security restrictions \
+                 and cannot use raw namespace exports"
+                    .into(),
+            );
+        }
+        if bare == "/replace"
+            || bare.ends_with("/replace")
+            || bare.ends_with("/update")
+            || bare.ends_with("/_bulk")
+            || bare.contains("/_update")
+            || bare.contains("/_update_by_query")
+        {
+            return Err(
+                "this credential carries document-level or field-level security restrictions \
+                 and cannot run raw document update/replace/bulk routes"
+                    .into(),
+            );
+        }
+    }
     let Some(allowed) = principal.namespaces.as_deref() else {
         return Ok(());
     };
@@ -326,6 +366,9 @@ mod tests {
             namespaces: namespaces.map(|ns| ns.iter().map(|n| n.to_string()).collect()),
             expires_at: None,
             key_id: None,
+            mandatory_filter: None,
+            mandatory_filter_json: None,
+            excluded_fields: None,
         }
     }
 
@@ -440,6 +483,7 @@ mod tests {
         ("POST", "/exists", Scope::Read),
         ("GET", "/search?ns=docs&q=x", Scope::Read),
         ("POST", "/v1/namespaces/docs/msearch", Scope::Read),
+        ("POST", "/v1/namespaces/docs/complete", Scope::Read),
         ("POST", "/v1/namespaces/docs/documents", Scope::Write),
         ("POST", "/v1/namespaces/docs/replace", Scope::Write),
         ("POST", "/v1/namespaces/docs/update", Scope::Write),
@@ -453,6 +497,7 @@ mod tests {
         ("DELETE", "/v1/namespaces/docs", Scope::Admin),
         ("POST", "/v1/namespaces/docs/schema", Scope::Admin),
         ("POST", "/v1/namespaces/docs/metadata", Scope::Admin),
+        ("PATCH", "/v1/namespaces/docs/metadata", Scope::Admin),
         ("POST", "/v1/namespaces/docs/shards", Scope::Admin),
         ("POST", "/v1/namespaces/docs/branch", Scope::Admin),
         ("DELETE", "/v1/namespaces/docs/branch", Scope::Admin),
@@ -471,6 +516,10 @@ mod tests {
             Scope::Read,
         ),
         ("DELETE", "/v1/namespaces/docs/exports/exp-1", Scope::Read),
+        ("GET", "/v1/synonyms", Scope::Read),
+        ("GET", "/v1/synonyms/dishes", Scope::Read),
+        ("PUT", "/v1/synonyms/dishes", Scope::Admin),
+        ("DELETE", "/v1/synonyms/dishes", Scope::Admin),
     ];
 
     /// The routes of `ROUTES` that answer for the whole tenant and refuse a
@@ -480,6 +529,10 @@ mod tests {
         ("GET", "/v1/billing"),
         ("POST", "/v1/billing/checkout"),
         ("POST", "/v1/billing/portal"),
+        ("GET", "/v1/synonyms"),
+        ("GET", "/v1/synonyms/dishes"),
+        ("PUT", "/v1/synonyms/dishes"),
+        ("DELETE", "/v1/synonyms/dishes"),
     ];
 
     /// The routes of `ROUTES` that answer for the whole tenant but narrow
@@ -641,6 +694,11 @@ mod tests {
                 ("DELETE", "/v1/namespaces/docs/exports/exp-1"),
             ],
             source: Some((include_str!("exports.rs"), "\npub(crate) fn route(")),
+        },
+        Delegate {
+            call: "synonyms::route(request_line, body, tenant, state)",
+            routes: crate::synonyms::ROUTES,
+            source: Some((include_str!("synonyms.rs"), "\npub(crate) fn route(")),
         },
         Delegate {
             call: "namespace_deletion::route_admin(request_line, body, state)",

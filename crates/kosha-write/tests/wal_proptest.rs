@@ -6,7 +6,9 @@
 //! 64 cases per property by default to keep `cargo test` fast; set
 //! `PROPTEST_CASES` for a deeper run.
 
-use kosha_core::{Document, DocumentId, Field, FieldType, NamespaceId, WalRecord};
+use kosha_core::{
+    Document, DocumentId, Field, FieldType, NamespaceId, VersionedTombstone, WalRecord,
+};
 use kosha_write::wal::{decode_wal_file, encode_wal_file};
 use proptest::prelude::*;
 
@@ -50,8 +52,17 @@ fn record() -> impl Strategy<Value = WalRecord> {
             0..4,
         ),
         prop::collection::vec("[a-z0-9]{1,10}", 0..3),
+        prop::collection::vec(
+            (
+                "[a-z0-9]{1,10}",
+                "[a-z_]{1,8}",
+                "[0-9a-z]{1,8}",
+                any::<u64>(),
+            ),
+            0..3,
+        ),
     )
-        .prop_map(|(ns, timestamp, docs, deleted)| WalRecord {
+        .prop_map(|(ns, timestamp, docs, deleted, versioned)| WalRecord {
             namespace: NamespaceId(ns),
             timestamp,
             documents: docs
@@ -62,6 +73,19 @@ fn record() -> impl Strategy<Value = WalRecord> {
                 })
                 .collect(),
             deleted_ids: deleted.into_iter().map(DocumentId).collect(),
+            versioned_deletes: versioned
+                .into_iter()
+                .map(|(id, field, version, deleted_at_ms)| {
+                    (
+                        DocumentId(id),
+                        VersionedTombstone {
+                            field,
+                            version,
+                            deleted_at_ms,
+                        },
+                    )
+                })
+                .collect(),
         })
 }
 

@@ -25,7 +25,7 @@ impl MappingRules {
 }
 
 const FIELD_NAME_KEYS: [&str; 4] = ["field", "fields", "default_field", "sort"];
-const FIELD_KEYED_KINDS: [&str; 9] = [
+const FIELD_KEYED_KINDS: [&str; 11] = [
     "term",
     "terms",
     "range",
@@ -35,6 +35,8 @@ const FIELD_KEYED_KINDS: [&str; 9] = [
     "regexp",
     "match",
     "match_phrase",
+    "match_phrase_prefix",
+    "match_bool_prefix",
 ];
 
 /// Whether a stored `FieldSchema` is a keyword field.

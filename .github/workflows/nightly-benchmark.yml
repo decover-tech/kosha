@@ -1,0 +1,29 @@
+# No prompts: restore the standard corpora and benchmark the scheduled main SHA.
+# The reusable benchmark owns the bench-vm concurrency lock shared with manual runs.
+name: nightly-benchmark
+
+on:
+  schedule:
+    - cron: "0 8 * * *" # 00:00 PST (UTC-8), year-round; 01:00 during PDT.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    uses: ./.github/workflows/benchmark.yml
+    with:
+      suite: both
+      mode: restore
+      bm25_docs: 10m
+      qps: "8"
+      duration: "300"
+      warm_gate: queries
+      return_fields: ids
+      run_recall_check: true
+      keep_vm: false
+    secrets:
+      BENCH_AWS_ACCESS_KEY_ID: ${{ secrets.BENCH_AWS_ACCESS_KEY_ID }}
+      BENCH_AWS_SECRET_ACCESS_KEY: ${{ secrets.BENCH_AWS_SECRET_ACCESS_KEY }}
+      INFRA_REPO_TOKEN: ${{ secrets.INFRA_REPO_TOKEN }}

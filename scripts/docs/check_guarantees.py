@@ -79,6 +79,8 @@ UNITS = {
     "ms": ("ms", 1),
     "s": ("ms", 1000),
     "seconds": ("ms", 1000),
+    "d": ("ms", 86_400_000),
+    "days": ("ms", 86_400_000),
 }
 
 
@@ -108,6 +110,18 @@ def _env_default(var: str) -> str:
     return rf'"{var}"\)(?:(?!\bfn\b)[\s\S]){{0,300}}?\.unwrap_or\(([^()]+(?:\([^()]*\))?)\)'
 
 
+# Search admission is CPU-derived, not a fixed unwrap_or default. Match the
+# complete fallback expression so changes to detection, its one-permit failure
+# fallback, or the ceiling cannot silently leave the guarantees page stale.
+_SEARCH_PERMITS = (
+    r'"KOSHA_MAX_CONCURRENT_SEARCHES"\)\s*'
+    r'\.ok\(\)\s*\.and_then\(\|v\| v\.parse\(\)\.ok\(\)\)\s*'
+    r'\.unwrap_or_else\(\|\|\s*\{\s*(?://[^\n]*\n\s*)*'
+    r'std::thread::available_parallelism\(\)\s*'
+    r'\.map_or\(1,\s*usize::from\)\s*\.min\((\d+)\)\s*\}\)'
+)
+
+
 _IDLE_TICK = r"fn idle_flush_tick\(max_age: Duration\) -> Duration \{\s*\(max_age / (\d+)\)"
 
 
@@ -132,6 +146,14 @@ CHECKS: list[Check] = [
     # Hard limits.
     Check("Request body", "crates/kosha-server/src/auth.rs",
           _env_default("KOSHA_MAX_BODY_BYTES"), "bytes", "KOSHA_MAX_BODY_BYTES"),
+    Check("`max_results` and `from + max_results`", "crates/kosha-core/src/lib.rs",
+          _const("DEFAULT_MAX_RESULTS"), "count", "KOSHA_MAX_RESULTS"),
+    Check("`knn.k`", "crates/kosha-core/src/lib.rs",
+          _const("DEFAULT_MAX_KNN_K"), "count", "KOSHA_MAX_KNN_K"),
+    Check("`knn.num_candidates`", "crates/kosha-core/src/lib.rs",
+          _const("DEFAULT_MAX_KNN_NUM_CANDIDATES"), "count", "KOSHA_MAX_KNN_NUM_CANDIDATES"),
+    Check("`terms` and `composite` bucket size", "crates/kosha-core/src/lib.rs",
+          _const("DEFAULT_MAX_AGG_BUCKETS"), "count", "KOSHA_MAX_AGG_BUCKETS"),
     Check("Histogram buckets per aggregation", "crates/kosha-core/src/histogram.rs",
           _const("MAX_HISTOGRAM_BUCKETS"), "count"),
     Check("Server-side embedding dimensions", "crates/kosha-core/src/analysis.rs",
@@ -169,7 +191,7 @@ CHECKS: list[Check] = [
     Check("Requests in flight", "crates/kosha-server/src/http.rs",
           r"max_inflight: (\d+),", "count", "KOSHA_HTTP_MAX_INFLIGHT"),
     Check("Concurrent searches", "crates/kosha-server/src/main.rs",
-          _env_default("KOSHA_MAX_CONCURRENT_SEARCHES"), "count", "KOSHA_MAX_CONCURRENT_SEARCHES"),
+          _SEARCH_PERMITS, "count", "KOSHA_MAX_CONCURRENT_SEARCHES"),
     Check("Search queue wait", "crates/kosha-server/src/main.rs",
           _env_default("KOSHA_SEARCH_QUEUE_TIMEOUT_MS"), "ms", "KOSHA_SEARCH_QUEUE_TIMEOUT_MS"),
     Check("Search run time", "crates/kosha-server/src/main.rs",
@@ -192,6 +214,10 @@ CHECKS: list[Check] = [
           _const("DEFAULT_MAX_UNINDEXED_BYTES"), "bytes", "KOSHA_MAX_UNINDEXED_BYTES"),
     Check("Publication lag per namespace", "crates/kosha-server/src/publish_lag.rs",
           _const("DEFAULT_MAX_PUBLICATION_LAG_MS"), "ms", "KOSHA_MAX_PUBLICATION_LAG_MS"),
+    Check("Default per-tenant concurrent queries", "crates/kosha-server/src/tenant_limits.rs",
+          _const("DEFAULT_TENANT_CONCURRENT_QUERIES"), "count", "KOSHA_DEFAULT_TENANT_CONCURRENT_QUERIES"),
+    Check("Default per-tenant QPS", "crates/kosha-server/src/tenant_limits.rs",
+          _const("DEFAULT_TENANT_QPS"), "count", "KOSHA_DEFAULT_TENANT_QPS"),
     # Timings behind the guarantees.
     Check("Group-commit window", "crates/kosha-write/src/wal.rs",
           _WAL_DEFAULT + r"max_delay: Duration::from_millis\((\d+)\),", "ms", "KOSHA_WAL_GROUP_COMMIT_MS"),
@@ -208,6 +234,9 @@ CHECKS: list[Check] = [
           _env_default("KOSHA_FLUSH_THRESHOLD"), "count", "KOSHA_FLUSH_THRESHOLD"),
     Check("Idle flush check", "crates/kosha-server/src/main.rs",
           _IDLE_TICK, "ms", "KOSHA_FLUSH_MAX_AGE_MS", derive=_idle_flush_tick_ms),
+    Check("Versioned delete tombstone grace", "crates/kosha-write/src/lib.rs",
+          _const("DEFAULT_VERSIONED_TOMBSTONE_GRACE_SECS"), "s",
+          "KOSHA_VERSIONED_TOMBSTONE_GRACE"),
 ]
 
 
@@ -590,6 +619,20 @@ def self_test() -> None:
     t = tables("| a | Value |\n| --- | --- |\n| r | 1 |\n\ntext\n")
     assert t == [(["a", "Value"], [["r", "1"]])], t
 
+    permits = Check("Concurrent searches", "f", _SEARCH_PERMITS, "count")
+    server = (ROOT / "crates/kosha-server/src/main.rs").read_text()
+    permit_source = re.search(_SEARCH_PERMITS, server).group(0)
+    assert code_value(permits, permit_source) == ("count", 32)
+    assert code_value(permits, permit_source.replace(".min(32)", ".min(16)")) == ("count", 16)
+    for changed in [permit_source.replace(".map_or(1,", ".map_or(2,"),
+                    permit_source.replace("available_parallelism()", "other_default()")]:
+        try:
+            code_value(permits, changed)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("CPU-derived search admission changes must fail closed")
+
     # The real page passes, and a changed number or a missing results file fails.
     text = (ROOT / PAGE).read_text()
     readme = (ROOT / "README.md").read_text()
@@ -602,6 +645,7 @@ def self_test() -> None:
     errs = check_page(ROOT, broken, readme, verify_commits=False)
     assert any("does not exist" in e for e in errs), errs
     for old, new in [
+        ("| Concurrent searches | 32 or", "| Concurrent searches | 64 or"),
         ("| Connection and in-flight shed `Retry-After` | 1 s", "| Connection and in-flight shed `Retry-After` | 2 s"),
         ("| Search queue depth | 4 ×", "| Search queue depth | 8 ×"),
         ("| Unindexed backlog and publication lag `Retry-After` | 1 s", "| Unindexed backlog and publication lag `Retry-After` | 2 s"),

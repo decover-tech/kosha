@@ -43,7 +43,7 @@ Kosha splits those roles. Segment files in S3 are the only copy that has to surv
 
 ## 60-second quickstart
 
-The published image is [`decoverai/kosha`](https://hub.docker.com/r/decoverai/kosha) (`:latest` and the version, e.g. `:0.7.0`, for releases, `:main` on every merge to `main`). The server refuses to start until it has an API key. This container keeps segments on its own disk and the catalog in memory: stop the container and the data is gone. For a durable self-hosted stack with generated credentials, use [deploy/selfhost](deploy/selfhost/README.md); for engine development, [the development compose file](docs/development.md#local-s3-minio).
+The published image is [`decoverai/kosha`](https://hub.docker.com/r/decoverai/kosha) (`:latest` and the version, e.g. `:0.9.0`, for releases, `:main` on every merge to `main`). The server refuses to start until it has an API key. This container keeps segments on its own disk and the catalog in memory: stop the container and the data is gone. For a durable self-hosted stack with generated credentials, use [deploy/selfhost](deploy/selfhost/README.md); for engine development, [the development compose file](docs/development.md#local-s3-minio).
 
 ```bash
 docker run --rm -p 8080:8080 \
@@ -110,9 +110,14 @@ There is no measured "Nx cheaper than OpenSearch" result in this repo. [DESIGN.m
 | --- | --- | --- |
 | Server image | [Docker Hub `decoverai/kosha`](https://hub.docker.com/r/decoverai/kosha) | `docker pull decoverai/kosha:latest` |
 | Python | [PyPI `kosha-client`](https://pypi.org/project/kosha-client/) | `pip install kosha-client` |
-| TypeScript (preview) | [`clients/typescript`](clients/typescript) | `npm install @decover/kosha` |
-| Go (preview) | [`clients/go`](clients/go) | `go get github.com/decover-tech/kosha/clients/go` |
-| Rust (preview) | [`clients/rust`](clients/rust) | `cargo add kosha-client` |
+| TypeScript | [`clients/typescript`](clients/typescript) | `npm install @decover/kosha` |
+| Go | [`clients/go`](clients/go) | `go get github.com/decover-tech/kosha/clients/go` |
+| Rust | [`clients/rust`](clients/rust) | `cargo add kosha-client` |
+| Java (JVM / Kotlin / Scala) | [`clients/java`](clients/java) | `com.decoverai:kosha-client:0.1.0` (Maven Central) |
+| Ruby | [`clients/ruby`](clients/ruby) | `gem install kosha-client` |
+| C# / .NET | [`clients/dotnet`](clients/dotnet) | `dotnet add package Decover.Kosha` |
+| PHP | [`clients/php`](clients/php) | `composer require decover/kosha` |
+| AI framework adapters | [`clients/examples/ai-adapters`](clients/examples/ai-adapters) | Vercel AI SDK, LangChain / LangChain.js, LlamaIndex, Mastra, OpenAI / Anthropic tool-use |
 | CLI | not on crates.io yet | `cargo install --path crates/kosha-cli` |
 
 Which image name is the one CI publishes, and why an older `ravidecoverai/kosha` tag still exists: [docs/development.md](docs/development.md#which-docker-image).
@@ -123,7 +128,7 @@ Which image name is the one CI publishes, and why an older `ravidecoverai/kosha`
 | Feature reference (query, indexing, analyzers, vectors) | [docs/reference/features.md](docs/reference/features.md) |
 | HTTP API, including delete | [docs/reference/http-api.md](docs/reference/http-api.md) |
 | Elasticsearch / OpenSearch compatibility | [docs/compat/opensearch.md](docs/compat/opensearch.md) |
-| Moving an index | [docs/migration/from-elasticsearch.md](docs/migration/from-elasticsearch.md) |
+| Migrating from Elasticsearch, OpenSearch, Turbopuffer, LanceDB, Qdrant, Pinecone, Weaviate, Meilisearch, Typesense or Parquet/JSONL | [docs/migration/README.md](docs/migration/README.md) |
 | Configuration | [docs/configuration.md](docs/configuration.md) |
 | Guarantees and limits | [docs/guarantees.md](docs/guarantees.md) |
 | Authorization, WAL, upgrade order | [docs/reference/auth.md](docs/reference/auth.md) |
@@ -137,6 +142,9 @@ Multi-tenant cells install from [`k8s/saas`](k8s/saas). A single-customer stack 
 ## What works today
 
 BM25 (including phrases, fuzzy, per-field boosts, and block-max WAND), filtered kNN, hybrid reciprocal rank fusion, filters, highlighting, a bounded set of aggregations, compaction, and a Postgres control plane. The tables, request shapes, and limits are [docs/reference/features.md](docs/reference/features.md).
+
+For opt-in read-your-writes tokens and pinned-view coverage, see
+[read snapshots](docs/read-snapshots.md).
 
 ### What is not supported yet
 

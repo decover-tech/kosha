@@ -276,6 +276,57 @@ pub struct AggDateHistogram {
     /// See [`AggHistogram::hard_bounds`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hard_bounds: Option<DateHistogramBounds>,
+    /// How each bucket's `key_as_string` is written. Grafana's
+    /// Elasticsearch/OpenSearch datasource sends `"format": "epoch_millis"`
+    /// on every `date_histogram` (logs volume, time series), so refusing it
+    /// broke every Grafana panel. `epoch_millis` / `epoch_second` give the
+    /// key as a number string; the ISO-8601 names Elasticsearch uses
+    /// (`strict_date_optional_time`, `date_optional_time`, `date_time`, ...)
+    /// keep the default RFC 3339 text. Elasticsearch's `a||b` lists render
+    /// with the first. Any other pattern is a 400. `key` is always epoch
+    /// milliseconds, whatever the format.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+}
+
+/// How a `date_histogram` writes `key_as_string` (its `format`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum KeyFormat {
+    /// RFC 3339 with milliseconds and the zone's offset (the default).
+    #[default]
+    Rfc3339,
+    EpochMillis,
+    EpochSecond,
+}
+
+/// Elasticsearch date format names whose output for a bucket key matches
+/// Kosha's default RFC 3339 rendering (`2024-06-15T00:00:00.000Z`).
+const RFC3339_FORMAT_NAMES: [&str; 6] = [
+    "strict_date_optional_time",
+    "date_optional_time",
+    "strict_date_optional_time_nanos",
+    "date_time",
+    "strict_date_time",
+    "iso8601",
+];
+
+fn parse_key_format(format: &str) -> Result<KeyFormat, String> {
+    // `epoch_millis||strict_date_optional_time`: the first is the output.
+    let first = format.split("||").next().unwrap_or("").trim();
+    match first {
+        "epoch_millis" => Ok(KeyFormat::EpochMillis),
+        "epoch_second" => Ok(KeyFormat::EpochSecond),
+        name if RFC3339_FORMAT_NAMES.contains(&name) => Ok(KeyFormat::Rfc3339),
+        _ => Err(format!(
+            "`date_histogram` `format` {format:?} is not supported yet: use `epoch_millis`, \
+             `epoch_second`, or one of {} (RFC 3339)",
+            RFC3339_FORMAT_NAMES
+                .iter()
+                .map(|n| format!("`{n}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
 }
 
 /// A `date_histogram` interval, after parsing.
@@ -382,12 +433,17 @@ impl AggDateHistogram {
         };
         let extended = bounds(&self.extended_bounds, "extended_bounds")?;
         let hard = bounds(&self.hard_bounds, "hard_bounds")?;
+        let key_format = match &self.format {
+            None => KeyFormat::Rfc3339,
+            Some(format) => parse_key_format(format)?,
+        };
         Ok(DateHistogram {
             interval,
             zone,
             offset,
             extended,
             hard,
+            key_format,
         })
     }
 }
@@ -708,6 +764,7 @@ pub struct DateHistogram {
     offset: i64,
     extended: [Option<i64>; 2],
     hard: [Option<i64>; 2],
+    key_format: KeyFormat,
 }
 
 impl DateHistogram {
@@ -788,10 +845,25 @@ impl DateHistogram {
         Some(start.saturating_add(self.offset))
     }
 
-    /// `key_as_string` for `key`: the key's wall-clock time in the zone,
-    /// with its offset (`Z` for UTC, as without a `time_zone`).
+    /// `key_as_string` for `key`: by default the key's wall-clock time in
+    /// the zone, with its offset (`Z` for UTC, as without a `time_zone`);
+    /// with `format: epoch_millis` / `epoch_second`, the instant as a
+    /// number (zone-independent, as in Elasticsearch).
     pub fn key_as_string(&self, key: i64) -> String {
-        datetime::format_epoch_millis_at_offset(key, self.zone.offset_at(key))
+        match self.key_format {
+            KeyFormat::Rfc3339 => {
+                datetime::format_epoch_millis_at_offset(key, self.zone.offset_at(key))
+            }
+            KeyFormat::EpochMillis => key.to_string(),
+            KeyFormat::EpochSecond => {
+                let (secs, ms) = (key.div_euclid(1000), key.rem_euclid(1000));
+                if ms == 0 {
+                    secs.to_string()
+                } else {
+                    format!("{secs}.{ms:03}").trim_end_matches('0').to_string()
+                }
+            }
+        }
     }
 
     /// How many indices there are per bucket at most: 2 where an index
@@ -1612,5 +1684,62 @@ mod tests {
         // Epoch milliseconds as a string are accepted, as in Elasticsearch.
         let p = dh(serde_json::json!({"fixed_interval": "1d", "hard_bounds": {"min": "86400000"}}));
         assert_eq!(p.hard[0], Some(MS_PER_DAY));
+    }
+
+    /// Grafana's Elasticsearch datasource sends `format: epoch_millis` on
+    /// every `date_histogram`; it used to be a 400 that broke every panel.
+    #[test]
+    fn format_sets_key_as_string() {
+        let key = ms("2024-06-15T01:00:00Z");
+        let with = |format: &str| {
+            let p = dh(serde_json::json!({"fixed_interval": "1h", "format": format}));
+            p.key_as_string(p.key(p.bucket(key + 1234).unwrap()).unwrap())
+        };
+        assert_eq!(with("epoch_millis"), key.to_string());
+        assert_eq!(with("epoch_second"), (key / 1000).to_string());
+        assert_eq!(
+            with("epoch_millis||strict_date_optional_time"),
+            key.to_string()
+        );
+        for iso in RFC3339_FORMAT_NAMES {
+            assert_eq!(with(iso), "2024-06-15T01:00:00.000Z", "{iso}");
+        }
+        // Without `format`, unchanged.
+        let p = dh(serde_json::json!({"fixed_interval": "1h"}));
+        assert_eq!(
+            bucket_of(&p, "2024-06-15T01:30:00Z"),
+            "2024-06-15T01:00:00.000Z"
+        );
+        // epoch formats ignore `time_zone` (an instant), RFC 3339 keeps it.
+        let p = dh(
+            serde_json::json!({"fixed_interval": "1d", "time_zone": "+05:30", "format": "epoch_millis"}),
+        );
+        let k = p.key(p.bucket(key).unwrap()).unwrap();
+        assert_eq!(p.key_as_string(k), k.to_string());
+        // `key` itself is unaffected by `format`.
+        let plain = dh(serde_json::json!({"fixed_interval": "1d", "time_zone": "+05:30"}));
+        assert_eq!(plain.key(plain.bucket(key).unwrap()), Some(k));
+    }
+
+    #[test]
+    fn epoch_second_keeps_sub_second_offsets() {
+        let p = dh(
+            serde_json::json!({"fixed_interval": "1s", "offset": 250, "format": "epoch_second"}),
+        );
+        assert_eq!(p.key_as_string(1_250), "1.25");
+        assert_eq!(p.key_as_string(-750), "-1.25");
+        assert_eq!(p.key_as_string(2_000), "2");
+    }
+
+    #[test]
+    fn unsupported_format_is_rejected_with_the_alternatives() {
+        let err =
+            plan(serde_json::json!({"field": "t", "fixed_interval": "1h", "format": "yyyy-MM-dd"}))
+                .unwrap_err();
+        assert!(
+            err.contains(r#"`format` "yyyy-MM-dd" is not supported yet"#),
+            "{err}"
+        );
+        assert!(err.contains("`epoch_millis`"), "{err}");
     }
 }

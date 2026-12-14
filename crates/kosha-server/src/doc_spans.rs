@@ -38,6 +38,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 
+use crate::cold_read_plan::RangeReadPlan;
 use crate::span_writes::SpanWriteQueue;
 
 use kosha_cache::Cache;
@@ -141,12 +142,7 @@ impl SpanConfig {
     }
 }
 
-/// One GET per range: `(logical path under the data dir, offset, length)`.
-/// Results are index-aligned with the input. A result may be shorter than
-/// asked only when the range runs past the end of the object.
-pub trait RangeFetcher {
-    fn fetch(&self, ranges: &[(String, u64, u64)]) -> Vec<Result<Vec<u8>, KoshaError>>;
-}
+pub use crate::cold_read_plan::RangeFetcher;
 
 /// What one query's page hydration fetched. Logged on the `search timing:`
 /// line and summed into [`DocStoreReadCounters`].
@@ -262,9 +258,6 @@ pub struct SpanHydrator {
 struct Pending {
     seg: usize,
     file: &'static str,
-    start: u64,
-    /// `Some(len)`: the response must be exactly this long.
-    exact: Option<u64>,
 }
 
 impl SpanHydrator {
@@ -309,6 +302,7 @@ impl SpanHydrator {
     ) -> SpanOutcome {
         let mut out = SpanOutcome::default();
         let mut fallback = vec![false; pages.len()];
+        let mut shed = HashSet::new();
         let mut seg_gets = vec![0u64; pages.len()];
         let mut seg_bytes = vec![0u64; pages.len()];
         let rels: Vec<Option<String>> = pages.iter().map(|p| self.rel(p.segment_dir)).collect();
@@ -342,6 +336,9 @@ impl SpanHydrator {
                 seg_bytes[i] += seg.bytes;
                 // A shed fetch is not retried as a whole file (larger).
                 fallback[i] = seg.status == HeaderStatus::Failed;
+                if seg.status == HeaderStatus::Shed {
+                    shed.insert(pages[i].segment_dir);
+                }
             }
         }
 
@@ -349,7 +346,7 @@ impl SpanHydrator {
         let mut reqs: Vec<(String, u64, u64)> = Vec::new();
         let mut pending: Vec<Pending> = Vec::new();
         for (i, page) in pages.iter().enumerate() {
-            if fallback[i] {
+            if fallback[i] || shed.contains(page.segment_dir) {
                 continue;
             }
             let reader = page.reader;
@@ -399,57 +396,62 @@ impl SpanHydrator {
             }
             let rel = rels[i].as_deref().unwrap();
             for (file, ranges) in [(DOC_STORE_FILE, ds_ranges), (DOC_VECTORS_FILE, dv_ranges)] {
-                for (s, e) in span_cache::coalesce_capped(
-                    ranges,
-                    self.cfg.coalesce_gap,
-                    crate::posting_spans::MAX_RANGE_BYTES,
-                ) {
+                for (s, e) in ranges {
                     reqs.push((format!("{rel}/{file}"), s, e - s));
-                    pending.push(Pending {
-                        seg: i,
-                        file,
-                        start: s,
-                        exact: Some(e - s),
-                    });
+                    pending.push(Pending { seg: i, file });
                 }
             }
         }
         if !reqs.is_empty() {
-            out.rounds += 1;
-            let results = fetcher.fetch(&reqs);
-            for (p, result) in pending.into_iter().zip(results) {
-                out.gets += 1;
-                seg_gets[p.seg] += 1;
-                match result {
-                    Ok(bytes) if p.exact.is_none_or(|n| n == bytes.len() as u64) => {
+            let plan = RangeReadPlan::new(
+                &reqs,
+                self.cfg.coalesce_gap,
+                crate::posting_spans::MAX_RANGE_BYTES,
+            );
+            let fetched = plan.execute(fetcher);
+            out.rounds += u64::from(fetched.iter().any(|result| result.attempted));
+            for fetched in fetched {
+                let read = fetched.read;
+                let owner = &pending[read.consumers[0]];
+                out.gets += u64::from(fetched.attempted);
+                seg_gets[owner.seg] += u64::from(fetched.attempted);
+                match fetched.result {
+                    Ok(bytes) => {
                         out.bytes += bytes.len() as u64;
-                        seg_bytes[p.seg] += bytes.len() as u64;
-                        if let Some(rel) = rels[p.seg].as_deref() {
-                            let dir = pages[p.seg].segment_dir;
-                            out.held
-                                .extend(writes.persist(dir, rel, p.file, p.start, bytes));
+                        seg_bytes[owner.seg] += bytes.len() as u64;
+                        if bytes.len() as u64 == read.len {
+                            if let Some(rel) = rels[owner.seg].as_deref() {
+                                let dir = pages[owner.seg].segment_dir;
+                                out.held.extend(
+                                    writes.persist(dir, rel, owner.file, read.start, bytes),
+                                );
+                            }
+                        } else {
+                            out.fallback_error.get_or_insert_with(|| {
+                                format!(
+                                    "{} returned {} bytes, expected {}",
+                                    owner.file,
+                                    bytes.len(),
+                                    read.len
+                                )
+                            });
+                            for consumer in read.consumers {
+                                fallback[pending[consumer].seg] = true;
+                            }
                         }
                     }
-                    Ok(bytes) => {
-                        eprintln!(
-                            "WARN: ranged read of {}/{} at {} returned {} bytes, expected {:?}; \
-                             falling back to the whole file",
-                            pages[p.seg].segment_dir.display(),
-                            p.file,
-                            p.start,
-                            bytes.len(),
-                            p.exact
-                        );
-                        out.fallback_error.get_or_insert_with(|| {
-                            format!("{} returned {} bytes", p.file, bytes.len())
-                        });
-                        fallback[p.seg] = true;
+                    Err(KoshaError::Overloaded(_)) => {
+                        out.shed = true;
+                        for consumer in read.consumers {
+                            shed.insert(pages[pending[consumer].seg].segment_dir);
+                        }
                     }
-                    Err(KoshaError::Overloaded(_)) => out.shed = true,
-                    Err(e) => {
+                    Err(error) => {
                         out.fallback_error
-                            .get_or_insert_with(|| format!("{}: {e}", p.file));
-                        fallback[p.seg] = true;
+                            .get_or_insert_with(|| format!("{}: {error}", owner.file));
+                        for consumer in read.consumers {
+                            fallback[pending[consumer].seg] = true;
+                        }
                     }
                 }
             }
@@ -458,9 +460,16 @@ impl SpanHydrator {
         // ── Promotion bookkeeping ────────────────────────────────────────
         let mut heat = self.heat.lock().unwrap();
         let mut promoting = self.promoting.lock().unwrap();
+        let mut whole_fallback = HashSet::new();
         for (i, page) in pages.iter().enumerate() {
+            // Admission failures must not retry as larger whole-file reads.
+            if shed.contains(page.segment_dir) {
+                continue;
+            }
             if fallback[i] {
-                out.whole_fallback.push(page.segment_dir.to_path_buf());
+                if whole_fallback.insert(page.segment_dir) {
+                    out.whole_fallback.push(page.segment_dir.to_path_buf());
+                }
                 continue;
             }
             // Heat counts toward a promotion only while one would fetch
@@ -619,35 +628,41 @@ pub fn fetch_doc_vectors_headers_probing(
         .zip(&probe_len)
         .map(|((_, rel), &len)| (key(rel), 0, len))
         .collect();
-    out.rounds += 1;
-    let mut rest: Vec<(usize, Vec<u8>, u64)> = Vec::new();
-    for (i, result) in fetcher.fetch(&probes).into_iter().enumerate() {
-        let seg = &mut out.segments[i];
-        seg.gets += 1;
-        let prefix = match result {
+    let mut rest: Vec<(Vec<usize>, Vec<u8>, u64)> = Vec::new();
+    let fetched =
+        RangeReadPlan::new(&probes, 0, crate::posting_spans::MAX_RANGE_BYTES).execute(fetcher);
+    out.rounds += u64::from(fetched.iter().any(|result| result.attempted));
+    for fetched in fetched {
+        let read = fetched.read;
+        let first = read.consumers[0];
+        out.segments[first].gets += u64::from(fetched.attempted);
+        let prefix = match fetched.result {
             Ok(bytes) => bytes,
-            Err(e) => {
-                if matches!(e, KoshaError::Overloaded(_)) {
-                    seg.status = HeaderStatus::Shed;
+            Err(error) => {
+                if matches!(error, KoshaError::Overloaded(_)) {
+                    for &i in &read.consumers {
+                        out.segments[i].status = HeaderStatus::Shed;
+                    }
                     out.shed = true;
                 }
                 continue;
             }
         };
-        seg.bytes += prefix.len() as u64;
+        out.segments[first].bytes += prefix.len() as u64;
         match doc_vectors_header_len(&prefix) {
             Ok(Ok(_)) => {
-                let (dir, rel) = targets[i];
-                // Never dropped: completeness checks and single-flight
-                // waiters read it after this request is done with it.
+                let (dir, rel) = targets[first];
+                // Publish only a validated header; all consumers of this
+                // physical object now see the same cached bytes.
                 writes.persist_required(dir, rel, DOC_VECTORS_FILE, 0, prefix);
-                seg.status = HeaderStatus::Cached;
+                for &i in &read.consumers {
+                    out.segments[i].status = HeaderStatus::Cached;
+                }
             }
-            // A full probe that ended inside the header: fetch the rest. A
-            // short probe was the whole file, so a header still incomplete
-            // there is corrupt.
-            Ok(Err(need)) if prefix.len() as u64 == probe_len[i] => {
-                rest.push((i, prefix, need));
+            // A full physical probe ending inside the header needs a second
+            // round. A short probe reached EOF and is therefore corrupt.
+            Ok(Err(need)) if prefix.len() as u64 == read.len => {
+                rest.push((read.consumers, prefix, need));
             }
             _ => {}
         }
@@ -657,34 +672,52 @@ pub fn fetch_doc_vectors_headers_probing(
     }
     let reqs: Vec<(String, u64, u64)> = rest
         .iter()
-        .map(|(i, prefix, need)| {
+        .map(|(consumers, prefix, need)| {
             (
-                key(targets[*i].1),
+                key(targets[consumers[0]].1),
                 prefix.len() as u64,
                 need - prefix.len() as u64,
             )
         })
         .collect();
-    out.rounds += 1;
-    let results = fetcher.fetch(&reqs);
-    for ((i, mut prefix, need), result) in rest.into_iter().zip(results) {
-        let seg = &mut out.segments[i];
-        seg.gets += 1;
-        match result {
+    let fetched =
+        RangeReadPlan::new(&reqs, 0, crate::posting_spans::MAX_RANGE_BYTES).execute(fetcher);
+    out.rounds += u64::from(fetched.iter().any(|result| result.attempted));
+    for fetched in fetched {
+        let read = fetched.read;
+        let first = rest[read.consumers[0]].0[0];
+        out.segments[first].gets += u64::from(fetched.attempted);
+        match fetched.result {
             Ok(bytes) => {
-                seg.bytes += bytes.len() as u64;
-                prefix.extend_from_slice(&bytes);
-                if prefix.len() as u64 >= need
-                    && matches!(doc_vectors_header_len(&prefix), Ok(Ok(_)))
-                {
-                    let (dir, rel) = targets[i];
-                    writes.persist_required(dir, rel, DOC_VECTORS_FILE, 0, prefix);
-                    seg.status = HeaderStatus::Cached;
+                out.segments[first].bytes += bytes.len() as u64;
+                for consumer in read.consumers {
+                    let (targets_for_read, prefix, need) = &rest[consumer];
+                    let start = prefix.len() as u64;
+                    // Plans can merge ranges, but each header consumes only
+                    // its requested suffix, never a neighbour's bytes.
+                    let offset = (start - read.start) as usize;
+                    let length = (need - start) as usize;
+                    let Some(suffix) = bytes.get(offset..offset.saturating_add(length)) else {
+                        continue;
+                    };
+                    let mut complete = prefix.clone();
+                    complete.extend_from_slice(suffix);
+                    if matches!(doc_vectors_header_len(&complete), Ok(Ok(_))) {
+                        let (dir, rel) = targets[targets_for_read[0]];
+                        writes.persist_required(dir, rel, DOC_VECTORS_FILE, 0, complete);
+                        for &i in targets_for_read {
+                            out.segments[i].status = HeaderStatus::Cached;
+                        }
+                    }
                 }
             }
-            Err(e) => {
-                if matches!(e, KoshaError::Overloaded(_)) {
-                    seg.status = HeaderStatus::Shed;
+            Err(error) => {
+                if matches!(error, KoshaError::Overloaded(_)) {
+                    for consumer in read.consumers {
+                        for &i in &rest[consumer].0 {
+                            out.segments[i].status = HeaderStatus::Shed;
+                        }
+                    }
                     out.shed = true;
                 }
             }
@@ -883,6 +916,7 @@ mod tests {
             entries.push(ManifestEntry {
                 segment_id: id,
                 doc_count: docs as u32,
+                size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
             });
@@ -1068,6 +1102,190 @@ mod tests {
         assert_eq!(r3.results.len(), 10);
         assert_eq!(calls3, 0);
         assert_eq!(store.gets(), page_segments);
+    }
+
+    #[test]
+    fn duplicate_pages_share_record_and_vector_reads() {
+        let f = fixture("shared-page-plan", 1, 1000, true, |_| true);
+        let store = CountingStore::new(f.remote.clone());
+        let cache = Cache::new(f.data.clone());
+        let hydrator = SpanHydrator::new(f.data.clone(), SpanConfig::default());
+        let seg = f.data.join(&f.ns.0).join("s0");
+        let reader = SegmentReader::open(seg.clone()).unwrap();
+        let pages = [
+            PageSegment {
+                segment_dir: &seg,
+                reader: &reader,
+                doc_seqs: vec![900, 901],
+                vectors: true,
+            },
+            PageSegment {
+                segment_dir: &seg,
+                reader: &reader,
+                doc_seqs: vec![901, 902],
+                vectors: true,
+            },
+        ];
+        let out = hydrate_now(&hydrator, &pages, &store, &cache);
+        assert!(out.whole_fallback.is_empty());
+        assert_eq!(
+            out.rounds, 2,
+            "header dependency, then records and vectors together"
+        );
+        assert_eq!(
+            store.gets(),
+            3,
+            "one header, one record range and one vector range per object"
+        );
+        assert_eq!(out.gets, store.gets(), "charge physical reads once");
+        assert_eq!(out.bytes, store.bytes());
+        for seq in 900..903 {
+            let record = reader.doc_record_full(seq).unwrap().unwrap();
+            assert_eq!(record.doc_id.0, format!("s0-d{seq}"));
+            let embedding = record
+                .fields
+                .iter()
+                .find(|field| field.name == "emb")
+                .unwrap();
+            let actual: Vec<f32> = serde_json::from_str(&embedding.value).unwrap();
+            let expected: Vec<f32> = (0..64).map(|d| (seq * 64 + d) as f32 * 0.5).collect();
+            assert_eq!(actual, expected);
+        }
+        let before = store.gets();
+        let warm = hydrate_now(&hydrator, &pages, &store, &cache);
+        assert_eq!(warm.gets, 0);
+        assert_eq!(
+            store.gets(),
+            before,
+            "overlapping consumers reuse persisted spans"
+        );
+    }
+
+    #[test]
+    fn one_failed_shared_page_read_has_one_whole_file_fallback() {
+        let f = fixture("failed-shared-page-plan", 1, 20, false, |_| true);
+        let mut store = CountingStore::new(f.remote.clone());
+        store.fail = true;
+        let cache = Cache::new(f.data.clone());
+        let hydrator = SpanHydrator::new(f.data.clone(), SpanConfig::default());
+        let seg = f.data.join(&f.ns.0).join("s0");
+        let reader = SegmentReader::open(seg.clone()).unwrap();
+        let pages = [
+            PageSegment {
+                segment_dir: &seg,
+                reader: &reader,
+                doc_seqs: vec![0, 1],
+                vectors: false,
+            },
+            PageSegment {
+                segment_dir: &seg,
+                reader: &reader,
+                doc_seqs: vec![1, 2],
+                vectors: false,
+            },
+        ];
+        let out = hydrate_now(&hydrator, &pages, &store, &cache);
+        assert_eq!(store.gets(), 1);
+        assert_eq!(out.gets, 1);
+        assert_eq!(out.whole_fallback, vec![seg.clone()]);
+        assert!(out.fallback_error.is_some());
+        assert!(out.promote.is_empty());
+        assert!(SpanIndex::load(&seg, DOC_STORE_FILE).is_empty());
+    }
+
+    #[test]
+    fn shared_shed_header_does_not_fetch_data_or_fall_back() {
+        struct ShedStore(AtomicU64);
+        impl RangeFetcher for ShedStore {
+            fn fetch(&self, ranges: &[(String, u64, u64)]) -> Vec<Result<Vec<u8>, KoshaError>> {
+                ranges
+                    .iter()
+                    .map(|_| {
+                        self.0.fetch_add(1, Ordering::SeqCst);
+                        Err(KoshaError::Overloaded("injected admission failure".into()))
+                    })
+                    .collect()
+            }
+        }
+        let f = fixture("shed-shared-page-plan", 1, 20, true, |_| true);
+        let store = ShedStore(AtomicU64::new(0));
+        let cache = Cache::new(f.data.clone());
+        let hydrator = SpanHydrator::new(f.data.clone(), SpanConfig::default());
+        let seg = f.data.join(&f.ns.0).join("s0");
+        let reader = SegmentReader::open(seg.clone()).unwrap();
+        let pages: Vec<_> = (0..2)
+            .map(|i| PageSegment {
+                segment_dir: &seg,
+                reader: &reader,
+                doc_seqs: vec![0, 1],
+                vectors: i == 0,
+            })
+            .collect();
+        let out = hydrate_now(&hydrator, &pages, &store, &cache);
+        assert!(out.shed);
+        assert_eq!(out.rounds, 1);
+        assert_eq!(out.gets, 1);
+        assert_eq!(store.0.load(Ordering::SeqCst), 1);
+        assert!(out.whole_fallback.is_empty());
+        assert!(out.promote.is_empty());
+        assert!(SpanIndex::load(&seg, DOC_STORE_FILE).is_empty());
+    }
+
+    #[test]
+    fn shed_page_blocks_sibling_fallback_and_promotion() {
+        struct PartialShedStore {
+            inner: CountingStore,
+            fail_sibling: bool,
+        }
+        impl RangeFetcher for PartialShedStore {
+            fn fetch(&self, ranges: &[(String, u64, u64)]) -> Vec<Result<Vec<u8>, KoshaError>> {
+                let mut results = self.inner.fetch(ranges);
+                assert_eq!(results.len(), 2, "disjoint page reads remain separate");
+                results[0] = Err(KoshaError::Overloaded("injected admission failure".into()));
+                if self.fail_sibling {
+                    results[1] = Err(KoshaError::NotFound("injected sibling failure".into()));
+                }
+                results
+            }
+        }
+        for fail_sibling in [false, true] {
+            let f = fixture("shed-sibling-page", 1, 20, false, |_| true);
+            let store = PartialShedStore {
+                inner: CountingStore::new(f.remote.clone()),
+                fail_sibling,
+            };
+            let cache = Cache::new(f.data.clone());
+            let hydrator = SpanHydrator::new(
+                f.data.clone(),
+                SpanConfig {
+                    coalesce_gap: 0,
+                    promote_after_gets: 1,
+                    ..SpanConfig::default()
+                },
+            );
+            let seg = f.data.join(&f.ns.0).join("s0");
+            let reader = SegmentReader::open(seg.clone()).unwrap();
+            let pages: Vec<_> = [0, 19]
+                .into_iter()
+                .map(|seq| PageSegment {
+                    segment_dir: &seg,
+                    reader: &reader,
+                    doc_seqs: vec![seq],
+                    vectors: false,
+                })
+                .collect();
+            let out = hydrate_now(&hydrator, &pages, &store, &cache);
+            assert!(out.shed);
+            assert_eq!(out.gets, 2);
+            assert!(out.whole_fallback.is_empty());
+            assert!(out.promote.is_empty());
+            if !fail_sibling {
+                assert_eq!(
+                    reader.doc_record_full(19).unwrap().unwrap().doc_id.0,
+                    "s0-d19"
+                );
+            }
+        }
     }
 
     #[test]

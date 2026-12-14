@@ -7,8 +7,15 @@ type Scalar = string | number | boolean | Date;
 
 function value(v: unknown): string {
   if (typeof v === "boolean") return v ? "true" : "false";
-  if (typeof v === "number" || typeof v === "string") return String(v);
-  if (v instanceof Date) return v.toISOString();
+  if (typeof v === "number") {
+    if (!Number.isFinite(v)) throw new KoshaConfigError(`filter value ${v} is not a finite number`);
+    return String(v);
+  }
+  if (typeof v === "string") return v;
+  if (v instanceof Date) {
+    if (Number.isNaN(v.getTime())) throw new KoshaConfigError("filter value is an invalid Date");
+    return v.toISOString();
+  }
   throw new KoshaConfigError(`filter value ${JSON.stringify(v)} must be a string, number, boolean or Date`);
 }
 
