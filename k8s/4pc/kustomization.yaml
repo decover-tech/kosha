@@ -116,9 +116,12 @@ patches:
   # release, once it is measured.
   #
   # Placement, by requests: ingest 2 CPU / 12 GiB + one query 1 / 10 GiB on
-  # one node, indexer 1 / 4 GiB + the other query on the other, so a third
-  # query pod (HPA max 3, or a surge rollout) fits beside the indexer pair
-  # (24 of ~29.8 GiB allocatable).
+  # one node (3 CPU / 22 GiB), indexer 1 / 4 GiB + the other two queries on
+  # the other (3 CPU / 24 GiB), of ~3.9 CPU / ~29.8 GiB allocatable each.
+  # That leaves no room for a surge pod: neither node has 10 GiB free for a
+  # query, and neither has a whole CPU free for a query or an indexer. So
+  # query and indexer roll with maxSurge 0 / maxUnavailable 1 (below), which
+  # frees a pod's slot before its replacement is scheduled.
   - target:
       kind: Deployment
       name: kosha(-query|-indexer)?
@@ -231,6 +234,42 @@ patches:
                       resources:
                         requests:
                           storage: 50Gi
+  # Rollouts without a surge pod (see Placement above): prod's maxSurge 1 /
+  # maxUnavailable 0 would leave the new pod Pending and the deploy hung until
+  # progressDeadlineSeconds. Query: one of three replicas restarts at a time,
+  # two keep serving (the PDB's minAvailable 2; a rollout does not consult the
+  # PDB, maxUnavailable 1 of 3 keeps the same floor). Indexer: compaction
+  # pauses while its single pod restarts; nothing is lost (segments are in S3).
+  - target:
+      kind: Deployment
+      name: kosha-(query|indexer)
+    patch: |-
+      - op: replace
+        path: /spec/strategy/rollingUpdate
+        value:
+          maxSurge: 0
+          maxUnavailable: 1
+  # Segment GC stays suspended and in dry-run on this cell, as before prod
+  # enabled it (k8s/prod/cronjob-segment-gc-patch.yaml). Enabling real deletes
+  # on the 4PC bucket is its own change, after a reviewed dry run here
+  # (procedure in k8s/base/cronjob-segment-gc.yaml).
+  - patch: |-
+      apiVersion: batch/v1
+      kind: CronJob
+      metadata:
+        name: kosha-segment-gc
+        namespace: kosha
+      spec:
+        suspend: true
+        jobTemplate:
+          spec:
+            template:
+              spec:
+                containers:
+                  - name: gc
+                    env:
+                      - name: DRY_RUN
+                        value: "true"
   - patch: |-
       apiVersion: autoscaling/v2
       kind: HorizontalPodAutoscaler
