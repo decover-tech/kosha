@@ -11730,6 +11730,9 @@ pub struct SegmentReader {
     /// Per-field document lengths decoded from the norms lists (#249),
     /// dense by doc_seq, for the fields queries have asked about.
     field_lengths: Mutex<HashMap<String, Arc<Vec<u32>>>>,
+    /// Bytes of `field_lengths` reported to `postings_account` (4 per
+    /// document per field kept), released when the reader drops (RC4).
+    field_lengths_bytes: AtomicU64,
     /// i8 columns rescore their best `k * vector_rescore_factor` probe
     /// candidates at full precision (#210); `0` disables. See
     /// [`vector_rescore_factor`].
@@ -11810,6 +11813,12 @@ impl SegmentReader {
 
 impl Drop for SegmentReader {
     fn drop(&mut self) {
+        let field_lengths = *self.field_lengths_bytes.get_mut();
+        if field_lengths > 0 {
+            if let Some(account) = &self.postings_account {
+                account.release_postings(field_lengths);
+            }
+        }
         // The shared cache outlives this reader: take its entries (and
         // their live bytes) out with it. O(entries), so skipped for the
         // (many) readers opened without vectors, which never insert.
@@ -11939,6 +11948,7 @@ impl SegmentReader {
             postings_account: postings_account.clone(),
             doc_vectors: Mutex::new(None),
             field_lengths: Mutex::new(HashMap::new()),
+            field_lengths_bytes: AtomicU64::new(0),
             vector_rescore_factor: vector_rescore_factor(),
             multi_vectors: Mutex::new(HashMap::new()),
             multi_vector_cache: PostingsCache::new(
@@ -15892,10 +15902,7 @@ impl SegmentReader {
             // The footer's per-field index proves this segment has zero tokens
             // in `field` (hydration skips its norms key on the same check).
             let lengths = Arc::new(lengths);
-            self.field_lengths
-                .lock()
-                .unwrap()
-                .insert(field.to_string(), Arc::clone(&lengths));
+            self.keep_field_lengths(field, &lengths);
             return Ok(Some(lengths));
         }
         let norms_key = kosha_core::fields::field_norms_key(field);
@@ -15926,11 +15933,34 @@ impl SegmentReader {
             )));
         }
         let lengths = Arc::new(lengths);
-        self.field_lengths
+        self.keep_field_lengths(field, &lengths);
+        Ok(Some(lengths))
+    }
+
+    /// Keep `field`'s decoded lengths for later queries, reporting their
+    /// bytes to the live-bytes account (RC4): they stay resident for the
+    /// reader's life, one `u32` per document per field asked about. A
+    /// racing decode that lost the insert replaces nothing it counted.
+    fn keep_field_lengths(&self, field: &str, lengths: &Arc<Vec<u32>>) {
+        let replaced = self
+            .field_lengths
             .lock()
             .unwrap()
-            .insert(field.to_string(), Arc::clone(&lengths));
-        Ok(Some(lengths))
+            .insert(field.to_string(), Arc::clone(lengths));
+        let added = (lengths.len() * std::mem::size_of::<u32>()) as u64;
+        let removed = replaced.map_or(0, |old| (old.len() * std::mem::size_of::<u32>()) as u64);
+        let Some(account) = &self.postings_account else {
+            return;
+        };
+        if added > removed {
+            account.add_postings(added - removed);
+            self.field_lengths_bytes
+                .fetch_add(added - removed, Ordering::AcqRel);
+        } else if removed > added {
+            account.release_postings(removed - added);
+            self.field_lengths_bytes
+                .fetch_sub(removed - added, Ordering::AcqRel);
+        }
     }
 
     /// Read `footer.json` without opening the rest of the segment.
