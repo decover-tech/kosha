@@ -28,7 +28,10 @@ fn env_usize(key: &str, default: usize) -> usize {
 fn main() {
     let docs = env_usize("KOSHA_BENCH_DOCS", 1_000_000);
     let iters = env_usize("KOSHA_BENCH_ITERS", 50);
-    let dir = std::env::temp_dir().join("kosha-bench-span-queries-1m");
+    let dir = std::env::temp_dir().join(format!(
+        "kosha-bench-span-queries-1m-{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
 
     let vocab = 5_000usize;
