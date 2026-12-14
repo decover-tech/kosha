@@ -322,6 +322,12 @@ Registered by `instr_metrics::InstrCollector`; not on main. No labels beyond the
 | `kosha_query_ledger_lone_admits_over_watermark_total` | counter | Lone admits that did not fit under the watermark |
 | `kosha_query_ledger_lone_admit_bytes_total` | counter | Sum of lone-admit estimates |
 | `kosha_query_segment_lazy_loads_total{file}` | counter | `inverted` / `doc_store` loaded on a cache hit after being skipped at open |
+| `kosha_query_segment_lazy_load_charged_bytes_total` | counter | Bytes those cache-hit lazy loads added to the ledger (RC4 recharge) |
+| `kosha_query_ledger_lone_admits_unpinned_total` | counter | Over-watermark lone admits that pinned nothing (RC4) |
+| `kosha_query_ledger_lone_admits_unpinned_readers_total` | counter | Cached readers those admits left evictable |
+| `kosha_query_ledger_repins_total` | counter | Searches admitted after a wait that re-pinned their readers (RC4) |
+| `kosha_query_ledger_repin_rereserved_bytes_total` | counter | Bytes of readers evicted during the wait that were re-reserved |
+| `kosha_query_ledger_repin_timeouts_total` | counter | Re-reserves that hit the deadline (bytes then live, unreserved) |
 | `kosha_strong_read_publication_outcomes_total{outcome}` | counter | `immediate`, `caught_up`, `gave_up_writer_ahead`, `gave_up_writer_behind`, `gave_up_other`, `error` |
 | `kosha_strong_read_publication_wait_seconds` | histogram | Time a strong read spent resolving its view |
 

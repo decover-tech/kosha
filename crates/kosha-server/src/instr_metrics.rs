@@ -442,11 +442,49 @@ impl Collector for InstrCollector {
             "instr: sum of the estimates of lone admits.",
             q.lone_admit_bytes,
         )?;
+        counter(
+            &mut e,
+            "kosha_query_ledger_lone_admits_unpinned",
+            "instr: over-watermark lone admits that pinned nothing (RC4: their cached readers stay \
+             evictable, as on main).",
+            q.lone_admits_unpinned,
+        )?;
+        counter(
+            &mut e,
+            "kosha_query_ledger_lone_admits_unpinned_readers",
+            "instr: cached readers those lone admits counted as resident but left unpinned.",
+            q.lone_admits_unpinned_readers,
+        )?;
+        counter(
+            &mut e,
+            "kosha_query_ledger_repins",
+            "instr: searches admitted after a wait that re-pinned their cached readers (RC4).",
+            q.repins,
+        )?;
+        counter(
+            &mut e,
+            "kosha_query_ledger_repin_rereserved_bytes",
+            "instr: bytes of readers evicted during an admission wait that the search re-reserved.",
+            q.repin_reserved_bytes,
+        )?;
+        counter(
+            &mut e,
+            "kosha_query_ledger_repin_timeouts",
+            "instr: re-reserves that hit the admission deadline (the re-opened bytes then count as \
+             live, unreserved).",
+            q.repin_timeouts,
+        )?;
+        counter(
+            &mut e,
+            "kosha_query_segment_lazy_load_charged_bytes",
+            "instr: bytes cache-hit lazy loads added to the ledger (RC4 recharge).",
+            q.lazy_load_charged_bytes,
+        )?;
         labelled_counter(
             &mut e,
             "kosha_query_segment_lazy_loads",
             "instr: files a cached segment loaded on a cache hit after skipping them at open \
-             (no new ledger charge is computed for them).",
+             (RC4 charges the growth: kosha_query_segment_lazy_load_charged_bytes).",
             "file",
             &[
                 ("inverted", q.lazy_loads[0]),
@@ -566,6 +604,9 @@ mod tests {
             "kosha_query_ledger_reserved_bytes",
             "kosha_query_ledger_lone_admits_total",
             "kosha_query_segment_lazy_loads_total",
+            "kosha_query_ledger_lone_admits_unpinned_total",
+            "kosha_query_ledger_repin_timeouts_total",
+            "kosha_query_segment_lazy_load_charged_bytes_total",
             "kosha_strong_read_publication_outcomes_total",
             "kosha_strong_read_publication_wait_seconds_count",
         ] {
