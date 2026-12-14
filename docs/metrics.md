@@ -324,6 +324,8 @@ Registered by `instr_metrics::InstrCollector`; not on main. No labels beyond the
 | `kosha_query_ledger_lone_admit_bytes_total` | counter | Sum of lone-admit estimates |
 | `kosha_query_segment_lazy_loads_total{file}` | counter | `inverted` / `doc_store` loaded on a cache hit after being skipped at open |
 | `kosha_query_segment_lazy_load_charged_bytes_total` | counter | Bytes those cache-hit lazy loads added to the ledger (RC4 recharge) |
+| `kosha_query_segment_vector_upgrades_total` | counter | kNN opens that enabled vectors on a cached lexical reader instead of reopening (OS1) |
+| `kosha_query_segment_vector_upgrade_bytes_total` | counter | Vector bytes those upgrades charged |
 | `kosha_query_ledger_lone_admits_unpinned_total` | counter | Over-watermark lone admits that pinned nothing (RC4) |
 | `kosha_query_ledger_lone_admits_unpinned_readers_total` | counter | Cached readers those admits left evictable |
 | `kosha_query_ledger_repins_total` | counter | Searches admitted after a wait that re-pinned their readers (RC4) |

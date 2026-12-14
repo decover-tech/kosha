@@ -476,6 +476,19 @@ impl Collector for InstrCollector {
         )?;
         counter(
             &mut e,
+            "kosha_query_segment_vector_upgrades",
+            "instr: kNN opens that enabled vectors on a cached lexical reader instead of opening the \
+             segment again (OS1).",
+            q.vector_upgrades,
+        )?;
+        counter(
+            &mut e,
+            "kosha_query_segment_vector_upgrade_bytes",
+            "instr: vector bytes those upgrades charged to the ledger.",
+            q.vector_upgrade_bytes,
+        )?;
+        counter(
+            &mut e,
             "kosha_query_segment_lazy_load_charged_bytes",
             "instr: bytes cache-hit lazy loads added to the ledger (RC4 recharge).",
             q.lazy_load_charged_bytes,
@@ -607,6 +620,7 @@ mod tests {
             "kosha_query_ledger_lone_admits_unpinned_total",
             "kosha_query_ledger_repin_timeouts_total",
             "kosha_query_segment_lazy_load_charged_bytes_total",
+            "kosha_query_segment_vector_upgrades_total",
             "kosha_strong_read_publication_outcomes_total",
             "kosha_strong_read_publication_wait_seconds_count",
         ] {
