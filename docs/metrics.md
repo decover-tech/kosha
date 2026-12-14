@@ -313,6 +313,9 @@ Registered by `instr_metrics::InstrCollector`; not on main. No labels beyond the
 | `kosha_compaction_rebase_carried_deletes_total` | counter | Remote deletes carried that way |
 | `kosha_search_hydration_sheds_total{reason}` | counter | Hydration-shed 429s: `search_hydration_limit` (retryable) / `query_exceeds_hydration_ceiling` (not) (RC7) |
 | `kosha_shed_namespace_registrations_total{outcome}` | counter | Shed searches offered as warm demand: `registered` / `deduped` (RC7) |
+| `kosha_doc_sidecar_refetches_total` | counter | Hydration passes that re-fetched a `doc_store.offsets` a cached reader lost to eviction (OS2) |
+| `kosha_doc_sidecar_refetched_segments_total` / `_refetched_bytes_total` | counter | Segments / bytes those passes re-fetched |
+| `kosha_doc_span_read_failures_total` | counter | Failed record-span reads of a sidecar (OS2) |
 | `kosha_segment_opens_total` | counter | Cold parsed-segment opens charged to the memory ledger |
 | `kosha_segment_open_charged_bytes_total{component}` | counter | Bytes `approx_segment_bytes` charged at open: `footer`, `inverted`, `tier_metadata`, `doc_store`, `filters`, `vectors` |
 | `kosha_query_ledger_live_bytes` | gauge | Ledger live bytes at scrape |

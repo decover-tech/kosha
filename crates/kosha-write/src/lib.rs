@@ -1985,7 +1985,7 @@ impl Indexer {
                     .ok_or_else(|| KoshaError::NotFound("delete doc metadata missing".into()))?;
                 deleted_ids.insert(DocumentId(meta.doc_id.to_owned()));
                 // `None` for a legacy segment without `doc_store.offsets`.
-                if let Some((_, length)) = reader.doc_span(*seq) {
+                if let Some((_, length)) = reader.try_doc_span(*seq)? {
                     stored_bytes = stored_bytes.saturating_add(u64::from(length));
                 }
             }
@@ -2109,7 +2109,12 @@ impl Indexer {
                     // Do not double-count bytes for an id whose buffered copy
                     // already supersedes this flushed copy.
                     if !buffered_live_ids.contains(&id) {
-                        if let Some((_, length)) = reader.as_ref().and_then(|r| r.doc_span(seq)) {
+                        let span = reader
+                            .as_ref()
+                            .map(|r| r.try_doc_span(seq))
+                            .transpose()?
+                            .flatten();
+                        if let Some((_, length)) = span {
                             flushed_bytes = flushed_bytes.saturating_add(u64::from(length));
                         }
                     }

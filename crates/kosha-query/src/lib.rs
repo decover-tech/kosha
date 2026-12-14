@@ -1681,12 +1681,13 @@ fn inverted_resident_bytes(seg_dir: &std::path::Path) -> u64 {
     }
 }
 
-/// The doc store's resident part: the offsets index (lazy) or the whole
-/// store (legacy eager).
+/// The doc store's resident part: the offsets index (lazy; its ids and
+/// field lengths, not the record spans it reads from the sidecar on demand,
+/// OS2) or the whole store (legacy eager).
 fn doc_store_resident_bytes(seg_dir: &std::path::Path) -> u64 {
     let doc_offsets = file_size(seg_dir, "doc_store.offsets");
     if doc_offsets > 0 {
-        doc_offsets
+        kosha_segment::doc_index_resident_bytes(seg_dir).unwrap_or(doc_offsets)
     } else {
         file_size(seg_dir, "doc_store.bin")
     }
@@ -23624,7 +23625,11 @@ mod tests {
         let expected = |d: &std::path::Path, load_vectors: bool| -> u64 {
             let mut t = on_disk(d, "footer.json")
                 + on_disk(d, "inverted.idx")
+                // The sidecar minus its header and the 12 span bytes per
+                // record that stay on disk (read per hydrated document).
                 + on_disk(d, "doc_store.offsets")
+                - 4
+                - 12 * u64::from(SegmentReader::read_footer(d).unwrap().doc_count)
                 + SegmentReader::read_footer(d)
                     .unwrap()
                     .filter_files_for(None)

@@ -361,8 +361,8 @@ impl SpanHydrator {
             let mut ds_ranges = Vec::new();
             let mut dv_ranges = Vec::new();
             for &doc_seq in &page.doc_seqs {
-                match reader.doc_span(doc_seq) {
-                    Some((off, len)) => {
+                match reader.try_doc_span(doc_seq) {
+                    Ok(Some((off, len))) => {
                         let end = off + len as u64;
                         if !ds_whole && !ds_idx.covers(off, end) {
                             ds_ranges.push((off, end));
@@ -370,7 +370,13 @@ impl SpanHydrator {
                     }
                     // Out of range: `doc_record_full` returns `None` for it
                     // and the page skips it; nothing to fetch.
-                    None => continue,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        out.fallback_error
+                            .get_or_insert_with(|| format!("doc_store span: {e}"));
+                        fallback[i] = true;
+                        break;
+                    }
                 }
                 // A page whose `_source` returns no sidecar field needs
                 // none of its vector bytes.
