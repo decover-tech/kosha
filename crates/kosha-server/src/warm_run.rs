@@ -42,6 +42,12 @@ pub(crate) struct Warming {
     /// When each namespace was last hinted (#770); a repeat within
     /// `hint_ttl` starts no second pass.
     pub hints: Mutex<HashMap<String, Instant>>,
+    /// When each namespace's last shed search was counted
+    /// ([`AppState::record_shed_search_access`]): at most one per
+    /// `hint_ttl`, so clients retrying a 429 add one search of heat per
+    /// window, not one per retry. Entries older than `hint_ttl` are dropped
+    /// on every insert, so it holds only namespaces shed within the window.
+    pub shed_counted: Mutex<HashMap<String, Instant>>,
     /// `KOSHA_WARM_HINT_TTL_SECS` (default 60).
     pub hint_ttl: Duration,
     /// Hint passes running now, at most [`MAX_HINT_PASSES`].
@@ -74,6 +80,7 @@ impl Warming {
             boot_namespaces: Mutex::new(Vec::new()),
             observed: Mutex::new(HashMap::new()),
             hints: Mutex::new(HashMap::new()),
+            shed_counted: Mutex::new(HashMap::new()),
             hint_ttl: Duration::from_secs(60),
             hint_passes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
@@ -923,25 +930,7 @@ impl AppState {
         if !self.warming.cfg.usage {
             return;
         }
-        let reads_postings = query.wildcard.is_some()
-            || query.fuzzy.is_some()
-            || query.match_phrase.is_some()
-            || !query.query_text.trim().is_empty()
-            || query.composite_rank().is_some()
-            || query.rrf_subqueries().is_some_and(|mut legs| {
-                legs.any(|leg| {
-                    leg.wildcard.is_some()
-                        || leg.fuzzy.is_some()
-                        || leg.match_phrase.is_some()
-                        || !leg.query_text.trim().is_empty()
-                })
-            })
-            || hydration.postings.ranged_bytes > 0
-            || hydration.postings.whole_bytes > 0;
-        let reads_vectors = query.knn.is_some()
-            || query
-                .rrf_subqueries()
-                .is_some_and(|mut legs| legs.any(|leg| leg.knn.is_some()));
+        let (reads_postings, reads_vectors) = search_reads(query, hydration);
         let mut reads: Vec<(&str, FileClass)> = Vec::with_capacity(
             manifest.segments.len() * (1 + reads_postings as usize + reads_vectors as usize)
                 + phases.page_segments.len(),
@@ -966,16 +955,89 @@ impl AppState {
                 reads.push((seg, FileClass::DocStore));
             }
         }
-        let postings = hydration.postings.ranged_bytes + hydration.postings.whole_bytes;
-        let bytes = [
-            hydration.bytes_fetched.saturating_sub(postings),
-            postings,
-            hydration.page.ranged_bytes + hydration.page.whole_bytes,
-            hydration.vectors.ranged_bytes + hydration.vectors.whole_bytes,
-        ];
-        self.warming.tracker.record(&ns.0, &reads, bytes);
+        self.warming
+            .tracker
+            .record(&ns.0, &reads, search_bytes(hydration));
     }
 
+    /// Count a search shed during hydration (RC7) as demand for `ns`, so
+    /// warmup starts on a namespace every search of which is shed. Only the
+    /// namespace's per-class heat, never per-segment reads: the search read
+    /// nothing, and a client retrying a 429 would otherwise add one tracker
+    /// entry per manifest segment per retry ([`AccessTracker::record_classes`]).
+    pub(crate) fn record_shed_search_access(
+        &self,
+        ns: &NamespaceId,
+        query: &SearchQuery,
+        hydration: &HydrationOutcome,
+    ) {
+        if !self.warming.cfg.usage {
+            return;
+        }
+        // One per namespace per `KOSHA_WARM_HINT_TTL_SECS` (the window a
+        // repeat warm hint is also ignored for): a retry storm is one
+        // search's worth of demand, not hundreds.
+        {
+            let now = Instant::now();
+            let ttl = self.warming.hint_ttl;
+            let mut counted = self.warming.shed_counted.lock().unwrap();
+            if counted
+                .get(&ns.0)
+                .is_some_and(|at| now.duration_since(*at) < ttl)
+            {
+                return;
+            }
+            counted.retain(|_, at| now.duration_since(*at) < ttl);
+            counted.insert(ns.0.clone(), now);
+        }
+        let (reads_postings, reads_vectors) = search_reads(query, hydration);
+        // Index order of `FileClass`: scoring, postings, doc store, vectors.
+        let mut classes = [false; 4];
+        classes[FileClass::Scoring.index()] = true;
+        classes[FileClass::Postings.index()] = reads_postings;
+        classes[FileClass::Vectors.index()] = reads_vectors;
+        self.warming
+            .tracker
+            .record_classes(&ns.0, classes, search_bytes(hydration));
+    }
+}
+
+/// Whether a search of `query` reads postings and vectors.
+fn search_reads(query: &SearchQuery, hydration: &HydrationOutcome) -> (bool, bool) {
+    let reads_postings = query.wildcard.is_some()
+        || query.fuzzy.is_some()
+        || query.match_phrase.is_some()
+        || !query.query_text.trim().is_empty()
+        || query.composite_rank().is_some()
+        || query.rrf_subqueries().is_some_and(|mut legs| {
+            legs.any(|leg| {
+                leg.wildcard.is_some()
+                    || leg.fuzzy.is_some()
+                    || leg.match_phrase.is_some()
+                    || !leg.query_text.trim().is_empty()
+            })
+        })
+        || hydration.postings.ranged_bytes > 0
+        || hydration.postings.whole_bytes > 0;
+    let reads_vectors = query.knn.is_some()
+        || query
+            .rrf_subqueries()
+            .is_some_and(|mut legs| legs.any(|leg| leg.knn.is_some()));
+    (reads_postings, reads_vectors)
+}
+
+/// Bytes a search fetched per class (scoring, postings, doc store, vectors).
+fn search_bytes(hydration: &HydrationOutcome) -> [u64; 4] {
+    let postings = hydration.postings.ranged_bytes + hydration.postings.whole_bytes;
+    [
+        hydration.bytes_fetched.saturating_sub(postings),
+        postings,
+        hydration.page.ranged_bytes + hydration.page.whole_bytes,
+        hydration.vectors.ranged_bytes + hydration.vectors.whole_bytes,
+    ]
+}
+
+impl AppState {
     /// Classes to warm for a namespace. Explicit namespaces get everything
     /// the `KOSHA_WARMUP_*` flags allow, as before #213. Usage namespaces
     /// get the scoring scaffolding plus each class they were observed

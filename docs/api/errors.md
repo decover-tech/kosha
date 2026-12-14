@@ -74,6 +74,13 @@ Every response, success or error, carries `X-Request-Id` and `Kosha-Api-Version`
 
 A control store (Postgres) that cannot be reached is `unavailable` with `details.reason: "control_store"`, retryable. That covers no connection, a pool timeout, too many connections, the server starting up or shutting down, a read-only endpoint during failover, and a cancelled statement or lock timeout. A failure that a retry cannot fix, such as a constraint violation or a schema mismatch, is `internal` (500) and not retryable. A search of a namespace this pod has already loaded keeps answering from the last manifest it loaded while the control store is failing.
 
+## Searches over the hydration limit
+
+A search (or `/complete`) that would pull more segment data from the object store than one request may (`KOSHA_HYDRATE_REQUEST_MAX_BYTES`) is shed as 429 `overloaded`, in one of two forms:
+
+- `details.reason: "search_hydration_limit"`, retryable with `Retry-After`: the files it needs only add up to more than the limit, a fetch waited out the pod's in-flight byte budget, or the file over the limit was a whole-file fetch standing in for a failed range read (a retry reads the range). What was fetched stays cached, so a later retry needs less.
+- `details.reason: "query_exceeds_hydration_ceiling"`, `retryable: false`, no `Retry-After`: one file (or range) it needs is larger than the whole limit by itself. No retry of the same search can fetch it. It can be answered only once that file is already local on the pod (for example, warmup fetched it; warmup is not subject to the limit, but warms posting, document and vector files only with `KOSHA_WARMUP_POSTING_BLOBS`) or the limit is raised. Both forms count the search as demand for the namespace in the pod's warm set (at most once per `KOSHA_WARM_HINT_TTL_SECS`). That decides what a pod warms at boot. A running pod does not start warming a namespace because its searches were shed; a warm hint (`POST /v1/namespaces/{namespace}/hint_cache_warm`) does.
+
 ## Object-store reads
 
 Every object-store GET has deadlines. Its response headers must arrive within `KOSHA_S3_GET_FIRST_BYTE_TIMEOUT_MS` (default 5 s) per attempt. Its body must arrive within that time plus its length at `KOSHA_S3_GET_MIN_BYTES_PER_SEC` (default 256 KiB/s). A GET that misses either deadline is a transient failure: it is retried, and if every retry fails the request answers `unavailable` with `details.reason: "object_store"`, retryable. A permanent answer, such as access denied or a missing object, is not retried.
