@@ -11456,9 +11456,9 @@ fn serve_until_with_private(
 /// The namespace id a request to `/v1/namespaces/{namespace}/...` acts on,
 /// `{tenant}/{namespace}` ([`tenant_namespace`]), with the tenant decided
 /// from the credential the way [`request_caller`] decides it: an admin or
-/// internal service credential is [`SERVICE_TENANT`], a tenant key (or JWT)
-/// its own tenant. `None` when the credential maps to no tenant; the handler
-/// answers that request 401/403. Keys the per-namespace in-flight cap
+/// internal service credential is [`SERVICE_TENANT`], a tenant API key its
+/// own tenant. `None` for a JWT (never verified here) and for a credential
+/// that maps to no tenant; the handler authenticates those as usual. Keys the per-namespace in-flight cap
 /// (`KOSHA_HTTP_MAX_INFLIGHT_PER_NAMESPACE`), which is checked before the
 /// body is read and the handler runs.
 fn inflight_namespace_id(
@@ -11471,7 +11471,11 @@ fn inflight_namespace_id(
     {
         SERVICE_TENANT.to_string()
     } else {
-        authenticate(headers, state.auth()).ok()?.tenant
+        // API keys only: verifying a JWT here would run a signature check
+        // on the async threads, before any slot, for anyone who sends a
+        // token with two dots. A JWT caller takes no namespace slot; the
+        // handler still verifies it.
+        authenticate_with(headers, state.auth(), false).ok()?.tenant
     };
     Some(tenant_namespace(&tenant, namespace))
 }
@@ -12564,6 +12568,16 @@ fn authenticate(
     headers: &HashMap<String, String>,
     auth: &auth::Auth,
 ) -> Result<auth::Principal, String> {
+    authenticate_with(headers, auth, true)
+}
+
+/// [`authenticate`]; with `verify_jwt` false a JWT is rejected unverified
+/// ([`auth::KeyStore::lookup_api_key`]).
+fn authenticate_with(
+    headers: &HashMap<String, String>,
+    auth: &auth::Auth,
+    verify_jwt: bool,
+) -> Result<auth::Principal, String> {
     let store = match auth {
         // Only reachable with an explicit `KOSHA_AUTH=disabled`; an empty
         // key set no longer means "auth off" (see `auth::init_global`).
@@ -12589,7 +12603,12 @@ fn authenticate(
     }
     let mut last_err = auth::Rejected::Unknown;
     for candidate in &candidates {
-        match store.lookup(candidate.trim()) {
+        let found = if verify_jwt {
+            store.lookup(candidate.trim())
+        } else {
+            store.lookup_api_key(candidate.trim())
+        };
+        match found {
             Ok(principal) => return Ok(principal),
             Err(e) => last_err = e,
         }
@@ -29328,6 +29347,46 @@ mod tests {
             let tenant = caller.authentication.expect("authenticated");
             assert_eq!(id(key), Some(tenant_namespace(&tenant, "docs")), "{key}");
         }
+    }
+
+    /// The per-namespace cap's tenant lookup runs before any slot, so it
+    /// never verifies a JWT: a valid token (which the handler accepts) and a
+    /// forged one both take no namespace slot, and neither costs a
+    /// signature check there.
+    #[test]
+    fn inflight_namespace_id_never_verifies_a_jwt() {
+        let secret = "inflight-jwt-secret-at-least-32-bytes!";
+        let mut keys = auth::KeyStore::with_keys(auth::parse_env_keys(None, None));
+        keys.set_jwt_verifier(
+            jwt_auth::JwtVerifier::from_lookup(|k| {
+                (k == jwt_auth::JWT_HS256_SECRET_ENV).then(|| secret.to_string())
+            })
+            .unwrap(),
+        );
+        let mut state = test_state();
+        state.auth_override = Some(auth::Auth::Keys(keys));
+        let token = |secret: &str| {
+            jwt_auth::tests::sign_hs256(
+                secret.as_bytes(),
+                &serde_json::json!({"alg": "HS256", "typ": "JWT"}),
+                &serde_json::json!({"tenant": "acme", "exp": 4_000_000_000u64}),
+            )
+        };
+        let bearer =
+            |token: String| HashMap::from([("authorization".into(), format!("Bearer {token}"))]);
+        let valid = bearer(token(secret));
+        assert_eq!(
+            authenticate(&valid, state.auth())
+                .map(|p| p.tenant)
+                .ok()
+                .as_deref(),
+            Some("acme"),
+            "the handler accepts the token"
+        );
+        assert_eq!(inflight_namespace_id(&state, &valid, "docs"), None);
+        let forged = bearer(token("not-the-secret-not-the-secret-not-it"));
+        assert!(authenticate(&forged, state.auth()).is_err());
+        assert_eq!(inflight_namespace_id(&state, &forged, "docs"), None);
     }
 
     /// The caller [`request_caller`] works out for `key`, with `tenant` in
