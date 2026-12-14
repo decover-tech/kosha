@@ -384,3 +384,52 @@ fn a_vector_of_the_wrong_dimension_is_stored_but_not_indexed() {
     assert_eq!(all, vec![2, 0]);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn enabling_vectors_on_a_lexical_reader_matches_a_vector_open() {
+    // OS1: one cached reader serves lexical and kNN searches. A reader
+    // opened without vectors reports none until `enable_vectors`, which
+    // only one caller wins, and then answers kNN exactly as a reader
+    // opened with them.
+    let dir = temp_dir("enable-vectors");
+    write(&dir, VectorStoreMode::Sidecar, two_column_docs());
+    let opened = SegmentReader::open_with_options(dir.clone(), true).unwrap();
+    let lexical = SegmentReader::open_with_options(dir.clone(), false).unwrap();
+    assert!(opened.vectors_enabled());
+    assert!(!opened.enable_vectors(), "already enabled at open");
+    assert!(!lexical.vectors_enabled());
+    assert!(lexical.vector_field_names().is_empty());
+    assert_eq!(
+        lexical.vector_field_status("title_emb"),
+        VectorFieldStatus::Absent
+    );
+
+    let winners = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..8)
+            .map(|_| scope.spawn(|| lexical.enable_vectors()))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .filter(|won| *won)
+            .count()
+    });
+    assert_eq!(winners, 1, "exactly one caller enables the vectors");
+    assert!(lexical.vectors_enabled());
+    assert_eq!(lexical.vector_field_names(), opened.vector_field_names());
+    for (field, query) in [
+        ("title_emb", vec![0.2, 0.9, 0.1, 0.5]),
+        ("body_emb", (0..8).map(|d| (d as f32 * 0.4).sin()).collect()),
+    ] {
+        assert_eq!(
+            lexical.vector_field_status(field),
+            opened.vector_field_status(field)
+        );
+        assert_eq!(
+            knn(&lexical, field, &query, 7),
+            knn(&opened, field, &query, 7),
+            "{field}"
+        );
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}

@@ -284,8 +284,9 @@ fn late_interaction_needs_no_single_vector_files() {
     assert_eq!(r.results.len(), 5);
     assert_eq!(r.knn_degraded_segments, Some(0));
 
-    // A single-vector kNN does read them: it opens its own (vector)
-    // readers, and the missing column degrades both segments.
+    // A single-vector kNN does read them: it adds the vector columns to
+    // the cached readers (one entry per segment, OS1), and the missing
+    // column degrades both segments.
     let q = query(serde_json::json!({
         "query_text": "", "max_results": 1,
         "knn": {"field": "emb", "vector": c.bags[44][0], "k": 1}
@@ -294,7 +295,8 @@ fn late_interaction_needs_no_single_vector_files() {
     let (r, stats) = searcher
         .search_with_stats(&c.ns, &c.manifest, &q, None)
         .unwrap();
-    assert_eq!(stats.open_cold, 2);
+    assert_eq!((stats.open_cold, stats.open_cached), (0, 4));
     assert!(r.results.is_empty());
+    assert_eq!(r.knn_degraded_segments, Some(2));
     cleanup(&c.dir);
 }
