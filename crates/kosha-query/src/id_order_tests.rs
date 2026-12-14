@@ -27,6 +27,7 @@ fn mix(mut x: u64) -> u64 {
 struct Doc {
     id: String,
     m: String,
+    v: i64,
     live: bool,
     /// Holds the `id` field (one `s3` document does not, so no `range` on
     /// `id` passes it).
@@ -99,6 +100,7 @@ fn corpus(name: &str) -> Corpus {
             docs.push(Doc {
                 id,
                 m,
+                v: (d % 50) as i64,
                 live: !deleted,
                 has_id,
             });
@@ -139,9 +141,11 @@ fn query(body: Value) -> SearchQuery {
     serde_json::from_value(body).unwrap()
 }
 
-/// What a page is compared on: every hit's id, score bits and sort values,
-/// plus the total and its relation.
-fn page_of(r: &SearchResult) -> (Vec<(String, u64, Value)>, usize, TotalHitsRelation) {
+/// What a page is compared on: every hit's id, score bits, sort values and
+/// returned fields, plus the total and its relation.
+type Page = (Vec<(String, u64, Value, Value)>, usize, TotalHitsRelation);
+
+fn page_of(r: &SearchResult) -> Page {
     (
         r.results
             .iter()
@@ -150,6 +154,7 @@ fn page_of(r: &SearchResult) -> (Vec<(String, u64, Value)>, usize, TotalHitsRela
                     h.doc_id.0.clone(),
                     h.score.to_bits(),
                     serde_json::to_value(&h.sort).unwrap(),
+                    serde_json::to_value(&h.fields).unwrap(),
                 )
             })
             .collect(),
@@ -266,6 +271,88 @@ fn cases(c: &Corpus) -> Vec<Case> {
         }
     }
     let (lo, hi) = (ids[n / 5].clone(), ids[4 * n / 5].clone());
+    // The port's real body: `source_includes` (`id` plus attributes), and
+    // `and_(user filter, id > cursor)` where the user filter can hold a
+    // range of its own ahead of the cursor's (a numeric `v` range, a string
+    // `m` range: neither is an id column, so the seek must try `id` next).
+    // A very selective rest (`v` = one value of 50) takes the rest-driven
+    // count; `m1` (a third) and the plain range take the walk.
+    for cur in [String::new(), ids[n / 3].clone(), ids[n - 3].clone()] {
+        for desc in [false, true] {
+            let order = if desc { "desc" } else { "asc" };
+            let op = if desc { "lt" } else { "gt" };
+            let after = move |id: &str, cur: &str| if desc { id < cur } else { id > cur };
+            for size in [5usize, 1000] {
+                let c1 = cur.clone();
+                out.push(Case {
+                    label: format!("v range ahead of id {op} {cur:?} {order} size {size}"),
+                    body: json!({"query_text": "", "max_results": size, "sort": [{"_id": {"order": order}}],
+                                 "source_includes": ["id", "m"],
+                                 "filter": {"bool": {"must": [
+                                     {"range": {"v": {"gte": "10"}}},
+                                     {"range": {"id": {op: cur}}}]}}}),
+                    pass: Box::new(move |d| d.has_id && d.v >= 10 && after(&d.id, &c1)),
+                    desc,
+                    cursor: None,
+                    from: 0,
+                    size,
+                    cap: None,
+                    exact: false,
+                });
+                let c2 = cur.clone();
+                out.push(Case {
+                    label: format!("m range ahead of id {op} {cur:?} {order} size {size}"),
+                    body: json!({"query_text": "", "max_results": size, "sort": [{"_id": {"order": order}}],
+                                 "source_includes": ["id", "m", "v"],
+                                 "filter": {"bool": {"must": [
+                                     {"range": {"m": {"gte": "m1"}}},
+                                     {"range": {"id": {op: cur}}}]}}}),
+                    pass: Box::new(move |d| d.has_id && d.m.as_str() >= "m1" && after(&d.id, &c2)),
+                    desc,
+                    cursor: None,
+                    from: 0,
+                    size,
+                    cap: None,
+                    exact: false,
+                });
+                // Selective rest with a `search_after` cursor: the
+                // rest-driven count must still page after the cursor.
+                let lo3 = ids[n / 10].clone();
+                let l3 = lo3.clone();
+                out.push(Case {
+                    label: format!("selective rest + search_after {cur:?} {order} size {size}"),
+                    body: json!({"query_text": "", "max_results": size, "sort": [{"_id": {"order": order}}],
+                                 "filter": {"bool": {"must": [
+                                     {"term": {"v": "7"}},
+                                     {"range": {"id": {"gte": lo3}}}]}},
+                                 "search_after": [cur]}),
+                    pass: Box::new(move |d| d.has_id && d.v == 7 && d.id >= l3),
+                    desc,
+                    cursor: Some(cur.clone()),
+                    from: 0,
+                    size,
+                    cap: None,
+                    exact: false,
+                });
+                let c3 = cur.clone();
+                out.push(Case {
+                    label: format!("selective rest v=7 {op} {cur:?} {order} size {size}"),
+                    body: json!({"query_text": "", "max_results": size, "sort": [{"_id": {"order": order}}],
+                                 "source_includes": ["id"],
+                                 "filter": {"bool": {"must": [
+                                     {"term": {"v": "7"}},
+                                     {"range": {"id": {op: cur}}}]}}}),
+                    pass: Box::new(move |d| d.has_id && d.v == 7 && after(&d.id, &c3)),
+                    desc,
+                    cursor: None,
+                    from: 0,
+                    size,
+                    cap: None,
+                    exact: false,
+                });
+            }
+        }
+    }
     // One-hit pages from consecutive cursors: whenever the next id lives in
     // the cursor's own segment, that segment alone fills the page, so a
     // segment that handed back its cursor document would come up short.
@@ -418,6 +505,13 @@ fn id_order_pages_equal_the_general_path_and_the_oracle() {
             case.label
         );
         seeks += stats.id_order_segments;
+        if ["v range", "m range", "selective"]
+            .iter()
+            .any(|p| case.label.starts_with(p))
+        {
+            // `s0`, `s1` and `s4` seek on `id` past the non-id range.
+            assert_eq!(stats.id_order_segments, 3, "{}: seek used", case.label);
+        }
 
         // The oracle: ids after the cursor, `from` skipped, `size` kept;
         // the total counts every match (the cursor does not narrow it).
@@ -540,6 +634,52 @@ fn id_order_seek_work_is_bounded_by_the_page_not_the_rows_ahead() {
     assert!(
         per_page[0] <= per_page[2] + 3 * 2 * (cap + 1),
         "{per_page:?}"
+    );
+}
+
+/// The id-column check (a walk over each segment's dictionary) runs once
+/// per segment: concurrent first queries share one walk, and a segment
+/// evicted and reopened keeps its verdict.
+#[test]
+fn id_column_check_runs_once_per_segment() {
+    let c = corpus("verdicts");
+    let ids = sorted_live_ids(&c);
+    let body = |i: usize| {
+        query(json!({"query_text": "", "max_results": 10,
+                     "sort": [{"_id": {"order": "asc"}}],
+                     "filter": {"range": {"id": {"gt": ids[i]}}}}))
+    };
+    // `s0`, `s1`, `s3`, `s4` have a string `id` column to check (`s2` has
+    // no columns at all).
+    let fresh = Searcher::new(c.root.clone());
+    std::thread::scope(|scope| {
+        for t in 0..8 {
+            let (fresh, q, c) = (&fresh, body(t * 7), &c);
+            scope.spawn(move || fresh.search(&c.ns, &c.manifest, &q, None).unwrap());
+        }
+    });
+    assert_eq!(
+        fresh
+            .id_column_verdicts
+            .checks
+            .load(std::sync::atomic::Ordering::Relaxed),
+        4
+    );
+
+    // A one-segment cache evicts on every segment open: each query reopens
+    // every segment, and no check repeats.
+    let tiny = Searcher::with_segment_cache_capacity(c.root.clone(), 1);
+    let general = Searcher::new(c.root.clone()).with_id_order_paging(false);
+    for i in [0, 100, 2000] {
+        let got = tiny.search(&c.ns, &c.manifest, &body(i), None).unwrap();
+        let want = general.search(&c.ns, &c.manifest, &body(i), None).unwrap();
+        assert_eq!(page_of(&got), page_of(&want), "after reopen at {i}");
+    }
+    assert_eq!(
+        tiny.id_column_verdicts
+            .checks
+            .load(std::sync::atomic::Ordering::Relaxed),
+        4
     );
 }
 

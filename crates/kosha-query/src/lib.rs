@@ -575,6 +575,83 @@ pub struct TrackedSegment {
     id_columns: Mutex<HashMap<String, bool>>,
 }
 
+/// Id-column verdicts ([`TrackedSegment::id_column`]) that outlive one open
+/// of a segment. Segments are immutable, so a verdict keyed by the
+/// segment's directory, its footer's identity (segment id, `created_at`,
+/// document count) and the field still holds after the segment is evicted
+/// and reopened, and the dictionary walk is not repeated.
+#[derive(Default)]
+struct IdColumnVerdicts {
+    known: Mutex<HashMap<IdColumnKey, bool>>,
+    /// Keys whose check is running: a second caller waits on `done`
+    /// instead of walking the same dictionary (single flight, also across
+    /// two opens of one segment racing into the cache).
+    running: Mutex<HashSet<IdColumnKey>>,
+    done: std::sync::Condvar,
+    /// Dictionary walks done (tests).
+    checks: AtomicUsize,
+}
+
+type IdColumnKey = (PathBuf, String, String, u32, String);
+
+/// Verdicts kept before the map is cleared and refilled: one per
+/// (segment, id field). 4,096 covers several namespaces of Haven's size
+/// (776 live segments, one `id` field each) at ~200 B an entry (~0.8 MB).
+const MAX_ID_COLUMN_VERDICTS: usize = 4096;
+
+impl IdColumnVerdicts {
+    fn key(reader: &SegmentReader, field: &str) -> IdColumnKey {
+        let footer = reader.footer();
+        (
+            reader.segment_dir().to_path_buf(),
+            footer.segment_id.0.clone(),
+            footer.created_at.clone(),
+            footer.doc_count,
+            field.to_string(),
+        )
+    }
+
+    /// The kept verdict for `key`, or `check()`'s, run by one caller at a
+    /// time per key. `check` returns `None` for "no verdict" (not kept).
+    fn get_or_check(
+        &self,
+        key: &IdColumnKey,
+        check: impl FnOnce() -> Result<Option<bool>, KoshaError>,
+    ) -> Result<Option<bool>, KoshaError> {
+        let mut running = self.running.lock().unwrap();
+        loop {
+            if let Some(holds) = self.known.lock().unwrap().get(key).copied() {
+                return Ok(Some(holds));
+            }
+            if !running.contains(key) {
+                break;
+            }
+            running = self.done.wait(running).unwrap();
+        }
+        running.insert(key.clone());
+        drop(running);
+        // Clears the running mark however `check` ends (error or panic).
+        struct Running<'a>(&'a IdColumnVerdicts, &'a IdColumnKey);
+        impl Drop for Running<'_> {
+            fn drop(&mut self) {
+                self.0.running.lock().unwrap().remove(self.1);
+                self.0.done.notify_all();
+            }
+        }
+        let _running = Running(self, key);
+        self.checks.fetch_add(1, Ordering::Relaxed);
+        let verdict = check()?;
+        if let Some(holds) = verdict {
+            let mut map = self.known.lock().unwrap();
+            if map.len() >= MAX_ID_COLUMN_VERDICTS {
+                map.clear();
+            }
+            map.insert(key.clone(), holds);
+        }
+        Ok(verdict)
+    }
+}
+
 /// A pre-filter with fewer than one passing document per this many is
 /// "sparse": the single-term WAND walk then checks each postings block's
 /// doc range against it and skips blocks with no passing document.
@@ -607,21 +684,26 @@ impl TrackedSegment {
     /// id into an `id` keyword field (Kosha cannot filter on the key), so
     /// its namespaces have one.
     ///
-    /// Checked once per open segment, one pass over the dictionary (a term,
-    /// a doc-store id, a compare per document), and remembered; a mismatch
-    /// usually shows on the first term. `None` also when `field` has a
-    /// numeric column, which a `range` on it would read instead, or a list
-    /// term, which a `range` compares by element.
+    /// The check is one pass over the dictionary (a term, a doc-store id, a
+    /// compare per document: ~0.4 s for 10M rows, MEASURED in
+    /// `benches/id_paging.rs`); a mismatch usually shows on the first term.
+    /// It runs once per segment: concurrent first queries wait for the one
+    /// running it, and the verdict is kept both on this open segment and in
+    /// `verdicts` ([`IdColumnVerdicts`]), which outlives eviction and reopen.
+    /// `None` also when `field` has a numeric column, which a `range` on it
+    /// would read instead, or a list term, which a `range` compares by
+    /// element.
     fn id_column(
         &self,
         field: &str,
+        verdicts: &IdColumnVerdicts,
     ) -> Result<Option<Arc<kosha_segment::filter_columns::FilterColumn>>, KoshaError> {
         use kosha_core::FilterColumnKind;
         use kosha_segment::filter_columns::FilterColumn;
         use kosha_segment::filter_eval::resolve_column;
 
-        let known = self.id_columns.lock().unwrap().get(field).copied();
-        if known == Some(false) {
+        let local = |this: &Self| this.id_columns.lock().unwrap().get(field).copied();
+        if local(self) == Some(false) {
             return Ok(None);
         }
         // `mark_in_range`'s resolution order: integer, float, then string.
@@ -635,37 +717,43 @@ impl TrackedSegment {
             self.remember_id_column(field, false);
             return Ok(None);
         };
-        if known == Some(true) {
-            return Ok(Some(column));
+        let decided = |holds: bool| holds.then(|| Arc::clone(&column));
+        if let Some(holds) = local(self) {
+            return Ok(decided(holds));
         }
         let FilterColumn::String(c) = &*column else {
             self.remember_id_column(field, false);
             return Ok(None);
         };
-        let doc_count = self.reader.doc_count() as usize;
-        let mut holds = c.term_count() == doc_count && c.docs().len() == doc_count;
-        if holds {
+        let key = IdColumnVerdicts::key(&self.reader, field);
+        let verdict = verdicts.get_or_check(&key, || {
+            let doc_count = self.reader.doc_count() as usize;
+            if c.term_count() != doc_count || c.docs().len() != doc_count {
+                return Ok(Some(false));
+            }
             for ord in 0..c.term_count() as u32 {
                 let term = c.term(ord);
                 let Some(doc) = c.single_doc(ord) else {
-                    holds = false;
-                    break;
+                    return Ok(Some(false));
                 };
-                // No id in the doc store (not loaded, or unreadable): not a
-                // verdict about the column, so nothing is remembered.
+                // No id in the doc store (unreadable): not a verdict about
+                // the column, so not kept past this open.
                 let Some(meta) = self.reader.doc_meta(doc) else {
                     return Ok(None);
                 };
                 if meta.doc_id != term || term.trim_start().starts_with('[') {
-                    holds = false;
-                    break;
+                    return Ok(Some(false));
                 }
             }
-        }
-        // `doc_count` distinct terms, each naming one document whose id it
-        // is: distinct ids, so distinct documents, so every document once.
+            // `doc_count` distinct terms, each naming one document whose id
+            // it is: distinct ids, so distinct documents, so every document
+            // once (and, entries being in doc order, entry `i` is document `i`).
+            Ok(Some(true))
+        })?;
+        // No verdict: this open still stops asking.
+        let holds = verdict.unwrap_or(false);
         self.remember_id_column(field, holds);
-        Ok(holds.then_some(column))
+        Ok(decided(holds))
     }
 
     fn remember_id_column(&self, field: &str, holds: bool) {
@@ -8414,6 +8502,9 @@ pub struct Searcher {
     /// The `_id`-order paging paths ([`IdOrderPlan`]); see
     /// [`Searcher::with_id_order_paging`]. Always on outside tests.
     id_order_paging: bool,
+    /// Id-column verdicts kept across segment reopen; see
+    /// [`IdColumnVerdicts`].
+    id_column_verdicts: IdColumnVerdicts,
     /// Per-segment rescoring counters (#381): see
     /// [`Searcher::with_knn_rescore_stats`]. Default from
     /// `KOSHA_KNN_RESCORE_STATS`, off.
@@ -8636,6 +8727,7 @@ impl Searcher {
             namespace_centroid_source: None,
             knn_segment_prune: knn_segment_prune_from_env(),
             id_order_paging: true,
+            id_column_verdicts: IdColumnVerdicts::default(),
             knn_rescore_stats: knn_rescore_stats_from_env(),
             knn_rabitq_budget_fraction: knn_rabitq_budget_fraction_from_env(),
         }
@@ -11048,7 +11140,7 @@ impl Searcher {
             count_budget,
             count_only_segment,
         ) {
-            if let Some(seek) = plan.seek.as_ref().filter(|_| self.id_order_paging) {
+            for seek in plan.seeks.iter().filter(|_| self.id_order_paging) {
                 if let Some(output) = id_order_seek_segment(
                     &reader,
                     query,
@@ -11058,6 +11150,7 @@ impl Searcher {
                     segment_tombstones,
                     corpus,
                     open_stats,
+                    &self.id_column_verdicts,
                 )? {
                     return Ok(output);
                 }
@@ -18495,7 +18588,8 @@ struct IdOrderPlan {
     /// Hits each segment hands back: `max_results` after a cursor (`from`
     /// no longer applies), otherwise `from + max_results`.
     k: usize,
-    seek: Option<IdSeek>,
+    /// Candidate seeks, one per range field; see [`IdSeek::splits`].
+    seeks: Vec<IdSeek>,
 }
 
 /// The filter of an [`IdOrderPlan`] split into the `range` clauses on one
@@ -18549,13 +18643,16 @@ impl IdOrderPlan {
             descending,
             cursor,
             k,
-            seek: IdSeek::split(filter),
+            seeks: IdSeek::splits(filter),
         })
     }
 }
 
 impl IdSeek {
-    fn split(filter: &FilterClause) -> Option<Self> {
+    /// One split per field that a required single-field `range` names, in
+    /// the filter's order: a segment tries each until one is an id column,
+    /// so `and_(date range, id > cursor)` still seeks on `id`.
+    fn splits(filter: &FilterClause) -> Vec<Self> {
         // A `range` naming one field; several fields in one `range` are
         // alternatives, as in `term`.
         fn single(clause: &FilterClause) -> Option<(&String, &kosha_core::RangeBound)> {
@@ -18565,45 +18662,54 @@ impl IdSeek {
             }
         }
         if let Some((field, bound)) = single(filter) {
-            return Some(Self {
+            return vec![Self {
                 field: field.clone(),
                 bounds: vec![bound.clone()],
                 rest: None,
-            });
+            }];
         }
         let FilterClause::Bool { bool: b } = filter else {
-            return None;
+            return Vec::new();
         };
-        // `must` clauses intersect whatever else the bool holds, so taking
-        // some out and intersecting them back is the same filter.
-        let field = b.must.iter().find_map(single)?.0.clone();
-        let (mut bounds, mut must) = (Vec::new(), Vec::new());
-        for clause in &b.must {
-            match single(clause) {
-                Some((f, bound)) if *f == field => bounds.push(bound.clone()),
-                _ => must.push(clause.clone()),
+        let mut fields: Vec<&String> = Vec::new();
+        for (field, _) in b.must.iter().filter_map(single) {
+            if !fields.contains(&field) {
+                fields.push(field);
             }
         }
-        let rest =
-            (!must.is_empty() || !b.must_not.is_empty() || !b.should.is_empty()).then(|| {
-                FilterClause::Bool {
-                    bool: kosha_core::BoolFilter {
-                        must,
-                        must_not: b.must_not.clone(),
-                        should: b.should.clone(),
-                        minimum_should_match: b.minimum_should_match,
-                    },
+        fields
+            .into_iter()
+            .filter_map(|field| {
+                // `must` clauses intersect whatever else the bool holds, so
+                // taking some out and intersecting them back is the same
+                // filter.
+                let (mut bounds, mut must) = (Vec::new(), Vec::new());
+                for clause in &b.must {
+                    match single(clause) {
+                        Some((f, bound)) if f == field => bounds.push(bound.clone()),
+                        _ => must.push(clause.clone()),
+                    }
                 }
-            });
-        let rest = match rest {
-            Some(clause) => Some((serde_json::to_string(&clause).ok()?, clause)),
-            None => None,
-        };
-        Some(Self {
-            field,
-            bounds,
-            rest,
-        })
+                let rest = if must.is_empty() && b.must_not.is_empty() && b.should.is_empty() {
+                    None
+                } else {
+                    let clause = FilterClause::Bool {
+                        bool: kosha_core::BoolFilter {
+                            must,
+                            must_not: b.must_not.clone(),
+                            should: b.should.clone(),
+                            minimum_should_match: b.minimum_should_match,
+                        },
+                    };
+                    Some((serde_json::to_string(&clause).ok()?, clause))
+                };
+                Some(Self {
+                    field: field.clone(),
+                    bounds,
+                    rest,
+                })
+            })
+            .collect()
     }
 }
 
@@ -18638,13 +18744,14 @@ fn id_order_seek_segment(
     dead: Option<&HashSet<u32>>,
     corpus: Option<&Arc<CorpusStats>>,
     open_stats: &OpenStatsCollector,
+    verdicts: &IdColumnVerdicts,
 ) -> Result<Option<Option<SegmentOutput>>, KoshaError> {
     use kosha_segment::filter_columns::FilterColumn;
 
     if !reader.has_filter_columns() {
         return Ok(None);
     }
-    let Some(column) = reader.id_column(&seek.field)? else {
+    let Some(column) = reader.id_column(&seek.field, verdicts)? else {
         return Ok(None);
     };
     let FilterColumn::String(c) = &*column else {
@@ -18701,8 +18808,49 @@ fn id_order_seek_segment(
         range.start..page.start
     };
     let limit = cap.saturating_add(1);
-    let mut picked: Vec<u32> = Vec::with_capacity(plan.k.min(page.len()));
     let (mut count, mut visited) = (0usize, 0usize);
+    // A rest of the filter that passes fewer documents than the range
+    // holds: walking the range would visit mostly rejected entries, and
+    // when fewer than `cap + 1` of them pass, all of the range. Visit the
+    // rest's documents instead (entry `i` of an id column is document `i`,
+    // so its ordinal is one lookup) and keep the page's `k` with a heap on
+    // the ordinal. Either way a page costs at most the smaller of the two,
+    // never more than the segment.
+    if let Some(set) = rest.as_ref().filter(|set| set.count() < range.len()) {
+        let ords = c.ords();
+        let mut heap: std::collections::BinaryHeap<(u32, u32)> =
+            std::collections::BinaryHeap::with_capacity(plan.k + 1);
+        // Descending keeps the largest ordinals: store their complement.
+        let key = |ord: u32| if plan.descending { u32::MAX - ord } else { ord };
+        for doc in set.iter() {
+            visited += 1;
+            debug_assert_eq!(
+                c.docs()[doc as usize],
+                doc,
+                "an id column's entry i is doc i"
+            );
+            let ord = ords[doc as usize];
+            if !range.contains(&ord) || dead.is_some_and(|d| d.contains(&doc)) {
+                continue;
+            }
+            count += 1;
+            if page.contains(&ord) {
+                let item = (key(ord), doc);
+                if heap.len() < plan.k {
+                    heap.push(item);
+                } else if heap.peek().is_some_and(|top| item < *top) {
+                    heap.pop();
+                    heap.push(item);
+                }
+            }
+        }
+        let picked: Vec<u32> = heap.into_sorted_vec().into_iter().map(|(_, d)| d).collect();
+        // Exact here, so never capped: the reduce applies the cap.
+        return Ok(Some(finish_id_order_segment(
+            reader, query, corpus, open_stats, picked, count, false, visited,
+        )));
+    }
+    let mut picked: Vec<u32> = Vec::with_capacity(plan.k.min(page.len()));
     let mut walk = |ords: &mut dyn Iterator<Item = u32>, take: bool| {
         for ord in ords {
             if count >= limit && (!take || picked.len() >= plan.k) {
@@ -18726,13 +18874,38 @@ fn id_order_seek_segment(
         walk(&mut page.clone(), true);
     }
     walk(&mut before.clone(), false);
+    Ok(Some(finish_id_order_segment(
+        reader,
+        query,
+        corpus,
+        open_stats,
+        picked,
+        count,
+        count >= limit,
+        visited,
+    )))
+}
+
+/// The [`SegmentOutput`] of a seeking segment: its picked documents as
+/// filter-only hits, `count` as its total. `None` when nothing passed, as
+/// the general path answers for such a segment.
+#[allow(clippy::too_many_arguments)]
+fn finish_id_order_segment(
+    reader: &Arc<TrackedSegment>,
+    query: &SearchQuery,
+    corpus: Option<&Arc<CorpusStats>>,
+    open_stats: &OpenStatsCollector,
+    picked: Vec<u32>,
+    count: usize,
+    capped: bool,
+    visited: usize,
+) -> Option<SegmentOutput> {
     open_stats.id_order_segments.fetch_add(1, Ordering::Relaxed);
     open_stats
         .id_order_docs_visited
         .fetch_add(visited, Ordering::Relaxed);
     if count == 0 {
-        // The general path's answer for a segment nothing passes.
-        return Ok(Some(None));
+        return None;
     }
     let scorer = segment_scorer(query, reader, corpus);
     let mut candidates = Vec::with_capacity(picked.len());
@@ -18750,16 +18923,16 @@ fn id_order_seek_segment(
             rank_details: None,
         });
     }
-    Ok(Some(Some(SegmentOutput {
+    Some(SegmentOutput {
         candidates,
         vector_candidates: Vec::new(),
         aggs: HashMap::new(),
         total_hits: count,
-        hits_capped: count >= limit,
+        hits_capped: capped,
         prefix_expansions_truncated: false,
         knn_segment_degraded: None,
         knn_failed_segment: None,
-    })))
+    })
 }
 
 /// The first `k` documents of `set` after `cursor` in `_id` order (byte
