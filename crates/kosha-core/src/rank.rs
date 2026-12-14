@@ -544,6 +544,14 @@ pub struct SegmentRanker<'a> {
 }
 
 impl CompiledRankBy {
+    /// Every field the expression reads, in function order (a field read
+    /// by two functions appears twice).
+    pub fn fields(&self) -> impl Iterator<Item = &str> {
+        self.functions.iter().map(|(f, _)| match f {
+            Compiled::Decay { field, .. } | Compiled::FieldValue { field, .. } => field.as_str(),
+        })
+    }
+
     /// Bind to one segment's filter columns. Each column is located (and its
     /// order checked) once here, not per document.
     pub fn for_segment<'a>(&'a self, store: &'a FilterStore) -> SegmentRanker<'a> {
