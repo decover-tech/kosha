@@ -12048,9 +12048,10 @@ pub struct SegmentReader {
     doc_store: LazyLoaded<DocStoreAccess>,
     inverted: LazyLoaded<InvertedAccess>,
     filters: LazyFilters,
-    /// The segment's vector columns (#204), empty unless opened with
-    /// `load_vectors`. Each is loaded on first use.
-    vector_slots: Vec<VectorFieldSlot>,
+    /// The segment's vector columns (#204): set at open with
+    /// `load_vectors`, or later by [`Self::enable_vectors`]; unset reads as
+    /// no columns. Each column is loaded on first use.
+    vector_slots: OnceLock<Vec<VectorFieldSlot>>,
     /// Decoded vector postings LRU: the process-wide
     /// [`shared_vector_cache`], keyed by `(vector_cache_owner, slot, range
     /// index)` — the vector twin of the text path's per-segment
@@ -12167,7 +12168,7 @@ impl Drop for SegmentReader {
         // The shared cache outlives this reader: take its entries (and
         // their live bytes) out with it. O(entries), so skipped for the
         // (many) readers opened without vectors, which never insert.
-        if self.vector_slots.is_empty() {
+        if self.vector_slots().is_empty() {
             return;
         }
         let owner = self.vector_cache_owner;
@@ -12189,8 +12190,9 @@ impl SegmentReader {
     ///
     /// Vector files are the dominant cost of opening a segment, yet a pure
     /// lexical/BM25 query (no `query.knn`) never touches them. A segment
-    /// opened without `load_vectors` reports no vector columns at all; one
-    /// opened with it loads each column on the first kNN that targets it.
+    /// opened without `load_vectors` reports no vector columns at all (until
+    /// [`Self::enable_vectors`]); one opened with it loads each column on
+    /// the first kNN that targets it.
     pub fn open_with_options(segment_dir: PathBuf, load_vectors: bool) -> Result<Self, KoshaError> {
         Self::open_with_footer_options(segment_dir, load_vectors, None, None)
     }
@@ -12259,11 +12261,10 @@ impl SegmentReader {
             columnar: footer.filter_columns.is_some(),
             state: Mutex::new(FilterState::default()),
         };
-        let vector_slots = if load_vectors {
-            Self::vector_slots(&segment_dir, &footer)
-        } else {
-            Vec::new()
-        };
+        let vector_slots = OnceLock::new();
+        if load_vectors {
+            let _ = vector_slots.set(Self::vector_slots_of(&segment_dir, &footer));
+        }
         let doc_store = if load_doc_store {
             LazyLoaded::new(Self::open_doc_store_access(&segment_dir, &footer)?)
         } else {
@@ -12492,7 +12493,7 @@ impl SegmentReader {
 
     /// The vector columns `footer` declares, or the single unnamed legacy
     /// index of a segment written before columns existed. No I/O.
-    fn vector_slots(segment_dir: &Path, footer: &Footer) -> Vec<VectorFieldSlot> {
+    fn vector_slots_of(segment_dir: &Path, footer: &Footer) -> Vec<VectorFieldSlot> {
         let slot = |meta: Option<VectorFieldMeta>, slot: u32| VectorFieldSlot {
             idx_path: segment_dir.join(kosha_core::vector_idx_file(slot)),
             offsets_path: segment_dir.join(kosha_core::vector_offsets_file(slot)),
@@ -12506,6 +12507,34 @@ impl SegmentReader {
                 .collect(),
             None => vec![slot(None, 0)],
         }
+    }
+
+    /// The vector columns this reader serves: none until vectors are
+    /// enabled (at open with `load_vectors`, or by [`Self::enable_vectors`]).
+    fn vector_slots(&self) -> &[VectorFieldSlot] {
+        self.vector_slots.get().map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether this reader serves kNN: opened with `load_vectors`, or
+    /// enabled since by [`Self::enable_vectors`].
+    pub fn vectors_enabled(&self) -> bool {
+        self.vector_slots.get().is_some()
+    }
+
+    /// Let a reader opened without `load_vectors` serve kNN from now on, as
+    /// if it had been opened with it, so one cached reader serves both
+    /// lexical and vector searches. No I/O in this call (it builds paths
+    /// from the footer; a caller sizing the charge stats files): each
+    /// column loads on the first kNN that targets it. `true` for exactly one caller — the one
+    /// that enabled them — however many race, so that caller alone charges
+    /// the vector bytes; `false` when they were already enabled.
+    pub fn enable_vectors(&self) -> bool {
+        let mut enabled_here = false;
+        self.vector_slots.get_or_init(|| {
+            enabled_here = true;
+            Self::vector_slots_of(&self.segment_dir, &self.footer)
+        });
+        enabled_here
     }
 
     /// Whether this segment has late-interaction data for `field` (#205).
@@ -12691,7 +12720,7 @@ impl SegmentReader {
     /// unnamed index, unless its `doc_vectors.bin` binds it to a different
     /// field.
     fn vector_slot(&self, field: &str) -> Option<&VectorFieldSlot> {
-        let slot = self.vector_slots.iter().find(|s| match &s.meta {
+        let slot = self.vector_slots().iter().find(|s| match &s.meta {
             Some(meta) => meta.name == field,
             None => true,
         })?;
@@ -12736,7 +12765,7 @@ impl SegmentReader {
     /// Names of the vector columns this segment's footer declares (empty
     /// for a legacy segment, or one opened without `load_vectors`).
     pub fn vector_field_names(&self) -> Vec<&str> {
-        self.vector_slots
+        self.vector_slots()
             .iter()
             .filter_map(|s| s.meta.as_ref().map(|m| m.name.as_str()))
             .collect()
@@ -12776,7 +12805,7 @@ impl SegmentReader {
     /// below search. Single-column segments (and every legacy segment)
     /// have only that one.
     fn default_vector_field(&self) -> Option<Arc<VectorFieldIndex>> {
-        let slot = self.vector_slots.first()?;
+        let slot = self.vector_slots().first()?;
         match self.load_slot(slot) {
             Ok(loaded) => Some(loaded),
             Err(e) => {
