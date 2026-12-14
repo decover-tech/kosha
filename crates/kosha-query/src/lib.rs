@@ -14269,24 +14269,69 @@ impl Searcher {
                 Some(wf) => reader.filter_column(wf, FilterColumnKind::Integer)?,
                 None => None,
             };
-            let doc_weight = |doc_seq: u32| -> f64 {
-                if let Some(ref fc) = weight_float {
-                    if let FilterColumn::Float(ref nc) = **fc {
-                        if let Some(v) = nc.value_for_doc(doc_seq) {
-                            if v.is_finite() {
-                                return v;
-                            }
+            // A weight per doc: the float column's last value if finite, else
+            // the integer column's last value, else 0. A scan can read the
+            // weight of every doc of the segment, and on a sparse column one
+            // lookup is a roaring rank (OS3). So lookups switch to a per-doc
+            // table laid out in one pass over the weight columns (8 B per doc,
+            // dropped with the segment's closure) once they have cost about
+            // what the pass costs: benches/filter_columns_284k.rs measured the
+            // pass at 534 us and a sparse lookup at ~62 ns on 284K docs, i.e.
+            // ~8.6K lookups = doc_count / 33. Switching there (ski rental)
+            // keeps any scan within 2x of the better of the two.
+            let lookup_weight = |doc_seq: u32| -> f64 {
+                if let Some(FilterColumn::Float(nc)) = weight_float.as_deref() {
+                    if let Some(v) = nc.value_for_doc(doc_seq) {
+                        if v.is_finite() {
+                            return v;
                         }
                     }
                 }
-                if let Some(ref ic) = weight_int {
-                    if let FilterColumn::Integer(ref nc) = **ic {
-                        if let Some(v) = nc.value_for_doc(doc_seq) {
-                            return v as f64;
-                        }
+                if let Some(FilterColumn::Integer(nc)) = weight_int.as_deref() {
+                    if let Some(v) = nc.value_for_doc(doc_seq) {
+                        return v as f64;
                     }
                 }
                 0.0
+            };
+            let weight_table = || -> Vec<f64> {
+                let mut table = vec![0.0f64; reader.doc_count() as usize];
+                if let Some(FilterColumn::Integer(nc)) = weight_int.as_deref() {
+                    let values = nc.values();
+                    nc.docs()
+                        .for_each(|i, d| table[d as usize] = values[i] as f64);
+                }
+                if let Some(FilterColumn::Float(nc)) = weight_float.as_deref() {
+                    // A doc's entries are consecutive; only its last one counts.
+                    let values = nc.values();
+                    let mut pending: Option<(u32, f64)> = None;
+                    let commit = |p: Option<(u32, f64)>, table: &mut Vec<f64>| {
+                        if let Some((d, v)) = p.filter(|(_, v)| v.is_finite()) {
+                            table[d as usize] = v;
+                        }
+                    };
+                    nc.docs().for_each(|i, d| {
+                        if pending.is_some_and(|(prev, _)| prev != d) {
+                            commit(pending, &mut table);
+                        }
+                        pending = Some((d, values[i]));
+                    });
+                    commit(pending, &mut table);
+                }
+                table
+            };
+            let table_after = (reader.doc_count() as usize / 32).max(1);
+            let lookups = std::cell::Cell::new(0usize);
+            let table: std::cell::OnceCell<Vec<f64>> = std::cell::OnceCell::new();
+            let doc_weight = |doc_seq: u32| -> f64 {
+                if let Some(t) = table.get() {
+                    return t[doc_seq as usize];
+                }
+                lookups.set(lookups.get() + 1);
+                if lookups.get() > table_after {
+                    return table.get_or_init(weight_table)[doc_seq as usize];
+                }
+                lookup_weight(doc_seq)
             };
 
             let mut out: HashMap<String, (f64, u64)> = HashMap::new();
@@ -18000,8 +18045,8 @@ fn collect_segment_topk_sort_values<F: FnMut(SortValue)>(
     use std::collections::BinaryHeap;
 
     fn topk_keys<T: Copy + Ord>(
-        docs: &[u32],
-        values: &[T],
+        docs: kosha_segment::filter_columns::ColumnDocs<'_>,
+        val_at: impl Fn(usize) -> T,
         set: &DocSet,
         descending: bool,
         k: usize,
@@ -18037,10 +18082,11 @@ fn collect_segment_topk_sort_values<F: FnMut(SortValue)>(
                 }
             }
         };
-        for (&doc, &val) in docs.iter().zip(values.iter()) {
+        for (i, doc) in docs.iter().enumerate() {
             if !set.contains(doc) {
                 continue;
             }
+            let val = val_at(i);
             if cur_doc == Some(doc) {
                 if let Some(prev) = cur_val {
                     cur_val = Some(if descending {
@@ -18072,12 +18118,14 @@ fn collect_segment_topk_sort_values<F: FnMut(SortValue)>(
             if !c.list_index().lists.is_empty() {
                 return;
             }
-            for ord in topk_keys(c.docs(), c.ords(), set, descending, k) {
+            let ords = c.ords();
+            for ord in topk_keys(c.docs(), |i| ords.get(i), set, descending, k) {
                 push_val(SortValue::Text(c.term(ord).to_string()));
             }
         }
         FilterColumn::Integer(c) => {
-            for v in topk_keys(c.docs(), c.values(), set, descending, k) {
+            let values = c.values();
+            for v in topk_keys(c.docs(), |i| values[i], set, descending, k) {
                 push_val(SortValue::Number(v as f64));
             }
         }
@@ -18099,7 +18147,7 @@ fn collect_segment_topk_sort_values<F: FnMut(SortValue)>(
                 f64::from_bits(bits)
             };
             let keys: Vec<i64> = values.iter().map(|&v| to_key(v)).collect();
-            for key in topk_keys(c.docs(), &keys, set, descending, k) {
+            for key in topk_keys(c.docs(), |i| keys[i], set, descending, k) {
                 push_val(SortValue::Number(from_key(key)));
             }
         }
@@ -18269,7 +18317,7 @@ fn select_filter_only_column_topk(
             let ords = c.ords();
             Ok(topk_from_ordered_column(
                 c.docs(),
-                |i| ords[i],
+                |i| ords.get(i),
                 set,
                 total_matching,
                 k,
@@ -18326,7 +18374,7 @@ fn select_filter_only_column_topk(
 /// secondary sort keys and `_id` tie-breaking stay 100% exact without a second
 /// scan over the column.
 fn topk_from_ordered_column<T: Copy + Ord>(
-    docs: &[u32],
+    docs: kosha_segment::filter_columns::ColumnDocs<'_>,
     val_at: impl Fn(usize) -> T,
     set: &DocSet,
     total_matching: usize,
@@ -18394,7 +18442,7 @@ fn topk_from_ordered_column<T: Copy + Ord>(
         }
     };
 
-    for (idx, &doc) in docs.iter().enumerate() {
+    for (idx, doc) in docs.iter().enumerate() {
         if !set.contains(doc) {
             continue;
         }
@@ -18517,17 +18565,12 @@ fn prune_default_ranked_group_cap(
             let ords = c.ords();
             let mut seen: HashMap<u32, usize> = HashMap::with_capacity(effective_k);
             for &(score, doc_seq) in ranked.iter() {
-                let idx = docs.partition_point(|&d| d < doc_seq);
-                if idx < docs.len() && docs[idx] == doc_seq {
+                let entries = docs.entries_of(doc_seq);
+                if !entries.is_empty() {
                     // Multi-valued string field under ascending default order:
                     // `build_sort_value_maps_columnar` picks the lexicographically
                     // smallest term, which is the smallest dictionary ordinal.
-                    let mut min_ord = ords[idx];
-                    let mut j = idx + 1;
-                    while j < docs.len() && docs[j] == doc_seq {
-                        min_ord = min_ord.min(ords[j]);
-                        j += 1;
-                    }
+                    let min_ord = entries.map(|j| ords.get(j)).min().unwrap();
                     let count = seen.entry(min_ord).or_insert(0);
                     *count += 1;
                     if *count <= cap.max {
@@ -18552,14 +18595,9 @@ fn prune_default_ranked_group_cap(
             let values = c.values();
             let mut seen: HashMap<i64, usize> = HashMap::with_capacity(effective_k);
             for &(score, doc_seq) in ranked.iter() {
-                let idx = docs.partition_point(|&d| d < doc_seq);
-                if idx < docs.len() && docs[idx] == doc_seq {
-                    let mut min_val = values[idx];
-                    let mut j = idx + 1;
-                    while j < docs.len() && docs[j] == doc_seq {
-                        min_val = min_val.min(values[j]);
-                        j += 1;
-                    }
+                let entries = docs.entries_of(doc_seq);
+                if !entries.is_empty() {
+                    let min_val = values[entries].iter().copied().min().unwrap();
                     let count = seen.entry(min_val).or_insert(0);
                     *count += 1;
                     if *count <= cap.max {
@@ -18587,15 +18625,13 @@ fn prune_default_ranked_group_cap(
             }
             let mut seen: HashMap<u64, usize> = HashMap::with_capacity(effective_k);
             for &(score, doc_seq) in ranked.iter() {
-                let idx = docs.partition_point(|&d| d < doc_seq);
-                if idx < docs.len() && docs[idx] == doc_seq {
-                    let mut min_val = values[idx];
-                    let mut j = idx + 1;
-                    while j < docs.len() && docs[j] == doc_seq {
-                        if values[j] < min_val {
-                            min_val = values[j];
+                let entries = docs.entries_of(doc_seq);
+                if !entries.is_empty() {
+                    let mut min_val = values[entries.start];
+                    for &v in &values[entries.start + 1..entries.end] {
+                        if v < min_val {
+                            min_val = v;
                         }
-                        j += 1;
                     }
                     let count = seen.entry(min_val.to_bits()).or_insert(0);
                     *count += 1;
@@ -19496,8 +19532,12 @@ fn aggregation_sources(agg: &Aggregation) -> Vec<(String, String)> {
 /// column's non-decreasing doc_seqs) whose doc_seq is in `wanted` (sorted,
 /// distinct). Gallops through `docs`, so the cost follows the candidate
 /// count, not the column length, when candidates are few.
-fn for_each_wanted_entry(docs: &[u32], wanted: &[u32], f: impl FnMut(usize, usize)) {
-    for_each_wanted_entry_by(docs, |d| *d, wanted, f)
+fn for_each_wanted_entry(
+    docs: kosha_segment::filter_columns::ColumnDocs<'_>,
+    wanted: &[u32],
+    f: impl FnMut(usize, usize),
+) {
+    docs.for_each_wanted(wanted, f)
 }
 
 /// [`for_each_wanted_entry`] over any entries in non-decreasing doc_seq
@@ -19687,7 +19727,7 @@ fn source_values(
                             // zero HashMap lookups and zero per-ord Vec allocs.
                             let mut ord_to_id = vec![u32::MAX; c.term_count()];
                             for_each_wanted_entry(c.docs(), wanted, |wi, i| {
-                                let ord = ords[i] as usize;
+                                let ord = ords.get(i) as usize;
                                 let mut id = ord_to_id[ord];
                                 if id == u32::MAX {
                                     id = keys.intern(c.term(ord as u32));
@@ -19699,7 +19739,7 @@ fn source_values(
                             // Key ids per dictionary ordinal, made once.
                             let mut ord_keys: HashMap<u32, Vec<u32>> = HashMap::new();
                             for_each_wanted_entry(c.docs(), wanted, |wi, i| {
-                                let ord = ords[i];
+                                let ord = ords.get(i);
                                 let ids = ord_keys.entry(ord).or_insert_with(|| {
                                     let mut ids = Vec::new();
                                     keys.intern_value(c.term(ord), &mut ids);
@@ -20579,7 +20619,7 @@ fn visit_date_values(
                 // Milliseconds per dictionary ordinal, parsed once.
                 let mut cache: HashMap<u32, Vec<i64>> = HashMap::new();
                 for_each_wanted_entry(c.docs(), wanted, |wi, i| {
-                    let ord = ords[i];
+                    let ord = ords.get(i);
                     let millis = cache.entry(ord).or_insert_with(|| {
                         let mut millis = Vec::new();
                         text_date_millis(c.term(ord), |ms| millis.push(ms));
@@ -20714,7 +20754,7 @@ fn visit_metric_values(
                 // Samples per dictionary ordinal, parsed once.
                 let mut cache: HashMap<u32, Vec<MetricSample>> = HashMap::new();
                 for_each_wanted_entry(c.docs(), wanted, |wi, i| {
-                    let ord = ords[i];
+                    let ord = ords.get(i);
                     let samples = cache.entry(ord).or_insert_with(|| {
                         let mut samples = Vec::new();
                         text_metric_samples(c.term(ord), counting, |s| samples.push(s));
@@ -20758,7 +20798,7 @@ fn build_sort_value_maps_columnar(
                     if !gidx.ord_coords.is_empty() {
                         let ords = c.ords();
                         for_each_wanted_entry(c.docs(), sorted, |wi, i| {
-                            if let Some((lat, lon)) = gidx.coord_for_ord(ords[i]) {
+                            if let Some((lat, lon)) = gidx.coord_for_ord(ords.get(i)) {
                                 let value = SortValue::Number(geo.distance(lat, lon));
                                 match map.entry(sorted[wi]) {
                                     std::collections::hash_map::Entry::Vacant(slot) => {
@@ -20818,7 +20858,7 @@ fn build_sort_value_maps_columnar(
             Some(FilterColumn::String(c)) => {
                 let ords = c.ords();
                 for_each_wanted_entry(c.docs(), sorted, |wi, i| {
-                    let v = c.term(ords[i]);
+                    let v = c.term(ords.get(i));
                     match (is_sort_key && v.starts_with('['))
                         .then(|| kosha_core::list_elements(v))
                         .flatten()
@@ -32048,7 +32088,11 @@ mod columnar_eval_differential_tests {
             (0..6000).collect::<Vec<u32>>(),
         ] {
             let mut got = Vec::new();
-            for_each_wanted_entry(&docs, &wanted, |wi, i| got.push((wanted[wi], i)));
+            for_each_wanted_entry(
+                kosha_segment::filter_columns::ColumnDocs::Listed(&docs),
+                &wanted,
+                |wi, i| got.push((wanted[wi], i)),
+            );
             let want: Vec<(u32, usize)> = docs
                 .iter()
                 .enumerate()
@@ -45020,6 +45064,107 @@ mod unseen_bm25_pruning_tests {
         };
         let cs_res = searcher.complete(&ns, &manifest, &cs_req, None).unwrap();
         assert!(cs_res.completions.is_empty());
+    }
+
+    /// Completion weights read from sparse, multi-valued weight columns
+    /// with NaN/inf (float first, else integer, else 0, last value per
+    /// doc) over a segment spanning several roaring containers, against a
+    /// brute-force reference (OS3: weights are walked per term, not looked
+    /// up per doc).
+    #[test]
+    fn complete_weights_match_a_per_doc_reference_on_sparse_columns() {
+        use kosha_core::{CompleteRequest, CompleteWeightAgg, Field, SegmentId};
+        use kosha_segment::SegmentWriter;
+
+        const N: u32 = 140_000;
+        let dir = tempfile::tempdir().unwrap();
+        let ns = NamespaceId("weights".into());
+        let seg = SegmentId("s0".into());
+        let mut w = SegmentWriter::new(seg.clone(), dir.path().join(&ns.0).join(&seg.0))
+            .with_filters_write_version(2);
+        // Per doc: (term, float values, int values).
+        let mut docs: Vec<(String, Vec<f64>, Vec<i64>)> = Vec::new();
+        for d in 0..N {
+            let term = if d < 90 && d % 3 == 0 {
+                format!("u{d:03}")
+            } else {
+                format!("t{:02}", (d * 7) % 40)
+            };
+            let floats: Vec<f64> = match d % 11 {
+                0..=2 => vec![],
+                3 => vec![f64::NAN],
+                4 => vec![1.5, f64::INFINITY],
+                5 => vec![f64::INFINITY, 2.25],
+                6 if (60_000..80_000).contains(&d) => vec![],
+                _ => vec![(d % 97) as f64 / 4.0],
+            };
+            let ints: Vec<i64> = match d % 5 {
+                0 => vec![],
+                1 => vec![(d % 13) as i64, (d % 17) as i64],
+                _ => vec![(d % 23) as i64 - 5],
+            };
+            let mut fields = vec![Field::keyword("name", term.clone())];
+            fields.extend(floats.iter().map(|&v| Field::float_val("score", v)));
+            fields.extend(ints.iter().map(|&v| Field::integer("score", v)));
+            w.add_document(DocumentId(format!("d{d}")), fields);
+            docs.push((term, floats, ints));
+        }
+        let footer = w.finalize(Bm25Params::default()).unwrap();
+        let manifest = Manifest {
+            version: 1,
+            segments: vec![ManifestEntry {
+                segment_id: seg,
+                doc_count: footer.doc_count,
+                size_bytes: None,
+                time_bounds: None,
+                inverted_prefix_index: false,
+            }],
+            ..Default::default()
+        };
+        let searcher = Searcher::new(dir.path().to_path_buf());
+        let weight = |floats: &[f64], ints: &[i64]| -> f64 {
+            match (floats.last(), ints.last()) {
+                (Some(v), _) if v.is_finite() => *v,
+                (_, Some(i)) => *i as f64,
+                _ => 0.0,
+            }
+        };
+        for agg in [CompleteWeightAgg::Max, CompleteWeightAgg::Sum] {
+            for prefix in ["t", "u"] {
+                let mut want: HashMap<String, (f64, u64)> = HashMap::new();
+                for (term, floats, ints) in docs.iter().filter(|d| d.0.starts_with(prefix)) {
+                    let wt = weight(floats, ints);
+                    let e = want.entry(term.clone()).or_insert((f64::NAN, 0));
+                    e.0 = if e.1 == 0 {
+                        wt
+                    } else if matches!(agg, CompleteWeightAgg::Max) {
+                        if wt > e.0 {
+                            wt
+                        } else {
+                            e.0
+                        }
+                    } else {
+                        e.0 + wt
+                    };
+                    e.1 += 1;
+                }
+                let req = CompleteRequest {
+                    field: "name".into(),
+                    prefix: prefix.into(),
+                    weight_field: Some("score".into()),
+                    weight_agg: agg,
+                    size: 100,
+                    case_insensitive: false,
+                    filter: None,
+                };
+                let res = searcher.complete(&ns, &manifest, &req, None).unwrap();
+                assert_eq!(res.completions.len(), want.len(), "{prefix} {agg:?}");
+                for c in &res.completions {
+                    let (wt, n) = want[&c.value];
+                    assert_eq!((c.weight, c.doc_count), (wt, n), "{} {agg:?}", c.value);
+                }
+            }
+        }
     }
 
     fn make_synonym_set(name: &str, rules: &[&str]) -> Arc<kosha_core::SynonymSet> {

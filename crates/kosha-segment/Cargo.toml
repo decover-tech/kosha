@@ -61,3 +61,7 @@ harness = false
 [[bench]]
 name = "span_queries_1m"
 harness = false
+
+[[bench]]
+name = "filter_columns_284k"
+harness = false
