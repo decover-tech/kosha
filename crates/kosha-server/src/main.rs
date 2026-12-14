@@ -11674,6 +11674,7 @@ fn serve(listener: TcpListener, state: Arc<AppState>, io_timeout: Duration) {
 fn dispatch(state: &AppState, request: http::Request) -> http::Response {
     let request_id =
         api_error::begin_request(request.headers.get("x-request-id").map(String::as_str));
+    api_error::set_caller(request.headers.get("user-agent").map(String::as_str));
     dispatch_request(state, request)
         .with_header("x-request-id", &request_id)
         .with_header("kosha-api-version", api_error::API_VERSION)
@@ -23838,7 +23839,7 @@ fn search_timing_line(
          s3_bytes={} postings_gets={} postings_ranged_kb={:.1} postings_whole_files={} \
          postings_whole_mb={:.1} vector_gets={} vector_ranged_kb={:.1} \
          vector_whole_files={} wand_segments_considered={} wand_segments_scored={} \
-         wand_segments_skipped={} wand_segments_no_terms={} wand_ceiling_opens={}{}{}{}",
+         wand_segments_skipped={} wand_segments_no_terms={} wand_ceiling_opens={}{}{}{}{}",
         ns.0,
         total_ms,
         wall_ms,
@@ -23900,6 +23901,7 @@ fn search_timing_line(
                 rule.as_str()
             )),
         knn_rescore,
+        api_error::log_caller(),
         request_id(),
     )
 }
