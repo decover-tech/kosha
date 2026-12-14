@@ -985,11 +985,13 @@ impl AppState {
                 .get(&ns.0)
                 .is_some_and(|at| now.duration_since(*at) < ttl)
             {
+                crate::instr_metrics::record_shed_access(false);
                 return;
             }
             counted.retain(|_, at| now.duration_since(*at) < ttl);
             counted.insert(ns.0.clone(), now);
         }
+        crate::instr_metrics::record_shed_access(true);
         let (reads_postings, reads_vectors) = search_reads(query, hydration);
         // Index order of `FileClass`: scoring, postings, doc store, vectors.
         let mut classes = [false; 4];

@@ -310,6 +310,8 @@ Registered by `instr_metrics::InstrCollector`; not on main. No labels beyond the
 | `kosha_compaction_rebase_aborts_total{reason}` | counter | Publishes that gave up rebasing: `remote_delete_in_compacted_segment`, `compacted_both_sides`, `retarget_failed`, `remote_older`, `attempts_exhausted`, `remote_manifest_missing` |
 | `kosha_compaction_rebase_carries_total` | counter | Rebases that carried remote deletes on locally compacted segments onto merge outputs (rc3) |
 | `kosha_compaction_rebase_carried_deletes_total` | counter | Remote deletes carried that way |
+| `kosha_search_hydration_sheds_total{reason}` | counter | Hydration-shed 429s: `search_hydration_limit` (retryable) / `query_exceeds_hydration_ceiling` (not) (RC7) |
+| `kosha_shed_namespace_registrations_total{outcome}` | counter | Shed searches offered as warm demand: `registered` / `deduped` (RC7) |
 | `kosha_segment_opens_total` | counter | Cold parsed-segment opens charged to the memory ledger |
 | `kosha_segment_open_charged_bytes_total{component}` | counter | Bytes `approx_segment_bytes` charged at open: `footer`, `inverted`, `tier_metadata`, `doc_store`, `filters`, `vectors` |
 | `kosha_query_ledger_live_bytes` | gauge | Ledger live bytes at scrape |

@@ -57,6 +57,24 @@ pub(crate) fn rebase_abort(
     );
 }
 
+// ─── RC7 hydration sheds ────────────────────────────────────────────────────
+
+/// `[search_hydration_limit, query_exceeds_hydration_ceiling]`.
+static HYDRATION_SHEDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// `[registered, deduped]`.
+static SHED_ACCESS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// One hydration-shed 429 answered (`over_ceiling`: the non-retryable form).
+pub(crate) fn record_hydration_shed(over_ceiling: bool) {
+    HYDRATION_SHEDS[usize::from(over_ceiling)].fetch_add(1, Ordering::Relaxed);
+}
+
+/// A shed search offered as warm-set demand: `registered` (counted for its
+/// namespace) or deduped within `KOSHA_WARM_HINT_TTL_SECS`.
+pub(crate) fn record_shed_access(registered: bool) {
+    SHED_ACCESS[usize::from(!registered)].fetch_add(1, Ordering::Relaxed);
+}
+
 // ─── (c) ledger gauges ──────────────────────────────────────────────────────
 
 static LEDGER: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -333,6 +351,33 @@ impl Collector for InstrCollector {
             carried,
         )?;
 
+        let load_shed = |a: &[AtomicU64; 2], i: usize| a[i].load(Ordering::Relaxed);
+        labelled_counter(
+            &mut e,
+            "kosha_search_hydration_sheds",
+            "instr: searches answered 429 for hydration, by reason (search_hydration_limit \
+             is retryable; query_exceeds_hydration_ceiling is not).",
+            "reason",
+            &[
+                ("search_hydration_limit", load_shed(&HYDRATION_SHEDS, 0)),
+                (
+                    "query_exceeds_hydration_ceiling",
+                    load_shed(&HYDRATION_SHEDS, 1),
+                ),
+            ],
+        )?;
+        labelled_counter(
+            &mut e,
+            "kosha_shed_namespace_registrations",
+            "instr: shed searches offered as warm-set demand: registered for their namespace, \
+             or deduped within KOSHA_WARM_HINT_TTL_SECS.",
+            "outcome",
+            &[
+                ("registered", load_shed(&SHED_ACCESS, 0)),
+                ("deduped", load_shed(&SHED_ACCESS, 1)),
+            ],
+        )?;
+
         let q = kosha_query::instr::stats();
         counter(
             &mut e,
@@ -516,6 +561,8 @@ mod tests {
             "kosha_compaction_rebase_carries_total",
             "kosha_compaction_rebase_carried_deletes_total",
             "kosha_segment_open_charged_bytes_total",
+            "kosha_search_hydration_sheds_total",
+            "kosha_shed_namespace_registrations_total",
             "kosha_query_ledger_reserved_bytes",
             "kosha_query_ledger_lone_admits_total",
             "kosha_query_segment_lazy_loads_total",
