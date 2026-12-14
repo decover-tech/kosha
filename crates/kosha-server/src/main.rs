@@ -99,6 +99,7 @@ mod hydration_budget;
 #[cfg(all(test, feature = "s3"))]
 mod id_index_fetch_tests;
 mod ingest_stats;
+mod instr_metrics;
 mod internal_tls;
 mod ip_allowlist;
 mod jwt_auth;
@@ -6225,6 +6226,12 @@ impl AppState {
                                 "a publication found no stored manifest",
                             );
                         }
+                        instr_metrics::rebase_abort(
+                            ns,
+                            fenced,
+                            rebases,
+                            kosha_write::instr::RebaseAbortReason::RemoteManifestMissing,
+                        );
                         return Err(conflict);
                     };
                     eprintln!(
@@ -6232,8 +6239,17 @@ impl AppState {
                          found {}): rebasing, attempt {rebases}/{MANIFEST_REBASE_ATTEMPTS}",
                         ns.0, remote.version
                     );
-                    if self.rebase_write_manifest(ns, remote)?
-                        == kosha_write::RebaseOutcome::Adopted
+                    let remote_version = remote.version;
+                    if self.rebase_write_manifest(ns, remote).inspect_err(|e| {
+                        eprintln!(
+                            "WARN: instr: event=rebase_refused namespace={} publisher={} \
+                                 attempt={rebases} max_attempts={MANIFEST_REBASE_ATTEMPTS} \
+                                 expected_version={expected_version} \
+                                 remote_version={remote_version} error={e}",
+                            ns.0,
+                            instr_metrics::publisher(fenced),
+                        )
+                    })? == kosha_write::RebaseOutcome::Adopted
                     {
                         self.publication_lag.published(
                             ns,
@@ -6257,6 +6273,15 @@ impl AppState {
                         });
                     }
                     return Err(fenced);
+                }
+                Err(conflict @ KoshaError::ManifestConflict { .. }) => {
+                    instr_metrics::rebase_abort(
+                        ns,
+                        fenced,
+                        rebases,
+                        kosha_write::instr::RebaseAbortReason::AttemptsExhausted,
+                    );
+                    return Err(conflict);
                 }
                 Err(e) => return Err(e),
             }
@@ -11163,6 +11188,7 @@ fn main() {
     state.spawn_writer_lease_renewer();
     state.spawn_ingest_placement_loop();
     state.spawn_pinned_pool_loop();
+    instr_metrics::spawn_open_state_reporter(&state);
     state.spawn_manifest_refresher();
     #[cfg(feature = "s3")]
     state.spawn_background_durability_sweep();
@@ -11921,6 +11947,7 @@ fn handle_metrics(state: &AppState, headers: &HashMap<String, String>) -> String
         .load(std::sync::atomic::Ordering::Relaxed);
     #[cfg(not(feature = "s3"))]
     let segment_checksum_failures = 0u64;
+    instr_metrics::set_ledger(state.searcher.ledger_figures());
     let body = state.metrics.render(&metrics::Scrape {
         search_queue_depth: state.search_semaphore.waiters() as u64,
         nvme_cache_bytes: state.cache.total_size(),
@@ -21433,6 +21460,23 @@ fn handle_backfill_prune_placeholder_vectors(
 /// is left alone. Local copies are removed separately by each pod's local
 /// GC, once no search can still read them.
 fn handle_segment_gc(body: &[u8], state: &AppState) -> String {
+    let started = Instant::now();
+    let response = handle_segment_gc_inner(body, state);
+    let status = instr_metrics::status_of(&response);
+    let line = format!(
+        "instr: event=gc_http status={status} duration_ms={}",
+        started.elapsed().as_millis()
+    );
+    if status == "200" {
+        println!("{line}");
+    } else {
+        eprintln!("WARN: {line}");
+    }
+    response
+}
+
+fn handle_segment_gc_inner(body: &[u8], state: &AppState) -> String {
+    let started = Instant::now();
     let req: segment_gc::GcRequest = if body.iter().all(u8::is_ascii_whitespace) {
         match serde_json::from_str("{}") {
             Ok(r) => r,
@@ -21483,6 +21527,30 @@ fn handle_segment_gc(body: &[u8], state: &AppState) -> String {
     let deletion_vectors_deleted = sum(|r| r.deletion_vectors_deleted as u64);
     let bytes_reclaimed = sum(|r| r.bytes_reclaimed);
     let aborted_namespaces = reports.iter().filter(|r| r.aborted.is_some()).count();
+    {
+        let first_abort = reports.iter().find_map(|r| {
+            r.aborted
+                .as_deref()
+                .map(|m| format!("{}: {m}", r.namespace))
+        });
+        let line = format!(
+            "instr: event=gc_run dry_run={} namespaces_scanned={} candidates={total_candidates} \
+             reclaimable_bytes={reclaimable_bytes} segments_deleted={segments_deleted} \
+             deletion_vectors_deleted={deletion_vectors_deleted} \
+             bytes_reclaimed={bytes_reclaimed} aborted={aborted_namespaces} \
+             aborted_reasons={} duration_ms={} first_abort={:?}",
+            req.dry_run,
+            reports.len(),
+            instr_metrics::gc_abort_summary(reports.iter().filter_map(|r| r.aborted.as_deref())),
+            started.elapsed().as_millis(),
+            first_abort.unwrap_or_default(),
+        );
+        if aborted_namespaces > 0 {
+            eprintln!("WARN: {line}");
+        } else {
+            println!("{line}");
+        }
+    }
     if req.summary_only {
         for r in &mut reports {
             r.candidates.clear();
