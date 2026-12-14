@@ -783,11 +783,12 @@ impl RequestHydration {
     /// [`Self::charge`] for `bytes` about to be fetched from the object
     /// store, which also records an object that could never fit: one whose
     /// `bytes` alone exceed the ceiling ([`Self::over_ceiling`]). It is
-    /// recorded only if this fetch reaches the charge: a fetch skipped
+    /// recorded only if this fetch reaches the charge. A fetch skipped
     /// because the request was already shed (the whole-file fetch path,
-    /// `s3_storage::fetch_one`, stops issuing GETs then) records nothing, so on a request first shed by a sum
-    /// the oversized object is reported on a later retry, once the files
-    /// admitted before it are local and it is the first refusal.
+    /// `s3_storage::fetch_one`, stops issuing GETs then) records nothing:
+    /// on a request first shed by a sum, the oversized object is reported
+    /// on a later retry, once the files admitted before it are local and
+    /// it is the first refusal.
     pub fn charge_before_fetch(&self, bytes: u64) -> bool {
         if self.ceiling != u64::MAX && bytes > self.ceiling {
             self.oversized_bytes.fetch_max(bytes, Ordering::Relaxed);

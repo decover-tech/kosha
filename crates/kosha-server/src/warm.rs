@@ -206,6 +206,17 @@ impl NamespaceRates {
                 *h = h.max(*x);
             }
         }
+        // A class with heat but no segment read in it — a namespace known
+        // only from shed searches (`AccessTracker::record_classes`) — rates
+        // its unread segments at the namespace's own searches of that class:
+        // every search reads every manifest segment's scoring files, so that
+        // is what a segment read would have recorded. Otherwise they would
+        // all rate 0 and sort below every other namespace's in `plan`.
+        for (h, hits) in hottest.iter_mut().zip(self.hits.to_array()) {
+            if *h == 0.0 {
+                *h = hits;
+            }
+        }
         RateIndex {
             by_segment: self.segments.iter().map(|(s, v)| (s.as_str(), v)).collect(),
             hottest,
@@ -341,7 +352,9 @@ impl AccessTracker {
     /// segment: the namespace's heat (`hits`, hence [`NamespaceRates::score`]
     /// and warmup's hot set) and bytes grow, its per-segment rates do not —
     /// warmup takes its segments from the manifest, and an unread segment
-    /// rates as the hottest one ([`RateIndex::rate`]). O(1) under the lock,
+    /// rates as the namespace's hottest segment, or at the namespace's own
+    /// heat in a class no segment was read in ([`NamespaceRates::rate_index`]).
+    /// O(1) under the lock,
     /// where [`Self::record`] is one entry per segment read: for a search
     /// shed before it read anything (a retry storm on a 16K-segment
     /// namespace would otherwise be 30K+ tracker updates per 429).
@@ -1121,6 +1134,33 @@ mod tests {
             half_life: Duration::from_secs(60),
             max_segments: 100,
         })
+    }
+
+    /// RC7: a namespace known only from shed searches has heat and no
+    /// segment entries; its segments must still rate at that heat (not 0,
+    /// which sorts them below every other namespace's in `plan`), and the
+    /// tracker holds no per-segment entry for it.
+    #[test]
+    fn a_namespace_known_only_from_sheds_rates_its_segments_at_its_heat() {
+        let t = tracker();
+        t.record_classes("shed", [true, true, false, false], [0; 4]);
+        assert_eq!(t.tracked_segments(), 0);
+        let rates = t.namespace("shed").expect("registered");
+        assert!(rates.score() > 0.0);
+        let index = rates.rate_index();
+        assert!(index.rate("never-read", FileClass::Scoring) > 0.0);
+        assert!(index.rate("never-read", FileClass::Postings) > 0.0);
+        assert_eq!(index.rate("never-read", FileClass::Vectors), 0.0);
+
+        // A class with segment reads keeps the hottest-segment fallback.
+        t.record("read", &[("s1", FileClass::Scoring)], [0; 4]);
+        t.record("read", &[("s1", FileClass::Scoring)], [0; 4]);
+        let read = t.namespace("read").unwrap();
+        let index = read.rate_index();
+        assert_eq!(
+            index.rate("unseen", FileClass::Scoring),
+            index.rate("s1", FileClass::Scoring)
+        );
     }
 
     #[test]

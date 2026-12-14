@@ -9975,7 +9975,12 @@ impl AppState {
             }
             let mut fallback_round = false;
             let fallback_error = o.fallback_error.unwrap_or_default();
-            request.note_range_fallback();
+            // Only when a range really failed: this block runs for every
+            // ranged search, and marking it unconditionally would hide
+            // every genuine over-ceiling object behind "fallback".
+            if !by_seg.is_empty() {
+                request.note_range_fallback();
+            }
             for (seg, files) in by_seg {
                 let w = self.ensure_posting_blobs_local(
                     ns,
@@ -17740,6 +17745,7 @@ fn search_post_in(
                 // as an IO error. It is a shed, not a fault — report it as
                 // one.
                 if hydration_request.is_shed() {
+                    state.record_shed_search_access(&ns, search_query, &hydration);
                     return post_scoring_shed_response(&hydration_request, &e);
                 }
                 // Likewise a page-materialize fetch the object store failed
@@ -18547,6 +18553,7 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
                 // as an IO error. It is a shed, not a fault — report it as
                 // one.
                 if hydration_request.is_shed() {
+                    state.record_shed_search_access(&ns, &query, &hydration);
                     return post_scoring_shed_response(&hydration_request, &e);
                 }
                 // Likewise a page-materialize fetch the object store failed
@@ -23264,7 +23271,8 @@ fn hydration_shed_response(over_ceiling: Option<OverCeiling>) -> String {
         return overload_shed_response(
             "search_hydration_limit",
             "search overloaded: this query needs more segment data than one request \
-             may hydrate — the namespace is still warming, retry with backoff",
+             may hydrate — retry with backoff: what this request fetched stays \
+             cached, so a retry needs less",
         );
     };
     let mib = |b: u64| b as f64 / (1024.0 * 1024.0);
@@ -33459,6 +33467,18 @@ mod tests {
             0,
             "a shed registers namespace heat, not an entry per manifest segment"
         );
+        // Retries within KOSHA_WARM_HINT_TTL_SECS add no more heat: a retry
+        // storm is one search's worth of demand.
+        let once = state.warming.tracker.namespace(NS).unwrap().score();
+        for _ in 0..5 {
+            let retry = handle_search_post(body.to_string().as_bytes(), &state);
+            assert_eq!(status_of(&retry), 429, "{retry}");
+        }
+        let after = state.warming.tracker.namespace(NS).unwrap().score();
+        assert!(
+            after <= once * 1.01,
+            "retries must not add heat: {once} -> {after}"
+        );
 
         // Same through GET.
         let (_s3, mut state, _, _) = single_flight_node(
@@ -33604,6 +33624,21 @@ mod tests {
         state.hydrate_request_max_bytes = ceiling;
         let resp = search(&state);
         assert_eq!(status_of(&resp), 200, "spans fit under {ceiling}: {resp}");
+
+        // Control for the guard: a span that is itself over the ceiling (a
+        // first choice, no range failed) is still never servable on this
+        // ranged path — a fallback mark set for every ranged search would
+        // hide it.
+        let (_s3, mut state) = node();
+        state.hydrate_request_max_bytes = 1;
+        let resp = search(&state);
+        assert_eq!(status_of(&resp), 429, "{resp}");
+        let body = body_of(&resp);
+        assert_eq!(
+            body["details"]["reason"], "query_exceeds_hydration_ceiling",
+            "{body}"
+        );
+        assert_eq!(body["retryable"], false, "{body}");
 
         // One span refused: its whole-shard fallback is over the ceiling and
         // the request sheds — retryably, since a retry reads the span.
