@@ -12551,19 +12551,37 @@ impl SearchObservation {
         }
     }
 
-    /// Acquire a scoring slot in the tenant's fair queue, recording a shed.
-    fn scoring_slot<'a>(&self, state: &'a AppState) -> Option<fair_admission::FairPermit<'a>> {
+    /// Hold a place in the tenant's fair queue before waiting for live
+    /// memory (RC5), recording a shed: a search the queue would shed is
+    /// shed here, before it reserves or evicts any memory.
+    fn queue_place<'a>(&self, state: &'a AppState) -> Option<fair_admission::QueuePlace<'a>> {
+        let tenant = self.tenant.borrow();
+        state
+            .search_semaphore
+            .reserve_place(&tenant)
+            .map_err(|why| self.record_shed(state, &tenant, why))
+            .ok()
+    }
+
+    /// Acquire a scoring slot in the place [`Self::queue_place`] held,
+    /// recording a shed (only the queue wait can time out now).
+    fn scoring_slot<'a>(
+        &self,
+        state: &'a AppState,
+        place: fair_admission::QueuePlace<'a>,
+    ) -> Option<fair_admission::FairPermit<'a>> {
         let tenant = self.tenant.borrow();
         let weight = state.tenant_limits.weight(&tenant);
-        match state.search_semaphore.try_acquire(&tenant, weight) {
-            Ok(slot) => Some(slot),
-            Err(why) => {
-                self.shed.set(Some(why));
-                state.metrics.record_queue_shed();
-                log_queue_shed(&state.search_semaphore, &tenant, why);
-                None
-            }
-        }
+        place
+            .acquire(weight)
+            .map_err(|why| self.record_shed(state, &tenant, why))
+            .ok()
+    }
+
+    fn record_shed(&self, state: &AppState, tenant: &str, why: metrics::QueueShed) {
+        self.shed.set(Some(why));
+        state.metrics.record_queue_shed();
+        log_queue_shed(&state.search_semaphore, tenant, why);
     }
 
     /// The 429 for a search [`Self::scoring_slot`] shed: `Retry-After` and
@@ -12700,6 +12718,33 @@ fn never_servable_overload_response(cause: NeverServable, message: impl Into<Str
         .into_raw()
 }
 
+/// Reserve a search's live segment memory ahead of its scoring slot
+/// (RC5, `Searcher::admit_search_ahead`). A memory-wait shed answers 429
+/// with reason `memory_wait_timeout`, distinct from the scoring-queue
+/// sheds, and is counted in `kosha_search_memory_wait_rejections_total`.
+fn admit_search_memory(
+    state: &AppState,
+    ns: &NamespaceId,
+    manifest: &kosha_core::Manifest,
+    query: &SearchQuery,
+    tombstones: Option<&HashMap<kosha_core::SegmentId, std::collections::HashSet<u32>>>,
+    pruned: Option<&kosha_query::KnnPrunedSegments>,
+) -> Result<kosha_query::SearchAdmission, String> {
+    match state
+        .searcher
+        .admit_search_ahead(ns, manifest, query, tombstones, pruned)
+    {
+        Ok(admission) => Ok(admission),
+        Err(e @ KoshaError::Overloaded(_)) => {
+            state.metrics.record_memory_wait_shed();
+            Err(overload_shed_response(
+                "memory_wait_timeout",
+                &format!("search overloaded: {e}"),
+            ))
+        }
+        Err(e) => Err(search_error_response(&e)),
+    }
+}
 /// Run one search handler and record its outcome and latency.
 fn observe_search(state: &AppState, run: impl FnOnce(&SearchObservation) -> String) -> String {
     let started = Instant::now();
@@ -17696,11 +17741,46 @@ fn search_post_in(
     let hydration = HydrationOutcome::default();
     let hydrate_ms = t_hydrate.elapsed().as_secs_f64() * 1e3;
 
+    let inline_tail = view.has_inline_docs();
+    let orig_from = search_query.from;
+    let orig_limit = search_query.max_results;
+    let adjusted_query;
+    let effective_query = if inline_tail && orig_from > 0 {
+        let mut q = search_query.clone();
+        q.from = 0;
+        q.max_results = orig_from.saturating_add(orig_limit);
+        adjusted_query = q;
+        &adjusted_query
+    } else {
+        search_query
+    };
+
+    // Claim the queue place first, so a search the scoring queue would
+    // shed is shed at once, before it reserves or evicts memory (RC5).
+    let Some(place) = obs.queue_place(state) else {
+        return obs.shed_response(state);
+    };
+    // Reserve live segment memory before the scoring slot, so a search
+    // blocked on memory does not hold a slot a search needing no new memory
+    // could run in (RC5). See `admit_search_memory`.
+    let admission = match admit_search_memory(
+        state,
+        &ns,
+        searched,
+        effective_query,
+        tombstones,
+        hydration.knn_pruned.as_ref(),
+    ) {
+        Ok(admission) => admission,
+        Err(resp) => return resp,
+    };
+
     // Bound concurrent scoring passes — see `AppState::search_semaphore`.
-    // Acquired after hydration (which has its own ceiling) so a search
-    // waiting on S3 doesn't also hold a scoring slot.
+    // Acquired after hydration (which has its own ceiling) and memory
+    // admission, so a search waiting on S3 or memory doesn't also hold a
+    // scoring slot.
     let t_queue = Instant::now();
-    let Some(slot) = obs.scoring_slot(state) else {
+    let Some(slot) = obs.scoring_slot(state, place) else {
         // Shed rather than queue: see `FairSemaphore::try_acquire`.
         return obs.shed_response(state);
     };
@@ -17751,20 +17831,6 @@ fn search_post_in(
     #[cfg(not(feature = "s3"))]
     let vector_fetch: Option<kosha_query::VectorSpanFetch<'_>> = None;
 
-    let inline_tail = view.has_inline_docs();
-    let orig_from = search_query.from;
-    let orig_limit = search_query.max_results;
-    let adjusted_query;
-    let effective_query = if inline_tail && orig_from > 0 {
-        let mut q = search_query.clone();
-        q.from = 0;
-        q.max_results = orig_from.saturating_add(orig_limit);
-        adjusted_query = q;
-        &adjusted_query
-    } else {
-        search_query
-    };
-
     // Admission and initial hydration happen on the caller. Only admitted
     // searches enter a lane; queued requests must not park scoring workers.
     let scored = query_pool::run_search(|| {
@@ -17772,7 +17838,7 @@ fn search_post_in(
         let doc_store_hydrator: DocStoreHydrator<'_> = Some(&ensure_doc_store);
         #[cfg(not(feature = "s3"))]
         let doc_store_hydrator: DocStoreHydrator<'_> = None;
-        state.searcher.search_with_hydrators_plan_and_synonyms(
+        state.searcher.search_admitted(
             &ns,
             searched,
             effective_query,
@@ -17782,6 +17848,7 @@ fn search_post_in(
             hydration.knn_pruned.as_ref(),
             (!hydration.count_only_segments.is_empty()).then_some(&hydration.count_only_segments),
             &resolved_synonyms,
+            admission,
         )
     });
     match scored {
@@ -17954,10 +18021,14 @@ fn search_post_in(
             with_queue_wait_header(resp, timings.queue_ms)
         }
         Err(e) => {
-            // A search failure (segment file IO error after eviction, or
-            // admission shedding) likely means the cached hydration verdict
+            // A search failure (segment file IO error after eviction, or a
+            // shed while scoring) likely means the cached hydration verdict
             // is stale: a scoring-set file we recorded as "all local" is no
-            // longer there. Invalidate the verdict so the retry's
+            // longer there. (A live-memory admission shed returns before
+            // this, from `admit_search_memory`: it runs before anything is
+            // opened and evicts only parsed in-memory segments, never local
+            // files, so it says nothing about the verdict.) Invalidate the
+            // verdict so the retry's
             // `hydrate_segments_for_search` actually re-checks physical
             // existence and re-fetches what's missing instead of trusting
             // the cache and failing again. Also drop the posting-blob
@@ -18635,11 +18706,29 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
     let hydration = HydrationOutcome::default();
     let hydrate_ms = t_hydrate.elapsed().as_secs_f64() * 1e3;
 
+    // Queue place, then memory, then the slot (RC5) — see
+    // `handle_search_post`.
+    let Some(place) = obs.queue_place(state) else {
+        return obs.shed_response(state);
+    };
+    let admission = match admit_search_memory(
+        state,
+        &ns,
+        searched,
+        &query,
+        tombstones,
+        hydration.knn_pruned.as_ref(),
+    ) {
+        Ok(admission) => admission,
+        Err(resp) => return resp,
+    };
+
     // Bound concurrent scoring passes — see `AppState::search_semaphore`.
-    // Acquired after hydration (which has its own ceiling) so a search
-    // waiting on S3 doesn't also hold a scoring slot.
+    // Acquired after hydration (which has its own ceiling) and memory
+    // admission, so a search waiting on S3 or memory doesn't also hold a
+    // scoring slot.
     let t_queue = Instant::now();
-    let Some(_slot) = obs.scoring_slot(state) else {
+    let Some(_slot) = obs.scoring_slot(state, place) else {
         // Shed rather than queue: see `FairSemaphore::try_acquire`.
         return obs.shed_response(state);
     };
@@ -18693,7 +18782,7 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
         let doc_store_hydrator: DocStoreHydrator<'_> = Some(&ensure_doc_store);
         #[cfg(not(feature = "s3"))]
         let doc_store_hydrator: DocStoreHydrator<'_> = None;
-        state.searcher.search_with_hydrators_plan_and_synonyms(
+        state.searcher.search_admitted(
             &ns,
             searched,
             &query,
@@ -18703,6 +18792,7 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
             hydration.knn_pruned.as_ref(),
             (!hydration.count_only_segments.is_empty()).then_some(&hydration.count_only_segments),
             &resolved_synonyms,
+            admission,
         )
     });
     match scored {
@@ -44903,6 +44993,266 @@ mod tests {
                 assert_eq!(item["status"], 200, "{item}");
             }
         });
+    }
+
+    /// Seed tenant `tenant`'s `docs` namespace with `n` documents.
+    fn seed_many_docs(state: &AppState, tenant: &str, n: usize) {
+        let documents: Vec<_> = (0..n)
+            .map(|i| {
+                serde_json::json!({"id": format!("d{i}"), "fields": [{
+                    "name": "title", "field_type": "Text",
+                    "value": format!("hello world {i} {}", "padding text ".repeat(40)),
+                }]})
+            })
+            .collect();
+        let indexed = as_tenant(
+            state,
+            tenant,
+            "POST /v1/namespaces/docs/documents",
+            serde_json::json!({ "documents": documents }),
+        );
+        assert_eq!(status_of(&indexed), 200, "{indexed}");
+        let flushed = as_tenant(
+            state,
+            tenant,
+            "POST /v1/namespaces/docs/flush",
+            serde_json::json!({}),
+        );
+        assert_eq!(status_of(&flushed), 200, "{flushed}");
+    }
+
+    /// The live-memory reservation a search of tenant `tenant`'s `docs`
+    /// namespace takes on `searcher`, held until the result drops.
+    fn admit_docs(
+        state: &AppState,
+        searcher: &kosha_query::Searcher,
+        tenant: &str,
+    ) -> kosha_query::SearchAdmission {
+        let ns = NamespaceId(tenant_namespace(tenant, "docs"));
+        let view = state
+            .search_view(&ns, unindexed::Consistency::Strong, None)
+            .unwrap()
+            .unwrap();
+        let mut query = empty_search_query();
+        query.query_text = "hello".into();
+        searcher
+            .admit_search_ahead(
+                &ns,
+                &view.search,
+                &query,
+                Some(&view.search.tombstones),
+                None,
+            )
+            .unwrap()
+    }
+
+    /// RC5: give `state` a searcher whose live-memory watermark fits one
+    /// cold search of tenant `heavy` plus one of tenant `cheap`, but not two
+    /// of `heavy`, so a second `heavy` search waits for memory while a
+    /// `cheap` one fits. Returns `heavy`'s estimate.
+    fn memory_limited_searcher(
+        state: &mut AppState,
+        heavy: &str,
+        cheap: &str,
+        admission_timeout: Duration,
+    ) -> u64 {
+        let probe = kosha_query::Searcher::new(state.data_dir.clone());
+        let heavy_bytes = admit_docs(state, &probe, heavy).reserved_bytes();
+        let cheap_bytes = admit_docs(state, &probe, cheap).reserved_bytes();
+        assert!(
+            cheap_bytes > 0 && heavy_bytes > cheap_bytes,
+            "heavy {heavy_bytes} cheap {cheap_bytes}"
+        );
+        state.searcher = kosha_query::Searcher::with_memory_limits(
+            state.data_dir.clone(),
+            1024,
+            1 << 30,
+            heavy_bytes + cheap_bytes,
+            admission_timeout,
+        );
+        heavy_bytes
+    }
+
+    fn wait_for_memory_waiters(state: &AppState, n: usize) {
+        let t0 = Instant::now();
+        while state.searcher.admission_snapshot().waiting < n {
+            assert!(
+                t0.elapsed() < Duration::from_secs(10),
+                "expected {n} searches waiting for memory"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// RC5: searches blocked waiting for live memory must not hold the
+    /// scoring slots. With every permit's worth of searches waiting for
+    /// memory, a search that fits under the watermark still runs at once.
+    /// Before, each waiter took its slot first and then waited up to
+    /// `KOSHA_ADMISSION_TIMEOUT_MS` for memory, so the fitting search
+    /// queued behind them for a slot.
+    #[test]
+    fn searches_waiting_for_memory_do_not_hold_scoring_slots() {
+        const PERMITS: usize = 2;
+        let mut state = test_state();
+        state.search_semaphore =
+            fair_admission::FairSemaphore::new(PERMITS, 8, 0, Some(Duration::from_secs(30)));
+        seed_many_docs(&state, "heavy", 200);
+        seed_docs(&state, "cheap");
+        memory_limited_searcher(&mut state, "heavy", "cheap", Duration::from_secs(30));
+        let state = &state;
+        // One heavy search's worth of memory is reserved, so every other
+        // heavy search waits for it.
+        let held = admit_docs(state, &state.searcher, "heavy");
+        std::thread::scope(|scope| {
+            let blocked: Vec<_> = (0..PERMITS)
+                .map(|_| scope.spawn(|| search_docs(state, "heavy")))
+                .collect();
+            wait_for_memory_waiters(state, PERMITS);
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let _ = tx.send(search_docs(state, "cheap"));
+            });
+            let cheap = rx.recv_timeout(Duration::from_secs(5));
+            drop(held);
+            let cheap = cheap.expect("a search that fits waited behind memory-blocked searches");
+            assert_eq!(status_of(&cheap), 200, "{cheap}");
+            for search in blocked {
+                let search = search.join().unwrap();
+                assert_eq!(status_of(&search), 200, "{search}");
+            }
+        });
+        let ledger = state.searcher.admission_snapshot();
+        assert_eq!((ledger.reserved, ledger.active, ledger.waiting), (0, 0, 0));
+    }
+
+    /// RC5: a search shed for lack of live memory says so — reason
+    /// `memory_wait_timeout`, counted apart from the scoring-queue sheds.
+    #[test]
+    fn memory_wait_timeout_has_its_own_reason_and_counter() {
+        let mut state = test_state();
+        seed_many_docs(&state, "heavy", 200);
+        seed_docs(&state, "cheap");
+        memory_limited_searcher(&mut state, "heavy", "cheap", Duration::from_millis(200));
+        let held = admit_docs(&state, &state.searcher, "heavy");
+        let shed = search_docs(&state, "heavy");
+        assert_eq!(status_of(&shed), 429, "{shed}");
+        assert_eq!(
+            header_of(&shed, "retry-after").as_deref(),
+            Some("1"),
+            "{shed}"
+        );
+        let body = body_of(&shed);
+        assert_eq!(body["reason"], "memory_wait_timeout", "{shed}");
+        let samples =
+            metrics::tests::parse_exposition(&state.metrics.render(&metrics::Scrape::default()))
+                .unwrap();
+        let count = |name| metrics::tests::value(&samples, name, &[]).unwrap_or(0.0);
+        assert_eq!(count("kosha_search_memory_wait_rejections_total"), 1.0);
+        assert_eq!(count("kosha_search_queue_rejections_total"), 0.0);
+        drop(held);
+        assert_eq!(status_of(&search_docs(&state, "heavy")), 200);
+    }
+
+    /// RC5: a search the scoring queue would shed is shed at once, before
+    /// it waits for live memory, reserves any or evicts anything.
+    #[test]
+    fn queue_shed_comes_before_the_memory_wait() {
+        let mut state = test_state();
+        // One permit (held below), one queue place in all.
+        state.search_semaphore =
+            fair_admission::FairSemaphore::new(1, 1, 0, Some(Duration::from_secs(30)));
+        seed_many_docs(&state, "heavy", 200);
+        seed_docs(&state, "cheap");
+        memory_limited_searcher(&mut state, "heavy", "cheap", Duration::from_secs(30));
+        let state = &state;
+        let held_slot = state.search_semaphore.try_acquire("other", 1).unwrap();
+        let held_memory = admit_docs(state, &state.searcher, "heavy");
+        let before = state.searcher.admission_snapshot();
+        std::thread::scope(|scope| {
+            // Fills the queue's one place: waits for memory, then a slot.
+            let queued = scope.spawn(|| search_docs(state, "heavy"));
+            wait_for_memory_waiters(state, 1);
+            assert_eq!(state.search_semaphore.waiters(), 1);
+
+            let t0 = Instant::now();
+            let shed = search_docs(state, "heavy");
+            assert!(t0.elapsed() < Duration::from_secs(5), "shed waited");
+            assert_eq!(status_of(&shed), 429, "{shed}");
+            assert_eq!(body_of(&shed)["reason"], "search_queue_full", "{shed}");
+            let during = state.searcher.admission_snapshot();
+            assert_eq!(
+                (during.reserved, during.active, during.waiting),
+                (before.reserved, before.active, 1),
+                "the shed search touched the ledger"
+            );
+            drop(held_memory);
+            drop(held_slot);
+            let queued = queued.join().unwrap();
+            assert_eq!(status_of(&queued), 200, "{queued}");
+        });
+        assert_eq!(state.search_semaphore.waiters(), 0);
+    }
+
+    /// RC5 trade-off, accepted: a search admitted for memory and queued
+    /// for a slot counts as admitted, so a search larger than the whole
+    /// watermark — admitted only alone (anti-starvation) — waits for it to
+    /// finish and can be shed `memory_wait_timeout` meanwhile. Before RC5
+    /// the queued search had not admitted yet, so the oversized one went in
+    /// alone and the queued one waited for memory instead.
+    #[test]
+    fn oversized_search_waits_for_admitted_searches_queued_for_a_slot() {
+        let mut state = test_state();
+        state.search_semaphore =
+            fair_admission::FairSemaphore::new(1, 8, 0, Some(Duration::from_secs(30)));
+        seed_many_docs(&state, "heavy", 200);
+        seed_docs(&state, "cheap");
+        seed_many_docs(&state, "huge", 600);
+        let heavy =
+            memory_limited_searcher(&mut state, "heavy", "cheap", Duration::from_millis(300));
+        let probe = kosha_query::Searcher::new(state.data_dir.clone());
+        let huge = admit_docs(&state, &probe, "huge").reserved_bytes();
+        drop(probe);
+        assert!(huge > 2 * heavy, "huge {huge} must exceed the watermark");
+        let state = &state;
+        let slot = state.search_semaphore.try_acquire("other", 1).unwrap();
+        std::thread::scope(|scope| {
+            // Admitted for memory, then queued behind the held slot.
+            let queued = scope.spawn(|| search_docs(state, "cheap"));
+            wait_for_waiters(state, 1);
+            let t0 = Instant::now();
+            while state.searcher.admission_snapshot().active < 1 {
+                assert!(t0.elapsed() < Duration::from_secs(10), "never admitted");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let shed = search_docs(state, "huge");
+            assert_eq!(status_of(&shed), 429, "{shed}");
+            assert_eq!(body_of(&shed)["reason"], "memory_wait_timeout", "{shed}");
+
+            drop(slot);
+            let queued = queued.join().unwrap();
+            assert_eq!(status_of(&queued), 200, "{queued}");
+        });
+        // Alone, it goes in regardless of size.
+        let alone = search_docs(state, "huge");
+        assert_eq!(status_of(&alone), 200, "{alone}");
+    }
+
+    /// RC5: a search admitted for memory and then shed by the scoring
+    /// queue returns its reservation.
+    #[test]
+    fn queue_shed_after_memory_admission_returns_the_reservation() {
+        let mut state = test_state();
+        state.search_semaphore =
+            fair_admission::FairSemaphore::new(0, 1, 0, Some(Duration::from_millis(1)));
+        seed_many_docs(&state, "heavy", 200);
+        seed_docs(&state, "cheap");
+        memory_limited_searcher(&mut state, "heavy", "cheap", Duration::from_secs(30));
+        let shed = search_docs(&state, "heavy");
+        assert_eq!(status_of(&shed), 429, "{shed}");
+        assert_eq!(body_of(&shed)["reason"], "search_queue_timeout", "{shed}");
+        let ledger = state.searcher.admission_snapshot();
+        assert_eq!((ledger.reserved, ledger.active), (0, 0), "{ledger:?}");
     }
 
     fn wait_for_waiters(state: &AppState, n: usize) {

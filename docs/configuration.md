@@ -193,9 +193,9 @@ Peers share cold segments through hydration leases when the binary has **s3** an
 | Variable | Purpose | Default | Units |
 | --- | --- | --- | --- |
 | `KOSHA_MAX_CONCURRENT_SEARCHES` | Searches that run at once; raise the override for I/O-heavy workloads after measuring queue latency | min(available CPU parallelism, 32) | searches |
-| `KOSHA_SEARCH_QUEUE_DEPTH` | Searches that may wait for a slot; beyond it requests are shed. A full queue is shared fairly: an arrival from a tenant holding less of it takes the place of the newest waiter of the tenant holding the most, which is shed instead | 4 × `KOSHA_MAX_CONCURRENT_SEARCHES` | searches |
+| `KOSHA_SEARCH_QUEUE_DEPTH` | Searches that may wait for a slot; beyond it requests are shed. A full queue is shared fairly: an arrival from a tenant holding less of it takes the place of the newest waiter of the tenant holding the most, which is shed instead. A search holds its queue place from before it waits for live memory (`KOSHA_SEGMENT_LIVE_MAX_BYTES`) until it gets a slot, so searches waiting for memory count toward it, and a place held by one can be the one taken | 4 × `KOSHA_MAX_CONCURRENT_SEARCHES` | searches |
 | `KOSHA_SEARCH_QUEUE_TIMEOUT_MS` | How long a queued search waits for a slot; `0` waits without a deadline | `10000` | milliseconds |
-| `KOSHA_SEARCH_QUEUE_DEPTH_PER_TENANT` | Searches one tenant may have waiting for a slot; beyond it that tenant's searches are shed while other tenants still queue. Waiters are served round robin across tenants (#341, `fair_admission.rs`). `0`: only `KOSHA_SEARCH_QUEUE_DEPTH` applies | `0` | searches |
+| `KOSHA_SEARCH_QUEUE_DEPTH_PER_TENANT` | Searches one tenant may have waiting for a slot; beyond it that tenant's searches are shed while other tenants still queue. Waiters are served round robin across tenants (#341, `fair_admission.rs`). Searches waiting for live memory before their slot count toward it too. `0`: only `KOSHA_SEARCH_QUEUE_DEPTH` applies | `0` | searches |
 | `KOSHA_SEARCH_THREADS_PER_QUERY` | Cap each search's Rayon work to a shared lane of this many workers. All handlers reuse the lanes; their total workers are bounded by available CPU parallelism, and the requested width is capped to that budget. Requests share lanes by observed load; this is not tenant-fair admission. `0`: retain the global Rayon pool baseline. Pool creation failure logs a warning and falls back to the global pool | `2` | threads |
 | `KOSHA_SEARCH_SEGMENT_BATCH_SIZE` | Minimum segments per Rayon task. `0` automatically coarsens tasks with active searches and runs tiny namespaces or single-task map/scoring passes inline. Explicit 1–64 overrides adaptive grain (larger values clamp to 64). The ordered WAND queue keeps highest-bound-first ordering with fewer workers. Independent of BM25 posting-block scoring | `0` | segments |
 | `KOSHA_SEGMENT_LIVE_MAX_BYTES` | Limit on live segment memory (cached plus pinned by running searches). Searches wait for memory above it | 2 × `KOSHA_SEGMENT_CACHE_MAX_BYTES` (8 GiB) | bytes |
@@ -210,8 +210,11 @@ A search the pod sheds gets HTTP 429 with `Retry-After: 1` and a JSON body
 at `KOSHA_SEARCH_QUEUE_DEPTH`), `search_queue_timeout` (no slot within
 `KOSHA_SEARCH_QUEUE_TIMEOUT_MS`), `tenant_queue_full` (the tenant is at
 `KOSHA_SEARCH_QUEUE_DEPTH_PER_TENANT`), `search_hydration_limit` (the query needs more
-segment data than one request may hydrate, `KOSHA_HYDRATE_REQUEST_MAX_BYTES`) or
-`search_overloaded` (no live memory within `KOSHA_ADMISSION_TIMEOUT_MS`, the search ran past
+segment data than one request may hydrate, `KOSHA_HYDRATE_REQUEST_MAX_BYTES`),
+`memory_wait_timeout` (no live segment memory within `KOSHA_ADMISSION_TIMEOUT_MS`; a search waits
+for memory before it queues for a scoring slot, so a search blocked on memory never holds a slot,
+counted in `kosha_search_memory_wait_rejections_total`) or
+`search_overloaded` (the search ran past
 `KOSHA_SEARCH_DEADLINE_MS`, whose `error` then starts with `search overloaded: overloaded: search
 deadline exceeded`, or another memory or hydration budget refused the search). `tenant_queue_full` is a tenant rejection: its body
 also has `limit`, and it is counted in `kosha_tenant_rejections_total` (see Tenant limits
