@@ -38303,6 +38303,148 @@ mod tests {
         assert!(published.get("consistency_fallback").is_none());
     }
 
+    /// T4 (version aliasing): the ingest writer has a local, unpublished
+    /// version V+1 (a flush, or a materialized upsert) while an indexer pod
+    /// compacts the stored V and publishes its own, different V+1. A query
+    /// pod that follows the stored V+1 asks the writer for the tail at V+1;
+    /// the writer's local version is also V+1, so the tail is accepted —
+    /// but it is relative to the writer's segment set, not the compaction's.
+    /// Returns (query pod, ingest pod, namespace) with the stored manifest
+    /// at the compaction's V+1 and the writer's acknowledged change applied
+    /// by `change` (which must leave the writer at local V+1, unpublished).
+    fn strong_read_alias_setup(
+        ns: &str,
+        change: impl FnOnce(&AppState, &NamespaceId),
+    ) -> (AppState, Arc<AppState>, NamespaceId) {
+        let store = outage_store();
+        let (ingest, query) = read_your_writes_pods(&store, |_, _| {});
+        let ns_id = NamespaceId(ns.into());
+        let doc = |id: &str, text: &str| ryw_doc(id, text, "x");
+        // Two published segments, so the indexer has something to merge.
+        for id in ["a", "b"] {
+            ingest
+                .indexer
+                .index_documents(ns_id.clone(), vec![doc(id, "alias words old")])
+                .unwrap();
+            ingest.indexer.flush_namespace(&ns_id).unwrap();
+        }
+        ingest.publish_namespace(&ns_id).unwrap();
+        let before = store.manifest_cloned(&ns_id).unwrap();
+        let v = before.version;
+        // The query pod loads the namespace at V (strong, tail empty).
+        let loaded = ryw_search(
+            &query,
+            serde_json::json!({"namespace": ns, "query_text": "alias", "consistency": "strong"}),
+        );
+        assert_eq!(loaded["total_hits"], 2, "{loaded}");
+        assert!(loaded.get("consistency_fallback").is_none(), "{loaded}");
+        assert_eq!(query.indexer.manifest_version(&ns_id), Some(v));
+
+        // The writer acknowledges a change into local V+1, not published.
+        change(&ingest, &ns_id);
+        assert_eq!(ingest.indexer.manifest_version(&ns_id), Some(v + 1));
+        assert_eq!(ingest.indexer.published_version(&ns_id), Some(v));
+
+        // An indexer pod compacts the stored V and publishes its own V+1.
+        let compactor = test_state();
+        *compactor.controller.lock().unwrap() = Box::new(store.clone());
+        for segment in &before.segments {
+            copy_dir(
+                &before.segment_dir(&ingest.data_dir, &ns_id, &segment.segment_id),
+                &before.segment_dir(&compactor.data_dir, &ns_id, &segment.segment_id),
+            );
+        }
+        compactor
+            .indexer
+            .restore_manifest(ns_id.clone(), before.clone());
+        assert!(
+            compactor
+                .indexer
+                .compact_namespace_with_options(&ns_id, kosha_write::CompactOptions::full())
+                .unwrap()
+                .merged
+        );
+        compactor.publish_namespace(&ns_id).unwrap();
+        let compacted = store.manifest_cloned(&ns_id).unwrap();
+        // What S3 hydration does: the query pod (same data dir as ingest
+        // here) can read the compaction output.
+        for segment in &compacted.segments {
+            copy_dir(
+                &compacted.segment_dir(&compactor.data_dir, &ns_id, &segment.segment_id),
+                &compacted.segment_dir(&ingest.data_dir, &ns_id, &segment.segment_id),
+            );
+        }
+        // The collision this test is about: same number, different content.
+        assert_eq!(compacted.version, v + 1, "compaction published V+1");
+        let local = ingest.indexer.manifest_cloned(&ns_id).unwrap();
+        assert_eq!(local.version, compacted.version);
+        assert_ne!(
+            segment_set(&local),
+            segment_set(&compacted),
+            "same version number, different segment sets"
+        );
+        (query, ingest, ns_id)
+    }
+
+    /// T4a: the writer flushed acknowledged write "w" locally (local V+1,
+    /// unpublished); the indexer published a compaction as V+1. A strong
+    /// read must return "w" exactly once, or say it fell back.
+    #[test]
+    fn strong_search_with_aliased_version_sees_a_flushed_unpublished_write() {
+        let ns = "tenant/ryw-alias-flush";
+        let (query, _ingest, _ns_id) = strong_read_alias_setup(ns, |ingest, ns_id| {
+            ingest
+                .indexer
+                .index_documents(ns_id.clone(), vec![ryw_doc("w", "alias words new", "x")])
+                .unwrap();
+            ingest.indexer.flush_namespace(ns_id).unwrap();
+        });
+        let strong = ryw_search(
+            &query,
+            serde_json::json!({"namespace": ns, "query_text": "alias", "consistency": "strong"}),
+        );
+        let ids = hit_ids(&strong);
+        let fallback = strong.get("consistency_fallback").cloned();
+        assert!(
+            fallback.is_some() || ids.iter().filter(|id| *id == "w").count() == 1,
+            "acknowledged write \"w\" missing from a strong read with no fallback flag: \
+             hits {ids:?}, result {strong}"
+        );
+    }
+
+    /// T4b (the prod shape): a conditional write re-sends id "a" (already
+    /// published), the writer materializes the upsert as its own segment
+    /// (local V+1, unpublished); the indexer published a compaction as V+1
+    /// holding the old "a". A strong read must return the new "a" exactly
+    /// once and not the old one, or say it fell back.
+    #[test]
+    fn strong_search_with_aliased_version_sees_a_materialized_upsert() {
+        let ns = "tenant/ryw-alias-upsert";
+        let (query, _ingest, _ns_id) = strong_read_alias_setup(ns, |ingest, ns_id| {
+            ingest
+                .indexer
+                .index_documents(ns_id.clone(), vec![ryw_doc("a", "alias words new", "x")])
+                .unwrap();
+        });
+        let strong = ryw_search(
+            &query,
+            serde_json::json!({"namespace": ns, "query_text": "alias", "consistency": "strong"}),
+        );
+        let fallback = strong.get("consistency_fallback").cloned();
+        let a_hits: Vec<String> = strong["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|hit| hit["doc_id"] == "a")
+            .map(|hit| hit["fields"].to_string())
+            .collect();
+        assert!(
+            fallback.is_some() || (a_hits.len() == 1 && a_hits[0].contains("alias words new")),
+            "strong read served the wrong copies of upserted \"a\" with no fallback flag: \
+             a hits {a_hits:?}, result {strong}"
+        );
+    }
+
     /// #690: strong searches running while the writer keeps flushing and
     /// publishing never fail; each sees every acknowledged write or says it
     /// fell back.
