@@ -4279,10 +4279,11 @@ impl AppState {
     ///
     /// One with unpublished state (a pass whose publish failed) is rebased
     /// onto anything committed since. When that rebase aborts (another
-    /// writer compacted a segment this indexer compacted away; deletes in
-    /// one are carried onto the merge output) it never succeeds: the base it measures against
-    /// does not move, so every later pass would plan from the same stale
-    /// manifest and abort the same way. That state is dropped instead,
+    /// writer also compacted a segment this indexer compacted away) it
+    /// never succeeds: the base it measures against does not move, so
+    /// every later pass would plan from the same stale manifest and abort
+    /// the same way. (Deletes another writer added to such a segment do
+    /// not abort it: they are carried onto the merge output.) That state is dropped instead,
     /// the way a fenced writer drops its own (`fence_namespace`), and the
     /// committed manifest installed; nothing is lost, since an indexer's
     /// unpublished state is a re-plannable compaction or WAL records still
