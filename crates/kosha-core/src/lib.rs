@@ -10305,8 +10305,11 @@ mod tests {
     /// on a fresh query pod) is written, not refused with NotFound.
     #[test]
     fn local_storage_write_creates_missing_parent_directories() {
-        let dir = std::env::temp_dir().join("kosha-core-test-write-creates-parent");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-core-test-write-creates-parent-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let storage = LocalStorage::new(dir.clone());
         storage.write("_warmset/query.json", b"{}").unwrap();
         assert_eq!(storage.read("_warmset/query.json").unwrap(), b"{}");
@@ -10325,8 +10328,11 @@ mod tests {
     /// segments.
     #[test]
     fn concurrent_local_storage_write_never_yields_truncated_read() {
-        let dir = std::env::temp_dir().join("kosha-core-test-atomic-write-race");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-core-test-atomic-write-race-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         std::fs::create_dir_all(&dir).unwrap();
 
         let content_a = vec![b'a'; 5_000];
