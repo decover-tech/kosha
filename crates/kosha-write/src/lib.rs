@@ -5593,13 +5593,33 @@ impl Indexer {
         } else {
             None
         };
-        // (old segment_id, old doc_seq) → the doc's doc_seq in the merged
-        // output, for every doc actually copied. `SegmentWriter::add_document`
+        // Per plan input (same index as `plan.inputs`): old doc_seq → the
+        // doc's doc_seq in the merged output, `u32::MAX` for a doc not
+        // copied (excluded by the snapshot below). `SegmentWriter::add_document`
         // assigns doc_seq as `self.doc_records.len()` at call time (strictly
-        // in call order), so `next_new_seq` tracks it exactly. Only needed to
-        // carry a tombstone forward (see the publish block below) — a doc
-        // excluded here by the snapshot below never needs an entry.
-        let mut seq_remap: HashMap<(SegmentId, u32), u32> = HashMap::new();
+        // in call order), so `next_new_seq` tracks it exactly. Read to seed
+        // the merged vector index (#253), to carry a tombstone forward (see
+        // the publish block below), and kept until this compaction is
+        // published (`CompactionRemap`). 4 bytes per input document,
+        // allocated once at the input's size; a dead input gets none.
+        let mut input_maps: Vec<Vec<u32>> = plan
+            .inputs
+            .iter()
+            .map(|e| {
+                if dead_inputs.contains(&e.segment_id) {
+                    Vec::new()
+                } else {
+                    vec![u32::MAX; e.doc_count as usize]
+                }
+            })
+            .collect();
+        fn set_seq(map: &mut Vec<u32>, old: u32, new: u32) {
+            let old = old as usize;
+            if map.len() <= old {
+                map.resize(old + 1, u32::MAX);
+            }
+            map[old] = new;
+        }
         let mut next_new_seq: u32 = 0;
 
         // #385: BP buffers the whole merged output in memory, so it only
@@ -5630,8 +5650,8 @@ impl Indexer {
             // is buffered (memory: the whole merged output's stored
             // records, unlike the streaming path below), ordered, then
             // added in that order, so the writer's own doc_seq-keyed
-            // structures follow; `seq_remap` and the vector seeds are
-            // remapped from the same order. Experimental, off by default.
+            // structures follow; `input_maps` (vector seeds, carried
+            // tombstones) follow the same order. Experimental, off by default.
             let mut readers = Vec::with_capacity(plan.inputs.len());
             type Buffered = (
                 usize,
@@ -5672,30 +5692,19 @@ impl Indexer {
                 buffered.iter().map(|b| b.3.as_slice()),
                 &kosha_segment::BpConfig::default(),
             );
-            let mut input_remaps: Vec<Vec<u32>> = vec![Vec::new(); plan.inputs.len()];
             let mut slots: Vec<Option<Buffered>> = buffered.into_iter().map(Some).collect();
             for old in order {
                 let (input, old_seq, doc_id, fields, vectors) = slots[old as usize]
                     .take()
                     .expect("bp_order is a permutation");
-                seq_remap.insert(
-                    (plan.inputs[input].segment_id.clone(), old_seq),
-                    next_new_seq,
-                );
-                if seed_vectors {
-                    let remap = &mut input_remaps[input];
-                    if remap.len() <= old_seq as usize {
-                        remap.resize(old_seq as usize + 1, u32::MAX);
-                    }
-                    remap[old_seq as usize] = next_new_seq;
-                }
+                set_seq(&mut input_maps[input], old_seq, next_new_seq);
                 next_new_seq += 1;
                 writer.add_document_with_vectors(doc_id, fields, vectors);
                 any_docs = true;
             }
             if seed_vectors {
                 for (input, reader) in &readers {
-                    seed_merged_vector_index(reader, &input_remaps[*input], &mut writer);
+                    seed_merged_vector_index(reader, &input_maps[*input], &mut writer);
                 }
             }
         } else if sort_by_time {
@@ -5712,7 +5721,6 @@ impl Indexer {
                     kosha_segment::SegmentReader::open(input_dirs[&entry.segment_id].clone())?;
                 live_inputs.push((idx, entry, reader));
             }
-            let mut input_remaps: Vec<Vec<u32>> = vec![Vec::new(); live_inputs.len()];
             let mut iters: Vec<_> = live_inputs
                 .iter()
                 .map(|(_, _, reader)| reader.iter_doc_records_raw())
@@ -5756,16 +5764,11 @@ impl Indexer {
                     record: doc_rec,
                     vectors,
                 } = heads[i].take().expect("heap entry has live head record");
-                let seg_id = &live_inputs[i].1.segment_id;
-                seq_remap.insert((seg_id.clone(), doc_rec.doc_seq), next_new_seq);
-                if seed_vectors {
-                    let old = doc_rec.doc_seq as usize;
-                    let remap = &mut input_remaps[i];
-                    if remap.len() <= old {
-                        remap.resize(old + 1, u32::MAX);
-                    }
-                    remap[old] = next_new_seq;
-                }
+                set_seq(
+                    &mut input_maps[live_inputs[i].0],
+                    doc_rec.doc_seq,
+                    next_new_seq,
+                );
                 next_new_seq += 1;
                 writer.add_document_with_vectors(doc_rec.doc_id, doc_rec.fields, vectors);
                 any_docs = true;
@@ -5778,21 +5781,18 @@ impl Indexer {
             }
             drop(iters);
             if seed_vectors {
-                for (i, (_, _, reader)) in live_inputs.iter().enumerate() {
-                    seed_merged_vector_index(reader, &input_remaps[i], &mut writer);
+                for (input, _, reader) in &live_inputs {
+                    seed_merged_vector_index(reader, &input_maps[*input], &mut writer);
                 }
             }
         } else {
-            for entry in &plan.inputs {
+            for (input, entry) in plan.inputs.iter().enumerate() {
                 if dead_inputs.contains(&entry.segment_id) {
                     continue;
                 }
                 let reader =
                     kosha_segment::SegmentReader::open(input_dirs[&entry.segment_id].clone())?;
                 let ts = tombstones.get(&entry.segment_id);
-                // This input's old doc_seq → merged doc_seq (`u32::MAX`: not
-                // copied), for seeding the merged vector index (#253).
-                let mut input_remap: Vec<u32> = Vec::new();
                 // `?` here is deliberate: a doc that fails to read must abort
                 // the whole compaction, not just be skipped from the merge
                 // output — see `iter_doc_records`'s doc comment for the
@@ -5813,20 +5813,13 @@ impl Indexer {
                     if ts.is_some_and(|set| set.contains(&doc_rec.doc_seq)) {
                         continue;
                     }
-                    seq_remap.insert((entry.segment_id.clone(), doc_rec.doc_seq), next_new_seq);
-                    if seed_vectors {
-                        let old = doc_rec.doc_seq as usize;
-                        if input_remap.len() <= old {
-                            input_remap.resize(old + 1, u32::MAX);
-                        }
-                        input_remap[old] = next_new_seq;
-                    }
+                    set_seq(&mut input_maps[input], doc_rec.doc_seq, next_new_seq);
                     next_new_seq += 1;
                     writer.add_document_with_vectors(doc_rec.doc_id, doc_rec.fields, vectors);
                     any_docs = true;
                 }
                 if seed_vectors {
-                    seed_merged_vector_index(&reader, &input_remap, &mut writer);
+                    seed_merged_vector_index(&reader, &input_maps[input], &mut writer);
                 }
             }
         }
@@ -5884,11 +5877,11 @@ impl Indexer {
             // below is unconditionally dropped with the rest of the input
             // segment's state, and the doc it targeted (already copied into
             // the merge output under the stale snapshot) comes back to life
-            // in the merged segment. `seq_remap` has no entry for a doc_seq
+            // in the merged segment. `input_maps` has no entry for a doc_seq
             // that was already tombstoned at snapshot time — it was excluded
             // from the merge output entirely, so there's nothing to carry.
             let mut carried_tombstones: HashSet<u32> = HashSet::new();
-            for old_id in &old_segment_ids {
+            for (input, old_id) in old_segment_ids.iter().enumerate() {
                 let snapshot = tombstones.get(old_id);
                 let Some(live) = state.tombstones.get(old_id) else {
                     continue;
@@ -5897,7 +5890,10 @@ impl Indexer {
                     if snapshot.is_some_and(|s| s.contains(&old_seq)) {
                         continue;
                     }
-                    if let Some(&new_seq) = seq_remap.get(&(old_id.clone(), old_seq)) {
+                    if let Some(&new_seq) = input_maps[input]
+                        .get(old_seq as usize)
+                        .filter(|&&new| new != u32::MAX)
+                    {
                         carried_tombstones.insert(new_seq);
                     }
                 }
@@ -5907,28 +5903,12 @@ impl Indexer {
             // still delete documents in its inputs: keep where each copied
             // document went, so a rebase carries those deletes onto the
             // output instead of aborting (see `rebase_onto`).
-            let mut remaps: HashMap<SegmentId, Vec<u32>> = old_segment_ids
-                .iter()
-                .map(|id| (id.clone(), Vec::new()))
-                .collect();
-            for ((old_id, old_seq), new_seq) in std::mem::take(&mut seq_remap) {
-                if let Some(seqs) = remaps.get_mut(&old_id) {
-                    if seqs.len() <= old_seq as usize {
-                        seqs.resize(old_seq as usize + 1, u32::MAX);
-                    }
-                    seqs[old_seq as usize] = new_seq;
-                }
-            }
-            for (input, mut seqs) in remaps {
-                seqs.shrink_to_fit();
-                state.compaction_remaps.insert(
-                    input,
-                    CompactionRemap {
-                        output: output_segment_id.clone(),
-                        seqs: Arc::new(seqs),
-                    },
-                );
-            }
+            Self::record_compaction_remaps_in(
+                &mut state,
+                &old_segment_ids,
+                std::mem::take(&mut input_maps),
+                output_segment_id.clone(),
+            );
 
             state
                 .manifest
@@ -7953,6 +7933,62 @@ impl Indexer {
         state.shared_manifest = None;
         state.known = true;
         Ok(outcome)
+    }
+
+    /// Keep the doc_seq maps of a compaction of `inputs` into `output`
+    /// until it is published (see [`CompactionRemap`]). An earlier
+    /// unpublished compaction whose output this one merged (an indexer
+    /// compacting on top of state it could not publish yet) is composed
+    /// through the new maps, so it points at `output` directly, and the
+    /// intermediate output's own map is dropped: no competing writer can
+    /// delete in a segment it never saw. One kept unless it is in the
+    /// published base (a commit whose reply was lost). Memory stays 4 bytes
+    /// per published-base document under an unpublished compaction, however
+    /// many passes ran since the last successful publish.
+    fn record_compaction_remaps_in(
+        state: &mut NamespaceState,
+        inputs: &[SegmentId],
+        maps: Vec<Vec<u32>>,
+        output: Option<SegmentId>,
+    ) {
+        let fresh: HashMap<&SegmentId, Vec<u32>> = inputs.iter().zip(maps).collect();
+        let mut intermediates: HashSet<&SegmentId> = HashSet::new();
+        for remap in state.compaction_remaps.values_mut() {
+            let Some((&mid, next)) = remap
+                .output
+                .as_ref()
+                .and_then(|prev| fresh.get_key_value(prev))
+            else {
+                continue;
+            };
+            let composed: Vec<u32> = remap
+                .seqs
+                .iter()
+                .map(|&seq| {
+                    if seq == u32::MAX {
+                        u32::MAX
+                    } else {
+                        next.get(seq as usize).copied().unwrap_or(u32::MAX)
+                    }
+                })
+                .collect();
+            remap.seqs = Arc::new(composed);
+            remap.output = output.clone();
+            intermediates.insert(mid);
+        }
+        for (input, mut seqs) in fresh {
+            if intermediates.contains(input) && !state.published_base.segments.contains(input) {
+                continue;
+            }
+            seqs.shrink_to_fit();
+            state.compaction_remaps.insert(
+                input.clone(),
+                CompactionRemap {
+                    output: output.clone(),
+                    seqs: Arc::new(seqs),
+                },
+            );
+        }
     }
 
     /// Drop the compaction doc_seq maps no rebase can need any more: a
@@ -12047,7 +12083,7 @@ mod tests {
 
     /// #385: with BP reordering on, the merged output's doc_seqs are not in
     /// input order, so a delete landing mid-merge must still be carried
-    /// forward onto the right merged doc_seqs (the same `seq_remap` the
+    /// forward onto the right merged doc_seqs (the same `input_maps` the
     /// reordered adds used), and pre-merge tombstones must still exclude
     /// their documents.
     #[test]
@@ -14090,6 +14126,87 @@ mod tests {
         let _ = std::fs::remove_dir_all(compactor_dir);
     }
 
+    /// RC3 review: an indexer that keeps compacting on top of a compaction
+    /// it could not publish keeps one map per published input, composed to
+    /// the newest output, not one per pass; deletes in an original input
+    /// still land on the newest output; acknowledging the publish frees
+    /// them.
+    #[test]
+    fn compaction_remaps_compose_through_an_unpublished_recompaction() {
+        let ingest_dir = rebase_dir("compose-ingest");
+        let compactor_dir = rebase_dir("compose-compactor");
+        let ns = NamespaceId("ns".into());
+        let ingest = Indexer::new(ingest_dir.clone());
+        let docs = |ids: &[&str]| -> Vec<(String, u32)> {
+            ids.iter().map(|id| (id.to_string(), 1)).collect()
+        };
+        write_versioned(&ingest, &ns, &docs(&["a", "b"]));
+        write_versioned(&ingest, &ns, &docs(&["c", "d"]));
+        let base = commit(&ingest, &ns);
+        copy_dir(&ingest_dir.join(&ns.0), &compactor_dir.join(&ns.0));
+        let compactor = Indexer::new(compactor_dir.clone());
+        compactor.restore_manifest(ns.clone(), base.clone());
+        let first = compactor
+            .compact_namespace_with_options(&ns, CompactOptions::full())
+            .unwrap();
+        let m1 = first.output.clone().unwrap();
+
+        // The ingest adds a segment; the compactor rebases (CAS lost) and
+        // merges its unpublished output with it.
+        write_versioned(&ingest, &ns, &docs(&["e"]));
+        let remote = commit(&ingest, &ns);
+        assert_eq!(
+            compactor.rebase_onto(&ns, remote.clone()).unwrap(),
+            RebaseOutcome::Rebased
+        );
+        hydrate_from(&ingest_dir, &compactor_dir, &ns, &remote);
+        let second = compactor
+            .compact_namespace_with_options(&ns, CompactOptions::full())
+            .unwrap();
+        assert!(second.merged_inputs.contains(&m1));
+        let m2 = second.output.clone().unwrap();
+        let keys: HashSet<SegmentId> = {
+            let handle = compactor.ns_handle(&ns);
+            let state = handle.state.lock().unwrap();
+            assert!(
+                state
+                    .compaction_remaps
+                    .values()
+                    .all(|r| r.output.as_ref() == Some(&m2)),
+                "every map points at the newest output"
+            );
+            state.compaction_remaps.keys().cloned().collect()
+        };
+        assert!(
+            !keys.contains(&m1),
+            "the intermediate output's map is dropped"
+        );
+        assert_eq!(keys, segment_ids(&remote), "one map per published input");
+
+        // Deletes in an original input land on the newest output.
+        delete_id(&ingest, &ns, "a");
+        write_versioned(&ingest, &ns, &[("c".into(), 2)]);
+        let remote = commit(&ingest, &ns);
+        let expected_live = live_versions(&ingest_dir, &ns, &remote);
+        assert_eq!(
+            compactor.rebase_onto(&ns, remote.clone()).unwrap(),
+            RebaseOutcome::Rebased
+        );
+        hydrate_from(&ingest_dir, &compactor_dir, &ns, &remote);
+        let published = commit(&compactor, &ns);
+        assert_eq!(
+            live_versions(&compactor_dir, &ns, &published),
+            expected_live
+        );
+        let handle = compactor.ns_handle(&ns);
+        assert!(
+            handle.state.lock().unwrap().compaction_remaps.is_empty(),
+            "acknowledging the publish frees the maps"
+        );
+        let _ = std::fs::remove_dir_all(ingest_dir);
+        let _ = std::fs::remove_dir_all(compactor_dir);
+    }
+
     /// splitmix64: a deterministic stream for the interleaving test below.
     struct Rng(u64);
 
@@ -14109,10 +14226,12 @@ mod tests {
 
     /// RC3, randomized: the ingest writer deletes, upserts and inserts in
     /// rounds, publishing each; the compactor compacts (again, after a
-    /// rebase: an unpublished output compacted a second time), loses the
-    /// CAS to every round and rebases onto it. Its final publish must equal
-    /// applying the ingest's operations serially: every id once, at its
-    /// newest version.
+    /// rebase: an unpublished output compacted a second time, composing
+    /// the maps), loses the CAS to every round and rebases onto it, and
+    /// sometimes publishes first (the ingest adopts that; maps pruned on
+    /// acknowledge). Its final publish must equal applying the ingest's
+    /// operations serially: every id once, at its newest version. Seeds
+    /// rotate through the streaming, BP-reordered and time-sorted merges.
     #[test]
     fn compaction_writer_rebase_matches_serial_ops_under_random_interleavings() {
         for seed in 0..24u64 {
@@ -14135,8 +14254,34 @@ mod tests {
             }
             let base = commit(&ingest, &ns);
             copy_dir(&ingest_dir.join(&ns.0), &compactor_dir.join(&ns.0));
-            let compactor = Indexer::new(compactor_dir.clone());
+            let mode = seed % 3;
+            let compactor = if mode == 1 {
+                Indexer::new(compactor_dir.clone())
+                    .with_doc_reorder(kosha_segment::DocReorder::Bp)
+                    .with_doc_reorder_compaction_max_docs(u64::MAX)
+            } else {
+                Indexer::new(compactor_dir.clone())
+            };
             compactor.restore_manifest(ns.clone(), base);
+            if mode == 2 {
+                // Time-sorted merge (#709): no doc has the time field, so
+                // the k-way merge orders by id, not input order.
+                compactor
+                    .set_schema(
+                        &ns,
+                        kosha_core::NamespaceSchema {
+                            time_partition: Some(kosha_core::TimePartitionConfig {
+                                field: None,
+                                window_secs: 3600,
+                                sort_within_segment: true,
+                                split_late_events: false,
+                                max_windows_per_flush: 8,
+                            }),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+            }
             assert!(
                 compactor
                     .compact_namespace_with_options(&ns, CompactOptions::full())
@@ -14146,6 +14291,21 @@ mod tests {
             );
 
             for round in 0..1 + rng.below(3) {
+                // Sometimes the compactor wins the CAS: the ingest adopts
+                // its publish, and it compacts again on top. (Not with the
+                // time-partitioned schema, which the ingest would adopt.)
+                if mode != 2 && rng.below(3) == 0 {
+                    let published = commit(&compactor, &ns);
+                    hydrate_from(&compactor_dir, &ingest_dir, &ns, &published);
+                    assert_eq!(
+                        ingest.rebase_onto(&ns, published).unwrap(),
+                        RebaseOutcome::Adopted,
+                        "seed {seed} round {round}"
+                    );
+                    compactor
+                        .compact_namespace_with_options(&ns, CompactOptions::full())
+                        .unwrap();
+                }
                 let mut upserts: Vec<(String, u32)> = Vec::new();
                 for _ in 0..1 + rng.below(4) {
                     let ids: Vec<String> = model.keys().cloned().collect();
@@ -14177,11 +14337,9 @@ mod tests {
                     write_versioned(&ingest, &ns, &upserts);
                 }
                 let remote = commit(&ingest, &ns);
-                assert_eq!(
-                    compactor.rebase_onto(&ns, remote.clone()).unwrap(),
-                    RebaseOutcome::Rebased,
-                    "seed {seed} round {round}"
-                );
+                // Adopted when the compactor published and its compaction
+                // since merged nothing.
+                compactor.rebase_onto(&ns, remote.clone()).unwrap();
                 hydrate_from(&ingest_dir, &compactor_dir, &ns, &remote);
                 // Sometimes compact the rebased (still unpublished) state
                 // again before the next conflict.
