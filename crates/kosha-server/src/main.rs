@@ -3360,6 +3360,13 @@ impl AppState {
         )
         .unwrap_or_else(|e| fatal(&e));
         searcher.set_admission_tenant_shares(admission_tenant_shares);
+        // Queued span writes hold their bytes until written: they count
+        // toward the live-bytes watermark that admits searches (RC4).
+        let span_writes = span_writes::SpanWriteQueue::new(
+            span_writes::queue_bytes_from_env(),
+            span_writes::SPAN_HELD_BYTES,
+        );
+        span_writes.set_ledger(searcher.ledger_account());
         let mut result_cache = ResultCache::new(result_cache_budget());
         result_cache.shares = tenant_shares;
         let metrics = pipeline_metrics::server_metrics(role, usage.as_ref(), billing.as_deref());
@@ -3496,10 +3503,7 @@ impl AppState {
             dict_span_hydrator,
             #[cfg(feature = "s3")]
             dict_promotions: doc_spans::PromotionQueue::default(),
-            span_writes: Arc::new(span_writes::SpanWriteQueue::new(
-                span_writes::queue_bytes_from_env(),
-                span_writes::SPAN_HELD_BYTES,
-            )),
+            span_writes: Arc::new(span_writes),
             flush_queue: bg_flush::FlushQueue::default(),
             publication_lag: publish_lag::PublicationLag::new(publish_lag::max_lag_from_env()),
             consistency_fallbacks: publish_lag::ThrottledWarn::new(

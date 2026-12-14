@@ -322,6 +322,18 @@ impl LedgerState {
     }
 }
 
+/// A pass's admission estimate and the cached readers it counted as
+/// resident (see [`Searcher::admit_planned`]).
+#[derive(Default)]
+struct AdmissionPlan {
+    estimate: u64,
+    /// Each cached reader counted as resident, with its segment directory.
+    cached: Vec<(SegmentCacheKey, PathBuf)>,
+    /// Those readers, held from planning on (see
+    /// [`MemoryLedger::admit_with_pins`]).
+    pins: Vec<Arc<TrackedSegment>>,
+}
+
 /// What [`MemoryLedger::admit`] asks the segment cache to evict (see
 /// [`SegmentCache::evict_idle`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -402,6 +414,10 @@ impl MemoryLedger {
     /// ([`AdmissionEvict::OwnIdle`]) and goes ahead if that brings it back
     /// under its share. The limit is work-conserving: it binds only while
     /// another tenant waits, so a lone tenant keeps the whole watermark.
+    ///
+    /// Searches go through [`Self::admit_with_pins`]; this pin-less form
+    /// is what the ledger's own tests drive.
+    #[cfg(test)]
     fn admit(
         self: &Arc<Self>,
         tenant: &str,
@@ -409,6 +425,24 @@ impl MemoryLedger {
         evict_idle: impl Fn(u64, AdmissionEvict),
     ) -> Result<AdmissionPermit, KoshaError> {
         let deadline = Instant::now() + self.admission_timeout;
+        self.admit_with_pins(tenant, estimate, &mut Vec::new(), deadline, evict_idle)
+    }
+
+    /// [`Self::admit`] for a search holding `pins`: the cached readers its
+    /// estimate counted as resident, held so its own eviction cannot take
+    /// them. They are dropped (left empty) before the search first waits,
+    /// so a waiting search keeps no other search from evicting them; the
+    /// caller re-pins after admission (see [`Searcher::admit_planned`]).
+    /// Shed once `deadline` passes without room: the caller's one
+    /// admission-timeout budget, shared by its re-plans.
+    fn admit_with_pins(
+        self: &Arc<Self>,
+        tenant: &str,
+        estimate: u64,
+        pins: &mut Vec<Arc<TrackedSegment>>,
+        deadline: Instant,
+        evict_idle: impl Fn(u64, AdmissionEvict),
+    ) -> Result<AdmissionPermit, KoshaError> {
         let by_tenant = self.tenant_shares_enabled.load(Ordering::Relaxed);
         let shares = self
             .shares
@@ -431,6 +465,7 @@ impl MemoryLedger {
             // eviction attempt → admit regardless of size. See
             // `LedgerState::active`.
             if (fits && held_back.is_none()) || (st.active == 0 && tried_evict) {
+                let over_watermark = !(fits && held_back.is_none());
                 st.reserved = st.reserved.saturating_add(estimate);
                 st.active += 1;
                 st.tenant(tenant, |t| {
@@ -449,6 +484,8 @@ impl MemoryLedger {
                     ledger: Arc::clone(self),
                     tenant: tenant.to_string(),
                     remaining: Mutex::new(estimate),
+                    pinned: Mutex::new(Vec::new()),
+                    over_watermark,
                     deadline: None,
                 });
             }
@@ -510,8 +547,75 @@ impl MemoryLedger {
                 waiting = true;
                 st.tenant(tenant, |t| t.waiting.push(estimate));
             }
+            if !pins.is_empty() {
+                // Dropped with the ledger lock released: a pin may be the
+                // last reference (evicted meanwhile), and dropping that
+                // takes the ledger lock (see the lock-order invariant).
+                let held = std::mem::take(pins);
+                drop(st);
+                drop(held);
+                st = self.state.lock().unwrap();
+                continue;
+            }
             let (guard, _timeout) = self.cv.wait_timeout(st, deadline - now).unwrap();
             st = guard;
+        }
+    }
+}
+
+impl MemoryLedger {
+    /// Add `bytes` to an admitted search's reservation once they fit under
+    /// the watermark, waiting for room until `deadline` (see
+    /// [`Searcher::repin_after_wait`]). Never sheds: the search already
+    /// holds its permit, so past the deadline it goes ahead and the bytes
+    /// count as live when opened, without a reservation (`false`).
+    fn extend_until(&self, permit: &AdmissionPermit, bytes: u64, deadline: Instant) -> bool {
+        let mut st = self.state.lock().unwrap();
+        loop {
+            if st.live.saturating_add(st.reserved).saturating_add(bytes) <= self.max_live_bytes {
+                st.reserved = st.reserved.saturating_add(bytes);
+                st.tenant(&permit.tenant, |t| {
+                    t.reserved = t.reserved.saturating_add(bytes)
+                });
+                drop(st);
+                let mut remaining = permit.remaining.lock().unwrap();
+                *remaining = remaining.saturating_add(bytes);
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            st = self.cv.wait_timeout(st, deadline - now).unwrap().0;
+        }
+    }
+}
+
+/// Charges memory held outside any segment — such as the server's queue
+/// of fetched spans waiting to be written to disk — to the live-bytes
+/// watermark, so admission sees it (RC4). The bytes belong to no tenant:
+/// they count in the global `live` that admission compares against the
+/// watermark, not in any tenant's share. Every `add` must be matched by a
+/// `release` of the same bytes; see [`Searcher::ledger_account`].
+#[derive(Clone)]
+pub struct LedgerAccount {
+    ledger: Arc<MemoryLedger>,
+}
+
+impl LedgerAccount {
+    pub fn add(&self, bytes: u64) {
+        if bytes > 0 {
+            let mut st = self.ledger.state.lock().unwrap();
+            st.live = st.live.saturating_add(bytes);
+        }
+    }
+
+    pub fn release(&self, bytes: u64) {
+        if bytes > 0 {
+            let mut st = self.ledger.state.lock().unwrap();
+            st.live = st.live.saturating_sub(bytes);
+            drop(st);
+            self.ledger.cv.notify_all();
         }
     }
 }
@@ -561,7 +665,15 @@ impl PostingsMemoryAccount for TenantPostingsAccount {
 /// reach the parsed data, and are released exactly when the allocation is.
 pub struct TrackedSegment {
     reader: SegmentReader,
-    bytes: u64,
+    /// Bytes charged to the ledger for this reader. Grows (never shrinks)
+    /// when a file the open skipped is loaded later (see [`Self::recharge`]),
+    /// and `Drop` releases whatever it has grown to.
+    bytes: AtomicU64,
+    /// The part of `bytes` charged for the inverted index's resident TOC
+    /// and for the doc store's resident part, as measured when they were
+    /// last charged (see [`Self::recharge`]).
+    inverted_charged: AtomicU64,
+    doc_store_charged: AtomicU64,
     ledger: Arc<MemoryLedger>,
     /// The tenant `bytes` are charged to in the ledger (#342).
     tenant: String,
@@ -585,7 +697,9 @@ impl TrackedSegment {
         ledger.add_live(tenant, bytes);
         Self {
             reader,
-            bytes,
+            bytes: AtomicU64::new(bytes),
+            inverted_charged: AtomicU64::new(0),
+            doc_store_charged: AtomicU64::new(0),
             ledger,
             tenant: tenant.to_string(),
             filter_sets: Mutex::new(HashMap::new()),
@@ -636,9 +750,62 @@ impl std::ops::Deref for TrackedSegment {
     }
 }
 
+impl TrackedSegment {
+    /// Record what the open charged for the parts a lazy open may skip.
+    fn with_parts(self, parts: &SegmentBytes) -> Self {
+        self.inverted_charged
+            .store(parts.inverted, Ordering::Relaxed);
+        self.doc_store_charged
+            .store(parts.doc_store, Ordering::Relaxed);
+        self
+    }
+
+    /// What loading the parts this reader skipped would add: for each part
+    /// asked for and not yet loaded, its resident size now less what the
+    /// open charged for it (a file local at open was charged whether or
+    /// not it was loaded). Reads the disk only for those parts, so an
+    /// ordinary cache hit costs nothing.
+    fn pending_growth(&self, seg_dir: &std::path::Path, inverted: bool, doc_store: bool) -> u64 {
+        let mut grown = 0u64;
+        if inverted && !self.is_inverted_loaded() {
+            grown += inverted_resident_bytes(seg_dir)
+                .saturating_sub(self.inverted_charged.load(Ordering::Acquire));
+        }
+        if doc_store && !self.is_doc_store_loaded() {
+            grown += doc_store_resident_bytes(seg_dir)
+                .saturating_sub(self.doc_store_charged.load(Ordering::Acquire));
+        }
+        grown
+    }
+
+    /// Charge a part a lazy open (#701) skipped and a cache hit just loaded
+    /// (`ensure_inverted_loaded` / `ensure_doc_store_loaded`): a file
+    /// hydrated after the open was resident and uncounted. Re-measures only
+    /// the parts named and charges their growth as live, returning it (0
+    /// when nothing grew). Racing loaders charge it once: each part's
+    /// charge only moves up, by compare-and-max.
+    fn recharge(&self, seg_dir: &std::path::Path, inverted: bool, doc_store: bool) -> u64 {
+        let mut grown = 0u64;
+        if inverted {
+            let now = inverted_resident_bytes(seg_dir);
+            grown += now.saturating_sub(self.inverted_charged.fetch_max(now, Ordering::AcqRel));
+        }
+        if doc_store {
+            let now = doc_store_resident_bytes(seg_dir);
+            grown += now.saturating_sub(self.doc_store_charged.fetch_max(now, Ordering::AcqRel));
+        }
+        if grown > 0 {
+            self.bytes.fetch_add(grown, Ordering::AcqRel);
+            self.ledger.add_live(&self.tenant, grown);
+        }
+        grown
+    }
+}
+
 impl Drop for TrackedSegment {
     fn drop(&mut self) {
-        self.ledger.release_live(&self.tenant, self.bytes);
+        self.ledger
+            .release_live(&self.tenant, *self.bytes.get_mut());
     }
 }
 
@@ -652,6 +819,18 @@ pub struct AdmissionPermit {
     /// The tenant the reservation is charged to (#342).
     tenant: String,
     remaining: Mutex<u64>,
+    /// Cached segments the admission estimate counted as already resident
+    /// (0 bytes). Held for the permit's life so no other search's
+    /// admission evicts one (eviction only takes entries nobody else
+    /// references) and this search then re-opens it outside its
+    /// reservation, on top of the bytes the eviction freed for the other.
+    pinned: Mutex<Vec<Arc<TrackedSegment>>>,
+    /// Admitted alone past the watermark (the anti-starvation rule). Such
+    /// a search pins nothing: it already holds more than the watermark, and
+    /// pinning its cached readers for its whole life would starve every
+    /// other search of the evictions main lets them make. Its readers still
+    /// count as live while referenced.
+    over_watermark: bool,
     /// `(started, limit)`: the search is shed once `limit` has passed since
     /// `started` (see [`Searcher::with_search_deadline`]). `None`: no limit.
     deadline: Option<(Instant, Duration)>,
@@ -677,6 +856,16 @@ impl AdmissionPermit {
             elapsed.as_secs_f64() * 1e3,
             limit.as_millis(),
         )))
+    }
+
+    /// Stop holding `reader` (a cached reader whose footer went stale, so
+    /// the search re-opens it): keeping it would count both copies for the
+    /// rest of the search.
+    fn unpin(&self, reader: &Arc<TrackedSegment>) {
+        self.pinned
+            .lock()
+            .unwrap()
+            .retain(|pinned| !Arc::ptr_eq(pinned, reader));
     }
 
     fn consume(&self, bytes: u64) {
@@ -879,6 +1068,30 @@ impl SegmentCache {
         self.total_bytes.fetch_add(approx_bytes, Ordering::Relaxed);
         self.total_bytes.fetch_sub(old, Ordering::Relaxed);
         self.touch(&key);
+        self.enforce_budget();
+    }
+
+    /// Add `grown` bytes to the entry `key`, if it still holds `reader`:
+    /// the reader loaded a file its open skipped (see
+    /// [`TrackedSegment::recharge`]), so the byte budget and the tenant
+    /// shares see what it now holds.
+    fn grow(&self, key: &SegmentCacheKey, reader: &Arc<TrackedSegment>, grown: u64) {
+        let mut entries = self.entries.lock().unwrap();
+        let Some((cached, size)) = entries.get_mut(key) else {
+            return;
+        };
+        if !Arc::ptr_eq(cached, reader) {
+            return;
+        }
+        *size = size.saturating_add(grown);
+        self.tenants
+            .lock()
+            .unwrap()
+            .add_bytes(tenant_of_namespace(&key.0), grown);
+        self.total_bytes.fetch_add(grown, Ordering::Relaxed);
+        drop(entries);
+        // Back under budget as after an insert: the grown reader is
+        // pinned by the caller, so only other idle entries go.
         self.enforce_budget();
     }
 
@@ -1269,35 +1482,61 @@ impl SegmentCache {
 /// hand-copied twin — a copy that silently drifts from the real accounting
 /// is precisely how #136 stayed invisible.
 pub fn approx_segment_bytes(seg_dir: &std::path::Path, load_vectors: bool) -> u64 {
-    let size = |f: &str| {
-        std::fs::metadata(seg_dir.join(f))
-            .map(|m| m.len())
-            .unwrap_or(0)
-    };
+    segment_bytes(seg_dir, load_vectors).total
+}
 
-    // Always resident: the parsed footer and the inverted index's resident TOC
-    // (the tiny sparse prefix index for v9 blocked segments, or the full
-    // `inverted.idx` for legacy monolithic segments).
-    let inverted_prefix = size(kosha_segment::INVERTED_PREFIX_FILE);
-    let inverted_bytes = if inverted_prefix > 0 {
+/// [`approx_segment_bytes`] with the two parts a lazy open (#701) may skip
+/// broken out, so a reader can tell later what it was charged for them
+/// (see [`TrackedSegment::recharge`]). Same file reads as before.
+struct SegmentBytes {
+    total: u64,
+    inverted: u64,
+    doc_store: u64,
+}
+
+fn file_size(seg_dir: &std::path::Path, f: &str) -> u64 {
+    std::fs::metadata(seg_dir.join(f))
+        .map(|m| m.len())
+        .unwrap_or(0)
+}
+
+/// The inverted index's resident TOC: the tiny sparse prefix index for v9
+/// blocked segments, or the full `inverted.idx` for legacy monolithic
+/// segments. 0 while neither is local.
+fn inverted_resident_bytes(seg_dir: &std::path::Path) -> u64 {
+    let inverted_prefix = file_size(seg_dir, kosha_segment::INVERTED_PREFIX_FILE);
+    if inverted_prefix > 0 {
         inverted_prefix
     } else if kosha_segment::is_blocked_inverted_local(seg_dir) {
         kosha_segment::blocked_inverted_prefix_bytes(seg_dir)
-            .unwrap_or_else(|| size("inverted.idx"))
+            .unwrap_or_else(|| file_size(seg_dir, "inverted.idx"))
     } else {
-        size("inverted.idx")
-    };
+        file_size(seg_dir, "inverted.idx")
+    }
+}
+
+/// The doc store's resident part: the offsets index (lazy) or the whole
+/// store (legacy eager).
+fn doc_store_resident_bytes(seg_dir: &std::path::Path) -> u64 {
+    let doc_offsets = file_size(seg_dir, "doc_store.offsets");
+    if doc_offsets > 0 {
+        doc_offsets
+    } else {
+        file_size(seg_dir, "doc_store.bin")
+    }
+}
+
+fn segment_bytes(seg_dir: &std::path::Path, load_vectors: bool) -> SegmentBytes {
+    let size = |f: &str| file_size(seg_dir, f);
+
+    // Always resident: the parsed footer and the inverted index's resident TOC.
+    let inverted_bytes = inverted_resident_bytes(seg_dir);
     let mut total = size("footer.json")
         .saturating_add(inverted_bytes)
         .saturating_add(kosha_segment::tier_metadata_heap_bytes(seg_dir));
 
-    // Resident: the offsets index (lazy) or the whole store (legacy eager).
-    let doc_offsets = size("doc_store.offsets");
-    total = total.saturating_add(if doc_offsets > 0 {
-        doc_offsets
-    } else {
-        size("doc_store.bin")
-    });
+    let doc_store_bytes = doc_store_resident_bytes(seg_dir);
+    total = total.saturating_add(doc_store_bytes);
 
     // Becomes resident on the first filtered query and stays — see above.
     total = total.saturating_add(size("filters.bin"));
@@ -1338,7 +1577,11 @@ pub fn approx_segment_bytes(seg_dir: &std::path::Path, load_vectors: bool) -> u6
             });
         }
     }
-    total
+    SegmentBytes {
+        total,
+        inverted: inverted_bytes,
+        doc_store: doc_store_bytes,
+    }
 }
 
 /// Slots of the vector-index files present in `seg_dir` (#204): `0` for
@@ -8468,6 +8711,21 @@ impl Searcher {
             .store(enabled, Ordering::Relaxed);
     }
 
+    /// A handle that charges memory held outside segments to this
+    /// searcher's live-bytes watermark (see [`LedgerAccount`]).
+    pub fn ledger_account(&self) -> LedgerAccount {
+        LedgerAccount {
+            ledger: Arc::clone(&self.ledger),
+        }
+    }
+
+    /// Bytes the live-bytes ledger counts as resident right now: open
+    /// segments, decoded postings and lengths, and whatever a
+    /// [`LedgerAccount`] charged (admission reservations not included).
+    pub fn ledger_live_bytes(&self) -> u64 {
+        self.ledger.state.lock().unwrap().live
+    }
+
     pub fn new(data_dir: PathBuf) -> Self {
         Self::with_segment_cache_limits(
             data_dir,
@@ -9060,21 +9318,39 @@ impl Searcher {
                     || cached.footer().filter_columns != expected.filter_columns
             });
             if !footer_stale {
+                let lazy_inverted = load_inverted && !cached.is_inverted_loaded();
+                let lazy_doc_store = load_doc_store && !cached.is_doc_store_loaded();
                 if load_inverted {
                     cached.ensure_inverted_loaded()?;
                 }
                 if load_doc_store {
                     cached.ensure_doc_store_loaded()?;
                 }
+                if lazy_inverted || lazy_doc_store {
+                    // A part the lazy open skipped is resident now: charge
+                    // it, from the search's reservation, which counted it
+                    // (see `TrackedSegment::pending_growth`).
+                    let grown = cached.recharge(&seg_dir, lazy_inverted, lazy_doc_store);
+                    if grown > 0 {
+                        if let Some(permit) = permit {
+                            permit.consume(grown);
+                        }
+                        self.segment_cache.grow(&key, &cached, grown);
+                    }
+                }
                 if let Some(stats) = stats {
                     stats.cached.fetch_add(1, Ordering::Relaxed);
                 }
                 return Ok(cached);
             }
+            if let Some(permit) = permit {
+                permit.unpin(&cached);
+            }
             let _ = self.segment_cache.remove_segment(namespace, segment_id);
         }
         let t_open = Instant::now();
-        let approx_bytes = approx_segment_bytes(&seg_dir, load_vectors);
+        let parts = segment_bytes(&seg_dir, load_vectors);
+        let approx_bytes = parts.total;
         // Wire the segment's decoded-postings cache into the live-bytes
         // ledger (Tier 1 O6): every insert/evict/drop delta in the segment's
         // `PostingsCache` is reported through this `Arc<dyn …>`, so
@@ -9097,12 +9373,10 @@ impl Searcher {
             load_inverted,
             load_doc_store,
         )?;
-        let tracked = Arc::new(TrackedSegment::new(
-            reader,
-            approx_bytes,
-            Arc::clone(&self.ledger),
-            tenant,
-        ));
+        let tracked = Arc::new(
+            TrackedSegment::new(reader, approx_bytes, Arc::clone(&self.ledger), tenant)
+                .with_parts(&parts),
+        );
         if let Some(stats) = stats {
             stats.cold.fetch_add(1, Ordering::Relaxed);
             stats
@@ -9275,30 +9549,33 @@ impl Searcher {
             })
             .collect();
 
-        let mut already_cached = 0usize;
-        let estimate: u64 = present
+        let already_cached = present
             .iter()
-            .map(|entry| {
-                let key = (
+            .filter(|entry| {
+                self.segment_cache.contains(&(
                     namespace.0.clone(),
                     entry.segment_id.0.clone(),
                     load_vectors,
-                );
-                if self.segment_cache.contains(&key) {
-                    already_cached += 1;
-                    0
-                } else {
-                    let seg_dir =
-                        manifest.segment_dir(&self.data_dir, namespace, &entry.segment_id);
-                    approx_segment_bytes(&seg_dir, load_vectors)
-                }
+                ))
             })
-            .sum();
-
-        let tenant = tenant_of_namespace(&namespace.0);
-        let permit = self.ledger.admit(tenant, estimate, |needed, what| {
-            self.evict_for_admission(namespace, manifest, &[load_vectors], estimate, needed, what);
-        })?;
+            .count();
+        // `open_segment` opens in full: both lazy parts count.
+        let plan = || {
+            let mut plan = AdmissionPlan::default();
+            for entry in &present {
+                let seg_dir = manifest.segment_dir(&self.data_dir, namespace, &entry.segment_id);
+                self.plan_reader(
+                    &mut plan,
+                    namespace,
+                    entry,
+                    &seg_dir,
+                    load_vectors,
+                    (true, true),
+                );
+            }
+            plan
+        };
+        let (permit, estimate) = self.admit_planned(namespace, manifest, &[load_vectors], plan)?;
 
         let mut pinned = Vec::with_capacity(present.len());
         let mut opened = 0usize;
@@ -13623,6 +13900,7 @@ impl Searcher {
             manifest
         };
         let tombstones = tombstones.unwrap_or(&manifest.tombstones);
+        let permit = self.admit_whole_manifest(namespace, manifest)?;
         let dims = FilterClause::Terms {
             terms: std::collections::HashMap::from([(
                 sparse.field.clone(),
@@ -13648,7 +13926,7 @@ impl Searcher {
                 seg_dir.clone(),
                 false,
                 None,
-                None,
+                Some(&permit),
                 None,
             )?;
             let mut candidates = reader.evaluate_filter(&dims)?;
@@ -13840,6 +14118,7 @@ impl Searcher {
         };
 
         type SegmentCompletions = (HashMap<String, (f64, u64)>, bool);
+        let permit = self.admit_whole_manifest(namespace, manifest)?;
 
         let eval_segment = |entry: &ManifestEntry| -> Result<SegmentCompletions, KoshaError> {
             let seg_dir = manifest.segment_dir(&self.data_dir, namespace, &entry.segment_id);
@@ -13849,7 +14128,7 @@ impl Searcher {
                 seg_dir,
                 false,
                 None,
-                None,
+                Some(&permit),
                 None,
             )?;
             if let Some(ref filter) = req.filter {
@@ -14666,49 +14945,199 @@ impl Searcher {
         self.segment_cache.enforce_budget();
         let time_field = manifest.effective_time_field();
         let has_prunable_filter = query.has_prunable_filter();
-        // Reserve for the union of reader cache keys so fusion never
-        // waits on a permit held by one of its own retrievers.
-        let estimate = manifest
-            .segments
-            .iter()
-            .filter(|entry| pruned.is_none_or(|pruned| !pruned.contains(&entry.segment_id)))
-            .filter(|entry| {
-                if !has_prunable_filter {
-                    return true;
-                }
-                if query.manifest_entry_pruned_by_range(time_field, entry) {
-                    return false;
-                }
-                manifest
-                    .segment_footer(&entry.segment_id)
-                    .is_none_or(|footer| !query.segment_pruned_by_range(footer))
-            })
-            .map(|entry| {
+        // What the readers this search opens on a cache hit may still
+        // load (#701): only those parts are re-measured.
+        let needs = (query_reads_inverted(query), query_reads_doc_offsets(query));
+        let plan = || {
+            // Reserve for the union of reader cache keys so fusion never
+            // waits on a permit held by one of its own retrievers.
+            let mut plan = AdmissionPlan::default();
+            for entry in manifest
+                .segments
+                .iter()
+                .filter(|entry| pruned.is_none_or(|pruned| !pruned.contains(&entry.segment_id)))
+                .filter(|entry| {
+                    if !has_prunable_filter {
+                        return true;
+                    }
+                    if query.manifest_entry_pruned_by_range(time_field, entry) {
+                        return false;
+                    }
+                    manifest
+                        .segment_footer(&entry.segment_id)
+                        .is_none_or(|footer| !query.segment_pruned_by_range(footer))
+                })
+            {
                 let seg_dir = manifest.segment_dir(&self.data_dir, namespace, &entry.segment_id);
                 if !seg_dir.exists() {
-                    return 0;
+                    continue;
                 }
-                load_modes
-                    .iter()
-                    .filter_map(|&load_vectors| {
-                        let key = (
-                            namespace.0.clone(),
-                            entry.segment_id.0.clone(),
-                            load_vectors,
-                        );
-                        (!self.segment_cache.contains(&key))
-                            .then(|| approx_segment_bytes(&seg_dir, load_vectors))
-                    })
-                    .sum::<u64>()
-            })
-            .sum();
-        self.ledger.admit(
-            tenant_of_namespace(&namespace.0),
+                for &load_vectors in load_modes {
+                    self.plan_reader(&mut plan, namespace, entry, &seg_dir, load_vectors, needs);
+                }
+            }
+            plan
+        };
+        self.admit_planned(namespace, manifest, load_modes, plan)
+            .map(|(permit, _)| permit)
+    }
+
+    /// Add one `(segment, load_vectors)` reader of a pass to its admission
+    /// plan: its [`approx_segment_bytes`] on a cache miss; on a hit, only
+    /// what loading the parts its lazy open skipped would add, for the
+    /// parts this pass reads (`needs`: inverted index, doc store) — no disk
+    /// read for an ordinary hit — and the reader is listed to be pinned
+    /// once admitted (see [`Self::admit_planned`]).
+    fn plan_reader(
+        &self,
+        plan: &mut AdmissionPlan,
+        namespace: &NamespaceId,
+        entry: &ManifestEntry,
+        seg_dir: &std::path::Path,
+        load_vectors: bool,
+        needs: (bool, bool),
+    ) {
+        let key = (
+            namespace.0.clone(),
+            entry.segment_id.0.clone(),
+            load_vectors,
+        );
+        match self.segment_cache.peek(&key) {
+            None => {
+                plan.estimate = plan
+                    .estimate
+                    .saturating_add(approx_segment_bytes(seg_dir, load_vectors));
+            }
+            Some(cached) => {
+                let growth = cached.pending_growth(seg_dir, needs.0, needs.1);
+                plan.estimate = plan.estimate.saturating_add(growth);
+                plan.cached.push((key, seg_dir.to_path_buf()));
+                plan.pins.push(cached);
+            }
+        }
+    }
+
+    /// Admit a pass over `manifest`'s segments of `namespace` for the
+    /// estimate `plan()` makes, holding the cached readers that estimate
+    /// counted as resident for the permit's life: a pinned entry is never
+    /// evicted, so the pass never re-opens it outside its reservation, on
+    /// top of the bytes an eviction freed for another search.
+    ///
+    /// The pins are held through admission's own eviction, but dropped
+    /// before the search waits (see [`MemoryLedger::admit_with_pins`]), so
+    /// a waiting search keeps no other tenant from evicting them. Admitted
+    /// after a wait, it re-pins and re-reserves what was evicted meanwhile
+    /// ([`Self::repin_after_wait`]), within the same admission timeout and
+    /// never shedding once admitted. Returns the permit and the estimate
+    /// it was admitted for.
+    fn admit_planned(
+        &self,
+        namespace: &NamespaceId,
+        manifest: &Manifest,
+        load_modes: &[bool],
+        plan: impl Fn() -> AdmissionPlan,
+    ) -> Result<(AdmissionPermit, u64), KoshaError> {
+        let tenant = tenant_of_namespace(&namespace.0);
+        // One admission-timeout budget for the whole admission, the re-pin
+        // after a wait included: no longer than before pins existed.
+        let deadline = Instant::now() + self.ledger.admission_timeout;
+        let AdmissionPlan {
             estimate,
+            cached,
+            mut pins,
+        } = plan();
+        let permit = self.ledger.admit_with_pins(
+            tenant,
+            estimate,
+            &mut pins,
+            deadline,
             |needed, what| {
                 self.evict_for_admission(namespace, manifest, load_modes, estimate, needed, what);
             },
-        )
+        )?;
+        if permit.over_watermark {
+            // Admitted alone past the watermark: hold nothing beyond what
+            // main holds (see `AdmissionPermit::over_watermark`).
+            drop(pins);
+        } else if pins.len() < cached.len() {
+            // Waited, so the pins were dropped.
+            drop(pins);
+            self.repin_after_wait(&permit, &cached, deadline, |needed| {
+                self.evict_for_admission(
+                    namespace,
+                    manifest,
+                    load_modes,
+                    estimate,
+                    needed,
+                    AdmissionEvict::Room,
+                );
+            });
+        } else {
+            *permit.pinned.lock().unwrap() = pins;
+        }
+        Ok((permit, estimate))
+    }
+
+    /// Re-pin, after an admission wait, the cached readers a plan counted
+    /// as resident. A reader evicted meanwhile is added to the reservation:
+    /// idle entries are evicted for it once (`evict_idle(needed)`), then it
+    /// waits for room until `deadline` ([`MemoryLedger::extend_until`]).
+    /// Never sheds — the search is already admitted, as on main: past the
+    /// deadline it goes ahead and the re-opened bytes count as live without
+    /// a reservation.
+    fn repin_after_wait(
+        &self,
+        permit: &AdmissionPermit,
+        cached: &[(SegmentCacheKey, PathBuf)],
+        deadline: Instant,
+        evict_idle: impl Fn(u64),
+    ) {
+        let mut pins = Vec::with_capacity(cached.len());
+        let mut evicted = 0u64;
+        for (key, seg_dir) in cached {
+            match self.segment_cache.peek(key) {
+                Some(reader) => pins.push(reader),
+                None => evicted = evicted.saturating_add(approx_segment_bytes(seg_dir, key.2)),
+            }
+        }
+        // Held while waiting for room: these are this search's bytes, and
+        // it is already admitted.
+        *permit.pinned.lock().unwrap() = pins;
+        if evicted > 0 {
+            let committed = {
+                let st = self.ledger.state.lock().unwrap();
+                st.live.saturating_add(st.reserved)
+            };
+            let needed = committed
+                .saturating_add(evicted)
+                .saturating_sub(self.ledger.max_live_bytes);
+            if needed > 0 {
+                evict_idle(needed);
+            }
+            self.ledger.extend_until(permit, evicted, deadline);
+        }
+    }
+
+    /// [`Self::admit_planned`] for a pass that reads every local segment
+    /// of `manifest` through the lexical reader, opened in full (sparse
+    /// kNN, completion): these used to open segments with no admission.
+    fn admit_whole_manifest(
+        &self,
+        namespace: &NamespaceId,
+        manifest: &Manifest,
+    ) -> Result<AdmissionPermit, KoshaError> {
+        let plan = || {
+            let mut plan = AdmissionPlan::default();
+            for entry in &manifest.segments {
+                let seg_dir = manifest.segment_dir(&self.data_dir, namespace, &entry.segment_id);
+                if seg_dir.exists() {
+                    self.plan_reader(&mut plan, namespace, entry, &seg_dir, false, (true, true));
+                }
+            }
+            plan
+        };
+        self.admit_planned(namespace, manifest, &[false], plan)
+            .map(|(permit, _)| permit)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -22956,6 +23385,464 @@ mod tests {
         assert_eq!(ledger_snapshot(&searcher).0, 0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cache_hit_lazy_load_is_charged_and_released() {
+        // RC4: a lazy open (#701) charges only the files local at open; a
+        // file hydrated later and loaded on a cache hit was resident and
+        // uncounted.
+        let dir = std::env::temp_dir().join(format!(
+            "kosha-test-lazy-load-charged-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ns = NamespaceId("test".into());
+        let (manifest, _) = mk_tenant_namespace(&dir, &ns.0, 1);
+        let s1_dir = dir.join("test").join("s000");
+        let aside = dir.join("aside");
+        std::fs::create_dir_all(&aside).unwrap();
+        let inverted_files = ["inverted.idx", kosha_segment::INVERTED_PREFIX_FILE];
+        for f in inverted_files {
+            let _ = std::fs::rename(s1_dir.join(f), aside.join(f));
+        }
+        let lean = approx_segment_bytes(&s1_dir, false);
+
+        let searcher = Searcher::with_segment_cache_limits(dir.clone(), 10, u64::MAX);
+        // A filter-only query's open: no inverted index (not local yet).
+        let held = searcher
+            .open_segment_lazy(
+                "test",
+                "s000",
+                s1_dir.clone(),
+                false,
+                false,
+                true,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(!held.is_inverted_loaded());
+        assert_eq!(ledger_snapshot(&searcher).0, lean);
+
+        // The inverted index is hydrated; a lexical query hits the cache.
+        for f in inverted_files {
+            let _ = std::fs::rename(aside.join(f), s1_dir.join(f));
+        }
+        let full = approx_segment_bytes(&s1_dir, false);
+        assert!(full > lean, "the inverted index has bytes to charge");
+        let permit = searcher
+            .admit_search(&ns, &manifest, &mk_query("alpha", 10), &[false], None)
+            .unwrap();
+        assert_eq!(
+            ledger_snapshot(&searcher).1,
+            full - lean,
+            "admission reserves the load the cached reader still has to do"
+        );
+        let hit = searcher
+            .open_segment_lazy(
+                "test",
+                "s000",
+                s1_dir.clone(),
+                false,
+                true,
+                true,
+                None,
+                Some(&permit),
+                None,
+            )
+            .unwrap();
+        assert!(Arc::ptr_eq(&hit, &held), "a cache hit, not a re-open");
+        assert!(hit.is_inverted_loaded());
+        let (live, reserved, _) = ledger_snapshot(&searcher);
+        assert_eq!(live, full, "the lazy load is charged as live");
+        assert_eq!(reserved, 0, "out of the search's reservation");
+        assert_eq!(
+            searcher.segment_cache.total_bytes.load(Ordering::Relaxed),
+            full
+        );
+        // A second hit charges nothing more.
+        drop(
+            searcher
+                .open_segment_lazy("test", "s000", s1_dir, false, true, true, None, None, None)
+                .unwrap(),
+        );
+        assert_eq!(ledger_snapshot(&searcher).0, full);
+
+        drop((permit, hit, held));
+        searcher
+            .segment_cache
+            .evict_idle(u64::MAX, "_legacy", 0, AdmissionEvict::Room, |_| false);
+        assert_eq!(ledger_snapshot(&searcher), (0, 0, 0), "released in full");
+        assert_eq!(
+            searcher.segment_cache.total_bytes.load(Ordering::Relaxed),
+            0
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cached_segment_admitted_as_resident_is_not_reopened_unreserved() {
+        // RC4: admission counts a cached segment as 0 bytes. If another
+        // search's admission then evicted it, this search re-opened it
+        // outside its reservation, on top of the bytes the eviction freed
+        // for the other: committed bytes went past the watermark.
+        let dir =
+            std::env::temp_dir().join(format!("kosha-test-reopen-reserved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ns = NamespaceId("test".into());
+        let (manifest, bytes) = mk_tenant_namespace(&dir, &ns.0, 3);
+        // Room for the warm namespace (its segments plus the postings and
+        // lengths its search decoded) but not for it twice.
+        let watermark = 2 * bytes - 1;
+        let searcher = Searcher::with_memory_limits(
+            dir.clone(),
+            100,
+            bytes,
+            watermark,
+            Duration::from_millis(50),
+        );
+        let query = mk_query("alpha", 10);
+        searcher.search(&ns, &manifest, &query, None).unwrap();
+        let (warm, _, _) = ledger_snapshot(&searcher);
+        assert!(warm >= bytes && warm <= watermark, "warm: {warm}");
+
+        let permit = searcher
+            .admit_search(&ns, &manifest, &query, &[false], None)
+            .unwrap();
+        assert_eq!(
+            ledger_snapshot(&searcher).1,
+            0,
+            "all cached: nothing to reserve"
+        );
+        // Another tenant's search makes room for itself.
+        searcher
+            .segment_cache
+            .evict_idle(u64::MAX, "other", bytes, AdmissionEvict::Room, |_| false);
+        let other = searcher.ledger.admit("other", bytes, |_, _| {});
+        // The first search now opens its segments.
+        for entry in &manifest.segments {
+            let seg_dir = manifest.segment_dir(&dir, &ns, &entry.segment_id);
+            searcher
+                .open_segment(
+                    &ns.0,
+                    &entry.segment_id.0,
+                    seg_dir,
+                    false,
+                    None,
+                    Some(&permit),
+                    None,
+                )
+                .unwrap();
+        }
+        let (live, reserved, _) = ledger_snapshot(&searcher);
+        assert!(
+            live + reserved <= watermark,
+            "committed {} past the {watermark} watermark (other admitted: {})",
+            live + reserved,
+            other.is_ok()
+        );
+        assert!(other.is_err(), "the pinned bytes were not given away");
+        drop(permit);
+        drop(other);
+        searcher
+            .segment_cache
+            .evict_idle(u64::MAX, "_legacy", 0, AdmissionEvict::Room, |_| false);
+        assert_eq!(
+            ledger_snapshot(&searcher),
+            (0, 0, 0),
+            "pins released with the permit"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decoded_field_lengths_are_charged_while_the_reader_lives() {
+        // RC4: per-field lengths decoded on first use stay resident for the
+        // reader's life (4 bytes per document per field) and were uncounted.
+        let dir = std::env::temp_dir().join(format!(
+            "kosha-test-field-lengths-charged-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let s1_dir = mk_segment(&dir, "test", "s1", "alpha");
+        let searcher = Searcher::with_segment_cache_limits(dir.clone(), 10, u64::MAX);
+        let reader = searcher
+            .open_segment("test", "s1", s1_dir, false, None, None, None)
+            .unwrap();
+        let opened = ledger_snapshot(&searcher).0;
+        let lengths = reader.field_lengths("t").unwrap();
+        if lengths.is_some() {
+            assert_eq!(ledger_snapshot(&searcher).0, opened + 4, "one doc, one u32");
+            // A repeat read is a hit: nothing more.
+            reader.field_lengths("t").unwrap();
+            assert_eq!(ledger_snapshot(&searcher).0, opened + 4);
+        }
+        drop((lengths, reader));
+        searcher
+            .segment_cache
+            .evict_idle(u64::MAX, "_legacy", 0, AdmissionEvict::Room, |_| false);
+        assert_eq!(
+            ledger_snapshot(&searcher),
+            (0, 0, 0),
+            "released with the reader"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_waiting_search_holds_no_pins() {
+        // Pins keep a search's own admission eviction off the cached
+        // readers it counted as resident, but a search blocked in admission
+        // must not keep other searches from evicting them.
+        let dir = std::env::temp_dir().join(format!(
+            "kosha-test-waiting-holds-no-pins-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let seg_dir = mk_segment(&dir, "test", "s1", "alpha");
+        let ledger = Arc::new(MemoryLedger::new(100, Duration::from_secs(20)));
+        let segment = Arc::new(TrackedSegment::new(
+            SegmentReader::open(seg_dir).unwrap(),
+            0,
+            Arc::clone(&ledger),
+            "acme",
+        ));
+        let other = ledger.admit("beta", 100, |_, _| {}).unwrap();
+        let waiter = {
+            let ledger = Arc::clone(&ledger);
+            let mut pins = vec![Arc::clone(&segment)];
+            std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(20);
+                let permit = ledger
+                    .admit_with_pins("acme", 10, &mut pins, deadline, |_, _| {})
+                    .unwrap();
+                (permit, pins.len())
+            })
+        };
+        wait_for_waiters(&ledger, "acme", 1);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Arc::strong_count(&segment) != 1 {
+            assert!(Instant::now() < deadline, "the waiting search still pins");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(other);
+        let (permit, pins_left) = waiter.join().unwrap();
+        assert_eq!(pins_left, 0, "the caller re-pins after a wait");
+        drop((permit, segment));
+        assert!(ledger.state.lock().unwrap().tenants.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_search_admitted_after_a_wait_re_reserves_the_readers_evicted_meanwhile() {
+        // Pins are dropped while a search waits, so another search may
+        // evict the cached readers it counted as resident. Admitted, it
+        // must reserve them again instead of re-opening them unreserved.
+        let dir = std::env::temp_dir().join(format!(
+            "kosha-test-repin-after-wait-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ns = NamespaceId("acme/docs".into());
+        let (manifest, bytes) = mk_tenant_namespace(&dir, &ns.0, 4);
+        let mut warm = manifest.clone();
+        warm.segments.truncate(3);
+        let watermark = 10 * bytes;
+        let searcher = Searcher::with_memory_limits(
+            dir.clone(),
+            100,
+            watermark,
+            watermark,
+            Duration::from_secs(20),
+        );
+        let query = mk_query("alpha", 10);
+        searcher.search(&ns, &warm, &query, None).unwrap();
+        let (live, _, _) = ledger_snapshot(&searcher);
+        let blocker = searcher
+            .ledger
+            .admit("gamma", watermark - live, |_, _| {})
+            .unwrap();
+        std::thread::scope(|scope| {
+            let waiter =
+                scope.spawn(|| searcher.admit_search(&ns, &manifest, &query, &[false], None));
+            wait_for_waiters(&searcher.ledger, "acme", 1);
+            // Its pins are gone: another search's eviction takes all three.
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while searcher.segment_cache.total_bytes.load(Ordering::Relaxed) > 0 {
+                assert!(Instant::now() < deadline, "the waiting search still pins");
+                searcher.segment_cache.evict_idle(
+                    u64::MAX,
+                    "gamma",
+                    0,
+                    AdmissionEvict::Room,
+                    |_| false,
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            drop(blocker);
+            let permit = waiter.join().unwrap().unwrap();
+            assert_eq!(
+                ledger_snapshot(&searcher).1,
+                bytes,
+                "the cold segment plus the three evicted while it waited"
+            );
+            assert!(permit.pinned.lock().unwrap().is_empty());
+            drop(permit);
+        });
+        assert_eq!(ledger_snapshot(&searcher), (0, 0, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn re_pinning_after_a_wait_extends_waits_for_room_or_proceeds_at_the_deadline() {
+        let dir =
+            std::env::temp_dir().join(format!("kosha-test-repin-branches-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ns = NamespaceId("acme/docs".into());
+        let (manifest, bytes) = mk_tenant_namespace(&dir, &ns.0, 2);
+        // Both readers were counted as cached, and both were evicted.
+        let cached: Vec<(SegmentCacheKey, PathBuf)> = manifest
+            .segments
+            .iter()
+            .map(|entry| {
+                (
+                    (ns.0.clone(), entry.segment_id.0.clone(), false),
+                    manifest.segment_dir(&dir, &ns, &entry.segment_id),
+                )
+            })
+            .collect();
+        let searcher = Arc::new(Searcher::with_memory_limits(
+            dir.clone(),
+            100,
+            bytes,
+            bytes,
+            Duration::from_secs(20),
+        ));
+        let later = Instant::now() + Duration::from_secs(20);
+        let no_evict = |_needed: u64| {};
+
+        // Room now: the evicted bytes join the reservation.
+        let permit = searcher.ledger.admit("acme", 0, |_, _| {}).unwrap();
+        searcher.repin_after_wait(&permit, &cached, later, no_evict);
+        assert_eq!(ledger_snapshot(&searcher).1, bytes);
+        drop(permit);
+
+        // No room until another search frees some: it waits, then extends.
+        searcher.ledger.add_live("gamma", 1);
+        let permit = searcher.ledger.admit("acme", 0, |_, _| {}).unwrap();
+        let releaser = {
+            let searcher = Arc::clone(&searcher);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                searcher.ledger.release_live("gamma", 1);
+            })
+        };
+        searcher.repin_after_wait(&permit, &cached, later, no_evict);
+        releaser.join().unwrap();
+        assert_eq!(ledger_snapshot(&searcher), (0, bytes, 1));
+        drop(permit);
+
+        // No room and the deadline passed: it proceeds — never a 429 once
+        // admitted, as on main — and the bytes are unreserved.
+        searcher.ledger.add_live("gamma", 1);
+        let permit = searcher.ledger.admit("acme", 0, |_, _| {}).unwrap();
+        let evictions = AtomicUsize::new(0);
+        searcher.repin_after_wait(&permit, &cached, Instant::now(), |needed| {
+            assert_eq!(needed, 1);
+            evictions.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(
+            evictions.load(Ordering::Relaxed),
+            1,
+            "idle entries asked for first"
+        );
+        assert_eq!(
+            ledger_snapshot(&searcher),
+            (1, 0, 1),
+            "admitted, nothing reserved"
+        );
+        drop(permit);
+        searcher.ledger.release_live("gamma", 1);
+        assert_eq!(ledger_snapshot(&searcher), (0, 0, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_lone_search_over_the_watermark_pins_nothing_so_others_still_get_served() {
+        // Tester repro (RC4 at LIVE 64 MiB): a search larger than the
+        // watermark is admitted alone (anti-starvation). Pinning its cached
+        // readers for its life left nothing for other searches to evict, so
+        // they timed out with 429 where main served them.
+        let dir = std::env::temp_dir().join(format!(
+            "kosha-test-over-watermark-no-pins-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let big = NamespaceId("acme/big".into());
+        let small = NamespaceId("beta/small".into());
+        let (big_manifest, big_bytes) = mk_tenant_namespace(&dir, &big.0, 4);
+        let (small_manifest, _) = mk_tenant_namespace(&dir, &small.0, 1);
+        let mut big_warm = big_manifest.clone();
+        big_warm.segments.truncate(3);
+        let query = mk_query("alpha", 10);
+        // What the warm part of the big namespace holds live.
+        let warm_live = {
+            let probe = Searcher::with_memory_limits(
+                dir.clone(),
+                100,
+                u64::MAX,
+                u64::MAX,
+                Duration::from_millis(200),
+            );
+            probe.search(&big, &big_warm, &query, None).unwrap();
+            ledger_snapshot(&probe).0
+        };
+        assert!(warm_live < big_bytes + big_bytes);
+        // A watermark the warm part fills: the big search (one more
+        // segment) only gets in alone, past it.
+        let searcher = Searcher::with_memory_limits(
+            dir.clone(),
+            100,
+            u64::MAX,
+            warm_live,
+            Duration::from_millis(200),
+        );
+        searcher.search(&big, &big_warm, &query, None).unwrap();
+        assert_eq!(ledger_snapshot(&searcher).0, warm_live);
+        let lone = searcher
+            .admit_search(&big, &big_manifest, &query, &[false], None)
+            .unwrap();
+        assert!(lone.over_watermark, "admitted alone past the watermark");
+        assert!(lone.pinned.lock().unwrap().is_empty(), "pins nothing");
+
+        // A small search meanwhile evicts the big one's idle readers and
+        // is served, as on main — not shed after the admission timeout.
+        let result = searcher.search(&small, &small_manifest, &query, None);
+        assert_eq!(result.expect("served, not shed").total_hits, 1);
+        drop(lone);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_ledger_account_counts_toward_admission_and_releases() {
+        let ledger = Arc::new(MemoryLedger::new(100, Duration::from_millis(50)));
+        let account = LedgerAccount {
+            ledger: Arc::clone(&ledger),
+        };
+        account.add(60);
+        let first = ledger.admit("acme", 40, |_, _| {}).unwrap();
+        assert!(matches!(
+            ledger.admit("acme", 1, |_, _| {}),
+            Err(KoshaError::Overloaded(_))
+        ));
+        account.release(60);
+        let second = ledger.admit("acme", 60, |_, _| {}).unwrap();
+        drop((first, second));
+        let st = ledger.state.lock().unwrap();
+        assert_eq!((st.live, st.reserved, st.active), (0, 0, 0));
+        assert!(st.tenants.is_empty(), "belongs to no tenant");
     }
 
     /// A manifest over `count` one-document segments written under `ns`.
