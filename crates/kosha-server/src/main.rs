@@ -197,7 +197,7 @@ use http_routes::{
     internal_segment_response, legacy_route_disabled, route, with_legacy_deprecation,
 };
 #[cfg(feature = "s3")]
-use hydration_budget::{HydrationBudget, RequestHydration};
+use hydration_budget::{HydrationBudget, OverCeiling, RequestHydration};
 use kosha_cache::Cache;
 #[cfg(test)]
 use kosha_core::IndexRequest;
@@ -972,6 +972,11 @@ struct HydrationOutcome {
     /// Why `shed` is set, for the 429's log line.
     #[cfg(feature = "s3")]
     shed_reason: Option<String>,
+    /// Set when the shed was for an object larger than the whole request
+    /// ceiling: no retry can succeed, so the 429 says so instead of "retry
+    /// with backoff" ([`hydration_shed_response`]).
+    #[cfg(feature = "s3")]
+    shed_over_ceiling: Option<OverCeiling>,
     /// Bytes the page's documents pulled from S3 after scoring (#245):
     /// ranged spans or whole files. Filled in after the search runs.
     page: doc_spans::PageFetchStats,
@@ -1001,6 +1006,7 @@ impl HydrationOutcome {
         if request.is_shed() {
             self.shed = true;
             self.shed_reason = Some(request.shed_reason());
+            self.shed_over_ceiling = request.over_ceiling();
         }
     }
 }
@@ -7277,6 +7283,9 @@ impl AppState {
                     .any(|page| page.segment_dir == p && page.vectors)
                     && kosha_segment::segment_uses_doc_vectors(p)
             };
+            if fallback_error.is_some() {
+                request.note_range_fallback();
+            }
             // A reader of format 1 or later was written with a sidecar
             // (see `segment_is_lazy_capable`); a legacy one never asks S3
             // for one.
@@ -9607,6 +9616,7 @@ impl AppState {
             // failed: hydrate whole `inverted.idx`, then resolve its postings.
             if !p.dict_whole_fallback.is_empty() {
                 let fallback_error = p.dict_fallback_error.unwrap_or_default();
+                request.note_range_fallback();
                 let (files, bytes) =
                     self.ensure_files_local(&p.dict_whole_fallback, "inverted.idx", request);
                 for seg in &p.dict_whole_fallback {
@@ -9643,6 +9653,7 @@ impl AppState {
                 }
                 let mut fallback_round = false;
                 let fallback_error = p.posting_fallback_error.unwrap_or_default();
+                request.note_range_fallback();
                 for (seg, files) in by_seg {
                     let w = self.ensure_posting_blobs_local(
                         ns,
@@ -9816,6 +9827,7 @@ impl AppState {
         }
         if !o.whole_fallback.is_empty() {
             let fallback_error = o.fallback_error.unwrap_or_default();
+            request.note_range_fallback();
             let (files, bytes) =
                 self.ensure_files_local(&o.whole_fallback, "inverted.idx", request);
             for seg in &o.whole_fallback {
@@ -10064,6 +10076,12 @@ impl AppState {
             }
             let mut fallback_round = false;
             let fallback_error = o.fallback_error.unwrap_or_default();
+            // Only when a range really failed: this block runs for every
+            // ranged search, and marking it unconditionally would hide
+            // every genuine over-ceiling object behind "fallback".
+            if !by_seg.is_empty() {
+                request.note_range_fallback();
+            }
             for (seg, files) in by_seg {
                 let w = self.ensure_posting_blobs_local(
                     ns,
@@ -10170,6 +10188,7 @@ impl AppState {
                 seg.display()
             );
         } else if o.failed && file != kosha_segment::DOC_VECTORS_FILE {
+            request.note_range_fallback();
             let (files, bytes) = self.ensure_files_local(&[seg.to_path_buf()], file, request);
             stats.rounds += 1;
             stats.whole_files = files as u64;
@@ -12642,6 +12661,42 @@ fn overload_shed_response(reason: &str, message: &str) -> String {
         ))
         // Deprecated alias for clients of the pre-#350 body.
         .alias("reason", reason)
+        .into_raw()
+}
+
+/// A request this pod can never serve as asked, however often it is
+/// retried: it needs more than a pod-wide limit allows in one request. Each
+/// cause answers 429 `overloaded` (the status and code every shed has, so
+/// clients' status handling is unchanged) with its own `details.reason`,
+/// `retryable: false` and no `Retry-After` — see
+/// [`never_servable_overload_response`]. Adding a cause is a new variant and
+/// one call at its refusal site; each new reason is a contract change (an
+/// `api/CHANGELOG.md` "Changed" entry, docs/api/errors.md).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NeverServable {
+    /// One object (or range) larger than the whole per-request hydration
+    /// ceiling, `KOSHA_HYDRATE_REQUEST_MAX_BYTES` (RC7).
+    HydrationCeiling,
+}
+
+impl NeverServable {
+    /// Its `details.reason` (and deprecated top-level `reason`).
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Self::HydrationCeiling => "query_exceeds_hydration_ceiling",
+        }
+    }
+}
+
+/// The 429 for a [`NeverServable`] refusal: unlike
+/// [`overload_shed_response`], not retryable — a retry would be refused the
+/// same way — so it carries no `Retry-After`.
+fn never_servable_overload_response(cause: NeverServable, message: impl Into<String>) -> String {
+    ApiError::new(ErrorCode::Overloaded, message)
+        .detail("reason", cause.reason())
+        // Deprecated alias, as on every shed body (pre-#350 clients).
+        .alias("reason", cause.reason())
+        .not_retryable()
         .into_raw()
 }
 
@@ -17612,6 +17667,7 @@ fn search_post_in(
             outcome
         };
         if let Some(error) = hydration_error_response(&outcome) {
+            record_shed_search_access(state, &ns, search_query, &outcome);
             return Err(error);
         }
         Ok(outcome)
@@ -17775,9 +17831,12 @@ fn search_post_in(
             state.record_search_access(&ns, manifest, search_query, &phases, &hydration);
             state.record_cache_reads(&ns, manifest, search_query, &phases, cache_read_at);
             #[cfg(feature = "s3")]
-            let shed = hydration_request
-                .is_shed()
-                .then(|| hydration_request.shed_reason());
+            let shed = hydration_request.is_shed().then(|| {
+                (
+                    hydration_request.shed_reason(),
+                    hydration_request.over_ceiling(),
+                )
+            });
             #[cfg(not(feature = "s3"))]
             let shed = None;
             // `wall_ms` is read when the line is logged: after the rerank
@@ -17916,6 +17975,7 @@ fn search_post_in(
                 // as an IO error. It is a shed, not a fault — report it as
                 // one.
                 if hydration_request.is_shed() {
+                    state.record_shed_search_access(&ns, search_query, &hydration);
                     return post_scoring_shed_response(&hydration_request, &e);
                 }
                 // Likewise a page-materialize fetch the object store failed
@@ -18566,6 +18626,7 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
             outcome
         };
         if let Some(error) = hydration_error_response(&outcome) {
+            record_shed_search_access(state, &ns, &query, &outcome);
             return error;
         }
         outcome
@@ -18673,9 +18734,12 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
             state.record_search_access(&ns, manifest, &query, &phases, &hydration);
             state.record_cache_reads(&ns, manifest, &query, &phases, cache_read_at);
             #[cfg(feature = "s3")]
-            let shed = hydration_request
-                .is_shed()
-                .then(|| hydration_request.shed_reason());
+            let shed = hydration_request.is_shed().then(|| {
+                (
+                    hydration_request.shed_reason(),
+                    hydration_request.over_ceiling(),
+                )
+            });
             #[cfg(not(feature = "s3"))]
             let shed = None;
             // A kNN shed (429) or failure (503) is logged too, like the
@@ -18723,6 +18787,7 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
                 // as an IO error. It is a shed, not a fault — report it as
                 // one.
                 if hydration_request.is_shed() {
+                    state.record_shed_search_access(&ns, &query, &hydration);
                     return post_scoring_shed_response(&hydration_request, &e);
                 }
                 // Likewise a page-materialize fetch the object store failed
@@ -19951,6 +20016,9 @@ pub(crate) fn handle_complete_with_ns(
             Some((&mut segment_pins, &view.search)),
         );
         if let Some(resp) = hydration_error_response(&outcome) {
+            // A shed `/complete` is demand like a shed search: without it a
+            // namespace only ever completed (and shed) is never warmed.
+            record_shed_search_access(state, &ns, &hydration_query, &outcome);
             return resp;
         }
     }
@@ -23422,7 +23490,7 @@ fn hydration_error_response(outcome: &HydrationOutcome) -> Option<String> {
             outcome.shed_reason.as_deref().unwrap_or("-"),
             request_id()
         );
-        return Some(hydration_shed_response());
+        return Some(hydration_shed_response(outcome.shed_over_ceiling));
     }
     if !outcome.missing.is_empty() {
         let message = hydration_failed_message(&outcome.missing);
@@ -23446,12 +23514,55 @@ fn hydration_error_response(outcome: &HydrationOutcome) -> Option<String> {
 /// its ceiling *after* scoring — at which point the missing doc store
 /// surfaces as an IO error. Reporting that as a 500 would call a deliberate
 /// admission decision a server bug.
-fn hydration_shed_response() -> String {
-    overload_shed_response(
-        "search_hydration_limit",
-        "search overloaded: this query needs more segment data than one request \
-         may hydrate — the namespace is still warming, retry with backoff",
+///
+/// Two shapes. A request that needed an object larger than its whole
+/// ceiling (`over_ceiling`) can never fetch it, however often it retries:
+/// `query_exceeds_hydration_ceiling`, `retryable: false`, no `Retry-After`
+/// — the status stays 429 `overloaded`. Otherwise (the needed objects only
+/// sum past the ceiling, or a fetch waited out the in-flight budget) what
+/// was admitted stays local, the search registered its access for warmup
+/// ([`record_shed_search_access`]), and a retry needs less:
+/// `search_hydration_limit`, retryable after `Retry-After`.
+fn hydration_shed_response(over_ceiling: Option<OverCeiling>) -> String {
+    let Some(over) = over_ceiling else {
+        return overload_shed_response(
+            "search_hydration_limit",
+            "search overloaded: this query needs more segment data than one request \
+             may hydrate — retry with backoff: what this request fetched stays \
+             cached, so a retry needs less",
+        );
+    };
+    let mib = |b: u64| b as f64 / (1024.0 * 1024.0);
+    never_servable_overload_response(
+        NeverServable::HydrationCeiling,
+        format!(
+            "search refused: this query needs a {:.1} MiB object, larger than the \
+             {:.1} MiB one request may hydrate (KOSHA_HYDRATE_REQUEST_MAX_BYTES) — \
+             retrying will not help until the namespace is warm on this pod or the \
+             limit is raised",
+            mib(over.bytes),
+            mib(over.ceiling)
+        ),
     )
+}
+
+/// Register a search shed during hydration as demand for its namespace
+/// (#213): warmup learns namespaces only from the access tracker, so a
+/// namespace every search of which is shed was otherwise never warmed, and
+/// the 429's "still warming" was false for as long as clients kept
+/// retrying. Namespace-level heat only (`AppState::record_shed_search_access`),
+/// so a retry storm costs O(1) per 429, not an entry per segment. A
+/// hydration failure (503) is not demand evidence and is not recorded.
+#[cfg(feature = "s3")]
+fn record_shed_search_access(
+    state: &AppState,
+    ns: &NamespaceId,
+    query: &SearchQuery,
+    outcome: &HydrationOutcome,
+) {
+    if outcome.shed {
+        state.record_shed_search_access(ns, query, outcome);
+    }
 }
 
 /// The 429 for a search that failed after scoring because its request was
@@ -23466,7 +23577,7 @@ fn post_scoring_shed_response(request: &RequestHydration, error: &KoshaError) ->
         request.shed_reason(),
         request_id()
     );
-    hydration_shed_response()
+    hydration_shed_response(request.over_ceiling())
 }
 
 /// A kNN answer that skipped segments because the request was shed (its
@@ -23474,13 +23585,13 @@ fn post_scoring_shed_response(request: &RequestHydration, error: &KoshaError) ->
 /// would serve the partial page as complete, and neither the backend nor the
 /// Python client reads `knn_degraded_segments`. Other skips (a segment of
 /// another embedding model) stay a 200 that reports them.
-fn knn_shed_response(degraded: u32, shed: Option<String>) -> Option<String> {
-    let reason = shed.filter(|_| degraded > 0)?;
+fn knn_shed_response(degraded: u32, shed: Option<(String, Option<OverCeiling>)>) -> Option<String> {
+    let (reason, over_ceiling) = shed.filter(|_| degraded > 0)?;
     eprintln!(
         "WARN: search shed: kNN skipped {degraded} segment(s): {reason}{}",
         request_id()
     );
-    Some(hydration_shed_response())
+    Some(hydration_shed_response(over_ceiling))
 }
 
 /// The least time between two re-downloads of one segment's corrupt vector
@@ -32645,10 +32756,75 @@ mod tests {
     /// 429; a skip without a shed stays a 200.
     #[test]
     fn knn_answer_skipping_a_segment_after_a_shed_is_a_429() {
-        assert!(knn_shed_response(0, Some("x".into())).is_none());
+        assert!(knn_shed_response(0, Some(("x".into(), None))).is_none());
         assert!(knn_shed_response(2, None).is_none());
-        let shed = knn_shed_response(1, Some("waited".into())).unwrap();
+        let shed = knn_shed_response(1, Some(("waited".into(), None))).unwrap();
         assert!(shed.starts_with("HTTP/1.1 429"), "{shed}");
+        assert_eq!(
+            body_of(&shed)["details"]["reason"],
+            "search_hydration_limit"
+        );
+        let over = OverCeiling {
+            bytes: 2,
+            ceiling: 1,
+        };
+        let refused = knn_shed_response(1, Some(("over".into(), Some(over)))).unwrap();
+        assert_eq!(
+            body_of(&refused)["details"]["reason"],
+            "query_exceeds_hydration_ceiling"
+        );
+    }
+
+    /// RC7 (b): a shed for an object larger than the whole request ceiling
+    /// can never succeed on retry, so it must not say "retry with backoff":
+    /// a distinct reason, `retryable: false`, no `Retry-After` — still the
+    /// 429 `overloaded` it was (a status change would be a wire break).
+    #[cfg(feature = "s3")]
+    #[test]
+    fn a_shed_over_the_ceiling_outright_is_not_retryable() {
+        let shed = HydrationOutcome {
+            missing: vec!["ns/seg-1".to_string()],
+            shed: true,
+            shed_over_ceiling: Some(OverCeiling {
+                bytes: 40 << 20,
+                ceiling: 32 << 20,
+            }),
+            ..Default::default()
+        };
+        let response = hydration_error_response(&shed).expect("shed must not proceed");
+        assert!(response.starts_with("HTTP/1.1 429"), "got: {response}");
+        assert!(
+            !response.to_ascii_lowercase().contains("\r\nretry-after:"),
+            "{response}"
+        );
+        let body = body_of(&response);
+        assert_eq!(body["code"], "overloaded", "{response}");
+        assert_eq!(body["retryable"], false, "{response}");
+        assert!(body.get("retry_after_ms").is_none(), "{response}");
+        assert_eq!(
+            body["details"]["reason"], "query_exceeds_hydration_ceiling",
+            "{response}"
+        );
+        assert_eq!(
+            body["reason"], "query_exceeds_hydration_ceiling",
+            "{response}"
+        );
+        let error = body["error"].as_str().unwrap();
+        assert!(!error.contains("still warming"), "{error}");
+        assert!(
+            error.contains("40.0 MiB") && error.contains("32.0 MiB"),
+            "{error}"
+        );
+
+        // The transient shed keeps its contract.
+        let transient = HydrationOutcome {
+            missing: vec!["ns/seg-1".to_string()],
+            shed: true,
+            ..Default::default()
+        };
+        let body = body_of(&hydration_error_response(&transient).unwrap());
+        assert_eq!(body["retryable"], true);
+        assert_eq!(body["details"]["reason"], "search_hydration_limit");
     }
 
     /// The current value of one series of `state`'s metrics (0 if absent).
@@ -34112,8 +34288,240 @@ mod tests {
             status, 429,
             "a shed kNN must be a 429, not a partial answer: {body}"
         );
-        assert_eq!(body["reason"], "search_hydration_limit", "{body}");
+        // A 1-byte ceiling no posting range can ever fit under: not the
+        // transient "retry with backoff" shed.
+        assert_eq!(body["reason"], "query_exceeds_hydration_ceiling", "{body}");
+        assert_eq!(body["retryable"], false, "{body}");
         assert_eq!(vector_gets(&s3), 0, "a shed range is never fetched");
+    }
+
+    /// RC7 (a): a search shed during hydration must still register its
+    /// namespace as accessed, or warmup never learns it and the 429's
+    /// "still warming" stays false while clients retry forever (prod
+    /// 12-08: 22 retries in 6 min, 0 OK). And (b): a ceiling no segment
+    /// file fits under answers the non-retryable reason, end to end.
+    #[cfg(feature = "s3")]
+    #[test]
+    fn a_search_shed_during_hydration_registers_access_for_warmup() {
+        const NS: &str = "shed-access";
+        let (s3, mut state, _, _) = single_flight_node(
+            NS,
+            |w| w,
+            |i| vec![Field::text("text", format!("contract clause {i}"))],
+        );
+        assert!(state.warming.cfg.usage, "usage warming is on by default");
+        state.hydrate_request_max_bytes = 1;
+        let body = serde_json::json!({
+            "namespace": NS,
+            "query_text": "contract",
+            "max_results": 5,
+            "no_cache": true,
+        });
+        let resp = handle_search_post(body.to_string().as_bytes(), &state);
+        assert_eq!(status_of(&resp), 429, "{resp}");
+        let json = body_of(&resp);
+        assert_eq!(json["reason"], "query_exceeds_hydration_ceiling", "{json}");
+        assert_eq!(json["retryable"], false, "{json}");
+        assert!(
+            state.warming.tracker.namespace(NS).is_some(),
+            "a shed search must register its namespace for warmup"
+        );
+        assert_eq!(
+            state.warming.tracker.tracked_segments(),
+            0,
+            "a shed registers namespace heat, not an entry per manifest segment"
+        );
+        // Retries within KOSHA_WARM_HINT_TTL_SECS add no more heat: a retry
+        // storm is one search's worth of demand.
+        let once = state.warming.tracker.namespace(NS).unwrap().score();
+        for _ in 0..5 {
+            let retry = handle_search_post(body.to_string().as_bytes(), &state);
+            assert_eq!(status_of(&retry), 429, "{retry}");
+        }
+        let after = state.warming.tracker.namespace(NS).unwrap().score();
+        assert!(
+            after <= once * 1.01,
+            "retries must not add heat: {once} -> {after}"
+        );
+
+        // Same through GET.
+        let (_s3, mut state, _, _) = single_flight_node(
+            NS,
+            |w| w,
+            |i| vec![Field::text("text", format!("contract clause {i}"))],
+        );
+        state.hydrate_request_max_bytes = 1;
+        let resp = handle_search_get(&format!("GET /search?ns={NS}&q=contract HTTP/1.1"), &state);
+        assert_eq!(status_of(&resp), 429, "{resp}");
+        assert!(
+            state.warming.tracker.namespace(NS).is_some(),
+            "a shed GET search must register its namespace for warmup"
+        );
+        drop(s3);
+    }
+
+    /// RC7 review: a shed whose files only add up past the ceiling (each
+    /// fits alone) keeps the transient, retryable `search_hydration_limit`
+    /// — what it admitted stays local and a retry needs less — and still
+    /// registers its namespace for warmup.
+    #[cfg(feature = "s3")]
+    #[test]
+    fn a_shed_summed_past_the_ceiling_stays_retryable_and_registers_access() {
+        const NS: &str = "shed-summed";
+        let node = || {
+            single_flight_node(
+                NS,
+                |w| w,
+                |i| vec![Field::text("text", format!("contract clause {i}"))],
+            )
+        };
+        let search = |state: &AppState| {
+            let body = serde_json::json!({
+                "namespace": NS,
+                "query_text": "contract",
+                "max_results": 5,
+                "no_cache": true,
+            });
+            handle_search_post(body.to_string().as_bytes(), state)
+        };
+        // Control: what an unlimited search of a cold node fetches.
+        let (s3, state, _, _) = node();
+        let resp = search(&state);
+        assert_eq!(status_of(&resp), 200, "{resp}");
+        let sizes: Vec<u64> = s3
+            .gets
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|key| std::fs::metadata(s3.root.join(key)).ok())
+            .map(|m| m.len())
+            .filter(|len| *len > 0)
+            .collect();
+        assert!(sizes.len() >= 2, "the search fetches several objects");
+        let largest = *sizes.iter().max().unwrap();
+
+        // Every object fits under the ceiling alone; together they do not.
+        let (_s3, mut state, _, _) = node();
+        state.hydrate_request_max_bytes = largest;
+        let resp = search(&state);
+        assert_eq!(status_of(&resp), 429, "{resp}");
+        assert!(resp.contains("\r\nretry-after: "), "{resp}");
+        let body = body_of(&resp);
+        assert_eq!(
+            body["details"]["reason"], "search_hydration_limit",
+            "{body}"
+        );
+        assert_eq!(body["retryable"], true, "{body}");
+        assert!(
+            state.warming.tracker.namespace(NS).is_some(),
+            "a summed shed must register its namespace for warmup"
+        );
+    }
+
+    /// RC7 review blocker: a range read that fails (not shed) falls back to
+    /// the whole file. That whole file being larger than the ceiling is not
+    /// "never servable" — the retry's range read usually succeeds — so the
+    /// answer stays the retryable `search_hydration_limit`. Here the range
+    /// is a posting shard's term span and the fallback the whole shard.
+    #[cfg(feature = "s3")]
+    #[test]
+    fn a_whole_file_fallback_for_a_failed_range_stays_retryable() {
+        use crate::doc_store_fallback_tests::Fault;
+        const NS: &str = "shed-range-fallback";
+        let query = serde_json::json!({
+            "query_text": "contract",
+            "max_results": 5,
+            "no_cache": true,
+        });
+        // A node whose scoring set and doc stores are local, and whose
+        // postings are read by range: the search's only fetches are the
+        // query term's posting spans.
+        let node = || {
+            let (s3, mut state, _, seg_paths) = single_flight_node(
+                NS,
+                |w| w,
+                // Many distinct terms per document, so every posting shard
+                // holds far more than the query term's span.
+                |i| {
+                    let filler: Vec<String> = (0..200).map(|j| format!("w{i}x{j}")).collect();
+                    vec![Field::text(
+                        "text",
+                        format!("contract clause {i} {}", filler.join(" ")),
+                    )]
+                },
+            );
+            state.posting_read_mode = doc_spans::ReadMode::Ranged;
+            let unlimited = Arc::new(RequestHydration::new(u64::MAX));
+            for file in ["inverted.idx", "doc_store.offsets", "doc_store.bin"] {
+                state.ensure_files_local(&seg_paths, file, &unlimited);
+            }
+            s3.get_requests.lock().unwrap().clear();
+            (s3, state)
+        };
+        let search = |state: &AppState| {
+            let mut body = query.clone();
+            body["namespace"] = NS.into();
+            handle_search_post(body.to_string().as_bytes(), state)
+        };
+
+        // Control, unlimited: which shards the term's spans are read from.
+        let (s3, state) = node();
+        let resp = search(&state);
+        assert_eq!(status_of(&resp), 200, "{resp}");
+        let requests = s3.get_requests.lock().unwrap().clone();
+        assert!(
+            !requests.is_empty()
+                && requests
+                    .iter()
+                    .all(|(k, range)| k.contains("/postings-") && range.is_some()),
+            "only posting spans are fetched: {requests:?}"
+        );
+        let shard = requests
+            .iter()
+            .filter_map(|(k, _)| std::fs::metadata(s3.root.join(k)).ok())
+            .map(|m| m.len())
+            .min()
+            .unwrap();
+        // Under every whole shard, over the spans.
+        let ceiling = shard - 1;
+        let (_s3, mut state) = node();
+        state.hydrate_request_max_bytes = ceiling;
+        let resp = search(&state);
+        assert_eq!(status_of(&resp), 200, "spans fit under {ceiling}: {resp}");
+
+        // Control for the guard: a span that is itself over the ceiling (a
+        // first choice, no range failed) is still never servable on this
+        // ranged path — a fallback mark set for every ranged search would
+        // hide it.
+        let (_s3, mut state) = node();
+        state.hydrate_request_max_bytes = 1;
+        let resp = search(&state);
+        assert_eq!(status_of(&resp), 429, "{resp}");
+        let body = body_of(&resp);
+        assert_eq!(
+            body["details"]["reason"], "query_exceeds_hydration_ceiling",
+            "{body}"
+        );
+        assert_eq!(body["retryable"], false, "{body}");
+
+        // One span refused: its whole-shard fallback is over the ceiling and
+        // the request sheds — retryably, since a retry reads the span.
+        let (s3, mut state) = node();
+        state.hydrate_request_max_bytes = ceiling;
+        s3.fail(
+            "GET",
+            "/postings-",
+            Fault::Status("403 Forbidden", "AccessDenied"),
+            1,
+        );
+        let resp = search(&state);
+        assert_eq!(status_of(&resp), 429, "{resp}");
+        let body = body_of(&resp);
+        assert_eq!(
+            body["details"]["reason"], "search_hydration_limit",
+            "{body}"
+        );
+        assert_eq!(body["retryable"], true, "{body}");
     }
 
     // ── bloom_pruned: a filtered query's hydration success must not be
