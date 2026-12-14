@@ -1,5 +1,6 @@
 pub mod compaction;
 mod id_index;
+pub mod instr;
 pub mod object_wal;
 pub mod wal;
 pub mod write_stats;
@@ -7599,10 +7600,18 @@ impl Indexer {
         // segment the rebase just dropped.
         let _compact = handle.compact.lock().unwrap();
         let mut state = handle.state.lock().unwrap();
-        let conflict = |state: &NamespaceState, reason: String| {
+        let conflict = |state: &NamespaceState, code: instr::RebaseAbortReason, reason: String| {
+            instr::record_rebase_abort(code);
             eprintln!(
-                "WARN: manifest rebase of namespace {} onto version {} aborted: {reason}",
-                namespace.0, remote.version
+                "WARN: manifest rebase of namespace {} onto version {} aborted: {reason} \
+                 [instr: event=rebase_abort namespace={} reason={} remote_version={} \
+                 published_version={}]",
+                namespace.0,
+                remote.version,
+                namespace.0,
+                code.as_str(),
+                remote.version,
+                state.published_version
             );
             KoshaError::ManifestConflict {
                 namespace: namespace.clone(),
@@ -7615,7 +7624,11 @@ impl Indexer {
                 "remote version is older than this writer's published version {}",
                 state.published_version
             );
-            return Err(conflict(&state, reason));
+            return Err(conflict(
+                &state,
+                instr::RebaseAbortReason::RemoteOlder,
+                reason,
+            ));
         }
         let remote_tombstones = std::mem::take(&mut remote.tombstones);
         let remote_ids: HashSet<SegmentId> = remote
@@ -7653,14 +7666,22 @@ impl Indexer {
                         "segment {} was compacted away both locally and remotely",
                         id.0
                     );
-                    return Err(conflict(&state, reason));
+                    return Err(conflict(
+                        &state,
+                        instr::RebaseAbortReason::CompactedBothSides,
+                        reason,
+                    ));
                 }
                 if base.new_deletes(id, &remote_tombstones) > 0 {
                     let reason = format!(
                         "remote deleted documents in segment {}, which this writer compacted away",
                         id.0
                     );
-                    return Err(conflict(&state, reason));
+                    return Err(conflict(
+                        &state,
+                        instr::RebaseAbortReason::RemoteDeleteInCompactedSegment,
+                        reason,
+                    ));
                 }
                 removed.insert(id.clone());
             }
@@ -7703,7 +7724,11 @@ impl Indexer {
                              and they could not be re-applied: {error}",
                             orphaned[0].0
                         );
-                        return Err(conflict(&state, reason));
+                        return Err(conflict(
+                            &state,
+                            instr::RebaseAbortReason::RetargetFailed,
+                            reason,
+                        ));
                     }
                 }
             };
