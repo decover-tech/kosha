@@ -404,11 +404,11 @@ fn mark_string_exists(set: &mut DocSet, column: &StringColumn) {
         set.insert_bitmap(column.present());
         return;
     }
-    for (&doc, ord) in column.docs().iter().zip(column.ords()) {
-        if empty.binary_search(ord).is_err() {
+    column.for_each_entry(|doc, ord| {
+        if empty.binary_search(&ord).is_err() {
             set.insert(doc);
         }
-    }
+    });
 }
 
 /// `kosha_core::docset::mark_equal` over columns: the string column if
@@ -486,11 +486,11 @@ fn mark_numeric<T: ColumnValue>(
         }
         let start = block * ZONE_BLOCK;
         let end = (start + ZONE_BLOCK).min(values.len());
-        for i in start..end {
+        docs.for_each_in(start..end, |i, doc| {
             if matches(values[i]) {
-                set.insert(docs[i]);
+                set.insert(doc);
             }
-        }
+        });
     }
 }
 
@@ -554,17 +554,15 @@ fn mark_integer_range(set: &mut DocSet, column: &NumericColumn<i64>, bound: &Ran
         let end = (start + ZONE_BLOCK).min(values.len());
         if lo <= zmin && zmax <= hi {
             // The whole block is inside the range: no value comparisons.
-            for &doc in &docs[start..end] {
-                set.insert(doc);
-            }
+            docs.for_each_in(start..end, |_, doc| set.insert(doc));
             continue;
         }
-        for i in start..end {
+        docs.for_each_in(start..end, |i, doc| {
             let v = values[i];
             if lo <= v && v <= hi {
-                set.insert(docs[i]);
+                set.insert(doc);
             }
-        }
+        });
     }
 }
 
@@ -635,11 +633,11 @@ fn mark_string_range(set: &mut DocSet, column: &StringColumn, bound: &RangeBound
             ords.extend(range.clone().filter(|ord| !list_ords.contains(ord)));
         } else if range.start < range.end {
             // As below: one pass over the entries beats a bitmap per term.
-            for (&doc, ord) in column.docs().iter().zip(column.ords()) {
-                if range.contains(ord) && !list_ords.contains(ord) {
+            column.for_each_entry(|doc, ord| {
+                if range.contains(&ord) && !list_ords.contains(&ord) {
                     set.insert(doc);
                 }
-            }
+            });
         }
         for (element, list) in &lists.elements {
             if in_range_str(element, bound) {
@@ -661,11 +659,11 @@ fn mark_string_range(set: &mut DocSet, column: &StringColumn, bound: &RangeBound
             column.for_each_doc(ord, |doc| set.insert(doc));
         }
     } else {
-        for (&doc, ord) in column.docs().iter().zip(column.ords()) {
-            if range.contains(ord) {
+        column.for_each_entry(|doc, ord| {
+            if range.contains(&ord) {
                 set.insert(doc);
             }
-        }
+        });
     }
 }
 
@@ -897,6 +895,12 @@ mod tests {
                 if i % 500 == 0 {
                     fields.push(Field::keyword("sparse", "rare"));
                 }
+                // A sparse single-valued numeric column over two zone
+                // blocks (entries are the presence bitmap, OS3).
+                if i % 3 != 0 {
+                    fields.push(Field::integer("sparseNum", (i % 50) as i64));
+                    fields.push(Field::float_val("sparseF", (i % 37) as f64 / 3.0));
+                }
                 if i == 4321 {
                     fields.push(Field::integer("extreme", i64::MAX));
                 } else if i == 1234 {
@@ -975,6 +979,13 @@ mod tests {
             json!({"range": {"seq": {"gte": "7.5"}}}),
             json!({"range": {"seq.keyword": {"lte": "17"}}}),
             json!({"range": {"page": {"gte": "390", "lte": "9000"}}}),
+            json!({"range": {"sparseNum": {"gte": "10", "lt": "20"}}}),
+            json!({"range": {"sparseNum": {"lte": "49"}}}),
+            json!({"range": {"sparseNum": {"gt": "48"}}}),
+            json!({"range": {"sparseF": {"gte": "2.5", "lt": "7"}}}),
+            json!({"term": {"sparseNum": "7"}}),
+            json!({"exists": {"field": "sparseNum"}}),
+            json!({"bool": {"must_not": [{"range": {"sparseNum": {"lt": "25"}}}]}}),
             json!({"range": {"extreme": {"gt": "9223372036854775807"}}}),
             json!({"range": {"extreme": {"lt": "-9223372036854775808"}}}),
             json!({"range": {"extreme": {"gte": "0"}}}),

@@ -119,6 +119,348 @@ fn kind_byte(kind: FilterColumnKind) -> u8 {
     }
 }
 
+// ─── Entry doc_seqs and ordinals, kept in their encoded size ──────────────
+//
+// A query node charges a loaded column at its file size
+// (`approx_segment_bytes`), so the decoded column keeps the file's
+// encoding rather than widening it (OS3): a single-valued column's
+// per-entry doc_seqs are its presence bitmap (the file stores no list),
+// and ordinals keep the file's 1-4 byte width. Widening both to `u32`
+// cost 8 bytes per document against the file's 1, about 7x on a
+// low-cardinality column.
+
+/// How a column holds its per-entry doc_seqs.
+#[derive(Debug, Clone, PartialEq)]
+enum EntryDocs {
+    /// Single-valued and present in documents `0..n`: entry `i` is doc `i`.
+    Dense,
+    /// Single-valued: the entries are the presence bitmap, in order.
+    Present,
+    /// Multi-valued: one doc_seq per entry, non-decreasing (as on disk).
+    Listed(Vec<u32>),
+}
+
+impl EntryDocs {
+    /// The form for per-entry `docs` over `present`.
+    fn new(docs: Vec<u32>, present: &RoaringBitmap) -> Self {
+        if docs.len() as u64 == present.len() {
+            Self::single(present)
+        } else {
+            Self::Listed(docs)
+        }
+    }
+
+    /// A single-valued column's form.
+    fn single(present: &RoaringBitmap) -> Self {
+        // `len` distinct doc_seqs whose largest is `len - 1` are `0..len`.
+        if present
+            .max()
+            .is_none_or(|max| u64::from(max) + 1 == present.len())
+        {
+            Self::Dense
+        } else {
+            Self::Present
+        }
+    }
+
+    fn view<'a>(&'a self, present: &'a RoaringBitmap) -> ColumnDocs<'a> {
+        match self {
+            Self::Dense => ColumnDocs::Dense(present.len() as u32),
+            Self::Present => ColumnDocs::Present(present),
+            Self::Listed(docs) => ColumnDocs::Listed(docs),
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Dense | Self::Present => 0,
+            Self::Listed(docs) => docs.capacity() * 4,
+        }
+    }
+}
+
+/// A column's per-entry doc_seqs (non-decreasing), read without
+/// materialising a `u32` per entry. Entry `i` pairs with ordinal or value
+/// `i`.
+#[derive(Debug, Clone, Copy)]
+pub enum ColumnDocs<'a> {
+    /// `n` entries, entry `i` in document `i`.
+    Dense(u32),
+    /// One entry per document of the bitmap, in order.
+    Present(&'a RoaringBitmap),
+    /// One doc_seq per entry.
+    Listed(&'a [u32]),
+}
+
+impl<'a> ColumnDocs<'a> {
+    pub fn len(&self) -> usize {
+        match *self {
+            Self::Dense(n) => n as usize,
+            Self::Present(p) => p.len() as usize,
+            Self::Listed(d) => d.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Entry indexes holding `doc` (empty when it has none).
+    pub fn entries_of(&self, doc: u32) -> std::ops::Range<usize> {
+        match *self {
+            Self::Dense(n) => {
+                let i = doc as usize;
+                if doc < n {
+                    i..i + 1
+                } else {
+                    i..i
+                }
+            }
+            Self::Present(p) => {
+                let rank = p.rank(doc) as usize;
+                if p.contains(doc) {
+                    rank - 1..rank
+                } else {
+                    rank..rank
+                }
+            }
+            Self::Listed(d) => {
+                let start = d.partition_point(|&x| x < doc);
+                let end = start + d[start..].partition_point(|&x| x <= doc);
+                start..end
+            }
+        }
+    }
+
+    /// `f(entry, doc_seq)` for every entry, in order.
+    #[inline]
+    pub fn for_each(&self, f: impl FnMut(usize, u32)) {
+        self.for_each_in(0..self.len(), f);
+    }
+
+    /// `f(entry, doc_seq)` for the entries in `range`, in order. The
+    /// representation is matched once, outside the loop.
+    #[inline]
+    pub fn for_each_in(&self, range: std::ops::Range<usize>, mut f: impl FnMut(usize, u32)) {
+        if range.start >= range.end {
+            return;
+        }
+        match *self {
+            Self::Dense(_) => {
+                for i in range {
+                    f(i, i as u32);
+                }
+            }
+            Self::Listed(d) => {
+                for (i, &doc) in d[range.clone()].iter().enumerate() {
+                    f(range.start + i, doc);
+                }
+            }
+            Self::Present(p) => {
+                let Some(first) = p.select(range.start as u32) else {
+                    return;
+                };
+                for (i, doc) in p.range(first..).take(range.len()).enumerate() {
+                    f(range.start + i, doc);
+                }
+            }
+        }
+    }
+
+    /// The doc_seqs in entry order.
+    pub fn iter(&self) -> ColumnDocsIter<'a> {
+        match *self {
+            Self::Dense(n) => ColumnDocsIter::Dense(0..n),
+            Self::Present(p) => ColumnDocsIter::Present(p.iter()),
+            Self::Listed(d) => ColumnDocsIter::Listed(d.iter()),
+        }
+    }
+
+    /// `f(wanted_index, entry)` for every entry whose doc_seq is in
+    /// `wanted` (sorted, distinct). The cost follows the candidate count
+    /// when candidates are few, and is one pass over the entries between
+    /// the first and last candidate when they are many.
+    pub fn for_each_wanted(&self, wanted: &[u32], f: impl FnMut(usize, usize)) {
+        self.for_each_wanted_with_ratio(wanted, RANK_PER_MERGE_STEP, f);
+    }
+
+    /// [`Self::for_each_wanted`] with the rank/merge switch of a
+    /// [`ColumnDocs::Present`] column as a parameter: rank per candidate
+    /// when `candidates * ratio < entries spanned`, else merge (`0` always
+    /// ranks, `usize::MAX` always merges). For the switch bench only.
+    #[doc(hidden)]
+    pub fn for_each_wanted_with_ratio(
+        &self,
+        wanted: &[u32],
+        ratio: usize,
+        mut f: impl FnMut(usize, usize),
+    ) {
+        let (Some(&first), Some(&last)) = (wanted.first(), wanted.last()) else {
+            return;
+        };
+        match *self {
+            Self::Dense(n) => {
+                for (wi, &doc) in wanted.iter().enumerate() {
+                    if doc >= n {
+                        return;
+                    }
+                    f(wi, doc as usize);
+                }
+            }
+            Self::Present(p) => {
+                // Entries before `first`, and up to and including `last`.
+                let lo = p.rank(first) as usize - usize::from(p.contains(first));
+                let span = p.rank(last) as usize - lo;
+                if wanted.len().saturating_mul(ratio) < span {
+                    for (wi, &doc) in wanted.iter().enumerate() {
+                        if p.contains(doc) {
+                            f(wi, p.rank(doc) as usize - 1);
+                        }
+                    }
+                } else {
+                    let mut wi = 0usize;
+                    for (k, doc) in p.range(first..=last).enumerate() {
+                        while wanted[wi] < doc {
+                            wi += 1;
+                        }
+                        if wanted[wi] == doc {
+                            f(wi, lo + k);
+                        }
+                    }
+                }
+            }
+            Self::Listed(docs) => {
+                let mut p = 0usize;
+                for (wi, &doc) in wanted.iter().enumerate() {
+                    if p >= docs.len() {
+                        return;
+                    }
+                    if docs[p] < doc {
+                        // Exponential probe, then binary search inside the bracket.
+                        let mut step = 1usize;
+                        let mut hi = p + 1;
+                        while hi < docs.len() && docs[hi] < doc {
+                            p = hi;
+                            step *= 2;
+                            hi = p + step;
+                        }
+                        let hi = hi.min(docs.len());
+                        p += docs[p..hi].partition_point(|&d| d < doc);
+                    }
+                    while p < docs.len() && docs[p] == doc {
+                        f(wi, p);
+                        p += 1;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Iterator over [`ColumnDocs`].
+pub enum ColumnDocsIter<'a> {
+    Dense(std::ops::Range<u32>),
+    Present(roaring::bitmap::Iter<'a>),
+    Listed(std::slice::Iter<'a, u32>),
+}
+
+impl Iterator for ColumnDocsIter<'_> {
+    type Item = u32;
+
+    #[inline]
+    fn next(&mut self) -> Option<u32> {
+        match self {
+            Self::Dense(r) => r.next(),
+            Self::Present(it) => it.next(),
+            Self::Listed(it) => it.next().copied(),
+        }
+    }
+}
+
+/// Per-entry dictionary ordinals at the file's width (1-4 bytes each,
+/// little-endian), so a column of a few terms holds one byte per entry.
+#[derive(Debug, Clone, PartialEq)]
+struct PackedOrds {
+    width: u8,
+    bytes: Vec<u8>,
+}
+
+impl PackedOrds {
+    fn pack(ords: &[u32], width: usize) -> Self {
+        let mut bytes = Vec::with_capacity(ords.len() * width);
+        for o in ords {
+            bytes.extend_from_slice(&o.to_le_bytes()[..width]);
+        }
+        Self {
+            width: width as u8,
+            bytes,
+        }
+    }
+
+    fn view(&self) -> ColumnOrds<'_> {
+        ColumnOrds {
+            width: self.width,
+            bytes: &self.bytes,
+        }
+    }
+}
+
+/// A string column's per-entry dictionary ordinals, parallel to its
+/// [`ColumnDocs`].
+#[derive(Debug, Clone, Copy)]
+pub struct ColumnOrds<'a> {
+    width: u8,
+    bytes: &'a [u8],
+}
+
+impl ColumnOrds<'_> {
+    pub fn len(&self) -> usize {
+        self.bytes.len() / self.width as usize
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    /// Ordinal of entry `i`.
+    #[inline]
+    pub fn get(&self, i: usize) -> u32 {
+        let b = self.bytes;
+        match self.width {
+            1 => u32::from(b[i]),
+            2 => u32::from(u16::from_le_bytes([b[2 * i], b[2 * i + 1]])),
+            3 => {
+                let j = 3 * i;
+                u32::from_le_bytes([b[j], b[j + 1], b[j + 2], 0])
+            }
+            _ => {
+                let j = 4 * i;
+                u32::from_le_bytes([b[j], b[j + 1], b[j + 2], b[j + 3]])
+            }
+        }
+    }
+
+    /// The ordinals in entry order.
+    pub fn iter(&self) -> impl Iterator<Item = u32> + '_ {
+        (0..self.len()).map(move |i| self.get(i))
+    }
+}
+
+/// Rank/merge switch of [`ColumnDocs::for_each_wanted`] on a sparse
+/// single-valued column: rank per candidate while `candidates * this` is
+/// below the entries between the first and last candidate, else merge with
+/// the presence bitmap over that span. From the relative per-op costs
+/// measured by `benches/filter_columns_284k.rs` ("for_each_wanted sweep",
+/// 284K docs, 2/3 present, bitmap containers = the expensive rank case,
+/// candidates spread over the column): a `contains` + `rank` costs
+/// ~43 ns per candidate at every density; the merge costs ~2.1 ns per
+/// spanned entry plus ~10 ns per hit. Equal at span/candidates
+/// ~(43 - 10) / 2.1 = 16 by that model; the sweep measured them equal at
+/// 11.9 (rank 730 us vs merge 726 us), rank 1.7x faster at 23.4 and merge
+/// 2.4x faster at 3.2. Array containers (sparser columns) rank faster, which
+/// only moves the true crossover lower, toward ranking.
+const RANK_PER_MERGE_STEP: usize = 12;
+
 // ─── In-memory columns ─────────────────────────────────────────────────────
 
 /// One decoded filter column.
@@ -147,11 +489,23 @@ impl FilterColumn {
         }
     }
 
-    fn docs(&self) -> &[u32] {
+    fn docs(&self) -> ColumnDocs<'_> {
         match self {
-            Self::String(c) => &c.docs,
-            Self::Integer(c) => &c.docs,
-            Self::Float(c) => &c.docs,
+            Self::String(c) => c.docs(),
+            Self::Integer(c) => c.docs(),
+            Self::Float(c) => c.docs(),
+        }
+    }
+
+    /// Heap bytes the decoded column keeps (excluding the lazily built
+    /// list and geo indexes): what `approx_segment_bytes` charges a column
+    /// as its file size should cover. Tests and diagnostics only; the
+    /// ledger still charges file size.
+    pub fn heap_bytes(&self) -> usize {
+        match self {
+            Self::String(c) => c.heap_bytes(),
+            Self::Integer(c) => c.heap_bytes(),
+            Self::Float(c) => c.heap_bytes(),
         }
     }
 
@@ -202,8 +556,10 @@ pub struct StringColumn {
     pool: String,
     /// `term_count + 1` offsets into `pool`.
     term_offsets: Vec<u32>,
-    docs: Vec<u32>,
-    ords: Vec<u32>,
+    /// Per-entry doc_seqs, kept in the file's form (see [`EntryDocs`]).
+    docs: EntryDocs,
+    /// Per-entry dictionary ordinals at the file's width.
+    ords: PackedOrds,
     /// `term_count + 1` offsets into `bitmap_area`.
     bitmap_offsets: Vec<u32>,
     /// Per term: a 4-byte doc_seq when the term is in exactly one document,
@@ -342,12 +698,8 @@ impl StringColumn {
     /// Last stored string value for `doc_seq`, matching `WriteCondition::holds`
     /// (`fields.iter().rev().find(...)`). `docs` is sorted ascending.
     pub fn value_for_doc(&self, doc_seq: u32) -> Option<&str> {
-        let end = self.docs.partition_point(|&d| d <= doc_seq);
-        if end > 0 && self.docs[end - 1] == doc_seq {
-            Some(self.term(self.ords[end - 1]))
-        } else {
-            None
-        }
+        let entries = self.docs().entries_of(doc_seq);
+        (!entries.is_empty()).then(|| self.term(self.ords().get(entries.end - 1)))
     }
 
     /// Documents holding dictionary term `ord`. Validated at decode time,
@@ -362,21 +714,54 @@ impl StringColumn {
     }
 
     /// Per-entry doc_seqs (non-decreasing).
-    pub fn docs(&self) -> &[u32] {
-        &self.docs
+    pub fn docs(&self) -> ColumnDocs<'_> {
+        self.docs.view(&self.present)
     }
 
     /// Per-entry dictionary ordinals, parallel to [`Self::docs`].
-    pub fn ords(&self) -> &[u32] {
-        &self.ords
+    pub fn ords(&self) -> ColumnOrds<'_> {
+        self.ords.view()
+    }
+
+    /// `f(doc_seq, ordinal)` for every entry, in order. The doc_seq form
+    /// and the ordinal width are matched once, outside the loop, so a
+    /// full-column scan costs about what it did over two `u32` arrays.
+    #[inline]
+    pub fn for_each_entry(&self, mut f: impl FnMut(u32, u32)) {
+        let docs = self.docs();
+        let b = self.ords.bytes.as_slice();
+        match self.ords.width {
+            1 => docs.for_each(|i, d| f(d, u32::from(b[i]))),
+            2 => {
+                docs.for_each(|i, d| f(d, u32::from(u16::from_le_bytes([b[2 * i], b[2 * i + 1]]))))
+            }
+            3 => docs.for_each(|i, d| {
+                let j = 3 * i;
+                f(d, u32::from_le_bytes([b[j], b[j + 1], b[j + 2], 0]))
+            }),
+            _ => docs.for_each(|i, d| {
+                let j = 4 * i;
+                f(d, u32::from_le_bytes([b[j], b[j + 1], b[j + 2], b[j + 3]]))
+            }),
+        }
     }
 
     /// `(doc_seq, value)` in entry order.
     pub fn entries(&self) -> impl Iterator<Item = (u32, &str)> + '_ {
-        self.docs
+        let ords = self.ords();
+        self.docs()
             .iter()
-            .zip(&self.ords)
-            .map(|(&d, &o)| (d, self.term(o)))
+            .enumerate()
+            .map(move |(i, d)| (d, self.term(ords.get(i))))
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.pool.capacity()
+            + (self.term_offsets.capacity() + self.bitmap_offsets.capacity()) * 4
+            + self.bitmap_area.capacity()
+            + self.ords.bytes.capacity()
+            + self.docs.heap_bytes()
+            + self.present.serialized_size()
     }
 
     /// Build from `(doc_seq, value)` entries in doc order.
@@ -424,6 +809,8 @@ impl StringColumn {
             }
             bitmap_offsets.push(offset_u32(bitmap_area.len(), "bitmap area")?);
         }
+        let ords = PackedOrds::pack(&ords, ord_width(terms.len()));
+        let docs = EntryDocs::new(docs, &present);
         Ok(Self {
             pool,
             term_offsets,
@@ -503,13 +890,13 @@ impl StringColumn {
                 if !any_geo {
                     return Box::default();
                 }
-                let mut entries: Vec<(f64, f64, u32)> = Vec::with_capacity(self.docs.len());
-                for (&doc, &ord) in self.docs.iter().zip(&self.ords) {
+                let mut entries: Vec<(f64, f64, u32)> = Vec::with_capacity(self.docs().len());
+                self.for_each_entry(|doc, ord| {
                     let (lat, lon) = ord_coords[ord as usize];
                     if !lat.is_nan() {
                         entries.push((lat, lon, doc));
                     }
-                }
+                });
                 entries.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
                 let mut lats = Vec::with_capacity(entries.len());
                 let mut lons = Vec::with_capacity(entries.len());
@@ -655,7 +1042,7 @@ impl StringColumn {
             }
         }
         FilterColumnStats {
-            values: self.docs.len() as u64,
+            values: self.ords().len() as u64,
             docs: self.present.len(),
             distinct: n as u64,
             min: if n > 0 { bound(0) } else { None },
@@ -732,7 +1119,8 @@ impl ColumnValue for f64 {
 /// min/max zone maps and a presence bitmap.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NumericColumn<T> {
-    docs: Vec<u32>,
+    /// Per-entry doc_seqs, kept in the file's form (see [`EntryDocs`]).
+    docs: EntryDocs,
     values: Vec<T>,
     /// `(min, max)` per [`ZONE_BLOCK`] entries, NaN ignored. A block of
     /// only NaNs has NaN bounds, which compare false with everything.
@@ -741,8 +1129,8 @@ pub struct NumericColumn<T> {
 }
 
 impl<T: ColumnValue> NumericColumn<T> {
-    pub fn docs(&self) -> &[u32] {
-        &self.docs
+    pub fn docs(&self) -> ColumnDocs<'_> {
+        self.docs.view(&self.present)
     }
 
     pub fn values(&self) -> &[T] {
@@ -755,17 +1143,25 @@ impl<T: ColumnValue> NumericColumn<T> {
     }
 
     pub fn entries(&self) -> impl Iterator<Item = (u32, T)> + '_ {
-        self.docs.iter().copied().zip(self.values.iter().copied())
+        // A dense column's doc_seq is the entry index: enumerate the
+        // values instead of stepping a second iterator per entry.
+        match self.docs() {
+            ColumnDocs::Dense(_) => NumericEntries::Dense(self.values.iter().enumerate()),
+            docs => NumericEntries::Other(docs.iter().zip(self.values.iter())),
+        }
     }
 
     /// Last stored numeric value for `doc_seq`. `docs` is sorted ascending.
     pub fn value_for_doc(&self, doc_seq: u32) -> Option<T> {
-        let end = self.docs.partition_point(|&d| d <= doc_seq);
-        if end > 0 && self.docs[end - 1] == doc_seq {
-            Some(self.values[end - 1])
-        } else {
-            None
-        }
+        let entries = self.docs().entries_of(doc_seq);
+        (!entries.is_empty()).then(|| self.values[entries.end - 1])
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.values.capacity() * std::mem::size_of::<T>()
+            + self.zones.capacity() * std::mem::size_of::<(T, T)>()
+            + self.docs.heap_bytes()
+            + self.present.serialized_size()
     }
 
     /// Build from `(doc_seq, value)` entries in doc order.
@@ -775,6 +1171,7 @@ impl<T: ColumnValue> NumericColumn<T> {
         let zones = values.chunks(ZONE_BLOCK).map(zone_of).collect();
         let mut present = RoaringBitmap::new();
         present.extend(docs.iter().copied());
+        let docs = EntryDocs::new(docs, &present);
         Self {
             docs,
             values,
@@ -811,6 +1208,24 @@ impl<T: ColumnValue> NumericColumn<T> {
             min_epoch_ms: None,
             max_epoch_ms: None,
             geo_bounds: None,
+        }
+    }
+}
+
+/// [`NumericColumn::entries`].
+enum NumericEntries<'a, T> {
+    Dense(std::iter::Enumerate<std::slice::Iter<'a, T>>),
+    Other(std::iter::Zip<ColumnDocsIter<'a>, std::slice::Iter<'a, T>>),
+}
+
+impl<T: Copy> Iterator for NumericEntries<'_, T> {
+    type Item = (u32, T);
+
+    #[inline]
+    fn next(&mut self) -> Option<(u32, T)> {
+        match self {
+            Self::Dense(it) => it.next().map(|(i, v)| (i as u32, *v)),
+            Self::Other(it) => it.next().map(|(d, v)| (d, *v)),
         }
     }
 }
@@ -856,7 +1271,7 @@ pub fn encode_column(column: &FilterColumn, doc_count: u32) -> Vec<u8> {
     let single_valued = docs.len() as u64 == present.len();
     body.push(if single_valued { FLAG_SINGLE_VALUED } else { 0 });
     if !single_valued {
-        for d in docs {
+        for d in docs.iter() {
             body.extend_from_slice(&d.to_le_bytes());
         }
     }
@@ -868,8 +1283,12 @@ pub fn encode_column(column: &FilterColumn, doc_count: u32) -> Vec<u8> {
             }
             body.extend_from_slice(c.pool.as_bytes());
             let width = ord_width(c.term_count());
-            for o in &c.ords {
-                body.extend_from_slice(&o.to_le_bytes()[..width]);
+            if usize::from(c.ords.width) == width {
+                body.extend_from_slice(&c.ords.bytes);
+            } else {
+                for o in c.ords().iter() {
+                    body.extend_from_slice(&o.to_le_bytes()[..width]);
+                }
             }
             for off in &c.bitmap_offsets {
                 body.extend_from_slice(&off.to_le_bytes());
@@ -1051,14 +1470,15 @@ pub fn decode_column(
     if flags & !FLAG_SINGLE_VALUED != 0 {
         return Err(corrupt(what, format!("unknown flags {flags:#x}")));
     }
-    let docs: Vec<u32> = if flags & FLAG_SINGLE_VALUED != 0 {
+    let docs = if flags & FLAG_SINGLE_VALUED != 0 {
         if present.len() != entry_count as u64 {
             return Err(corrupt(
                 what,
                 "single-valued column's presence disagrees with entries",
             ));
         }
-        present.iter().collect()
+        // The entries are the presence bitmap: no per-entry list (OS3).
+        EntryDocs::single(&present)
     } else {
         let docs = c.uints(entry_count, 4)?;
         if docs.windows(2).any(|w| w[0] > w[1]) {
@@ -1070,7 +1490,13 @@ pub fn decode_column(
         {
             return Err(corrupt(what, "presence bitmap disagrees with entries"));
         }
-        docs
+        drop(distinct);
+        // A list of distinct doc_seqs is held as single-valued too (only
+        // when a writer left the flag off; ours never does). Results are the
+        // same; re-encoding such a column sets the flag, so its bytes would
+        // differ from the original file. Nothing re-encodes a decoded column
+        // in place: compaction rebuilds columns from entries.
+        EntryDocs::new(docs, &present)
     };
 
     let column = match expected {
@@ -1086,7 +1512,7 @@ pub fn decode_column(
 
 fn decode_string(
     c: &mut Cursor<'_>,
-    docs: Vec<u32>,
+    docs: EntryDocs,
     present: RoaringBitmap,
 ) -> Result<StringColumn, KoshaError> {
     let what = c.what;
@@ -1108,8 +1534,13 @@ fn decode_string(
     {
         return Err(corrupt(what, "term offset splits a character"));
     }
-    let ords = c.uints(docs.len(), ord_width(term_count))?;
-    if ords.iter().any(|&o| o as usize >= term_count) {
+    let entry_count = docs.view(&present).len();
+    let width = ord_width(term_count);
+    let ords = PackedOrds {
+        width: width as u8,
+        bytes: c.array(entry_count, width)?.to_vec(),
+    };
+    if ords.view().iter().any(|o| o as usize >= term_count) {
         return Err(corrupt(what, "ordinal past the dictionary"));
     }
     let bitmap_offsets = c.uints(term_count + 1, 4)?;
@@ -1135,12 +1566,12 @@ fn decode_string(
     // Every term bitmap must decode and hold exactly the documents whose
     // entries carry that ordinal, so later lookups cannot fail or lie.
     let mut expected: Vec<Vec<u32>> = vec![Vec::new(); column.term_count()];
-    for (&d, &o) in column.docs.iter().zip(&column.ords) {
+    column.for_each_entry(|d, o| {
         let list = &mut expected[o as usize];
         if list.last() != Some(&d) {
             list.push(d);
         }
-    }
+    });
     for (ord, mut want) in expected.into_iter().enumerate() {
         want.sort_unstable();
         want.dedup();
@@ -1158,12 +1589,12 @@ fn decode_string(
 
 fn decode_numeric<T: ColumnValue>(
     c: &mut Cursor<'_>,
-    docs: Vec<u32>,
+    docs: EntryDocs,
     present: RoaringBitmap,
 ) -> Result<NumericColumn<T>, KoshaError> {
     let what = c.what;
     let values: Vec<T> = c
-        .array(docs.len(), 8)?
+        .array(docs.view(&present).len(), 8)?
         .as_chunks::<8>()
         .0
         .iter()
@@ -1661,5 +2092,166 @@ mod tests {
         .is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Reference answers from the plain `(doc, ord)` entry list.
+    fn check_docs_view(docs: ColumnDocs<'_>, want: &[u32], seed: u64, what: &str) {
+        let mut x = seed | 1;
+        let mut rnd = |n: usize| {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((x >> 33) as usize) % n.max(1)
+        };
+        assert_eq!(docs.len(), want.len(), "{what}: len");
+        assert_eq!(docs.iter().collect::<Vec<_>>(), want, "{what}: iter");
+        let mut seen = Vec::new();
+        docs.for_each(|i, d| seen.push((i, d)));
+        assert!(
+            seen.iter()
+                .enumerate()
+                .all(|(k, &(i, d))| k == i && want[i] == d),
+            "{what}: for_each"
+        );
+        // Zone blocks, plus arbitrary ranges.
+        let mut ranges: Vec<std::ops::Range<usize>> = (0..want.len().div_ceil(ZONE_BLOCK))
+            .map(|b| b * ZONE_BLOCK..((b + 1) * ZONE_BLOCK).min(want.len()))
+            .collect();
+        for _ in 0..50 {
+            let a = rnd(want.len() + 1);
+            let b = a + rnd(want.len() + 1 - a);
+            ranges.push(a..b);
+        }
+        for r in ranges {
+            let mut got = Vec::new();
+            docs.for_each_in(r.clone(), |i, d| got.push((i, d)));
+            let expect: Vec<(usize, u32)> = r.clone().map(|i| (i, want[i])).collect();
+            assert_eq!(got, expect, "{what}: for_each_in {r:?}");
+        }
+        let max = want.last().copied().unwrap_or(0) + 3;
+        for doc in (0..200).map(|_| rnd(max as usize) as u32).chain([0, max]) {
+            let expect_start = want.partition_point(|&d| d < doc);
+            let expect_end = want.partition_point(|&d| d <= doc);
+            let got = docs.entries_of(doc);
+            if expect_start == expect_end {
+                assert!(got.is_empty(), "{what}: entries_of({doc}) = {got:?}");
+            } else {
+                assert_eq!(got, expect_start..expect_end, "{what}: entries_of({doc})");
+            }
+        }
+        // Few candidates (rank / gallop) and many (merge).
+        for density in [1usize, 50, 1000, 100_000] {
+            let mut wanted: Vec<u32> = (0..density).map(|_| rnd(max as usize) as u32).collect();
+            wanted.sort_unstable();
+            wanted.dedup();
+            let mut got = Vec::new();
+            docs.for_each_wanted(&wanted, |wi, i| got.push((wanted[wi], i)));
+            let wanted_set: std::collections::HashSet<u32> = wanted.iter().copied().collect();
+            let expect: Vec<(u32, usize)> = want
+                .iter()
+                .enumerate()
+                .filter(|(_, d)| wanted_set.contains(d))
+                .map(|(i, &d)| (d, i))
+                .collect();
+            assert_eq!(got, expect, "{what}: for_each_wanted ({density})");
+        }
+    }
+
+    #[test]
+    fn compact_entry_docs_and_packed_ords_read_like_the_entry_list() {
+        // > 65,536 documents so sparse presence spans several roaring
+        // containers; term counts that need 1, 2 and 3-byte ordinals.
+        const N: u32 = 150_000;
+        let shapes: Vec<(&str, Vec<(u32, String)>)> = vec![
+            (
+                "dense, 1-byte",
+                (0..N).map(|d| (d, format!("m{}", d % 5))).collect(),
+            ),
+            (
+                "sparse, 2-byte",
+                (0..N)
+                    .filter(|d| d % 7 != 3 && !(70_000..90_000).contains(d))
+                    .map(|d| (d, format!("t{}", d % 1000)))
+                    .collect(),
+            ),
+            (
+                "dense from 1, 3-byte",
+                (1..N).map(|d| (d, format!("{d:06}"))).collect(),
+            ),
+            (
+                "multi-valued",
+                (0..N)
+                    .filter(|d| d % 3 != 0)
+                    .flat_map(|d| {
+                        let extra = (d % 4 == 0).then(|| (d, format!("x{}", d % 9)));
+                        std::iter::once((d, format!("a{}", d % 300))).chain(extra)
+                    })
+                    .collect(),
+            ),
+            ("empty", Vec::new()),
+        ];
+        for (seed, (what, entries)) in shapes.into_iter().enumerate() {
+            let column = StringColumn::from_entries(&entries).unwrap();
+            let want_docs: Vec<u32> = entries.iter().map(|(d, _)| *d).collect();
+            check_docs_view(column.docs(), &want_docs, seed as u64 + 7, what);
+            let ords = column.ords();
+            assert_eq!(ords.len(), entries.len(), "{what}");
+            for (i, (_, v)) in entries.iter().enumerate() {
+                assert_eq!(column.term(ords.get(i)), v, "{what}: ord {i}");
+            }
+            let got: Vec<(u32, String)> =
+                column.entries().map(|(d, v)| (d, v.to_string())).collect();
+            assert_eq!(got, entries, "{what}: entries");
+            for doc in [0, 1, 3, 69_999, 70_000, 89_999, 90_000, N - 1, N] {
+                let want = entries
+                    .iter()
+                    .rev()
+                    .find(|(d, _)| *d == doc)
+                    .map(|(_, v)| v.as_str());
+                assert_eq!(
+                    column.value_for_doc(doc),
+                    want,
+                    "{what}: value_for_doc({doc})"
+                );
+            }
+            let column = FilterColumn::String(column);
+            let bytes = encode_column(&column, N + 1);
+            let decoded = decode_column(&bytes, FilterColumnKind::String, N + 1, what).unwrap();
+            assert_eq!(decoded, column, "{what}: round trip");
+            assert_eq!(encode_column(&decoded, N + 1), bytes, "{what}: re-encode");
+            assert!(
+                decoded.heap_bytes() <= bytes.len() + 4096,
+                "{what}: heap_bytes"
+            );
+
+            let numeric: Vec<(u32, i64)> = want_docs
+                .iter()
+                .enumerate()
+                .map(|(i, &d)| (d, (i as i64 * 7919) % 1001 - 500))
+                .collect();
+            let nc = NumericColumn::from_entries(&numeric);
+            check_docs_view(nc.docs(), &want_docs, seed as u64 + 99, what);
+            assert_eq!(
+                nc.entries().collect::<Vec<_>>(),
+                numeric,
+                "{what}: numeric entries"
+            );
+            for doc in [0, 3, 70_000, N - 1, N] {
+                let want = numeric
+                    .iter()
+                    .rev()
+                    .find(|(d, _)| *d == doc)
+                    .map(|(_, v)| *v);
+                assert_eq!(
+                    nc.value_for_doc(doc),
+                    want,
+                    "{what}: numeric value_for_doc({doc})"
+                );
+            }
+            let column = FilterColumn::Integer(nc);
+            let bytes = encode_column(&column, N + 1);
+            let decoded = decode_column(&bytes, FilterColumnKind::Integer, N + 1, what).unwrap();
+            assert_eq!(decoded, column, "{what}: numeric round trip");
+        }
     }
 }
