@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 use rayon::prelude::*;
 
 mod hll;
+#[cfg(test)]
+mod id_order_tests;
 mod quantile;
 pub mod rerank;
 /// Offline head/tail analysis (research #387); not on the query path.
@@ -568,6 +570,9 @@ pub struct TrackedSegment {
     /// Filter clause (as canonical JSON) → the documents of this segment
     /// that pass it. See [`Self::filter_set`].
     filter_sets: Mutex<HashMap<String, Arc<DocSet>>>,
+    /// Field → whether its string column holds exactly each document's own
+    /// `_id`. See [`Self::id_column`].
+    id_columns: Mutex<HashMap<String, bool>>,
 }
 
 /// A pre-filter with fewer than one passing document per this many is
@@ -589,7 +594,86 @@ impl TrackedSegment {
             ledger,
             tenant: tenant.to_string(),
             filter_sets: Mutex::new(HashMap::new()),
+            id_columns: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// `field`'s string column when it is an index of this segment's
+    /// document ids: every document holds exactly one value for `field`,
+    /// equal to its own `_id`. The column's sorted dictionary is then the
+    /// segment's documents in `_id` order, each term naming one document,
+    /// so an `_id`-ordered page can seek to its cursor instead of sorting
+    /// every match ([`IdOrderPlan`]). The turbopuffer port writes every row's
+    /// id into an `id` keyword field (Kosha cannot filter on the key), so
+    /// its namespaces have one.
+    ///
+    /// Checked once per open segment, one pass over the dictionary (a term,
+    /// a doc-store id, a compare per document), and remembered; a mismatch
+    /// usually shows on the first term. `None` also when `field` has a
+    /// numeric column, which a `range` on it would read instead, or a list
+    /// term, which a `range` compares by element.
+    fn id_column(
+        &self,
+        field: &str,
+    ) -> Result<Option<Arc<kosha_segment::filter_columns::FilterColumn>>, KoshaError> {
+        use kosha_core::FilterColumnKind;
+        use kosha_segment::filter_columns::FilterColumn;
+        use kosha_segment::filter_eval::resolve_column;
+
+        let known = self.id_columns.lock().unwrap().get(field).copied();
+        if known == Some(false) {
+            return Ok(None);
+        }
+        // `mark_in_range`'s resolution order: integer, float, then string.
+        for kind in [FilterColumnKind::Integer, FilterColumnKind::Float] {
+            if resolve_column(&self.reader, field, kind)?.is_some() {
+                self.remember_id_column(field, false);
+                return Ok(None);
+            }
+        }
+        let Some(column) = resolve_column(&self.reader, field, FilterColumnKind::String)? else {
+            self.remember_id_column(field, false);
+            return Ok(None);
+        };
+        if known == Some(true) {
+            return Ok(Some(column));
+        }
+        let FilterColumn::String(c) = &*column else {
+            self.remember_id_column(field, false);
+            return Ok(None);
+        };
+        let doc_count = self.reader.doc_count() as usize;
+        let mut holds = c.term_count() == doc_count && c.docs().len() == doc_count;
+        if holds {
+            for ord in 0..c.term_count() as u32 {
+                let term = c.term(ord);
+                let Some(doc) = c.single_doc(ord) else {
+                    holds = false;
+                    break;
+                };
+                // No id in the doc store (not loaded, or unreadable): not a
+                // verdict about the column, so nothing is remembered.
+                let Some(meta) = self.reader.doc_meta(doc) else {
+                    return Ok(None);
+                };
+                if meta.doc_id != term || term.trim_start().starts_with('[') {
+                    holds = false;
+                    break;
+                }
+            }
+        }
+        // `doc_count` distinct terms, each naming one document whose id it
+        // is: distinct ids, so distinct documents, so every document once.
+        self.remember_id_column(field, holds);
+        Ok(holds.then_some(column))
+    }
+
+    fn remember_id_column(&self, field: &str, holds: bool) {
+        let mut known = self.id_columns.lock().unwrap();
+        if known.len() >= MAX_FILTER_SETS_PER_SEGMENT {
+            known.clear();
+        }
+        known.insert(field.to_string(), holds);
     }
 
     /// The documents of this segment that pass `clause`, evaluated once and
@@ -8134,6 +8218,15 @@ pub struct SearchPhaseStats {
     /// put every value outside the query's `range` (#702), where the filter
     /// blooms alone would have kept them.
     pub segments_pruned_by_range: usize,
+    /// Segments that answered an `_id`-ordered filter-only page by seeking
+    /// their id-valued column to the cursor (see [`IdOrderPlan`]) instead
+    /// of collecting every match.
+    pub id_order_segments: usize,
+    /// Dictionary entries those segments walked: the page, the documents
+    /// the rest of the filter or a delete rejected on the way, and the
+    /// capped count past the page. Bounded by the page and the
+    /// `total_hits` cap, not by the rows after the cursor.
+    pub id_order_docs_visited: usize,
     /// Whether segments shared one top-k floor and were visited in
     /// descending order of their score ceiling (issue #248). Only plain
     /// ranked lexical queries over more than one segment do.
@@ -8247,6 +8340,10 @@ struct OpenStatsCollector {
     wand_segments_skipped: AtomicUsize,
     /// See [`SearchPhaseStats::segments_pruned_by_range`].
     segments_pruned_by_range: AtomicUsize,
+    /// See [`SearchPhaseStats::id_order_segments`].
+    id_order_segments: AtomicUsize,
+    /// See [`SearchPhaseStats::id_order_docs_visited`].
+    id_order_docs_visited: AtomicUsize,
     /// See [`SearchPhaseStats::and_join_early_exits`].
     and_join_early_exits: AtomicUsize,
     /// See [`SearchPhaseStats::and_join_members_past_cap`].
@@ -8314,6 +8411,9 @@ pub struct Searcher {
     /// [`Searcher::with_knn_segment_prune`]. Default from
     /// `KOSHA_KNN_SEGMENT_PRUNE`.
     knn_segment_prune: bool,
+    /// The `_id`-order paging paths ([`IdOrderPlan`]); see
+    /// [`Searcher::with_id_order_paging`]. Always on outside tests.
+    id_order_paging: bool,
     /// Per-segment rescoring counters (#381): see
     /// [`Searcher::with_knn_rescore_stats`]. Default from
     /// `KOSHA_KNN_RESCORE_STATS`, off.
@@ -8535,6 +8635,7 @@ impl Searcher {
             namespace_centroids: Mutex::new(NamespaceCentroidCache::default()),
             namespace_centroid_source: None,
             knn_segment_prune: knn_segment_prune_from_env(),
+            id_order_paging: true,
             knn_rescore_stats: knn_rescore_stats_from_env(),
             knn_rabitq_budget_fraction: knn_rabitq_budget_fraction_from_env(),
         }
@@ -8978,6 +9079,15 @@ impl Searcher {
     /// on). The plan, and so every result, is the same either way.
     pub fn with_knn_segment_prune(mut self, on: bool) -> Self {
         self.knn_segment_prune = on;
+        self
+    }
+
+    /// Test/bench hook: `false` sends `_id`-ordered filter-only pages down
+    /// the general path ([`IdOrderPlan`]), so tests can compare the two and
+    /// benches can measure both. The pages are the same either way.
+    #[doc(hidden)]
+    pub fn with_id_order_paging(mut self, on: bool) -> Self {
+        self.id_order_paging = on;
         self
     }
 
@@ -10926,6 +11036,34 @@ impl Searcher {
             Some(open_stats),
         )?;
 
+        let segment_tombstones = tombstones
+            .and_then(|t| t.get(&entry.segment_id))
+            .filter(|seqs| !seqs.is_empty());
+
+        // An `_id`-ordered page whose filter seeks an id column: answered
+        // from the column's dictionary, never evaluating the full filter
+        // (which changes with every cursor) or visiting every match.
+        if let (Some(plan), Some(cap), false) = (
+            filter_keys.id_order.as_ref(),
+            count_budget,
+            count_only_segment,
+        ) {
+            if let Some(seek) = plan.seek.as_ref().filter(|_| self.id_order_paging) {
+                if let Some(output) = id_order_seek_segment(
+                    &reader,
+                    query,
+                    plan,
+                    seek,
+                    cap,
+                    segment_tombstones,
+                    corpus,
+                    open_stats,
+                )? {
+                    return Ok(output);
+                }
+            }
+        }
+
         // ── Which documents of this segment may be a hit at all ──
         // The filter is resolved to a set up front (cached on the segment,
         // see `TrackedSegment::filter_set`) and deleted documents are
@@ -10938,9 +11076,6 @@ impl Searcher {
             (Some(clause), Some(key)) => Some(reader.filter_set(key, clause)?),
             _ => None,
         };
-        let segment_tombstones = tombstones
-            .and_then(|t| t.get(&entry.segment_id))
-            .filter(|seqs| !seqs.is_empty());
         // The pre-filter: the filter's documents less this request's
         // deleted ones, so a candidate costs one bit test either way. The
         // cached set is shared, so the deletes go into a copy.
@@ -12634,7 +12769,25 @@ impl Searcher {
                 let effective_k_pre = query.collect_depth();
                 let has_cursor_pre = query.search_after.as_ref().is_some_and(|a| !a.is_empty());
                 let group_cap_pre = GroupCap::for_query(query, sort_value_fields);
-                let col_topk = if !filter_only_no_hits
+                // `_id` order alone: the plan's `k`-bounded heap, with or
+                // without a cursor (an id-column seek already answered
+                // the segments it can).
+                let id_topk = filter_keys
+                    .id_order
+                    .as_ref()
+                    .filter(|_| self.id_order_paging && !filter_only_no_hits)
+                    .map(|plan| {
+                        select_filter_only_id_topk(
+                            &reader,
+                            set,
+                            plan.descending,
+                            plan.cursor.as_deref(),
+                            plan.k,
+                        )
+                    });
+                let col_topk = if id_topk.is_some() {
+                    id_topk
+                } else if !filter_only_no_hits
                     && columnar_filters
                     && query.rank_by.is_none()
                     && !has_cursor_pre
@@ -15350,6 +15503,9 @@ impl Searcher {
             open_stats.wand_segments_skipped.load(Ordering::Relaxed);
         phase_stats.segments_pruned_by_range =
             open_stats.segments_pruned_by_range.load(Ordering::Relaxed);
+        phase_stats.id_order_segments = open_stats.id_order_segments.load(Ordering::Relaxed);
+        phase_stats.id_order_docs_visited =
+            open_stats.id_order_docs_visited.load(Ordering::Relaxed);
         phase_stats.and_join_early_exits = open_stats.and_join_early_exits.load(Ordering::Relaxed);
         phase_stats.and_join_members_past_cap =
             open_stats.and_join_members_past_cap.load(Ordering::Relaxed);
@@ -18287,6 +18443,8 @@ struct FilterKeys {
     query: Option<String>,
     /// `SearchQuery::knn.filter`.
     knn: Option<String>,
+    /// The request is an `_id`-ordered filter-only page; see [`IdOrderPlan`].
+    id_order: Option<IdOrderPlan>,
 }
 
 impl FilterKeys {
@@ -18299,7 +18457,368 @@ impl FilterKeys {
                 .as_ref()
                 .and_then(|knn| knn.filter.as_ref())
                 .and_then(key),
+            id_order: IdOrderPlan::for_query(query),
         }
+    }
+}
+
+/// A filter-only request ordered by `_id` alone: how a client walks a
+/// namespace page by page. The turbopuffer port sends `filter: id > cursor,
+/// sort: [_id asc]` (`iter_rows`, the backfill's verify); an OpenSearch
+/// client sends `search_after: [cursor], sort: [_id]`.
+///
+/// Each segment's page is its first `k` matching documents after the
+/// cursor in `_id` order. The general path finds them by building a
+/// candidate (an owned id, a hash entry, a score) for *every* match and
+/// cutting to `k` afterwards, so a page costs the rows still ahead of the
+/// cursor: ~45 ns each, ~2 s a page on a 62M-row namespace, and the walk is
+/// quadratic in the namespace size. With the plan, a segment does work in
+/// proportion to the page instead:
+///
+/// * `seek`: a required `range` on a field whose column holds each
+///   document's own `_id` ([`TrackedSegment::id_column`]) is an ordinal
+///   range in that column's sorted dictionary. The segment walks it from
+///   the cursor, taking the next `k` documents the rest of the filter and
+///   the deletes let through, then counts on only as far as the
+///   `total_hits` cap ([`id_order_seek_segment`]).
+/// * otherwise, the filter's set is scanned once with a `k`-bounded heap
+///   on `_id` ([`select_filter_only_id_topk`]): still every match, but a
+///   pointer compare each, with no allocation.
+///
+/// The page is the same either way: `_id` order is byte order, which is
+/// the dictionary's order and the cursor comparison's.
+#[derive(Debug, Clone)]
+struct IdOrderPlan {
+    descending: bool,
+    /// The `search_after` cursor (exactly one value).
+    cursor: Option<String>,
+    /// Hits each segment hands back: `max_results` after a cursor (`from`
+    /// no longer applies), otherwise `from + max_results`.
+    k: usize,
+    seek: Option<IdSeek>,
+}
+
+/// The filter of an [`IdOrderPlan`] split into the `range` clauses on one
+/// field, which become an ordinal range of that field's column, and the
+/// rest, which is evaluated (and cached per segment) as usual. The rest is
+/// the same on every page of a walk, so it is evaluated once per segment;
+/// the full filter changes with every cursor.
+#[derive(Debug, Clone)]
+struct IdSeek {
+    field: String,
+    bounds: Vec<kosha_core::RangeBound>,
+    /// The rest of the filter and its cache key; `None` matches everything.
+    rest: Option<(String, FilterClause)>,
+}
+
+impl IdOrderPlan {
+    fn for_query(query: &SearchQuery) -> Option<Self> {
+        let descending = id_sort_order(&query.sort)?;
+        let plain = query.query_text.trim().is_empty()
+            && query.wildcard.is_none()
+            && query.fuzzy.is_none()
+            && query.match_bool_prefix.is_none()
+            && query.match_phrase.is_none()
+            && query.knn.is_none()
+            && query.sparse_knn.is_none()
+            && query.rank_by.is_none()
+            && query.rank.is_none()
+            && query.mode.is_none()
+            && query.rerank.is_none()
+            && query.collapse.is_none()
+            && query.limit_per.is_none()
+            && query.aggs.is_empty();
+        let filter = query.filter.as_ref()?;
+        if !plain {
+            return None;
+        }
+        let cursor = match query.search_after.as_deref() {
+            None | Some([]) => None,
+            Some([one]) => Some(one.clone()),
+            Some(_) => return None,
+        };
+        let k = if cursor.is_some() {
+            query.max_results
+        } else {
+            query.collect_depth()
+        };
+        if k == 0 {
+            return None;
+        }
+        Some(Self {
+            descending,
+            cursor,
+            k,
+            seek: IdSeek::split(filter),
+        })
+    }
+}
+
+impl IdSeek {
+    fn split(filter: &FilterClause) -> Option<Self> {
+        // A `range` naming one field; several fields in one `range` are
+        // alternatives, as in `term`.
+        fn single(clause: &FilterClause) -> Option<(&String, &kosha_core::RangeBound)> {
+            match clause {
+                FilterClause::Range { range } if range.len() == 1 => range.iter().next(),
+                _ => None,
+            }
+        }
+        if let Some((field, bound)) = single(filter) {
+            return Some(Self {
+                field: field.clone(),
+                bounds: vec![bound.clone()],
+                rest: None,
+            });
+        }
+        let FilterClause::Bool { bool: b } = filter else {
+            return None;
+        };
+        // `must` clauses intersect whatever else the bool holds, so taking
+        // some out and intersecting them back is the same filter.
+        let field = b.must.iter().find_map(single)?.0.clone();
+        let (mut bounds, mut must) = (Vec::new(), Vec::new());
+        for clause in &b.must {
+            match single(clause) {
+                Some((f, bound)) if *f == field => bounds.push(bound.clone()),
+                _ => must.push(clause.clone()),
+            }
+        }
+        let rest =
+            (!must.is_empty() || !b.must_not.is_empty() || !b.should.is_empty()).then(|| {
+                FilterClause::Bool {
+                    bool: kosha_core::BoolFilter {
+                        must,
+                        must_not: b.must_not.clone(),
+                        should: b.should.clone(),
+                        minimum_should_match: b.minimum_should_match,
+                    },
+                }
+            });
+        let rest = match rest {
+            Some(clause) => Some((serde_json::to_string(&clause).ok()?, clause)),
+            None => None,
+        };
+        Some(Self {
+            field,
+            bounds,
+            rest,
+        })
+    }
+}
+
+/// `Some(descending)` when `sort` is `_id` alone.
+fn id_sort_order(sort: &[SortSpec]) -> Option<bool> {
+    let [spec] = sort else {
+        return None;
+    };
+    if spec.geo_distance.is_some() || spec.fields.len() != 1 {
+        return None;
+    }
+    let (field, order) = spec.fields.iter().next()?;
+    (field == "_id").then(|| order.order == "desc")
+}
+
+/// One segment's page of an [`IdOrderPlan`] with a `seek`, when `seek.field`
+/// is an id column of the segment ([`TrackedSegment::id_column`]); `None`
+/// when it is not, and the segment takes the general path.
+///
+/// The output is the general path's: the first `k` live matches after the
+/// cursor, scored as filter-only hits are, and `total_hits` counted exactly
+/// up to `cap + 1`. Counting stops there with `hits_capped`, which only
+/// ever happens when the namespace total is over `cap` anyway, so the
+/// reported total (`cap`, `gte`) is unchanged.
+#[allow(clippy::too_many_arguments)]
+fn id_order_seek_segment(
+    reader: &Arc<TrackedSegment>,
+    query: &SearchQuery,
+    plan: &IdOrderPlan,
+    seek: &IdSeek,
+    cap: usize,
+    dead: Option<&HashSet<u32>>,
+    corpus: Option<&Arc<CorpusStats>>,
+    open_stats: &OpenStatsCollector,
+) -> Result<Option<Option<SegmentOutput>>, KoshaError> {
+    use kosha_segment::filter_columns::FilterColumn;
+
+    if !reader.has_filter_columns() {
+        return Ok(None);
+    }
+    let Some(column) = reader.id_column(&seek.field)? else {
+        return Ok(None);
+    };
+    let FilterColumn::String(c) = &*column else {
+        return Ok(None);
+    };
+    // The filter's own ordinal range, narrowed per bound as
+    // `mark_string_range` does.
+    let mut range = 0..c.term_count() as u32;
+    let mut narrow = |r: std::ops::Range<u32>| {
+        let start = range.start.max(r.start);
+        range = start..range.end.min(r.end).max(start);
+    };
+    for bound in &seek.bounds {
+        if let Some(b) = bound.gte.as_deref() {
+            narrow(c.ordinal_range(Some((b, true)), None));
+        }
+        if let Some(b) = bound.gt.as_deref() {
+            narrow(c.ordinal_range(Some((b, false)), None));
+        }
+        if let Some(b) = bound.lte.as_deref() {
+            narrow(c.ordinal_range(None, Some((b, true))));
+        }
+        if let Some(b) = bound.lt.as_deref() {
+            narrow(c.ordinal_range(None, Some((b, false))));
+        }
+    }
+    let rest = match &seek.rest {
+        Some((key, clause)) => Some(reader.filter_set(key, clause)?),
+        None => None,
+    };
+    let live = |doc: u32| {
+        rest.as_ref().is_none_or(|set| set.contains(doc)) && dead.is_none_or(|d| !d.contains(&doc))
+    };
+    // The page: strictly after the cursor in the sort direction.
+    let page = match plan.cursor.as_deref() {
+        None => range.clone(),
+        Some(after) if plan.descending => {
+            range.start
+                ..range
+                    .end
+                    .min(c.ordinal_range(None, Some((after, false))).end)
+        }
+        Some(after) => {
+            range
+                .start
+                .max(c.ordinal_range(Some((after, false)), None).start)..range.end
+        }
+    };
+    let page = page.start..page.end.max(page.start);
+    // Before the cursor: still matches, so still counted.
+    let before = if plan.descending {
+        page.end..range.end
+    } else {
+        range.start..page.start
+    };
+    let limit = cap.saturating_add(1);
+    let mut picked: Vec<u32> = Vec::with_capacity(plan.k.min(page.len()));
+    let (mut count, mut visited) = (0usize, 0usize);
+    let mut walk = |ords: &mut dyn Iterator<Item = u32>, take: bool| {
+        for ord in ords {
+            if count >= limit && (!take || picked.len() >= plan.k) {
+                break;
+            }
+            visited += 1;
+            let Some(doc) = c.single_doc(ord) else {
+                continue;
+            };
+            if live(doc) {
+                count += 1;
+                if take && picked.len() < plan.k {
+                    picked.push(doc);
+                }
+            }
+        }
+    };
+    if plan.descending {
+        walk(&mut page.clone().rev(), true);
+    } else {
+        walk(&mut page.clone(), true);
+    }
+    walk(&mut before.clone(), false);
+    open_stats.id_order_segments.fetch_add(1, Ordering::Relaxed);
+    open_stats
+        .id_order_docs_visited
+        .fetch_add(visited, Ordering::Relaxed);
+    if count == 0 {
+        // The general path's answer for a segment nothing passes.
+        return Ok(Some(None));
+    }
+    let scorer = segment_scorer(query, reader, corpus);
+    let mut candidates = Vec::with_capacity(picked.len());
+    for doc_seq in picked {
+        let Some(meta) = reader.doc_meta(doc_seq) else {
+            continue;
+        };
+        candidates.push(HitCandidate {
+            reader: Arc::clone(reader),
+            doc_seq,
+            doc_id: DocumentId(meta.doc_id.to_owned()),
+            score: scorer.score_term(1, scorer.match_all_doc_frequency(), meta.field_length),
+            distance: None,
+            sort_values: Vec::new(),
+            rank_details: None,
+        });
+    }
+    Ok(Some(Some(SegmentOutput {
+        candidates,
+        vector_candidates: Vec::new(),
+        aggs: HashMap::new(),
+        total_hits: count,
+        hits_capped: count >= limit,
+        prefix_expansions_truncated: false,
+        knn_segment_degraded: None,
+        knn_failed_segment: None,
+    })))
+}
+
+/// The first `k` documents of `set` after `cursor` in `_id` order (byte
+/// order; descending when asked), ties on equal ids broken by `doc_seq`:
+/// one pass with a `k`-bounded heap of borrowed ids, so no per-match
+/// allocation. Every one of them is a page candidate the general path
+/// would have built, so the segment's cut is unchanged.
+fn select_filter_only_id_topk(
+    reader: &SegmentReader,
+    set: &DocSet,
+    descending: bool,
+    cursor: Option<&str>,
+    k: usize,
+) -> Vec<u32> {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    let after = |id: &str| match cursor {
+        None => true,
+        Some(c) if descending => id < c,
+        Some(c) => id > c,
+    };
+    if descending {
+        // Keep the `k` largest: a min-heap whose top is the first to drop.
+        let mut heap: BinaryHeap<Reverse<(&str, Reverse<u32>)>> = BinaryHeap::with_capacity(k + 1);
+        for doc_seq in set.iter() {
+            let Some(meta) = reader.doc_meta(doc_seq) else {
+                continue;
+            };
+            if !after(meta.doc_id) {
+                continue;
+            }
+            let item = Reverse((meta.doc_id, Reverse(doc_seq)));
+            if heap.len() < k {
+                heap.push(item);
+            } else if heap.peek().is_some_and(|top| item < *top) {
+                heap.pop();
+                heap.push(item);
+            }
+        }
+        heap.into_iter().map(|Reverse((_, Reverse(d)))| d).collect()
+    } else {
+        let mut heap: BinaryHeap<(&str, u32)> = BinaryHeap::with_capacity(k + 1);
+        for doc_seq in set.iter() {
+            let Some(meta) = reader.doc_meta(doc_seq) else {
+                continue;
+            };
+            if !after(meta.doc_id) {
+                continue;
+            }
+            let item = (meta.doc_id, doc_seq);
+            if heap.len() < k {
+                heap.push(item);
+            } else if heap.peek().is_some_and(|top| item < *top) {
+                heap.pop();
+                heap.push(item);
+            }
+        }
+        heap.into_iter().map(|(_, d)| d).collect()
     }
 }
 
