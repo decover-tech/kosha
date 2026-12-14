@@ -53,6 +53,24 @@ pub fn record_rebase_abort(reason: RebaseAbortReason) {
     REBASE_ABORTS[reason as usize].fetch_add(1, Ordering::Relaxed);
 }
 
+static REBASE_CARRIES: AtomicU64 = AtomicU64::new(0);
+static REBASE_CARRIED_DELETES: AtomicU64 = AtomicU64::new(0);
+
+/// A rebase carried `deletes` remote deletes from locally compacted
+/// segments onto their merge outputs (instead of aborting).
+pub fn record_rebase_carry(deletes: u64) {
+    REBASE_CARRIES.fetch_add(1, Ordering::Relaxed);
+    REBASE_CARRIED_DELETES.fetch_add(deletes, Ordering::Relaxed);
+}
+
+/// `(rebases that carried, deletes carried)`.
+pub fn rebase_carries() -> (u64, u64) {
+    (
+        REBASE_CARRIES.load(Ordering::Relaxed),
+        REBASE_CARRIED_DELETES.load(Ordering::Relaxed),
+    )
+}
+
 /// `(reason, count)` for every reason, in [`RebaseAbortReason::ALL`] order.
 pub fn rebase_aborts() -> [(&'static str, u64); RebaseAbortReason::ALL.len()] {
     RebaseAbortReason::ALL.map(|r| {
