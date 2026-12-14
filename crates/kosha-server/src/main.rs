@@ -6633,6 +6633,13 @@ impl AppState {
         {
             return None;
         }
+        // A cached reader that lost `doc_store.offsets` to the disk cache
+        // locates no record until the file is local again (OS2): writes,
+        // deletes and merges read records through those readers, so the
+        // segment is not complete for them.
+        if kosha_segment::doc_index_sidecar_wanted(seg_path) {
+            return None;
+        }
         let footer = SegmentReader::read_footer(seg_path).ok();
         if !filter_index_complete_for(seg_path, footer.as_ref()) {
             return None;
@@ -7110,7 +7117,10 @@ impl AppState {
         request: &Arc<RequestHydration>,
         with_vectors: impl Fn(&Path) -> bool,
     ) -> (usize, u64) {
-        let (mut files, mut bytes) = self.ensure_files_local(seg_paths, "doc_store.bin", request);
+        let (mut files, mut bytes) = self.ensure_doc_index_sidecars_local(seg_paths, request);
+        let (f, b) = self.ensure_files_local(seg_paths, "doc_store.bin", request);
+        files += f;
+        bytes += b;
         let with_sidecar: Vec<PathBuf> = seg_paths
             .iter()
             .filter(|p| with_vectors(p))
@@ -7122,6 +7132,37 @@ impl AppState {
             files += f;
             bytes += b;
         }
+        (files, bytes)
+    }
+
+    /// Fetch `doc_store.offsets` again for the segments in `seg_paths` whose
+    /// cached reader lost it to a disk-cache eviction
+    /// ([`kosha_segment::doc_index_sidecar_wanted`]): a reader reads each
+    /// record's span from that file on demand, so without it no document of
+    /// the segment can be located, ranged or whole. Only such segments are
+    /// asked for (one small file each, ~58 B per document); the scoring
+    /// hydration does not re-check a cached segment's sidecar.
+    #[cfg(feature = "s3")]
+    fn ensure_doc_index_sidecars_local(
+        &self,
+        seg_paths: &[PathBuf],
+        request: &Arc<RequestHydration>,
+    ) -> (usize, u64) {
+        let wanted: Vec<PathBuf> = seg_paths
+            .iter()
+            .filter(|p| kosha_segment::doc_index_sidecar_wanted(p))
+            .cloned()
+            .collect();
+        if wanted.is_empty() {
+            return (0, 0);
+        }
+        let (files, bytes) = self.ensure_files_local(&wanted, "doc_store.offsets", request);
+        eprintln!(
+            "doc store: re-fetched doc_store.offsets of {files}/{} segment(s) whose cached \
+             reader lost it to a disk-cache eviction ({bytes} bytes){}",
+            wanted.len(),
+            request_id()
+        );
         (files, bytes)
     }
 
@@ -7145,6 +7186,15 @@ impl AppState {
     ) -> doc_spans::PageFetchStats {
         let mut stats = doc_spans::PageFetchStats::default();
         let mut fallback_error = None;
+        // Before any span is planned: a segment whose reader lost its
+        // offsets sidecar can locate no record (ranged or whole).
+        let seg_dirs: Vec<PathBuf> = pages.iter().map(|p| p.segment_dir.to_path_buf()).collect();
+        let (files, bytes) = self.ensure_doc_index_sidecars_local(&seg_dirs, request);
+        if files > 0 {
+            stats.rounds += 1;
+            stats.whole_files += files as u64;
+            stats.whole_bytes += bytes;
+        }
         let whole: Vec<PathBuf> = match (mode, &self.s3_storage) {
             (_, None) => return stats,
             (doc_spans::ReadMode::Whole, Some(_)) => {
@@ -7190,8 +7240,8 @@ impl AppState {
             };
             let (files, bytes) = self.ensure_doc_store_local(&whole, request, page_reads_vectors);
             stats.rounds += 1;
-            stats.whole_files = files as u64;
-            stats.whole_bytes = bytes;
+            stats.whole_files += files as u64;
+            stats.whole_bytes += bytes;
             // Legacy segments (no span index) go whole by design and carry
             // no error; only a failed range is logged.
             if let Some(error) = fallback_error {

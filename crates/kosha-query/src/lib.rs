@@ -1291,10 +1291,12 @@ pub fn approx_segment_bytes(seg_dir: &std::path::Path, load_vectors: bool) -> u6
         .saturating_add(inverted_bytes)
         .saturating_add(kosha_segment::tier_metadata_heap_bytes(seg_dir));
 
-    // Resident: the offsets index (lazy) or the whole store (legacy eager).
+    // Resident: the offsets index (lazy; its ids and field lengths, not
+    // the record spans it reads from the sidecar on demand) or the whole
+    // store (legacy eager).
     let doc_offsets = size("doc_store.offsets");
     total = total.saturating_add(if doc_offsets > 0 {
-        doc_offsets
+        kosha_segment::doc_index_resident_bytes(seg_dir).unwrap_or(doc_offsets)
     } else {
         size("doc_store.bin")
     });
@@ -22705,7 +22707,11 @@ mod tests {
         let expected = |d: &std::path::Path, load_vectors: bool| -> u64 {
             let mut t = on_disk(d, "footer.json")
                 + on_disk(d, "inverted.idx")
+                // The sidecar minus its header and the 12 span bytes per
+                // record that stay on disk (read per hydrated document).
                 + on_disk(d, "doc_store.offsets")
+                - 4
+                - 12 * u64::from(SegmentReader::read_footer(d).unwrap().doc_count)
                 + SegmentReader::read_footer(d)
                     .unwrap()
                     .filter_files_for(None)

@@ -21,8 +21,8 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
 use instant_distance::{Builder, HnswMap, Point, Search};
 use kosha_core::{
@@ -9717,45 +9717,318 @@ impl kosha_core::fuzzy::SortedTerms for TermDictionary<'_> {
 
 // ─── Segment reader ─────────────────────────────────────────────────────────
 
-/// A document's location within `doc_store.bin`, plus the small scalar
-/// fields (`doc_id`, `field_length`) that scoring needs constantly. Read
-/// from the `doc_store.offsets` sidecar — proportional to document *count*,
-/// never document *content* size.
+/// The per-document index parsed from `doc_store.offsets`: what scoring
+/// reads for every candidate (`doc_id`, `field_length`) stays resident;
+/// each record's byte span in `doc_store.bin` (`offset` u64 + `length`
+/// u32, 12 of the sidecar's 20 fixed bytes per document) does not. Spans
+/// are read only for the documents a page hydrates, with a positional read
+/// of the sidecar through the file handle opened at parse time (see
+/// [`DocSpans`]).
 ///
 /// Doc ids live in [`DocIndex::ids_pool`], one contiguous allocation for
 /// the whole segment, not a heap `String` per document: a 1M-doc namespace
 /// used to pay ~1M small allocations (plus per-`String` header overhead)
 /// just to open its offsets sidecars — measured as a first-class share of
 /// cold `open_total_ms` on staging.
-struct DocIndexEntry {
-    id_off: u32,
-    id_len: u32,
-    field_length: u32,
-    offset: u64,
-    length: u32,
+///
+/// Resident: 8 B per document plus the id bytes (was 24 B plus the ids).
+/// On a 284K-document Haven-shaped segment that is 19.3 -> ~13 MiB.
+struct DocIndex {
+    /// Every document's id, concatenated, in `doc_seq` order.
+    ids_pool: String,
+    /// `id_ends[i]`: end of document `i`'s id in `ids_pool` (its start is
+    /// `id_ends[i - 1]`, or 0).
+    id_ends: Vec<u32>,
+    field_lengths: Vec<u32>,
+    /// The length `doc_store.bin` has when complete: the last record's end.
+    complete_len: u64,
+    spans: DocSpans,
 }
 
-/// Arena-backed per-document index parsed from `doc_store.offsets`.
-struct DocIndex {
-    /// Every document's id, concatenated. Entries slice into this by
-    /// `(id_off, id_len)` — see [`DocIndex::id`].
-    ids_pool: String,
-    entries: Vec<DocIndexEntry>,
+/// Where a [`DocIndex`] reads record spans from.
+enum DocSpans {
+    /// From the sidecar on demand. Record `i` starts at
+    /// `4 + 20 * i + id_ends[i - 1]` (header, then `id_len` u32, id bytes,
+    /// `field_length` u32, `offset` u64, `length` u32 per record), so its
+    /// `offset` sits at `12 + 20 * i + id_ends[i]`. Exact because the pool
+    /// holds the sidecar's id bytes unchanged (checked at parse).
+    Sidecar(Arc<SidecarHandle>),
+    /// Held resident (16 B per document): the index was parsed from bytes
+    /// with no file behind them (rebuilt from `doc_store.bin`), or an id
+    /// was not valid UTF-8 so the pool's lengths differ from the file's.
+    Resident(Vec<(u64, u32)>),
+}
+
+/// The open `doc_store.offsets` a [`DocIndex`] reads spans through.
+///
+/// The handle the index was parsed from is kept, so span reads cost one
+/// `pread`, until the disk cache removes the file (an LRU eviction, or the
+/// segment's or namespace's directory going). That removal is reported
+/// through [`kosha_core::note_local_removal`] and drops the handle here
+/// ([`note_sidecar_removed`]): an unlinked sidecar must not keep holding
+/// disk the disk cache counts as freed, nor make the next hydration fetch
+/// a second copy beside it. The next span read reopens the file by path —
+/// the search path hydrates `doc_store.offsets` before any search that
+/// reads documents, and pins the segment for the request — and checks its
+/// length against the one parsed (segment files are immutable).
+struct SidecarHandle {
+    /// `<segment>/doc_store.offsets`.
+    path: PathBuf,
+    /// Its length when parsed.
+    len: u64,
+    file: Mutex<Option<Arc<fs::File>>>,
+}
+
+impl SidecarHandle {
+    /// Wrap the handle `file` (`len` bytes, parsed) and register it for
+    /// removal reports.
+    fn register(path: PathBuf, len: u64, file: fs::File) -> Arc<Self> {
+        ensure_local_removal_observer();
+        let handle = Arc::new(Self {
+            path,
+            len,
+            file: Mutex::new(Some(Arc::new(file))),
+        });
+        let dir = handle
+            .path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        let mut open = open_sidecars()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let slot = open.entry(dir).or_default();
+        slot.retain(|h| h.strong_count() > 0);
+        slot.push(Arc::downgrade(&handle));
+        drop(open);
+        handle
+    }
+
+    /// The open file, reopened by path after a removal dropped it.
+    fn file(&self) -> Result<Arc<fs::File>, KoshaError> {
+        let mut slot = self.file.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(file) = slot.as_ref() {
+            return Ok(Arc::clone(file));
+        }
+        // Transient: the search path fetches the file again for a reader
+        // that wants it ([`doc_index_sidecar_wanted`]); a request that runs
+        // before that lands, or whose fetch failed, may retry (503).
+        let file = fs::File::open(&self.path).map_err(|e| KoshaError::StorageUnavailable {
+            message: format!(
+                "{}: not local ({e}); it was removed from the disk cache after the segment \
+                 opened and has not been fetched again yet",
+                self.path.display()
+            ),
+            maybe_applied: false,
+        })?;
+        let len = file.metadata()?.len();
+        if len != self.len {
+            return Err(KoshaError::CorruptSegment(format!(
+                "{}: {len} bytes on disk, {} when the segment opened",
+                self.path.display(),
+                self.len
+            )));
+        }
+        let file = Arc::new(file);
+        *slot = Some(Arc::clone(&file));
+        Ok(file)
+    }
+
+    /// Drop the open file (the disk cache removed it).
+    fn close(&self) {
+        let closed = self
+            .file
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        drop(closed);
+    }
+
+    /// Whether the file is open.
+    fn is_open(&self) -> bool {
+        self.file
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+}
+
+impl Drop for SidecarHandle {
+    fn drop(&mut self) {
+        let Some(dir) = self.path.parent() else {
+            return;
+        };
+        let mut open = open_sidecars()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(slot) = open.get_mut(dir) {
+            slot.retain(|h| h.strong_count() > 0);
+            if slot.is_empty() {
+                open.remove(dir);
+            }
+        }
+    }
+}
+
+/// Whether a live reader of `segment_dir` lost its `doc_store.offsets` to
+/// the disk cache ([`note_sidecar_removed`]) and the file is not local: the
+/// caller that hydrates a page's documents must fetch the sidecar again
+/// before the reader can locate any record. Never true for a segment no
+/// reader holds, so it never adds a fetch a reader would not make. One
+/// lock and, only for such a reader, one `stat`.
+pub fn doc_index_sidecar_wanted(segment_dir: &Path) -> bool {
+    let closed = {
+        let open = open_sidecars()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        open.get(segment_dir).is_some_and(|slot| {
+            slot.iter()
+                .filter_map(std::sync::Weak::upgrade)
+                .any(|h| !h.is_open())
+        })
+    };
+    closed && !fs::metadata(segment_dir.join("doc_store.offsets")).is_ok_and(|m| m.len() > 0)
+}
+
+/// [`SegmentReader::doc_span`] calls whose sidecar read failed, process-wide.
+static DOC_SPAN_READ_FAILURES: AtomicU64 = AtomicU64::new(0);
+
+/// [`SegmentReader::doc_span`] calls whose sidecar read failed (each logged
+/// once per reader), since the process started.
+pub fn doc_span_read_failures() -> u64 {
+    DOC_SPAN_READ_FAILURES.load(Ordering::Relaxed)
+}
+
+/// Every [`SidecarHandle`] alive, by segment directory. One entry per open
+/// reader with a loaded doc index (bounded by the segment cache), removed
+/// when the reader drops.
+fn open_sidecars() -> &'static Mutex<HashMap<PathBuf, Vec<std::sync::Weak<SidecarHandle>>>> {
+    static OPEN: OnceLock<Mutex<HashMap<PathBuf, Vec<std::sync::Weak<SidecarHandle>>>>> =
+        OnceLock::new();
+    OPEN.get_or_init(Default::default)
+}
+
+/// The disk cache removed `path`: a `doc_store.offsets` (its segment's
+/// handles close) or a directory (handles of every segment under it close).
+/// Other files are ignored without touching the registry's lock: span
+/// files (in a `*.spans` directory) and segment files with an extension.
+fn note_sidecar_removed(path: &Path) {
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let handles: Vec<Arc<SidecarHandle>> = {
+        let open = open_sidecars()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if open.is_empty() {
+            return;
+        }
+        if file_name == "doc_store.offsets" {
+            match path.parent().and_then(|dir| open.get(dir)) {
+                Some(slot) => slot.iter().filter_map(std::sync::Weak::upgrade).collect(),
+                None => Vec::new(),
+            }
+        } else if Path::new(file_name).extension().is_some()
+            || path
+                .parent()
+                .and_then(Path::extension)
+                .is_some_and(|ext| ext == "spans")
+        {
+            Vec::new()
+        } else {
+            open.iter()
+                .filter(|(dir, _)| dir.starts_with(path))
+                .flat_map(|(_, slot)| slot.iter().filter_map(std::sync::Weak::upgrade))
+                .collect()
+        }
+    };
+    for handle in &handles {
+        handle.close();
+    }
+    // Dropped here, outside the registry's lock (a last reference runs
+    // `SidecarHandle::drop`, which takes it).
+    drop(handles);
+}
+
+/// The process's one [`kosha_core::observe_local_removals`] observer: the
+/// span listing cache and the open doc-store sidecars both need to hear
+/// of the disk cache's removals.
+fn on_local_removal(path: &Path) {
+    span_cache::note_removed(path);
+    note_sidecar_removed(path);
+}
+
+/// Register [`on_local_removal`]. Idempotent; reports once if another
+/// observer took the slot first.
+pub(crate) fn ensure_local_removal_observer() {
+    static REGISTERED: OnceLock<()> = OnceLock::new();
+    REGISTERED.get_or_init(|| {
+        if !kosha_core::observe_local_removals(on_local_removal) {
+            eprintln!(
+                "ERROR: kosha-segment could not observe disk cache removals (another observer \
+                 is registered); span listings and open doc-store sidecars may miss an eviction"
+            );
+        }
+    });
 }
 
 impl DocIndex {
+    fn len(&self) -> usize {
+        self.field_lengths.len()
+    }
+
     /// The length `doc_store.bin` has when complete: the last record's end.
     fn complete_len(&self) -> u64 {
-        self.entries
-            .last()
-            .map(|e| e.offset + e.length as u64)
-            .unwrap_or(0)
+        self.complete_len
     }
 
     fn id(&self, doc_seq: usize) -> Option<&str> {
-        let e = self.entries.get(doc_seq)?;
-        self.ids_pool
-            .get(e.id_off as usize..(e.id_off + e.id_len) as usize)
+        let end = *self.id_ends.get(doc_seq)? as usize;
+        let start = match doc_seq {
+            0 => 0,
+            _ => self.id_ends[doc_seq - 1] as usize,
+        };
+        self.ids_pool.get(start..end)
+    }
+
+    fn field_length(&self, doc_seq: usize) -> Option<u32> {
+        self.field_lengths.get(doc_seq).copied()
+    }
+
+    /// Document `doc_seq`'s `(offset, length)` in `doc_store.bin`;
+    /// `Ok(None)` out of range. `Err` only when the positional read of the
+    /// sidecar fails (the open handle's file is shorter than the parse saw,
+    /// or an I/O error).
+    fn span(&self, doc_seq: usize) -> Result<Option<(u64, u32)>, KoshaError> {
+        if doc_seq >= self.len() {
+            return Ok(None);
+        }
+        match &self.spans {
+            DocSpans::Resident(spans) => Ok(Some(spans[doc_seq])),
+            DocSpans::Sidecar(handle) => {
+                let pos = 12 + 20 * doc_seq as u64 + u64::from(self.id_ends[doc_seq]);
+                let mut buf = [0u8; 12];
+                if !span_cache::read_exact_at(&*handle.file()?, &mut buf, pos) {
+                    return Err(KoshaError::CorruptSegment(format!(
+                        "doc_store.offsets: cannot read the span of doc_seq {doc_seq} at byte {pos}"
+                    )));
+                }
+                let (offset, length) = buf.split_at(8);
+                Ok(Some((
+                    u64::from_le_bytes(offset.try_into().expect("8 bytes")),
+                    u32::from_le_bytes(length.try_into().expect("4 bytes")),
+                )))
+            }
+        }
+    }
+
+    /// Heap bytes this index holds.
+    fn heap_bytes(&self) -> usize {
+        let spans = match &self.spans {
+            DocSpans::Sidecar(_) => 0,
+            DocSpans::Resident(v) => v.capacity() * std::mem::size_of::<(u64, u32)>(),
+        };
+        self.ids_pool.capacity()
+            + (self.id_ends.capacity() + self.field_lengths.capacity()) * 4
+            + spans
     }
 }
 
@@ -11730,6 +12003,8 @@ pub struct SegmentReader {
     /// Per-field document lengths decoded from the norms lists (#249),
     /// dense by doc_seq, for the fields queries have asked about.
     field_lengths: Mutex<HashMap<String, Arc<Vec<u32>>>>,
+    /// Whether [`Self::doc_span`] has logged a sidecar read failure.
+    doc_span_failure_logged: AtomicBool,
     /// i8 columns rescore their best `k * vector_rescore_factor` probe
     /// candidates at full precision (#210); `0` disables. See
     /// [`vector_rescore_factor`].
@@ -11940,6 +12215,7 @@ impl SegmentReader {
             doc_vectors: Mutex::new(None),
             field_lengths: Mutex::new(HashMap::new()),
             vector_rescore_factor: vector_rescore_factor(),
+            doc_span_failure_logged: AtomicBool::new(false),
             multi_vectors: Mutex::new(HashMap::new()),
             multi_vector_cache: PostingsCache::new(
                 late_interaction_postings_cache_max_bytes(),
@@ -12079,6 +12355,16 @@ impl SegmentReader {
     /// #388; `Footer::doc_store_compression`).
     pub fn doc_store_compressed(&self) -> bool {
         self.footer.doc_store_compression.is_some()
+    }
+
+    /// Heap bytes of the loaded doc index (`doc_store.offsets` parsed): ids,
+    /// field lengths, and the spans when they are held resident. 0 while it
+    /// is not loaded, and for a legacy eager doc store.
+    pub fn doc_index_heap_bytes(&self) -> usize {
+        match self.doc_store.get() {
+            Some(DocStoreAccess::Lazy { index, .. }) => index.heap_bytes(),
+            _ => 0,
+        }
     }
 
     /// Bytes of the compressed doc store's dictionary held resident (0 for
@@ -15431,14 +15717,11 @@ impl SegmentReader {
                 doc_seq: r.doc_seq,
                 field_length: r.field_length,
             }),
-            DocStoreAccess::Lazy { index, .. } => {
-                let entry = index.entries.get(doc_seq as usize)?;
-                Some(DocMetaRef {
-                    doc_id: index.id(doc_seq as usize)?,
-                    doc_seq,
-                    field_length: entry.field_length,
-                })
-            }
+            DocStoreAccess::Lazy { index, .. } => Some(DocMetaRef {
+                doc_id: index.id(doc_seq as usize)?,
+                doc_seq,
+                field_length: index.field_length(doc_seq as usize)?,
+            }),
         }
     }
 
@@ -15504,7 +15787,7 @@ impl SegmentReader {
                 index,
                 decoder,
             } => {
-                let Some(entry) = index.entries.get(doc_seq as usize) else {
+                let Some((offset, length)) = index.span(doc_seq as usize)? else {
                     return Ok(None);
                 };
                 // The whole file when it is complete, else the sparse span
@@ -15514,15 +15797,15 @@ impl SegmentReader {
                     &self.segment_dir,
                     DOC_STORE_FILE,
                     index.complete_len(),
-                    entry.offset,
-                    entry.length as u64,
+                    offset,
+                    length as u64,
                     spans,
                 ) {
                     Some(buf) => buf,
                     None => {
                         let mut file = fs::File::open(doc_store_path)?;
-                        file.seek(SeekFrom::Start(entry.offset))?;
-                        let mut buf = vec![0u8; entry.length as usize];
+                        file.seek(SeekFrom::Start(offset))?;
+                        let mut buf = vec![0u8; length as usize];
                         file.read_exact(&mut buf)?;
                         buf
                     }
@@ -15533,16 +15816,35 @@ impl SegmentReader {
     }
 
     /// The document's exact byte span within `doc_store.bin`, from the
-    /// offsets sidecar — `None` for out-of-range `doc_seq` or `Eager`
+    /// offsets sidecar — `Ok(None)` for out-of-range `doc_seq` or `Eager`
     /// (legacy) segments, whose records are already fully resident. This is
     /// what lets a remote store serve one document with a ranged read of
-    /// `length` bytes instead of shipping the whole doc store.
+    /// `length` bytes instead of shipping the whole doc store. `Err` when
+    /// the sidecar cannot be read (removed from the disk cache and not
+    /// hydrated again, or an I/O error).
+    pub fn try_doc_span(&self, doc_seq: u32) -> Result<Option<(u64, u32)>, KoshaError> {
+        match self.doc_store_loaded()? {
+            DocStoreAccess::Eager(_) => Ok(None),
+            DocStoreAccess::Lazy { index, .. } => index.span(doc_seq as usize),
+        }
+    }
+
+    /// [`Self::try_doc_span`] with a read failure as `None`: logged once
+    /// per reader and counted ([`doc_span_read_failures`]). Production
+    /// paths that act on the span use `try_doc_span` and propagate.
     pub fn doc_span(&self, doc_seq: u32) -> Option<(u64, u32)> {
-        match self.doc_store_loaded().ok()? {
-            DocStoreAccess::Eager(_) => None,
-            DocStoreAccess::Lazy { index, .. } => {
-                let entry = index.entries.get(doc_seq as usize)?;
-                Some((entry.offset, entry.length))
+        match self.try_doc_span(doc_seq) {
+            Ok(span) => span,
+            Err(e) => {
+                DOC_SPAN_READ_FAILURES.fetch_add(1, Ordering::Relaxed);
+                if !self.doc_span_failure_logged.swap(true, Ordering::Relaxed) {
+                    eprintln!(
+                        "WARN: {}: doc span read failed (further failures on this reader \
+                         are only counted): {e}",
+                        self.segment_dir.display()
+                    );
+                }
+                None
             }
         }
     }
@@ -15605,8 +15907,11 @@ impl SegmentReader {
             // Eager record: local; its vectors only with the whole sidecar.
             return !vectors || self.has_local_doc_store();
         };
-        let Some(entry) = index.entries.get(doc_seq as usize) else {
-            return true;
+        let (offset, length) = match index.span(doc_seq as usize) {
+            Ok(Some(span)) => span,
+            Ok(None) => return true,
+            // The read that would serve it fails the same way.
+            Err(_) => return false,
         };
         let record_local =
             file_is_complete(&self.segment_dir.join(DOC_STORE_FILE), index.complete_len())
@@ -15615,7 +15920,7 @@ impl SegmentReader {
                     .get_or_insert_with(|| {
                         span_cache::SpanIndex::load(&self.segment_dir, DOC_STORE_FILE)
                     })
-                    .covers(entry.offset, entry.offset + entry.length as u64);
+                    .covers(offset, offset + length as u64);
         if !record_local {
             return false;
         }
@@ -15681,7 +15986,7 @@ impl SegmentReader {
         doc_seq: u32,
         bytes: &[u8],
     ) -> Result<Option<DocRecord>, KoshaError> {
-        let Some((_, length)) = self.doc_span(doc_seq) else {
+        let Some((_, length)) = self.try_doc_span(doc_seq)? else {
             return Ok(None);
         };
         if bytes.len() != length as usize {
@@ -16965,7 +17270,7 @@ pub const DOC_ID_FILES: [&str; 2] = ["footer.json", "doc_store.offsets"];
 pub fn segment_doc_ids(segment_dir: &Path) -> Result<Vec<(Box<str>, u32)>, KoshaError> {
     let footer = SegmentReader::read_footer(segment_dir)?;
     if let Some(index) = try_read_doc_index(segment_dir, footer.doc_count) {
-        return Ok((0..index.entries.len())
+        return Ok((0..index.len())
             .filter_map(|seq| Some((Box::<str>::from(index.id(seq)?), seq as u32)))
             .collect());
     }
@@ -16989,6 +17294,21 @@ pub fn doc_ids_readable(segment_dir: &Path) -> bool {
         return false;
     };
     doc_store_offsets_header_count(segment_dir) == Some(footer.doc_count)
+}
+
+/// What an open reader holds resident for `segment_dir`'s local
+/// `doc_store.offsets` (`None` when it is missing or has no header): the
+/// file minus its 4-byte header and the 12 span bytes per record that stay
+/// on disk ([`DocSpans::Sidecar`]). A compressed doc store's dictionary
+/// trailer is counted, as the decoder holds it. Header read only. A sidecar
+/// whose ids are not valid UTF-8 holds 16 B per record more than this
+/// ([`DocSpans::Resident`]); writers never produce one.
+pub fn doc_index_resident_bytes(segment_dir: &Path) -> Option<u64> {
+    let len = fs::metadata(segment_dir.join("doc_store.offsets"))
+        .ok()?
+        .len();
+    let doc_count = doc_store_offsets_header_count(segment_dir)?;
+    Some(len.saturating_sub(4 + 12 * u64::from(doc_count)))
 }
 
 /// Cheap, header-only version of [`doc_store_opens_lazily`] for checks that
@@ -17027,19 +17347,40 @@ fn try_read_doc_index_parts(
     expected_doc_count: u32,
 ) -> Option<(DocIndex, Vec<u8>)> {
     let path = segment_dir.join("doc_store.offsets");
-    let data = match fs::read(&path) {
-        Ok(data) => data,
-        Err(_) => return None, // missing sidecar: legacy segment, not an error
-    };
-    parse_doc_index_bytes(&data, &path, expected_doc_count)
+    // One handle for the parse and for the span reads after it, so both
+    // see the same inode even if the file is replaced or unlinked later.
+    let mut file = fs::File::open(&path).ok()?; // missing sidecar: legacy segment, not an error
+    let mut data = Vec::new();
+    if let Err(e) = file.read_to_end(&mut data) {
+        eprintln!(
+            "WARN: {}: read failed ({e}); falling back to full parse",
+            path.display()
+        );
+        return None;
+    }
+    parse_doc_index(&data, &path, expected_doc_count, Some(file))
 }
 
 /// The parse behind [`try_read_doc_index_parts`], over `doc_store.offsets`
-/// bytes already in memory (`path` names them in warnings).
+/// bytes already in memory (`path` names them in warnings). The index keeps
+/// every span resident: there is no file to read them back from.
 fn parse_doc_index_bytes(
     data: &[u8],
     path: &Path,
     expected_doc_count: u32,
+) -> Option<(DocIndex, Vec<u8>)> {
+    parse_doc_index(data, path, expected_doc_count, None)
+}
+
+/// Parse `doc_store.offsets` bytes. With `file` (the handle `data` was
+/// read from) the record spans are left on disk and read on demand
+/// ([`DocSpans::Sidecar`]); without it, or when an id is not valid UTF-8,
+/// they stay resident.
+fn parse_doc_index(
+    data: &[u8],
+    path: &Path,
+    expected_doc_count: u32,
+    file: Option<fs::File>,
 ) -> Option<(DocIndex, Vec<u8>)> {
     let mut cursor = data;
     if cursor.len() < 4 {
@@ -17058,7 +17399,14 @@ fn parse_doc_index_bytes(
         );
         return None;
     }
-    let mut entries = Vec::with_capacity(doc_count as usize);
+    // Positional reads need a thread-safe pread (`read_exact_at` seeks a
+    // shared cursor off unix) and a file of addressable size.
+    let mut file = file.filter(|_| cfg!(unix) && data.len() <= u32::MAX as usize);
+    let mut id_ends = Vec::with_capacity(doc_count as usize);
+    let mut field_lengths = Vec::with_capacity(doc_count as usize);
+    // Collected until the parse knows whether they can stay on disk; the
+    // old parse held 24 B per document at this point too.
+    let mut spans: Vec<(u64, u32)> = Vec::with_capacity(doc_count as usize);
     let mut ids_pool = String::new();
     for _ in 0..doc_count {
         // Fixed minimum per entry beyond the variable-length id: field_length
@@ -17079,22 +17427,44 @@ fn parse_doc_index_bytes(
             return None;
         }
         let id_bytes = read_bytes(&mut cursor, id_len);
-        let id_off = ids_pool.len() as u32;
-        ids_pool.push_str(&String::from_utf8_lossy(id_bytes));
-        let id_len = ids_pool.len() as u32 - id_off;
-        let field_length = read_u32_le(&mut cursor);
+        match std::str::from_utf8(id_bytes) {
+            Ok(id) => ids_pool.push_str(id),
+            Err(_) => {
+                // Lossy replacement changes the id's length, so file
+                // positions no longer follow from the pool.
+                file = None;
+                ids_pool.push_str(&String::from_utf8_lossy(id_bytes));
+            }
+        }
+        id_ends.push(ids_pool.len() as u32);
+        field_lengths.push(read_u32_le(&mut cursor));
         let offset = read_u64_le(&mut cursor);
         let length = read_u32_le(&mut cursor);
-        entries.push(DocIndexEntry {
-            id_off,
-            id_len,
-            field_length,
-            offset,
-            length,
-        });
+        spans.push((offset, length));
     }
     ids_pool.shrink_to_fit();
-    Some((DocIndex { ids_pool, entries }, cursor.to_vec()))
+    let complete_len = spans
+        .last()
+        .map(|&(offset, length)| offset + u64::from(length))
+        .unwrap_or(0);
+    let spans = match file {
+        Some(file) => DocSpans::Sidecar(SidecarHandle::register(
+            path.to_path_buf(),
+            data.len() as u64,
+            file,
+        )),
+        None => DocSpans::Resident(spans),
+    };
+    Some((
+        DocIndex {
+            ids_pool,
+            id_ends,
+            field_lengths,
+            complete_len,
+            spans,
+        },
+        cursor.to_vec(),
+    ))
 }
 
 // ─── Atomic file rewrite ────────────────────────────────────────────────────
@@ -18257,6 +18627,290 @@ mod tests {
              first read must not be permanent"
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `doc_store.offsets` parsed independently of `DocIndex`: per record
+    /// `(id, field_length, offset, length)`, ids lossy like the reader's.
+    fn reference_doc_index(dir: &Path) -> Vec<(String, u32, u64, u32)> {
+        let data = fs::read(dir.join("doc_store.offsets")).unwrap();
+        let mut c = &data[..];
+        let n = read_u32_le(&mut c);
+        (0..n)
+            .map(|_| {
+                let len = read_u32_le(&mut c) as usize;
+                let id = String::from_utf8_lossy(read_bytes(&mut c, len)).into_owned();
+                (
+                    id,
+                    read_u32_le(&mut c),
+                    read_u64_le(&mut c),
+                    read_u32_le(&mut c),
+                )
+            })
+            .collect()
+    }
+
+    /// Ids of varying length with multi-byte UTF-8, and text of varying
+    /// length, so neither ids nor spans are uniform.
+    fn write_doc_index_segment(dir: &Path, docs: usize, zstd: bool) {
+        let _ = fs::remove_dir_all(dir);
+        let mut w = SegmentWriter::new(SegmentId("s1".into()), dir.to_path_buf())
+            .with_doc_store_zstd(zstd.then(|| DocStoreZstdConfig::with_dict_bytes(3, 4096)));
+        for i in 0..docs {
+            w.add_document(
+                DocumentId(format!("{:x}-é-{}:{}", i * 7919, "ü".repeat(i % 5), i % 3)),
+                vec![
+                    Field::text("t", format!("hello {}", "word ".repeat(1 + i % 11))),
+                    Field::keyword("k", format!("v{}", i % 13)),
+                ],
+            );
+        }
+        w.finalize(Bm25Params::default()).unwrap();
+    }
+
+    fn assert_doc_index_matches(r: &SegmentReader, reference: &[(String, u32, u64, u32)]) {
+        assert_eq!(r.doc_count() as usize, reference.len());
+        for (seq, (id, field_length, offset, length)) in reference.iter().enumerate() {
+            let seq = seq as u32;
+            let meta = r.doc_meta(seq).unwrap();
+            assert_eq!(meta.doc_id, id, "doc_seq {seq}");
+            assert_eq!(meta.field_length, *field_length, "doc_seq {seq}");
+            assert_eq!(r.doc_span(seq), Some((*offset, *length)), "doc_seq {seq}");
+        }
+        let n = reference.len() as u32;
+        assert!(r.doc_meta(n).is_none());
+        assert_eq!(r.doc_span(n), None);
+        let (_, _, offset, length) = reference.last().unwrap();
+        assert_eq!(r.doc_store_len(), Some(offset + u64::from(*length)));
+    }
+
+    /// The doc index no longer holds each record's span (12 B per document
+    /// of `offset` + `length`, plus the separate `id_off`/`id_len` pair):
+    /// 8 B per document plus the id bytes. Fails on the parse that kept
+    /// 24 B per document plus the ids. Every answer it gives (ids, field
+    /// lengths, spans, stored records) equals an independent parse of the
+    /// sidecar, raw and zstd.
+    #[test]
+    fn doc_index_holds_ids_and_lengths_and_reads_spans_from_the_sidecar() {
+        for zstd in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "kosha-test-doc-index-spans-{zstd}-{}",
+                std::process::id()
+            ));
+            let docs = 3_000;
+            write_doc_index_segment(&dir, docs, zstd);
+            let reference = reference_doc_index(&dir);
+            let r = SegmentReader::open_with_options(dir.clone(), false).unwrap();
+            let Some(DocStoreAccess::Lazy { index, .. }) = r.doc_store.get() else {
+                panic!("lazy doc store expected");
+            };
+            assert!(matches!(index.spans, DocSpans::Sidecar(_)));
+            assert_doc_index_matches(&r, &reference);
+
+            let id_bytes: usize = reference.iter().map(|e| e.0.len()).sum();
+            assert_eq!(r.doc_index_heap_bytes(), id_bytes + 8 * docs);
+            let offsets_len = fs::metadata(dir.join("doc_store.offsets")).unwrap().len();
+            // What the segment cache charges for it: the id bytes and 8 B
+            // per document, plus a compressed store's dictionary trailer.
+            assert_eq!(
+                doc_index_resident_bytes(&dir),
+                Some(offsets_len - 4 - 12 * docs as u64)
+            );
+            if !zstd {
+                assert_eq!(
+                    doc_index_resident_bytes(&dir),
+                    Some((id_bytes + 8 * docs) as u64)
+                );
+            }
+
+            // Stored records: the bytes at the reference span, decoded.
+            let store = fs::read(dir.join(DOC_STORE_FILE)).unwrap();
+            for seq in (0..docs).step_by(37) {
+                let (_, _, offset, length) = reference[seq];
+                let bytes = &store[offset as usize..(offset + u64::from(length)) as usize];
+                let from_bytes = r.doc_record_from_bytes(seq as u32, bytes).unwrap().unwrap();
+                let full = r.doc_record_full(seq as u32).unwrap().unwrap();
+                assert_eq!(full.doc_id, from_bytes.doc_id);
+                assert_eq!(full.doc_id.0, reference[seq].0);
+                assert_eq!(
+                    full.fields
+                        .iter()
+                        .map(|f| (&f.name, &f.value))
+                        .collect::<Vec<_>>(),
+                    from_bytes
+                        .fields
+                        .iter()
+                        .map(|f| (&f.name, &f.value))
+                        .collect::<Vec<_>>()
+                );
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// The handle of a reader's sidecar, which the test can inspect.
+    fn sidecar_handle(r: &SegmentReader) -> Arc<SidecarHandle> {
+        match r.doc_store.get() {
+            Some(DocStoreAccess::Lazy {
+                index:
+                    DocIndex {
+                        spans: DocSpans::Sidecar(handle),
+                        ..
+                    },
+                ..
+            }) => Arc::clone(handle),
+            _ => panic!("sidecar-backed doc index expected"),
+        }
+    }
+
+    /// An atomic rewrite of `doc_store.offsets` nobody reports leaves the
+    /// reader on the inode it parsed (segment files are immutable; the
+    /// only rewrite is a backfill of a sidecar that was missing).
+    #[test]
+    fn doc_spans_survive_an_unreported_rewrite_of_the_sidecar() {
+        let dir = std::env::temp_dir().join(format!(
+            "kosha-test-doc-index-rewrite-{}",
+            std::process::id()
+        ));
+        write_doc_index_segment(&dir, 500, true);
+        let reference = reference_doc_index(&dir);
+        let r = SegmentReader::open_with_options(dir.clone(), false).unwrap();
+        let before = r.doc_record_full(321).unwrap().unwrap();
+        let original = fs::read(dir.join("doc_store.offsets")).unwrap();
+        atomic_write(&dir.join("doc_store.offsets"), b"garbage").unwrap();
+        assert_doc_index_matches(&r, &reference);
+        let after = r.doc_record_full(321).unwrap().unwrap();
+        assert_eq!(before.doc_id, after.doc_id);
+        assert_eq!(before.fields.len(), after.fields.len());
+        atomic_write(&dir.join("doc_store.offsets"), &original).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The disk cache evicting `doc_store.offsets` (reported through
+    /// `note_local_removal`) closes the reader's handle, so the unlinked
+    /// file's disk is freed when the cache counts it freed and a later
+    /// hydration does not sit beside a second, held copy. Spans then fail
+    /// (`try_doc_span` errs, `doc_span` is `None`) until the file is local
+    /// again; then the reader reopens it and answers as before. A file of a
+    /// different length is refused. Removal of the segment directory closes
+    /// the handle too; removal of another file does not.
+    #[test]
+    fn evicting_the_sidecar_closes_the_handle_and_rehydration_reopens_it() {
+        let root = std::env::temp_dir().join(format!(
+            "kosha-test-doc-index-evicted-{}",
+            std::process::id()
+        ));
+        let dir = root.join("ns").join("seg");
+        write_doc_index_segment(&dir, 500, true);
+        let path = dir.join("doc_store.offsets");
+        let original = fs::read(&path).unwrap();
+        let reference = reference_doc_index(&dir);
+        let r = SegmentReader::open_with_options(dir.clone(), false).unwrap();
+        let handle = sidecar_handle(&r);
+        assert!(handle.is_open());
+
+        // Another file's removal (and a span file's) leaves it open.
+        kosha_core::note_local_removal(&dir.join("doc_store.bin"));
+        kosha_core::note_local_removal(&dir.join("doc_store.bin.spans").join("0-10"));
+        assert!(handle.is_open());
+
+        assert!(!doc_index_sidecar_wanted(&dir));
+        // Evicted: closed, spans fail without panicking (retryable).
+        fs::remove_file(&path).unwrap();
+        kosha_core::note_local_removal(&path);
+        assert!(!handle.is_open());
+        assert!(
+            doc_index_sidecar_wanted(&dir),
+            "the page hydrator must fetch it"
+        );
+        assert!(matches!(
+            r.try_doc_span(3),
+            Err(KoshaError::StorageUnavailable { .. })
+        ));
+        assert!(r.try_doc_span(3).is_err());
+        let failures = doc_span_read_failures();
+        assert_eq!(r.doc_span(3), None);
+        assert_eq!(r.doc_span(4), None);
+        assert!(doc_span_read_failures() >= failures + 2);
+        assert!(r.doc_record_full(3).is_err());
+        assert!(!r.doc_is_local(3));
+        // Metadata scoring reads is unaffected.
+        assert_eq!(r.doc_meta(3).unwrap().doc_id, reference[3].0);
+
+        // Hydrated again with the wrong length: refused.
+        fs::write(&path, &original[..original.len() - 1]).unwrap();
+        assert!(matches!(
+            r.try_doc_span(3),
+            Err(KoshaError::CorruptSegment(_))
+        ));
+        // Hydrated again: reopened, same answers.
+        fs::write(&path, &original).unwrap();
+        assert!(
+            !doc_index_sidecar_wanted(&dir),
+            "local again: nothing to fetch"
+        );
+        assert_doc_index_matches(&r, &reference);
+        assert!(handle.is_open());
+        assert!(r.doc_record_full(321).unwrap().is_some());
+
+        // The namespace directory going closes it too.
+        kosha_core::note_local_removal(&root.join("ns"));
+        assert!(!handle.is_open());
+        assert_doc_index_matches(&r, &reference);
+
+        // Dropping the reader unregisters it.
+        drop(handle);
+        drop(r);
+        assert!(!open_sidecars().lock().unwrap().contains_key(&dir));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Spans read concurrently from one reader (pread on a shared handle)
+    /// match the reference on every thread.
+    #[test]
+    fn doc_spans_read_concurrently_match_the_sidecar() {
+        let dir = std::env::temp_dir().join(format!(
+            "kosha-test-doc-index-concurrent-{}",
+            std::process::id()
+        ));
+        write_doc_index_segment(&dir, 2_000, false);
+        let reference = reference_doc_index(&dir);
+        let r = SegmentReader::open_with_options(dir.clone(), false).unwrap();
+        std::thread::scope(|s| {
+            for t in 0..8u32 {
+                let (r, reference) = (&r, &reference);
+                s.spawn(move || {
+                    for i in 0..reference.len() as u32 {
+                        let seq = (i * 31 + t * 977) % reference.len() as u32;
+                        let (_, _, offset, length) = reference[seq as usize];
+                        assert_eq!(r.doc_span(seq), Some((offset, length)));
+                    }
+                });
+            }
+        });
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An id that is not valid UTF-8 is read lossy (its pool length then
+    /// differs from the file's), so the spans stay resident and still match.
+    #[test]
+    fn doc_index_with_a_non_utf8_id_keeps_spans_resident() {
+        let dir =
+            std::env::temp_dir().join(format!("kosha-test-doc-index-lossy-{}", std::process::id()));
+        write_doc_index_segment(&dir, 200, false);
+        // Overwrite doc 0's first id byte with 0xFF (same length).
+        let path = dir.join("doc_store.offsets");
+        let mut data = fs::read(&path).unwrap();
+        data[8] = 0xFF;
+        fs::write(&path, &data).unwrap();
+        let reference = reference_doc_index(&dir);
+        assert!(reference[0].0.starts_with('\u{FFFD}'));
+        let r = SegmentReader::open_with_options(dir.clone(), false).unwrap();
+        let Some(DocStoreAccess::Lazy { index, .. }) = r.doc_store.get() else {
+            panic!("lazy doc store expected");
+        };
+        assert!(matches!(index.spans, DocSpans::Resident(_)));
+        assert_doc_index_matches(&r, &reference);
         let _ = fs::remove_dir_all(&dir);
     }
 
