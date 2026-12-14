@@ -65,3 +65,7 @@ harness = false
 [[bench]]
 name = "doc_index_open"
 harness = false
+
+[[bench]]
+name = "filter_columns_284k"
+harness = false

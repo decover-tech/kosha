@@ -10338,7 +10338,7 @@ impl LazyFilters {
             };
             // Only terms some entry uses: the row store held exactly those.
             let mut used = vec![false; c.term_count()];
-            for &ord in c.ords() {
+            for ord in c.ords().iter() {
                 used[ord as usize] = true;
             }
             let terms = used
