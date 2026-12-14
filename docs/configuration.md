@@ -215,7 +215,9 @@ segment data than one request may hydrate, `KOSHA_HYDRATE_REQUEST_MAX_BYTES`) or
 `KOSHA_SEARCH_DEADLINE_MS`, whose `error` then starts with `search overloaded: overloaded: search
 deadline exceeded`, or another memory or hydration budget refused the search). `tenant_queue_full` is a tenant rejection: its body
 also has `limit`, and it is counted in `kosha_tenant_rejections_total` (see Tenant limits
-below).
+below). A search one of whose files is larger than `KOSHA_HYDRATE_REQUEST_MAX_BYTES` by
+itself is also a 429, but with `reason` `query_exceeds_hydration_ceiling`, `retryable: false`
+and no `Retry-After`: no retry can fetch that file (see docs/api/errors.md).
 
 One tenant cannot use the queue bound to get another tenant's searches shed. When the queue
 is at `KOSHA_SEARCH_QUEUE_DEPTH` and a search arrives from a tenant with at least two fewer
