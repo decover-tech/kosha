@@ -3744,7 +3744,7 @@ impl Indexer {
         }
 
         let handle = self.ns_handle(&namespace);
-        let (_writes, _compact, _mutation, snapshot) = loop {
+        let (_writes, _compact, _mutation, mut snapshot) = loop {
             self.ensure_id_index(&namespace, &handle)?;
             let writes = Self::lock_writes(&handle);
             Self::refuse_sharded_root(&handle, &namespace)?;
@@ -3832,6 +3832,13 @@ impl Indexer {
             .into_iter()
             .filter_map(|id| in_batch.remove(&id).map(|fields| Document { id, fields }))
             .collect();
+        // Every old location is read: let go of the snapshot's references
+        // to the id index, so recording the new segment's ids below
+        // (`remember_flushed_ids_in`, `Arc::make_mut`) extends the state's
+        // index in place instead of deep-copying every id of the namespace
+        // under the state lock because this snapshot still shares it.
+        snapshot.id_index = None;
+        snapshot.id_index_base = None;
 
         if replacements.is_empty() {
             return Ok((0, results));
@@ -4055,7 +4062,7 @@ impl Indexer {
         // Catch the id index up before taking `writes` (see
         // `index_documents_deferred`); `compact` then keeps a rebase from
         // setting it aside again, so only a restore can, and that retries.
-        let (_writes, _compact, _mutation, snapshot) = loop {
+        let (_writes, _compact, _mutation, mut snapshot) = loop {
             self.ensure_id_index(&namespace, &handle)?;
             let writes = Self::lock_writes(&handle);
             Self::refuse_sharded_root(&handle, &namespace)?;
@@ -4094,6 +4101,13 @@ impl Indexer {
             }
             replacements.push(doc);
         }
+        // Every old location is read: let go of the snapshot's references
+        // to the id index, so recording the new segment's ids below
+        // (`remember_flushed_ids_in`, `Arc::make_mut`) extends the state's
+        // index in place instead of deep-copying every id of the namespace
+        // under the state lock because this snapshot still shares it.
+        snapshot.id_index = None;
+        snapshot.id_index_base = None;
         // WAL fsync and segment I/O happen with state unlocked. The operation
         // lock orders writes; compaction cannot move the old doc locations.
         let sequence = if self.wal_enabled {
@@ -9742,6 +9756,50 @@ mod tests {
             .unwrap()
             .contains(&DocumentId("buffered".into())));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Times one materialized upsert (`KOSHA_BUFFERED_UPSERTS` off, the
+    /// ingest default) of an id already flushed into a namespace of
+    /// `KOSHA_BENCH_IDS` ids: what each re-sent document costs the write
+    /// path, measured as prod's conditional writes are. Run with
+    /// `cargo test --release -p kosha-write --lib -- --ignored
+    /// upsert_cost_by_namespace_size --nocapture`.
+    #[test]
+    #[ignore = "benchmark: prints timings"]
+    fn upsert_cost_by_namespace_size() {
+        let n: usize = std::env::var("KOSHA_BENCH_IDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1_000_000);
+        let dir = std::env::temp_dir().join(format!("kosha-upsert-bench-{}", uuid::Uuid::new_v4()));
+        let idx = Indexer::new(dir.clone()).with_flush_threshold(usize::MAX);
+        let ns = NamespaceId("ns".into());
+        let doc = |i: usize| Document {
+            id: DocumentId(format!("chunk-{i:032x}")),
+            fields: vec![Field::text("text", "w")],
+        };
+        for start in (0..n).step_by(100_000) {
+            idx.index_documents(
+                ns.clone(),
+                (start..(start + 100_000).min(n)).map(doc).collect(),
+            )
+            .unwrap();
+        }
+        idx.flush_namespace(&ns).unwrap();
+        let mut took = Vec::new();
+        for round in 0..7 {
+            let started = Instant::now();
+            idx.index_documents(ns.clone(), vec![doc(round * 7)])
+                .unwrap();
+            took.push(started.elapsed());
+        }
+        took.sort();
+        eprintln!(
+            "upsert of 1 flushed id in a namespace of {n} ids: median {:?}, min {:?}, max {:?}",
+            took[3], took[0], took[6]
+        );
+        drop(idx);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

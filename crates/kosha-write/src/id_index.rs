@@ -215,6 +215,45 @@ mod tests {
         DocumentId(s.into())
     }
 
+    /// Measures what `Arc::make_mut` pays when a state snapshot still holds
+    /// the namespace's index (`remember_flushed_ids_in` during an upsert):
+    /// one deep clone, later one drop. Run with
+    /// `KOSHA_BENCH_IDS=<n> cargo test --release -p kosha-write -- --ignored
+    /// id_index_deep_clone_cost --nocapture`. Two thirds of the ids carry a
+    /// second location, the shape of a re-ingested namespace.
+    #[test]
+    #[ignore = "benchmark: prints timings"]
+    fn id_index_deep_clone_cost() {
+        let n: usize = std::env::var("KOSHA_BENCH_IDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2_000_000);
+        let mut index = IdIndex::default();
+        let (s1, s2) = (seg("seg-1"), seg("seg-2"));
+        for i in 0..n {
+            index.push(&format!("chunk-{i:032x}"), &s1, i as u32);
+        }
+        for i in (0..n).filter(|i| i % 3 != 0) {
+            index.push(&format!("chunk-{i:032x}"), &s2, i as u32);
+        }
+        let shared = std::sync::Arc::new(index);
+        let mut held = std::sync::Arc::clone(&shared);
+        let started = std::time::Instant::now();
+        std::sync::Arc::make_mut(&mut held).push("new", &s2, 0);
+        let cloned = started.elapsed();
+        let started = std::time::Instant::now();
+        drop(held);
+        let dropped = started.elapsed();
+        let mut sole = shared;
+        let started = std::time::Instant::now();
+        std::sync::Arc::make_mut(&mut sole).push("new", &s2, 0);
+        let in_place = started.elapsed();
+        eprintln!(
+            "id index of {n} ids: make_mut with a second holder {cloned:?} (deep clone), \
+             dropping that clone {dropped:?}, make_mut as sole holder {in_place:?}"
+        );
+    }
+
     #[test]
     fn single_and_repeated_locations_keep_flush_order() {
         let mut index = IdIndex::new();
