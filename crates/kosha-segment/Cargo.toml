@@ -61,3 +61,7 @@ harness = false
 [[bench]]
 name = "span_queries_1m"
 harness = false
+
+[[bench]]
+name = "doc_index_open"
+harness = false
