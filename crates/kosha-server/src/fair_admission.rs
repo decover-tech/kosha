@@ -21,7 +21,7 @@
 //! sheds its own requests, not another tenant's; an arrival is refused
 //! only when its tenant already has as large a share as anyone.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
@@ -52,8 +52,15 @@ pub(crate) struct Scheduler {
     /// [`Self::evict_for`]) whose waiter has not noticed yet.
     evicted: HashSet<u64>,
     next_ticket: u64,
-    /// Queued plus granted-but-unclaimed tickets.
+    /// Queued plus granted-but-unclaimed tickets, plus held places.
     waiters: usize,
+    /// Queue places held per tenant by requests not yet queued for a
+    /// permit (RC5: a search waiting for live memory, see
+    /// [`FairSemaphore::reserve_place`]), by id, oldest first. They count
+    /// toward the queue bounds and can be shed for another tenant like a
+    /// queued ticket, but are never granted a permit. Ordered so the
+    /// choice of whom to shed does not depend on hash order.
+    held: BTreeMap<String, Vec<u64>>,
 }
 
 impl Scheduler {
@@ -75,6 +82,36 @@ impl Scheduler {
 
     fn tenant_waiters(&self, tenant: &str) -> usize {
         self.queues.get(tenant).map_or(0, |q| q.tickets.len())
+            + self.held.get(tenant).map_or(0, Vec::len)
+    }
+
+    /// Hold a queue place for `tenant` without queueing for a permit;
+    /// returns its id (drawn from the ticket sequence, so places and
+    /// tickets are ordered by arrival together).
+    fn hold(&mut self, tenant: &str) -> u64 {
+        let id = self.next_ticket;
+        self.next_ticket += 1;
+        self.waiters += 1;
+        self.held.entry(tenant.to_string()).or_default().push(id);
+        id
+    }
+
+    /// Give back the place `id` [`Self::hold`] took. `false` if it was
+    /// shed for another tenant meanwhile ([`Self::evict_for`]).
+    fn unhold(&mut self, tenant: &str, id: u64) -> bool {
+        if self.evicted.remove(&id) {
+            return false;
+        }
+        if let Some(places) = self.held.get_mut(tenant) {
+            if let Some(pos) = places.iter().position(|p| *p == id) {
+                places.remove(pos);
+                self.waiters -= 1;
+            }
+            if places.is_empty() {
+                self.held.remove(tenant);
+            }
+        }
+        true
     }
 
     /// Queue a waiter for `tenant`; returns its ticket.
@@ -158,9 +195,13 @@ impl Scheduler {
         let mine = self.tenant_waiters(tenant);
         // Ties go to the tenant earliest in the ring, so the choice does
         // not depend on hash order.
+        // Held places count like queued tickets (RC5), so a tenant whose
+        // searches wait for memory holds the queue exactly as it would
+        // waiting for a slot.
         let mut longest: Option<(&String, usize)> = None;
-        for name in &self.ring {
-            let len = self.queues.get(name).map_or(0, |q| q.tickets.len());
+        let held_only = self.held.keys().filter(|t| !self.queues.contains_key(*t));
+        for name in self.ring.iter().chain(held_only) {
+            let len = self.tenant_waiters(name);
             if longest.is_none_or(|(_, best)| len > best) {
                 longest = Some((name, len));
             }
@@ -171,8 +212,22 @@ impl Scheduler {
             return None;
         }
         let name = name.clone();
-        let queue = self.queues.get_mut(&name)?;
-        let ticket = queue.tickets.pop_back()?;
+        // Shed its newest waiter, queued or held.
+        let newest_queued = self
+            .queues
+            .get(&name)
+            .and_then(|q| q.tickets.back().copied());
+        let newest_held = self.held.get(&name).and_then(|p| p.last().copied());
+        let ticket = if newest_held > newest_queued {
+            let places = self.held.get_mut(&name)?;
+            let id = places.pop()?;
+            if places.is_empty() {
+                self.held.remove(&name);
+            }
+            id
+        } else {
+            self.queues.get_mut(&name)?.tickets.pop_back()?
+        };
         self.waiters -= 1;
         self.evicted.insert(ticket);
         Some(ticket)
@@ -270,34 +325,76 @@ impl FairSemaphore {
     /// Acquire a permit for `tenant`, waiting in its queue, or shed (`Err`)
     /// when the queue (total or the tenant's) is full or the wait times
     /// out. `weight` is the tenant's share per round-robin turn.
+    /// Search handlers use [`Self::reserve_place`] then [`QueuePlace::acquire`] (RC5).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn try_acquire(
         &self,
         tenant: &str,
         weight: u32,
     ) -> Result<FairPermit<'_>, QueueShed> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.scheduler.try_take() {
+            return Ok(FairPermit { sem: self });
+        }
+        let to_wake = self.make_room(&mut st, tenant)?;
+        self.enqueue_and_wait(st, tenant, weight, to_wake)
+    }
+
+    /// Hold a place in `tenant`'s queue without queueing for a permit yet,
+    /// or shed (`Err`) at once exactly when [`Self::try_acquire`] would
+    /// (RC5). A search takes this before it waits for live memory, so a
+    /// search the queue would shed is shed before it reserves or evicts
+    /// any memory, and searches waiting for memory count toward the queue
+    /// bounds. [`QueuePlace::acquire`] then queues for the permit.
+    pub(crate) fn reserve_place(&self, tenant: &str) -> Result<QueuePlace<'_>, QueueShed> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let to_wake = self.make_room(&mut st, tenant)?;
+        let id = st.scheduler.hold(tenant);
+        drop(st);
+        for t in to_wake {
+            t.unpark();
+        }
+        Ok(QueuePlace {
+            sem: self,
+            tenant: tenant.to_string(),
+            id,
+            held: true,
+        })
+    }
+
+    /// The queue bounds for one more waiter of `tenant`: `Err` to shed it,
+    /// else the waiter (if any) shed to make room, to wake.
+    fn make_room(&self, st: &mut FairState, tenant: &str) -> Result<Vec<Thread>, QueueShed> {
+        // Fast-fail on a saturated queue: waiting only to time out later
+        // would burn the client's deadline for nothing.
+        if self.max_waiters_per_tenant > 0
+            && st.scheduler.tenant_waiters(tenant) >= self.max_waiters_per_tenant
+        {
+            return Err(QueueShed::TenantFull);
+        }
+        let mut to_wake: Vec<Thread> = Vec::new();
+        if self.max_waiters > 0 && st.scheduler.waiters >= self.max_waiters {
+            // Full: take a place from the tenant holding the most of the
+            // queue, unless this tenant already holds as much.
+            let Some(evicted) = st.scheduler.evict_for_ticket(tenant) else {
+                return Err(QueueShed::Full);
+            };
+            if let Some(t) = st.wakers.remove(&evicted) {
+                to_wake.push(t);
+            }
+        }
+        Ok(to_wake)
+    }
+
+    /// Queue `tenant` (room already made) and wait for a permit.
+    fn enqueue_and_wait(
+        &self,
+        mut st: std::sync::MutexGuard<'_, FairState>,
+        tenant: &str,
+        weight: u32,
+        mut to_wake: Vec<Thread>,
+    ) -> Result<FairPermit<'_>, QueueShed> {
         let (ticket, to_wake) = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if st.scheduler.try_take() {
-                return Ok(FairPermit { sem: self });
-            }
-            // Fast-fail on a saturated queue: waiting only to time out later
-            // would burn the client's deadline for nothing.
-            if self.max_waiters_per_tenant > 0
-                && st.scheduler.tenant_waiters(tenant) >= self.max_waiters_per_tenant
-            {
-                return Err(QueueShed::TenantFull);
-            }
-            let mut to_wake: Vec<Thread> = Vec::new();
-            if self.max_waiters > 0 && st.scheduler.waiters >= self.max_waiters {
-                // Full: take a place from the tenant holding the most of the
-                // queue, unless this tenant already holds as much.
-                let Some(evicted) = st.scheduler.evict_for_ticket(tenant) else {
-                    return Err(QueueShed::Full);
-                };
-                if let Some(t) = st.wakers.remove(&evicted) {
-                    to_wake.push(t);
-                }
-            }
             let ticket = st.scheduler.enqueue(tenant, weight);
             let mut granted = Vec::new();
             st.scheduler.dispatch_into(&mut granted);
@@ -316,6 +413,7 @@ impl FairSemaphore {
                 return Ok(FairPermit { sem: self });
             }
             st.wakers.insert(ticket, thread::current());
+            drop(st);
             (ticket, to_wake)
         };
         for t in to_wake {
@@ -399,6 +497,46 @@ pub(crate) struct ShedSnapshot {
     pub(crate) tenant_waiters: usize,
 }
 
+/// A place held in a tenant's queue by [`FairSemaphore::reserve_place`];
+/// dropping it unused gives the place back.
+pub(crate) struct QueuePlace<'a> {
+    sem: &'a FairSemaphore,
+    tenant: String,
+    id: u64,
+    held: bool,
+}
+
+impl<'a> QueuePlace<'a> {
+    /// Queue for a permit in the held place: no queue-bound shed (the place
+    /// is already counted), only the wait timeout — or `Full` at once if
+    /// the place was shed for another tenant meanwhile.
+    pub(crate) fn acquire(mut self, weight: u32) -> Result<FairPermit<'a>, QueueShed> {
+        let sem = self.sem;
+        let mut st = sem.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.held = false;
+        if !st.scheduler.unhold(&self.tenant, self.id) {
+            return Err(QueueShed::Full);
+        }
+        if st.scheduler.try_take() {
+            return Ok(FairPermit { sem });
+        }
+        sem.enqueue_and_wait(st, &self.tenant, weight, Vec::new())
+    }
+}
+
+impl Drop for QueuePlace<'_> {
+    fn drop(&mut self) {
+        if self.held {
+            self.sem
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .scheduler
+                .unhold(&self.tenant, self.id);
+        }
+    }
+}
+
 /// A held search permit; dropping it hands the permit to the next tenant.
 pub(crate) struct FairPermit<'a> {
     sem: &'a FairSemaphore,
@@ -425,6 +563,78 @@ impl Drop for FairPermit<'_> {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    /// RC5: a tenant's places held while its searches wait for memory are
+    /// shed for another tenant exactly as its queued tickets would be: the
+    /// newcomer takes the newest one, whose holder then gets `Full`.
+    #[test]
+    fn held_places_are_shed_for_a_tenant_holding_less_of_the_queue() {
+        let sem = FairSemaphore::new(1, 3, 0, Some(Duration::from_millis(1)));
+        let _permit = sem.try_acquire("other", 1).unwrap();
+        let places: Vec<_> = (0..3)
+            .map(|_| sem.reserve_place("noisy").unwrap())
+            .collect();
+        assert_eq!(sem.waiters(), 3);
+        // Before: every other tenant's arrival was shed `Full`.
+        let quiet = sem
+            .reserve_place("quiet")
+            .expect("takes noisy's newest place");
+        assert_eq!(sem.waiters(), 3);
+        let mut places = places.into_iter();
+        let (oldest, middle, newest) = (
+            places.next().unwrap(),
+            places.next().unwrap(),
+            places.next().unwrap(),
+        );
+        assert!(matches!(newest.acquire(1), Err(QueueShed::Full)));
+        assert_eq!(sem.waiters(), 3, "the shed place was already given up");
+        // The others keep their places (and time out on the held permit).
+        assert!(matches!(oldest.acquire(1), Err(QueueShed::Timeout)));
+        drop(middle);
+        drop(quiet);
+        assert_eq!(sem.waiters(), 0);
+
+        // Mixed: the newest of queued tickets and held places goes.
+        let mut s = Scheduler::new(0);
+        let queued = s.enqueue("noisy", 1);
+        let place = s.hold("noisy");
+        assert!(place > queued);
+        assert_eq!(s.evict_for_ticket("quiet"), Some(place));
+        assert!(!s.unhold("noisy", place), "its holder learns it was shed");
+        assert_eq!(s.waiters, 1);
+    }
+
+    /// RC5: a held place counts toward both queue bounds and sheds exactly
+    /// when a queued waiter would; dropping it gives the place back; it is
+    /// never granted a permit until it queues.
+    #[test]
+    fn reserved_place_counts_toward_the_queue_bounds() {
+        let sem = FairSemaphore::new(1, 2, 1, Some(Duration::from_millis(1)));
+        let place = sem.reserve_place("a").unwrap();
+        assert_eq!(sem.waiters(), 1);
+        assert!(matches!(sem.reserve_place("a"), Err(QueueShed::TenantFull)));
+        assert!(matches!(
+            sem.try_acquire("a", 1),
+            Err(QueueShed::TenantFull)
+        ));
+        let other = sem.reserve_place("b").unwrap();
+        assert!(matches!(sem.reserve_place("c"), Err(QueueShed::Full)));
+        drop(other);
+        drop(place);
+        assert_eq!(sem.waiters(), 0);
+
+        // The free permit was never handed to the held place: it queues
+        // for it, and gets it.
+        let place = sem.reserve_place("a").unwrap();
+        let permit = place.acquire(1).unwrap();
+        assert_eq!(sem.waiters(), 0);
+        // With the permit held, a place queues and times out.
+        let place = sem.reserve_place("b").unwrap();
+        assert!(matches!(place.acquire(1), Err(QueueShed::Timeout)));
+        assert_eq!(sem.waiters(), 0);
+        drop(permit);
+        assert!(sem.try_acquire("c", 1).is_ok());
+    }
 
     /// Release permits one at a time and return the tickets in the order
     /// they were granted.
