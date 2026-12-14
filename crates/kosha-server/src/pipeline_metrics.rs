@@ -29,6 +29,7 @@ pub(crate) fn server_metrics(
     billing: Option<&Billing>,
 ) -> Metrics {
     let mut metrics = Metrics::from_env();
+    metrics.register_collector(Box::new(crate::instr_metrics::InstrCollector));
     #[cfg(feature = "s3")]
     metrics.register_collector(Box::new(crate::s3_metrics::S3Collector {
         role: role.as_str(),

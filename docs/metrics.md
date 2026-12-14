@@ -368,6 +368,31 @@ are kept in memory on each query pod (`kosha_query::filter_field_stats`, at most
 namespaces × 64 fields) as the evidence a learned clustering key is chosen from; they carry
 no Prometheus label.
 
+## Test-branch instrumentation (`perf/latency-instrumentation` only)
+
+Registered by `instr_metrics::InstrCollector`; not on main. No labels beyond the fixed sets shown.
+
+| Metric | Type | Description |
+| --- | --- | --- |
+| `kosha_compaction_rebase_aborts_total{reason}` | counter | Publishes that gave up rebasing: `remote_delete_in_compacted_segment`, `compacted_both_sides`, `retarget_failed`, `remote_older`, `attempts_exhausted`, `remote_manifest_missing` |
+| `kosha_segment_opens_total` | counter | Cold parsed-segment opens charged to the memory ledger |
+| `kosha_segment_open_charged_bytes_total{component}` | counter | Bytes `approx_segment_bytes` charged at open: `footer`, `inverted`, `tier_metadata`, `doc_store`, `filters`, `vectors` |
+| `kosha_query_ledger_live_bytes` | gauge | Ledger live bytes at scrape |
+| `kosha_query_ledger_reserved_bytes` | gauge | Ledger reserved bytes at scrape (compare with `kosha_process_resident_anon_bytes`) |
+| `kosha_query_ledger_active_searches` | gauge | Searches holding an admission permit |
+| `kosha_query_ledger_max_bytes` | gauge | Ledger watermark |
+| `kosha_query_ledger_lone_admits_total` | counter | Anti-starvation admits (alone, after eviction) |
+| `kosha_query_ledger_lone_admits_over_watermark_total` | counter | Lone admits that did not fit under the watermark |
+| `kosha_query_ledger_lone_admit_bytes_total` | counter | Sum of lone-admit estimates |
+| `kosha_query_segment_lazy_loads_total{file}` | counter | `inverted` / `doc_store` loaded on a cache hit after being skipped at open |
+| `kosha_strong_read_publication_outcomes_total{outcome}` | counter | `immediate`, `caught_up`, `gave_up_writer_ahead`, `gave_up_writer_behind`, `gave_up_other`, `error` |
+| `kosha_strong_read_publication_wait_seconds` | histogram | Time a strong read spent resolving its view |
+
+Log lines (all prefixed `instr: event=`): `rebase_abort`, `rebase_refused`, `ledger_lone_admit`
+(over-watermark only), `segment_open_state` (every `KOSHA_INSTR_OPEN_STATE_LOG_SECS`, default 60,
+0 = off; top 5 namespaces by resident segment-cache bytes), `gc_run`, `gc_http`,
+`strong_read_gave_up` (inside the throttled consistency_fallback WARN).
+
 ## Overhead
 
 Recording is atomic adds only, with no locks on the search path (unless namespace labels are
