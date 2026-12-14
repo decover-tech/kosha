@@ -23839,7 +23839,7 @@ fn search_timing_line(
          s3_bytes={} postings_gets={} postings_ranged_kb={:.1} postings_whole_files={} \
          postings_whole_mb={:.1} vector_gets={} vector_ranged_kb={:.1} \
          vector_whole_files={} wand_segments_considered={} wand_segments_scored={} \
-         wand_segments_skipped={} wand_segments_no_terms={} wand_ceiling_opens={}{}{}{}{}",
+         wand_segments_skipped={} wand_segments_no_terms={} wand_ceiling_opens={}{}{}{}{}{}",
         ns.0,
         total_ms,
         wall_ms,
@@ -23902,7 +23902,23 @@ fn search_timing_line(
             )),
         knn_rescore,
         api_error::log_caller(),
+        search_memory_fields(),
         request_id(),
+    )
+}
+
+/// Process memory at the moment a slow search logs (DEC-3398): RSS, its
+/// anonymous part (heap) and jemalloc's live bytes, so a RSS step on the
+/// kosha-query pod can be matched to the search that preceded it and to
+/// whether it is heap or file-mapped cache. Only built for logged searches.
+fn search_memory_fields() -> String {
+    const MB: f64 = 1024.0 * 1024.0;
+    let m = memory::stats();
+    format!(
+        " rss_mb={:.0} rss_anon_mb={:.0} heap_allocated_mb={:.0}",
+        m.process_resident as f64 / MB,
+        m.process_resident_anon as f64 / MB,
+        m.allocated as f64 / MB
     )
 }
 
