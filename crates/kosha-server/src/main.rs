@@ -30478,6 +30478,24 @@ mod tests {
     }
 
     #[test]
+    fn search_memory_fields_report_rss_anon_and_heap() {
+        let line = search_memory_fields();
+        for key in [" rss_mb=", " rss_anon_mb=", " heap_allocated_mb="] {
+            assert!(line.contains(key), "{key} missing from {line:?}");
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let rss: f64 = line
+                .split(" rss_mb=")
+                .nth(1)
+                .and_then(|r| r.split(' ').next())
+                .and_then(|v| v.parse().ok())
+                .expect("rss_mb parses");
+            assert!(rss > 0.0, "a running process has a resident set: {line:?}");
+        }
+    }
+
+    #[test]
     fn env_flag_default_on_semantics() {
         // Unset → on (the KOSHA_WARMUP_POSTING_BLOBS default).
         assert!(env_flag_default_on(None));
