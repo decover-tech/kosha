@@ -9965,7 +9965,12 @@ impl Searcher {
     /// final scores with no signal. Here instead:
     ///
     /// 1. every segment probes as the plan says and returns its candidates
-    ///    with error bounds ([`SegmentReader::knn_candidates_fetching`]);
+    ///    with error bounds ([`SegmentReader::knn_candidates_fetching`]),
+    ///    accepting the same documents as the scoring pass (top-level
+    ///    filter, `knn.filter`, tombstones) with the same refill rule;
+    ///    segments the plan puts on the exact path (#252) and segments the
+    ///    filters prune are left to the scoring pass, and a segment nothing
+    ///    passes in answers with no hits;
     /// 2. the `k`-th largest lower bound across all of them is computed;
     /// 3. only quantized candidates whose upper bound reaches it are
     ///    rescored, from `doc_vectors.bin` locally or by ranged reads
@@ -9984,8 +9989,11 @@ impl Searcher {
     /// Exact against f32 brute force over the probed postings when the
     /// bounds hold: i8 bounds do (`KOSHA_KNN_I8_BOUND=strict`, default),
     /// RaBitQ's hold with its confidence (`RABITQ_EPSILON0`). A segment's
-    /// hit count may be below `k` where the default path returns `k`, so a
-    /// pure kNN query's `total_hits` can be smaller.
+    /// hit count may be below `k` where the default path returns `k`, so
+    /// `total_hits` can be smaller, for a pure kNN query and for a hybrid
+    /// one (its vector leg counts fewer hits); hybrid's fused page is
+    /// unchanged, since fusion keeps only the best `min(k,
+    /// rank_window_size)` vector hits of the namespace.
     #[allow(clippy::too_many_arguments)]
     fn knn_global_rescore(
         &self,
@@ -9995,6 +10003,7 @@ impl Searcher {
         knn: &kosha_core::KnnQuery,
         pruned: &KnnPrunedSegments,
         plan: &KnnPlan,
+        filter_keys: &FilterKeys,
         tombstones: Option<
             &std::collections::HashMap<kosha_core::SegmentId, std::collections::HashSet<u32>>,
         >,
@@ -10006,9 +10015,16 @@ impl Searcher {
         // (`limit_per` never reaches here: see the gate in `search_inner`).
         debug_assert!(query.limit_per.is_none());
         let fetch_k = knn.k;
-        // This pass runs unfiltered requests only, so the one restriction
-        // a segment can have is its deleted documents.
-        let refill = kosha_segment::KnnRefill::BudgetedSegments;
+        // The refill rule the scoring pass uses (`score_segment`): a filter
+        // can put its only passing documents in a segment the global budget
+        // chose nothing from, so a filtered probe refills everywhere;
+        // deleted documents alone do not.
+        let filtered = query.filter.is_some() || knn.filter.is_some();
+        let refill = if filtered {
+            kosha_segment::KnnRefill::Always
+        } else {
+            kosha_segment::KnnRefill::BudgetedSegments
+        };
         let budget_for = |segment_id: &kosha_core::SegmentId| match plan.cutoff_for(segment_id) {
             // The plan's ranking of this segment's postings (#436), when
             // it has one; the segment ranks its own otherwise.
@@ -10022,7 +10038,13 @@ impl Searcher {
             },
             None => kosha_segment::KnnProbeBudget::Nprobe(knn.num_candidates),
         };
-        // 1. Candidates with bounds, per segment, in parallel.
+        // 1. Candidates with bounds, per segment, in parallel. A segment
+        // whose filters let nothing through answers with no hits here,
+        // without probing (`nothing_passes`).
+        let nothing_passes: std::sync::Mutex<Vec<&kosha_core::SegmentId>> =
+            std::sync::Mutex::new(Vec::new());
+        #[cfg(test)]
+        let test_skip: HashSet<String> = GLOBAL_RESCORE_SKIP.with(|skip| skip.borrow().clone());
         let probed: Vec<(
             &kosha_core::SegmentId,
             Arc<TrackedSegment>,
@@ -10032,8 +10054,36 @@ impl Searcher {
             .par_iter()
             .with_min_len(segment_batch_size(manifest.segments.len()))
             .filter(|entry| pruned.is_empty() || !pruned.contains(&entry.segment_id))
+            // Planned exact (#252): the scoring pass scores every passing
+            // vector there. Leaving them out of the global bound only
+            // lowers it, which prunes less, never wrongly.
+            .filter(|entry| !plan.exact_segments.contains(&entry.segment_id))
             .filter_map(|entry| {
+                #[cfg(test)]
+                if test_skip.contains(&entry.segment_id.0) {
+                    return None;
+                }
+                // The scoring pass's own pre-open pruning (`score_segment`):
+                // a segment the filters rule out by its manifest time range
+                // or footer blooms is never opened, so its vector files are
+                // not needed locally (and may not be hydrated).
+                if query.has_prunable_filter()
+                    && query.manifest_entry_pruned_by_range(manifest.effective_time_field(), entry)
+                {
+                    return None;
+                }
                 let seg_dir = manifest.segment_dir(&self.data_dir, namespace, &entry.segment_id);
+                if query.has_prunable_filter() {
+                    let footer = manifest.footer_or_read(&entry.segment_id, || {
+                        SegmentReader::read_footer(&seg_dir).ok()
+                    });
+                    if footer
+                        .as_deref()
+                        .is_some_and(|footer| !query.segment_may_match_filters(footer))
+                    {
+                        return None;
+                    }
+                }
                 if !seg_dir.exists() {
                     return None;
                 }
@@ -10058,9 +10108,46 @@ impl Searcher {
                 let dead = tombstones
                     .and_then(|t| t.get(&entry.segment_id))
                     .filter(|seqs| !seqs.is_empty());
-                let accept = |doc_seq: u32| dead.is_none_or(|seqs| !seqs.contains(&doc_seq));
+                // The documents the scoring pass would accept: the
+                // top-level filter, `knn.filter`, and not deleted. The sets
+                // are the segment's cached ones (`TrackedSegment::filter_set`),
+                // which the kNN plan and the scoring pass also use. An
+                // unreadable filter leaves the segment to the scoring pass,
+                // which fails it with the same error.
+                let filter_set = match (&query.filter, &filter_keys.query) {
+                    (Some(clause), Some(key)) => Some(reader.filter_set(key, clause).ok()?),
+                    _ => None,
+                };
+                let knn_filter_set = match (&knn.filter, &filter_keys.knn) {
+                    (Some(clause), Some(key)) => Some(reader.filter_set(key, clause).ok()?),
+                    _ => None,
+                };
+                if (filter_set.is_some() || knn_filter_set.is_some())
+                    && knn_passing_count(
+                        filter_set.as_deref(),
+                        knn_filter_set.as_deref(),
+                        dead,
+                        reader.doc_count(),
+                    ) == 0
+                {
+                    // A probe that refills until `k` pass would walk every
+                    // posting here to find none.
+                    nothing_passes
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(&entry.segment_id);
+                    return None;
+                }
+                let accept = |doc_seq: u32| {
+                    filter_set.as_ref().is_none_or(|set| set.contains(doc_seq))
+                        && knn_filter_set
+                            .as_ref()
+                            .is_none_or(|set| set.contains(doc_seq))
+                        && dead.is_none_or(|seqs| !seqs.contains(&doc_seq))
+                };
+                let restricted = dead.is_some() || filter_set.is_some() || knn_filter_set.is_some();
                 let accept_dyn: Option<kosha_segment::KnnAccept<'_>> =
-                    if dead.is_some() { Some(&accept) } else { None };
+                    if restricted { Some(&accept) } else { None };
                 let (found, scan) = kosha_segment::with_knn_scan_stats(|| {
                     reader.knn_candidates_fetching(
                         &knn.field,
@@ -10176,6 +10263,14 @@ impl Searcher {
             candidates: all.len(),
             ..GlobalKnnOutcome::default()
         };
+        for segment_id in nothing_passes
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner())
+        {
+            outcome
+                .segments
+                .insert(segment_id.clone(), GlobalKnnSegment::default());
+        }
         for (segment_id, r) in rescored {
             outcome.selected += r.selected;
             outcome.rescored += r.rescored;
@@ -16064,9 +16159,11 @@ impl Searcher {
         phase_stats.knn_plan_exact_centroids = knn_plan.exact_centroids;
 
         // ── global bound-driven rescoring (#381) ───────────────────────
-        // Off by default. Unfiltered single-vector kNN only: a filtered
-        // query keeps the per-segment path (and its exact plan, #252).
-        // Nor under `limit_per`: there each segment returns
+        // Off by default. Single-vector kNN, filtered or not: a filter
+        // decides which candidates a segment returns, not their bounds, so
+        // the global `k`-th lower bound over the accepted candidates prunes
+        // exactly as it does unfiltered. Segments the plan put on the exact
+        // path (#252) keep it. Not under `limit_per`: there each segment returns
         // `max(k, num_candidates)` hits so the diversity cap has groups to
         // choose from, and a namespace-wide prune to that depth would hand
         // the cap far fewer groups (a dominant group can fill all of it).
@@ -16079,10 +16176,7 @@ impl Searcher {
                         knn.scoring,
                         Some(KnnScoring::EuclideanSquared | KnnScoring::DotProduct)
                     )
-                    && knn.filter.is_none()
-                    && query.filter.is_none()
-                    && query.limit_per.is_none()
-                    && knn_plan.exact_segments.is_empty() =>
+                    && query.limit_per.is_none() =>
             {
                 let t_rescore = Instant::now();
                 let outcome = self.knn_global_rescore(
@@ -16092,12 +16186,15 @@ impl Searcher {
                     knn,
                     pruned,
                     &knn_plan,
+                    &filter_keys,
                     tombstones,
                     permit,
                     &open_stats,
                     vector_fetch,
                 );
-                phase_stats.knn_global_rescore = true;
+                // Nothing to decide (every segment planned exact, e.g.
+                // `knn.exact`, or pruned): not reported as a global pass.
+                phase_stats.knn_global_rescore = !outcome.segments.is_empty();
                 phase_stats.knn_rescore_candidates = outcome.candidates;
                 phase_stats.knn_rescore_selected = outcome.selected;
                 phase_stats.knn_rescored = outcome.rescored;
@@ -16276,9 +16373,10 @@ impl Searcher {
         phase_stats.knn_exact_vectors = open_stats.knn_exact_vectors.load(Ordering::Relaxed);
         if query.knn.is_some() && self.knn_rescore_stats_on() {
             phase_stats.knn_rescore_stats = true;
-            if !phase_stats.knn_global_rescore {
-                phase_stats.knn_rescored = open_stats.knn_segment_rescored.load(Ordering::Relaxed);
-            }
+            // With the global pass, segments it left to the scoring pass
+            // (a probe error, no lazy index) may still rescore per segment:
+            // both counts, so `knn_rescored` is every exact vector read.
+            phase_stats.knn_rescored += open_stats.knn_segment_rescored.load(Ordering::Relaxed);
             phase_stats.knn_seg_quantized = open_stats.knn_seg_quantized.load(Ordering::Relaxed);
             phase_stats.knn_seg_unrescored = open_stats.knn_seg_unrescored.load(Ordering::Relaxed);
         }
@@ -17589,6 +17687,11 @@ thread_local! {
     /// Test hook: a kNN plan this slow, as on a pod whose plan waited
     /// tens of seconds for CPU and I/O. Read on the calling thread.
     static KNN_PLAN_DELAY: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+    /// Test hook: segments the global rescoring pass (#381) leaves to the
+    /// scoring pass, as it does one it cannot probe (a probe error, no
+    /// lazy index). Read on the calling thread.
+    static GLOBAL_RESCORE_SKIP: std::cell::RefCell<HashSet<String>> =
+        std::cell::RefCell::new(HashSet::new());
 }
 
 /// One segment's view of the shared floor: the floor itself, and the
@@ -27732,6 +27835,622 @@ mod tests {
         exact.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
         exact.truncate(k);
         exact
+    }
+
+    // ── #381 global rescoring of FILTERED kNN ───────────────────────────
+
+    /// A namespace of `per_seg`-vector segments, one per entry of
+    /// `formats`, each document tagged `matter = matter(seg_idx, i)` when
+    /// that is `Some`: `(dir, ns, manifest, corpus)` with `corpus` every
+    /// `(doc_id, matter, vector)`. `vector(seg_idx, i)` picks the vector,
+    /// so a test can repeat vectors across segments (ties).
+    #[allow(clippy::type_complexity)]
+    fn filtered_rescore_corpus(
+        name: &str,
+        formats: &[kosha_core::VectorQuantization],
+        per_seg: u64,
+        matter: impl Fn(usize, u64) -> Option<&'static str>,
+        vector: impl Fn(usize, u64) -> Vec<f32>,
+    ) -> (
+        std::path::PathBuf,
+        NamespaceId,
+        Manifest,
+        Vec<(String, Option<&'static str>, Vec<f32>)>,
+    ) {
+        let dir = std::env::temp_dir().join(format!(
+            "kosha-test-knn-filtered-rescore-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ns = NamespaceId("test".into());
+        let mut entries = Vec::new();
+        let mut corpus = Vec::new();
+        for (seg_idx, &quantization) in formats.iter().enumerate() {
+            let seg = format!("seg{seg_idx}-{}", quantization.as_str());
+            let mut w = SegmentWriter::new(SegmentId(seg.clone()), dir.join(&ns.0).join(&seg))
+                .with_vector_quantization(kosha_segment::VectorQuantizationConfig::all(
+                    quantization,
+                ));
+            for i in 0..per_seg {
+                let id = format!("{seg}-{i}");
+                let v = vector(seg_idx, i);
+                let m = matter(seg_idx, i);
+                let mut fields = vec![Field::vector("emb", v.clone())];
+                if let Some(m) = m {
+                    fields.push(Field::keyword("matter", m));
+                }
+                corpus.push((id.clone(), m, v));
+                w.add_document(DocumentId(id), fields);
+            }
+            w.finalize(Bm25Params::default()).unwrap();
+            entries.push(ManifestEntry {
+                segment_id: SegmentId(seg),
+                doc_count: per_seg as u32,
+                size_bytes: None,
+                time_bounds: None,
+                inverted_prefix_index: false,
+            });
+        }
+        let manifest = Manifest {
+            version: 1,
+            segments: entries,
+            ..Default::default()
+        };
+        (dir, ns, manifest, corpus)
+    }
+
+    fn rescore_matter_filter(matter: &str) -> FilterClause {
+        FilterClause::Term {
+            term: [("matter".to_string(), matter.to_string())]
+                .into_iter()
+                .collect(),
+        }
+    }
+
+    /// Where a filtered query's filter sits: the top level, `knn.filter`,
+    /// or both (the top level and `knn.filter` must then both pass).
+    #[derive(Clone, Copy, Debug)]
+    enum FilterAt {
+        Top(&'static str),
+        Knn(&'static str),
+        Both(&'static str, &'static str),
+    }
+
+    impl FilterAt {
+        fn passes(self, matter: Option<&str>) -> bool {
+            match self {
+                FilterAt::Top(m) | FilterAt::Knn(m) => matter == Some(m),
+                FilterAt::Both(a, b) => matter == Some(a) && matter == Some(b),
+            }
+        }
+    }
+
+    fn filtered_rescore_query(
+        vector: Vec<f32>,
+        k: usize,
+        num_candidates: usize,
+        at: FilterAt,
+    ) -> SearchQuery {
+        let mut q = global_rescore_query(vector, k);
+        let knn = q.knn.as_mut().unwrap();
+        knn.num_candidates = num_candidates;
+        match at {
+            FilterAt::Top(m) => q.filter = Some(rescore_matter_filter(m)),
+            FilterAt::Knn(m) => knn.filter = Some(rescore_matter_filter(m)),
+            FilterAt::Both(a, b) => {
+                knn.filter = Some(rescore_matter_filter(b));
+                q.filter = Some(rescore_matter_filter(a));
+            }
+        }
+        q
+    }
+
+    /// `(id, cosine)` of the f32 brute-force top `k` of the documents of
+    /// `corpus` that `at` lets through.
+    fn filtered_brute_force(
+        corpus: &[(String, Option<&'static str>, Vec<f32>)],
+        query: &[f32],
+        k: usize,
+        at: FilterAt,
+    ) -> Vec<(String, f64)> {
+        let passing: Vec<(String, Vec<f32>)> = corpus
+            .iter()
+            .filter(|(_, m, _)| at.passes(*m))
+            .map(|(id, _, v)| (id.clone(), v.clone()))
+            .collect();
+        global_rescore_brute_force(&passing, query, k)
+    }
+
+    /// Matters of the filtered exactness corpus: `broad` on 9 documents in
+    /// 10, `narrow` on 1 in 50 of segments 0-3 only (the others hold none,
+    /// so the filter prunes them), and `tiny` on 3 documents of segment 5
+    /// (fewer than `k`).
+    fn filtered_matter(seg_idx: usize, i: u64) -> Option<&'static str> {
+        if seg_idx == 5 && i < 3 {
+            Some("tiny")
+        } else if seg_idx < 4 && i.is_multiple_of(50) {
+            Some("narrow")
+        } else if !i.is_multiple_of(10) {
+            Some("broad")
+        } else {
+            None
+        }
+    }
+
+    #[test]
+    fn knn_global_rescore_filtered_is_exact_against_f32_brute_force() {
+        // Filtered kNN with global rescoring returns exactly the f32 brute
+        // force top k of the documents the filters let through — selective
+        // and broad filters, top-level and `knn.filter`, filters that empty
+        // some segments, and k above the passing count — on the probed
+        // (ANN) path and with the exact plan (#252) on (every segment exact;
+        // see `knn_global_rescore_filtered_mixed_plan_is_exact` for some).
+        use kosha_core::VectorQuantization::{F32, I8};
+        let formats = [I8, I8, F32, I8, I8, I8, F32, I8];
+        let (dir, ns, manifest, corpus) =
+            filtered_rescore_corpus("exact", &formats, 300, filtered_matter, |s, i| {
+                global_rescore_vector(s as u64 * 1000 + i)
+            });
+        let k = 10;
+        let cases = [
+            FilterAt::Top("broad"),
+            FilterAt::Knn("broad"),
+            FilterAt::Top("narrow"),
+            FilterAt::Knn("narrow"),
+            FilterAt::Top("tiny"),
+            FilterAt::Knn("tiny"),
+            FilterAt::Both("broad", "broad"),
+            // Each filter passes documents, never the same ones.
+            FilterAt::Both("broad", "narrow"),
+        ];
+        // (exact threshold, label): 0 = probe every segment.
+        for (threshold, label) in [(0usize, "ann"), (50_000, "exact-plan")] {
+            let global = Searcher::new(dir.clone())
+                .with_knn_global_rescore(true)
+                .with_knn_exact_policy(threshold, 0.01);
+            let default = Searcher::new(dir.clone())
+                .with_knn_global_rescore(false)
+                .with_knn_exact_policy(threshold, 0.01);
+            for at in cases {
+                for q_seed in 0..5u64 {
+                    let query = global_rescore_vector(910_000 + q_seed);
+                    let q = filtered_rescore_query(query.clone(), k, 10_000, at);
+                    let (r, stats) = global.search_with_stats(&ns, &manifest, &q, None).unwrap();
+                    let ctx = format!("{label} {at:?} query {q_seed}");
+                    // `exact-plan` puts every segment on the exact path
+                    // (the namespace passes <= the threshold), which leaves
+                    // the global pass nothing to decide: not reported.
+                    assert_eq!(stats.knn_global_rescore, label == "ann", "{ctx}");
+                    assert_eq!(stats.knn_rescore_unavailable, 0, "{ctx}");
+                    assert_eq!(r.knn_degraded_segments, Some(0), "{ctx}");
+                    let want = filtered_brute_force(&corpus, &query, k, at);
+                    let got: Vec<&str> = r.results.iter().map(|h| h.doc_id.0.as_str()).collect();
+                    let want_ids: Vec<&str> = want.iter().map(|(id, _)| id.as_str()).collect();
+                    assert_eq!(got, want_ids, "{ctx}");
+                    for (hit, (_, cosine)) in r.results.iter().zip(&want) {
+                        assert!((hit.score - (cosine + 1.0) * 10.0).abs() < 1e-3, "{ctx}");
+                    }
+                    // Never worse than the per-segment path.
+                    let d = default.search(&ns, &manifest, &q, None).unwrap();
+                    let default_recall = d
+                        .results
+                        .iter()
+                        .filter(|h| want_ids.contains(&h.doc_id.0.as_str()))
+                        .count();
+                    assert!(got.len() >= default_recall, "{ctx}");
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn knn_global_rescore_filtered_mixed_plan_is_exact() {
+        // Some segments planned exact (#252: at most 1% of their documents
+        // pass), the rest probed and decided by the global pass: the page
+        // takes hits from both kinds and equals the f32 brute force over
+        // the passing documents.
+        use kosha_core::VectorQuantization::{F32, I8};
+        let target = global_rescore_vector(970_000);
+        // Segments 0-3: 2 of 300 pass (exact-planned), with vectors close
+        // to the query so they rank; segments 4-7: 270 of 300 pass (probed).
+        let near = |i: u64| -> Vec<f32> {
+            let noise = global_rescore_vector(980_000 + i);
+            target
+                .iter()
+                .zip(&noise)
+                .map(|(t, n)| t + 0.3 * n)
+                .collect()
+        };
+        let formats = [I8, F32, I8, I8, I8, I8, F32, I8];
+        let (dir, ns, manifest, corpus) = filtered_rescore_corpus(
+            "mixed",
+            &formats,
+            300,
+            |s, i| {
+                let passes = if s < 4 {
+                    i.is_multiple_of(150)
+                } else {
+                    !i.is_multiple_of(10)
+                };
+                passes.then_some("m")
+            },
+            |s, i| {
+                if s < 4 && i.is_multiple_of(150) {
+                    near(s as u64 * 1000 + i)
+                } else {
+                    global_rescore_vector(s as u64 * 1000 + i)
+                }
+            },
+        );
+        // The namespace passes 1,088 > 100: per-segment rule only.
+        let searcher = Searcher::new(dir.clone())
+            .with_knn_global_rescore(true)
+            .with_knn_exact_policy(100, 0.01)
+            .with_knn_exact_cost_model(false);
+        for k in [10usize, 20] {
+            for at in [FilterAt::Top("m"), FilterAt::Knn("m")] {
+                let q = filtered_rescore_query(target.clone(), k, 10_000, at);
+                let (r, stats) = searcher
+                    .search_with_stats(&ns, &manifest, &q, None)
+                    .unwrap();
+                let ctx = format!("k {k} {at:?}");
+                assert_eq!(stats.knn_mode, Some(KnnMode::Mixed), "{ctx}");
+                assert!(stats.knn_global_rescore, "{ctx}");
+                let want = filtered_brute_force(&corpus, &target, k, at);
+                let got: Vec<&str> = r.results.iter().map(|h| h.doc_id.0.as_str()).collect();
+                let want_ids: Vec<&str> = want.iter().map(|(id, _)| id.as_str()).collect();
+                assert_eq!(got, want_ids, "{ctx}");
+                for (hit, (_, cosine)) in r.results.iter().zip(&want) {
+                    assert!((hit.score - (cosine + 1.0) * 10.0).abs() < 1e-3, "{ctx}");
+                }
+                let exact_segs = |id: &&str| {
+                    ["seg0-", "seg1-", "seg2-", "seg3-"]
+                        .iter()
+                        .any(|p| id.starts_with(p))
+                };
+                assert!(got.iter().any(exact_segs), "{ctx}: no exact-planned hit");
+                assert!(
+                    !got.iter().all(exact_segs),
+                    "{ctx}: no globally rescored hit"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn knn_rescored_counts_segments_the_global_pass_left_to_scoring() {
+        // `knn_rescored` is the metric the fix is measured with: when the
+        // global pass leaves a segment to the scoring pass (it could not
+        // probe it), that segment's per-segment rescores count too.
+        use kosha_core::VectorQuantization::I8;
+        let (dir, ns, manifest, _) = filtered_rescore_corpus(
+            "fallback-count",
+            &[I8, I8, I8],
+            300,
+            |_, i| (!i.is_multiple_of(10)).then_some("broad"),
+            |s, i| global_rescore_vector(s as u64 * 1000 + i),
+        );
+        let searcher = Searcher::new(dir.clone())
+            .with_knn_global_rescore(true)
+            .with_knn_exact_policy(0, 0.0);
+        let k = 10;
+        let q = filtered_rescore_query(
+            global_rescore_vector(990_000),
+            k,
+            10_000,
+            FilterAt::Top("broad"),
+        );
+        GLOBAL_RESCORE_SKIP.with(|skip| skip.borrow_mut().insert("seg1-i8".to_string()));
+        let result = searcher.search_with_stats(&ns, &manifest, &q, None);
+        GLOBAL_RESCORE_SKIP.with(|skip| skip.borrow_mut().clear());
+        let (_, stats) = result.unwrap();
+        assert!(stats.knn_global_rescore);
+        assert_eq!(
+            stats.knn_rescored,
+            stats.knn_rescore_selected + k * kosha_segment::vector_rescore_factor()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn knn_global_rescore_filtered_refills_segments_outside_the_budget() {
+        // A probe budget of one posting for the whole query (widened to 5%
+        // of the namespace's postings) reaches a few of 20 segments; the
+        // filter's nearest documents mostly sit in segments it did not
+        // choose. The scoring pass refills a filtered probe everywhere
+        // (`KnnRefill::Always`), and so must the global pass: same hits as
+        // the per-segment path, never fewer.
+        use kosha_core::VectorQuantization::I8;
+        let formats = [I8; 20];
+        let (dir, ns, manifest, _) = filtered_rescore_corpus(
+            "refill",
+            &formats,
+            300,
+            |_, i| (i % 7 == 0).then_some("far"),
+            |s, i| global_rescore_vector(s as u64 * 1000 + i),
+        );
+        let global = Searcher::new(dir.clone())
+            .with_knn_global_rescore(true)
+            .with_knn_exact_policy(0, 0.0);
+        let default = Searcher::new(dir.clone())
+            .with_knn_global_rescore(false)
+            .with_knn_exact_policy(0, 0.0);
+        for at in [FilterAt::Top("far"), FilterAt::Knn("far")] {
+            for q_seed in 0..5u64 {
+                let q = filtered_rescore_query(global_rescore_vector(920_000 + q_seed), 10, 1, at);
+                let (g, stats) = global.search_with_stats(&ns, &manifest, &q, None).unwrap();
+                assert!(stats.knn_global_rescore);
+                let d = default.search(&ns, &manifest, &q, None).unwrap();
+                let ids = |r: &SearchResult| -> Vec<String> {
+                    r.results.iter().map(|h| h.doc_id.0.clone()).collect()
+                };
+                assert_eq!(d.results.len(), 10, "{at:?} query {q_seed}");
+                assert_eq!(ids(&g), ids(&d), "{at:?} query {q_seed}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn knn_global_rescore_filtered_ties_match_the_per_segment_path() {
+        // Every segment holds the same vectors, so each score is tied
+        // across segments: the global pass must keep every candidate that
+        // ties the k-th (upper bound reaches the bound, `>=`) and return the
+        // per-segment path's page, ids and scores.
+        use kosha_core::VectorQuantization::{F32, I8};
+        let formats = [I8, I8, F32, I8];
+        let (dir, ns, manifest, corpus) = filtered_rescore_corpus(
+            "ties",
+            &formats,
+            200,
+            |_, i| (i % 3 != 0).then_some("broad"),
+            |_, i| global_rescore_vector(5_000 + i),
+        );
+        let global = Searcher::new(dir.clone())
+            .with_knn_global_rescore(true)
+            .with_knn_exact_policy(0, 0.0);
+        let default = Searcher::new(dir.clone())
+            .with_knn_global_rescore(false)
+            .with_knn_exact_policy(0, 0.0);
+        for k in [1usize, 7, 10] {
+            for q_seed in 0..5u64 {
+                let query = global_rescore_vector(930_000 + q_seed);
+                let at = FilterAt::Knn("broad");
+                let q = filtered_rescore_query(query.clone(), k, 10_000, at);
+                let (g, stats) = global.search_with_stats(&ns, &manifest, &q, None).unwrap();
+                assert!(stats.knn_global_rescore);
+                let d = default.search(&ns, &manifest, &q, None).unwrap();
+                let page = |r: &SearchResult| -> Vec<(String, i64)> {
+                    r.results
+                        .iter()
+                        .map(|h| (h.doc_id.0.clone(), (h.score * 1e4).round() as i64))
+                        .collect()
+                };
+                assert_eq!(page(&g), page(&d), "k {k} query {q_seed}");
+                let want = filtered_brute_force(&corpus, &query, k, at);
+                for (hit, (_, cosine)) in g.results.iter().zip(&want) {
+                    assert!((hit.score - (cosine + 1.0) * 10.0).abs() < 1e-3);
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn knn_global_rescore_filtered_reads_bounded_exact_vectors() {
+        // The point of the change: a filtered top-10 over N i8 segments
+        // rescores N * k * KOSHA_VECTOR_RESCORE_FACTOR exact vectors on the
+        // per-segment path, and only the candidates whose upper bound
+        // reaches the global k-th lower bound on the global one — a count
+        // that does not grow with N the way the per-segment one does.
+        use kosha_core::VectorQuantization::I8;
+        let k = 10;
+        let per_segment = k * kosha_segment::vector_rescore_factor();
+        let mut global_counts = Vec::new();
+        for n in [10usize, 40] {
+            let formats = vec![I8; n];
+            let (dir, ns, manifest, corpus) = filtered_rescore_corpus(
+                &format!("count-{n}"),
+                &formats,
+                300,
+                |_, i| (i % 10 != 0).then_some("broad"),
+                |s, i| global_rescore_vector(s as u64 * 1000 + i),
+            );
+            let global = Searcher::new(dir.clone())
+                .with_knn_global_rescore(true)
+                .with_knn_exact_policy(0, 0.0);
+            let default = Searcher::new(dir.clone())
+                .with_knn_global_rescore(false)
+                .with_knn_rescore_stats(true)
+                .with_knn_exact_policy(0, 0.0);
+            let (mut g_total, mut d_total) = (0usize, 0usize);
+            for q_seed in 0..5u64 {
+                let query = global_rescore_vector(940_000 + q_seed);
+                let at = FilterAt::Top("broad");
+                let q = filtered_rescore_query(query.clone(), k, 10_000, at);
+                let (g, gs) = global.search_with_stats(&ns, &manifest, &q, None).unwrap();
+                let (_, ds) = default.search_with_stats(&ns, &manifest, &q, None).unwrap();
+                assert!(gs.knn_global_rescore && !ds.knn_global_rescore);
+                assert_eq!(ds.knn_rescored, n * per_segment, "n {n} query {q_seed}");
+                assert_eq!(gs.knn_rescored, gs.knn_rescore_selected);
+                let want = filtered_brute_force(&corpus, &query, k, at);
+                let got: Vec<&str> = g.results.iter().map(|h| h.doc_id.0.as_str()).collect();
+                let want_ids: Vec<&str> = want.iter().map(|(id, _)| id.as_str()).collect();
+                assert_eq!(got, want_ids, "n {n} query {q_seed}");
+                g_total += gs.knn_rescored;
+                d_total += ds.knn_rescored;
+            }
+            eprintln!(
+                "filtered rescore count n={n}: global {g_total} per-segment {d_total} (5 queries)"
+            );
+            assert!(
+                g_total * 4 <= d_total,
+                "n {n}: global {g_total} per-segment {d_total}"
+            );
+            global_counts.push(g_total);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        // 4x the segments: the per-segment count grows 4x; the global one
+        // must grow by well under that.
+        assert!(
+            global_counts[1] < global_counts[0] * 2,
+            "global rescored grows with segments: {global_counts:?}"
+        );
+    }
+
+    #[test]
+    fn knn_global_rescore_filtered_never_opens_a_pruned_segment() {
+        // The scoring pass never opens a segment the filter rules out by
+        // its footer blooms (a query node does not hydrate it, and opening
+        // it would cache an empty vector index). The global pass must not
+        // open it either.
+        use kosha_core::VectorQuantization::I8;
+        let (dir, ns, manifest, _) = filtered_rescore_corpus(
+            "pruned",
+            &[I8, I8, I8],
+            100,
+            |s, _| (s != 1).then_some("broad"),
+            |s, i| global_rescore_vector(s as u64 * 1000 + i),
+        );
+        let searcher = Searcher::new(dir.clone())
+            .with_knn_global_rescore(true)
+            .with_knn_exact_policy(0, 0.0);
+        let q = filtered_rescore_query(
+            global_rescore_vector(950_000),
+            10,
+            10_000,
+            FilterAt::Top("broad"),
+        );
+        let (r, stats) = searcher
+            .search_with_stats(&ns, &manifest, &q, None)
+            .unwrap();
+        assert!(stats.knn_global_rescore);
+        assert_eq!(r.results.len(), 10);
+        assert!(searcher.cached_segment_reader("test", "seg0-i8").is_some());
+        assert!(searcher.cached_segment_reader("test", "seg1-i8").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn knn_global_rescore_filtered_skips_segments_nothing_passes_in() {
+        // Both filters pass documents in every segment, never the same
+        // ones, and the exact plan is off: a refilling probe would walk
+        // every posting of every segment to find nothing. The global pass
+        // answers those segments with no hits and probes nothing.
+        use kosha_core::VectorQuantization::I8;
+        let (dir, ns, manifest, _) = filtered_rescore_corpus(
+            "nothing-passes",
+            &[I8, I8, I8],
+            200,
+            |_, i| Some(if i % 2 == 0 { "even" } else { "odd" }),
+            |s, i| global_rescore_vector(s as u64 * 1000 + i),
+        );
+        let searcher = Searcher::new(dir.clone())
+            .with_knn_global_rescore(true)
+            .with_knn_exact_policy(0, 0.0);
+        let q = filtered_rescore_query(
+            global_rescore_vector(960_000),
+            10,
+            10_000,
+            FilterAt::Both("even", "odd"),
+        );
+        let (r, stats) = searcher
+            .search_with_stats(&ns, &manifest, &q, None)
+            .unwrap();
+        assert!(stats.knn_global_rescore);
+        assert!(r.results.is_empty());
+        assert_eq!(stats.knn_postings_probed, 0);
+        assert_eq!(stats.knn_rescored, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Local micro-bench (not run by default): `KNN_BENCH_SEGMENTS` (100)
+    /// i8 segments of `KNN_BENCH_DOCS` (1000) 384-d vectors, a filter
+    /// passing 9 in 10, serial filtered top-10s; prints exact vectors
+    /// rescored per query and p50/p99 latency for the per-segment path and
+    /// the global one.
+    /// `cargo test --release -p kosha-query --lib bench_knn_filtered_global_rescore -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_knn_filtered_global_rescore() {
+        use kosha_core::VectorQuantization::I8;
+        let env = |name: &str, default: usize| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(default)
+        };
+        let segments = env("KNN_BENCH_SEGMENTS", 100);
+        let docs = env("KNN_BENCH_DOCS", 1000) as u64;
+        let queries = env("KNN_BENCH_QUERIES", 200) as u64;
+        let dim = 384;
+        let vector = |seed: u64| -> Vec<f32> {
+            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            (0..dim)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    (state >> 40) as f32 / (1u64 << 23) as f32 - 1.0
+                })
+                .collect()
+        };
+        let formats = vec![I8; segments];
+        let (dir, ns, manifest, corpus) = filtered_rescore_corpus(
+            "bench",
+            &formats,
+            docs,
+            |_, i| (i % 10 != 0).then_some("broad"),
+            |s, i| vector(s as u64 * 1_000_000 + i),
+        );
+        let pct = |v: &mut Vec<f64>, p: f64| -> f64 {
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            v[((v.len() as f64 * p).ceil() as usize)
+                .saturating_sub(1)
+                .min(v.len() - 1)]
+        };
+        for global in [false, true] {
+            let searcher = Searcher::new(dir.clone())
+                .with_knn_global_rescore(global)
+                .with_knn_rescore_stats(true);
+            let mut times = Vec::new();
+            let mut rescored = 0usize;
+            let mut found = 0usize;
+            for q_seed in 0..queries + 10 {
+                let query = vector(7_000_000 + q_seed);
+                let at = FilterAt::Top("broad");
+                let q = filtered_rescore_query(query.clone(), 10, 100, at);
+                let t = Instant::now();
+                let (r, stats) = searcher
+                    .search_with_stats(&ns, &manifest, &q, None)
+                    .unwrap();
+                let ms = t.elapsed().as_secs_f64() * 1e3;
+                assert_eq!(r.results.len(), 10);
+                assert_eq!(stats.knn_global_rescore, global);
+                // The first 10 warm the segment cache.
+                if q_seed >= 10 {
+                    times.push(ms);
+                    rescored += stats.knn_rescored;
+                    let want = filtered_brute_force(&corpus, &query, 10, at);
+                    found += r
+                        .results
+                        .iter()
+                        .filter(|h| want.iter().any(|(id, _)| *id == h.doc_id.0))
+                        .count();
+                }
+            }
+            eprintln!(
+                "BENCH global={global} segments={segments} docs/seg={docs} queries={queries}: \
+                 rescored/query={:.1} recall@10={:.3} p50={:.2}ms p99={:.2}ms",
+                rescored as f64 / queries as f64,
+                found as f64 / (queries as f64 * 10.0),
+                pct(&mut times, 0.50),
+                pct(&mut times, 0.99),
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
