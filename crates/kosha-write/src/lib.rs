@@ -2069,12 +2069,19 @@ impl Indexer {
         for (seg_id, (seg_dir, targets)) in flushed_by_seg {
             let mut seqs: Vec<u32> = Vec::with_capacity(targets.len());
             if seg_dir.exists() {
-                let reader = kosha_segment::SegmentReader::open_with_options(seg_dir, false)?;
+                // `delete_by_ids_measured` only reads per-doc byte spans from
+                // `doc_store.offsets` + `footer.json`; avoid opening
+                // `inverted.idx` or vectors so id-index-only local segments do
+                // not require full hydration.
+                let reader = kosha_segment::SegmentReader::open_with_arc_footer_lazy(
+                    seg_dir, false, None, None, false, true,
+                )
+                .ok();
                 for (id, seq) in targets {
                     // Do not double-count bytes for an id whose buffered copy
                     // already supersedes this flushed copy.
                     if !buffered_live_ids.contains(&id) {
-                        if let Some((_, length)) = reader.doc_span(seq) {
+                        if let Some((_, length)) = reader.as_ref().and_then(|r| r.doc_span(seq)) {
                             flushed_bytes = flushed_bytes.saturating_add(u64::from(length));
                         }
                     }
@@ -2347,6 +2354,73 @@ impl Indexer {
         self.latest_fields_for(namespace, ids, None)
     }
 
+    /// Flushed segment directories that hold the newest live copy of any id in
+    /// `ids` not already satisfied by the write buffer or flushing buffer.
+    ///
+    /// Uses only the in-memory id index (built from `DOC_ID_FILES` via the
+    /// installed [`DocIdFetcher`]) so callers performing conditional field
+    /// lookups hydrate only the specific segments that actually contain
+    /// matching ids rather than every segment in the namespace.
+    pub fn segment_paths_for_ids(
+        &self,
+        namespace: &NamespaceId,
+        ids: &[DocumentId],
+    ) -> Result<Vec<PathBuf>, KoshaError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.ensure_deletes(namespace);
+        let wanted: HashSet<&DocumentId> = ids.iter().collect();
+        let handle = self.ns_handle(namespace);
+        self.ensure_id_index(namespace, &handle)?;
+
+        let mut in_memory: HashSet<DocumentId> = HashSet::new();
+        let mut seen_segs: HashSet<SegmentId> = HashSet::new();
+        let mut paths: Vec<PathBuf> = Vec::new();
+        let state = handle.state.lock().unwrap();
+
+        if let Some(buf) = state.buffer.as_ref() {
+            for doc in buf.documents.iter().rev() {
+                if wanted.contains(&doc.id) {
+                    in_memory.insert(doc.id.clone());
+                }
+            }
+        }
+        if in_memory.len() == wanted.len() {
+            return Ok(paths);
+        }
+        for chunk in state.flushing_docs.iter().rev() {
+            for doc in chunk.iter().rev() {
+                if wanted.contains(&doc.id) {
+                    in_memory.insert(doc.id.clone());
+                }
+            }
+        }
+        if in_memory.len() == wanted.len() {
+            return Ok(paths);
+        }
+        if state.id_index.is_none() {
+            drop(state);
+            self.ensure_id_index(namespace, &handle)?;
+            return self.segment_paths_for_ids(namespace, ids);
+        }
+        let mut seen_ids: HashSet<&DocumentId> = HashSet::new();
+        for id in ids {
+            if in_memory.contains(id)
+                || state.recovered_deletes.contains_key(id)
+                || !seen_ids.insert(id)
+            {
+                continue;
+            }
+            if let Some((seg, _seq)) = Self::live_upsert_locations(&state, id).next_back() {
+                if seen_segs.insert(seg.clone()) {
+                    paths.push(state.manifest.segment_dir(&self.data_dir, namespace, seg));
+                }
+            }
+        }
+        Ok(paths)
+    }
+
     /// Optimized variant of [`Self::latest_fields`] for conditional writes
     /// (Phase V.1):
     /// - Resolves buffered docs first, then snapshots flushed `(SegmentId, PathBuf, doc_seq)`
@@ -2447,8 +2521,12 @@ impl Indexer {
         }
 
         // Phase 2 (state unlocked): open each referenced segment once.
+        // Condition field lookups read filter columns / doc_store only and
+        // never touch inverted postings.
         for (_seg_id, (path, targets)) in by_segment {
-            let reader = kosha_segment::SegmentReader::open_with_options(path, false)?;
+            let reader = kosha_segment::SegmentReader::open_with_arc_footer_lazy(
+                path, false, None, None, false, true,
+            )?;
             let mut fallback_indices: Vec<usize> = Vec::new();
             if let Some(field_name) = needed_field {
                 let seqs: Vec<u32> = targets.iter().map(|(_, seq)| *seq).collect();
@@ -15724,6 +15802,68 @@ mod tests {
             json.contains(&format!(r#""size_bytes":{merged_disk}"#)),
             "manifest JSON should persist size_bytes: {json}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn segment_paths_for_ids_returns_only_matching_flushed_segments() {
+        let dir = std::env::temp_dir().join(format!(
+            "kosha-seg-paths-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let idx = Indexer::new(dir.clone());
+        let ns = NamespaceId("acme/targeted".into());
+
+        // Flush 3 distinct segments so each id lives in a different segment.
+        for (doc_id, text) in [("d1", "seg one"), ("d2", "seg two"), ("d3", "seg three")] {
+            idx.index_documents(
+                ns.clone(),
+                vec![Document {
+                    id: DocumentId(doc_id.into()),
+                    fields: vec![Field::text("body", text)],
+                }],
+            )
+            .unwrap();
+            idx.flush_namespace(&ns).unwrap();
+        }
+        // Leave one document buffered (not flushed).
+        idx.index_documents_deferred(
+            ns.clone(),
+            vec![Document {
+                id: DocumentId("buffered".into()),
+                fields: vec![Field::text("body", "in memory only")],
+            }],
+        )
+        .unwrap();
+
+        let manifest = idx.manifest_cloned(&ns).unwrap();
+        assert_eq!(manifest.segments.len(), 3);
+        let seg2_dir = manifest.segment_dir(&dir, &ns, &manifest.segments[1].segment_id);
+
+        // Unknown id and buffered id require zero flushed segments.
+        assert!(idx
+            .segment_paths_for_ids(&ns, &[DocumentId("missing".into())])
+            .unwrap()
+            .is_empty());
+        assert!(idx
+            .segment_paths_for_ids(&ns, &[DocumentId("buffered".into())])
+            .unwrap()
+            .is_empty());
+
+        // Matching a flushed id returns only the single segment holding it.
+        let paths = idx
+            .segment_paths_for_ids(
+                &ns,
+                &[
+                    DocumentId("missing".into()),
+                    DocumentId("buffered".into()),
+                    DocumentId("d2".into()),
+                ],
+            )
+            .unwrap();
+        assert_eq!(paths, vec![seg2_dir]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

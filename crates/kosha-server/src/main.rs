@@ -15010,6 +15010,7 @@ pub(crate) fn apply_condition_in(
                 }
             } else {
                 let existing_ids: Vec<kosha_core::DocumentId> = existing.into_iter().collect();
+                hydrate_segments_for_condition_lookup(state, target, &existing_ids)?;
                 let found = state
                     .indexer
                     .latest_fields_for(target, &existing_ids, condition.field.as_deref())
@@ -15265,23 +15266,20 @@ fn lookup_existing_ids(
     namespace: &NamespaceId,
     ids: &[kosha_core::DocumentId],
 ) -> Result<std::collections::HashSet<kosha_core::DocumentId>, (bool, String)> {
-    // Existence scans immutable segments, so materialize any S3-backed
-    // segment directories before entering the indexer lock. Batched across
-    // the whole manifest — see handle_index for why this isn't a per-segment
-    // loop.
+    // When `doc_id_fetcher` is installed (all S3-backed deployments),
+    // `Indexer::existing_ids` builds/updates the in-memory id index directly
+    // from each segment's tiny `DOC_ID_FILES` without downloading full
+    // segments or vector indexes. Only fall back to full-segment hydration
+    // when no doc-id fetcher is installed.
     #[cfg(feature = "s3")]
-    {
+    if !state.indexer.fetches_doc_ids() {
         if let Some(manifest) = state.indexer.manifest_cloned(namespace) {
             let paths: Vec<PathBuf> = manifest
                 .segments
                 .iter()
                 .map(|entry| manifest.segment_dir(&state.data_dir, namespace, &entry.segment_id))
                 .collect();
-            // Rewrite/lookup paths must see a segment's full fidelity,
-            // including vectors — unlike the search path, there's no
-            // per-call signal here for whether vectors matter, so always
-            // fetch them.
-            let outcome = state.ensure_segments_local(&paths, true);
+            let outcome = state.ensure_segments_local(&paths, false);
             if let Some(error) = hydration_error_response(&outcome) {
                 return Err((!outcome.shed && !outcome.missing.is_empty(), error));
             }
@@ -15293,6 +15291,64 @@ fn lookup_existing_ids(
             server_error("exists error", &e),
         )
     })
+}
+
+/// Hydrate only the specific flushed segments that hold `ids` before a
+/// conditional field lookup (`latest_fields_for`). Skips vector index files
+/// (`vector*.idx` / `vector*.offsets`) while keeping doc-store and filter
+/// columns local; retries once if a concurrent compaction retired a segment.
+fn hydrate_segments_for_condition_lookup(
+    state: &AppState,
+    namespace: &NamespaceId,
+    ids: &[kosha_core::DocumentId],
+) -> Result<(), String> {
+    #[cfg(feature = "s3")]
+    {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let version = state.indexer.published_version(namespace);
+        let first = hydrate_matched_segments_once(state, namespace, ids);
+        if matches!(&first, Err((true, _)))
+            && state.ingest_host.is_none()
+            && state.refresh_write_manifest(namespace).is_ok()
+            && state.indexer.published_version(namespace) > version
+        {
+            return hydrate_matched_segments_once(state, namespace, ids)
+                .map_err(|(_, response)| response);
+        }
+        first.map_err(|(_, response)| response)
+    }
+    #[cfg(not(feature = "s3"))]
+    {
+        let _ = (state, namespace, ids);
+        Ok(())
+    }
+}
+
+#[cfg(feature = "s3")]
+fn hydrate_matched_segments_once(
+    state: &AppState,
+    namespace: &NamespaceId,
+    ids: &[kosha_core::DocumentId],
+) -> Result<(), (bool, String)> {
+    let paths = state
+        .indexer
+        .segment_paths_for_ids(namespace, ids)
+        .map_err(|e| {
+            (
+                matches!(e, KoshaError::SegmentNotFound(_)),
+                server_error("condition lookup", &e),
+            )
+        })?;
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let outcome = state.ensure_segments_local(&paths, false);
+    if let Some(error) = hydration_error_response(&outcome) {
+        return Err((!outcome.shed && !outcome.missing.is_empty(), error));
+    }
+    Ok(())
 }
 
 // ─── POST /replace ──────────────────────────────────────────────────────────
@@ -16537,6 +16593,7 @@ pub(crate) fn delete_versioned_in(
         let existing = existing_ids_in(state, ns, &ids)?;
         if !existing.is_empty() {
             let existing_ids: Vec<kosha_core::DocumentId> = existing.into_iter().collect();
+            hydrate_segments_for_condition_lookup(state, ns, &existing_ids)?;
             let found = state
                 .indexer
                 .latest_fields_for(ns, &existing_ids, condition.field.as_deref())
