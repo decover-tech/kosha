@@ -25117,6 +25117,7 @@ fn hydration_error_response(outcome: &HydrationOutcome) -> Option<String> {
 /// ([`record_shed_search_access`]), and a retry needs less:
 /// `search_hydration_limit`, retryable after `Retry-After`.
 fn hydration_shed_response(over_ceiling: Option<OverCeiling>) -> String {
+    instr_metrics::record_hydration_shed(over_ceiling.is_some());
     let Some(over) = over_ceiling else {
         return overload_shed_response(
             "search_hydration_limit",
