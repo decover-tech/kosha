@@ -10083,8 +10083,9 @@ pub struct DocMetaRef<'a> {
 /// Columnar segments (#244, `Footer::filter_columns` is `Some`) follow the
 /// same rule per file: `filters.toc` and each `filters-NNN.col` is cached
 /// only once a read found it present. A query node hydrates only the
-/// columns its queries touch, so [`Self::store_for`] adds columns to the
-/// cached compatibility [`FilterStore`] as they land.
+/// columns its queries touch, so columns are decoded and cached one at a
+/// time as they land; the row-shaped [`FilterStore`] is built per call
+/// and never kept (see [`Self::store_for`]).
 ///
 /// A filter file the footer says exists but that is not on local disk
 /// (never hydrated, or evicted from the disk cache) is an error, never "no
@@ -10107,10 +10108,10 @@ struct FilterState {
     legacy: Option<Arc<FilterStore>>,
     /// Columnar: parsed `filters.toc`, once seen present.
     toc: Option<Arc<filter_columns::FiltersToc>>,
-    /// Columnar: the compatibility store built from the columns loaded so
-    /// far, and their ids.
-    merged: Arc<FilterStore>,
-    merged_ids: std::collections::BTreeSet<u32>,
+    /// Columnar: how many times [`LazyFilters::store_for`] built a row
+    /// store. No query path should (OS5); see
+    /// [`SegmentReader::columnar_row_store_builds`].
+    columnar_row_store_builds: u64,
     /// `filter_column` cache, by column id (columnar) or `(name, kind)`
     /// position in the legacy store.
     columns: HashMap<(String, kosha_core::FilterColumnKind), Arc<filter_columns::FilterColumn>>,
@@ -10215,32 +10216,52 @@ impl LazyFilters {
         filter_columns::decode_column(&bytes, meta.kind, self.doc_count, &what)
     }
 
-    /// The compatibility [`FilterStore`] holding at least every column
-    /// named in `fields` (all columns for `None`); an error when one of
-    /// them is not local. Legacy segments ignore `fields`: `filters.bin`
-    /// holds every column.
+    /// The compatibility [`FilterStore`] holding every column named in
+    /// `fields` (all columns for `None`); an error when one of them is not
+    /// local. Legacy segments ignore `fields`: `filters.bin` holds every
+    /// column, parsed once and shared.
+    ///
+    /// A columnar segment builds the store per call and keeps nothing: row
+    /// form holds a `(u32, String)` per entry, ~35-50 B against about a
+    /// byte on disk, and the segment cache's ledger does not charge it
+    /// (OS5). A column already decoded for filter evaluation
+    /// ([`Self::column`]) is reused; any other is decoded for this call
+    /// only and dropped once appended, so building the store adds nothing
+    /// to the reader's cache. No query path reads this on a columnar
+    /// segment (`rank_by` reads the candidates' rows of the cached columns,
+    /// sorts and aggregations read the columns); admin rewrites and tests do.
     fn store_for(
         &self,
         fields: Option<&std::collections::BTreeSet<String>>,
     ) -> Result<Arc<FilterStore>, KoshaError> {
-        let mut state = self.state.lock().unwrap();
-        if !self.columnar {
-            return self.legacy(&mut state);
-        }
-        let toc = self.toc(&mut state)?;
-        let wanted: Vec<&kosha_core::FilterColumnMeta> = toc
+        let toc = {
+            let mut state = self.state.lock().unwrap();
+            if !self.columnar {
+                return self.legacy(&mut state);
+            }
+            let toc = self.toc(&mut state)?;
+            state.columnar_row_store_builds += 1;
+            toc
+        };
+        let mut store = FilterStore::default();
+        let mut pack_handle: Option<(fs::File, u64)> = None;
+        for meta in toc
             .columns
             .iter()
-            .filter(|c| !state.merged_ids.contains(&c.id))
             .filter(|c| fields.is_none_or(|f| f.contains(&c.name)))
-            .collect();
-        if wanted.is_empty() {
-            return Ok(Arc::clone(&state.merged));
-        }
-        let mut pack_handle: Option<(fs::File, u64)> = None;
-        let mut loaded = Vec::with_capacity(wanted.len());
-        for meta in wanted {
-            let col = if let Some(offset) = meta.pack_offset {
+        {
+            let cached = self
+                .state
+                .lock()
+                .unwrap()
+                .columns
+                .get(&(meta.name.clone(), meta.kind))
+                .cloned();
+            if let Some(column) = cached {
+                column.append_to(&meta.name, &mut store);
+                continue;
+            }
+            let column = if let Some(offset) = meta.pack_offset {
                 let what = format!(
                     "{}/{} ({:?})",
                     self.segment_dir.display(),
@@ -10270,17 +10291,9 @@ impl LazyFilters {
             } else {
                 self.read_column(meta)?
             };
-            loaded.push((meta, col));
-        }
-        // Copy-on-grow: readers holding the previous Arc keep it. Rare —
-        // only when a query touches a column this segment has not loaded.
-        let mut store = (*state.merged).clone();
-        for (meta, column) in loaded {
             column.append_to(&meta.name, &mut store);
-            state.merged_ids.insert(meta.id);
         }
-        state.merged = Arc::new(store);
-        Ok(Arc::clone(&state.merged))
+        Ok(Arc::new(store))
     }
 
     /// One column, decoded and cached. `Ok(None)` when the segment has no
@@ -15162,8 +15175,8 @@ impl SegmentReader {
     /// The compatibility store with at least the columns named in
     /// `fields` (#244) — see `SearchQuery::filter_column_fields`. On a
     /// columnar segment this reads only those columns, which is all a
-    /// query node hydrated for the query; a legacy segment returns all of
-    /// `filters.bin`. Columns loaded by earlier calls stay in the store.
+    /// query node hydrated for the query, and builds a store the reader
+    /// does not keep; a legacy segment returns all of `filters.bin`.
     pub fn filter_store_for(
         &self,
         fields: &std::collections::BTreeSet<String>,
@@ -15171,11 +15184,13 @@ impl SegmentReader {
         self.filters.store_for(Some(fields))
     }
 
-    /// How many columns of a columnar segment have been merged into the
-    /// row-shaped compatibility store ([`Self::filter_store_for`]); `0` for
-    /// a legacy segment. Diagnostics and tests.
-    pub fn merged_filter_store_columns(&self) -> usize {
-        self.filters.state.lock().unwrap().merged_ids.len()
+    /// How many times a row-shaped [`FilterStore`] was built from this
+    /// columnar segment's columns ([`Self::filter_store_for`] /
+    /// [`Self::try_filter_store`]); `0` for a legacy segment. No query path
+    /// builds one (OS5): each costs ~35-50 B per entry of every column it
+    /// names. Diagnostics and tests, so a new caller is visible.
+    pub fn columnar_row_store_builds(&self) -> u64 {
+        self.filters.state.lock().unwrap().columnar_row_store_builds
     }
 
     /// One filter column, decoded on first use and cached (#244). Works on
@@ -22501,7 +22516,7 @@ mod filter_column_format_tests {
 
         // A later query touches `pages`, whose column lands afterwards: the
         // read while it is not local is an error (never "no values"), is
-        // not cached, and the store grows once it is local.
+        // not cached, and reads once it is local.
         assert!(matches!(
             r.filter_store_for(&fields(&["matterId", "pages"])),
             Err(KoshaError::NotFound(_))
@@ -22521,10 +22536,11 @@ mod filter_column_format_tests {
         fs::copy(v2.join(pages.file_name()), dir.join(pages.file_name())).unwrap();
         let grown = r.filter_store_for(&fields(&["pages"])).unwrap();
         assert_eq!(grown.integer_fields["pages"].len(), 20);
-        assert!(
-            grown.string_fields.contains_key("matterId"),
-            "earlier columns stay"
-        );
+        // The row store is built per call, never accumulated (OS5).
+        assert!(grown.string_fields.is_empty());
+        let both = r.filter_store_for(&fields(&["matterId", "pages"])).unwrap();
+        assert_eq!(both.string_fields["matterId"].len(), 24);
+        assert_eq!(both.integer_fields["pages"].len(), 20);
         assert!(r
             .filter_column("pages", FilterColumnKind::Integer)
             .unwrap()

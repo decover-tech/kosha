@@ -18663,10 +18663,16 @@ fn by_score_then_id(a: &HitCandidate, b: &HitCandidate) -> std::cmp::Ordering {
 
 /// Apply `rank_by` to `candidates` in place, keeping each hit's original
 /// score in `rank_details.base_score`. Candidates are grouped by segment so
-/// each segment's filter columns are located once. `fields` is the query's
-/// `filter_column_fields`, which holds the `rank_by` fields: only those
-/// columns are read (#244), and one that is not local fails the search
-/// rather than leaving every hit of the segment unranked.
+/// each segment's filter columns are located once.
+///
+/// A columnar segment (#244) reads only the `rank_by` fields' columns, and
+/// only the candidates' rows of them ([`rank_by_rows`]); `fields` is not
+/// used there, so only a missing `rank_by` column fails the rescore (the
+/// query's other columns were read, and failed closed, by the earlier
+/// filter / sort stages). A `filters.bin` segment reads the row store of
+/// `fields`, the query's `filter_column_fields` (which holds the `rank_by`
+/// fields). Either way a column that is not local fails the search rather
+/// than leaving every hit of the segment unranked.
 fn rescore_candidates(
     rank_by: &kosha_core::CompiledRankBy,
     fields: &std::collections::BTreeSet<String>,
@@ -18681,7 +18687,17 @@ fn rescore_candidates(
         while end < order.len() && Arc::ptr_eq(&candidates[order[end]].reader, &reader) {
             end += 1;
         }
-        let store = reader.filter_store_for(fields)?;
+        let store = if reader.has_filter_columns() {
+            let mut wanted: Vec<u32> = order[start..end]
+                .iter()
+                .map(|&i| candidates[i].doc_seq)
+                .collect();
+            wanted.sort_unstable();
+            wanted.dedup();
+            Arc::new(rank_by_rows(&reader, rank_by.fields(), &wanted)?)
+        } else {
+            reader.filter_store_for(fields)?
+        };
         let mut ranker = rank_by.for_segment(&store);
         for &i in &order[start..end] {
             let cand = &mut candidates[i];
@@ -18694,6 +18710,74 @@ fn rescore_candidates(
         start = end;
     }
     Ok(())
+}
+
+/// What `rank_by` reads of a columnar segment (#244): for each field it
+/// names and that field's base name, every column of that name the segment
+/// has (any kind), holding only the entries of `wanted` (sorted,
+/// distinct). `SegmentRanker` looks a field up by name and picks its kind
+/// by which columns exist, so a column with no wanted entry is still
+/// inserted, empty: the scores are those of the segment's whole row store,
+/// for a few hundred candidates' rows instead of a `String` per entry of
+/// every column. The columns are the reader's shared decoded ones (the
+/// cache filter evaluation and aggregations read), so they stay resident
+/// for the reader's life after the first `rank_by` touches them: charged
+/// by `approx_segment_bytes` at their file size, which the decoded form
+/// exceeds until OS3 (~8 B per entry plus dictionary and bitmaps for a
+/// string column, ~12 B numeric). Kept for latency: decoding per call
+/// would cost the column's decode on every query. A column that is not
+/// local fails the call, as before.
+fn rank_by_rows<'a>(
+    reader: &SegmentReader,
+    fields: impl Iterator<Item = &'a str>,
+    wanted: &[u32],
+) -> Result<FilterStore, KoshaError> {
+    use kosha_core::FilterColumnKind;
+    use kosha_segment::filter_columns::FilterColumn;
+    let mut names = std::collections::BTreeSet::new();
+    for field in fields {
+        names.insert(field);
+        names.insert(kosha_core::base_field_name(field));
+    }
+    let mut store = FilterStore::default();
+    for name in names {
+        for kind in [
+            FilterColumnKind::String,
+            FilterColumnKind::Integer,
+            FilterColumnKind::Float,
+        ] {
+            let Some(column) = reader.filter_column(name, kind)? else {
+                continue;
+            };
+            match &*column {
+                FilterColumn::String(c) => {
+                    let ords = c.ords();
+                    let mut rows = Vec::new();
+                    for_each_wanted_entry(c.docs(), wanted, |wi, i| {
+                        rows.push((wanted[wi], c.term(ords[i]).to_string()));
+                    });
+                    store.string_fields.insert(name.to_string(), rows);
+                }
+                FilterColumn::Integer(c) => {
+                    let values = c.values();
+                    let mut rows = Vec::new();
+                    for_each_wanted_entry(c.docs(), wanted, |wi, i| {
+                        rows.push((wanted[wi], values[i]));
+                    });
+                    store.integer_fields.insert(name.to_string(), rows);
+                }
+                FilterColumn::Float(c) => {
+                    let values = c.values();
+                    let mut rows = Vec::new();
+                    for_each_wanted_entry(c.docs(), wanted, |wi, i| {
+                        rows.push((wanted[wi], values[i]));
+                    });
+                    store.float_fields.insert(name.to_string(), rows);
+                }
+            }
+        }
+    }
+    Ok(store)
 }
 
 /// The order of the result list: the request's sort keys, or score
@@ -41928,9 +42012,9 @@ mod tracked_segment_filter_tests {
         let clause: FilterClause = serde_json::from_str(r#"{"term": {"a": "a1"}}"#).unwrap();
         assert_eq!(segment.filter_set("a", &clause).unwrap().count(), 4);
         assert_eq!(
-            segment.merged_filter_store_columns(),
+            segment.columnar_row_store_builds(),
             0,
-            "no column was decoded into the row-shaped store"
+            "no row-shaped store was built"
         );
 
         // A `prefix` on a numeric field is still a client error, also
@@ -41943,6 +42027,210 @@ mod tracked_segment_filter_tests {
             segment.filter_set("bad", &bad),
             Err(KoshaError::InvalidQuery(msg)) if msg.contains("numeric field")
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod rank_by_rows_tests {
+    //! `rank_by` on a columnar segment reads only the candidates' rows of
+    //! its fields' columns (OS5), and scores exactly as it did over the
+    //! segment's whole row-shaped store.
+    use super::*;
+    use kosha_core::{Bm25Params, DocumentId, Field, SegmentId};
+    use kosha_segment::SegmentWriter;
+    use serde_json::json;
+
+    const DOCS: u32 = 3_000;
+
+    fn build(dir: &std::path::Path) {
+        let mut w = SegmentWriter::new(SegmentId("rr".into()), dir.to_path_buf())
+            .with_filters_write_version(2);
+        for d in 0..DOCS {
+            let mut f = vec![Field::text("body", "hello")];
+            if d % 3 != 0 {
+                f.push(Field::integer("n", (d % 97) as i64 - 20));
+            }
+            if d % 5 == 0 {
+                f.push(Field::float_val("f", d as f64 / 7.0));
+            }
+            // Numeric strings, some holding a JSON list (multi-valued).
+            if d % 11 == 0 {
+                f.push(Field::keyword("s", format!("[{}, {}]", d % 13, d % 29)));
+            } else if d % 4 != 1 {
+                f.push(Field::keyword("s", format!("{}", d % 17)));
+            }
+            if d % 2 == 0 {
+                f.push(Field::keyword(
+                    "dt",
+                    format!("2026-{:02}-{:02}", 1 + d % 12, 1 + d % 28),
+                ));
+            }
+            if d % 7 != 3 {
+                let lat = (d % 90) as f64 - 45.0;
+                let lon = (d % 180) as f64 - 90.0;
+                f.push(Field::keyword("geo", format!("{lat},{lon}")));
+            }
+            // One name, two kinds: the integer column wins the lookup.
+            if d % 2 == 0 {
+                f.push(Field::integer("m", d as i64));
+            } else {
+                f.push(Field::keyword("m", format!("{}", d * 3)));
+            }
+            // Only the base name has a column: `k.keyword` falls back to it.
+            f.push(Field::keyword("k", format!("{}", d % 9)));
+            // Two values per document.
+            f.push(Field::integer("n2", (d % 31) as i64));
+            f.push(Field::integer("n2", (d % 37) as i64 + 5));
+            w.add_document(DocumentId(format!("d{d:05}")), f);
+        }
+        w.finalize(Bm25Params::default()).unwrap();
+    }
+
+    fn functions() -> Vec<serde_json::Value> {
+        vec![
+            json!({"field_value": {"field": "n", "missing": 2.0}}),
+            json!({"field_value": {"field": "f", "modifier": "ln1p", "missing": 1.0}}),
+            json!({"field_value": {"field": "s"}}),
+            json!({"field_value": {"field": "m", "factor": 0.5}}),
+            json!({"field_value": {"field": "k.keyword", "modifier": "sqrt"}}),
+            json!({"field_value": {"field": "n2"}}),
+            json!({"field_value": {"field": "nope", "missing": 3.0}}),
+            json!({"decay": {"field": "dt", "function": "gauss", "origin": "2026-06-01",
+                "scale": "30d", "missing": 0.1}}),
+            json!({"decay": {"field": "geo", "function": "exp", "origin": {"lat": 10.0, "lon": 20.0},
+                "scale": "500km"}}),
+            json!({"decay": {"field": "n", "function": "linear", "origin": 10, "scale": 20}}),
+        ]
+    }
+
+    fn compile(functions: Vec<serde_json::Value>) -> kosha_core::CompiledRankBy {
+        let spec: kosha_core::RankBySpec =
+            serde_json::from_value(json!({"functions": functions, "score_mode": "sum"})).unwrap();
+        spec.compile(100, 0).unwrap()
+    }
+
+    #[test]
+    fn candidate_rows_score_like_the_whole_row_store() {
+        let dir = std::env::temp_dir().join(format!(
+            "kosha-rank-by-rows-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        build(&dir);
+        let reader = SegmentReader::open(dir.clone()).unwrap();
+        assert!(reader.has_filter_columns());
+        let whole = reader.try_filter_store().unwrap();
+        assert!(whole.integer_fields.contains_key("m") && whole.string_fields.contains_key("m"));
+        let mut wanted_sets: Vec<Vec<u32>> = vec![
+            (0..DOCS).collect(),
+            vec![0],
+            vec![DOCS - 1],
+            (0..DOCS).step_by(7).collect(),
+        ];
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut random: Vec<u32> = (0..300)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x % DOCS as u64) as u32
+            })
+            .collect();
+        random.sort_unstable();
+        random.dedup();
+        wanted_sets.push(random);
+        let mut specs: Vec<kosha_core::CompiledRankBy> =
+            functions().into_iter().map(|f| compile(vec![f])).collect();
+        specs.push(compile(functions()));
+        for rank_by in &specs {
+            for wanted in &wanted_sets {
+                let rows = rank_by_rows(&reader, rank_by.fields(), wanted).unwrap();
+                let mut a = rank_by.for_segment(&whole);
+                let mut b = rank_by.for_segment(&rows);
+                for &doc in wanted {
+                    for base in [1.0, 0.25] {
+                        let (sa, sb) = (a.score(doc, base), b.score(doc, base));
+                        assert_eq!(sa.to_bits(), sb.to_bits(), "doc {doc}: {sa} vs {sb}");
+                    }
+                }
+            }
+        }
+        // Only the candidates' entries are built.
+        let rows = rank_by_rows(&reader, specs.last().unwrap().fields(), &[5, 6]).unwrap();
+        assert!(rows.integer_fields["n2"].len() == 4 && rows.string_fields["m"].len() == 1);
+        assert!(
+            rows.integer_fields["m"].len() == 1,
+            "{:?}",
+            rows.integer_fields["m"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rescore_candidates_on_a_columnar_segment_matches_the_row_store() {
+        let dir = std::env::temp_dir().join(format!(
+            "kosha-rank-by-rescore-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        build(&dir);
+        let reader = SegmentReader::open(dir.clone()).unwrap();
+        let whole = SegmentReader::open(dir.clone())
+            .unwrap()
+            .try_filter_store()
+            .unwrap();
+        let ledger = Arc::new(MemoryLedger::new(u64::MAX, Duration::from_secs(1)));
+        let segment = Arc::new(TrackedSegment::new(reader, 0, ledger, "_legacy"));
+        let rank_by = compile(functions());
+        let docs: Vec<u32> = (0..DOCS).rev().step_by(13).collect();
+        let mut candidates: Vec<HitCandidate> = docs
+            .iter()
+            .map(|&d| HitCandidate {
+                reader: Arc::clone(&segment),
+                doc_seq: d,
+                doc_id: DocumentId(format!("d{d:05}")),
+                score: 1.0 + d as f64 / 1000.0,
+                distance: None,
+                sort_values: Vec::new(),
+                rank_details: None,
+            })
+            .collect();
+        let fields: std::collections::BTreeSet<String> = [
+            "n",
+            "f",
+            "s",
+            "m",
+            "k.keyword",
+            "k",
+            "n2",
+            "nope",
+            "dt",
+            "geo",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        rescore_candidates(&rank_by, &fields, &mut candidates).unwrap();
+        assert_eq!(
+            segment.columnar_row_store_builds(),
+            0,
+            "rank_by built a row-shaped store"
+        );
+        let mut expected = rank_by.for_segment(&whole);
+        for c in &candidates {
+            let base = 1.0 + c.doc_seq as f64 / 1000.0;
+            assert_eq!(c.score.to_bits(), expected.score(c.doc_seq, base).to_bits());
+            assert_eq!(c.rank_details.as_ref().unwrap().base_score, Some(base));
+        }
+        drop(candidates);
+        drop(segment);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
