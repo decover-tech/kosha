@@ -370,6 +370,15 @@ def check_walk(res: Results, prefix: str, kosha: Kosha, oracle: Oracle, walk: Di
     res.record(cid + ":walk", ok, detail)
 
 
+def check_window_cap(res: Results, prefix: str, kosha: Kosha) -> None:
+    """A page ending past the result window is a client error (#989)."""
+    body = {"query_text": "zzznotaword", "from": queries.MAX_RESULTS_WINDOW - 9, "max_results": 10}
+    status, out = kosha.search(body)
+    code = out.get("code") if isinstance(out, dict) else None
+    ok = status == 400 and code == "invalid_query"
+    res.record("%s:page/past-window-cap" % prefix, ok, "" if ok else "want HTTP 400 invalid_query, got HTTP %s %s" % (status, out))
+
+
 def check_stats(res: Results, prefix: str, kosha: Kosha, oracle: Oracle, empty_ok_404: bool) -> None:
     status, out = kosha.stats()
     want_docs = sum(s.n for s in oracle.segments)
@@ -484,6 +493,7 @@ def checkpoint(name: str, res: Results, kosha: Kosha, oracle: Oracle, qs: List[D
     check_stats(res, name, kosha, oracle, empty_ok_404)
     for q in qs:
         check_query(res, name, kosha, oracle, q["id"], q["body"], empty_ok_404)
+    check_window_cap(res, name, kosha)
     if not empty_ok_404:
         for w in walks:
             check_walk(res, name, kosha, oracle, w)
