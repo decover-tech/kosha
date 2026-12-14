@@ -232,6 +232,11 @@ struct NamespaceState {
     pending_bases: Vec<(u64, PublishedBase)>,
     /// Tombstoned docs: segment_id → set of doc_seqs
     tombstones: HashMap<SegmentId, HashSet<u32>>,
+    /// The doc_seq maps of this writer's unpublished compactions, keyed by
+    /// input segment (see [`CompactionRemap`]). Pruned to what a rebase
+    /// can still need whenever `published_base` changes
+    /// ([`Indexer::prune_compaction_remaps_in`]).
+    compaction_remaps: HashMap<SegmentId, CompactionRemap>,
     /// Lazy map of doc_id → flushed (segment, seq) locations.
     /// Built on first `/exists` call; invalidated across replace/compact/restore.
     /// Shared (`Arc`) so a state snapshot does not copy it: it holds every
@@ -381,6 +386,27 @@ fn unix_now_ms() -> u64 {
 
 /// How many prepared-but-unacknowledged publication bases a namespace keeps.
 const MAX_PENDING_BASES: usize = 4;
+
+/// Where one input segment of a local compaction went: the merge output
+/// and, per input `doc_seq`, the document's `doc_seq` in it (`u32::MAX`, or
+/// past the end: not copied, i.e. already deleted when the merge planned).
+/// Kept until the compaction is published, so a rebase can carry deletes a
+/// competing writer added to the input onto the output
+/// ([`Indexer::rebase_onto`]). 4 bytes per input document.
+#[derive(Clone)]
+struct CompactionRemap {
+    output: Option<SegmentId>,
+    seqs: Arc<Vec<u32>>,
+}
+
+impl CompactionRemap {
+    fn get(&self, seq: u32) -> Option<u32> {
+        self.seqs
+            .get(seq as usize)
+            .copied()
+            .filter(|&new| new != u32::MAX)
+    }
+}
 
 /// Segment set and deletes of a published manifest version.
 #[derive(Clone, Default)]
@@ -585,6 +611,7 @@ impl NamespaceState {
             published_base: PublishedBase::default(),
             pending_bases: Vec::new(),
             tombstones: HashMap::new(),
+            compaction_remaps: HashMap::new(),
             id_index: None,
             id_index_base: None,
             id_index_catching_up: false,
@@ -5876,6 +5903,33 @@ impl Indexer {
                 }
             }
 
+            // Until this compaction is published, a competing writer may
+            // still delete documents in its inputs: keep where each copied
+            // document went, so a rebase carries those deletes onto the
+            // output instead of aborting (see `rebase_onto`).
+            let mut remaps: HashMap<SegmentId, Vec<u32>> = old_segment_ids
+                .iter()
+                .map(|id| (id.clone(), Vec::new()))
+                .collect();
+            for ((old_id, old_seq), new_seq) in std::mem::take(&mut seq_remap) {
+                if let Some(seqs) = remaps.get_mut(&old_id) {
+                    if seqs.len() <= old_seq as usize {
+                        seqs.resize(old_seq as usize + 1, u32::MAX);
+                    }
+                    seqs[old_seq as usize] = new_seq;
+                }
+            }
+            for (input, mut seqs) in remaps {
+                seqs.shrink_to_fit();
+                state.compaction_remaps.insert(
+                    input,
+                    CompactionRemap {
+                        output: output_segment_id.clone(),
+                        seqs: Arc::new(seqs),
+                    },
+                );
+            }
+
             state
                 .manifest
                 .segments
@@ -6119,6 +6173,8 @@ impl Indexer {
         state.published_version = manifest.version;
         state.published_base = PublishedBase::of(&manifest, &manifest.tombstones);
         state.pending_bases.clear();
+        // The installed manifest replaces any unpublished local compaction.
+        state.compaction_remaps.clear();
         if state.known {
             let mut retired = dropped_segments(&state.manifest, &manifest);
             retired.extend(superseded_generations(&state.committed, &manifest));
@@ -6647,6 +6703,7 @@ impl Indexer {
                 state.tombstones = new_manifest.tombstones.clone();
                 state.published_version = new_manifest.version;
                 state.published_base = PublishedBase::of(&new_manifest, &state.tombstones);
+                state.compaction_remaps.clear();
                 state.committed = CommittedRefs::of(&new_manifest);
                 state.manifest = new_manifest;
                 state.shared_manifest = None;
@@ -7418,6 +7475,7 @@ impl Indexer {
                 Some(at) => state.pending_bases.remove(at).1,
                 None => PublishedBase::of(manifest, &HashMap::new()),
             };
+            Self::prune_compaction_remaps_in(&mut state);
             state
                 .pending_bases
                 .retain(|(version, _)| *version > manifest.version);
@@ -7570,8 +7628,9 @@ impl Indexer {
     /// the two histories cannot be merged without losing data:
     /// - the remote removed a segment this writer compacted away (two
     ///   compactions of one input would publish its documents twice);
-    /// - the remote added deletes to a segment this writer compacted away
-    ///   (its compaction output would resurrect those documents);
+    /// - the remote added deletes to a segment this writer compacted away,
+    ///   and the compaction's doc_seq map is gone (the merge output would
+    ///   resurrect those documents);
     /// - the remote removed a segment that carries unpublished local
     ///   deletes, and those deletes cannot be re-applied to the segments
     ///   that replaced it (one of them is not on local disk).
@@ -7582,6 +7641,11 @@ impl Indexer {
     /// added: see [`Self::retarget_orphaned_deletes`]. Those segments must
     /// be on local disk; [`Self::rebase_reads`] names them so the caller
     /// can hydrate them first.
+    ///
+    /// Remote deletes on a segment this writer compacted away (an ingest
+    /// writer's deletes or upserts landing in a compaction input while the
+    /// merge ran) are carried onto the merge output through the
+    /// compaction's doc_seq map: see [`Self::carry_compacted_deletes`].
     ///
     /// The caller then retries the CAS against `remote.version`. Waits for
     /// an in-flight compaction or upsert on the namespace to finish.
@@ -7647,6 +7711,10 @@ impl Indexer {
         let (manifest, tombstones, outcome) = if local_changed {
             let base = &state.published_base;
             let mut removed = HashSet::new();
+            // Remote deletes on segments this writer compacted away, moved
+            // onto the doc_seqs their documents have in the merge output.
+            let mut carried: HashMap<SegmentId, HashSet<u32>> = HashMap::new();
+            let mut carried_count = 0;
             for id in base.segments.difference(&local_ids) {
                 if !remote_ids.contains(id) {
                     let reason = format!(
@@ -7656,13 +7724,28 @@ impl Indexer {
                     return Err(conflict(&state, reason));
                 }
                 if base.new_deletes(id, &remote_tombstones) > 0 {
-                    let reason = format!(
-                        "remote deleted documents in segment {}, which this writer compacted away",
-                        id.0
-                    );
-                    return Err(conflict(&state, reason));
+                    match Self::carry_compacted_deletes(
+                        &state.compaction_remaps,
+                        id,
+                        base.tombstones.get(id),
+                        &remote_tombstones[id],
+                        &local_ids,
+                        &mut carried,
+                    ) {
+                        Ok(moved) => carried_count += moved,
+                        Err(reason) => return Err(conflict(&state, reason)),
+                    }
                 }
                 removed.insert(id.clone());
+            }
+            if carried_count > 0 {
+                println!(
+                    "manifest rebase of namespace {} onto version {}: carried {carried_count} \
+                     remote delete(s) on locally compacted segment(s) onto {} merge output(s)",
+                    namespace.0,
+                    remote.version,
+                    carried.len()
+                );
             }
             // Unpublished local deletes on segments a remote compaction
             // removed are re-applied by id to what the remote added.
@@ -7735,6 +7818,9 @@ impl Indexer {
                     ids.extend(local.iter().copied());
                 }
                 if let Some(moved) = retargeted.get(id) {
+                    ids.extend(moved.iter().copied());
+                }
+                if let Some(moved) = carried.get(id) {
                     ids.extend(moved.iter().copied());
                 }
                 if !ids.is_empty() {
@@ -7856,6 +7942,7 @@ impl Indexer {
         state.pending_bases.clear();
         state.published_version = remote.version;
         state.tombstones = tombstones;
+        Self::prune_compaction_remaps_in(&mut state);
         let mut retired = dropped_segments(&state.manifest, &manifest);
         retired.extend(superseded_generations(&state.committed, &remote));
         self.retire_locally(&mut state, namespace, manifest.version, retired);
@@ -7866,6 +7953,35 @@ impl Indexer {
         state.shared_manifest = None;
         state.known = true;
         Ok(outcome)
+    }
+
+    /// Drop the compaction doc_seq maps no rebase can need any more: a
+    /// map is kept while its input is in the published base (the
+    /// compaction is unpublished), or while it continues the chain of one
+    /// that is (an unpublished output compacted again before publishing).
+    fn prune_compaction_remaps_in(state: &mut NamespaceState) {
+        if state.compaction_remaps.is_empty() {
+            return;
+        }
+        let remaps = &state.compaction_remaps;
+        let mut keep: HashSet<SegmentId> = HashSet::new();
+        let mut next: Vec<&SegmentId> = state
+            .published_base
+            .segments
+            .iter()
+            .filter(|id| remaps.contains_key(*id))
+            .collect();
+        while let Some(id) = next.pop() {
+            if !keep.insert(id.clone()) {
+                continue;
+            }
+            if let Some(output) = remaps[id].output.as_ref() {
+                if remaps.contains_key(output) {
+                    next.push(output);
+                }
+            }
+        }
+        state.compaction_remaps.retain(|id, _| keep.contains(id));
     }
 
     /// After a rebase onto `remote`: this writer's unpublished flushed
@@ -7960,6 +8076,62 @@ impl Indexer {
                     .map(|entry| remote.segment_dir(&self.data_dir, namespace, &entry.segment_id)),
             )
             .collect()
+    }
+
+    /// Carry the deletes `remote` added to `segment`, an input of one of
+    /// this writer's unpublished compactions, onto the merge output: each
+    /// newly deleted doc_seq is followed through the compaction's doc_seq
+    /// map ([`CompactionRemap`]), and through any later local compaction of
+    /// that output, to the segment of this writer's manifest that holds
+    /// the document now. A document the merge did not copy was already
+    /// deleted here, so its delete has nothing to carry. Adds to `carried`
+    /// and returns how many deletes it added. Segments are immutable and
+    /// their deletes only grow, so a carried delete is exact whatever the
+    /// remote delete was (a delete, or an upsert's tombstone of the old
+    /// copy; the new copy lives in a remote segment and is untouched).
+    ///
+    /// Errs (the rebase aborts) when a map on the way is gone: then the
+    /// output cannot be masked, and publishing it would resurrect the
+    /// remotely deleted documents.
+    fn carry_compacted_deletes(
+        remaps: &HashMap<SegmentId, CompactionRemap>,
+        segment: &SegmentId,
+        published: Option<&HashSet<u32>>,
+        remote: &HashSet<u32>,
+        local_ids: &HashSet<SegmentId>,
+        carried: &mut HashMap<SegmentId, HashSet<u32>>,
+    ) -> Result<usize, String> {
+        let mut moved = 0;
+        for &deleted in remote {
+            if published.is_some_and(|ids| ids.contains(&deleted)) {
+                continue;
+            }
+            let (mut at, mut seq) = (segment, deleted);
+            loop {
+                let Some(remap) = remaps.get(at) else {
+                    if at != segment && local_ids.contains(at) {
+                        if carried.entry(at.clone()).or_default().insert(seq) {
+                            moved += 1;
+                        }
+                        break;
+                    }
+                    return Err(format!(
+                        "remote deleted documents in segment {}, which this writer compacted \
+                         away, and the doc_seq map of segment {} is gone",
+                        segment.0, at.0
+                    ));
+                };
+                match (remap.get(seq), remap.output.as_ref()) {
+                    (Some(new_seq), Some(output)) => {
+                        at = output;
+                        seq = new_seq;
+                    }
+                    // Not copied: deleted here before the merge.
+                    _ => break,
+                }
+            }
+        }
+        Ok(moved)
     }
 
     /// Re-apply, by document id, this writer's unpublished deletes on
@@ -13772,16 +13944,8 @@ mod tests {
             idx.rebase_onto(&ns, conflicting).unwrap_err(),
             KoshaError::ManifestConflict { .. }
         ));
-        // Remote deleted inside an input: the local output would resurrect it.
-        let mut deleted = base.clone();
-        deleted.version += 1;
-        deleted
-            .tombstones
-            .insert(base.segments[0].segment_id.clone(), HashSet::from([0]));
-        assert!(matches!(
-            idx.rebase_onto(&ns, deleted).unwrap_err(),
-            KoshaError::ManifestConflict { .. }
-        ));
+        // A remote delete inside an input is carried onto the output
+        // (`compaction_writer_rebase_carries_*` below), not refused.
         assert!(idx
             .publication_snapshot(&ns)
             .unwrap()
@@ -13805,6 +13969,242 @@ mod tests {
                 .collect::<HashSet<_>>()
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // ── RC3: remote deletes on a local compaction's inputs ──────────────
+
+    /// One document per id, versioned in its `v` field.
+    fn write_versioned(idx: &Indexer, ns: &NamespaceId, docs: &[(String, u32)]) {
+        idx.index_documents(
+            ns.clone(),
+            docs.iter()
+                .map(|(id, v)| Document {
+                    id: DocumentId(id.clone()),
+                    fields: vec![
+                        Field::keyword("id", id.as_str()),
+                        Field::keyword("v", v.to_string()),
+                    ],
+                })
+                .collect(),
+        )
+        .unwrap();
+        idx.flush_namespace(ns).unwrap();
+    }
+
+    /// Every live (id, v) of a hydrated manifest, read from `dir`, sorted.
+    /// A duplicate id is kept, so a resurrected copy shows up.
+    fn live_versions(dir: &Path, ns: &NamespaceId, manifest: &Manifest) -> Vec<(String, String)> {
+        let mut live = Vec::new();
+        for entry in &manifest.segments {
+            let dead = manifest.tombstones.get(&entry.segment_id);
+            let reader = kosha_segment::SegmentReader::open(manifest.segment_dir(
+                dir,
+                ns,
+                &entry.segment_id,
+            ))
+            .unwrap();
+            for record in reader.iter_doc_records() {
+                let record = record.unwrap();
+                if dead.is_some_and(|d| d.contains(&record.doc_seq)) {
+                    continue;
+                }
+                let v = record
+                    .fields
+                    .iter()
+                    .find(|f| f.name == "v")
+                    .map(|f| f.value.clone())
+                    .unwrap_or_default();
+                live.push((record.doc_id.0, v));
+            }
+        }
+        live.sort();
+        live
+    }
+
+    /// What object storage would give the compactor: the remote's segments
+    /// it does not have locally.
+    fn hydrate_from(from: &Path, to: &Path, ns: &NamespaceId, remote: &Manifest) {
+        for entry in &remote.segments {
+            let target = remote.segment_dir(to, ns, &entry.segment_id);
+            if !target.exists() {
+                copy_dir(&remote.segment_dir(from, ns, &entry.segment_id), &target);
+            }
+        }
+    }
+
+    /// RC3: an indexer merges segments while the ingest writer deletes a
+    /// document and upserts another inside the merge inputs, and publishes
+    /// first. The indexer's publish conflicts; its rebase must carry the
+    /// ingest's deletes and upsert tombstones onto its merge output (not
+    /// abort, which left continuously upserted namespaces uncompacted),
+    /// with no resurrected or lost document.
+    #[test]
+    fn compaction_writer_rebase_carries_remote_deletes_and_upserts_onto_its_merge_output() {
+        let ingest_dir = rebase_dir("carry-ingest");
+        let compactor_dir = rebase_dir("carry-compactor");
+        let ns = NamespaceId("ns".into());
+        let ingest = Indexer::new(ingest_dir.clone());
+        let docs = |ids: &[&str], v: u32| -> Vec<(String, u32)> {
+            ids.iter().map(|id| (id.to_string(), v)).collect()
+        };
+        write_versioned(&ingest, &ns, &docs(&["a", "b"], 1));
+        write_versioned(&ingest, &ns, &docs(&["c", "d"], 1));
+        let base = commit(&ingest, &ns);
+
+        copy_dir(&ingest_dir.join(&ns.0), &compactor_dir.join(&ns.0));
+        let compactor = Indexer::new(compactor_dir.clone());
+        compactor.restore_manifest(ns.clone(), base.clone());
+        assert!(
+            compactor
+                .compact_namespace_with_options(&ns, CompactOptions::full())
+                .unwrap()
+                .merged
+        );
+
+        // Meanwhile the ingest deletes `a`, upserts `c` and adds `e`.
+        delete_id(&ingest, &ns, "a");
+        write_versioned(&ingest, &ns, &[("c".into(), 2), ("e".into(), 1)]);
+        let remote = commit(&ingest, &ns);
+        let expected = live_versions(&ingest_dir, &ns, &remote);
+        assert_eq!(
+            expected,
+            [("b", "1"), ("c", "2"), ("d", "1"), ("e", "1")]
+                .map(|(id, v)| (id.to_string(), v.to_string()))
+        );
+
+        assert_eq!(
+            compactor.rebase_onto(&ns, remote.clone()).unwrap(),
+            RebaseOutcome::Rebased
+        );
+        hydrate_from(&ingest_dir, &compactor_dir, &ns, &remote);
+        let (target, rebased) = compactor.publication_snapshot(&ns).unwrap();
+        assert_eq!(target, remote.version);
+        // The merge output replaced both inputs; the ingest's new segment
+        // is kept.
+        assert!(segment_ids(&rebased).is_disjoint(&segment_ids(&base)));
+        assert_eq!(rebased.segments.len(), 2);
+        assert_eq!(live_versions(&compactor_dir, &ns, &rebased), expected);
+        let published = commit(&compactor, &ns);
+        assert_eq!(live_versions(&compactor_dir, &ns, &published), expected);
+        let _ = std::fs::remove_dir_all(ingest_dir);
+        let _ = std::fs::remove_dir_all(compactor_dir);
+    }
+
+    /// splitmix64: a deterministic stream for the interleaving test below.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    /// RC3, randomized: the ingest writer deletes, upserts and inserts in
+    /// rounds, publishing each; the compactor compacts (again, after a
+    /// rebase: an unpublished output compacted a second time), loses the
+    /// CAS to every round and rebases onto it. Its final publish must equal
+    /// applying the ingest's operations serially: every id once, at its
+    /// newest version.
+    #[test]
+    fn compaction_writer_rebase_matches_serial_ops_under_random_interleavings() {
+        for seed in 0..24u64 {
+            let mut rng = Rng(seed);
+            let ingest_dir = rebase_dir(&format!("carry-prop-ingest-{seed}"));
+            let compactor_dir = rebase_dir(&format!("carry-prop-compactor-{seed}"));
+            let ns = NamespaceId("ns".into());
+            let ingest = Indexer::new(ingest_dir.clone());
+            let mut model: std::collections::BTreeMap<String, u32> = Default::default();
+            let mut next_id = 0usize;
+            for _ in 0..2 + rng.below(3) {
+                let batch: Vec<(String, u32)> = (0..1 + rng.below(5))
+                    .map(|_| {
+                        next_id += 1;
+                        (format!("d{next_id}"), 1)
+                    })
+                    .collect();
+                model.extend(batch.iter().cloned());
+                write_versioned(&ingest, &ns, &batch);
+            }
+            let base = commit(&ingest, &ns);
+            copy_dir(&ingest_dir.join(&ns.0), &compactor_dir.join(&ns.0));
+            let compactor = Indexer::new(compactor_dir.clone());
+            compactor.restore_manifest(ns.clone(), base);
+            assert!(
+                compactor
+                    .compact_namespace_with_options(&ns, CompactOptions::full())
+                    .unwrap()
+                    .merged,
+                "seed {seed}"
+            );
+
+            for round in 0..1 + rng.below(3) {
+                let mut upserts: Vec<(String, u32)> = Vec::new();
+                for _ in 0..1 + rng.below(4) {
+                    let ids: Vec<String> = model.keys().cloned().collect();
+                    match rng.below(3) {
+                        0 if !ids.is_empty() => {
+                            let id = ids[rng.below(ids.len())].clone();
+                            if !upserts.iter().any(|(u, _)| *u == id) {
+                                delete_id(&ingest, &ns, &id);
+                                model.remove(&id);
+                            }
+                        }
+                        1 if !ids.is_empty() => {
+                            let id = ids[rng.below(ids.len())].clone();
+                            if !upserts.iter().any(|(u, _)| *u == id) {
+                                let v = model[&id] + 1;
+                                model.insert(id.clone(), v);
+                                upserts.push((id, v));
+                            }
+                        }
+                        _ => {
+                            next_id += 1;
+                            let id = format!("d{next_id}");
+                            model.insert(id.clone(), 1);
+                            upserts.push((id, 1));
+                        }
+                    }
+                }
+                if !upserts.is_empty() {
+                    write_versioned(&ingest, &ns, &upserts);
+                }
+                let remote = commit(&ingest, &ns);
+                assert_eq!(
+                    compactor.rebase_onto(&ns, remote.clone()).unwrap(),
+                    RebaseOutcome::Rebased,
+                    "seed {seed} round {round}"
+                );
+                hydrate_from(&ingest_dir, &compactor_dir, &ns, &remote);
+                // Sometimes compact the rebased (still unpublished) state
+                // again before the next conflict.
+                if rng.below(2) == 0 {
+                    compactor
+                        .compact_namespace_with_options(&ns, CompactOptions::full())
+                        .unwrap();
+                }
+            }
+
+            let expected: Vec<(String, String)> = model
+                .iter()
+                .map(|(id, v)| (id.clone(), v.to_string()))
+                .collect();
+            let published = commit(&compactor, &ns);
+            assert_eq!(
+                live_versions(&compactor_dir, &ns, &published),
+                expected,
+                "seed {seed}"
+            );
+            let _ = std::fs::remove_dir_all(ingest_dir);
+            let _ = std::fs::remove_dir_all(compactor_dir);
+        }
     }
 
     #[test]

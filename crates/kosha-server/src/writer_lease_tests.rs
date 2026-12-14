@@ -665,15 +665,14 @@ fn share_deletion_bitmaps(from: &std::path::Path, to: &std::path::Path) {
     }
 }
 
-/// Publish-wedge §9 (12-03 staging): an indexer compaction whose publish
-/// cannot be rebased (the ingest wrote over a document in one of its
-/// inputs while it merged) was kept as unpublished local state, so every
-/// later pass planned from the same stale base and never published again
-/// (`rebase aborted: remote deleted documents in segment …, which this
-/// writer compacted away`, repeating with the same expected version). The
-/// next pass must drop it, follow the committed manifest and compact that.
+/// RC3: the ingest rewrites a document in one of an indexer compaction's
+/// inputs while it merges, and publishes first. The indexer's rebase
+/// carries the ingest's upsert tombstone onto its merge output and
+/// publishes; before, it aborted (`remote deleted documents in segment …,
+/// which this writer compacted away`) and continuously rewritten
+/// namespaces never compacted.
 #[test]
-fn indexer_drops_a_compaction_it_cannot_rebase_and_compacts_the_committed_manifest() {
+fn indexer_compaction_carries_an_ingest_rewrite_of_one_of_its_inputs() {
     let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
     let (ingest, _) = state(&shared, role::Role::Ingest, true);
     for batch in [["a", "b"], ["c", "d"]] {
@@ -693,6 +692,59 @@ fn indexer_drops_a_compaction_it_cannot_rebase_and_compacts_the_committed_manife
         }))),
     };
     let opts = compact_options(&indexer, kosha_write::CompactMode::Full, None, None);
+    let first = compaction_pass_with(&indexer, &storage, &ns(), opts, |_| {}).unwrap();
+    assert!(first.merged, "{first:?}");
+    let after = committed(&shared);
+    // The merge output (a, b, c, d with the old `a` masked) and the
+    // ingest's segment holding the new `a`.
+    assert_eq!(after.segments.len(), 2, "{:?}", after.segments);
+    assert_eq!(committed_docs(&shared), 5);
+    let masked: usize = indexer
+        .indexer
+        .get_tombstones(&ns())
+        .unwrap()
+        .values()
+        .map(|ids| ids.len())
+        .sum();
+    assert_eq!(masked, 1, "exactly the old copy of `a` is masked");
+}
+
+/// Publish-wedge §9 (12-03 staging): an indexer compaction whose publish
+/// cannot be rebased (here another writer compacted the same inputs while
+/// it merged) was kept as unpublished local state, so every later pass
+/// planned from the same stale base and never published again (`rebase
+/// aborted`, repeating with the same expected version). The next pass
+/// must drop it, follow the committed manifest and compact that.
+#[test]
+fn indexer_drops_a_compaction_it_cannot_rebase_and_compacts_the_committed_manifest() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (ingest, _) = state(&shared, role::Role::Ingest, true);
+    for batch in [["a", "b"], ["c", "d"]] {
+        assert_eq!(status(&write(&ingest, &batch)), 200);
+        assert_eq!(status(&flush(&ingest)), 200);
+    }
+    let (indexer, _) = state(&shared, role::Role::Indexer, true);
+    let storage = IngestDirStorage {
+        remote: ingest.data_dir.clone(),
+        local: indexer.data_dir.clone(),
+        requested: Mutex::default(),
+        // Mid-merge, the ingest compacts the same inputs and publishes,
+        // then writes more: the indexer's merge can no longer be rebased.
+        on_hydrate: Mutex::new(Some(Box::new(|| {
+            assert!(
+                ingest
+                    .indexer
+                    .compact_namespace_with_options(&ns(), kosha_write::CompactOptions::full())
+                    .unwrap()
+                    .merged
+            );
+            ingest.publish_namespace(&ns()).unwrap();
+            assert_eq!(status(&write(&ingest, &["e", "f"])), 200);
+            assert_eq!(status(&flush(&ingest)), 200);
+            share_deletion_bitmaps(&ingest.data_dir, &indexer.data_dir);
+        }))),
+    };
+    let opts = compact_options(&indexer, kosha_write::CompactMode::Full, None, None);
     let first = compaction_pass_with(&indexer, &storage, &ns(), opts.clone(), |_| {});
     assert!(
         first
@@ -700,13 +752,13 @@ fn indexer_drops_a_compaction_it_cannot_rebase_and_compacts_the_committed_manife
             .is_err_and(|e| e.message.contains("publication failed")),
         "{first:?}"
     );
-    assert_eq!(committed(&shared).segments.len(), 3);
+    assert_eq!(committed(&shared).segments.len(), 2);
 
     let second = compaction_pass_with(&indexer, &storage, &ns(), opts, |_| {}).unwrap();
     assert!(second.merged, "{second:?}");
     let after = committed(&shared);
     assert_eq!(after.segments.len(), 1, "{:?}", after.segments);
-    assert_eq!(committed_docs(&shared), 4);
+    assert_eq!(committed_docs(&shared), 6);
 }
 
 /// Publish-wedge 4b, indexer path: a segment whose every document was
@@ -753,8 +805,8 @@ fn indexer_drops_a_fully_superseded_segment_without_hydrating_it() {
 }
 
 /// 4b under live writes (review of #829): the drop of a fully superseded
-/// segment must not share a publish with the live group. The ingest
-/// overwrites a live input while the live group merges, so that group's
+/// segment must not share a publish with the live group. Another writer
+/// compacts the live inputs while the live group merges, so that group's
 /// rebase aborts; the dead segment must already be gone by then.
 #[test]
 fn indexer_dead_segment_drop_survives_an_aborted_live_merge() {
@@ -769,15 +821,20 @@ fn indexer_dead_segment_drop_survives_an_aborted_live_merge() {
     let before = committed(&shared);
     assert_eq!(before.segments.len(), 3);
     let dead = before.segments[0].segment_id.clone();
+    let live_inputs: Vec<kosha_core::ManifestEntry> = before.segments[1..].to_vec();
 
     let storage = IngestDirStorage {
         remote: ingest.data_dir.clone(),
         local: indexer.data_dir.clone(),
         requested: Mutex::default(),
-        // While the live inputs are hydrated, the ingest overwrites `c`.
+        // While the live inputs are hydrated, the ingest compacts exactly
+        // those inputs and publishes (the dead segment is not among them).
         on_hydrate: Mutex::new(Some(Box::new(|| {
-            assert_eq!(status(&write(&ingest, &["c"])), 200);
-            assert_eq!(status(&flush(&ingest)), 200);
+            let plan = kosha_write::compaction::MergePlan {
+                inputs: live_inputs,
+            };
+            assert!(ingest.indexer.compact_planned(&ns(), &plan).unwrap().merged);
+            ingest.publish_namespace(&ns()).unwrap();
             share_deletion_bitmaps(&ingest.data_dir, &indexer.data_dir);
         }))),
     };
@@ -795,8 +852,8 @@ fn indexer_dead_segment_drop_survives_an_aborted_live_merge() {
         "the dead segment is still committed: {:?}",
         after.segments
     );
-    assert_eq!(after.segments.len(), 3, "{:?}", after.segments);
-    assert_eq!(committed_docs(&shared), 5);
+    assert_eq!(after.segments.len(), 1, "{:?}", after.segments);
+    assert_eq!(committed_docs(&shared), 4);
 }
 
 /// Acceptance: with `KOSHA_COMPACTION_ON_INGEST=false` the ingest pod runs
