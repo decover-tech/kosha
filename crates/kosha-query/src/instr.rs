@@ -1,0 +1,133 @@
+//! Test-branch instrumentation (perf/latency-instrumentation only): process-wide
+//! counters the server's `/metrics` collector reads at scrape time. Recording is
+//! a few relaxed atomic adds; nothing here changes behaviour.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::SegmentBytesBreakdown;
+
+const N_COMPONENTS: usize = SegmentBytesBreakdown::COMPONENTS.len();
+
+static OPEN_CHARGED: [AtomicU64; N_COMPONENTS] = [const { AtomicU64::new(0) }; N_COMPONENTS];
+static OPENS: AtomicU64 = AtomicU64::new(0);
+static LONE_ADMITS: AtomicU64 = AtomicU64::new(0);
+static LONE_ADMIT_BYTES: AtomicU64 = AtomicU64::new(0);
+static LONE_ADMITS_OVER: AtomicU64 = AtomicU64::new(0);
+/// `[inverted, doc_store]`.
+static LAZY_LOADS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// One cold segment open charged `b` to the ledger.
+pub(crate) fn record_open(b: &SegmentBytesBreakdown) {
+    OPENS.fetch_add(1, Ordering::Relaxed);
+    for (counter, part) in OPEN_CHARGED.iter().zip(b.parts()) {
+        counter.fetch_add(part, Ordering::Relaxed);
+    }
+}
+
+/// An admission granted by the anti-starvation path (no other admitted
+/// search, eviction already tried). `over` = it did not fit under the
+/// watermark.
+pub(crate) fn record_lone_admit(estimate: u64, over: bool) {
+    LONE_ADMITS.fetch_add(1, Ordering::Relaxed);
+    LONE_ADMIT_BYTES.fetch_add(estimate, Ordering::Relaxed);
+    if over {
+        LONE_ADMITS_OVER.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// A cached segment loaded a file it had skipped at open (`inverted` or
+/// `doc_store`), on a cache hit: no new ledger charge is computed for it.
+pub(crate) fn record_lazy_load(inverted: bool) {
+    LAZY_LOADS[usize::from(!inverted)].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Snapshot of every counter, for the scrape.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QueryInstrStats {
+    pub opens: u64,
+    /// Bytes charged at open, by [`SegmentBytesBreakdown::COMPONENTS`].
+    pub open_charged: [u64; N_COMPONENTS],
+    pub lone_admits: u64,
+    pub lone_admit_bytes: u64,
+    /// Lone admits that were over the watermark.
+    pub lone_admits_over: u64,
+    /// `[inverted, doc_store]`.
+    pub lazy_loads: [u64; 2],
+}
+
+pub fn stats() -> QueryInstrStats {
+    let load = |a: &AtomicU64| a.load(Ordering::Relaxed);
+    QueryInstrStats {
+        opens: load(&OPENS),
+        open_charged: std::array::from_fn(|i| load(&OPEN_CHARGED[i])),
+        lone_admits: load(&LONE_ADMITS),
+        lone_admit_bytes: load(&LONE_ADMIT_BYTES),
+        lone_admits_over: load(&LONE_ADMITS_OVER),
+        lazy_loads: std::array::from_fn(|i| load(&LAZY_LOADS[i])),
+    }
+}
+
+/// The ledger's figures at one instant.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LedgerFigures {
+    pub live: u64,
+    pub reserved: u64,
+    pub active: u64,
+    pub max_live: u64,
+}
+
+/// Top `n` namespaces by resident (charged) segment-cache bytes, from
+/// `(namespace, bytes)` per cached entry: `(namespace, bytes, segments)`,
+/// largest first, ties by name.
+pub fn top_namespaces<'a>(
+    entries: impl Iterator<Item = (&'a str, u64)>,
+    n: usize,
+) -> Vec<(String, u64, usize)> {
+    let mut by_ns: std::collections::HashMap<&str, (u64, usize)> = Default::default();
+    for (ns, bytes) in entries {
+        let e = by_ns.entry(ns).or_default();
+        e.0 = e.0.saturating_add(bytes);
+        e.1 += 1;
+    }
+    let mut out: Vec<(String, u64, usize)> = by_ns
+        .into_iter()
+        .map(|(ns, (b, c))| (ns.to_string(), b, c))
+        .collect();
+    out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    out.truncate(n);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn top_namespaces_sums_per_namespace_and_keeps_the_largest() {
+        let entries = [("a", 10), ("b", 5), ("a", 7), ("c", 30), ("b", 12)];
+        let top = top_namespaces(entries.iter().map(|(n, b)| (*n, *b as u64)), 2);
+        assert_eq!(
+            top,
+            vec![("c".to_string(), 30, 1), ("a".to_string(), 17, 2)]
+        );
+        assert!(top_namespaces(std::iter::empty(), 3).is_empty());
+    }
+
+    #[test]
+    fn breakdown_total_is_the_sum_of_its_parts() {
+        let b = SegmentBytesBreakdown {
+            footer: 1,
+            inverted: 2,
+            tier_metadata: 3,
+            doc_store: 4,
+            filters: 5,
+            vectors: 6,
+        };
+        assert_eq!(b.total(), 21);
+        let before = stats();
+        record_open(&b);
+        let after = stats();
+        assert!(after.opens > before.opens);
+        assert!(after.open_charged[5] >= before.open_charged[5] + 6);
+    }
+}

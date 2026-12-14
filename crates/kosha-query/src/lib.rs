@@ -13,6 +13,7 @@ mod hll;
 mod id_lookup_tests;
 #[cfg(test)]
 mod id_order_tests;
+pub mod instr;
 #[cfg(test)]
 mod page_load_tests;
 mod quantile;
@@ -487,6 +488,18 @@ impl MemoryLedger {
             // `LedgerState::active`.
             if (fits && held_back.is_none()) || (st.active == 0 && tried_evict) {
                 let over_watermark = !(fits && held_back.is_none());
+                if over_watermark {
+                    // instr: the anti-starvation path admitted this search.
+                    instr::record_lone_admit(estimate, !fits);
+                    if !fits {
+                        eprintln!(
+                            "WARN: instr: event=ledger_lone_admit tenant={tenant} \
+                             estimate_bytes={estimate} committed_bytes={committed} \
+                             max_live_bytes={}",
+                            self.max_live_bytes
+                        );
+                    }
+                }
                 st.reserved = st.reserved.saturating_add(estimate);
                 st.active += 1;
                 st.tenant(tenant, |t| {
@@ -2350,6 +2363,54 @@ pub fn approx_segment_bytes(seg_dir: &std::path::Path, load_vectors: bool) -> u6
     segment_bytes(seg_dir, load_vectors).total
 }
 
+/// [`approx_segment_bytes`] split by component (instr: the
+/// `kosha_segment_open_charged_bytes_total{component}` counters). The sum
+/// of the parts is exactly what [`approx_segment_bytes`] charges.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SegmentBytesBreakdown {
+    /// `footer.json`.
+    pub footer: u64,
+    /// `inverted.prefix`, the blocked prefix, or the whole `inverted.idx`.
+    pub inverted: u64,
+    /// Tier metadata heap.
+    pub tier_metadata: u64,
+    /// `doc_store.offsets` (or the whole legacy `doc_store.bin`).
+    pub doc_store: u64,
+    /// `filters.bin` plus every local columnar filter file.
+    pub filters: u64,
+    /// Vector offsets sidecars + centroid codes + caps (or legacy `vector.idx`).
+    pub vectors: u64,
+}
+
+impl SegmentBytesBreakdown {
+    /// Component names, in [`Self::parts`] order.
+    pub const COMPONENTS: [&'static str; 6] = [
+        "footer",
+        "inverted",
+        "tier_metadata",
+        "doc_store",
+        "filters",
+        "vectors",
+    ];
+
+    pub fn parts(&self) -> [u64; 6] {
+        [
+            self.footer,
+            self.inverted,
+            self.tier_metadata,
+            self.doc_store,
+            self.filters,
+            self.vectors,
+        ]
+    }
+
+    pub fn total(&self) -> u64 {
+        self.parts()
+            .iter()
+            .fold(0u64, |acc, part| acc.saturating_add(*part))
+    }
+}
+
 /// [`approx_segment_bytes`] with the two parts a lazy open (#701) may skip
 /// broken out, so a reader can tell later what it was charged for them
 /// (see [`TrackedSegment::recharge`]). Same file reads as before; its
@@ -2394,20 +2455,22 @@ fn doc_store_resident_bytes(seg_dir: &std::path::Path) -> u64 {
     }
 }
 
-fn segment_bytes(seg_dir: &std::path::Path, load_vectors: bool) -> SegmentBytes {
+/// See [`approx_segment_bytes`].
+pub fn approx_segment_bytes_breakdown(
+    seg_dir: &std::path::Path,
+    load_vectors: bool,
+) -> SegmentBytesBreakdown {
+    let mut out = SegmentBytesBreakdown::default();
     let size = |f: &str| file_size(seg_dir, f);
 
     // Always resident: the parsed footer and the inverted index's resident TOC.
-    let inverted_bytes = inverted_resident_bytes(seg_dir);
-    let mut total = size("footer.json")
-        .saturating_add(inverted_bytes)
-        .saturating_add(kosha_segment::tier_metadata_heap_bytes(seg_dir));
-
-    let doc_store_bytes = doc_store_resident_bytes(seg_dir);
-    total = total.saturating_add(doc_store_bytes);
+    out.footer = size("footer.json");
+    out.inverted = inverted_resident_bytes(seg_dir);
+    out.tier_metadata = kosha_segment::tier_metadata_heap_bytes(seg_dir);
+    out.doc_store = doc_store_resident_bytes(seg_dir);
 
     // Becomes resident on the first filtered query and stays — see above.
-    total = total.saturating_add(size("filters.bin"));
+    out.filters = size("filters.bin");
     // Columnar segments (#244): the TOC plus whichever columns are local.
     // A query node hydrates only the columns its queries touch, and only
     // those can become resident.
@@ -2418,20 +2481,29 @@ fn segment_bytes(seg_dir: &std::path::Path, load_vectors: bool) -> SegmentBytes 
                 .to_str()
                 .is_some_and(kosha_core::is_filter_column_file)
             {
-                total = total.saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0));
+                out.filters = out
+                    .filters
+                    .saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0));
             }
         }
     }
 
-    let vectors = if load_vectors {
-        vector_resident_bytes(seg_dir)
-    } else {
-        0
-    };
+    if load_vectors {
+        out.vectors = vector_resident_bytes(seg_dir);
+    }
+    out
+}
+
+fn segment_bytes(seg_dir: &std::path::Path, load_vectors: bool) -> SegmentBytes {
+    segment_bytes_from(&approx_segment_bytes_breakdown(seg_dir, load_vectors))
+}
+
+/// The lazy-part view of a breakdown already measured (no file reads).
+fn segment_bytes_from(b: &SegmentBytesBreakdown) -> SegmentBytes {
     SegmentBytes {
-        total: total.saturating_add(vectors),
-        inverted: inverted_bytes,
-        doc_store: doc_store_bytes,
+        total: b.total(),
+        inverted: b.inverted,
+        doc_store: b.doc_store,
     }
 }
 
@@ -10203,6 +10275,31 @@ impl Searcher {
         self.segment_cache.total_bytes.load(Ordering::Relaxed)
     }
 
+    /// instr: the memory ledger's figures now.
+    pub fn ledger_figures(&self) -> instr::LedgerFigures {
+        let st = self.ledger.state.lock().unwrap();
+        instr::LedgerFigures {
+            live: st.live,
+            reserved: st.reserved,
+            active: st.active as u64,
+            max_live: self.ledger.max_live_bytes,
+        }
+    }
+
+    /// instr: the `n` namespaces holding the most charged bytes in the
+    /// parsed-segment cache, `(namespace, bytes, cached entries)`. Walks
+    /// every cached entry under the cache's `entries` lock: call it
+    /// periodically, not per request.
+    pub fn top_namespaces_by_segment_bytes(&self, n: usize) -> Vec<(String, u64, usize)> {
+        let entries = self.segment_cache.entries.lock().unwrap();
+        instr::top_namespaces(
+            entries
+                .iter()
+                .map(|((ns, _, _), (_, bytes))| (ns.as_str(), *bytes)),
+            n,
+        )
+    }
+
     /// Per-tenant bytes, hits, misses and evictions of the parsed-segment
     /// cache (#342), for `kosha_cache_*{cache="segment",tenant}`.
     pub fn segment_cache_tenant_stats(&self) -> Vec<TenantCacheStats> {
@@ -11104,9 +11201,15 @@ impl Searcher {
                 let lazy_inverted = load_inverted && !cached.is_inverted_loaded();
                 let lazy_doc_store = load_doc_store && !cached.is_doc_store_loaded();
                 if load_inverted {
+                    if !cached.is_inverted_loaded() {
+                        instr::record_lazy_load(true);
+                    }
                     cached.ensure_inverted_loaded()?;
                 }
                 if load_doc_store {
+                    if !cached.is_doc_store_loaded() {
+                        instr::record_lazy_load(false);
+                    }
                     cached.ensure_doc_store_loaded()?;
                 }
                 // A part the lazy open skipped is resident now, and (OS1)
@@ -11138,7 +11241,8 @@ impl Searcher {
             let _ = self.segment_cache.remove_segment(namespace, segment_id);
         }
         let t_open = Instant::now();
-        let parts = segment_bytes(&seg_dir, load_vectors);
+        let breakdown = approx_segment_bytes_breakdown(&seg_dir, load_vectors);
+        let parts = segment_bytes_from(&breakdown);
         let approx_bytes = parts.total;
         // Wire the segment's decoded-postings cache into the live-bytes
         // ledger (Tier 1 O6): every insert/evict/drop delta in the segment's
@@ -11166,6 +11270,7 @@ impl Searcher {
             TrackedSegment::new(reader, approx_bytes, Arc::clone(&self.ledger), tenant)
                 .with_parts(&parts),
         );
+        instr::record_open(&breakdown);
         if let Some(stats) = stats {
             stats.cold.fetch_add(1, Ordering::Relaxed);
             stats
