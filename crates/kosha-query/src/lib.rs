@@ -900,6 +900,29 @@ impl Drop for AdmissionPermit {
     }
 }
 
+/// A search's live-memory reservation taken by
+/// [`Searcher::admit_search_ahead`], before the search holds a scoring slot
+/// (RC5), and spent by [`Searcher::search_admitted`]. Holds the
+/// [`AdmissionPermit`] (none for a search that reserves nothing) and the
+/// coarse pruning plan its estimate was made against. Dropping it unused
+/// returns the reservation.
+#[derive(Default)]
+pub struct SearchAdmission {
+    permit: Option<AdmissionPermit>,
+    local_pruned: Option<KnnPrunedSegments>,
+    /// How long the admission (estimate and ledger wait) took.
+    admit_wall: Duration,
+}
+
+impl SearchAdmission {
+    /// Bytes still reserved and not yet loaded.
+    pub fn reserved_bytes(&self) -> u64 {
+        self.permit
+            .as_ref()
+            .map_or(0, |permit| *permit.remaining.lock().unwrap())
+    }
+}
+
 /// In-memory LRU cache of parsed segments, keyed by
 /// `(namespace, segment_id, load_vectors)`.
 ///
@@ -8658,7 +8681,32 @@ pub struct WarmSegmentsOutcome {
     pub bytes: u64,
 }
 
+/// A point-in-time read of the live-memory admission ledger (see
+/// [`MemoryLedger`]), from [`Searcher::admission_snapshot`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AdmissionSnapshot {
+    /// Bytes of all referenced parsed segments.
+    pub live: u64,
+    /// Bytes reserved by admitted searches and not yet loaded.
+    pub reserved: u64,
+    /// Admitted searches whose reservation is still held.
+    pub active: usize,
+    /// Searches blocked waiting for memory.
+    pub waiting: usize,
+}
+
 impl Searcher {
+    /// The admission ledger's current figures (for tests and diagnostics).
+    pub fn admission_snapshot(&self) -> AdmissionSnapshot {
+        let st = self.ledger.state.lock().unwrap();
+        AdmissionSnapshot {
+            live: st.live,
+            reserved: st.reserved,
+            active: st.active,
+            waiting: st.tenants.values().map(|t| t.waiting.len()).sum(),
+        }
+    }
+
     /// Approximate bytes held by the parsed-segment cache (the
     /// `KOSHA_SEGMENT_CACHE_MAX_BYTES` ledger), for `kosha_cache_bytes`.
     pub fn segment_cache_bytes(&self) -> u64 {
@@ -13870,6 +13918,7 @@ impl Searcher {
     /// dimensions (a terms filter over the field's dimension column),
     /// narrowed by the query and kNN filters, minus tombstones; each is
     /// scored from its stored sparse vector.
+    #[allow(clippy::too_many_arguments)]
     fn search_sparse(
         &self,
         namespace: &NamespaceId,
@@ -13880,6 +13929,7 @@ impl Searcher {
             &std::collections::HashMap<kosha_core::SegmentId, std::collections::HashSet<u32>>,
         >,
         doc_store_hydrator: DocStoreHydrator<'_>,
+        permit: Option<AdmissionPermit>,
     ) -> Result<SearchResult, KoshaError> {
         let hydrated;
         let manifest = if tombstones.is_none()
@@ -13900,7 +13950,12 @@ impl Searcher {
             manifest
         };
         let tombstones = tombstones.unwrap_or(&manifest.tombstones);
-        let permit = self.admit_whole_manifest(namespace, manifest)?;
+        // Admitted ahead (`Searcher::admit_search_ahead`); the hydrated copy
+        // lists the same segments.
+        let permit = match permit {
+            Some(permit) => permit,
+            None => self.admit_whole_manifest(namespace, manifest)?,
+        };
         let dims = FilterClause::Terms {
             terms: std::collections::HashMap::from([(
                 sparse.field.clone(),
@@ -14825,46 +14880,71 @@ impl Searcher {
         out_aggs: Option<&mut HashMap<String, AggregationState>>,
         synonyms: &ResolvedSynonyms,
     ) -> Result<(SearchResult, SearchPhaseStats), KoshaError> {
-        let _execution = SearchExecution::enter();
-        // Out-of-range BM25 parameters are a client error, not something
-        // to clamp: every entry point funnels through here.
+        self.search_inner_admitted(
+            namespace,
+            manifest,
+            query,
+            tombstones,
+            doc_store_hydrator,
+            vector_fetch,
+            pruned,
+            count_only_segments,
+            out_aggs,
+            synonyms,
+            None,
+        )
+    }
+
+    /// Reserve a search's live segment memory ahead of running it: the
+    /// validation, coarse pruning plan and [`MemoryLedger::admit`] wait
+    /// that [`Searcher::search_with_hydrators_plan_and_synonyms`] would
+    /// otherwise do first thing. A server takes this *before* its scoring
+    /// slot, so a search blocked on memory waits without holding a slot a
+    /// search that needs no new memory could use (RC5). Pass the result,
+    /// with the same namespace, manifest, query, tombstones and `pruned`,
+    /// to [`Searcher::search_admitted`]. Dropping it (the slot was shed,
+    /// the request failed) returns the reservation.
+    ///
+    /// `Err(KoshaError::Overloaded)` from here is always a memory-wait shed:
+    /// nothing freed within the admission timeout.
+    pub fn admit_search_ahead(
+        &self,
+        namespace: &NamespaceId,
+        manifest: &Manifest,
+        query: &SearchQuery,
+        tombstones: Option<&HashMap<kosha_core::SegmentId, HashSet<u32>>>,
+        pruned: Option<&KnnPrunedSegments>,
+    ) -> Result<SearchAdmission, KoshaError> {
         query.validate()?;
         query.check_indexed(&manifest.analysis_config())?;
-        if let Some(sparse) = &query.sparse_knn {
-            return self
-                .search_sparse(
-                    namespace,
-                    manifest,
-                    query,
-                    sparse,
-                    tombstones,
-                    doc_store_hydrator,
-                )
-                .map(|result| (result, SearchPhaseStats::default()));
+        if query.sparse_knn.is_some() {
+            // Sparse kNN reads every local segment in full: the whole
+            // manifest is admitted here too, ahead of the scoring slot,
+            // never inside the lane (the same order as a dense search).
+            let t_admit = Instant::now();
+            let permit = self.admit_whole_manifest(namespace, manifest)?;
+            return Ok(SearchAdmission {
+                admit_wall: t_admit.elapsed(),
+                permit: Some(permit),
+                local_pruned: None,
+            });
         }
         if query.rerank.is_some() {
-            // The searcher never calls a provider; ignoring the field would
-            // silently return an unreranked page.
-            return Err(KoshaError::InvalidQuery(
-                "rerank is applied after the search: use Searcher::search_reranked, or \
-                 search SearchQuery::first_stage_query() and pass the result to \
-                 kosha_query::rerank::apply"
-                    .into(),
-            ));
+            // Refused by the search itself.
+            return Ok(SearchAdmission::default());
         }
         // Plan coarse pruning before admission so pruned segments are not
         // reserved for. Deletion vectors not yet hydrated into tombstones
         // leave the plan to `rank_inner`, which hydrates them first.
-        let local_pruned;
-        let pruned = match pruned {
-            Some(pruned) => Some(pruned),
+        let local_pruned = match pruned {
+            Some(_) => None,
             None if tombstones.is_some()
                 || !manifest
                     .deletion_vectors
                     .keys()
                     .any(|segment| !manifest.tombstones.contains_key(segment)) =>
             {
-                local_pruned = self.knn_pruned_segments(
+                Some(self.knn_pruned_segments(
                     manifest,
                     query,
                     tombstones.unwrap_or(&manifest.tombstones),
@@ -14878,8 +14958,7 @@ impl Searcher {
                             SegmentReader::read_footer(&dir).ok()
                         })
                     },
-                );
-                Some(&local_pruned)
+                ))
             }
             None => None,
         };
@@ -14900,13 +14979,116 @@ impl Searcher {
                 },
                 None => &[query_reads_vector_columns(query)],
             };
-            let mut permit = self.admit_search(namespace, manifest, query, load_modes, pruned)?;
-            permit.deadline = self.search_deadline.map(|limit| (t_admit, limit));
-            Some(permit)
+            Some(self.admit_search(
+                namespace,
+                manifest,
+                query,
+                load_modes,
+                pruned.or(local_pruned.as_ref()),
+            )?)
         };
-        let admit_wall_ms = permit
-            .as_ref()
-            .map_or(0.0, |_| t_admit.elapsed().as_secs_f64() * 1e3);
+        Ok(SearchAdmission {
+            admit_wall: permit
+                .as_ref()
+                .map_or(Duration::ZERO, |_| t_admit.elapsed()),
+            permit,
+            local_pruned,
+        })
+    }
+
+    /// [`Searcher::search_with_hydrators_plan_and_synonyms`] for a search
+    /// whose memory [`Searcher::admit_search_ahead`] already reserved.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_admitted(
+        &self,
+        namespace: &NamespaceId,
+        manifest: &Manifest,
+        query: &SearchQuery,
+        tombstones: Option<&HashMap<kosha_core::SegmentId, HashSet<u32>>>,
+        hydrator: DocStoreHydrator<'_>,
+        vector_fetch: Option<VectorSpanFetch<'_>>,
+        pruned: Option<&KnnPrunedSegments>,
+        count_only_segments: Option<&HashSet<kosha_core::SegmentId>>,
+        synonyms: &ResolvedSynonyms,
+        admission: SearchAdmission,
+    ) -> Result<(SearchResult, SearchPhaseStats), KoshaError> {
+        self.search_inner_admitted(
+            namespace,
+            manifest,
+            query,
+            tombstones,
+            hydrator,
+            vector_fetch,
+            pruned,
+            count_only_segments,
+            None,
+            synonyms,
+            Some(admission),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_inner_admitted(
+        &self,
+        namespace: &NamespaceId,
+        manifest: &Manifest,
+        query: &SearchQuery,
+        tombstones: Option<&HashMap<kosha_core::SegmentId, HashSet<u32>>>,
+        doc_store_hydrator: DocStoreHydrator<'_>,
+        vector_fetch: Option<VectorSpanFetch<'_>>,
+        pruned: Option<&KnnPrunedSegments>,
+        count_only_segments: Option<&HashSet<kosha_core::SegmentId>>,
+        out_aggs: Option<&mut HashMap<String, AggregationState>>,
+        synonyms: &ResolvedSynonyms,
+        admission: Option<SearchAdmission>,
+    ) -> Result<(SearchResult, SearchPhaseStats), KoshaError> {
+        let _execution = SearchExecution::enter();
+        // Out-of-range BM25 parameters are a client error, not something
+        // to clamp: every entry point funnels through here (the ahead
+        // admission validates the same way).
+        let admission = match admission {
+            Some(admission) => admission,
+            None => self.admit_search_ahead(namespace, manifest, query, tombstones, pruned)?,
+        };
+        let SearchAdmission {
+            permit,
+            local_pruned,
+            admit_wall,
+        } = admission;
+        if let Some(sparse) = &query.sparse_knn {
+            return self
+                .search_sparse(
+                    namespace,
+                    manifest,
+                    query,
+                    sparse,
+                    tombstones,
+                    doc_store_hydrator,
+                    permit,
+                )
+                .map(|result| (result, SearchPhaseStats::default()));
+        }
+        if query.rerank.is_some() {
+            // The searcher never calls a provider; ignoring the field would
+            // silently return an unreranked page.
+            return Err(KoshaError::InvalidQuery(
+                "rerank is applied after the search: use Searcher::search_reranked, or \
+                 search SearchQuery::first_stage_query() and pass the result to \
+                 kosha_query::rerank::apply"
+                    .into(),
+            ));
+        }
+        let pruned = pruned.or(local_pruned.as_ref());
+        // The deadline counts from the start of the admission wait, as when
+        // admission ran here, but not the scoring-slot wait in between.
+        let started = Instant::now()
+            .checked_sub(admit_wall)
+            .unwrap_or_else(Instant::now);
+        let permit = permit.map(|mut permit| {
+            permit.deadline = self.search_deadline.map(|limit| (started, limit));
+            permit
+        });
+        let admit_wall_ms = admit_wall.as_secs_f64() * 1e3;
         let (page, mut result, mut stats) = self.rank_inner(
             namespace,
             manifest,
@@ -21770,6 +21952,37 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// RC5 on RC4: a sparse kNN search's whole-manifest admission happens
+    /// ahead (before a server's scoring slot), the same order as a dense
+    /// search, never inside the lane; the search spends that permit and
+    /// takes no second one.
+    #[test]
+    fn sparse_knn_is_admitted_ahead() {
+        let (root, ns, manifest) = sparse_corpus();
+        let query = sparse_query(serde_json::json!({
+            "field": "terms", "indices": [1, 5, 9], "values": [1.0, 1.0, 1.0], "k": 3
+        }));
+        // A one-byte watermark and no wait: the ahead admission goes in
+        // alone (anti-starvation); a second admission inside the search
+        // would find it active and be shed at once.
+        let searcher = Searcher::with_memory_limits(root.clone(), 10, u64::MAX, 1, Duration::ZERO);
+        let admission = searcher
+            .admit_search_ahead(&ns, &manifest, &query, None, None)
+            .unwrap();
+        assert!(admission.reserved_bytes() > 0, "sparse admitted ahead");
+        assert_eq!(searcher.admission_snapshot().active, 1);
+        let empty = ResolvedSynonyms::new();
+        let (result, _) = searcher
+            .search_admitted(
+                &ns, &manifest, &query, None, None, None, None, None, &empty, admission,
+            )
+            .unwrap();
+        assert_eq!(result.total_hits, 3);
+        let ledger = searcher.admission_snapshot();
+        assert_eq!((ledger.reserved, ledger.active), (0, 0));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn sparse_knn_applies_filters_and_tombstones() {
         let (root, ns, mut manifest) = sparse_corpus();
@@ -23557,6 +23770,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// RC5 on RC4: an admission taken ahead of the scoring slot carries
+    /// RC4's pins through the slot wait, so the cached segments it counted
+    /// as resident cannot be evicted (and re-opened outside its
+    /// reservation) while it is queued.
+    #[test]
+    fn admission_ahead_keeps_its_pins_through_the_slot_wait() {
+        let dir =
+            std::env::temp_dir().join(format!("kosha-test-ahead-pins-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ns = NamespaceId("test".into());
+        let (manifest, bytes) = mk_tenant_namespace(&dir, &ns.0, 3);
+        let searcher =
+            Searcher::with_memory_limits(dir.clone(), 100, bytes, 2 * bytes, Duration::ZERO);
+        let query = mk_query("alpha", 10);
+        searcher.search(&ns, &manifest, &query, None).unwrap();
+        let cached = |searcher: &Searcher| {
+            manifest
+                .segments
+                .iter()
+                .filter(|e| {
+                    searcher
+                        .segment_cache
+                        .contains(&(ns.0.clone(), e.segment_id.0.clone(), false))
+                })
+                .count()
+        };
+        assert_eq!(cached(&searcher), 3);
+
+        let admission = searcher
+            .admit_search_ahead(&ns, &manifest, &query, None, None)
+            .unwrap();
+        assert_eq!(admission.reserved_bytes(), 0, "all cached");
+        // Queued for a slot: another tenant's admission evicts what it can.
+        searcher
+            .segment_cache
+            .evict_idle(u64::MAX, "other", bytes, AdmissionEvict::Room, |_| false);
+        assert_eq!(cached(&searcher), 3, "pinned through the queue wait");
+        drop(admission);
+        searcher
+            .segment_cache
+            .evict_idle(u64::MAX, "other", bytes, AdmissionEvict::Room, |_| false);
+        assert_eq!(cached(&searcher), 0, "released with the admission");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn decoded_field_lengths_are_charged_while_the_reader_lives() {
         // RC4: per-field lengths decoded on first use stay resident for the
@@ -24693,6 +24951,72 @@ mod tests {
         // Reservations must be fully returned once searches finish.
         let (_, reserved, active) = ledger_snapshot(&searcher);
         assert_eq!((reserved, active), (0, 0));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// RC5: memory reserved ahead of the search (before a server's scoring
+    /// slot) is the reservation the search spends; dropping it unused
+    /// returns it; a memory-wait shed comes from the ahead admission, before
+    /// the search runs at all.
+    #[test]
+    fn admission_ahead_is_spent_by_the_search_or_returned_on_drop() {
+        let dir = std::env::temp_dir().join("kosha-test-admission-ahead");
+        let _ = std::fs::remove_dir_all(&dir);
+        mk_segment(&dir, "test", "s1", "alpha");
+        let searcher = Searcher::with_memory_limits(
+            dir.clone(),
+            10,
+            u64::MAX,
+            u64::MAX,
+            Duration::from_secs(5),
+        );
+        let ns = NamespaceId("test".into());
+        let manifest = Manifest {
+            version: 1,
+            segments: vec![ManifestEntry {
+                segment_id: SegmentId("s1".into()),
+                doc_count: 1,
+                size_bytes: None,
+                time_bounds: None,
+                inverted_prefix_index: false,
+            }],
+            ..Default::default()
+        };
+        let query = mk_query("alpha", 10);
+
+        let unused = searcher
+            .admit_search_ahead(&ns, &manifest, &query, None, None)
+            .unwrap();
+        assert!(unused.reserved_bytes() > 0);
+        assert_eq!(searcher.admission_snapshot().active, 1);
+        drop(unused);
+        let ledger = searcher.admission_snapshot();
+        assert_eq!((ledger.reserved, ledger.active), (0, 0));
+
+        let admission = searcher
+            .admit_search_ahead(&ns, &manifest, &query, None, None)
+            .unwrap();
+        let empty = ResolvedSynonyms::new();
+        let (result, _) = searcher
+            .search_admitted(
+                &ns, &manifest, &query, None, None, None, None, None, &empty, admission,
+            )
+            .unwrap();
+        assert_eq!(result.total_hits, 1);
+        let ledger = searcher.admission_snapshot();
+        assert_eq!((ledger.reserved, ledger.active), (0, 0));
+        assert!(ledger.live > 0, "the opened segment is live (cached)");
+
+        // A full watermark sheds at the ahead admission.
+        let tight = Searcher::with_memory_limits(dir.clone(), 10, u64::MAX, 1, Duration::ZERO);
+        let outstanding = tight.ledger.admit("_legacy", 1, |_, _| {}).unwrap();
+        assert!(matches!(
+            tight.admit_search_ahead(&ns, &manifest, &query, None, None),
+            Err(KoshaError::Overloaded(_))
+        ));
+        drop(outstanding);
+        assert_eq!(tight.admission_snapshot(), AdmissionSnapshot::default());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
