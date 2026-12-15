@@ -148,6 +148,24 @@ fn tiered_search_certifies_or_fetches_and_matches_full_postings() {
     assert_eq!(&version[4..8], &8u32.to_le_bytes());
     let tier_heap = kosha_segment::tier_metadata_heap_bytes(&seg);
     assert!(tier_heap > 0);
+    let footer = kosha_segment::SegmentReader::read_footer(&seg).unwrap();
+    let doc_count = u64::from(footer.doc_count);
+    let offsets_len = std::fs::metadata(seg.join("doc_store.offsets"))
+        .unwrap()
+        .len();
+    // The doc index holds ids and field lengths, not the 12 span bytes per
+    // record (nor the header) it reads from the sidecar on demand; with
+    // KOSHA_DOC_IDS_MMAP=1 not the ids either (8 B per record, plus a
+    // compressed store's dictionary).
+    let doc_index = if kosha_segment::doc_ids_mmap_enabled() {
+        8 * doc_count
+            + footer
+                .doc_store_compression
+                .as_ref()
+                .map_or(0, |c| 8 + u64::from(c.dict_bytes))
+    } else {
+        offsets_len - 4 - 12 * doc_count
+    };
     let pre_tier_estimate: u64 = seg
         .read_dir()
         .unwrap()
@@ -155,17 +173,12 @@ fn tiered_search_certifies_or_fetches_and_matches_full_postings() {
         .filter(|entry| {
             let name = entry.file_name();
             let name = name.to_str().unwrap();
-            matches!(
-                name,
-                "footer.json" | "inverted.idx" | "doc_store.offsets" | "filters.bin"
-            ) || kosha_core::is_filter_column_file(name)
+            matches!(name, "footer.json" | "inverted.idx" | "filters.bin")
+                || kosha_core::is_filter_column_file(name)
         })
         .map(|entry| entry.metadata().unwrap().len())
         .sum::<u64>()
-        // The doc index holds ids and field lengths, not the 12 span bytes
-        // per record (nor the header) it reads from the sidecar on demand.
-        - 4
-        - 12 * u64::from(kosha_segment::SegmentReader::read_footer(&seg).unwrap().doc_count);
+        + doc_index;
     assert_eq!(
         kosha_query::approx_segment_bytes(&seg, false),
         pre_tier_estimate + tier_heap

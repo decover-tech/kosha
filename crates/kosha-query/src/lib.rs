@@ -22708,10 +22708,16 @@ mod tests {
             let mut t = on_disk(d, "footer.json")
                 + on_disk(d, "inverted.idx")
                 // The sidecar minus its header and the 12 span bytes per
-                // record that stay on disk (read per hydrated document).
-                + on_disk(d, "doc_store.offsets")
-                - 4
-                - 12 * u64::from(SegmentReader::read_footer(d).unwrap().doc_count)
+                // record that stay on disk (read per hydrated document);
+                // with KOSHA_DOC_IDS_MMAP=1 the ids are mapped, not held:
+                // 8 B per record (no dictionary here: raw doc store).
+                + if kosha_segment::doc_ids_mmap_enabled() {
+                    8 * u64::from(SegmentReader::read_footer(d).unwrap().doc_count)
+                } else {
+                    on_disk(d, "doc_store.offsets")
+                        - 4
+                        - 12 * u64::from(SegmentReader::read_footer(d).unwrap().doc_count)
+                }
                 + SegmentReader::read_footer(d)
                     .unwrap()
                     .filter_files_for(None)

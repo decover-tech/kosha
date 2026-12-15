@@ -9725,24 +9725,93 @@ impl kosha_core::fuzzy::SortedTerms for TermDictionary<'_> {
 /// of the sidecar through the file handle opened at parse time (see
 /// [`DocSpans`]).
 ///
-/// Doc ids live in [`DocIndex::ids_pool`], one contiguous allocation for
+/// Doc ids live in [`DocIds::Pool`], one contiguous allocation for
 /// the whole segment, not a heap `String` per document: a 1M-doc namespace
 /// used to pay ~1M small allocations (plus per-`String` header overhead)
 /// just to open its offsets sidecars — measured as a first-class share of
 /// cold `open_total_ms` on staging.
 ///
 /// Resident: 8 B per document plus the id bytes (was 24 B plus the ids).
-/// On a 284K-document Haven-shaped segment that is 19.3 -> ~13 MiB.
+/// On a 284K-document Haven-shaped segment that is 19.3 -> ~13 MiB. With
+/// `KOSHA_DOC_IDS_MMAP=1` the ids (and spans) are read from a read-only
+/// map of the sidecar instead ([`DocIds::Mapped`]): 8 B per document.
 struct DocIndex {
-    /// Every document's id, concatenated, in `doc_seq` order.
-    ids_pool: String,
-    /// `id_ends[i]`: end of document `i`'s id in `ids_pool` (its start is
-    /// `id_ends[i - 1]`, or 0).
+    /// Every document's id, in `doc_seq` order.
+    ids: DocIds,
+    /// `id_ends[i]`: end of document `i`'s id among the concatenated ids
+    /// (its start is `id_ends[i - 1]`, or 0).
     id_ends: Vec<u32>,
     field_lengths: Vec<u32>,
     /// The length `doc_store.bin` has when complete: the last record's end.
     complete_len: u64,
     spans: DocSpans,
+}
+
+/// Where a [`DocIndex`] reads document ids from.
+enum DocIds {
+    /// Concatenated in one heap allocation.
+    Pool(String),
+    /// From a read-only map of `doc_store.offsets` (`KOSHA_DOC_IDS_MMAP=1`,
+    /// unix): id `i` is the file's bytes `8 + 20 * i + id_ends[i - 1]` to
+    /// `8 + 20 * i + id_ends[i]` (header, then per record `id_len` u32, id,
+    /// `field_length` u32, `offset` u64, `length` u32). Exact because every
+    /// id was valid UTF-8 at parse, so ends count the file's own bytes.
+    ///
+    /// The pages live in the OS page cache, which can drop them under
+    /// memory pressure and fault them back from the file. The map holds the
+    /// file's inode for the reader's life: when the disk cache evicts the
+    /// sidecar ([`kosha_core::note_local_removal`]) the reader keeps
+    /// reading the same bytes, and the unlinked file's disk blocks stay
+    /// allocated until the reader drops (no [`SidecarHandle`] is
+    /// registered, so nothing asks for a second copy on its behalf). See
+    /// the safety argument in `kosha_mmap::MappedFile::map`.
+    Mapped(Arc<kosha_mmap::MappedFile>),
+}
+
+/// `KOSHA_DOC_IDS_MMAP`: `1`/`on`/`true` reads document ids and record
+/// spans from a read-only map of `doc_store.offsets` instead of holding
+/// the ids in the heap. Default off. Read once; [`set_doc_ids_mmap`]
+/// overrides it.
+pub fn doc_ids_mmap_enabled() -> bool {
+    match DOC_IDS_MMAP_OVERRIDE.load(Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        cfg!(unix)
+            && matches!(
+                std::env::var("KOSHA_DOC_IDS_MMAP")
+                    .ok()
+                    .as_deref()
+                    .map(str::trim),
+                Some("1") | Some("on") | Some("true")
+            )
+    })
+}
+
+/// 0: follow `KOSHA_DOC_IDS_MMAP`; 1: off; 2: on.
+static DOC_IDS_MMAP_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Override `KOSHA_DOC_IDS_MMAP` for doc indexes parsed from now on
+/// (`None`: follow the variable again). For tests and benches that compare
+/// both modes in one process; indexes already open keep their mode.
+#[doc(hidden)]
+pub fn set_doc_ids_mmap(enabled: Option<bool>) {
+    let v = match enabled {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    DOC_IDS_MMAP_OVERRIDE.store(v, Ordering::Relaxed);
+}
+
+/// Bytes of `doc_store.offsets` mapped by open readers
+/// (`KOSHA_DOC_IDS_MMAP=1`): address space backed by the page cache, not
+/// heap, and not charged to the segment cache.
+pub fn doc_ids_mapped_bytes() -> u64 {
+    kosha_mmap::mapped_bytes()
 }
 
 /// Where a [`DocIndex`] reads record spans from.
@@ -9757,6 +9826,10 @@ enum DocSpans {
     /// with no file behind them (rebuilt from `doc_store.bin`), or an id
     /// was not valid UTF-8 so the pool's lengths differ from the file's.
     Resident(Vec<(u64, u32)>),
+    /// From the same map as [`DocIds::Mapped`]: bytes
+    /// `12 + 20 * i + id_ends[i]` to `+ 12`. No positional read, and an
+    /// eviction of the sidecar does not interrupt it.
+    Mapped(Arc<kosha_mmap::MappedFile>),
 }
 
 /// The open `doc_store.offsets` a [`DocIndex`] reads spans through.
@@ -9986,7 +10059,16 @@ impl DocIndex {
             0 => 0,
             _ => self.id_ends[doc_seq - 1] as usize,
         };
-        self.ids_pool.get(start..end)
+        match &self.ids {
+            DocIds::Pool(pool) => pool.get(start..end),
+            DocIds::Mapped(map) => {
+                let base = 8 + 20 * doc_seq;
+                // Checked again on every read (the parse validated them):
+                // the slice is bounds-checked against the map, and a
+                // `&str` must never be built from bytes not proven UTF-8.
+                std::str::from_utf8(map.bytes().get(base + start..base + end)?).ok()
+            }
+        }
     }
 
     fn field_length(&self, doc_seq: usize) -> Option<u32> {
@@ -10003,6 +10085,21 @@ impl DocIndex {
         }
         match &self.spans {
             DocSpans::Resident(spans) => Ok(Some(spans[doc_seq])),
+            DocSpans::Mapped(map) => {
+                let pos = 12 + 20 * doc_seq + self.id_ends[doc_seq] as usize;
+                let Some(buf) = map.bytes().get(pos..pos + 12) else {
+                    return Err(KoshaError::CorruptSegment(format!(
+                        "doc_store.offsets: the span of doc_seq {doc_seq} at byte {pos} is \
+                         past the mapped {} bytes",
+                        map.len()
+                    )));
+                };
+                let (offset, length) = buf.split_at(8);
+                Ok(Some((
+                    u64::from_le_bytes(offset.try_into().expect("8 bytes")),
+                    u32::from_le_bytes(length.try_into().expect("4 bytes")),
+                )))
+            }
             DocSpans::Sidecar(handle) => {
                 let pos = 12 + 20 * doc_seq as u64 + u64::from(self.id_ends[doc_seq]);
                 let mut buf = [0u8; 12];
@@ -10023,12 +10120,14 @@ impl DocIndex {
     /// Heap bytes this index holds.
     fn heap_bytes(&self) -> usize {
         let spans = match &self.spans {
-            DocSpans::Sidecar(_) => 0,
+            DocSpans::Sidecar(_) | DocSpans::Mapped(_) => 0,
             DocSpans::Resident(v) => v.capacity() * std::mem::size_of::<(u64, u32)>(),
         };
-        self.ids_pool.capacity()
-            + (self.id_ends.capacity() + self.field_lengths.capacity()) * 4
-            + spans
+        let ids = match &self.ids {
+            DocIds::Pool(pool) => pool.capacity(),
+            DocIds::Mapped(_) => 0,
+        };
+        ids + (self.id_ends.capacity() + self.field_lengths.capacity()) * 4 + spans
     }
 }
 
@@ -17303,11 +17402,24 @@ pub fn doc_ids_readable(segment_dir: &Path) -> bool {
 /// trailer is counted, as the decoder holds it. Header read only. A sidecar
 /// whose ids are not valid UTF-8 holds 16 B per record more than this
 /// ([`DocSpans::Resident`]); writers never produce one.
+///
+/// With `KOSHA_DOC_IDS_MMAP=1` the ids are read from a map of the file
+/// ([`DocIds::Mapped`]), not held: 8 B per record (id ends and field
+/// lengths) plus the dictionary (its length from `footer.json`). The
+/// mapped bytes are page cache, which the kernel reclaims under pressure;
+/// they are reported by [`doc_ids_mapped_bytes`], not charged here.
 pub fn doc_index_resident_bytes(segment_dir: &Path) -> Option<u64> {
     let len = fs::metadata(segment_dir.join("doc_store.offsets"))
         .ok()?
         .len();
     let doc_count = doc_store_offsets_header_count(segment_dir)?;
+    if doc_ids_mmap_enabled() {
+        let dict = SegmentReader::read_footer(segment_dir)
+            .ok()
+            .and_then(|f| f.doc_store_compression)
+            .map_or(0, |c| 8 + u64::from(c.dict_bytes));
+        return Some((8 * u64::from(doc_count) + dict).min(len));
+    }
     Some(len.saturating_sub(4 + 12 * u64::from(doc_count)))
 }
 
@@ -17350,6 +17462,24 @@ fn try_read_doc_index_parts(
     // One handle for the parse and for the span reads after it, so both
     // see the same inode even if the file is replaced or unlinked later.
     let mut file = fs::File::open(&path).ok()?; // missing sidecar: legacy segment, not an error
+    if doc_ids_mmap_enabled() {
+        match kosha_mmap::MappedFile::map(&file) {
+            // Parsed in place: no heap copy of the file, even transiently.
+            Ok(map) => {
+                let map = Arc::new(map);
+                return parse_doc_index(
+                    map.bytes(),
+                    &path,
+                    expected_doc_count,
+                    DocIndexBacking::Mapped(Arc::clone(&map)),
+                );
+            }
+            Err(e) => eprintln!(
+                "WARN: {}: cannot map ({e}); holding its doc ids in the heap",
+                path.display()
+            ),
+        }
+    }
     let mut data = Vec::new();
     if let Err(e) = file.read_to_end(&mut data) {
         eprintln!(
@@ -17358,7 +17488,12 @@ fn try_read_doc_index_parts(
         );
         return None;
     }
-    parse_doc_index(&data, &path, expected_doc_count, Some(file))
+    parse_doc_index(
+        &data,
+        &path,
+        expected_doc_count,
+        DocIndexBacking::File(file),
+    )
 }
 
 /// The parse behind [`try_read_doc_index_parts`], over `doc_store.offsets`
@@ -17369,18 +17504,32 @@ fn parse_doc_index_bytes(
     path: &Path,
     expected_doc_count: u32,
 ) -> Option<(DocIndex, Vec<u8>)> {
-    parse_doc_index(data, path, expected_doc_count, None)
+    parse_doc_index(data, path, expected_doc_count, DocIndexBacking::Bytes)
 }
 
-/// Parse `doc_store.offsets` bytes. With `file` (the handle `data` was
-/// read from) the record spans are left on disk and read on demand
-/// ([`DocSpans::Sidecar`]); without it, or when an id is not valid UTF-8,
-/// they stay resident.
+/// What stands behind the bytes [`parse_doc_index`] reads.
+enum DocIndexBacking {
+    /// Nothing: ids go to the heap, spans stay resident.
+    Bytes,
+    /// The handle the bytes were read from: ids go to the heap, spans are
+    /// read back through it ([`DocSpans::Sidecar`]).
+    File(fs::File),
+    /// A map whose bytes are the ones parsed: ids and spans are read from
+    /// it ([`DocIds::Mapped`]).
+    Mapped(Arc<kosha_mmap::MappedFile>),
+}
+
+/// Parse `doc_store.offsets` bytes. With [`DocIndexBacking::File`] the
+/// record spans are left on disk and read on demand; with
+/// [`DocIndexBacking::Mapped`] ids and spans are both read from the map.
+/// When an id is not valid UTF-8 (or the file is not addressable by u32
+/// offsets) ids go to the heap and spans stay resident, whatever the
+/// backing.
 fn parse_doc_index(
     data: &[u8],
     path: &Path,
     expected_doc_count: u32,
-    file: Option<fs::File>,
+    backing: DocIndexBacking,
 ) -> Option<(DocIndex, Vec<u8>)> {
     let mut cursor = data;
     if cursor.len() < 4 {
@@ -17400,14 +17549,24 @@ fn parse_doc_index(
         return None;
     }
     // Positional reads need a thread-safe pread (`read_exact_at` seeks a
-    // shared cursor off unix) and a file of addressable size.
-    let mut file = file.filter(|_| cfg!(unix) && data.len() <= u32::MAX as usize);
+    // shared cursor off unix) and a file of addressable size; ids read from
+    // a map need the same u32 ends.
+    let mut backing = if cfg!(unix) && data.len() <= u32::MAX as usize {
+        backing
+    } else {
+        DocIndexBacking::Bytes
+    };
+    let mapped = matches!(backing, DocIndexBacking::Mapped(_));
     let mut id_ends = Vec::with_capacity(doc_count as usize);
     let mut field_lengths = Vec::with_capacity(doc_count as usize);
     // Collected until the parse knows whether they can stay on disk; the
-    // old parse held 24 B per document at this point too.
-    let mut spans: Vec<(u64, u32)> = Vec::with_capacity(doc_count as usize);
+    // old parse held 24 B per document at this point too. Not needed when
+    // mapped: the map is the backing whatever the parse finds.
+    let mut spans: Vec<(u64, u32)> =
+        Vec::with_capacity(if mapped { 0 } else { doc_count as usize });
+    let mut last_span = None;
     let mut ids_pool = String::new();
+    let mut ids_len = 0usize;
     for _ in 0..doc_count {
         // Fixed minimum per entry beyond the variable-length id: field_length
         // (4) + offset (8) + length (4) = 16, plus the 4-byte id_len prefix.
@@ -17428,36 +17587,54 @@ fn parse_doc_index(
         }
         let id_bytes = read_bytes(&mut cursor, id_len);
         match std::str::from_utf8(id_bytes) {
-            Ok(id) => ids_pool.push_str(id),
+            Ok(id) => {
+                if !mapped {
+                    ids_pool.push_str(id);
+                }
+                ids_len += id.len();
+            }
+            Err(_) if mapped => {
+                // Ids can't be served from the file's bytes; parse again
+                // into the heap (and drop the map) as an unmapped index
+                // with such an id would be.
+                return parse_doc_index(data, path, expected_doc_count, DocIndexBacking::Bytes);
+            }
             Err(_) => {
                 // Lossy replacement changes the id's length, so file
                 // positions no longer follow from the pool.
-                file = None;
+                backing = DocIndexBacking::Bytes;
                 ids_pool.push_str(&String::from_utf8_lossy(id_bytes));
+                ids_len = ids_pool.len();
             }
         }
-        id_ends.push(ids_pool.len() as u32);
+        id_ends.push(ids_len as u32);
         field_lengths.push(read_u32_le(&mut cursor));
         let offset = read_u64_le(&mut cursor);
         let length = read_u32_le(&mut cursor);
-        spans.push((offset, length));
+        if !mapped {
+            spans.push((offset, length));
+        }
+        last_span = Some((offset, length));
     }
     ids_pool.shrink_to_fit();
-    let complete_len = spans
-        .last()
-        .map(|&(offset, length)| offset + u64::from(length))
+    let complete_len = last_span
+        .map(|(offset, length)| offset + u64::from(length))
         .unwrap_or(0);
-    let spans = match file {
-        Some(file) => DocSpans::Sidecar(SidecarHandle::register(
-            path.to_path_buf(),
-            data.len() as u64,
-            file,
-        )),
-        None => DocSpans::Resident(spans),
+    let (ids, spans) = match backing {
+        DocIndexBacking::Mapped(map) => (DocIds::Mapped(Arc::clone(&map)), DocSpans::Mapped(map)),
+        DocIndexBacking::File(file) => (
+            DocIds::Pool(ids_pool),
+            DocSpans::Sidecar(SidecarHandle::register(
+                path.to_path_buf(),
+                data.len() as u64,
+                file,
+            )),
+        ),
+        DocIndexBacking::Bytes => (DocIds::Pool(ids_pool), DocSpans::Resident(spans)),
     };
     Some((
         DocIndex {
-            ids_pool,
+            ids,
             id_ends,
             field_lengths,
             complete_len,
@@ -18692,6 +18869,11 @@ mod tests {
     /// sidecar, raw and zstd.
     #[test]
     fn doc_index_holds_ids_and_lengths_and_reads_spans_from_the_sidecar() {
+        // Heap-held ids + sidecar spans only; the mapped mode
+        // (`KOSHA_DOC_IDS_MMAP=1`) has its own tests in tests/doc_ids_mmap.rs.
+        if doc_ids_mmap_enabled() {
+            return;
+        }
         for zstd in [false, true] {
             let dir = std::env::temp_dir().join(format!(
                 "kosha-test-doc-index-spans-{zstd}-{}",
@@ -18796,6 +18978,11 @@ mod tests {
     /// the handle too; removal of another file does not.
     #[test]
     fn evicting_the_sidecar_closes_the_handle_and_rehydration_reopens_it() {
+        // Heap-held ids + sidecar spans only; the mapped mode
+        // (`KOSHA_DOC_IDS_MMAP=1`) has its own tests in tests/doc_ids_mmap.rs.
+        if doc_ids_mmap_enabled() {
+            return;
+        }
         let root = std::env::temp_dir().join(format!(
             "kosha-test-doc-index-evicted-{}",
             std::process::id()

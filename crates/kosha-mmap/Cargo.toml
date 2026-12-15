@@ -1,0 +1,23 @@
+[package]
+name = "kosha-mmap"
+description = "Read-only memory maps of immutable segment files: the workspace's one unsafe_code exception"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Not `workspace = true`: the workspace forbids `unsafe_code`, and a forbid
+# cannot be lifted by an `#[allow]`. Here it is `deny`, lifted for exactly
+# one expression (the map call in `MappedFile::map`); any other unsafe code
+# in this crate still fails the build. Clippy settings mirror the workspace,
+# plus a SAFETY comment required on every unsafe block.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+
+[dependencies]
+# Already in Cargo.lock (0.9.12, through tract for the server's `onnx`
+# feature); a thin, widely used wrapper over mmap(2)/munmap(2).
+memmap2 = "0.9.12"
