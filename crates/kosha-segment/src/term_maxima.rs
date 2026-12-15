@@ -457,7 +457,10 @@ mod tests {
         assert_eq!(parse_head_terms(Some("lots")), None);
     }
 
-    fn build(head: usize, terms: &[(&str, u32, Vec<(u32, u32)>)]) -> TermMaxima {
+    /// `(term, df, block summaries)`.
+    type TermInput<'a> = (&'a str, u32, Vec<(u32, u32)>);
+
+    fn build(head: usize, terms: &[TermInput<'_>]) -> TermMaxima {
         let mut b = TermMaximaBuilder::new(head);
         let mut sorted: Vec<_> = terms.to_vec();
         sorted.sort_by(|a, b| a.0.cmp(b.0));
@@ -514,7 +517,7 @@ mod tests {
 
     #[test]
     fn head_ties_are_deterministic() {
-        let terms: Vec<(&str, u32, Vec<(u32, u32)>)> = ["d", "a", "c", "b"]
+        let terms: Vec<TermInput<'_>> = ["d", "a", "c", "b"]
             .iter()
             .map(|t| (*t, 5, vec![(1, 1)]))
             .collect();
