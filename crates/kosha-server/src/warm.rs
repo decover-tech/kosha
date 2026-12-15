@@ -921,6 +921,15 @@ pub struct NamespaceSummary {
     /// Segment files still not local after the pass (fail-open: searches
     /// hydrate them live).
     pub missing: usize,
+    /// Segments the segment-cache warm did not open because their local
+    /// copy is incomplete (the files are in object storage; the search
+    /// that needs them hydrates them).
+    pub incomplete_segments: usize,
+    /// Segments whose local copy looked complete but failed to open.
+    pub failed_segments: usize,
+    /// Segments not tried because an earlier open failed and is backing
+    /// off ([`WarmFailures`]).
+    pub backed_off_segments: usize,
 }
 
 /// One warming pass, for the log and `GET /v1/admin/warmup-status`.
@@ -975,7 +984,19 @@ impl WarmReport {
         });
         self.namespaces.last_mut().unwrap()
     }
+}
 
+impl NamespaceSummary {
+    /// Add a segment-cache warm's counts (see
+    /// `AppState::warm_segment_cache`) to this namespace's.
+    pub fn add_segment_cache(&mut self, counts: &NamespaceSummary) {
+        self.incomplete_segments += counts.incomplete_segments;
+        self.failed_segments += counts.failed_segments;
+        self.backed_off_segments += counts.backed_off_segments;
+    }
+}
+
+impl WarmReport {
     /// Account a plan's items (before execution).
     pub fn add_plan(&mut self, plan: &WarmPlan) {
         for item in &plan.warm {
@@ -1006,7 +1027,9 @@ impl WarmReport {
         for n in &self.namespaces {
             println!(
                 "warmup[{}]: '{}' ({}) warmed {} item(s) {:.1} MB (fetched {} file(s) {:.1} MB), \
-                 skipped {} item(s) {:.1} MB over budget, {} file(s) still missing",
+                 skipped {} item(s) {:.1} MB over budget, {} file(s) still missing; \
+                 segment cache: {} not opened (local copy incomplete, searches hydrate on demand), \
+                 {} failed to open, {} backing off after an earlier failure",
                 self.trigger,
                 n.namespace,
                 match n.source {
@@ -1022,6 +1045,9 @@ impl WarmReport {
                 n.skipped_items,
                 mb(n.skipped_bytes),
                 n.missing,
+                n.incomplete_segments,
+                n.failed_segments,
+                n.backed_off_segments,
             );
         }
         for e in &self.errors {
@@ -1046,45 +1072,331 @@ impl WarmReport {
 /// Bytes warming keeps local per `(namespace, segment, class)`, so a
 /// re-warm spends only what the budget has left and a compaction's removed
 /// inputs give their bytes back.
+///
+/// The entries are *resident* bytes: a pass charges what is on disk after
+/// its batches (never more than it planned), and when the disk cache has
+/// removed files since the last look (its eviction generation moved),
+/// `warm_run` measures the entries again and [`Self::clamp`]s them. Before,
+/// the planned bytes were charged even for files that never landed and
+/// stayed charged after the disk cache evicted them, so the budget filled
+/// with bytes no longer on disk and every later re-warm skipped new
+/// segments.
 #[derive(Default)]
 pub struct WarmLedger {
-    items: Mutex<HashMap<(String, String, FileClass), u64>>,
+    inner: Mutex<LedgerInner>,
+}
+
+#[derive(Default)]
+struct LedgerInner {
+    items: HashMap<LedgerKey, LedgerEntry>,
+    /// Source of [`LedgerEntry::generation`].
+    next_generation: u64,
+}
+
+/// One ledger key: `(namespace, segment, class)`.
+pub type LedgerKey = (String, String, FileClass);
+
+/// One ledger value: resident bytes, and a generation that changes on every
+/// write of the entry — so a re-measure can tell that the entry was
+/// re-charged since its snapshot even when the byte count is the same.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LedgerEntry {
+    pub bytes: u64,
+    pub generation: u64,
+}
+
+impl LedgerInner {
+    fn set(&mut self, key: LedgerKey, bytes: u64) {
+        if bytes == 0 {
+            self.items.remove(&key);
+        } else {
+            self.next_generation += 1;
+            let generation = self.next_generation;
+            self.items.insert(key, LedgerEntry { bytes, generation });
+        }
+    }
 }
 
 impl WarmLedger {
+    /// Record each item's bytes. An item of 0 bytes (nothing of it is
+    /// local) removes its entry: the ledger holds only resident bytes.
     pub fn charge(&self, items: &[PlanItem]) {
-        let mut map = self.items.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap();
         for i in items {
-            map.insert((i.namespace.clone(), i.segment.clone(), i.class), i.bytes);
+            inner.set((i.namespace.clone(), i.segment.clone(), i.class), i.bytes);
         }
+    }
+
+    /// The entries whose `(namespace, segment)` passes `keep`, for
+    /// [`Self::clamp`]. `keep` runs under the ledger's lock: keep it cheap
+    /// (no I/O).
+    pub fn entries_where(
+        &self,
+        mut keep: impl FnMut(&str, &str) -> bool,
+    ) -> Vec<(LedgerKey, LedgerEntry)> {
+        self.inner
+            .lock()
+            .unwrap()
+            .items
+            .iter()
+            .filter(|((ns, seg, _), _)| keep(ns, seg))
+            .map(|(k, v)| (k.clone(), *v))
+            .collect()
+    }
+
+    /// Every entry (tests).
+    #[cfg(test)]
+    pub fn entries(&self) -> Vec<(LedgerKey, LedgerEntry)> {
+        self.entries_where(|_, _| true)
+    }
+
+    /// The namespaces with entries.
+    pub fn namespaces(&self) -> Vec<String> {
+        let inner = self.inner.lock().unwrap();
+        let set: HashSet<&String> = inner.items.keys().map(|(ns, _, _)| ns).collect();
+        set.into_iter().cloned().collect()
+    }
+
+    /// Lower entries to the bytes still resident: each `(key, seen,
+    /// resident)` sets `key` to `min(seen.bytes, resident)` (removing it at
+    /// 0) only if it is still exactly `seen` — same bytes *and* same
+    /// generation — so a charge that landed after the snapshot is never
+    /// overwritten by a stale measurement, even one of the same size.
+    /// Returns the bytes released.
+    pub fn clamp(&self, updates: &[(LedgerKey, LedgerEntry, u64)]) -> u64 {
+        let mut inner = self.inner.lock().unwrap();
+        let mut released = 0u64;
+        for (key, seen, resident) in updates {
+            if *resident >= seen.bytes || inner.items.get(key) != Some(seen) {
+                continue;
+            }
+            released += seen.bytes - resident;
+            inner.set(key.clone(), *resident);
+        }
+        released
     }
 
     /// Drop `namespace`'s entries for segments not in `live`.
     pub fn retain_segments(&self, namespace: &str, live: &HashSet<String>) {
-        self.items
+        self.inner
             .lock()
             .unwrap()
+            .items
             .retain(|(ns, seg, _), _| ns != namespace || live.contains(seg));
     }
 
     pub fn total(&self) -> u64 {
-        self.items.lock().unwrap().values().sum()
+        self.inner
+            .lock()
+            .unwrap()
+            .items
+            .values()
+            .map(|e| e.bytes)
+            .sum()
     }
 
     /// [`Self::total`] without `namespaces`' entries: what a pass that
     /// re-plans those namespaces (re-charging what it keeps) competes with.
     pub fn total_excluding(&self, namespaces: &[kosha_core::NamespaceId]) -> u64 {
-        self.items
+        self.inner
             .lock()
             .unwrap()
+            .items
             .iter()
             .filter(|((ns, _, _), _)| !namespaces.iter().any(|n| n.0 == *ns))
-            .map(|(_, bytes)| bytes)
+            .map(|(_, e)| e.bytes)
             .sum()
     }
 
     pub fn len(&self) -> usize {
-        self.items.lock().unwrap().len()
+        self.inner.lock().unwrap().items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// A full re-measure of the warm ledger (every charged segment's directory
+/// listed) runs at most this often. It is needed only when more evictions
+/// happened between two looks than the disk cache's eviction log keeps
+/// ([`kosha_cache::EVICTION_LOG_CAPACITY`]); until then the ledger may
+/// over-count (the budget looks fuller than it is), never under-count.
+pub const FULL_RECONCILE_MIN_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Where the warm ledger's re-measure stands against the disk cache's
+/// eviction log ([`kosha_cache::Cache::evicted_since`]).
+#[derive(Debug, Default)]
+pub struct ReconcileCursor {
+    /// Eviction generation already accounted for.
+    pub cursor: u64,
+    /// When the last full re-measure ran.
+    pub last_full: Option<Instant>,
+}
+
+/// What a re-measure must cover.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReconcileScope {
+    /// Nothing left the disk since the cursor (or a full re-measure is
+    /// due but rate-limited: the cursor must then stay put).
+    Nothing,
+    /// Only segments these removals touched.
+    Evicted(EvictedKeys),
+    /// The log overflowed: every entry.
+    Everything,
+}
+
+impl ReconcileCursor {
+    pub fn scope(&self, since: kosha_cache::EvictedSince, now: Instant) -> ReconcileScope {
+        if since.generation == self.cursor {
+            ReconcileScope::Nothing
+        } else if since.complete {
+            ReconcileScope::Evicted(EvictedKeys::new(&since.keys))
+        } else if self
+            .last_full
+            .is_some_and(|t| now.saturating_duration_since(t) < FULL_RECONCILE_MIN_INTERVAL)
+        {
+            ReconcileScope::Nothing
+        } else {
+            ReconcileScope::Everything
+        }
+    }
+}
+
+/// Removed cache keys (files, segment directories, namespace prefixes) as a
+/// lookup: did a segment directory lose anything?
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct EvictedKeys {
+    removed: HashSet<String>,
+    /// Every proper `/`-prefix of a removed key.
+    above: HashSet<String>,
+}
+
+impl EvictedKeys {
+    pub fn new(keys: &[String]) -> Self {
+        let mut out = Self::default();
+        for key in keys {
+            let key = key.trim_matches('/');
+            let mut at = key;
+            while let Some(i) = at.rfind('/') {
+                at = &at[..i];
+                if !out.above.insert(at.to_string()) {
+                    break;
+                }
+            }
+            out.removed.insert(key.to_string());
+        }
+        out
+    }
+
+    /// Whether a removal hit `dir` (a cache key such as
+    /// `{namespace}/{segment}`), a file under it, or a directory above it.
+    pub fn touches(&self, dir: &str) -> bool {
+        let dir = dir.trim_matches('/');
+        if self.above.contains(dir) {
+            return true;
+        }
+        let mut at = dir;
+        loop {
+            if self.removed.contains(at) {
+                return true;
+            }
+            match at.rfind('/') {
+                Some(i) => at = &at[..i],
+                None => return false,
+            }
+        }
+    }
+}
+
+/// First wait before a segment that failed to open is tried again: the
+/// default warm-hint TTL (`KOSHA_WARM_HINT_TTL_SECS`, 60 s), the existing
+/// "don't warm the same thing again within" window — 12 re-warm ticks at
+/// the default 5 s, where every tick used to retry.
+pub const WARM_RETRY_BASE: Duration = Duration::from_secs(60);
+/// The wait doubles per consecutive failure up to this cap (the seventh
+/// failure would wait 60 s · 2^6 = 64 min, so it waits 60): a permanently
+/// broken segment costs about one open attempt an hour instead of 720.
+pub const WARM_RETRY_MAX: Duration = Duration::from_secs(3600);
+
+struct Failure {
+    failures: u32,
+    retry_at: Instant,
+}
+
+/// Segments whose segment-cache open failed during warming, with
+/// exponential backoff ([`WARM_RETRY_BASE`] doubling to [`WARM_RETRY_MAX`]),
+/// so a corrupt or unreadable segment is not opened (and logged) on every
+/// pass. Memory is bounded by `max` entries (the tracker's
+/// `KOSHA_ACCESS_MAX_SEGMENTS`, the existing per-pod segment bound): at the
+/// bound, the entry due soonest is dropped — fail-open, it is merely
+/// retried a little early. Entries go on success and when their segment
+/// leaves the manifest ([`Self::retain_segments`]).
+pub struct WarmFailures {
+    max: usize,
+    inner: Mutex<HashMap<(String, String), Failure>>,
+}
+
+impl WarmFailures {
+    pub fn new(max: usize) -> Self {
+        Self {
+            max: max.max(1),
+            inner: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Whether `segment` of `namespace` is still backing off at `now`.
+    pub fn backing_off(&self, namespace: &str, segment: &str, now: Instant) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .get(&(namespace.to_string(), segment.to_string()))
+            .is_some_and(|f| now < f.retry_at)
+    }
+
+    /// Count a failure; returns the consecutive failures and the wait
+    /// before the next attempt.
+    pub fn record_failure(&self, namespace: &str, segment: &str, now: Instant) -> (u32, Duration) {
+        let mut map = self.inner.lock().unwrap();
+        let key = (namespace.to_string(), segment.to_string());
+        if !map.contains_key(&key) && map.len() >= self.max {
+            if let Some(due) = map
+                .iter()
+                .min_by_key(|(_, f)| f.retry_at)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&due);
+            }
+        }
+        let entry = map.entry(key).or_insert(Failure {
+            failures: 0,
+            retry_at: now,
+        });
+        entry.failures = entry.failures.saturating_add(1);
+        let wait = WARM_RETRY_BASE
+            .saturating_mul(1u32 << (entry.failures - 1).min(16))
+            .min(WARM_RETRY_MAX);
+        entry.retry_at = now + wait;
+        (entry.failures, wait)
+    }
+
+    pub fn record_success(&self, namespace: &str, segment: &str) {
+        let mut map = self.inner.lock().unwrap();
+        if !map.is_empty() {
+            map.remove(&(namespace.to_string(), segment.to_string()));
+        }
+    }
+
+    /// Drop `namespace`'s entries for segments not in `live`.
+    pub fn retain_segments(&self, namespace: &str, live: &HashSet<String>) {
+        self.inner
+            .lock()
+            .unwrap()
+            .retain(|(ns, seg), _| ns != namespace || live.contains(seg));
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.lock().unwrap().len()
     }
 }
 
@@ -1418,5 +1730,153 @@ mod tests {
         l.retain_segments("a", &["s2".to_string()].into());
         assert_eq!(l.total(), 10);
         assert_eq!(l.len(), 1);
+    }
+
+    /// The ledger holds resident bytes: a zero charge removes the entry,
+    /// and a clamp lowers entries to what is still on disk — only entries
+    /// unchanged (bytes and generation) since the snapshot.
+    #[test]
+    fn ledger_clamps_to_resident_bytes() {
+        let l = WarmLedger::default();
+        l.charge(&[
+            ledger_item("s1", 10),
+            ledger_item("s2", 10),
+            ledger_item("s3", 10),
+        ]);
+        l.charge(&[ledger_item("s3", 0)]);
+        assert_eq!((l.total(), l.len()), (20, 2));
+
+        let snapshot: HashMap<LedgerKey, LedgerEntry> = l.entries().into_iter().collect();
+        assert_eq!(snapshot.len(), 2);
+        let seen = |seg: &str| snapshot[&ledger_key(seg)];
+        // s2 is re-charged after the snapshot: a stale measurement of it
+        // must not overwrite the new charge.
+        l.charge(&[ledger_item("s2", 7)]);
+        let released = l.clamp(&[
+            (ledger_key("s1"), seen("s1"), 4),
+            (ledger_key("s2"), seen("s2"), 0),
+        ]);
+        assert_eq!(released, 6);
+        assert_eq!(l.total(), 4 + 7);
+        let now: HashMap<LedgerKey, LedgerEntry> = l.entries().into_iter().collect();
+        assert_eq!(l.clamp(&[(ledger_key("s1"), now[&ledger_key("s1")], 0)]), 4);
+        assert_eq!((l.total(), l.len()), (7, 1));
+        // Never raised by a clamp.
+        assert_eq!(
+            l.clamp(&[(ledger_key("s2"), now[&ledger_key("s2")], 99)]),
+            0
+        );
+        assert_eq!(l.total(), 7);
+    }
+
+    /// Review S2: a re-measure snapshots an entry, the segment is evicted
+    /// and re-fetched, and a pass re-charges the SAME byte count before the
+    /// stale measurement (0 resident) lands. A bytes-only check let the
+    /// stale 0 win and the budget under-count what is on disk; the
+    /// generation check keeps the new charge.
+    #[test]
+    fn ledger_clamp_loses_to_a_same_size_recharge_in_between() {
+        let l = WarmLedger::default();
+        l.charge(&[ledger_item("s1", 10)]);
+        let snapshot = l.entries();
+        assert_eq!(snapshot.len(), 1);
+        // Re-measure lists the directory while it is empty (evicted) ...
+        let stale_resident = 0;
+        // ... a pass re-fetches it and charges the same 10 bytes ...
+        l.charge(&[ledger_item("s1", 10)]);
+        // ... then the stale measurement is applied.
+        let (key, seen) = snapshot[0].clone();
+        assert_eq!(l.clamp(&[(key, seen, stale_resident)]), 0);
+        assert_eq!(l.total(), 10, "the re-charge stands");
+    }
+
+    fn ledger_item(seg: &str, bytes: u64) -> PlanItem {
+        PlanItem {
+            namespace: "a".into(),
+            segment: seg.into(),
+            class: FileClass::Scoring,
+            bytes,
+            rate: 0.0,
+            source: Source::Usage,
+        }
+    }
+
+    fn ledger_key(seg: &str) -> LedgerKey {
+        ("a".to_string(), seg.to_string(), FileClass::Scoring)
+    }
+
+    /// The re-measure covers only segments a removal touched — the file,
+    /// the segment directory, or a namespace prefix above it — falls back
+    /// to everything when the eviction log overflowed, and rate-limits
+    /// that fallback.
+    #[test]
+    fn reconcile_scope_follows_the_eviction_log() {
+        let keys = EvictedKeys::new(&[
+            "acme/ns/s1/inverted.idx".into(),
+            "/acme/ns/s2/".into(),
+            "other/ns".into(),
+        ]);
+        assert!(keys.touches("acme/ns/s1"));
+        assert!(keys.touches("acme/ns/s2"));
+        assert!(keys.touches("other/ns/s9"));
+        assert!(!keys.touches("acme/ns/s3"));
+        assert!(!keys.touches("acme/ns/s1x"));
+        assert!(!keys.touches("other/ns2/s1"));
+
+        let since = |generation, complete| kosha_cache::EvictedSince {
+            generation,
+            keys: vec!["a/s1".into()],
+            complete,
+        };
+        let t0 = Instant::now();
+        let mut c = ReconcileCursor::default();
+        assert_eq!(c.scope(since(0, true), t0), ReconcileScope::Nothing);
+        assert!(
+            matches!(c.scope(since(3, true), t0), ReconcileScope::Evicted(k) if k.touches("a/s1"))
+        );
+        assert_eq!(c.scope(since(9, false), t0), ReconcileScope::Everything);
+        c.last_full = Some(t0);
+        assert_eq!(c.scope(since(9, false), t0), ReconcileScope::Nothing);
+        assert_eq!(
+            c.scope(since(9, false), t0 + FULL_RECONCILE_MIN_INTERVAL),
+            ReconcileScope::Everything
+        );
+        c.cursor = 9;
+        assert_eq!(c.scope(since(9, false), t0), ReconcileScope::Nothing);
+    }
+
+    /// A failed segment open backs off exponentially to the cap, success
+    /// and manifest departure clear it, and the map never exceeds its bound
+    /// (the entry due soonest goes first).
+    #[test]
+    fn warm_failures_back_off_and_stay_bounded() {
+        let f = WarmFailures::new(2);
+        let t0 = Instant::now();
+        assert!(!f.backing_off("a", "s1", t0));
+        assert_eq!(f.record_failure("a", "s1", t0), (1, WARM_RETRY_BASE));
+        assert!(f.backing_off("a", "s1", t0));
+        assert!(f.backing_off("a", "s1", t0 + WARM_RETRY_BASE - Duration::from_secs(1)));
+        assert!(!f.backing_off("a", "s1", t0 + WARM_RETRY_BASE));
+        let mut waits = Vec::new();
+        for _ in 0..9 {
+            waits.push(f.record_failure("a", "s1", t0).1.as_secs());
+        }
+        assert_eq!(waits, [120, 240, 480, 960, 1920, 3600, 3600, 3600, 3600]);
+        f.record_success("a", "s1");
+        assert!(!f.backing_off("a", "s1", t0));
+        assert_eq!(f.len(), 0);
+
+        // Bound: s1 is due soonest, so s3 displaces it.
+        f.record_failure("a", "s1", t0);
+        f.record_failure("a", "s2", t0 + Duration::from_secs(10));
+        f.record_failure("a", "s3", t0 + Duration::from_secs(20));
+        assert_eq!(f.len(), 2);
+        assert!(!f.backing_off("a", "s1", t0));
+        assert!(f.backing_off("a", "s2", t0 + Duration::from_secs(20)));
+        assert!(f.backing_off("a", "s3", t0 + Duration::from_secs(20)));
+
+        f.retain_segments("a", &["s3".to_string()].into());
+        assert_eq!(f.len(), 1);
+        assert!(f.backing_off("a", "s3", t0 + Duration::from_secs(20)));
     }
 }

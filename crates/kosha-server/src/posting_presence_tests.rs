@@ -218,7 +218,7 @@ fn warm_segment_cache_resolves_posting_spans_without_reading_inverted_idx() {
     // Open the segment into `Searcher::segment_cache` (warm pod steady state).
     let warmed = state
         .searcher
-        .warm_segments(&NamespaceId(NS.into()), &manifest, false)
+        .warm_segments(&NamespaceId(NS.into()), &manifest, false, None)
         .unwrap();
     assert_eq!(warmed.opened, 1);
 
