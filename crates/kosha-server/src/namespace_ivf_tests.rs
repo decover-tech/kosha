@@ -220,6 +220,14 @@ fn shadow_reads_find_the_served_neighbours_and_never_change_served_results() {
     let m = state.indexer.manifest(&ns).unwrap();
     assert_eq!(state.indexer.delete_by_query(&ns, &m, &filter).unwrap(), 1);
     state.publish_namespace(&ns).unwrap();
+    // Tombstoned, still in its segment: the index still holds it, the
+    // shadow must drop it.
+    let tombstoned = shadow(&state, &ns, &queries[0], &served_before[0], None);
+    assert!(
+        !tombstoned.ids.contains(&gone),
+        "a tombstoned document was returned: {gone}"
+    );
+    assert!(tombstoned.dead >= 1, "{tombstoned:?}");
     assert!(state.indexer.compact_namespace(&ns).unwrap().merged);
     state.publish_namespace(&ns).unwrap();
     let merged = state.hydrated_remote_manifest(&ns).unwrap().unwrap();
