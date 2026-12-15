@@ -5579,6 +5579,11 @@ impl Indexer {
         // excluded here by the snapshot below never needs an entry.
         let mut seq_remap: HashMap<(SegmentId, u32), u32> = HashMap::new();
         let mut next_new_seq: u32 = 0;
+        // G4 step 1: every copied document keeps its row id, so a namespace
+        // vector index built over row ids survives this merge. `None` when
+        // no input has row ids (the output then gets fresh ones at its
+        // first publish, like any segment).
+        let mut row_ids = MergedRowIds::for_inputs(&plan.inputs, &input_dirs, &dead_inputs);
 
         // #385: BP buffers the whole merged output in memory, so it only
         // runs when explicitly opted in for compaction and the merge is
@@ -5660,6 +5665,9 @@ impl Indexer {
                     (plan.inputs[input].segment_id.clone(), old_seq),
                     next_new_seq,
                 );
+                if let Some(ids) = row_ids.as_mut() {
+                    ids.push(&plan.inputs[input].segment_id, old_seq);
+                }
                 if seed_vectors {
                     let remap = &mut input_remaps[input];
                     if remap.len() <= old_seq as usize {
@@ -5736,6 +5744,9 @@ impl Indexer {
                 } = heads[i].take().expect("heap entry has live head record");
                 let seg_id = &live_inputs[i].1.segment_id;
                 seq_remap.insert((seg_id.clone(), doc_rec.doc_seq), next_new_seq);
+                if let Some(ids) = row_ids.as_mut() {
+                    ids.push(seg_id, doc_rec.doc_seq);
+                }
                 if seed_vectors {
                     let old = doc_rec.doc_seq as usize;
                     let remap = &mut input_remaps[i];
@@ -5792,6 +5803,9 @@ impl Indexer {
                         continue;
                     }
                     seq_remap.insert((entry.segment_id.clone(), doc_rec.doc_seq), next_new_seq);
+                    if let Some(ids) = row_ids.as_mut() {
+                        ids.push(&entry.segment_id, doc_rec.doc_seq);
+                    }
                     if seed_vectors {
                         let old = doc_rec.doc_seq as usize;
                         if input_remap.len() <= old {
@@ -5831,6 +5845,11 @@ impl Indexer {
             None
         };
         let output_segment_id = footer.as_ref().map(|_| seg_id.clone());
+        let output_row_ids = match (&footer, row_ids.as_mut()) {
+            (Some(_), Some(ids)) => ids.write(&ns_dir.join(&seg_id.0))?,
+            _ => None,
+        };
+        drop(row_ids);
         let output_size_bytes = footer
             .as_ref()
             .and_then(|_| segment_dir_bytes(&ns_dir.join(&seg_id.0)));
@@ -5893,8 +5912,9 @@ impl Indexer {
             state.manifest.version += 1;
             let merged_segment_id = seg_id.clone();
             if let Some(footer) = footer {
-                let entry = ManifestEntry::from_footer(&footer, &time_field)
+                let mut entry = ManifestEntry::from_footer(&footer, &time_field)
                     .with_size_bytes(output_size_bytes);
+                entry.row_ids = output_row_ids;
                 state.manifest.segments.push(entry);
                 state.manifest.remember_segment_footer(footer);
             }
@@ -7262,6 +7282,16 @@ impl Indexer {
                 .clone();
             return Ok(Some((expected, manifest)));
         }
+        // G4 step 1: segments of an opted-in namespace get their row-id
+        // spans here, on the snapshot this CAS commits, never on the
+        // writer's state: a lost CAS leaves the state without them and the
+        // retry assigns from the winner's counter. `acknowledge_manifest`
+        // copies them into the state once committed.
+        // Only on a real new version: a same-version retry republishes the
+        // committed representation unchanged.
+        if expected != manifest.version && manifest.row_ids_wanted() {
+            manifest.assign_row_ids();
+        }
         let previous = std::mem::take(&mut manifest.deletion_vectors);
         let mut bitmaps = std::collections::BTreeMap::new();
         let mut own_bitmaps = false;
@@ -7435,6 +7465,7 @@ impl Indexer {
             state.manifest.deletion_vectors = manifest.deletion_vectors.clone();
             state.manifest.retired = manifest.retired.clone();
         }
+        adopt_committed_row_ids(&mut state.manifest, manifest);
         // This writer's flushed segments the commit lists are published; the
         // ones the manifest no longer lists (compacted) are gone.
         let st = &mut *state;
@@ -7818,6 +7849,13 @@ impl Indexer {
                 retired: Default::default(),
                 // Fixed once set (#207): whichever side set it.
                 shards: state.manifest.shards.or(remote.shards),
+                // G4 step 1: the counter only moves forward; the index
+                // references are written only by the index builder's CAS,
+                // so the remote's are current. Remote entries above carry
+                // their row-id spans; this writer's unpublished ones have
+                // none yet (spans are assigned on the committed snapshot).
+                next_row_id: state.manifest.next_row_id.max(remote.next_row_id),
+                vector_indexes: remote.vector_indexes.clone(),
                 ..Default::default()
             };
             let mut manifest = manifest;
@@ -8424,6 +8462,124 @@ fn seed_merged_vector_index(
             }
         });
         writer.seed_vector_postings_with_reference(&meta.name, seeds, meta.radius_reference);
+    }
+}
+
+/// Row ids of one compaction's output, in output `doc_seq` order (G4
+/// step 1). Built from each input's span: implicit (`lo + doc_seq`), or
+/// its [`kosha_core::row_ids::ROW_IDS_FILE`]. A document from an input
+/// without a span (one this writer has not seen committed with one) gets
+/// [`kosha_core::row_ids::NO_ROW_ID`] and stays out of every index.
+///
+/// Memory: 8 bytes per input document (file inputs decoded whole) plus 8
+/// per output document, for the merge's duration — against the ~1.5 KB
+/// per document of vectors the merge already streams at 384-d.
+struct MergedRowIds {
+    sources: HashMap<SegmentId, RowIdSource>,
+    out: Vec<u64>,
+}
+
+enum RowIdSource {
+    Implicit(u64),
+    File(Vec<u64>),
+}
+
+impl MergedRowIds {
+    fn for_inputs(
+        inputs: &[ManifestEntry],
+        input_dirs: &HashMap<SegmentId, PathBuf>,
+        dead: &HashSet<SegmentId>,
+    ) -> Option<Self> {
+        if inputs.iter().all(|e| e.row_ids.is_none()) {
+            return None;
+        }
+        let mut sources = HashMap::new();
+        for entry in inputs {
+            let Some(span) = entry.row_ids else { continue };
+            if dead.contains(&entry.segment_id) {
+                continue;
+            }
+            let source = if span.f {
+                let path = input_dirs[&entry.segment_id].join(kosha_core::row_ids::ROW_IDS_FILE);
+                // A row-id file that cannot be read never fails the merge:
+                // its documents lose their row ids (an index then misses
+                // them until it is rebuilt), which costs recall in an
+                // index, never a wrong document.
+                match std::fs::read(&path)
+                    .map_err(KoshaError::Io)
+                    .and_then(|b| kosha_core::row_ids::decode_row_ids(&b))
+                {
+                    Ok(ids) => RowIdSource::File(ids),
+                    Err(e) => {
+                        eprintln!(
+                            "WARN: compaction: row ids of {} unreadable ({e}); its documents \
+                             leave this merge without row ids",
+                            path.display()
+                        );
+                        continue;
+                    }
+                }
+            } else {
+                RowIdSource::Implicit(span.lo)
+            };
+            sources.insert(entry.segment_id.clone(), source);
+        }
+        Some(Self {
+            sources,
+            out: Vec::new(),
+        })
+    }
+
+    fn push(&mut self, segment: &SegmentId, doc_seq: u32) {
+        let id = match self.sources.get(segment) {
+            Some(RowIdSource::Implicit(lo)) => lo + doc_seq as u64,
+            Some(RowIdSource::File(ids)) => ids
+                .get(doc_seq as usize)
+                .copied()
+                .unwrap_or(kosha_core::row_ids::NO_ROW_ID),
+            None => kosha_core::row_ids::NO_ROW_ID,
+        };
+        self.out.push(id);
+    }
+
+    /// Write the output's row-id file into `seg_dir` and return its span;
+    /// `None` (and no file) when no copied document has a row id.
+    fn write(&mut self, seg_dir: &Path) -> Result<Option<kosha_core::row_ids::RowIdSpan>, KoshaError> {
+        let live = self
+            .out
+            .iter()
+            .copied()
+            .filter(|&id| id != kosha_core::row_ids::NO_ROW_ID);
+        let Some((lo, hi)) = live.fold(None, |acc: Option<(u64, u64)>, id| {
+            Some(acc.map_or((id, id), |(lo, hi)| (lo.min(id), hi.max(id))))
+        }) else {
+            return Ok(None);
+        };
+        let bytes = kosha_core::row_ids::encode_row_ids(&self.out);
+        kosha_core::atomic_write(&seg_dir.join(kosha_core::row_ids::ROW_IDS_FILE), &bytes)?;
+        Ok(Some(kosha_core::row_ids::RowIdSpan { lo, hi, f: true }))
+    }
+}
+
+/// After `committed` (a manifest this writer published, or adopted) is
+/// durable: copy the row-id spans `prepare_publication` assigned on the
+/// committed snapshot into the writer's state, by segment id, and raise
+/// the state's counter (G4 step 1). Spans never change once committed, so
+/// only entries still without one take it.
+fn adopt_committed_row_ids(state: &mut Manifest, committed: &Manifest) {
+    state.next_row_id = state.next_row_id.max(committed.next_row_id);
+    if committed.segments.iter().all(|e| e.row_ids.is_none()) {
+        return;
+    }
+    let spans: HashMap<&SegmentId, kosha_core::row_ids::RowIdSpan> = committed
+        .segments
+        .iter()
+        .filter_map(|e| e.row_ids.map(|span| (&e.segment_id, span)))
+        .collect();
+    for entry in &mut state.segments {
+        if entry.row_ids.is_none() {
+            entry.row_ids = spans.get(&entry.segment_id).copied();
+        }
     }
 }
 
@@ -12758,6 +12914,205 @@ mod tests {
             row_ids: None,
         });
         segment
+    }
+
+    // ── Row ids (G4 step 1) ──────────────────────────────────────────────
+
+    /// Serializes the tests that flip the process-wide row-id switch.
+    static ROW_ID_SWITCH: Mutex<()> = Mutex::new(());
+
+    fn opt_in_row_ids(idx: &Indexer, ns: &NamespaceId) {
+        idx.set_schema(
+            ns,
+            kosha_core::NamespaceSchema {
+                vector_index: Some(kosha_core::row_ids::VectorIndexSetting {
+                    mode: kosha_core::row_ids::VectorIndexMode::Shadow,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+
+    /// Every live document of a published `manifest` → its row id, read
+    /// the way a reader resolves them (implicit span or `row_ids.bin`).
+    fn row_ids_of(
+        dir: &Path,
+        ns: &NamespaceId,
+        manifest: &Manifest,
+    ) -> std::collections::BTreeMap<String, u64> {
+        let mut hydrated = manifest.clone();
+        kosha_core::deletes::hydrate(&mut hydrated, |segment, vector| {
+            Ok(std::fs::read(dir.join(vector.path(ns, segment)?))?)
+        })
+        .unwrap();
+        let mut out = std::collections::BTreeMap::new();
+        for entry in &hydrated.segments {
+            let seg_dir = hydrated.segment_dir(dir, ns, &entry.segment_id);
+            let span = entry
+                .row_ids
+                .unwrap_or_else(|| panic!("{} has no row ids", entry.segment_id.0));
+            let file = span.f.then(|| {
+                kosha_core::row_ids::decode_row_ids(
+                    &std::fs::read(seg_dir.join(kosha_core::row_ids::ROW_IDS_FILE)).unwrap(),
+                )
+                .unwrap()
+            });
+            for record in kosha_segment::SegmentReader::open(seg_dir)
+                .unwrap()
+                .iter_doc_records()
+            {
+                let record = record.unwrap();
+                if hydrated
+                    .tombstones
+                    .get(&entry.segment_id)
+                    .is_some_and(|t| t.contains(&record.doc_seq))
+                {
+                    continue;
+                }
+                let id = match &file {
+                    Some(ids) => ids[record.doc_seq as usize],
+                    None => span.lo + record.doc_seq as u64,
+                };
+                assert!(span.may_contain(id), "{id} outside {span:?}");
+                assert!(id < hydrated.next_row_id, "{id} not below the counter");
+                assert!(
+                    out.insert(record.doc_id.0.clone(), id).is_none(),
+                    "{} live twice",
+                    record.doc_id.0
+                );
+            }
+        }
+        let distinct: HashSet<u64> = out.values().copied().collect();
+        assert_eq!(distinct.len(), out.len(), "a row id names two documents");
+        out
+    }
+
+    #[test]
+    fn row_ids_survive_compaction_deletes_and_upserts() {
+        let _switch = ROW_ID_SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+        kosha_core::row_ids::set_namespace_ivf_enabled_for_tests(Some(true));
+        let dir = rebase_dir("rowids");
+        let ns = NamespaceId("ns".into());
+        let idx = Indexer::new(dir.clone());
+        opt_in_row_ids(&idx, &ns);
+        write_docs(&idx, &ns, &["a", "b", "c"]);
+        write_docs(&idx, &ns, &["d", "e"]);
+        write_docs(&idx, &ns, &["f"]);
+        let first = publish(&idx, &ns);
+        assert!(first.segments.iter().all(|e| e.row_ids.is_some_and(|s| !s.f)));
+        let before = row_ids_of(&dir, &ns, &first);
+        assert_eq!(before.len(), 6);
+        assert_eq!(first.next_row_id, 6);
+        // The writer's own state took the committed spans: a second
+        // publish with nothing new keeps them.
+        let again = publish(&idx, &ns);
+        assert_eq!(row_ids_of(&dir, &ns, &again), before);
+
+        // A delete, then a merge of everything: survivors keep their ids,
+        // the deleted one is gone, nothing is reissued.
+        delete_id(&idx, &ns, "b");
+        publish(&idx, &ns);
+        assert!(idx.compact_namespace(&ns).unwrap().merged);
+        let merged = publish(&idx, &ns);
+        assert_eq!(merged.segments.len(), 1);
+        assert!(merged.segments[0].row_ids.unwrap().f, "a merge writes row_ids.bin");
+        let after = row_ids_of(&dir, &ns, &merged);
+        let mut expected = before.clone();
+        expected.remove("b");
+        assert_eq!(after, expected);
+        assert_eq!(merged.next_row_id, 6, "a merge hands out no new ids");
+
+        // An upsert: the old version's id dies, the new version gets a
+        // fresh one. Then a merge of a file-span input with an implicit one.
+        write_docs(&idx, &ns, &["a", "g"]);
+        let upserted = publish(&idx, &ns);
+        let ids = row_ids_of(&dir, &ns, &upserted);
+        assert!(ids["a"] >= 6 && ids["g"] >= 6 && ids["a"] != ids["g"]);
+        assert_eq!(ids["c"], before["c"]);
+        assert!(idx.compact_namespace(&ns).unwrap().merged);
+        let remerged = publish(&idx, &ns);
+        assert_eq!(remerged.segments.len(), 1);
+        assert_eq!(row_ids_of(&dir, &ns, &remerged), ids);
+        kosha_core::row_ids::set_namespace_ivf_enabled_for_tests(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_writer_that_loses_the_cas_reassigns_row_ids_from_the_winner() {
+        let _switch = ROW_ID_SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+        kosha_core::row_ids::set_namespace_ivf_enabled_for_tests(Some(true));
+        let dir = rebase_dir("rowids-cas");
+        let ns = NamespaceId("ns".into());
+        let idx = Indexer::new(dir.clone());
+        opt_in_row_ids(&idx, &ns);
+        write_docs(&idx, &ns, &["a", "b"]);
+        let base = commit(&idx, &ns);
+        assert_eq!(base.next_row_id, 0, "commit() returns the pre-assignment snapshot");
+        let committed = idx.manifest(&ns).unwrap();
+        assert_eq!(committed.next_row_id, 2);
+
+        // This writer's next publication assigns 2..5 on its snapshot...
+        write_docs(&idx, &ns, &["c", "d", "e"]);
+        let (_, lost) = idx.prepare_publication(&ns).unwrap().unwrap();
+        let lost_span = lost.segments.last().unwrap().row_ids.unwrap();
+        assert_eq!(lost_span.lo, 2);
+        // ...but another writer's commit won the CAS with ids 2..11.
+        let mut remote = committed.clone();
+        remote.version = lost.version + 5;
+        let other = foreign(&mut remote, "other-writer-000001", 10);
+        remote.assign_row_ids();
+        let other_span = remote
+            .segments
+            .iter()
+            .find(|e| e.segment_id == other)
+            .unwrap()
+            .row_ids
+            .unwrap();
+        assert_eq!((other_span.lo, other_span.hi), (2, 11));
+        assert_eq!(idx.rebase_onto(&ns, remote).unwrap(), RebaseOutcome::Rebased);
+        // The retry assigns after the winner's ids, never inside them.
+        let (_, retry) = idx.prepare_publication(&ns).unwrap().unwrap();
+        idx.acknowledge_manifest(&ns, &retry).unwrap();
+        let mine = retry
+            .segments
+            .iter()
+            .find(|e| e.segment_id == lost.segments.last().unwrap().segment_id)
+            .unwrap()
+            .row_ids
+            .unwrap();
+        assert_eq!((mine.lo, mine.hi), (12, 14));
+        assert_eq!(retry.next_row_id, 15);
+        kosha_core::row_ids::set_namespace_ivf_enabled_for_tests(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_namespace_that_does_not_opt_in_gets_no_row_ids() {
+        let _switch = ROW_ID_SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+        for switch in [Some(true), Some(false)] {
+            kosha_core::row_ids::set_namespace_ivf_enabled_for_tests(switch);
+            let dir = rebase_dir("rowids-off");
+            let ns = NamespaceId("ns".into());
+            let idx = Indexer::new(dir.clone());
+            if switch == Some(false) {
+                // Opted in, but the process switch is off.
+                opt_in_row_ids(&idx, &ns);
+            }
+            write_docs(&idx, &ns, &["a", "b"]);
+            write_docs(&idx, &ns, &["c"]);
+            publish(&idx, &ns);
+            assert!(idx.compact_namespace(&ns).unwrap().merged);
+            let m = publish(&idx, &ns);
+            assert!(m.segments.iter().all(|e| e.row_ids.is_none()));
+            assert_eq!(m.next_row_id, 0);
+            let json = serde_json::to_string(&m).unwrap();
+            assert!(!json.contains("\"rid\"") && !json.contains("next_row_id"), "{json}");
+            let seg = m.segment_dir(&dir, &ns, &m.segments[0].segment_id);
+            assert!(!seg.join(kosha_core::row_ids::ROW_IDS_FILE).exists());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        kosha_core::row_ids::set_namespace_ivf_enabled_for_tests(None);
     }
 
     #[test]
