@@ -548,3 +548,195 @@ fn compaction_vs_delete_vs_upsert() {
         },
     );
 }
+
+/// `three_segments` plus `x`: flushed at `v` 1, then re-written at `v` 2,
+/// which stays buffered (buffered upserts on) — so the newest copy of `x`
+/// is the buffered one and an older copy sits in a segment.
+fn with_buffered_x(dir: &Path, ns: &NamespaceId) -> Arc<Indexer> {
+    let idx = Arc::new(
+        Indexer::new(dir.to_path_buf())
+            .with_wal(false)
+            .with_buffered_upserts(true),
+    );
+    for i in 0..3 {
+        idx.index_documents(
+            ns.clone(),
+            vec![doc(&format!("a{i}"), "a", 1), doc(&format!("b{i}"), "b", 1)],
+        )
+        .unwrap();
+        idx.flush_namespace(ns).unwrap();
+    }
+    idx.index_documents(ns.clone(), vec![doc("x", "x", 1)])
+        .unwrap();
+    idx.flush_namespace(ns).unwrap();
+    idx.index_documents(ns.clone(), vec![doc("x", "x", 2)])
+        .unwrap();
+    assert_eq!(idx.pending_doc_count(ns), 1);
+    idx
+}
+
+/// Every live committed copy of `id`, as `name=value` field lists.
+fn live_copies(idx: &Indexer, dir: &Path, ns: &NamespaceId, id: &str) -> Vec<Vec<String>> {
+    let manifest = idx.manifest_cloned(ns).unwrap();
+    let tombstones = idx.get_tombstones(ns).unwrap_or_default();
+    let mut out = Vec::new();
+    for entry in &manifest.segments {
+        let reader = SegmentReader::open(manifest.segment_dir(dir, ns, &entry.segment_id)).unwrap();
+        let dead = tombstones.get(&entry.segment_id);
+        for seq in 0..reader.doc_count() {
+            if dead.is_some_and(|d| d.contains(&seq)) {
+                continue;
+            }
+            let record = reader.doc_record_full(seq).unwrap().unwrap();
+            if record.doc_id.0 == id {
+                let mut fields: Vec<String> = record
+                    .fields
+                    .iter()
+                    .map(|f| format!("{}={}", f.name, f.value))
+                    .collect();
+                fields.sort();
+                out.push(fields);
+            }
+        }
+    }
+    out
+}
+
+fn flush_and_compact_ops(idx: &Arc<Indexer>, ns: &NamespaceId) -> Vec<Op> {
+    vec![
+        {
+            let (idx, ns) = (Arc::clone(idx), ns.clone());
+            Box::new(move || {
+                idx.compact_namespace_with_options(&ns, CompactOptions::full())
+                    .unwrap();
+            })
+        },
+        {
+            let (idx, ns) = (Arc::clone(idx), ns.clone());
+            Box::new(move || {
+                idx.flush_namespace(&ns).unwrap();
+            })
+        },
+    ]
+}
+
+/// A merge upsert (`replace_documents`) and a partial replacement with
+/// `if_exists` of an id whose newest copy is buffered, each parked after
+/// reading their merge base (`upsert.before_io`), race a flush (which
+/// moves that copy into a segment) and a full compaction (which moves the
+/// older copy). `x` ends up live exactly once, carrying the buffered
+/// copy's value and both patches.
+#[test]
+fn merge_writes_vs_flush_vs_compaction() {
+    // Worker 3 (the `if_exists` replacement) must park at its own seam.
+    let mut options_parked = false;
+    explore(
+        "merge writes vs flush vs compaction",
+        &[
+            "compaction.planned",
+            "flush.snapshot_taken",
+            "upsert.before_io",
+            "upsert.segment_written",
+        ],
+        |seed| {
+            let dir = temp_dir("mfc", seed);
+            let ns = NamespaceId("t/mfc".into());
+            let idx = with_buffered_x(&dir, &ns);
+            let mut ops = flush_and_compact_ops(&idx, &ns);
+            ops.push({
+                let (idx, ns) = (Arc::clone(&idx), ns.clone());
+                Box::new(move || {
+                    let patch = Document {
+                        id: DocumentId("x".into()),
+                        fields: vec![Field::keyword("merged", "m")],
+                    };
+                    assert_eq!(idx.replace_documents(ns.clone(), vec![patch]).unwrap(), 1);
+                })
+            });
+            ops.push({
+                let (idx, ns) = (Arc::clone(&idx), ns.clone());
+                Box::new(move || {
+                    let patch = Document {
+                        id: DocumentId("x".into()),
+                        fields: vec![Field::keyword("patched", "p")],
+                    };
+                    let (count, results) = idx
+                        .replace_documents_with_options(ns.clone(), vec![(patch, vec![])], true)
+                        .unwrap();
+                    assert_eq!(count, 1);
+                    assert_eq!(results[0].status, "applied");
+                })
+            });
+            let trace = run_schedule(seed, ops);
+            options_parked |= trace.contains(&(3, "upsert.before_io"));
+            idx.flush_namespace(&ns).unwrap();
+            assert_eq!(idx.pending_doc_count(&ns), 0, "seed {seed:#x}");
+            let copies = live_copies(&idx, &dir, &ns, "x");
+            assert_eq!(
+                copies,
+                vec![vec![
+                    "body=document x".to_string(),
+                    "grp=x".into(),
+                    "merged=m".into(),
+                    "patched=p".into(),
+                    "v=2".into(),
+                ]],
+                "seed {seed:#x}: {trace:?}"
+            );
+            let live = live(&idx, &dir, &ns);
+            for id in ["a0", "a1", "a2", "b0", "b1", "b2"] {
+                assert_eq!(live.get(id), Some(&vec![1]), "seed {seed:#x}: {id}");
+            }
+            drop(idx);
+            std::fs::remove_dir_all(&dir).ok();
+            trace
+        },
+    );
+    assert!(
+        options_parked,
+        "replace_documents_with_options never parked"
+    );
+}
+
+/// The twin for deletes: `delete_by_ids_measured` of the buffered-newest
+/// `x` and a flushed `a1`, parked after reading their locations
+/// (`delete.persist.before`), races a flush and a full compaction. Both
+/// ids end up gone (no copy of either survives anywhere) and nothing else
+/// changes.
+#[test]
+fn delete_by_ids_vs_flush_vs_compaction() {
+    explore(
+        "delete by ids vs flush vs compaction",
+        &[
+            "compaction.planned",
+            "flush.snapshot_taken",
+            "delete.persist.before",
+        ],
+        |seed| {
+            let dir = temp_dir("dfc", seed);
+            let ns = NamespaceId("t/dfc".into());
+            let idx = with_buffered_x(&dir, &ns);
+            let mut ops = flush_and_compact_ops(&idx, &ns);
+            ops.push({
+                let (idx, ns) = (Arc::clone(&idx), ns.clone());
+                Box::new(move || {
+                    let ids = [DocumentId("x".into()), DocumentId("a1".into())];
+                    let outcome = idx.delete_by_ids_measured(&ns, &ids, vec![]).unwrap();
+                    assert_eq!(outcome.documents, 2);
+                })
+            });
+            let trace = run_schedule(seed, ops);
+            idx.flush_namespace(&ns).unwrap();
+            assert_eq!(idx.pending_doc_count(&ns), 0, "seed {seed:#x}");
+            let live = live(&idx, &dir, &ns);
+            let expected: BTreeMap<String, Vec<u32>> = ["a0", "a2", "b0", "b1", "b2"]
+                .iter()
+                .map(|id| (id.to_string(), vec![1]))
+                .collect();
+            assert_eq!(live, expected, "seed {seed:#x}: {trace:?}");
+            drop(idx);
+            std::fs::remove_dir_all(&dir).ok();
+            trace
+        },
+    );
+}
