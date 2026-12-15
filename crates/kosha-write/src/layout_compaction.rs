@@ -118,10 +118,11 @@ impl Default for LayoutPolicy {
 pub const MIN_SIZE_RATIO: u32 = 4;
 pub const MAX_SIZE_RATIO: u32 = 10;
 
-/// T = clamp(scratch / (concurrency x S_cap) - 3, 4, 10): a partial merge
-/// holds 1 upper + ~T lower inputs + 1 output in progress + 1 awaiting
-/// publish, i.e. (T + 3) segments, per concurrent job. Prod indexer
-/// (100 GiB, 2 jobs, 5 GiB cap) -> 7.
+/// T = clamp(scratch / (2 x concurrency x S_cap) - 1, 4, 10). A partial
+/// merge reads 1 upper + ~T lower inputs, (T + 1) x S, and every output it
+/// cuts stays on local disk until the job's single CAS publish: about the
+/// same bytes again. So one job needs ~2 (T + 1) S of scratch. Prod indexer
+/// (100 GiB, 2 jobs, 5 GiB cap) -> 4.
 pub fn derive_size_ratio(scratch_bytes: Option<u64>, concurrency: usize, s_cap: u64) -> u32 {
     let Some(scratch) = scratch_bytes else {
         return MIN_SIZE_RATIO;
@@ -129,8 +130,8 @@ pub fn derive_size_ratio(scratch_bytes: Option<u64>, concurrency: usize, s_cap: 
     if s_cap == 0 {
         return MAX_SIZE_RATIO;
     }
-    let per_job = scratch / concurrency.max(1) as u64;
-    ((per_job / s_cap).saturating_sub(3) as u32).clamp(MIN_SIZE_RATIO, MAX_SIZE_RATIO)
+    let per_job_inputs = scratch / (2 * concurrency.max(1) as u64);
+    ((per_job_inputs / s_cap).saturating_sub(1) as u32).clamp(MIN_SIZE_RATIO, MAX_SIZE_RATIO)
 }
 
 /// Whether `manifest` is compacted by the arrival-neighbour selector:
@@ -415,8 +416,9 @@ pub struct LevelShape {
     pub t: u32,
     /// Output target (and segment size) S: the segment byte cap.
     pub s_target: u64,
-    /// Bytes one job may hold on local disk (inputs): scratch / concurrency,
-    /// or (T + 3) x S when scratch is unknown.
+    /// Input bytes one job may read: scratch / (2 x concurrency) (its
+    /// outputs stay local until the publish, about as many bytes again), or
+    /// (T + 2) x S when scratch is unknown.
     pub job_max: u64,
 }
 
@@ -433,11 +435,13 @@ impl LevelShape {
             .unwrap_or_else(|| {
                 derive_size_ratio(policy.layout.scratch_bytes, policy.layout.concurrency, cap)
             });
+        // Input bytes of one job: half its scratch share, since its outputs
+        // (about as large) stay local until the publish.
         let job_max = policy
             .layout
             .scratch_bytes
-            .map(|s| s / policy.layout.concurrency.max(1) as u64)
-            .unwrap_or_else(|| s_target.saturating_mul(t as u64 + 3));
+            .map(|s| s / (2 * policy.layout.concurrency.max(1) as u64))
+            .unwrap_or_else(|| s_target.saturating_mul(t as u64 + 2));
         Self {
             t,
             s_target,
@@ -1319,7 +1323,8 @@ mod levelled_tests {
     #[test]
     fn size_ratio_derivation() {
         let gib = 1u64 << 30;
-        assert_eq!(derive_size_ratio(Some(100 * gib), 2, 5 * gib), 7);
+        assert_eq!(derive_size_ratio(Some(100 * gib), 2, 5 * gib), 4);
+        assert_eq!(derive_size_ratio(Some(200 * gib), 2, 5 * gib), 9);
         assert_eq!(
             derive_size_ratio(Some(20 * gib), 2, 5 * gib),
             MIN_SIZE_RATIO
