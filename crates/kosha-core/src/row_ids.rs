@@ -161,6 +161,11 @@ pub enum VectorIndexMode {
     /// record its recall against the served result. Served results are
     /// unchanged.
     Shadow,
+    /// A mode this binary does not know (set by a newer one): treated as
+    /// `per_segment`, so an older binary never assigns or reads anything
+    /// for it.
+    #[serde(other)]
+    Unknown,
 }
 
 /// `schema.vector_index`: the per-namespace opt-in.
@@ -377,6 +382,20 @@ mod tests {
             json.contains(r#""vector_index":{"mode":"shadow"}"#),
             "{json}"
         );
+    }
+
+    #[test]
+    fn an_unknown_mode_from_a_newer_binary_parses_and_counts_as_off() {
+        let setting: VectorIndexSetting = serde_json::from_str(r#"{"mode":"global"}"#).unwrap();
+        assert_eq!(setting.mode, VectorIndexMode::Unknown);
+        let mut m = manifest(&[1]);
+        m.schema = Some(crate::NamespaceSchema {
+            vector_index: Some(setting),
+            ..Default::default()
+        });
+        set_namespace_ivf_enabled_for_tests(Some(true));
+        assert!(!m.row_ids_wanted());
+        set_namespace_ivf_enabled_for_tests(None);
     }
 
     #[test]

@@ -5438,8 +5438,11 @@ impl Indexer {
             // Wait for the span instead: it arrives with the next
             // publication this writer makes or adopts.
             if state.manifest.row_ids_wanted() {
+                // An empty segment holds no id to lose.
                 let unspanned = plan.inputs.iter().find(|e| {
-                    e.row_ids.is_none() && !is_fully_deleted(e, state.tombstones.get(&e.segment_id))
+                    e.row_ids.is_none()
+                        && e.doc_count > 0
+                        && !is_fully_deleted(e, state.tombstones.get(&e.segment_id))
                 });
                 if let Some(entry) = unspanned {
                     eprintln!(
@@ -8561,22 +8564,36 @@ impl MergedRowIds {
         self.out.push(id);
     }
 
-    /// Write the output's row-id file into `seg_dir` and return its span;
-    /// `None` (and no file) when no copied document has a row id.
+    /// Write the output's row-id file into `seg_dir` and return its span.
+    /// `None` (and no file) when any copied document has no row id (an
+    /// input without a span, or one whose row-id file could not be read,
+    /// e.g. after a rollback): the output is then published without a span
+    /// and gets fresh ids for all its documents, so no live document is
+    /// ever without one. The index built before then misses those
+    /// documents (they count as uncovered) until it is rebuilt.
     fn write(
         &mut self,
         seg_dir: &Path,
     ) -> Result<Option<kosha_core::row_ids::RowIdSpan>, KoshaError> {
-        let live = self
+        if self.out.is_empty() {
+            return Ok(None);
+        }
+        let holes = self
             .out
             .iter()
-            .copied()
-            .filter(|&id| id != kosha_core::row_ids::NO_ROW_ID);
-        let Some((lo, hi)) = live.fold(None, |acc: Option<(u64, u64)>, id| {
-            Some(acc.map_or((id, id), |(lo, hi)| (lo.min(id), hi.max(id))))
-        }) else {
+            .filter(|&&id| id == kosha_core::row_ids::NO_ROW_ID)
+            .count();
+        if holes > 0 {
+            eprintln!(
+                "INFO: compaction output {} gets fresh row ids: {holes} of its {} documents \
+                 had none",
+                seg_dir.display(),
+                self.out.len()
+            );
             return Ok(None);
-        };
+        }
+        let lo = *self.out.iter().min().unwrap();
+        let hi = *self.out.iter().max().unwrap();
         let bytes = kosha_core::row_ids::encode_row_ids(&self.out);
         kosha_core::atomic_write(&seg_dir.join(kosha_core::row_ids::ROW_IDS_FILE), &bytes)?;
         Ok(Some(kosha_core::row_ids::RowIdSpan { lo, hi, f: true }))
@@ -13062,6 +13079,46 @@ mod tests {
         let remerged = publish(&idx, &ns);
         assert_eq!(remerged.segments.len(), 1);
         assert_eq!(row_ids_of(&dir, &ns, &remerged), ids);
+        kosha_core::row_ids::set_namespace_ivf_enabled_for_tests(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A merge whose input row ids cannot be read (a hole, e.g. after a
+    /// rollback) publishes its output without a span: every document gets
+    /// a fresh id, none is left without one, none is reused.
+    #[test]
+    fn a_merge_with_a_hole_gives_its_output_fresh_row_ids() {
+        let _switch = ROW_ID_SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+        kosha_core::row_ids::set_namespace_ivf_enabled_for_tests(Some(true));
+        let dir = rebase_dir("rowids-hole");
+        let ns = NamespaceId("ns".into());
+        let idx = Indexer::new(dir.clone());
+        opt_in_row_ids(&idx, &ns);
+        write_docs(&idx, &ns, &["a", "b"]);
+        write_docs(&idx, &ns, &["c"]);
+        publish(&idx, &ns);
+        assert!(idx.compact_namespace(&ns).unwrap().merged);
+        let merged = publish(&idx, &ns);
+        let before = row_ids_of(&dir, &ns, &merged);
+        let counter = merged.next_row_id;
+        // Lose the merged segment's row-id file, then merge it again.
+        let seg = merged.segment_dir(&dir, &ns, &merged.segments[0].segment_id);
+        std::fs::remove_file(seg.join(kosha_core::row_ids::ROW_IDS_FILE)).unwrap();
+        write_docs(&idx, &ns, &["d"]);
+        publish(&idx, &ns);
+        assert!(idx.compact_namespace(&ns).unwrap().merged);
+        let remerged = publish(&idx, &ns);
+        assert_eq!(remerged.segments.len(), 1);
+        assert!(
+            !remerged.segments[0].row_ids.unwrap().f,
+            "fresh implicit span"
+        );
+        let after = row_ids_of(&dir, &ns, &remerged);
+        assert_eq!(after.len(), 4);
+        assert!(
+            after.values().all(|&id| id >= counter),
+            "{after:?} vs {before:?}"
+        );
         kosha_core::row_ids::set_namespace_ivf_enabled_for_tests(None);
         let _ = std::fs::remove_dir_all(&dir);
     }

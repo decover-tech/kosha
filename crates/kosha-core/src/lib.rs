@@ -6109,14 +6109,14 @@ impl Manifest {
 
     /// Whether this namespace assigns row ids (G4 step 1): the process
     /// switch ([`row_ids::namespace_ivf_enabled`]) is on and the schema's
-    /// `vector_index.mode` is not `per_segment`.
+    /// `vector_index.mode` is `shadow` (an unknown mode counts as off).
     pub fn row_ids_wanted(&self) -> bool {
         row_ids::namespace_ivf_enabled()
             && self
                 .schema
                 .as_ref()
                 .and_then(|s| s.vector_index)
-                .is_some_and(|v| v.mode != row_ids::VectorIndexMode::PerSegment)
+                .is_some_and(|v| v.mode == row_ids::VectorIndexMode::Shadow)
     }
 
     /// Give every listed segment without a row-id span an implicit one
