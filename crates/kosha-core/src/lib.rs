@@ -4975,23 +4975,35 @@ pub fn build_filter_blooms(
 ) -> HashMap<String, BloomFilter> {
     let mut out = HashMap::new();
     for (field, entries) in string_fields {
-        if entries.is_empty() {
-            continue;
+        if let Some(bloom) = build_filter_bloom(entries.iter().map(|(_, v)| v.as_str())) {
+            out.insert(field.clone(), bloom);
         }
-        let elements: Vec<String> = entries
-            .iter()
-            .filter_map(|(_, v)| list_elements(v))
-            .flatten()
-            .collect();
-        let bloom = BloomFilter::build(
-            entries
-                .iter()
-                .map(|(_, v)| v.as_str())
-                .chain(elements.iter().map(String::as_str)),
-        );
-        out.insert(field.clone(), bloom);
     }
     out
+}
+
+/// One field's filter bloom over its string `values` (list elements
+/// included, see [`build_filter_blooms`]); `None` when there are no values,
+/// as a field with no entries gets no bloom. The bloom depends only on the
+/// *set* of values ([`BloomFilter::build`] dedups before sizing), so passing
+/// each distinct value once — a columnar segment's dictionary — builds the
+/// same bloom as passing every entry.
+pub fn build_filter_bloom<'a, I>(values: I) -> Option<BloomFilter>
+where
+    I: IntoIterator<Item = &'a str>,
+    I::IntoIter: Clone,
+{
+    let mut values = values.into_iter().peekable();
+    values.peek()?;
+    let elements: Vec<String> = values.clone().filter_map(list_elements).flatten().collect();
+    // Shorten each value's lifetime to `elements`' so the two chain.
+    let values = values.map(|v| {
+        let v: &str = v;
+        v
+    });
+    Some(BloomFilter::build(
+        values.chain(elements.iter().map(String::as_str)),
+    ))
 }
 
 /// Build a bloom over a segment's inverted-index term vocabulary.
