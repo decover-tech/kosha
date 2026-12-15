@@ -1399,6 +1399,7 @@ Read by `kosha` (`crates/kosha-cli`). The Python client (`clients/python`) reads
 | `KOSHA_RRF_BENCH_BACKGROUND` | Background document count for an `#[ignore]`d RRF timing test in `kosha-query` | test default | documents |
 | `KOSHA_INTERLEAVING_SCHEDULES` | Randomized schedules per scenario in `kosha-write`'s `interleavings` test (needs `--features failpoints`; see `docs/testing.md`). The nightly fuzz workflow runs 2500 | `250` | schedules |
 | `KOSHA_PRINT_GOLDEN` | Print computed vector build golden hashes in `kosha-segment`'s `vector_build_golden_tests` | unset | flag |
+| `KOSHA_DOC_STORE_REBUILD_MEMORY_CHILD` | Set internally by `kosha-segment`'s `doc_store_rebuild_memory` test on the child process it re-runs to measure one operation's peak heap (`<op>:<dir>`); never set by hand | unset | `<op>:<dir>` |
 
 ## Benchmark harness (`KOSHA_BENCH_*`)
 
