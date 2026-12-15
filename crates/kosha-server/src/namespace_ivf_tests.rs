@@ -6,9 +6,10 @@ use std::sync::{Arc, Mutex};
 use kosha_core::row_ids::set_namespace_ivf_enabled_for_tests;
 use kosha_core::{Document, DocumentId, Field, FilterClause, KnnQuery, NamespaceId};
 
-use crate::namespace_ivf::{handle_admin, run_shadow, shadow_job_for_tests};
+use crate::namespace_ivf::{handle_admin, run_build, run_shadow, shadow_job_for_tests};
 use crate::tests::test_state;
 use crate::*;
+use kosha_segment::namespace_ivf::BuildParams;
 
 /// Serializes the tests that flip the process-wide switch.
 static SWITCH: Mutex<()> = Mutex::new(());
@@ -134,13 +135,12 @@ fn shadow_reads_find_the_served_neighbours_and_never_change_served_results() {
         })
         .collect();
 
-    let built = admin(
-        &state,
-        serde_json::json!({"namespace": "ivfns", "field": "emb", "action": "build"}),
-    );
-    assert!(built.starts_with("HTTP/1.1 200"), "{built}");
-    let report = response_body_json(&built);
+    // The endpoint only starts a background build; the build itself:
+    let report = run_build(&state, &ns, "emb", &BuildParams::default());
+    assert_eq!(report["state"], "done", "{report}");
     assert_eq!(report["docs"], 1200, "{report}");
+    assert_eq!(report["threads"], 2, "{report}");
+    let first_prefix = report["reference"]["prefix"].as_str().unwrap().to_string();
     let manifest = state.hydrated_remote_manifest(&ns).unwrap().unwrap();
     let reference = &manifest.vector_indexes["emb"];
     assert_eq!(reference.docs, 1200);
@@ -248,6 +248,47 @@ fn shadow_reads_find_the_served_neighbours_and_never_change_served_results() {
     );
     assert!(after.hits >= 8, "{after:?}");
 
+    // Rebuilds: each publishes a new generation and collects all but the
+    // new one and the one it replaced; a build over its disk limit fails
+    // and publishes nothing.
+    let gens_dir = state.data_dir.join("test/ivfns/ivf/emb");
+    let second = run_build(&state, &ns, "emb", &BuildParams::default());
+    let third = run_build(&state, &ns, "emb", &BuildParams::default());
+    assert_eq!(third["state"], "done", "{third}");
+    assert_eq!(third["generations_collected"], 1, "{third}");
+    let mut left: Vec<String> = std::fs::read_dir(&gens_dir)
+        .unwrap()
+        .map(|e| {
+            format!(
+                "test/ivfns/ivf/emb/{}",
+                e.unwrap().file_name().into_string().unwrap()
+            )
+        })
+        .collect();
+    left.sort();
+    let mut want = vec![
+        second["reference"]["prefix"].as_str().unwrap().to_string(),
+        third["reference"]["prefix"].as_str().unwrap().to_string(),
+    ];
+    want.sort();
+    assert_eq!(left, want);
+    assert!(!left.contains(&first_prefix));
+    let tiny = BuildParams {
+        max_disk_bytes: 1024,
+        ..BuildParams::default()
+    };
+    let refused = run_build(&state, &ns, "emb", &tiny);
+    assert_eq!(refused["state"], "failed", "{refused}");
+    assert!(
+        refused["error"].as_str().unwrap().contains("local disk"),
+        "{refused}"
+    );
+    let now = state.hydrated_remote_manifest(&ns).unwrap().unwrap();
+    assert_eq!(
+        now.vector_indexes["emb"].prefix,
+        third["reference"]["prefix"].as_str().unwrap()
+    );
+
     // Switch off: search answers as before and nothing is shadowed.
     set_namespace_ivf_enabled_for_tests(Some(false));
     let off = hits(&handle_search_post_with_ns(
@@ -272,12 +313,18 @@ fn a_build_needs_the_namespace_opt_in() {
     let state = test_state();
     let ns = NamespaceId("test/plain".into());
     index(&state, &ns, 0..50);
-    let refused = admin(
-        &state,
-        serde_json::json!({"namespace": "plain", "field": "emb", "action": "build"}),
+    let refused = run_build(&state, &ns, "emb", &BuildParams::default());
+    assert_eq!(refused["state"], "failed", "{refused}");
+    assert!(
+        refused["error"].as_str().unwrap().contains("opt in"),
+        "{refused}"
     );
-    assert!(refused.starts_with("HTTP/1.1 400"), "{refused}");
-    assert!(refused.contains("opt in"), "{refused}");
+    // The status records the failure; it is not left "running".
+    let status = admin(
+        &state,
+        serde_json::json!({"namespace": "plain", "action": "status"}),
+    );
+    assert!(status.contains(r#""state":"failed""#), "{status}");
     let manifest = state.hydrated_remote_manifest(&ns).unwrap().unwrap();
     assert!(manifest.segments.iter().all(|e| e.row_ids.is_none()));
     assert!(manifest.vector_indexes.is_empty());

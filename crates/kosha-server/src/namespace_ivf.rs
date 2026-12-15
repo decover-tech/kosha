@@ -40,7 +40,11 @@ use crate::AppState;
 /// manifest, the query vector and the served ids (~2 KB at 384-d), so
 /// the queue is bounded at well under a megabyte; a full queue drops the
 /// job (`kosha_ivf_shadow_queries{outcome="dropped"}`).
-const SHADOW_QUEUE: usize = 64;
+const SHADOW_QUEUE: usize = 8;
+/// Index files a query node keeps local for shadow probes, over all loaded
+/// indexes; past it the oldest fetched file is deleted (and re-fetched by
+/// range of need later). 1 GiB holds a 300K x 384-d index (585 MB) whole.
+const SHADOW_FILE_BYTES: u64 = 1 << 30;
 /// Cell cluster tables kept parsed per loaded index (the design's L2 LRU).
 const HEADER_CACHE_BYTES: usize = 64 << 20;
 /// Indexes kept loaded (top level resident, ~cells x 4 x dim bytes each).
@@ -68,6 +72,8 @@ pub(crate) struct IvfRuntime {
     resolvers: Mutex<VecDeque<(ResolverKey, Arc<RowIdResolver>)>>,
     doc_ids: Mutex<DocIdCache>,
     queue: OnceLock<SyncSender<ShadowJob>>,
+    /// Index files fetched for shadow probes, oldest first, and their total.
+    fetched: Mutex<(VecDeque<(std::path::PathBuf, u64)>, u64)>,
 }
 
 struct Loaded {
@@ -121,6 +127,15 @@ fn fetch_file(state: &AppState, rel: &str) -> Result<(), KoshaError> {
         std::io::ErrorKind::NotFound,
         format!("{rel} is not local and there is no object store"),
     )))
+}
+
+fn has_object_store(state: &AppState) -> bool {
+    #[cfg(feature = "s3")]
+    if state.s3_storage.is_some() {
+        return true;
+    }
+    let _ = state;
+    false
 }
 
 /// Upload `rels` (paths under the data dir) to object storage, if any.
@@ -189,44 +204,46 @@ pub(crate) fn handle_admin(body: &[u8], tenant: &str, state: &AppState) -> Strin
                     "namespace vector indexes are off on this server (KOSHA_NAMESPACE_IVF)",
                 );
             }
+            let params = match build_params(&req) {
+                Ok(p) => p,
+                Err(e) => return api_error(ErrorCode::InvalidArgument, &e),
+            };
             {
                 let mut builds = state.ivf.builds.lock().unwrap();
-                if builds.get(&ns.0).is_some_and(|s| s["state"] == "running") {
+                let running = builds.get(&ns.0).is_some_and(|s| {
+                    s["state"] == "running"
+                        && crate::unix_millis()
+                            .saturating_sub(s["started_ms"].as_u64().unwrap_or(0))
+                            < BUILD_STALE_MS
+                });
+                if running {
                     return api_error(ErrorCode::Conflict, "a build of this namespace is running");
                 }
                 builds.insert(
                     ns.0.clone(),
-                    serde_json::json!({"state": "running", "field": field}),
+                    serde_json::json!({"state": "running", "field": field,
+                                       "started_ms": crate::unix_millis()}),
                 );
             }
-            let run_async = req.get("async").and_then(|v| v.as_bool()).unwrap_or(false);
-            let field = field.to_string();
-            if run_async {
-                let Some(owner) = state.self_ref.upgrade() else {
+            // Always in the background: a build reads every segment's
+            // vectors and must not hold an HTTP worker. Poll `status`.
+            let Some(owner) = state.self_ref.upgrade() else {
+                state.ivf.builds.lock().unwrap().remove(&ns.0);
+                return api_error(ErrorCode::Internal, "server state unavailable");
+            };
+            let (ns2, field) = (ns.clone(), field.to_string());
+            std::thread::Builder::new()
+                .name("kosha-ivf-build".into())
+                .spawn(move || {
+                    let _ = run_build(&owner, &ns2, &field, &params);
+                })
+                .map(|_| {
+                    crate::json_ok(&serde_json::json!({"namespace": ns.0, "state": "running"}))
+                })
+                .unwrap_or_else(|e| {
                     state.ivf.builds.lock().unwrap().remove(&ns.0);
-                    return api_error(ErrorCode::Internal, "server state unavailable");
-                };
-                let ns2 = ns.clone();
-                std::thread::Builder::new()
-                    .name("kosha-ivf-build".into())
-                    .spawn(move || {
-                        let _ = run_build(&owner, &ns2, &field);
-                    })
-                    .map(|_| {
-                        crate::json_ok(&serde_json::json!({"namespace": ns.0, "state": "running"}))
-                    })
-                    .unwrap_or_else(|e| api_error(ErrorCode::Internal, &e.to_string()))
-            } else {
-                let status = run_build(state, &ns, &field);
-                if status["state"] == "done" {
-                    crate::json_ok(&status)
-                } else {
-                    api_error(
-                        ErrorCode::InvalidArgument,
-                        status["error"].as_str().unwrap_or("build failed"),
-                    )
-                }
-            }
+                    api_error(ErrorCode::Internal, &e.to_string())
+                })
         }
         "emulate_today" => {
             if !namespace_ivf_enabled() {
@@ -247,10 +264,54 @@ pub(crate) fn handle_admin(body: &[u8], tenant: &str, state: &AppState) -> Strin
     }
 }
 
-/// Build and publish; record and return the status.
-fn run_build(state: &AppState, ns: &NamespaceId, field: &str) -> serde_json::Value {
+/// A build status older than this while "running" is treated as stale
+/// (a process that died mid-build never recorded its end): 24 h, longer
+/// than any build this step can run within its disk limit.
+const BUILD_STALE_MS: u64 = 24 * 3600 * 1000;
+
+/// `threads` (default 2) and `max_disk_gb` (default 64) from the request.
+fn build_params(req: &serde_json::Value) -> Result<ivf::BuildParams, String> {
+    let mut p = ivf::BuildParams::default();
+    if let Some(t) = req.get("threads") {
+        p.threads = t
+            .as_u64()
+            .filter(|t| (1..=64).contains(t))
+            .ok_or("threads must be 1..=64")? as usize;
+    }
+    if let Some(g) = req.get("max_disk_gb") {
+        p.max_disk_bytes = g
+            .as_u64()
+            .filter(|g| *g > 0)
+            .ok_or("max_disk_gb must be > 0")?
+            << 30;
+    }
+    Ok(p)
+}
+
+/// Build and publish; record and return the status. A panic inside the
+/// build is caught and recorded as a failure, so the status never stays
+/// "running".
+pub(crate) fn run_build(
+    state: &AppState,
+    ns: &NamespaceId,
+    field: &str,
+    params: &ivf::BuildParams,
+) -> serde_json::Value {
     let started = Instant::now();
-    let status = match build_and_publish(state, ns, field) {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        build_and_publish(state, ns, field, params)
+    }))
+    .unwrap_or_else(|panic| {
+        let why = panic
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "panic".into());
+        Err(KoshaError::Io(std::io::Error::other(format!(
+            "build panicked: {why}"
+        ))))
+    });
+    let status = match outcome {
         Ok(mut report) => {
             report["state"] = "done".into();
             report["wall_ms"] = (started.elapsed().as_secs_f64() * 1e3).into();
@@ -313,11 +374,113 @@ fn cas_manifest(
     )))
 }
 
+/// [`ivf::VectorSource`] for a writer pod: a segment's `doc_vectors.bin`
+/// that is not on local disk is streamed from object storage into the
+/// build's scratch directory and deleted when the pass releases it, so a
+/// build holds one fetched segment's vectors at a time (each segment is
+/// fetched once per pass: two passes).
+struct FetchedVectors<'a> {
+    state: &'a AppState,
+    rels: Vec<String>,
+    scratch: std::path::PathBuf,
+    fetched: Mutex<HashMap<usize, std::path::PathBuf>>,
+    fetched_bytes: std::sync::atomic::AtomicU64,
+}
+
+impl ivf::VectorSource for FetchedVectors<'_> {
+    fn acquire(&self, seg: usize) -> Result<std::path::PathBuf, KoshaError> {
+        let rel = format!("{}/{}", self.rels[seg], kosha_segment::DOC_VECTORS_FILE);
+        let local = self.state.data_dir.join(&rel);
+        if local.is_file() {
+            return Ok(local);
+        }
+        #[cfg(feature = "s3")]
+        if let Some(s3) = &self.state.s3_storage {
+            std::fs::create_dir_all(&self.scratch)?;
+            let dest = self
+                .scratch
+                .join(format!("seg-{seg}-{}", kosha_segment::DOC_VECTORS_FILE));
+            let bytes = s3.get_object_to_file(&rel, &dest)?;
+            self.fetched_bytes
+                .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+            self.fetched.lock().unwrap().insert(seg, dest.clone());
+            return Ok(dest);
+        }
+        let _ = &self.scratch;
+        Ok(local)
+    }
+
+    fn release(&self, seg: usize) {
+        if let Some(path) = self.fetched.lock().unwrap().remove(&seg) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Delete every generation of `field`'s index under `{ns}/ivf/` except
+/// `keep` (the new one and the one it replaced: a query node may still
+/// serve a manifest naming the previous one for a while). Best effort;
+/// returns how many were removed.
+fn collect_old_generations(
+    state: &AppState,
+    ns: &NamespaceId,
+    field: &str,
+    keep: &[String],
+) -> usize {
+    let dir = format!("{}/ivf/{}", ns.0, path_component(field));
+    let mut gens: Vec<String> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(state.data_dir.join(&dir)) {
+        gens.extend(
+            entries
+                .flatten()
+                .filter_map(|e| e.file_name().into_string().ok()),
+        );
+    }
+    #[cfg(feature = "s3")]
+    if let Some(s3) = &state.s3_storage {
+        if let Ok(children) = s3.list_child_dirs(&dir) {
+            gens.extend(children.into_iter().map(|c| {
+                c.trim_end_matches('/')
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("")
+                    .to_string()
+            }));
+        }
+    }
+    gens.sort();
+    gens.dedup();
+    let mut removed = 0;
+    for g in gens.into_iter().filter(|g| g.starts_with('g')) {
+        let prefix = format!("{dir}/{g}");
+        if keep.contains(&prefix) {
+            continue;
+        }
+        let _ = std::fs::remove_dir_all(state.data_dir.join(&prefix));
+        #[cfg(feature = "s3")]
+        if let Some(s3) = &state.s3_storage {
+            if let Err(e) = s3.delete_prefix(&prefix) {
+                eprintln!("WARN: namespace ivf gc of {prefix}: {e}");
+                continue;
+            }
+        }
+        removed += 1;
+    }
+    removed
+}
+
 fn build_and_publish(
     state: &AppState,
     ns: &NamespaceId,
     field: &str,
+    params: &ivf::BuildParams,
 ) -> Result<serde_json::Value, KoshaError> {
+    if state.indexer.shard_count(ns).is_some() {
+        return Err(KoshaError::InvalidQuery(
+            "sharded namespaces are not supported by the namespace index yet".into(),
+        ));
+    }
+
     // Segments without a row-id span (written before the opt-in, or not
     // published since) get one now.
     let assigned = cas_manifest(state, ns, |m| {
@@ -331,7 +494,7 @@ fn build_and_publish(
     let manifest = state
         .hydrated_remote_manifest(ns)?
         .ok_or_else(|| KoshaError::NamespaceNotFound(ns.clone()))?;
-    let mut segments: Vec<(u64, String, BuildSegment)> = Vec::new();
+    let mut segments: Vec<(u64, String, BuildSegment, String)> = Vec::new();
     for entry in &manifest.segments {
         let Some(span) = entry.row_ids else { continue };
         let dir = manifest.segment_dir(&state.data_dir, ns, &entry.segment_id);
@@ -347,7 +510,6 @@ fn build_and_publish(
             // No vector of this field: nothing to index, nothing to fetch.
             continue;
         }
-        fetch_file(state, &format!("{rel}/{}", kosha_segment::DOC_VECTORS_FILE))?;
         if span.f {
             fetch_file(state, &format!("{rel}/{ROW_IDS_FILE}"))?;
         }
@@ -364,12 +526,21 @@ fn build_and_publish(
                     .cloned()
                     .unwrap_or_default(),
             },
+            rel,
         ));
     }
     segments.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    let rels: Vec<String> = segments.iter().map(|s| s.3.clone()).collect();
     let segments: Vec<BuildSegment> = segments.into_iter().map(|s| s.2).collect();
 
-    let generation = crate::unix_millis();
+    // Strictly above the current generation, so a rebuild within the same
+    // millisecond still gets its own prefix.
+    let generation = crate::unix_millis().max(
+        manifest
+            .vector_indexes
+            .get(field)
+            .map_or(0, |r| r.generation + 1),
+    );
     let prefix = format!("{}/ivf/{}/g{generation}", ns.0, path_component(field));
     let out = state.data_dir.join(&prefix);
     let scratch = state
@@ -377,9 +548,30 @@ fn build_and_publish(
         .join(".ivf-build")
         .join(format!("{}-{generation}", path_component(&ns.0)));
     let build_started = Instant::now();
-    let built = ivf::build(field, &segments, &scratch, &out);
+    let source = FetchedVectors {
+        state,
+        rels,
+        scratch: scratch.join("vectors"),
+        fetched: Mutex::new(HashMap::new()),
+        fetched_bytes: Default::default(),
+    };
+    let built = ivf::build(
+        field,
+        &segments,
+        &source,
+        &scratch.join("spill"),
+        &out,
+        params,
+    );
     let _ = std::fs::remove_dir_all(&scratch);
+    if built.is_err() {
+        let _ = std::fs::remove_dir_all(&out);
+    }
+    // A local-only server keeps the index in the data dir (it is the copy).
     let report = built?;
+    let fetched_vector_bytes = source
+        .fetched_bytes
+        .load(std::sync::atomic::Ordering::Relaxed);
     let build_ms = build_started.elapsed().as_secs_f64() * 1e3;
 
     let upload_started = Instant::now();
@@ -404,6 +596,7 @@ fn build_and_publish(
         bytes: report.bytes,
         built_at_ms: generation,
     };
+    let mut replaced: Option<String> = None;
     let published = cas_manifest(state, ns, |m| {
         if m.vector_indexes
             .get(field)
@@ -413,10 +606,21 @@ fn build_and_publish(
                 "a newer index of this field was published meanwhile".into(),
             ));
         }
-        m.vector_indexes
-            .insert(field.to_string(), reference.clone());
+        replaced = m
+            .vector_indexes
+            .insert(field.to_string(), reference.clone())
+            .map(|old| old.prefix);
         Ok(true)
     })?;
+    // With an object store the output does not stay on the writer's disk:
+    // query nodes fetch it by cell (under the shadow's byte cap). Without
+    // one the local copy is the index.
+    if has_object_store(state) {
+        let _ = std::fs::remove_dir_all(&out);
+    }
+    let mut keep = vec![prefix.clone()];
+    keep.extend(replaced);
+    let collected = collect_old_generations(state, ns, field, &keep);
     let mut value = serde_json::to_value(&report).unwrap_or_default();
     value["field"] = field.into();
     value["reference"] = serde_json::to_value(&reference).unwrap_or_default();
@@ -424,6 +628,8 @@ fn build_and_publish(
     value["published_version"] = published.into();
     value["segments"] = segments.len().into();
     value["build_ms"] = build_ms.into();
+    value["fetched_vector_bytes"] = fetched_vector_bytes.into();
+    value["generations_collected"] = collected.into();
     value["upload_ms"] = upload_ms.into();
     Ok(value)
 }
@@ -636,7 +842,13 @@ pub(crate) fn maybe_submit(
     phases: &kosha_query::SearchPhaseStats,
     served_ms: f64,
 ) {
-    if !namespace_ivf_enabled() || !plain {
+    if !namespace_ivf_enabled() || !plain || manifest.shards.is_some() {
+        return;
+    }
+    // Shed under load: a search waiting for a scoring slot means the pod
+    // is busy, and the shadow is optional work.
+    if state.search_semaphore.waiters() > 0 {
+        state.metrics.record_ivf_shadow_dropped();
         return;
     }
     let shadow = manifest
@@ -792,7 +1004,10 @@ fn loaded_index(state: &AppState, reference: &VectorIndexRef) -> Result<Arc<Load
         let state = weak
             .upgrade()
             .ok_or_else(|| KoshaError::Io(std::io::Error::other("server state unavailable")))?;
-        fetch_file(&state, &format!("{prefix}/{name}"))
+        let rel = format!("{prefix}/{name}");
+        fetch_file(&state, &rel)?;
+        remember_fetched(&state, state.data_dir.join(&rel));
+        Ok(())
     });
     let cells = LocalCells::new(
         state.data_dir.join(&reference.prefix),
@@ -807,6 +1022,22 @@ fn loaded_index(state: &AppState, reference: &VectorIndexRef) -> Result<Arc<Load
         cache.pop_front();
     }
     Ok(loaded)
+}
+
+/// Count a fetched index file against [`SHADOW_FILE_BYTES`] and delete the
+/// oldest fetched files past it. A probe that loses a file mid-read fails
+/// (counted as a shadow error); the next one fetches it again.
+fn remember_fetched(state: &AppState, path: std::path::PathBuf) {
+    let len = std::fs::metadata(&path).map_or(0, |m| m.len());
+    let mut fetched = state.ivf.fetched.lock().unwrap();
+    fetched.0.push_back((path, len));
+    fetched.1 += len;
+    while fetched.1 > SHADOW_FILE_BYTES && fetched.0.len() > 1 {
+        if let Some((old, n)) = fetched.0.pop_front() {
+            let _ = std::fs::remove_file(old);
+            fetched.1 -= n;
+        }
+    }
 }
 
 fn resolver(state: &AppState, ns: &NamespaceId, manifest: &Manifest) -> Arc<RowIdResolver> {
