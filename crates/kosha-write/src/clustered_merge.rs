@@ -141,36 +141,70 @@ impl Input {
     }
 }
 
-/// The live doc_seqs of `reader` in key order (sorted view).
-fn sorted_view(
+/// One unsorted input's live documents with their key column images,
+/// read once (fields only, no vectors): `blobs` holds each document's
+/// [`SortKeySpec::column_images_into`] blob at `offs[i]..offs[i + 1]`.
+struct Images {
+    seqs: Vec<u32>,
+    offs: Vec<u32>,
+    blobs: Vec<u8>,
+}
+
+fn read_images(
     reader: &kosha_segment::SegmentReader,
     spec: &SortKeySpec,
     dead: Option<&HashSet<u32>>,
-) -> Result<Vec<u32>, KoshaError> {
+) -> Result<Images, KoshaError> {
     let n = reader.doc_count();
-    let mut arena: Vec<u8> = Vec::new();
-    let mut offs: Vec<u32> = Vec::with_capacity(n as usize + 1);
-    let mut seqs: Vec<u32> = Vec::with_capacity(n as usize);
-    let mut buf = Vec::new();
+    let mut out = Images {
+        seqs: Vec::with_capacity(n as usize),
+        offs: Vec::with_capacity(n as usize + 1),
+        blobs: Vec::new(),
+    };
+    let mut blob = Vec::new();
     for seq in 0..n {
         if dead.is_some_and(|d| d.contains(&seq)) {
             continue;
         }
         let rec = reader.doc_record_fields(seq)?;
-        spec.sort_key_into(&rec.fields, &mut buf);
-        offs.push(arena.len() as u32);
-        arena.extend_from_slice(&buf);
-        seqs.push(seq);
+        spec.column_images_into(&rec.fields, &mut blob);
+        out.offs.push(out.blobs.len() as u32);
+        out.blobs.extend_from_slice(&blob);
+        out.seqs.push(seq);
     }
-    offs.push(arena.len() as u32);
-    let mut idx: Vec<u32> = (0..seqs.len() as u32).collect();
-    let key = |i: u32| &arena[offs[i as usize] as usize..offs[i as usize + 1] as usize];
-    idx.sort_by(|&a, &b| {
-        key(a)
-            .cmp(key(b))
-            .then(seqs[a as usize].cmp(&seqs[b as usize]))
-    });
-    Ok(idx.into_iter().map(|i| seqs[i as usize]).collect())
+    out.offs.push(out.blobs.len() as u32);
+    Ok(out)
+}
+
+impl Images {
+    fn blob(&self, i: usize) -> &[u8] {
+        &self.blobs[self.offs[i] as usize..self.offs[i + 1] as usize]
+    }
+
+    /// The live doc_seqs in key order under `spec` (sorted view). The keys
+    /// go into one arena (4 B offset + the key per document) and the
+    /// images are dropped with `self`.
+    fn order(self, spec: &SortKeySpec) -> Vec<u32> {
+        let mut arena: Vec<u8> = Vec::new();
+        let mut offs: Vec<u32> = Vec::with_capacity(self.seqs.len() + 1);
+        let mut key = Vec::new();
+        for i in 0..self.seqs.len() {
+            spec.key_from_images(self.blob(i), &mut key);
+            offs.push(arena.len() as u32);
+            arena.extend_from_slice(&key);
+        }
+        offs.push(arena.len() as u32);
+        let seqs = self.seqs;
+        drop(self.blobs);
+        let mut idx: Vec<u32> = (0..seqs.len() as u32).collect();
+        let at = |i: u32| &arena[offs[i as usize] as usize..offs[i as usize + 1] as usize];
+        idx.sort_by(|&a, &b| {
+            at(a)
+                .cmp(at(b))
+                .then(seqs[a as usize].cmp(&seqs[b as usize]))
+        });
+        idx.into_iter().map(|i| seqs[i as usize]).collect()
+    }
 }
 
 impl crate::Indexer {
@@ -220,16 +254,34 @@ impl crate::Indexer {
         // wants quantiles samples its inputs, and the next epoch carries
         // them; the current epoch's other segments are then rewritten
         // like any legacy segment.
-        if self.compaction_policy.layout.quantiles && spec.wants_quantiles() {
+        // One read of every input that is not already sorted under this
+        // epoch (fields only): its key column images. With a Z-order key
+        // still wanting quantiles, every input is re-sorted under the next
+        // epoch, and the quantiles are sampled from these same images.
+        let sampling = self.compaction_policy.layout.quantiles && spec.wants_quantiles();
+        let mut images: Vec<Option<Images>> = Vec::with_capacity(inputs.len());
+        for input in &inputs {
+            let sorted = !sampling
+                && input
+                    .entry
+                    .level
+                    .as_ref()
+                    .is_some_and(|t| t.epoch == spec.epoch);
+            images.push(if sorted {
+                None
+            } else {
+                Some(read_images(
+                    &input.reader,
+                    &spec,
+                    snap.tombstones.get(&input.entry.segment_id),
+                )?)
+            });
+        }
+        if sampling {
             let mut sampler = QuantileSampler::new(spec.columns.len());
-            for input in &inputs {
-                let dead = snap.tombstones.get(&input.entry.segment_id);
-                for seq in 0..input.reader.doc_count() {
-                    if dead.is_some_and(|d| d.contains(&seq)) {
-                        continue;
-                    }
-                    let rec = input.reader.doc_record_fields(seq)?;
-                    sampler.offer(&spec, &rec.fields);
+            for im in images.iter().flatten() {
+                for i in 0..im.seqs.len() {
+                    sampler.offer_images(im.blob(i));
                 }
             }
             let mut layout = snap.layout.clone().expect("spec came from it");
@@ -238,19 +290,9 @@ impl crate::Indexer {
             spec = SortKeySpec::from_layout(&layout).expect("same key");
             new_layout = Some(layout);
         }
-        for input in &mut inputs {
-            let sorted = new_layout.is_none()
-                && input
-                    .entry
-                    .level
-                    .as_ref()
-                    .is_some_and(|t| t.epoch == spec.epoch);
-            if !sorted {
-                input.order = Some(sorted_view(
-                    &input.reader,
-                    &spec,
-                    snap.tombstones.get(&input.entry.segment_id),
-                )?);
+        for (input, im) in inputs.iter_mut().zip(images) {
+            if let Some(im) = im {
+                input.order = Some(im.order(&spec));
             }
         }
 
@@ -261,6 +303,7 @@ impl crate::Indexer {
             Default::default();
         let mut input_bytes = 0u64;
         let mut live_docs = 0u64;
+        let mut all_docs = 0u64;
         for input in &inputs {
             let footer = input.reader.footer();
             any_input_compressed |= footer.doc_store_compression.is_some();
@@ -285,13 +328,17 @@ impl crate::Indexer {
                 .get(&input.entry.segment_id)
                 .map_or(0, |d| d.len()) as u64;
             live_docs += (input.reader.doc_count() as u64).saturating_sub(dead);
+            all_docs += input.reader.doc_count() as u64;
         }
-        // Docs per output: the target bytes at the inputs' bytes per doc.
+        // Docs per output: the target bytes at the inputs' bytes per stored
+        // document (dead documents occupy input bytes too, so they count in
+        // the divisor; counting only live ones would cut small outputs).
         let target_docs: u64 = if pl.target_bytes >= u64::MAX / 8 || input_bytes == 0 {
             u64::MAX
         } else {
-            ((pl.target_bytes as u128 * live_docs as u128 / input_bytes as u128) as u64).max(1)
+            ((pl.target_bytes as u128 * all_docs as u128 / input_bytes as u128) as u64).max(1)
         };
+        let _ = live_docs;
         let seed_vectors = vector_index
             .unwrap_or_else(kosha_segment::VectorCompactionMode::from_env)
             == kosha_segment::VectorCompactionMode::Lire;

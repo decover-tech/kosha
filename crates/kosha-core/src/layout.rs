@@ -309,21 +309,49 @@ impl SortKeySpec {
 
     /// The sort key of a document, written into `out` (cleared first).
     pub fn sort_key_into(&self, fields: &[Field], out: &mut Vec<u8>) {
+        let mut blob = Vec::with_capacity(self.columns.len() * 16);
+        self.column_images_into(fields, &mut blob);
+        self.key_from_images(&blob, out);
+    }
+
+    /// Every key column's image of `fields`, each as `[len u8][bytes]`
+    /// (images are at most 65 bytes): what a key is computed from, kept so
+    /// a rewrite can read each document once, sample quantiles from the
+    /// images and only then compute keys.
+    pub fn column_images_into(&self, fields: &[Field], blob: &mut Vec<u8>) {
+        blob.clear();
+        let k = match self.curve {
+            KeyCurve::Single => 1,
+            KeyCurve::ZOrder => self.columns.len().min(crate::MAX_LAYOUT_KEY_COLUMNS),
+        };
+        let mut col = Vec::with_capacity(COLUMN_IMAGE_MAX_STRING + 1);
+        for column in self.columns.iter().take(k) {
+            col.clear();
+            column_image(fields, column, &mut col);
+            blob.push(col.len() as u8);
+            blob.extend_from_slice(&col);
+        }
+    }
+
+    /// The sort key of a document from its [`Self::column_images_into`]
+    /// blob: the same key as [`Self::sort_key_into`] on its fields.
+    pub fn key_from_images(&self, blob: &[u8], out: &mut Vec<u8>) {
         out.clear();
-        match self.curve {
-            KeyCurve::Single => column_image(fields, &self.columns[0], out),
-            KeyCurve::ZOrder => {
-                let mut col = Vec::with_capacity(COLUMN_IMAGE_MAX_STRING + 1);
-                let mut imgs = [0u64; crate::MAX_LAYOUT_KEY_COLUMNS];
-                let k = self.columns.len().min(crate::MAX_LAYOUT_KEY_COLUMNS);
-                for (i, column) in self.columns.iter().take(k).enumerate() {
-                    col.clear();
-                    column_image(fields, column, &mut col);
-                    imgs[i] = self.images[i].image(&col);
+        let mut imgs = [0u64; crate::MAX_LAYOUT_KEY_COLUMNS];
+        let mut k = 0;
+        for (i, col) in images_of(blob).enumerate() {
+            match self.curve {
+                KeyCurve::Single => {
+                    out.extend_from_slice(col);
+                    return;
                 }
-                interleave(&imgs[..k], out);
+                KeyCurve::ZOrder => {
+                    imgs[i] = self.images[i].image(col);
+                    k = i + 1;
+                }
             }
         }
+        interleave(&imgs[..k], out);
     }
 
     pub fn sort_key(&self, fields: &[Field]) -> Vec<u8> {
@@ -348,6 +376,17 @@ pub fn interleave(imgs: &[u64], out: &mut Vec<u8>) {
             }
         }
     }
+}
+
+/// The column images of a [`SortKeySpec::column_images_into`] blob.
+pub fn images_of(blob: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut at = 0usize;
+    std::iter::from_fn(move || {
+        let len = *blob.get(at)? as usize;
+        let image = blob.get(at + 1..at + 1 + len)?;
+        at += 1 + len;
+        Some(image)
+    })
 }
 
 /// Reservoir sampler of column images for quantile bounds (Algorithm R
@@ -379,6 +418,13 @@ impl QuantileSampler {
 
     /// Offer one document's columns.
     pub fn offer(&mut self, spec: &SortKeySpec, fields: &[Field]) {
+        let mut blob = Vec::new();
+        spec.column_images_into(fields, &mut blob);
+        self.offer_images(&blob);
+    }
+
+    /// [`Self::offer`] from a [`SortKeySpec::column_images_into`] blob.
+    pub fn offer_images(&mut self, blob: &[u8]) {
         self.seen += 1;
         let slot = if self.seen as usize <= QUANTILE_SAMPLES {
             Some(self.seen as usize - 1)
@@ -389,9 +435,8 @@ impl QuantileSampler {
         let Some(slot) = slot else {
             return;
         };
-        for (i, column) in spec.columns.iter().enumerate() {
-            let mut col = Vec::new();
-            column_image(fields, column, &mut col);
+        for (i, image) in images_of(blob).enumerate().take(self.samples.len()) {
+            let mut col = image.to_vec();
             if col.first() == Some(&TAG_MISSING) {
                 // Missing values sort last on their own; they never need a
                 // bucket.

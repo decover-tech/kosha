@@ -391,11 +391,11 @@ fn check_levels(run: &Run, ns: &NamespaceId, key: &[&str]) {
     }
 }
 
-fn knn_query(i: u64, filter: Option<serde_json::Value>) -> serde_json::Value {
+fn knn_query(i: u64, filter: Option<serde_json::Value>, exact: bool) -> serde_json::Value {
     let mut q = serde_json::json!({
         "query_text": "",
         "max_results": 10,
-        "knn": {"field": "emb", "vector": vec_of(i * 7 + 3), "k": 10, "num_candidates": 10000, "exact": true},
+        "knn": {"field": "emb", "vector": vec_of(i * 7 + 3), "k": 10, "num_candidates": 10000, "exact": exact},
     });
     if let Some(f) = filter {
         q["knn"]["filter"] = f;
@@ -416,8 +416,12 @@ fn compare(
     let moff = off.idx.manifest(&ns).unwrap();
     let mut rng = Lcg(99);
     let (mut opens_on, mut opens_off) = (0, 0);
-    for case in 0..120u64 {
-        let q = match case % 6 {
+    for case in 0..160u64 {
+        let q = match case % 8 {
+            // ANN (the default kNN path): with num_candidates above the
+            // corpus every posting is probed, so its answer is fixed too.
+            6 => knn_query(case, None, false),
+            7 => knn_query(case, Some(key_filter(&mut rng)), false),
             0 => filtered(key_filter(&mut rng)),
             1 => filtered(
                 serde_json::json!({"range": {"amount": {"gte": (rng.below(900_000)).to_string(), "lt": (rng.below(900_000) + 100_000).to_string()}}}),
@@ -428,13 +432,13 @@ fn compare(
             3 => {
                 serde_json::json!({"query_text": "alpha", "max_results": 2000, "exact_total_hits": true})
             }
-            4 => knn_query(case, None),
-            _ => knn_query(case, Some(key_filter(&mut rng))),
+            4 => knn_query(case, None, true),
+            _ => knn_query(case, Some(key_filter(&mut rng)), true),
         };
         let (a, o_on) = search(&on.dir, &ns, &mon, q.clone());
         let (b, o_off) = search(&off.dir, &ns, &moff, q.clone());
         assert_eq!(a, b, "case {case}: {q}");
-        if case % 6 == 0 {
+        if case % 8 == 0 {
             opens_on += o_on;
             opens_off += o_off;
         }

@@ -46,16 +46,21 @@ pub fn layout_compaction_from_env() -> bool {
     })
 }
 
+/// `KOSHA_LAYOUT_QUANTILES`: quantile-normalise Z-order images. **Off by
+/// default**: measured on the shared-prefix test it moves pruning between
+/// the two key columns (cust 300 -> 126 opens, amount 46 -> 227) rather
+/// than reducing the total, and the bounds are sampled once per key epoch
+/// (no re-sampling as the data drifts). On with `1`/`on`.
 fn quantiles_from_env() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        !matches!(
+        matches!(
             std::env::var("KOSHA_LAYOUT_QUANTILES")
                 .unwrap_or_default()
                 .trim()
                 .to_ascii_lowercase()
                 .as_str(),
-            "0" | "off" | "false" | "no"
+            "1" | "on" | "true" | "yes"
         )
     })
 }
@@ -76,8 +81,8 @@ pub struct LayoutPolicy {
     /// rewrite. `None` = unthrottled (local `compact_namespace`); `Some(0)`
     /// = no rewrite now.
     pub rewrite_budget: Option<u64>,
-    /// Quantile-normalise Z-order images (`KOSHA_LAYOUT_QUANTILES`, on
-    /// unless `off`/`0`). Off keeps raw 8-byte images (for comparison).
+    /// Quantile-normalise Z-order images (`KOSHA_LAYOUT_QUANTILES`, off by
+    /// default). Off keeps raw 8-byte images.
     pub quantiles: bool,
 }
 
@@ -1334,5 +1339,47 @@ mod levelled_tests {
             MAX_SIZE_RATIO
         );
         assert_eq!(derive_size_ratio(None, 2, 5 * gib), MIN_SIZE_RATIO);
+    }
+}
+
+#[cfg(test)]
+mod flush_sort_cost {
+    use super::*;
+
+    /// What sorting a 50K-doc flush by key costs while the namespace state
+    /// lock is held (`take_flush_chunks_in`). Release only:
+    /// `cargo test --release -p kosha-write --lib flush_sort_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore = "measurement"]
+    fn flush_sort_under_the_state_lock() {
+        let m = Manifest {
+            schema: Some(kosha_core::NamespaceSchema {
+                layout: Some(kosha_core::LayoutConfig {
+                    key: vec!["hi_u".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let docs: Vec<kosha_core::Document> = (0..50_000u64)
+            .map(|i| kosha_core::Document {
+                id: kosha_core::DocumentId(format!("d{i:010}")),
+                fields: vec![
+                    kosha_core::Field::text("text_s", "w1 w2 w3"),
+                    kosha_core::Field::keyword("lo_u", "L1"),
+                    kosha_core::Field::keyword("hi_u", format!("H{:06}", (i * 7919) % 100_000)),
+                    kosha_core::Field::integer("seq", i as i64),
+                ],
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        let order = flush_sort_order(&m, true, &docs).unwrap();
+        let docs = apply_order(docs, &order);
+        println!(
+            "flush sort of {} docs: {:.1} ms",
+            docs.len(),
+            started.elapsed().as_secs_f64() * 1000.0
+        );
     }
 }
