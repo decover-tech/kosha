@@ -479,11 +479,7 @@ fn build_cell(
     let mut input: Vec<(u32, Vec<f32>)> = Vec::with_capacity(n);
     for (i, r) in raw.chunks_exact(rec).enumerate() {
         rids.push(u64::from_le_bytes(r[..8].try_into().unwrap()));
-        let v = r[8..]
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
-            .collect();
-        input.push((i as u32, v));
+        input.push((i as u32, le_f32s(&r[8..])));
     }
     drop(raw);
     let postings = if n == 0 {
@@ -546,8 +542,10 @@ fn le_u32(b: &[u8], at: usize) -> u32 {
 }
 
 fn le_f32s(b: &[u8]) -> Vec<f32> {
-    b.chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+    b.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
         .collect()
 }
 
@@ -675,6 +673,12 @@ pub trait CellSource: Sync {
     }
 }
 
+/// Makes one index file (by name) local before it is read.
+pub type EnsureLocal = Box<dyn Fn(&str) -> Result<(), KoshaError> + Send + Sync>;
+
+/// File spans' row ids by segment index: sorted `(row_id, doc_seq)`.
+type FileRowIds = Mutex<HashMap<usize, Arc<Vec<(u64, u32)>>>>;
+
 /// [`CellSource`] over a local directory of index files, with a bounded
 /// header cache. `ensure` makes a file local first (a fetch from object
 /// storage on a query node); `None` reads the directory as it is.
@@ -682,7 +686,7 @@ pub struct LocalCells {
     dir: PathBuf,
     dim: usize,
     clusters_per_cell: Vec<u32>,
-    ensure: Option<Box<dyn Fn(&str) -> Result<(), KoshaError> + Send + Sync>>,
+    ensure: Option<EnsureLocal>,
     headers: Mutex<HeaderCache>,
     /// Header cache budget in bytes.
     max_header_bytes: usize,
@@ -702,7 +706,7 @@ impl LocalCells {
         dir: PathBuf,
         ivf: &NamespaceIvf,
         max_header_bytes: usize,
-        ensure: Option<Box<dyn Fn(&str) -> Result<(), KoshaError> + Send + Sync>>,
+        ensure: Option<EnsureLocal>,
     ) -> Self {
         Self {
             dir,
@@ -1031,7 +1035,7 @@ pub struct RowIdResolver {
     /// `(lo, hi, segment index, file span)`, by `lo`.
     spans: Vec<(u64, u64, usize, bool)>,
     /// File spans' ids, sorted `(row_id, doc_seq)`, loaded on first use.
-    files: Mutex<HashMap<usize, Arc<Vec<(u64, u32)>>>>,
+    files: FileRowIds,
 }
 
 impl RowIdResolver {
@@ -1115,7 +1119,7 @@ mod tests {
         let centre = i % 48;
         (0..DIM)
             .map(|j| {
-                let c = if (centre as usize + j) % 6 == 0 {
+                let c = if (centre as usize + j).is_multiple_of(6) {
                     1.0
                 } else {
                     0.0

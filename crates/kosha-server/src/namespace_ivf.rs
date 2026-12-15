@@ -56,13 +56,16 @@ const RESOLVERS: usize = 8;
 /// rule the served planner applies to its budget.
 const FILTER_MAX_SCALE: f64 = 8.0;
 
+/// `(namespace, manifest version)` a cached resolver belongs to.
+type ResolverKey = (String, u64);
+
 /// Per-process state of the namespace index.
 #[derive(Default)]
 pub(crate) struct IvfRuntime {
     /// Build status by namespace: the last build's report, or "running".
     builds: Mutex<HashMap<String, serde_json::Value>>,
     loaded: Mutex<VecDeque<(String, Arc<Loaded>)>>,
-    resolvers: Mutex<VecDeque<((String, u64), Arc<RowIdResolver>)>>,
+    resolvers: Mutex<VecDeque<(ResolverKey, Arc<RowIdResolver>)>>,
     doc_ids: Mutex<DocIdCache>,
     queue: OnceLock<SyncSender<ShadowJob>>,
 }
@@ -785,13 +788,12 @@ fn loaded_index(state: &AppState, reference: &VectorIndexRef) -> Result<Arc<Load
     let top = NamespaceIvf::parse(&std::fs::read(state.data_dir.join(&top_rel))?)?;
     let weak = state.self_ref.clone();
     let prefix = reference.prefix.clone();
-    let ensure: Box<dyn Fn(&str) -> Result<(), KoshaError> + Send + Sync> =
-        Box::new(move |name: &str| {
-            let state = weak
-                .upgrade()
-                .ok_or_else(|| KoshaError::Io(std::io::Error::other("server state unavailable")))?;
-            fetch_file(&state, &format!("{prefix}/{name}"))
-        });
+    let ensure: ivf::EnsureLocal = Box::new(move |name: &str| {
+        let state = weak
+            .upgrade()
+            .ok_or_else(|| KoshaError::Io(std::io::Error::other("server state unavailable")))?;
+        fetch_file(&state, &format!("{prefix}/{name}"))
+    });
     let cells = LocalCells::new(
         state.data_dir.join(&reference.prefix),
         &top,

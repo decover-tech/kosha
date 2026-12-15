@@ -25,7 +25,7 @@ fn vector(i: u64) -> Vec<f32> {
     };
     let centre = (i % 24) as usize;
     (0..DIM)
-        .map(|j| if (centre + j) % 4 == 0 { 1.0 } else { 0.0 } + 0.3 * next())
+        .map(|j| if (centre + j).is_multiple_of(4) { 1.0 } else { 0.0 } + 0.3 * next())
         .collect()
 }
 
