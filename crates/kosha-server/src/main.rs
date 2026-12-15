@@ -11443,28 +11443,77 @@ fn serve_until_with_private(
     mut config: http::Config,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
-    let resolver_state = Arc::clone(&state);
-    config.namespace_tenant = Some(http::NamespaceTenant(Arc::new(
-        move |headers: &HashMap<String, String>, namespace: &str| {
-            inflight_namespace_id(&resolver_state, headers, namespace)
-        },
-    )));
+    config.namespace_tenant = Some(inflight_namespace_tenant(Arc::clone(&state)));
     let handler: http::Handler = Arc::new(move |request| dispatch(&state, request));
     http::run_with_private_listener(listener, private_listener, config, handler, shutdown)
 }
 
-/// The namespace id a request to `/v1/namespaces/{namespace}/...` acts on,
-/// `{tenant}/{namespace}` ([`tenant_namespace`]), with the tenant decided
-/// from the credential the way [`request_caller`] decides it: an admin or
-/// internal service credential is [`SERVICE_TENANT`], a tenant API key its
-/// own tenant. `None` for a JWT (never verified here) and for a credential
-/// that maps to no tenant; the handler authenticates those as usual. Keys the per-namespace in-flight cap
-/// (`KOSHA_HTTP_MAX_INFLIGHT_PER_NAMESPACE`), which is checked before the
-/// body is read and the handler runs.
+/// The per-namespace in-flight cap's resolver (`KOSHA_HTTP_MAX_INFLIGHT_PER_NAMESPACE`):
+/// [`InflightTarget::of`] the path, then [`inflight_namespace_id`]. The
+/// header copy is made only for a path that names a namespace.
+fn inflight_namespace_tenant(state: Arc<AppState>) -> http::NamespaceTenant {
+    http::NamespaceTenant(Arc::new(
+        move |method: &str, path: &str, headers: &dyn Fn() -> HashMap<String, String>| {
+            let target = InflightTarget::of(method, path)?;
+            inflight_namespace_id(&state, &headers(), &target)
+        },
+    ))
+}
+
+/// The one namespace a request's path names, for the per-namespace
+/// in-flight cap, before the body is read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InflightTarget<'a> {
+    /// `/v1/namespaces/{raw}/...`: the raw (still percent-encoded) segment.
+    Native(&'a str),
+    /// An OpenSearch-shaped route ([`opensearch_routes::parse`], `/{index}/...`
+    /// or `/opensearch/{index}/...`) on one concrete index, decoded as the
+    /// handler decodes it.
+    OpenSearch(String),
+}
+
+impl<'a> InflightTarget<'a> {
+    /// `None` for a route that names no single namespace: not namespaced
+    /// (`/metrics`, `/v1/admin/*`, `/internal/*`), the namespace itself
+    /// (`/v1/namespaces/{ns}` with no action, as before), cluster-level
+    /// OpenSearch forms (`/_bulk`, `/_search`, `/_mget`: the body names
+    /// the indexes), and index patterns (`logs-*`, `a,b`, `-x`, `_all`),
+    /// which act on many namespaces.
+    fn of(method: &str, path: &'a str) -> Option<Self> {
+        if let Some(raw) = http::inflight_namespace_key(path) {
+            return Some(Self::Native(raw));
+        }
+        // On the decoded name: `a%2Cb` is the list `a,b` to the handler.
+        let (_, index) = opensearch_routes::parse(method, path)?;
+        opensearch_routes::valid_concrete_index(&index).then_some(Self::OpenSearch(index))
+    }
+}
+
+/// The namespace id a request acts on, `{tenant}/{namespace}`
+/// ([`tenant_namespace`]), with the tenant decided from the credential the
+/// way [`request_caller`] decides it: an admin or internal service
+/// credential is [`SERVICE_TENANT`], a tenant API key its own tenant.
+/// `None` for a JWT (never verified here) and for a credential that maps
+/// to no tenant; the handler authenticates those as usual. Keys the
+/// per-namespace in-flight cap (`KOSHA_HTTP_MAX_INFLIGHT_PER_NAMESPACE`),
+/// which is checked before the body is read and the handler runs.
+///
+/// The namespace is decoded as the handler decodes it, so every spelling
+/// of a name shares one cap: a native segment is percent-decoded
+/// ([`path_decode`], `d%6fcs` is `docs`); an OpenSearch index already is.
+///
+/// Nothing here reads the control store: this runs on the async side
+/// before any global slot, and a store read there (Postgres: a `block_on`
+/// round trip under the controller mutex) would let a burst of requests
+/// fill the blocking pool and stall every tenant, probes included. So two
+/// aliases are not followed: a namespace created before #350 and reached
+/// through its UTF-8 spelling ([`pre_utf8_namespace_alias`] rewrites that
+/// in the handler) is keyed by the spelling, so it can hold two caps; an
+/// OpenSearch alias (#707) is keyed by the alias name, not its targets.
 fn inflight_namespace_id(
     state: &AppState,
     headers: &HashMap<String, String>,
-    namespace: &str,
+    target: &InflightTarget<'_>,
 ) -> Option<String> {
     let tenant = if admin_actor(headers, state).is_some()
         || service_authorized(headers, state.internal_service_key.as_deref())
@@ -11477,7 +11526,11 @@ fn inflight_namespace_id(
         // handler still verifies it.
         authenticate_with(headers, state.auth(), false).ok()?.tenant
     };
-    Some(tenant_namespace(&tenant, namespace))
+    let namespace = match target {
+        InflightTarget::Native(raw) => path_decode(raw),
+        InflightTarget::OpenSearch(index) => index.clone(),
+    };
+    Some(tenant_namespace(&tenant, &namespace))
 }
 
 /// Serve until the process exits, with the environment's HTTP settings.
@@ -29332,7 +29385,7 @@ mod tests {
         }
         let id = |key: &str| {
             let headers = HashMap::from([("authorization".to_string(), format!("Bearer {key}"))]);
-            inflight_namespace_id(&state, &headers, "docs")
+            inflight_namespace_id(&state, &headers, &InflightTarget::Native("docs"))
         };
         assert_eq!(id("sk-acme").as_deref(), Some("acme/docs"));
         assert_eq!(id("sk-acme-2").as_deref(), Some("acme/docs"));
@@ -29340,7 +29393,10 @@ mod tests {
         assert_eq!(id("peer-secret").as_deref(), Some("service/docs"));
         assert_eq!(id("admin-secret").as_deref(), Some("service/docs"));
         assert_eq!(id("sk-unknown"), None);
-        assert_eq!(inflight_namespace_id(&state, &HashMap::new(), "docs"), None);
+        assert_eq!(
+            inflight_namespace_id(&state, &HashMap::new(), &InflightTarget::Native("docs")),
+            None
+        );
         // The same tenant the handler serves the request as.
         for key in ["sk-acme", "sk-globex", "peer-secret", "admin-secret"] {
             let caller = caller_for(&state, key, None, "GET /v1/namespaces/docs/stats");
@@ -29383,10 +29439,280 @@ mod tests {
             Some("acme"),
             "the handler accepts the token"
         );
-        assert_eq!(inflight_namespace_id(&state, &valid, "docs"), None);
+        assert_eq!(
+            inflight_namespace_id(&state, &valid, &InflightTarget::Native("docs")),
+            None
+        );
         let forged = bearer(token("not-the-secret-not-the-secret-not-it"));
         assert!(authenticate(&forged, state.auth()).is_err());
-        assert_eq!(inflight_namespace_id(&state, &forged, "docs"), None);
+        assert_eq!(
+            inflight_namespace_id(&state, &forged, &InflightTarget::Native("docs")),
+            None
+        );
+    }
+
+    /// `state_with_operator_and_tenant_keys` plus tenant keys `sk-acme`
+    /// (tenant `acme`) and `sk-globex` (tenant `globex`).
+    fn state_with_acme_and_globex_keys() -> AppState {
+        let state = state_with_operator_and_tenant_keys();
+        if let auth::Auth::Keys(keys) = state.auth() {
+            let row = |key: &str, tenant: &str| kosha_control::ApiKeyRecord {
+                key_hash: kosha_control::hash_api_key(key),
+                tenant_id: tenant.into(),
+                description: String::new(),
+                scopes: kosha_control::Scopes::ALL,
+                namespaces: None,
+                mandatory_filter: None,
+                excluded_fields: None,
+                expires_at: None,
+                last_used_at: None,
+                created_at: 0,
+            };
+            keys.replace_db_keys(vec![row("sk-acme", "acme"), row("sk-globex", "globex")]);
+        }
+        state
+    }
+
+    #[test]
+    fn inflight_target_names_one_namespace_on_native_and_opensearch_routes() {
+        use InflightTarget::{Native, OpenSearch};
+        let of = InflightTarget::of;
+        assert_eq!(
+            of("POST", "/v1/namespaces/d%6fcs/documents"),
+            Some(Native("d%6fcs"))
+        );
+        assert_eq!(of("GET", "/v1/namespaces/docs/stats"), Some(Native("docs")));
+        let os = |name: &str| Some(OpenSearch(name.to_string()));
+        assert_eq!(of("PUT", "/docs/_doc/1"), os("docs"));
+        assert_eq!(of("POST", "/d%6fcs/_bulk"), os("docs"));
+        assert_eq!(of("POST", "/opensearch/docs/_search"), os("docs"));
+        assert_eq!(of("GET", "/docs/_count"), os("docs"));
+        assert_eq!(of("POST", "/docs/_update_by_query"), os("docs"));
+        assert_eq!(of("PUT", "/docs"), os("docs"));
+        // Many namespaces, or none named in the path: no namespace slot.
+        for (method, path) in [
+            ("POST", "/_bulk"),
+            ("POST", "/_search"),
+            ("POST", "/_msearch"),
+            ("GET", "/_mget"),
+            ("POST", "/logs-*/_search"),
+            ("POST", "/a,b/_search"),
+            ("POST", "/a%2Cb/_search"),
+            ("POST", "/_all/_search"),
+            ("GET", "/_cat/indices"),
+            ("GET", "/"),
+            ("GET", "/metrics"),
+            ("POST", "/v1/admin/gc"),
+            ("DELETE", "/v1/namespaces/docs"),
+            ("GET", "/v1/namespaces"),
+            ("GET", "/internal/segment/a/b"),
+        ] {
+            assert_eq!(of(method, path), None, "{method} {path}");
+        }
+    }
+
+    /// Every spelling of one name keys one per-namespace cap: the
+    /// percent-encoded name and the OpenSearch routes, decoded as the
+    /// handler decodes them. The pre-#350 alias is not followed (that would
+    /// read the control store before any slot): its two spellings key two
+    /// caps.
+    #[test]
+    fn inflight_namespace_id_is_the_namespace_the_handler_reaches() {
+        let state = state_with_acme_and_globex_keys();
+        let id = |key: &str, method: &str, path: &str| {
+            let headers = HashMap::from([("authorization".to_string(), format!("Bearer {key}"))]);
+            inflight_namespace_id(&state, &headers, &InflightTarget::of(method, path)?)
+        };
+        for (method, path) in [
+            ("POST", "/v1/namespaces/docs/documents"),
+            ("POST", "/v1/namespaces/d%6fcs/documents"),
+            ("GET", "/v1/namespaces/%64%6F%63%73/stats"),
+            ("PUT", "/docs/_doc/1"),
+            ("PUT", "/d%6fcs/_doc/1"),
+            ("POST", "/opensearch/docs/_search"),
+        ] {
+            assert_eq!(
+                id("sk-acme", method, path).as_deref(),
+                Some("acme/docs"),
+                "{path}"
+            );
+            assert_eq!(
+                id("sk-globex", method, path).as_deref(),
+                Some("globex/docs"),
+                "{path}"
+            );
+            assert_eq!(
+                id("admin-secret", method, path).as_deref(),
+                Some("service/docs"),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            id("sk-acme", "POST", "/v1/namespaces/c++/documents").as_deref(),
+            Some("acme/c++")
+        );
+
+        // A namespace created through a URL before #350 (Latin-1 decoding):
+        // the handler serves `caf%C3%A9` as `cafÃ©`, the limiter keys the
+        // decoded spelling, so the namespace holds two caps.
+        state
+            .controller
+            .lock()
+            .unwrap()
+            .ensure_namespace(NamespaceId("acme/caf\u{c3}\u{a9}".into()));
+        assert_eq!(
+            id("sk-acme", "POST", "/v1/namespaces/caf%C3%A9/documents").as_deref(),
+            Some("acme/caf\u{e9}")
+        );
+        assert_eq!(
+            id(
+                "sk-acme",
+                "POST",
+                "/v1/namespaces/caf%C3%83%C2%A9/documents"
+            )
+            .as_deref(),
+            Some("acme/caf\u{c3}\u{a9}")
+        );
+        assert_eq!(id("sk-acme", "POST", "/logs-*/_search"), None);
+        assert_eq!(id("sk-unknown", "PUT", "/docs/_doc/1"), None);
+
+        // A route that names no namespace never copies the headers.
+        let resolver = inflight_namespace_tenant(Arc::new(state_with_acme_and_globex_keys()));
+        let no_copy = || -> HashMap<String, String> { panic!("headers copied") };
+        for (method, path) in [
+            ("GET", "/metrics"),
+            ("POST", "/_bulk"),
+            ("POST", "/v1/admin/gc"),
+        ] {
+            assert_eq!((resolver.0)(method, path, &no_copy), None, "{path}");
+        }
+    }
+
+    /// End to end through the HTTP server with the real resolver: while one
+    /// request holds tenant `acme`'s only `docs` slot, every other spelling
+    /// of `docs` (percent-encoded, OpenSearch routes) is refused, and other namespaces, other tenants and multi-index
+    /// OpenSearch forms are not.
+    #[test]
+    fn per_namespace_inflight_cap_covers_every_spelling_and_opensearch_routes() {
+        use std::io::Write;
+        let state = Arc::new(state_with_acme_and_globex_keys());
+        let mut config = http::Config::new(Duration::from_secs(30), auth::max_body_bytes());
+        config.max_inflight = 16;
+        config.max_inflight_per_namespace = Some(1);
+        config.namespace_tenant = Some(inflight_namespace_tenant(Arc::clone(&state)));
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let (entered_h, release_h) = (Arc::clone(&entered), Arc::clone(&release));
+        let handler: http::Handler = Arc::new(move |req: http::Request| {
+            if req.headers.contains_key("x-hold") {
+                entered_h.wait();
+                release_h.wait();
+            }
+            http::Response::json(200, "{}")
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            http::run(listener, config, handler, std::future::pending()).unwrap()
+        });
+        let send = move |key: &str, line: &str, hold: bool| -> u16 {
+            let mut s = std::net::TcpStream::connect(addr).unwrap();
+            let hold = if hold { "x-hold: 1\r\n" } else { "" };
+            write!(
+                s,
+                "{line} HTTP/1.1\r\nhost: x\r\nauthorization: Bearer {key}\r\n{hold}\
+                 content-length: 2\r\n\r\n{{}}"
+            )
+            .unwrap();
+            let (head, _) = http::read_response(&mut s).unwrap();
+            head.split(' ').nth(1).unwrap().parse().unwrap()
+        };
+        for (holder, spellings) in [(
+            "POST /v1/namespaces/docs/documents",
+            &[
+                "POST /v1/namespaces/d%6fcs/documents",
+                "GET /v1/namespaces/%64ocs/stats",
+                "PUT /docs/_doc/1",
+                "POST /d%6fcs/_bulk",
+                "POST /opensearch/docs/_search",
+            ][..],
+        )] {
+            let held = holder.to_string();
+            let slow = std::thread::spawn(move || send("sk-acme", &held, true));
+            entered.wait();
+            for line in spellings {
+                assert_eq!(
+                    send("sk-acme", line, false),
+                    503,
+                    "{line} while {holder} runs"
+                );
+            }
+            for (key, line) in [
+                ("sk-globex", "PUT /docs/_doc/1"),
+                ("sk-globex", "POST /v1/namespaces/docs/documents"),
+                ("sk-acme", "PUT /other/_doc/1"),
+                ("sk-acme", "POST /_bulk"),
+                ("sk-acme", "POST /docs,other/_search"),
+                ("sk-acme", "GET /metrics"),
+            ] {
+                assert_eq!(
+                    send(key, line, false),
+                    200,
+                    "{key} {line} while {holder} runs"
+                );
+            }
+            release.wait();
+            assert_eq!(slow.join().unwrap(), 200);
+        }
+    }
+
+    /// The limiter runs before any global slot, so it must never touch the
+    /// control store (Postgres: a blocking round trip under the controller
+    /// mutex). With the controller mutex held elsewhere, resolving every
+    /// route family, including escapes that name a pre-#350 namespace,
+    /// still returns at once.
+    #[test]
+    fn inflight_namespace_resolver_never_reads_the_control_store() {
+        let state = Arc::new(state_with_acme_and_globex_keys());
+        state
+            .controller
+            .lock()
+            .unwrap()
+            .ensure_namespace(NamespaceId("acme/caf\u{c3}\u{a9}".into()));
+        let resolver = inflight_namespace_tenant(Arc::clone(&state));
+        let held = state.controller.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let headers =
+                || HashMap::from([("authorization".to_string(), "Bearer sk-acme".to_string())]);
+            let keys: Vec<Option<String>> = [
+                ("POST", "/v1/namespaces/caf%C3%A9/documents"),
+                ("POST", "/v1/namespaces/c++/search"),
+                ("POST", "/v1/namespaces/docs/documents"),
+                ("PUT", "/docs/_doc/1"),
+                ("POST", "/opensearch/d%6fcs/_search"),
+                ("POST", "/logs-*/_search"),
+            ]
+            .into_iter()
+            .map(|(method, path)| (resolver.0)(method, path, &headers))
+            .collect();
+            let _ = tx.send(keys);
+        });
+        let keys = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the limiter waited on the controller mutex: it reads the control store");
+        drop(held);
+        assert_eq!(
+            keys,
+            [
+                Some("acme/caf\u{e9}".to_string()),
+                Some("acme/c++".to_string()),
+                Some("acme/docs".to_string()),
+                Some("acme/docs".to_string()),
+                Some("acme/docs".to_string()),
+                None,
+            ]
+        );
     }
 
     /// The caller [`request_caller`] works out for `key`, with `tenant` in
