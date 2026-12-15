@@ -51,6 +51,7 @@ mod boot_restore;
 mod boot_restore_tests;
 mod branching;
 mod cache_reads;
+mod compaction_memory;
 mod compaction_sched;
 mod local_crypto;
 mod opensearch_byquery;
@@ -556,6 +557,9 @@ struct AppState {
     /// segment id. Avoids re-paginating the entire namespace prefix in S3 on
     /// every compaction pass or merge group.
     compaction_size_cache: Mutex<HashMap<NamespaceId, HashMap<kosha_core::SegmentId, u64>>>,
+    /// Pod-wide byte ledger every merge group reserves its estimated peak
+    /// from before it hydrates (`compaction_memory`).
+    compaction_memory: compaction_memory::CompactionMemory,
     /// Segment GC settings (`KOSHA_GC_GRACE`, `KOSHA_LOCAL_GC_GRACE`, …)
     /// and counters (#239).
     gc_settings: segment_gc::GcSettings,
@@ -3565,6 +3569,7 @@ impl AppState {
                 compaction_sched::SchedulerConfig::from_env(),
             ),
             compaction_size_cache: Mutex::new(HashMap::new()),
+            compaction_memory: compaction_memory::CompactionMemory::from_env(),
             gc_settings: segment_gc::GcSettings::from_env(),
             gc_stats: segment_gc::GcStats::default(),
             deletion_purge: deletion_purge::PurgeState::default(),
@@ -22353,6 +22358,49 @@ fn compaction_pass_with(
         // A group of segments with no live document only drops them: it
         // reads nothing, and a tiered pass goes on to its live group.
         let drops_only = plan.drops_only(&manifest);
+        // Reserve the group's estimated peak memory before hydrating it:
+        // wait for other groups, trim a group larger than the budget, or
+        // refuse one that cannot fit with two inputs (`compaction_memory`).
+        let mut plan = plan;
+        let planned_inputs = plan.inputs.len();
+        let _memory = match state.compaction_memory.admit_group(
+            &manifest,
+            &mut plan,
+            sizes,
+            &|| state.shutdown.draining(),
+        ) {
+            compaction_memory::GroupAdmission::Admitted(reservation) => {
+                if plan.inputs.len() < planned_inputs {
+                    println!(
+                        "compaction: ns={} memory admission trimmed the group from {planned_inputs} \
+                         to {} inputs (estimate {} B, budget {} B)",
+                        ns.0,
+                        plan.inputs.len(),
+                        reservation.as_ref().map_or(0, |r| r.bytes()),
+                        state.compaction_memory.budget().unwrap_or(0),
+                    );
+                }
+                reservation
+            }
+            compaction_memory::GroupAdmission::Draining => {
+                println!(
+                    "compaction: ns={} stopping after {} group(s): shutting down",
+                    ns.0, outcome.groups
+                );
+                break;
+            }
+            compaction_memory::GroupAdmission::Refused { estimate, budget } => {
+                let message = format!(
+                    "memory admission: the smallest merge of this group needs an estimated \
+                     {estimate} B, over the compaction memory budget of {budget} B"
+                );
+                eprintln!("WARN: compaction: ns={} {message}", ns.0);
+                if outcome.merged {
+                    break;
+                }
+                return Err(PassError::retryable("memory_budget", message));
+            }
+        };
         // A branch's inherited inputs live under their home namespace's
         // prefix (#208). An input with no live document is dropped without
         // being read, so it is not hydrated.
@@ -36188,6 +36236,150 @@ mod tests {
 
     fn opts_for(state: &AppState, cap: u64) -> kosha_write::CompactOptions {
         compact_options(state, kosha_write::CompactMode::Full, Some(cap), None)
+    }
+
+    /// Cold-start a namespace of `n` one-doc segments in a fake bucket and
+    /// return it with the store and each segment's admission estimate.
+    fn cold_namespace_for_admission(
+        state: &AppState,
+        name: &str,
+        n: usize,
+    ) -> (NamespaceId, FakeObjectStore, PathBuf, Vec<u64>) {
+        let ns = seed_segments(state, name, n);
+        let manifest = state.indexer.manifest_cloned(&ns).unwrap();
+        let remote = state.data_dir.with_extension(format!("{name}-remote"));
+        let _ = fs::remove_dir_all(&remote);
+        let mut estimates = Vec::new();
+        for entry in &manifest.segments {
+            let local = state.data_dir.join(&ns.0).join(&entry.segment_id.0);
+            let bytes = local_dir_bytes(&local).unwrap();
+            estimates.push(compaction_memory::input_estimate(
+                entry,
+                manifest
+                    .segment_footers
+                    .get(&entry.segment_id)
+                    .map(|f| &**f),
+                Some(bytes),
+            ));
+            copy_tree(&local, &remote.join(&ns.0).join(&entry.segment_id.0));
+            fs::remove_dir_all(&local).unwrap();
+        }
+        let store = FakeObjectStore {
+            remote: remote.clone(),
+            data_dir: state.data_dir.clone(),
+            unknown_size: Default::default(),
+            calls: Mutex::new(Vec::new()),
+            size_calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        (ns, store, remote, estimates)
+    }
+
+    /// C3: a merge group whose estimated peak memory is over the
+    /// compaction memory budget is trimmed to the inputs that fit, group by
+    /// group, rather than hydrated and merged whole into an OOM kill. No
+    /// document is lost and the namespace still converges.
+    #[test]
+    fn full_pass_trims_groups_to_the_compaction_memory_budget() {
+        let _legacy = auth::override_legacy_policy(true, "");
+        let state = test_state();
+        let n = 10;
+        let (ns, store, remote, estimates) =
+            cold_namespace_for_admission(&state, "mem-admission-trim", n);
+        // Room for exactly three of the (near-equal) inputs.
+        let mut sorted = estimates.clone();
+        sorted.sort_unstable();
+        let budget = compaction_memory::group_fixed_bytes()
+            + sorted[n - 3..].iter().sum::<u64>()
+            + sorted[0] / 2;
+        state.compaction_memory.set_fixed_budget(Some(budget));
+
+        let opts = compact_options(
+            &state,
+            kosha_write::CompactMode::Full,
+            Some(u64::MAX / 4),
+            None,
+        );
+        let outcome = compaction_pass_with(&state, &store, &ns, opts, |_| {}).unwrap();
+        let calls = store.calls.lock().unwrap().clone();
+        for (requested, _, _) in &calls {
+            assert!(
+                requested.len() <= 3,
+                "group of {} inputs hydrated over a 3-input memory budget: {requested:?}",
+                requested.len()
+            );
+        }
+        assert!(outcome.merged, "{outcome:?}");
+        assert!(outcome.groups >= 2, "{outcome:?}");
+        assert_eq!(
+            state.compaction_memory.reserved(),
+            0,
+            "reservations released"
+        );
+
+        let after = state.indexer.manifest_cloned(&ns).unwrap();
+        assert!(after.segments.len() < n, "{after:?}");
+        let paths: Vec<PathBuf> = after
+            .segments
+            .iter()
+            .map(|e| state.data_dir.join(&ns.0).join(&e.segment_id.0))
+            .collect();
+        store.hydrate(&paths);
+        for i in 0..n {
+            let search = route(
+                &format!("GET /search?ns=mem-admission-trim&q=segment+number+{i} HTTP/1.1\r\n"),
+                &HashMap::new(),
+                b"",
+                "test",
+                &state,
+            );
+            assert!(
+                search.contains(&format!("\"doc{i}\"")),
+                "doc{i} lost: {search}"
+            );
+        }
+        let _ = fs::remove_dir_all(&remote);
+    }
+
+    /// C3: when not even two inputs fit the budget the pass is refused with
+    /// a retryable `memory_budget` error before anything is hydrated, and
+    /// the manifest is untouched.
+    #[test]
+    fn pass_is_refused_when_two_inputs_exceed_the_compaction_memory_budget() {
+        let _legacy = auth::override_legacy_policy(true, "");
+        let state = test_state();
+        let n = 4;
+        let (ns, store, remote, estimates) =
+            cold_namespace_for_admission(&state, "mem-admission-refuse", n);
+        let smallest = *estimates.iter().min().unwrap();
+        state
+            .compaction_memory
+            .set_fixed_budget(Some(compaction_memory::group_fixed_bytes() + smallest));
+        let before = state.indexer.manifest_cloned(&ns).unwrap();
+
+        let opts = compact_options(
+            &state,
+            kosha_write::CompactMode::Full,
+            Some(u64::MAX / 4),
+            None,
+        );
+        let err = compaction_pass_with(&state, &store, &ns, opts, |_| {}).unwrap_err();
+        assert_eq!(err.reason, Some("memory_budget"), "{err}");
+        assert!(store.calls.lock().unwrap().is_empty(), "hydrated anyway");
+        let after = state.indexer.manifest_cloned(&ns).unwrap();
+        assert_eq!(after.segments.len(), before.segments.len());
+        assert_eq!(state.compaction_memory.reserved(), 0);
+
+        // With admission off the same pass merges (today's behaviour).
+        state.compaction_memory.set_fixed_budget(None);
+        let opts = compact_options(
+            &state,
+            kosha_write::CompactMode::Full,
+            Some(u64::MAX / 4),
+            None,
+        );
+        let outcome = compaction_pass_with(&state, &store, &ns, opts, |_| {}).unwrap();
+        assert!(outcome.merged, "{outcome:?}");
+        let _ = fs::remove_dir_all(&remote);
     }
 
     /// A `tiered` pass plans the same way and merges at most one group; it
