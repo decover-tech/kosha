@@ -9217,6 +9217,34 @@ impl Searcher {
 
     /// Already-open cached segment handle for `(namespace, segment_id)`.
     /// `None` on segment-cache miss.
+    /// The documents of `entry`'s segment that pass `clause` (tombstones
+    /// not applied), through the segment cache and its per-segment filter
+    /// set cache — what a filtered kNN probe pre-filters with. For the
+    /// namespace vector index's shadow probe (G4 step 1), which maps them
+    /// to row ids. The filter columns must be local, as for a search.
+    pub fn segment_filter_set(
+        &self,
+        namespace: &NamespaceId,
+        manifest: &Manifest,
+        entry: &ManifestEntry,
+        clause: &FilterClause,
+    ) -> Result<Arc<DocSet>, KoshaError> {
+        let key = serde_json::to_string(clause)
+            .map_err(|e| KoshaError::InvalidQuery(format!("filter clause: {e}")))?;
+        let reader = self.open_segment_lazy(
+            &namespace.0,
+            &entry.segment_id.0,
+            manifest.segment_dir(&self.data_dir, namespace, &entry.segment_id),
+            false,
+            false,
+            false,
+            manifest.segment_footers.get(&entry.segment_id).cloned(),
+            None,
+            None,
+        )?;
+        reader.filter_set(&key, clause)
+    }
+
     pub fn cached_segment_reader(
         &self,
         namespace: &str,
@@ -42620,7 +42648,12 @@ mod knn_rabitq_depth_tests {
         let corpus = random_corpus(&dir, false);
         let docs = corpus.docs.len();
         let (_, stats) = searcher(&dir, None)
-            .search_with_stats(&corpus.ns, &corpus.manifest, &query(vector(7), 10, None), None)
+            .search_with_stats(
+                &corpus.ns,
+                &corpus.manifest,
+                &query(vector(7), 10, None),
+                None,
+            )
             .unwrap();
         assert!(stats.knn_postings_probed > 0);
         assert!(

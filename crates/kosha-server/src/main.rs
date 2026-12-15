@@ -111,6 +111,9 @@ mod metrics;
 #[cfg(feature = "migrate")]
 mod migrate;
 mod namespace_deletion;
+mod namespace_ivf;
+#[cfg(test)]
+mod namespace_ivf_tests;
 #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
 mod namespace_migrate;
 #[cfg(feature = "s3")]
@@ -542,6 +545,8 @@ struct AppState {
     /// `new_shared` (the only constructor `main` uses); a bare `new` leaves
     /// it dangling and background jobs refuse to start.
     self_ref: Weak<AppState>,
+    /// Namespace vector index builds and shadow reads (G4 step 1).
+    ivf: namespace_ivf::IvfRuntime,
     /// Namespaces with an offsets-backfill job currently running — one job
     /// per namespace at a time.
     backfill_jobs: Mutex<std::collections::HashSet<String>>,
@@ -3559,6 +3564,7 @@ impl AppState {
             #[cfg(all(feature = "s3", feature = "postgres"))]
             internal_auth_key,
             self_ref: Weak::new(),
+            ivf: Default::default(),
             backfill_jobs: Mutex::new(std::collections::HashSet::new()),
             shutdown: shutdown::Shutdown::default(),
             compaction: compaction_sched::CompactionRegistry::new(
@@ -17595,6 +17601,18 @@ fn search_post_in(
             }
             state.record_search_access(&ns, manifest, search_query, &phases, &hydration);
             state.record_cache_reads(&ns, manifest, search_query, &phases, cache_read_at);
+            // G4 step 1: replay on the namespace vector index in the
+            // background; reads `result`, never changes it.
+            namespace_ivf::maybe_submit(
+                state,
+                &ns,
+                &view.search,
+                view.is_plain(),
+                search_query,
+                &result,
+                &phases,
+                t_request.elapsed().as_secs_f64() * 1e3,
+            );
             #[cfg(feature = "s3")]
             let shed = hydration_request
                 .is_shed()
@@ -18796,6 +18814,14 @@ fn handle_put_schema_with_ns(
             .indexer
             .manifest_shared(&ns)
             .and_then(|m| m.schema.as_ref().and_then(|s| s.pinning));
+    }
+    // The namespace vector index opt-in (G4 step 1) is changed only by a
+    // schema that names it; others keep it, as for pinning.
+    if schema.vector_index.is_none() {
+        schema.vector_index = state
+            .indexer
+            .manifest_shared(&ns)
+            .and_then(|m| m.schema.as_ref().and_then(|s| s.vector_index));
     }
     // Locked vector dims (P1-5) are preserved unless explicitly specified.
     if let Some(existing_dims) = state

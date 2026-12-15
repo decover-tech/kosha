@@ -465,6 +465,10 @@ pub(super) fn route_inner(
         return handle_backfill_inverted_prefix_route(body, tenant, state);
     }
 
+    if request_line.starts_with("POST /v1/admin/namespace-ivf") {
+        return crate::namespace_ivf::handle_admin(body, tenant, state);
+    }
+
     if request_line.starts_with("POST /v1/admin/compact-namespace") {
         return handle_compact_namespace(body, tenant, state);
     }

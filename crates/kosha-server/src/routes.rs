@@ -376,6 +376,12 @@ pub(crate) static ROUTES: &[Route] = &[
     ),
     admin(
         "POST",
+        "/v1/admin/namespace-ivf",
+        "AdminService_NamespaceIvf",
+        Write,
+    ),
+    admin(
+        "POST",
         "/v1/admin/compact-namespace",
         "AdminService_CompactNamespace",
         Write,

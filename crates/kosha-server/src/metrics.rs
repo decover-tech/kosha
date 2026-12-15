@@ -760,6 +760,127 @@ pub(crate) struct Metrics {
     retention_oldest_retained_timestamp_seconds: Gauge,
     /// The write path's series (#785).
     pub(crate) write: crate::ingest_stats::WriteMetrics,
+    /// Namespace vector index (G4 step 1): builds and shadow reads.
+    ivf: IvfMetrics,
+}
+
+/// `kosha_ivf_*` (G4 step 1). Shadow sums divide into per-query means and
+/// a recall ratio (`hits / served`).
+#[derive(Debug, Default)]
+struct IvfMetrics {
+    builds: [Counter; 2],
+    /// `[ok, error, dropped]`.
+    shadow_queries: [Counter; 3],
+    shadow_hits: Counter,
+    shadow_served: Counter,
+    shadow_entries: Counter,
+    shadow_bytes: Counter,
+    shadow_clusters: Counter,
+    shadow_cells: Counter,
+    shadow_centroids: Counter,
+    shadow_fetched_bytes: Counter,
+    shadow_micros: Counter,
+    served_micros: Counter,
+    served_vectors: Counter,
+    uncovered_docs: Gauge,
+}
+
+impl IvfMetrics {
+    fn register(registry: &mut Registry) -> Self {
+        let builds_family = Family::<Labels, Counter>::default();
+        registry.register(
+            "kosha_ivf_builds",
+            "Namespace vector index builds, by outcome",
+            builds_family.clone(),
+        );
+        let builds = ["ok", "error"].map(|o| {
+            builds_family
+                .get_or_create(&labels(&[("outcome", o)]))
+                .clone()
+        });
+        let shadow_family = Family::<Labels, Counter>::default();
+        registry.register(
+            "kosha_ivf_shadow_queries",
+            "kNN searches replayed on the namespace vector index, by outcome (dropped: queue full)",
+            shadow_family.clone(),
+        );
+        let shadow_queries = ["ok", "error", "dropped"].map(|o| {
+            shadow_family
+                .get_or_create(&labels(&[("outcome", o)]))
+                .clone()
+        });
+        let mut c = |name: &str, help: &str| {
+            let metric = Counter::default();
+            registry.register(name, help, metric.clone());
+            metric
+        };
+        let shadow_hits = c(
+            "kosha_ivf_shadow_hits",
+            "Served kNN hits the shadow probe also returned",
+        );
+        let shadow_served = c(
+            "kosha_ivf_shadow_served",
+            "Served kNN hits compared by shadow probes",
+        );
+        let shadow_entries = c(
+            "kosha_ivf_shadow_entries_scanned",
+            "Index entries shadow probes scanned",
+        );
+        let shadow_bytes = c(
+            "kosha_ivf_shadow_bytes_scanned",
+            "Index bytes shadow probes read (i8 entries + f32 rescore)",
+        );
+        let shadow_clusters = c(
+            "kosha_ivf_shadow_clusters_probed",
+            "Fine clusters shadow probes scanned",
+        );
+        let shadow_cells = c(
+            "kosha_ivf_shadow_cells_probed",
+            "L1 cells shadow probes opened",
+        );
+        let shadow_centroids = c(
+            "kosha_ivf_shadow_centroids_scored",
+            "Centroids shadow probes scored (L1 + fine)",
+        );
+        let shadow_fetched_bytes = c(
+            "kosha_ivf_shadow_fetched_bytes",
+            "Index object bytes shadow probes made local",
+        );
+        let shadow_micros = c(
+            "kosha_ivf_shadow_microseconds",
+            "Wall time of shadow probes, summed",
+        );
+        let served_micros = c(
+            "kosha_ivf_served_microseconds",
+            "Wall time of the served kNN searches that were shadowed, summed",
+        );
+        let served_vectors = c(
+            "kosha_ivf_served_vectors_scored",
+            "Posting entries the shadowed served searches scored",
+        );
+        let uncovered_docs = Gauge::default();
+        registry.register(
+            "kosha_ivf_uncovered_docs",
+            "Live documents of the last shadowed namespace the index does not cover",
+            uncovered_docs.clone(),
+        );
+        Self {
+            builds,
+            shadow_queries,
+            shadow_hits,
+            shadow_served,
+            shadow_entries,
+            shadow_bytes,
+            shadow_clusters,
+            shadow_cells,
+            shadow_centroids,
+            shadow_fetched_bytes,
+            shadow_micros,
+            served_micros,
+            served_vectors,
+            uncovered_docs,
+        }
+    }
 }
 
 impl Default for Metrics {
@@ -895,6 +1016,7 @@ impl Metrics {
             "Namespaces whose deletes were loaded after boot: first use of one restored unloaded, or one this process did not hold",
         );
 
+        let ivf = IvfMetrics::register(&mut registry);
         let knn_degraded_segments = counter(
             &mut registry,
             "kosha_knn_degraded_segments",
@@ -1012,7 +1134,42 @@ impl Metrics {
             retention_bytes_expired,
             retention_oldest_retained_timestamp_seconds,
             write,
+            ivf,
         }
+    }
+
+    pub(crate) fn record_ivf_build(&self, ok: bool) {
+        self.ivf.builds[usize::from(!ok)].inc();
+    }
+
+    pub(crate) fn record_ivf_shadow(
+        &self,
+        out: &crate::namespace_ivf::ShadowOutcome,
+        served_ms: f64,
+        served_vectors: usize,
+    ) {
+        let m = &self.ivf;
+        m.shadow_queries[0].inc();
+        m.shadow_hits.inc_by(out.hits as u64);
+        m.shadow_served.inc_by(out.served as u64);
+        m.shadow_entries.inc_by(out.stats.entries_scanned as u64);
+        m.shadow_bytes.inc_by(out.stats.bytes_scanned);
+        m.shadow_clusters.inc_by(out.stats.clusters_probed as u64);
+        m.shadow_cells.inc_by(out.stats.cells_probed as u64);
+        m.shadow_centroids.inc_by(out.stats.centroids_scored as u64);
+        m.shadow_fetched_bytes.inc_by(out.fetched_bytes);
+        m.shadow_micros.inc_by((out.total_ms * 1e3) as u64);
+        m.served_micros.inc_by((served_ms * 1e3) as u64);
+        m.served_vectors.inc_by(served_vectors as u64);
+        m.uncovered_docs.set(out.uncovered_docs as i64);
+    }
+
+    pub(crate) fn record_ivf_shadow_error(&self) {
+        self.ivf.shadow_queries[1].inc();
+    }
+
+    pub(crate) fn record_ivf_shadow_dropped(&self) {
+        self.ivf.shadow_queries[2].inc();
     }
 
     pub(crate) fn record_retention_expiry(&self, segments: u64, bytes: u64) {
