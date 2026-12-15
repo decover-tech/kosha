@@ -611,11 +611,31 @@ impl AppState {
                     .collect();
                 let (files, bytes) = {
                     let _permit = self.hydration_semaphore.acquire("warm_doc_store");
-                    self.ensure_doc_store_local(&seg_paths, &request, |seg| {
-                        segment_of.get(seg).is_some_and(|segment| {
-                            warm_fetches(manifest, segment, kosha_segment::DOC_VECTORS_FILE)
-                        })
-                    })
+                    self.ensure_doc_store_local(
+                        &seg_paths,
+                        &request,
+                        |seg| {
+                            segment_of.get(seg).is_some_and(|segment| {
+                                warm_fetches(manifest, segment, kosha_segment::DOC_VECTORS_FILE)
+                            })
+                        },
+                        // Written with a sidecar: the manifest's footer, or
+                        // the local one (see `segment_is_lazy_capable`).
+                        |seg| {
+                            crate::segment_is_lazy_capable(
+                                segment_of.get(seg).and_then(|segment| {
+                                    manifest
+                                        .segment_footer(&kosha_core::SegmentId(segment.to_string()))
+                                        .map(|footer| footer.format_version)
+                                }),
+                                || {
+                                    kosha_segment::SegmentReader::read_footer(seg)
+                                        .ok()
+                                        .map(|footer| footer.format_version)
+                                },
+                            )
+                        },
+                    )
                 };
                 let mut missing = 0;
                 for seg in &seg_paths {

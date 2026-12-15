@@ -4800,6 +4800,24 @@ pub fn is_vector_index_file(name: &str) -> bool {
     tail == "idx" || tail == "offsets"
 }
 
+/// The data file a segment file named `name` indexes, when `name` is such
+/// an index sidecar: `doc_store.bin` for `doc_store.offsets`, and a vector
+/// column's `.idx` for its `.offsets`. Both live in the same segment
+/// directory. The disk cache keeps a sidecar while its data file is local
+/// (see `kosha_cache::Cache`'s eviction): a reader opened with the data
+/// file but not its sidecar either rebuilds the sidecar by scanning the
+/// whole data file (`doc_store.bin`, often GiBs) or refetches it.
+pub fn sidecar_data_file(name: &str) -> Option<std::borrow::Cow<'static, str>> {
+    if name == "doc_store.offsets" {
+        return Some(std::borrow::Cow::Borrowed("doc_store.bin"));
+    }
+    let column = name.strip_suffix(".offsets")?;
+    if !is_vector_index_file(name) {
+        return None;
+    }
+    Some(std::borrow::Cow::Owned(format!("{column}.idx")))
+}
+
 /// One late-interaction field of a segment; see [`Footer::multi_vectors`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MultiVectorField {
@@ -8125,6 +8143,28 @@ pub fn field_pattern_matches(pattern: &str, field: &str) -> bool {
         }
     }
     tail.len() >= last.len() && tail.ends_with(last)
+}
+
+#[cfg(test)]
+mod sidecar_data_file_tests {
+    use super::sidecar_data_file as data;
+
+    #[test]
+    fn index_sidecars_name_their_data_file() {
+        assert_eq!(data("doc_store.offsets").as_deref(), Some("doc_store.bin"));
+        assert_eq!(data("vector.offsets").as_deref(), Some("vector.idx"));
+        assert_eq!(data("vector.3.offsets").as_deref(), Some("vector.3.idx"));
+        for other in [
+            "doc_store.bin",
+            "vector.idx",
+            "vector.x.offsets",
+            "inverted.idx",
+            "footer.json",
+            "filters.offsets",
+        ] {
+            assert_eq!(data(other), None, "{other}");
+        }
+    }
 }
 
 #[cfg(test)]
