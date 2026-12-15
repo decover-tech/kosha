@@ -96,6 +96,35 @@ pub(crate) fn held(pinned: &HashMap<String, usize>, key: &str) -> bool {
 use policy::PolicyState;
 pub use policy::{CachePolicy, Classifier, ReadHint, CLASS_ANY};
 
+/// The key of the data file `key` indexes, when `key` names an index
+/// sidecar ([`kosha_core::sidecar_data_file`]): a key in the same
+/// directory. LRU eviction keeps such a sidecar while its data file is
+/// local, so a segment's doc store is never left with `doc_store.bin` but
+/// no `doc_store.offsets`: a reader opened in that state rebuilds the
+/// sidecar by scanning all of `doc_store.bin` (1.4 GiB on prod), and the
+/// search path does not fetch the sidecar back while `doc_store.bin` is
+/// local. Read order explains why it happened: an open reader holds its
+/// parsed sidecar and never reads the file again, while every page it
+/// serves reads (and touches) `doc_store.bin`, so the sidecar is always
+/// the older of the two. The sidecar goes once its data file has gone,
+/// in its own LRU turn.
+///
+/// The directory part is kept as `key` spells it (a leading `/` included):
+/// a sidecar and its data file are reported through the same paths, so
+/// their tracked keys share a spelling, and the result is looked up in
+/// `Tracked::sizes` as is.
+fn sidecar_data_key(key: &str) -> Option<String> {
+    let (dir, name) = match key.rsplit_once('/') {
+        Some((dir, name)) => (Some(dir), name),
+        None => (None, key),
+    };
+    let data = kosha_core::sidecar_data_file(name)?;
+    Some(match dir {
+        Some(dir) => format!("{dir}/{data}"),
+        None => data.into_owned(),
+    })
+}
+
 /// Which tracked keys the LRU may remove (see [`Cache::set_evictable`]):
 /// `true` when `key` (a file's cache key) has a durable copy elsewhere, so
 /// removing the local copy loses nothing.
@@ -152,6 +181,13 @@ struct VictimScan {
     from: HashMap<String, u64>,
     /// Tenants whose order was walked to its end.
     done: HashSet<String>,
+    /// Data files whose index sidecar was passed over because the data
+    /// file was still tracked (see `sidecar_data_key`). When the walk ends
+    /// with the cache still over budget and one of these was evicted this
+    /// pass, the pass walks again: its sidecar is free now. A data file
+    /// that stayed (pinned, not evictable) frees nothing and causes no
+    /// re-walk.
+    deferred_for: HashSet<String>,
 }
 
 /// One `Cache::select_victims` result.
@@ -891,7 +927,15 @@ impl Cache {
         let pinned = self.pinned.lock().unwrap();
         let tracked = self.tracked.lock().unwrap();
         let held_since = Instant::now();
-        let held = |key: &str| held(&pinned, key) || evictable.as_ref().is_some_and(|ok| !ok(key));
+        let deferred = std::cell::RefCell::new(Vec::new());
+        let held = |key: &str| {
+            held(&pinned, key)
+                || evictable.as_ref().is_some_and(|ok| !ok(key))
+                || sidecar_data_key(key)
+                    .filter(|data| tracked.sizes.contains_key(data))
+                    .map(|data| deferred.borrow_mut().push(data))
+                    .is_some()
+        };
         let mut usage: Vec<(String, u64)> = tracked
             .tenants
             .usage()
@@ -1014,6 +1058,7 @@ impl Cache {
         for (tenant, (tick, _, _)) in candidates {
             scan.from.insert(tenant, tick);
         }
+        scan.deferred_for.extend(deferred.take());
         drop(shares);
         drop(tracked);
         drop(pinned);
@@ -1062,6 +1107,14 @@ impl Cache {
         let unlinked = {
             let pinned = self.pinned.lock().unwrap();
             if held(&pinned, key) || evictable.as_ref().is_some_and(|ok| !ok(key)) {
+                return Ok(None);
+            }
+            // A sidecar whose data file landed since it was chosen (or that
+            // the cache never counted) stays: see `sidecar_data_key`.
+            if sidecar_data_key(key).is_some_and(|data| {
+                self.path_for(&data)
+                    .is_ok_and(|p| p.symlink_metadata().is_ok_and(|m| m.is_file()))
+            }) {
                 return Ok(None);
             }
             match path.symlink_metadata() {
@@ -1120,6 +1173,9 @@ impl Cache {
             Err(TryLockError::WouldBlock) => return pass,
         };
         let mut scan = VictimScan::default();
+        let mut rewalked = false;
+        // A data file whose sidecar was passed over went this pass.
+        let mut freed_deferred = false;
         let mut failed = 0u32;
         loop {
             if self.total_bytes.load(Ordering::Relaxed) <= max {
@@ -1138,6 +1194,7 @@ impl Cache {
                     Ok(Some(freed)) => {
                         pass.files += 1;
                         pass.freed_bytes += freed;
+                        freed_deferred |= scan.deferred_for.contains(&*key);
                     }
                     // Pinned since it was chosen: left for a later pass.
                     Ok(None) => {}
@@ -1156,7 +1213,17 @@ impl Cache {
                 }
             }
             if batch.exhausted {
-                pass.stuck = self.total_bytes.load(Ordering::Relaxed) > max;
+                // A sidecar passed over for a data file this pass removed:
+                // walk once more. Once only, so a pass stays linear in the
+                // entries it looks at; anything still deferred after that
+                // is left to the next pass, which is not "stuck".
+                let deferred_progress = freed_deferred;
+                if deferred_progress && !rewalked {
+                    scan = VictimScan::default();
+                    rewalked = true;
+                    continue;
+                }
+                pass.stuck = self.total_bytes.load(Ordering::Relaxed) > max && !deferred_progress;
                 break;
             }
             // Let a lookup or write that queued behind this batch in.
@@ -4444,5 +4511,194 @@ mod tests {
             longest < Duration::from_millis(150),
             "a write waited {longest:?} behind a {pass_took:?} eviction pass"
         );
+    }
+
+    /// Lay out `files` (`(key, bytes)`, oldest first) under a fresh
+    /// directory, mtimes in that order, and open a cache over it with
+    /// `max` bytes and `policy`: the startup scan adopts them in LRU order.
+    fn aged_cache(
+        name: &str,
+        policy: Option<CachePolicy>,
+        max: u64,
+        files: &[(&str, usize)],
+    ) -> (Cache, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "kosha-test-cache-{name}-{}-{}",
+            policy.map_or("legacy", CachePolicy::as_str),
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        for (i, (key, bytes)) in files.iter().enumerate() {
+            let path = dir.join(key);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, vec![0u8; *bytes]).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000 + i as u64))
+                .unwrap();
+        }
+        let cache = Cache::with_options(
+            dir.clone(),
+            CacheOptions {
+                max_bytes: Some(max),
+                policy,
+                classify: None,
+                exact_accounting: false,
+            },
+        );
+        (cache, dir)
+    }
+
+    fn drain(cache: &Cache) -> EvictionPass {
+        let mut total = EvictionPass::default();
+        loop {
+            let pass = cache.evict_over_budget(100);
+            total.files += pass.files;
+            total.freed_bytes += pass.freed_bytes;
+            total.stuck = pass.stuck;
+            if pass.stuck || pass.files == 0 || cache.over_budget_bytes() == 0 {
+                return total;
+            }
+        }
+    }
+
+    /// Prod 12-14: the evictor removed a segment's small, oldest
+    /// `doc_store.offsets` and kept its `doc_store.bin`; every later open of
+    /// that segment rebuilt the sidecar by reading all of `doc_store.bin`
+    /// (725 warnings a day, ~1.4 GiB each). An open reader never reads its
+    /// parsed sidecar again while each page reads `doc_store.bin`, so the
+    /// sidecar is always the older one. LRU now passes over a sidecar
+    /// while its data file is local and takes the next oldest file.
+    #[test]
+    fn eviction_never_leaves_a_data_file_without_its_index_sidecar() {
+        for policy in [None, Some(CachePolicy::Sieve), Some(CachePolicy::S3Fifo)] {
+            let files = [
+                ("ns/s1/doc_store.offsets", 100),
+                ("ns/s1/vector.offsets", 40),
+                ("ns/s1/doc_store.bin", 600),
+                ("ns/s1/vector.idx", 200),
+                ("ns/s2/inverted.idx", 300),
+            ];
+            // 1,240 bytes; 50 over.
+            let (cache, dir) = aged_cache("sidecar-coherent", policy, 1190, &files);
+            let pass = drain(&cache);
+            assert!(!pass.stuck, "{policy:?}");
+            assert!(cache.total_size() <= 1190, "{policy:?}");
+            let local = |key: &str| dir.join(key).exists();
+            for (sidecar, data) in [
+                ("ns/s1/doc_store.offsets", "ns/s1/doc_store.bin"),
+                ("ns/s1/vector.offsets", "ns/s1/vector.idx"),
+            ] {
+                assert!(
+                    !local(data) || local(sidecar),
+                    "{policy:?}: {data} left without {sidecar}"
+                );
+            }
+            if policy.is_none() {
+                // Strict LRU: the sidecars are held, the oldest other file
+                // (doc_store.bin) goes; the doc store's sidecar stays until
+                // its own turn.
+                assert!(!local("ns/s1/doc_store.bin"));
+                assert!(local("ns/s1/doc_store.offsets"));
+                assert!(local("ns/s1/vector.idx"));
+                assert_eq!(pass.files, 1);
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A sidecar passed over for its data file is evicted in the same pass
+    /// once that data file has gone, instead of the pass reporting itself
+    /// stuck while over budget.
+    #[test]
+    fn a_held_sidecar_goes_in_the_same_pass_once_its_data_file_has() {
+        let files = [
+            ("ns/s1/doc_store.offsets", 100),
+            ("ns/s1/doc_store.bin", 600),
+        ];
+        let (cache, dir) = aged_cache("sidecar-then", None, 50, &files);
+        let pass = cache.evict_over_budget(100);
+        assert!(!pass.stuck);
+        assert_eq!(pass.files, 2);
+        assert_eq!(pass.freed_bytes, 700);
+        assert_eq!(cache.total_size(), 0);
+        assert!(!dir.join("ns/s1/doc_store.offsets").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A sidecar held by a data file that stays (pinned) is not a reason
+    /// to walk again or to call the pass unstuck: evicting something else
+    /// freed nothing for it, so a pass still over budget says so.
+    #[test]
+    fn a_sidecar_behind_a_pinned_data_file_does_not_hide_a_stuck_pass() {
+        let files = [
+            ("ns/s1/doc_store.offsets", 100),
+            ("ns/s2/inverted.idx", 100),
+            ("ns/s1/doc_store.bin", 600),
+        ];
+        let (cache, dir) = aged_cache("sidecar-pinned-data", None, 150, &files);
+        cache.pin("ns/s1/doc_store.bin");
+        let pass = cache.evict_over_budget(100);
+        assert_eq!(pass.files, 1);
+        assert!(!dir.join("ns/s2/inverted.idx").exists());
+        assert!(dir.join("ns/s1/doc_store.offsets").exists());
+        assert!(pass.stuck, "over budget with nothing evictable is stuck");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The pairing keeps a key's spelling, so a sidecar reported with a
+    /// leading `/` looks up its data file spelled the same way.
+    #[test]
+    fn sidecar_data_key_keeps_the_key_spelling() {
+        assert_eq!(
+            sidecar_data_key("ns/s1/doc_store.offsets").as_deref(),
+            Some("ns/s1/doc_store.bin")
+        );
+        assert_eq!(
+            sidecar_data_key("/ns/s1/vector.2.offsets").as_deref(),
+            Some("/ns/s1/vector.2.idx")
+        );
+        assert_eq!(
+            sidecar_data_key("doc_store.offsets").as_deref(),
+            Some("doc_store.bin")
+        );
+        assert_eq!(sidecar_data_key("ns/s1/doc_store.bin"), None);
+    }
+
+    /// A data file on disk that the cache does not count (written behind
+    /// its back) still holds its sidecar: the unlink re-checks the disk.
+    #[test]
+    fn an_untracked_data_file_still_holds_its_sidecar() {
+        let files = [
+            ("ns/s1/doc_store.offsets", 100),
+            ("ns/s2/inverted.idx", 100),
+        ];
+        let (cache, dir) = aged_cache("sidecar-untracked", None, 150, &files);
+        fs::write(dir.join("ns/s1/doc_store.bin"), [0u8; 10]).unwrap();
+        let pass = drain(&cache);
+        assert!(!pass.stuck);
+        assert!(dir.join("ns/s1/doc_store.offsets").exists());
+        assert!(!dir.join("ns/s2/inverted.idx").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Victim choice ignores size, on purpose: freeing 5 bytes removes the
+    /// least recently used file whatever its size, and only it. The surplus
+    /// is room the next writes fill without evicting; over time the bytes
+    /// evicted equal the bytes written either way. Choosing a smaller,
+    /// more recently used file instead would evict data still being read.
+    #[test]
+    fn eviction_takes_the_oldest_file_even_when_it_frees_far_more_than_needed() {
+        let files = [("ns/a/doc_store.bin", 1000), ("ns/b/inverted.idx", 10)];
+        let (cache, dir) = aged_cache("overshoot", None, 1005, &files);
+        let pass = cache.evict_over_budget(100);
+        assert_eq!(pass.files, 1);
+        assert_eq!(pass.freed_bytes, 1000);
+        assert!(!dir.join("ns/a/doc_store.bin").exists());
+        assert!(dir.join("ns/b/inverted.idx").exists());
+        assert_eq!(cache.total_size(), 10);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

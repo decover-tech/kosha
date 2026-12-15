@@ -433,7 +433,10 @@ impl DocStoreDecoder {
 }
 
 /// The dictionary copy at the end of a compressed `doc_store.bin`, and
-/// where the records end (the copy's start). `None`: no valid tail.
+/// where the records end (the copy's start). `None`: no valid tail. The
+/// reader and the rebuild read the tail from the file
+/// ([`read_dict_tail_from`]); this is the reference the tests hold it to.
+#[cfg(test)]
 pub(crate) fn read_dict_tail(store: &[u8]) -> Option<(&[u8], usize)> {
     let fixed_at = store.len().checked_sub(DICT_TAIL_FIXED)?;
     let mut cursor = &store[fixed_at..];
@@ -448,12 +451,207 @@ pub(crate) fn read_dict_tail(store: &[u8]) -> Option<(&[u8], usize)> {
     Some((&store[records_end..fixed_at], records_end))
 }
 
+/// Bytes a [`RecordWindow`] reads per refill: a few hundred typical
+/// records per `read`, and the window's floor. Its ceiling is set by the
+/// data (see [`RecordWindow`]), not by this.
+const RECORD_WINDOW_BYTES: usize = 1 << 20;
+
+/// What a record measurer (see [`RecordWindow::record_at`]) makes of the
+/// bytes a record starts with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Extent {
+    /// The record is this many bytes long.
+    Len(usize),
+    /// The bytes held stop inside the record's own framing: it is at least
+    /// this many bytes long (more than were given), and these are needed to
+    /// measure further. Never more than the record claims.
+    NeedMore(usize),
+    /// The framing is invalid: no amount of further bytes will make it a
+    /// record.
+    Malformed(String),
+}
+
+/// A sliding read window over the records of a `doc_store.bin`, so a scan
+/// of every record holds about [`RECORD_WINDOW_BYTES`] plus the largest
+/// record, never the whole file: a prod `doc_store.bin` is 1.4 GiB, and
+/// reading it whole to rebuild a 30 MiB sidecar is what pushed query pods
+/// towards their memory limit. It grows only to what a record's own
+/// framing claims, and a claim past the end of the records fails at once,
+/// so a corrupt length prefix costs a refill, not the rest of the file.
+pub(crate) struct RecordWindow<R> {
+    src: R,
+    /// The file's bytes `[start, start + buf.len())`.
+    buf: Vec<u8>,
+    start: u64,
+    /// Where the records end (exclusive).
+    end: u64,
+}
+
+impl<R: Read + Seek> RecordWindow<R> {
+    /// A window over `src`'s records from byte `start` to `end`.
+    pub(crate) fn new(mut src: R, start: u64, end: u64) -> std::io::Result<Self> {
+        src.seek(SeekFrom::Start(start))?;
+        Ok(Self {
+            src,
+            buf: Vec::new(),
+            start,
+            end,
+        })
+    }
+
+    /// The record starting at `pos` (at or after the last one returned).
+    /// `measure` says how long the record a slice starts with is, or how
+    /// many bytes it needs to tell ([`Extent`]). The window reads what it
+    /// asks for (at least a refill more each time) and never more than the
+    /// records hold: a record that is malformed, or that claims more bytes
+    /// than are left before `end`, is [`KoshaError::CorruptSegment`].
+    pub(crate) fn record_at(
+        &mut self,
+        pos: u64,
+        measure: impl Fn(&[u8]) -> Extent,
+    ) -> Result<&[u8], KoshaError> {
+        let corrupt = |why: String| {
+            KoshaError::CorruptSegment(format!("doc_store.bin: record at byte {pos}: {why}"))
+        };
+        let held_end = self.start + self.buf.len() as u64;
+        if pos < self.start || pos > held_end || pos > self.end {
+            return Err(corrupt(format!(
+                "outside the records' window [{}, {}]",
+                self.start, self.end
+            )));
+        }
+        let remain = self.end - pos;
+        let len = loop {
+            let at = (pos - self.start) as usize;
+            let rest = &self.buf[at..];
+            let need = match measure(rest) {
+                Extent::Len(len) if len <= rest.len() => break len,
+                Extent::Len(n) | Extent::NeedMore(n) => n,
+                Extent::Malformed(why) => return Err(corrupt(why)),
+            };
+            if need <= rest.len() {
+                // A measurer that asks for bytes it already has would spin.
+                return Err(corrupt(format!(
+                    "measurer asked for {need} bytes with {} held",
+                    rest.len()
+                )));
+            }
+            if need as u64 > remain {
+                return Err(corrupt(format!(
+                    "claims at least {need} bytes; {remain} are left before the records end"
+                )));
+            }
+            // Drop what was consumed, then read what the record claims and
+            // at least a refill more, never past `end`: the window holds at
+            // most the largest record plus one refill.
+            self.buf.drain(..at);
+            self.start = pos;
+            let target = need
+                .max(self.buf.len() + RECORD_WINDOW_BYTES)
+                .min(usize::try_from(remain).unwrap_or(usize::MAX));
+            let old = self.buf.len();
+            self.buf.reserve_exact(target - old);
+            self.buf.resize(target, 0);
+            self.src.read_exact(&mut self.buf[old..])?;
+        };
+        let at = (pos - self.start) as usize;
+        Ok(&self.buf[at..at + len])
+    }
+}
+
+/// Bytes the largest zstd block holds (`Block_Maximum_Size`, RFC 8878).
+const ZSTD_BLOCK_MAX: usize = 128 * 1024;
+
+/// The [`Extent`] of the zstd frame `rest` starts with, read from the
+/// frame header and block headers alone (RFC 8878 3.1.1), so a frame cut
+/// off by the window ([`Extent::NeedMore`]) is told apart from a broken
+/// one ([`Extent::Malformed`]). The frame must declare its content size,
+/// as [`DocStoreDecoder::decode`] requires, and may not be longer than
+/// that content stored in raw blocks.
+pub(crate) fn zstd_frame_extent(rest: &[u8]) -> Extent {
+    let bad = |why: &str| Extent::Malformed(format!("zstd frame: {why}"));
+    if rest.len() < 5 {
+        return Extent::NeedMore(5);
+    }
+    if rest[..4] != ZSTD_FRAME_MAGIC {
+        return bad("no magic");
+    }
+    let descriptor = rest[4];
+    if descriptor & 0x08 != 0 {
+        return bad("reserved header bit set");
+    }
+    let single_segment = descriptor & 0x20 != 0;
+    let checksum = if descriptor & 0x04 != 0 { 4 } else { 0 };
+    let window = usize::from(!single_segment);
+    let dict_id = [0, 1, 2, 4][usize::from(descriptor & 0x03)];
+    let content_size_bytes = match descriptor >> 6 {
+        0 => usize::from(single_segment),
+        1 => 2,
+        2 => 4,
+        _ => 8,
+    };
+    let header = 5 + window + dict_id + content_size_bytes;
+    if rest.len() < header {
+        return Extent::NeedMore(header);
+    }
+    let content = match zstd::zstd_safe::get_frame_content_size(&rest[..header]) {
+        Ok(Some(size)) if size <= u32::MAX as u64 => size as usize,
+        other => return bad(&format!("content size {other:?}")),
+    };
+    // The longest a frame of `content` bytes can be: every block raw and
+    // full, plus an empty last block and the checksum.
+    let blocks = content / ZSTD_BLOCK_MAX + 2;
+    let longest = header + content + 3 * blocks + checksum;
+    let mut at = header;
+    loop {
+        if at + 3 > longest {
+            return bad(&format!(
+                "runs past {longest} bytes for {content} of content"
+            ));
+        }
+        if rest.len() < at + 3 {
+            return Extent::NeedMore(at + 3);
+        }
+        let block =
+            u32::from(rest[at]) | u32::from(rest[at + 1]) << 8 | u32::from(rest[at + 2]) << 16;
+        let last = block & 1 != 0;
+        let size = (block >> 3) as usize;
+        if size > ZSTD_BLOCK_MAX {
+            return bad(&format!("block of {size} bytes"));
+        }
+        let stored = match (block >> 1) & 3 {
+            0 | 2 => size,
+            1 => 1,
+            _ => return bad("reserved block type"),
+        };
+        at += 3 + stored;
+        if last {
+            at += checksum;
+            break;
+        }
+    }
+    if at > longest {
+        return bad(&format!(
+            "runs past {longest} bytes for {content} of content"
+        ));
+    }
+    if rest.len() < at {
+        return Extent::NeedMore(at);
+    }
+    match zstd::zstd_safe::find_frame_compressed_size(&rest[..at]) {
+        Ok(len) if len == at => Extent::Len(at),
+        other => bad(&format!("{at} bytes by its blocks, zstd says {other:?}")),
+    }
+}
+
 /// Regenerate a compressed segment's `doc_store.offsets` (entries and
-/// dictionary trailer) from its `doc_store.bin` bytes alone. Errors when
-/// the file is not a complete compressed doc store of `expected_doc_count`
-/// records whose dictionary is `expected_dict_len` bytes long.
+/// dictionary trailer) from its `doc_store.bin` at `path` alone, reading
+/// it through a [`RecordWindow`]: memory is the sidecar being built plus
+/// the window, not the file. Errors when the file is not a complete
+/// compressed doc store of `expected_doc_count` records whose dictionary
+/// is `expected_dict_len` bytes long.
 pub(crate) fn rebuild_offsets(
-    store: &[u8],
+    path: &Path,
     expected_doc_count: u32,
     expected_dict_len: u32,
 ) -> Result<Vec<u8>, KoshaError> {
@@ -462,38 +660,45 @@ pub(crate) fn rebuild_offsets(
             "doc_store.bin: cannot rebuild doc_store.offsets of a compressed doc store: {why}"
         ))
     };
-    let mut head = store;
-    let doc_count = u32_of(&mut head).ok_or_else(|| corrupt("no header".into()))?;
+    let mut file = fs::File::open(path)?;
+    let file_len = file.metadata()?.len();
+    let mut head = [0u8; 4];
+    if file_len < 4 {
+        return Err(corrupt("no header".into()));
+    }
+    file.read_exact(&mut head)?;
+    let doc_count = u32::from_le_bytes(head);
     if doc_count != expected_doc_count {
         return Err(corrupt(format!(
             "{doc_count} record(s), footer.json says {expected_doc_count}"
         )));
     }
-    let (dict, records_end) =
-        read_dict_tail(store).ok_or_else(|| corrupt("no dictionary tail".into()))?;
+    let (dict, records_end) = read_dict_tail_from(&mut file, file_len)?
+        .ok_or_else(|| corrupt("no dictionary tail".into()))?;
     if dict.len() != expected_dict_len as usize {
         return Err(corrupt(format!(
             "dictionary tail is {} bytes, footer.json says {expected_dict_len}",
             dict.len()
         )));
     }
-    let decoder = DocStoreDecoder::new(dict.to_vec());
-    let mut offsets = Vec::with_capacity(4 + doc_count as usize * 32 + 8 + dict.len());
-    offsets.extend_from_slice(&doc_count.to_le_bytes());
-    let mut pos = 4usize;
-    for doc_seq in 0..doc_count {
-        let rest = &store[pos.min(records_end)..records_end];
-        let len = if rest.starts_with(&ZSTD_FRAME_MAGIC) {
-            zstd::zstd_safe::find_frame_compressed_size(rest)
-                .map_err(|e| corrupt(format!("record {doc_seq}: frame size: {e}")))?
+    let decoder = DocStoreDecoder::new(dict);
+    let mut window = RecordWindow::new(file, 4, records_end)?;
+    let measure = |rest: &[u8]| -> Extent {
+        if rest.starts_with(&ZSTD_FRAME_MAGIC) {
+            zstd_frame_extent(rest)
         } else {
-            let mut cursor = rest;
-            crate::parse_one_doc_record(&mut cursor, doc_seq)?;
-            rest.len() - cursor.len()
-        };
-        let stored = rest
-            .get(..len)
-            .ok_or_else(|| corrupt(format!("record {doc_seq} runs past the records")))?;
+            crate::doc_record_extent(rest)
+        }
+    };
+    // About what the sidecar holds per record beyond its id (20 B) plus a
+    // typical id; grown as needed.
+    let mut offsets =
+        Vec::with_capacity(4 + doc_count as usize * 32 + 8 + expected_dict_len as usize);
+    offsets.extend_from_slice(&doc_count.to_le_bytes());
+    let mut pos = 4u64;
+    for doc_seq in 0..doc_count {
+        let stored = window.record_at(pos, measure)?;
+        let len = stored.len();
         let raw = decoder.decode(stored, doc_seq)?;
         let mut cursor = &raw[..];
         let record = crate::parse_one_doc_record(&mut cursor, doc_seq)?;
@@ -504,9 +709,9 @@ pub(crate) fn rebuild_offsets(
         offsets.extend_from_slice(&(id.len() as u32).to_le_bytes());
         offsets.extend_from_slice(id);
         offsets.extend_from_slice(&record.field_length.to_le_bytes());
-        offsets.extend_from_slice(&(pos as u64).to_le_bytes());
+        offsets.extend_from_slice(&pos.to_le_bytes());
         offsets.extend_from_slice(&(len as u32).to_le_bytes());
-        pos += len;
+        pos += len as u64;
     }
     if pos != records_end {
         return Err(corrupt(format!(
@@ -514,9 +719,40 @@ pub(crate) fn rebuild_offsets(
         )));
     }
     offsets.extend_from_slice(&DOC_STORE_DICT_MAGIC.to_le_bytes());
-    offsets.extend_from_slice(&(dict.len() as u32).to_le_bytes());
-    offsets.extend_from_slice(dict);
+    offsets.extend_from_slice(&expected_dict_len.to_le_bytes());
+    offsets.extend_from_slice(&decoder.dict);
     Ok(offsets)
+}
+
+/// [`read_dict_tail`] over a file of `file_len` bytes: the dictionary copy
+/// (read) and where the records end, with only the tail read.
+fn read_dict_tail_from(
+    file: &mut (impl Read + Seek),
+    file_len: u64,
+) -> std::io::Result<Option<(Vec<u8>, u64)>> {
+    let Some(fixed_at) = file_len.checked_sub(DICT_TAIL_FIXED as u64) else {
+        return Ok(None);
+    };
+    let mut fixed = [0u8; DICT_TAIL_FIXED];
+    file.seek(SeekFrom::Start(fixed_at))?;
+    file.read_exact(&mut fixed)?;
+    let mut cursor = &fixed[..];
+    let (Some(dict_len), Some(magic)) = (u32_of(&mut cursor), u32_of(&mut cursor)) else {
+        return Ok(None);
+    };
+    if magic != DOC_STORE_DICT_MAGIC {
+        return Ok(None);
+    }
+    let Some(records_end) = fixed_at.checked_sub(u64::from(dict_len)) else {
+        return Ok(None);
+    };
+    if records_end < 4 {
+        return Ok(None);
+    }
+    let mut dict = vec![0u8; dict_len as usize];
+    file.seek(SeekFrom::Start(records_end))?;
+    file.read_exact(&mut dict)?;
+    Ok(Some((dict, records_end)))
 }
 
 #[cfg(test)]
@@ -636,5 +872,244 @@ mod tests {
         let mut huge = store.clone();
         huge[n - 8..n - 4].copy_from_slice(&1000u32.to_le_bytes());
         assert!(read_dict_tail(&huge).is_none());
+
+        // The file reader the rebuild uses agrees on every case.
+        let from_file = |bytes: &[u8]| {
+            read_dict_tail_from(&mut std::io::Cursor::new(bytes), bytes.len() as u64).unwrap()
+        };
+        assert_eq!(from_file(&store), Some((b"dict!".to_vec(), 7)));
+        assert_eq!(from_file(&store[..store.len() - 1]), None);
+        assert_eq!(from_file(&[0u8; 6]), None);
+        assert_eq!(from_file(&huge), None);
+    }
+
+    /// `[len:u32][len bytes]` records, measured as a window measurer.
+    fn len_prefixed(rest: &[u8]) -> Extent {
+        match rest.get(..4) {
+            Some(head) => Extent::Len(4 + u32::from_le_bytes(head.try_into().unwrap()) as usize),
+            None => Extent::NeedMore(4),
+        }
+    }
+
+    /// Records of 3 bytes up to three times the window: each comes back
+    /// whole and in order, and the window never holds more than the
+    /// largest record plus one refill.
+    #[test]
+    fn record_window_returns_every_record_whatever_its_size() {
+        // Record = [len:u32][len bytes of (index as u8)].
+        let sizes = [
+            3usize,
+            RECORD_WINDOW_BYTES - 2,
+            7,
+            3 * RECORD_WINDOW_BYTES,
+            1,
+            0,
+            5,
+        ];
+        let mut file = vec![0xAAu8; 4];
+        for (i, len) in sizes.iter().enumerate() {
+            file.extend_from_slice(&(*len as u32).to_le_bytes());
+            file.extend(std::iter::repeat_n(i as u8, *len));
+        }
+        let end = file.len() as u64;
+        file.extend_from_slice(b"tail");
+        let mut window = RecordWindow::new(std::io::Cursor::new(&file), 4, end).unwrap();
+        let mut pos = 4u64;
+        for (i, len) in sizes.iter().enumerate() {
+            let record = window.record_at(pos, len_prefixed).expect("record");
+            assert_eq!(record.len(), 4 + len, "record {i}");
+            assert!(record[4..].iter().all(|&b| b == i as u8), "record {i}");
+            pos += record.len() as u64;
+            assert!(
+                window.buf.capacity() <= 4 + 3 * RECORD_WINDOW_BYTES + RECORD_WINDOW_BYTES,
+                "window grew to {}",
+                window.buf.capacity()
+            );
+        }
+        assert_eq!(pos, end);
+        // Past the records: an error, never the tail.
+        assert!(window.record_at(pos, len_prefixed).is_err());
+        // A record claiming more than is left is not returned.
+        let mut short = RecordWindow::new(std::io::Cursor::new(&file), 4, 10).unwrap();
+        assert!(short.record_at(4, len_prefixed).is_err());
+    }
+
+    /// A corrupt length prefix early in a large store fails at once: the
+    /// window reads one refill, not up to the end of the records (the
+    /// review's case: `None` for both "need more" and "malformed" used to
+    /// double the window to the whole file before failing).
+    #[test]
+    fn a_corrupt_length_prefix_fails_without_reading_the_rest() {
+        let records = 64usize;
+        let mut file = vec![0u8; 4];
+        for i in 0..records {
+            file.extend_from_slice(&(RECORD_WINDOW_BYTES as u32).to_le_bytes());
+            file.extend(std::iter::repeat_n(i as u8, RECORD_WINDOW_BYTES));
+        }
+        let end = file.len() as u64;
+        // Record 1's prefix claims 4 GiB.
+        let second = 4 + 4 + RECORD_WINDOW_BYTES;
+        file[second..second + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut window = RecordWindow::new(std::io::Cursor::new(&file), 4, end).unwrap();
+        let first = window.record_at(4, len_prefixed).unwrap().len() as u64;
+        let err = window.record_at(4 + first, len_prefixed).unwrap_err();
+        assert!(
+            matches!(err, KoshaError::CorruptSegment(ref why) if why.contains("claims")),
+            "{err}"
+        );
+        assert!(
+            window.buf.capacity() <= 3 * RECORD_WINDOW_BYTES,
+            "window grew to {} of a {end}-byte store",
+            window.buf.capacity()
+        );
+
+        // A malformed record stops the scan where it is.
+        let mut window = RecordWindow::new(std::io::Cursor::new(&file), 4, end).unwrap();
+        let err = window
+            .record_at(4, |_| Extent::Malformed("bad".into()))
+            .unwrap_err();
+        assert!(matches!(err, KoshaError::CorruptSegment(_)), "{err}");
+        assert!(window.buf.capacity() == 0);
+    }
+
+    fn frame(len: usize, seed: u64, checksum: bool) -> Vec<u8> {
+        let mut x = seed;
+        let data: Vec<u8> = (0..len)
+            .map(|i| {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                // Half compressible, half noise, so blocks of every type.
+                if (i / 4096) % 2 == 0 {
+                    b'a' + (i % 7) as u8
+                } else {
+                    (x >> 33) as u8
+                }
+            })
+            .collect();
+        let mut c = zstd::bulk::Compressor::new(3).unwrap();
+        c.include_checksum(checksum).unwrap();
+        c.include_contentsize(true).unwrap();
+        c.compress(&data).unwrap()
+    }
+
+    /// The block walk measures every real frame exactly as zstd does, asks
+    /// for more at every cut short of the end, and never claims more than
+    /// the frame is long.
+    #[test]
+    fn zstd_frame_extent_measures_like_zstd_and_tells_short_from_broken() {
+        for (len, checksum) in [
+            (0usize, false),
+            (1, true),
+            (5000, false),
+            (300_000, true),
+            (1 << 20, false),
+        ] {
+            let f = frame(len, len as u64 + 1, checksum);
+            let mut buf = f.clone();
+            buf.extend_from_slice(&frame(100, 9, false));
+            assert_eq!(zstd_frame_extent(&buf), Extent::Len(f.len()), "len {len}");
+            for cut in 0..f.len() {
+                match zstd_frame_extent(&f[..cut]) {
+                    Extent::NeedMore(n) => {
+                        assert!(n > cut && n <= f.len(), "len {len} cut {cut}: {n}")
+                    }
+                    other => panic!("len {len} cut {cut}: {other:?}"),
+                }
+            }
+        }
+        let f = frame(300_000, 3, false);
+        // Reserved header bit.
+        let mut bad = f.clone();
+        bad[4] |= 0x08;
+        assert!(matches!(zstd_frame_extent(&bad[..6]), Extent::Malformed(_)));
+        // No content size: decode refuses it, so the walk does too.
+        let mut c = zstd::bulk::Compressor::new(3).unwrap();
+        c.include_contentsize(false).unwrap();
+        let unsized_frame = c.compress(&[7u8; 1000]).unwrap();
+        assert!(matches!(
+            zstd_frame_extent(&unsized_frame),
+            Extent::Malformed(_)
+        ));
+        // A block header claiming more than a block can hold, on the
+        // first block, seen with just the header bytes in hand.
+        let header = 5
+            + usize::from(f[4] & 0x20 == 0)
+            + [0, 1, 2, 4][usize::from(f[4] & 3)]
+            + match f[4] >> 6 {
+                0 => usize::from(f[4] & 0x20 != 0),
+                1 => 2,
+                2 => 4,
+                _ => 8,
+            };
+        let mut bad = f.clone();
+        bad[header..header + 3].copy_from_slice(&[0xF8, 0xFF, 0xFF]);
+        assert!(matches!(
+            zstd_frame_extent(&bad[..header + 3]),
+            Extent::Malformed(_)
+        ));
+        // A frame longer than its declared content could ever be.
+        let mut bad = f.clone();
+        let fcs_at = header
+            - match f[4] >> 6 {
+                1 => 2,
+                2 => 4,
+                3 => 8,
+                _ => 1,
+            };
+        bad[fcs_at..header].iter_mut().for_each(|b| *b = 0);
+        bad[fcs_at] = 1;
+        assert!(
+            matches!(zstd_frame_extent(&bad), Extent::Malformed(_)),
+            "{:?}",
+            zstd_frame_extent(&bad)
+        );
+    }
+
+    /// The raw record walk agrees with `parse_one_doc_record` on where a
+    /// record ends, asks for more at every cut, and turns an absurd length
+    /// prefix into a claim the window refuses rather than a read.
+    #[test]
+    fn doc_record_extent_matches_the_parser() {
+        let mut record = Vec::new();
+        record.extend_from_slice(&3u32.to_le_bytes());
+        record.extend_from_slice(b"abc");
+        record.extend_from_slice(&5u32.to_le_bytes()); // field_length
+        record.extend_from_slice(&2u32.to_le_bytes()); // field_count
+        for (name, value) in [("body", "hello world"), ("t", "")] {
+            record.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            record.extend_from_slice(name.as_bytes());
+            record.push(0);
+            record.extend_from_slice(&(value.len() as u64).to_le_bytes());
+            record.extend_from_slice(value.as_bytes());
+        }
+        let mut cursor = &record[..];
+        crate::parse_one_doc_record(&mut cursor, 0).unwrap();
+        assert!(cursor.is_empty());
+        let mut followed = record.clone();
+        followed.extend_from_slice(&[9; 40]);
+        assert_eq!(
+            crate::doc_record_extent(&followed),
+            Extent::Len(record.len())
+        );
+        for cut in 0..record.len() {
+            match crate::doc_record_extent(&record[..cut]) {
+                Extent::NeedMore(n) => assert!(n > cut && n <= record.len(), "cut {cut}: {n}"),
+                other => panic!("cut {cut}: {other:?}"),
+            }
+            let mut cursor = &record[..cut];
+            assert!(
+                crate::parse_one_doc_record(&mut cursor, 0).is_err(),
+                "cut {cut}"
+            );
+        }
+        // A value claiming u64::MAX bytes: a claim, not a read.
+        let mut bad = record.clone();
+        let val_len_at = 4 + 3 + 8 + 4 + 4 + 1;
+        bad[val_len_at..val_len_at + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        match crate::doc_record_extent(&bad) {
+            Extent::NeedMore(n) => assert!(n as u64 >= u64::MAX / 2, "{n}"),
+            other => panic!("{other:?}"),
+        }
     }
 }

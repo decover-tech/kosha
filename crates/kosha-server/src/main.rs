@@ -7163,12 +7163,23 @@ impl AppState {
     /// ([`kosha_segment::segment_keeps_doc_vectors_whole`]). Only those
     /// segments are asked for the sidecar, so others never trigger a GET
     /// for it.
+    ///
+    /// Then `doc_store.offsets` for each segment `with_offsets` says has one
+    /// in S3 whose `doc_store.bin` is now local but whose sidecar is not
+    /// ([`doc_store_sidecars_missing`]). The evictor holds a sidecar only
+    /// while its data file is tracked or on disk, and a file is reported to
+    /// the cache when its download chunk completes, so a sidecar evicted
+    /// while `doc_store.bin` was still downloading would otherwise leave the
+    /// segment split: the next open rescans the whole data file to rebuild
+    /// the sidecar. Fetched after the data file, so it lands while its data
+    /// file is local and is held from then on.
     #[cfg(feature = "s3")]
     fn ensure_doc_store_local(
         &self,
         seg_paths: &[PathBuf],
         request: &Arc<RequestHydration>,
         with_vectors: impl Fn(&Path) -> bool,
+        with_offsets: impl Fn(&Path) -> bool,
     ) -> (usize, u64) {
         let (mut files, mut bytes) = self.ensure_doc_index_sidecars_local(seg_paths, request);
         let (f, b) = self.ensure_files_local(seg_paths, "doc_store.bin", request);
@@ -7182,6 +7193,12 @@ impl AppState {
         if !with_sidecar.is_empty() {
             let (f, b) =
                 self.ensure_files_local(&with_sidecar, kosha_segment::DOC_VECTORS_FILE, request);
+            files += f;
+            bytes += b;
+        }
+        let sidecars = doc_store_sidecars_missing(seg_paths, with_offsets);
+        if !sidecars.is_empty() {
+            let (f, b) = self.ensure_files_local(&sidecars, "doc_store.offsets", request);
             files += f;
             bytes += b;
         }
@@ -7295,7 +7312,16 @@ impl AppState {
             if fallback_error.is_some() {
                 request.note_range_fallback();
             }
-            let (files, bytes) = self.ensure_doc_store_local(&whole, request, page_reads_vectors);
+            // A reader of format 1 or later was written with a sidecar
+            // (see `segment_is_lazy_capable`); a legacy one never asks S3
+            // for one.
+            let has_sidecar = |p: &Path| {
+                pages
+                    .iter()
+                    .any(|page| page.segment_dir == p && page.reader.footer().format_version >= 1)
+            };
+            let (files, bytes) =
+                self.ensure_doc_store_local(&whole, request, page_reads_vectors, has_sidecar);
             stats.rounds += 1;
             stats.whole_files += files as u64;
             stats.whole_bytes += bytes;
@@ -7366,6 +7392,9 @@ impl AppState {
             &[seg.to_path_buf()],
             &RequestHydration::background(),
             kosha_segment::segment_keeps_doc_vectors_whole,
+            // Promoted only after ranged reads, which locate records
+            // through the sidecar's index: the segment has one.
+            |_| true,
         );
         let landed = doc_store_promotion_landed(seg);
         self.span_hydrator
@@ -10699,6 +10728,27 @@ fn segment_is_lazy_capable(
         Some(_) => true,
         None => disk_format_version().is_some_and(|v| v >= 1),
     }
+}
+
+/// The segments among `seg_paths` with a local `doc_store.bin` and no
+/// local `doc_store.offsets` that `has_sidecar` says were written with
+/// one: the split a just-fetched data file can leave behind (see
+/// `AppState::ensure_doc_store_local`). Legacy segments, which never had a
+/// sidecar, are not listed, so they never cost a failed GET.
+#[cfg(feature = "s3")]
+fn doc_store_sidecars_missing(
+    seg_paths: &[PathBuf],
+    has_sidecar: impl Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
+    seg_paths
+        .iter()
+        .filter(|p| {
+            file_present_nonempty(&p.join("doc_store.bin"))
+                && !file_present_nonempty(&p.join("doc_store.offsets"))
+                && has_sidecar(p)
+        })
+        .cloned()
+        .collect()
 }
 
 /// Why a segment classified Lazy cannot be scored from its sidecar alone.
@@ -31775,6 +31825,34 @@ mod tests {
             time_bounds: None,
             inverted_prefix_index: false,
         }
+    }
+
+    /// A segment whose `doc_store.bin` landed while its sidecar was
+    /// evicted mid-download is asked for the sidecar again; a legacy
+    /// segment (no sidecar ever written), a complete one, and one whose
+    /// data file is not local are not.
+    #[cfg(feature = "s3")]
+    #[test]
+    fn a_data_file_that_lands_without_its_sidecar_fetches_the_sidecar() {
+        let root =
+            std::env::temp_dir().join(format!("kosha-test-sidecar-missing-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let seg = |name: &str, files: &[&str]| {
+            let dir = root.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            for f in files {
+                fs::write(dir.join(f), b"x").unwrap();
+            }
+            dir
+        };
+        let split = seg("split", &["doc_store.bin"]);
+        let legacy = seg("legacy", &["doc_store.bin"]);
+        let whole = seg("whole", &["doc_store.bin", "doc_store.offsets"]);
+        let ranged = seg("ranged", &[]);
+        let all = vec![split.clone(), legacy.clone(), whole, ranged];
+        let wanted = doc_store_sidecars_missing(&all, |p| p != legacy.as_path());
+        assert_eq!(wanted, vec![split]);
+        let _ = fs::remove_dir_all(&root);
     }
 
     /// #179/#184's misclassification. Manifests cache a footer for every
