@@ -195,9 +195,9 @@ pub(crate) fn input_estimate(
 pub(crate) const CLUSTERED_PER_INPUT_DOC_BYTES: u64 = 4 + 48;
 
 /// Per live document of an input a clustered merge reads through a sorted
-/// view (not sorted under the plan's epoch): 4 B arena offset + 4 B doc_seq
-/// + the key (at most 65 B: a Single string key's 64-byte prefix + tag;
-/// Z-order keys are 8–32 B) + its 4 B permutation slot.
+/// view (not sorted under the plan's epoch): a 4 B arena offset, a 4 B
+/// doc_seq, the key (at most 65 B: a Single string key's 64-byte prefix
+/// and tag; Z-order keys are 8–32 B) and its 4 B permutation slot.
 pub(crate) const SORTED_VIEW_PER_DOC_BYTES: u64 = 8 + 65 + 4;
 
 /// Peak bytes of a clustered merge (`PlanKind::Merge`, G2 phase B): one
