@@ -5,6 +5,7 @@ pub mod filter_columns;
 pub mod filter_eval;
 pub mod inverted_prefix;
 pub mod multivec;
+pub mod namespace_ivf;
 pub mod reorder;
 pub mod span_cache;
 mod span_filter;
@@ -6911,6 +6912,13 @@ fn cosine_against_unit_query(unit_q: &[f32], v: &[f32]) -> f64 {
         return 0.0;
     }
     (d / nv).clamp(-1.0, 1.0) as f64
+}
+
+/// The clustering config every vector column's index is built with, as
+/// flush builds it (the namespace index's fine clusters use the same, so
+/// a cluster is built exactly like a segment posting).
+pub fn vector_cluster_config(dim: usize) -> kosha_vector_spfresh::ClusterIndexConfig {
+    vector_cluster_config_with(dim, None)
 }
 
 /// The clustering config every vector column's index is built with.
