@@ -33431,6 +33431,60 @@ mod corpus_stats_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// G5b boundary: a count budget exactly spent (`counted == cap`) is not
+    /// past it — a total of exactly `cap` is still reported `eq`, so no
+    /// segment may be skipped as "count no longer matters".
+    #[test]
+    fn term_maxima_plan_keeps_an_exactly_spent_budget_exact() {
+        let ns = NamespaceId("ns".into());
+        let dir = scratch("term-maxima-budget-edge");
+        // 256 = one shared-count batch: the strong segment publishes
+        // exactly the cap; the others hold no query term at all.
+        let mut groups = vec![(0..256)
+            .map(|i| Doc {
+                id: format!("strong-{i:03}"),
+                content: format!(
+                    "alpha{}{}",
+                    if i % 3 == 0 { " beta" } else { "" },
+                    " pad".repeat(i % 5)
+                ),
+                matter: "m0".into(),
+            })
+            .collect::<Vec<_>>()];
+        groups.extend((0..5).map(|g| {
+            (0..50)
+                .map(|i| Doc {
+                    id: format!("none-{g}-{i:02}"),
+                    content: "pad pad".into(),
+                    matter: "m0".into(),
+                })
+                .collect::<Vec<_>>()
+        }));
+        let (manifest, _) = write_segments_with_maxima(&dir, &ns.0, "s", &groups, 1, Some(64));
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        // Two present terms: the strong segment takes the OR join, which
+        // publishes its count.
+        let mut q = query("alpha beta", 10);
+        q.operator = Some(kosha_core::QueryOperator::Or);
+        q.exact_total_hits = Some(false);
+        q.total_hits_cap = Some(256);
+        let planned = Searcher::new(dir.clone()).with_term_maxima_plan(true);
+        let today = Searcher::new(dir.clone());
+        let on = pool.install(|| planned.search(&ns, &manifest, &q, None).unwrap());
+        let off = pool.install(|| today.search(&ns, &manifest, &q, None).unwrap());
+        assert_eq!(
+            (off.total_hits, off.total_hits_relation),
+            (256, TotalHitsRelation::Eq)
+        );
+        assert_eq!(on.total_hits, off.total_hits);
+        assert_eq!(on.total_hits_relation, off.total_hits_relation);
+        same_page_exactly("budget edge", &on, &off);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// G5b: segments without a sidecar (written before it, or with it off)
     /// and a sidecar naming another segment or failing its checksum are
     /// planned by opening, exactly as today.
