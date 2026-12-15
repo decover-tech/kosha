@@ -106,7 +106,8 @@ pub struct BuildSegment {
 /// fetch a file (a writer pod without the segment) holds one segment's
 /// vectors on disk at a time and deletes them on release.
 pub trait VectorSource: Sync {
-    /// A local path of segment `seg`'s `doc_vectors.bin`.
+    /// A local path of segment `seg`'s vectors, named `doc_vectors.bin`
+    /// (`DocVectors` reads that name in the returned path's directory).
     fn acquire(&self, seg: usize) -> Result<PathBuf, KoshaError>;
     /// The pass is done with segment `seg`.
     fn release(&self, _seg: usize) {}

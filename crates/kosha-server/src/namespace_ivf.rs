@@ -390,24 +390,17 @@ struct FetchedVectors<'a> {
 impl ivf::VectorSource for FetchedVectors<'_> {
     fn acquire(&self, seg: usize) -> Result<std::path::PathBuf, KoshaError> {
         let rel = format!("{}/{}", self.rels[seg], kosha_segment::DOC_VECTORS_FILE);
-        let local = self.state.data_dir.join(&rel);
-        if local.is_file() {
-            return Ok(local);
-        }
-        #[cfg(feature = "s3")]
-        if let Some(s3) = &self.state.s3_storage {
-            std::fs::create_dir_all(&self.scratch)?;
-            let dest = self
-                .scratch
-                .join(format!("seg-{seg}-{}", kosha_segment::DOC_VECTORS_FILE));
-            let bytes = s3.get_object_to_file(&rel, &dest)?;
-            self.fetched_bytes
-                .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
-            self.fetched.lock().unwrap().insert(seg, dest.clone());
-            return Ok(dest);
-        }
-        let _ = &self.scratch;
-        Ok(local)
+        // Keeps the file name: `DocVectors` reads its directory's
+        // `doc_vectors.bin`.
+        let dest = self
+            .scratch
+            .join(seg.to_string())
+            .join(kosha_segment::DOC_VECTORS_FILE);
+        let fetched = pin_or_fetch(self.state, &rel, &dest)?;
+        self.fetched_bytes
+            .fetch_add(fetched, std::sync::atomic::Ordering::Relaxed);
+        self.fetched.lock().unwrap().insert(seg, dest.clone());
+        Ok(dest)
     }
 
     fn release(&self, seg: usize) {
@@ -494,12 +487,61 @@ fn build_and_publish(
     let manifest = state
         .hydrated_remote_manifest(ns)?
         .ok_or_else(|| KoshaError::NamespaceNotFound(ns.clone()))?;
+    // Every file the build reads is pinned into its own scratch directory
+    // (a hard link to a local copy, else a download): the writer's disk
+    // cache may evict the segment files under it while the build runs.
+    let scratch = state.data_dir.join(".ivf-build").join(format!(
+        "{}-{}",
+        path_component(&ns.0),
+        crate::unix_millis()
+    ));
+    let result =
+        build_segments_and_publish(state, ns, field, params, &manifest, &scratch, assigned);
+    let _ = std::fs::remove_dir_all(&scratch);
+    result
+}
+
+/// Make `rel` (a storage path) available at `dest`, outside the disk
+/// cache: a hard link to the local file when there is one (it survives an
+/// eviction of the original), else a copy, else a download.
+fn pin_or_fetch(state: &AppState, rel: &str, dest: &std::path::Path) -> Result<u64, KoshaError> {
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let local = state.data_dir.join(rel);
+    if std::fs::hard_link(&local, dest).is_ok() || std::fs::copy(&local, dest).is_ok() {
+        return Ok(0);
+    }
+    #[cfg(feature = "s3")]
+    if let Some(s3) = &state.s3_storage {
+        return s3.get_object_to_file(rel, dest);
+    }
+    Err(KoshaError::Io(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        format!("{rel} is not local and there is no object store"),
+    )))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_segments_and_publish(
+    state: &AppState,
+    ns: &NamespaceId,
+    field: &str,
+    params: &ivf::BuildParams,
+    manifest: &Manifest,
+    scratch: &std::path::Path,
+    assigned: Option<u64>,
+) -> Result<serde_json::Value, KoshaError> {
     let mut segments: Vec<(u64, String, BuildSegment, String)> = Vec::new();
-    for entry in &manifest.segments {
+    for (si, entry) in manifest.segments.iter().enumerate() {
         let Some(span) = entry.row_ids else { continue };
-        let dir = manifest.segment_dir(&state.data_dir, ns, &entry.segment_id);
+        let dir = scratch.join("segs").join(si.to_string());
         let rel = manifest.segment_rel_dir(ns, &entry.segment_id);
-        fetch_file(state, &format!("{rel}/footer.json"))?;
+        pin_or_fetch(
+            state,
+            &format!("{rel}/footer.json"),
+            &dir.join("footer.json"),
+        )?;
         let footer = kosha_segment::SegmentReader::read_footer(&dir)?;
         let holds_field = footer.doc_vectors
             && footer
@@ -511,7 +553,11 @@ fn build_and_publish(
             continue;
         }
         if span.f {
-            fetch_file(state, &format!("{rel}/{ROW_IDS_FILE}"))?;
+            pin_or_fetch(
+                state,
+                &format!("{rel}/{ROW_IDS_FILE}"),
+                &dir.join(ROW_IDS_FILE),
+            )?;
         }
         segments.push((
             span.lo,
@@ -543,10 +589,6 @@ fn build_and_publish(
     );
     let prefix = format!("{}/ivf/{}/g{generation}", ns.0, path_component(field));
     let out = state.data_dir.join(&prefix);
-    let scratch = state
-        .data_dir
-        .join(".ivf-build")
-        .join(format!("{}-{generation}", path_component(&ns.0)));
     let build_started = Instant::now();
     let source = FetchedVectors {
         state,
@@ -563,7 +605,6 @@ fn build_and_publish(
         &out,
         params,
     );
-    let _ = std::fs::remove_dir_all(&scratch);
     if built.is_err() {
         let _ = std::fs::remove_dir_all(&out);
     }
