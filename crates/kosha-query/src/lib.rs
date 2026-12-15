@@ -5711,7 +5711,11 @@ fn max_score_union(
                 field.boost * scorer.score_term(tf, *df, length);
         })?;
     }
-    top.docs_scored.fetch_add(scores.len(), Ordering::Relaxed);
+    // Explain's "wand" strategy means the namespace-wide floor was in use;
+    // the per-segment MaxScore cut alone is not reported as it.
+    if top.global.is_some() {
+        top.docs_scored.fetch_add(scores.len(), Ordering::Relaxed);
+    }
     for doc_seq in counted {
         scores.entry(doc_seq).or_insert(0.0);
     }
@@ -11540,17 +11544,11 @@ impl Searcher {
                     field_top_k,
                 )?;
                 seg_hits.retain(|&doc_seq, _| reader.doc_meta(doc_seq).is_some());
-                // The merge path (filter clauses, `max`) scores every match:
-                // under the shared floor, count them as this segment's scored
-                // documents (the floor is published after the top-k cut).
-                if shared_wand.is_some()
-                    && !(composite.parts().0 == kosha_core::RankCombine::Sum
-                        && composite.all_bm25())
-                {
-                    open_stats
-                        .wand_docs_scored
-                        .fetch_add(seg_hits.len(), Ordering::Relaxed);
-                }
+                // The merge path (filter clauses, `max`) scores every match
+                // of a segment it does not skip: that is not counted as WAND
+                // scoring, so explain reports "wand" for it only when the
+                // shared floor skipped a segment. (The floor is published
+                // after the top-k cut, below.)
             } else if let Some(ref fuzzy) = query.fuzzy {
                 let scored = score_fuzzy_query(
                     &reader,
@@ -45347,6 +45345,11 @@ mod field_floor_tests {
     fn field_shapes_match_exhaustive_with_the_shared_floor() {
         let ns = NamespaceId("ns".into());
         let mut skipped_total = 0usize;
+        // Segments skipped per (shape family, filter, from > 0): each of A,
+        // B and D must have compared a skipped segment's `count_field_union`
+        // total against the per-segment and exhaustive totals in every
+        // combination.
+        let mut skipped_by: HashMap<(char, bool, bool), usize> = HashMap::new();
         // `KOSHA_BENCH_FIELD_FLOOR_GOLDEN=<path>` writes every page, total and
         // relation, to diff this branch against its parent commit.
         let mut golden = std::env::var("KOSHA_BENCH_FIELD_FLOOR_GOLDEN")
@@ -45387,7 +45390,16 @@ mod field_floor_tests {
                 "mu mu",
             ] {
                 for (name, body) in shapes(&mut rng, text) {
-                    for (from, max) in [(0, 1), (0, 10), (5, 10), (0, 100), (0, 1000), (0, 10000)] {
+                    for (from, max) in [
+                        (0, 1),
+                        (1, 1),
+                        (3, 2),
+                        (0, 10),
+                        (5, 10),
+                        (0, 100),
+                        (0, 1000),
+                        (0, 10000),
+                    ] {
                         for filter in [false, true] {
                             for capped in [false, true] {
                                 let mut q: SearchQuery =
@@ -45421,6 +45433,9 @@ mod field_floor_tests {
                                     "{label}: not shared"
                                 );
                                 skipped_total += stats.wand_segments_skipped;
+                                *skipped_by
+                                    .entry((name.as_bytes()[0] as char, filter, from > 0))
+                                    .or_default() += stats.wand_segments_skipped;
                                 let off =
                                     local.search(&ns, &manifest, &q, Some(&tombstones)).unwrap();
                                 same(&format!("{label}: shared vs per-segment"), &on, &off);
@@ -45463,6 +45478,21 @@ mod field_floor_tests {
         // on a parent commit producing goldens, which never skips).
         if std::env::var("KOSHA_BENCH_FIELD_FLOOR_GOLDEN_PARENT").is_err() {
             assert!(skipped_total > 0, "no segment was ever skipped");
+            for family in ['A', 'B', 'D'] {
+                for filter in [false, true] {
+                    for deep in [false, true] {
+                        let n = skipped_by
+                            .get(&(family, filter, deep))
+                            .copied()
+                            .unwrap_or(0);
+                        assert!(
+                            n > 0,
+                            "{family} filter={filter} from>0={deep}: no segment skipped \
+                             ({skipped_by:?})"
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -45517,10 +45547,14 @@ mod field_floor_tests {
                 .search_with_stats(&ns, &manifest, &q, None)
                 .unwrap();
             assert!(stats.wand_global_threshold, "{name}");
-            assert!(
-                stats.wand_docs_scored > 0 || stats.wand_segments_skipped > 0,
-                "{name}"
-            );
+            // C scores its segments exhaustively and, here, skips none: it
+            // shares the floor but explain does not call that "wand".
+            if !name.starts_with('C') {
+                assert!(
+                    stats.wand_docs_scored > 0 || stats.wand_segments_skipped > 0,
+                    "{name}"
+                );
+            }
             assert!(
                 r.results.iter().all(|h| h.doc_id.0.starts_with("strong")),
                 "{name}: {:?}",
