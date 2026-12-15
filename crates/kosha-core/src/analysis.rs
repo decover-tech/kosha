@@ -672,6 +672,143 @@ impl TimePartitionConfig {
     }
 }
 
+/// Most clustering-key columns a [`LayoutConfig`] may declare. Bounds the
+/// per-segment manifest growth (`ManifestEntry::key_bounds`): each declared
+/// column adds at most a few columns of two <= 64 B bounds per segment.
+pub const MAX_LAYOUT_KEY_COLUMNS: usize = 4;
+
+/// Clustering key of a namespace (G2/G3 phase A).
+///
+/// The layout is a **system property**: Kosha chooses the key from its own
+/// query and data statistics (`source: learned`, set through
+/// [`NamespaceSchema::with_learned_layout`]) and a client or operator
+/// setting is only an override — pin a key (`source: declared`, the default
+/// for a `layout` a client sends) or turn the layout off (`disabled: true`).
+/// No client has to declare anything; a namespace without `layout` keeps
+/// today's behaviour exactly until the system (phase B) applies a key.
+///
+/// The general form of #709's `time_partition`, whose key is the time
+/// field and whose per-segment bounds are `ManifestEntry::time_bounds`
+/// (unchanged, so `time_partition` namespaces behave exactly as before).
+///
+/// Phase A records, for every segment flushed or compacted while a key is
+/// set, the min/max of each key column in its manifest entry
+/// (`ManifestEntry::key_bounds`) so the planner can rule a segment out
+/// before it fetches or opens its footer. It does not change which rows
+/// go into which segment nor which segments merge (that is phase B), so
+/// pruning only helps as far as segments are already clustered on the key.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayoutConfig {
+    /// Filter columns, 1..=[`MAX_LAYOUT_KEY_COLUMNS`] (empty only with
+    /// `disabled`). `x.keyword` and `x.raw` name the same key as `x`.
+    #[serde(default)]
+    pub key: Vec<String>,
+    /// Who chose `key`, and on what evidence (provenance only).
+    #[serde(default)]
+    pub source: KeySource,
+    /// Operator override: no key bounds are recorded and the system must
+    /// not learn or apply a key for this namespace.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub disabled: bool,
+}
+
+/// Provenance of a [`LayoutConfig`] key.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum KeySource {
+    /// Set by a client or operator: an override the system never replaces.
+    #[default]
+    Declared,
+    /// Chosen by Kosha from its filter statistics. Replaced by a later
+    /// learned key or by any override.
+    Learned {
+        /// When the key was applied (epoch ms).
+        applied_at_ms: i64,
+        /// Short reference to the evidence (e.g. counters snapshot id).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        evidence: Option<String>,
+    },
+}
+
+impl LayoutConfig {
+    /// The declared key columns by [`crate::base_field_name`], deduplicated
+    /// in declaration order: the names whose columns (and their `.keyword`
+    /// / `.raw` variants) get per-segment bounds.
+    pub fn key_columns(&self) -> Vec<String> {
+        if self.disabled {
+            return Vec::new();
+        }
+        let mut out: Vec<String> = Vec::with_capacity(self.key.len());
+        for name in &self.key {
+            let base = crate::base_field_name(name.trim());
+            if !out.iter().any(|k| k == base) {
+                out.push(base.to_string());
+            }
+        }
+        out
+    }
+
+    /// Whether this is an operator/client override the system must keep.
+    pub fn is_override(&self) -> bool {
+        self.disabled || self.source == KeySource::Declared
+    }
+
+    fn validate(&self, schema: &NamespaceSchema) -> Result<(), String> {
+        if self.disabled {
+            return Ok(());
+        }
+        if self.key.is_empty() {
+            return Err("layout.key must name at least one field".into());
+        }
+        if self.key.len() > MAX_LAYOUT_KEY_COLUMNS {
+            return Err(format!(
+                "layout.key holds at most {MAX_LAYOUT_KEY_COLUMNS} fields, got {}",
+                self.key.len()
+            ));
+        }
+        for name in &self.key {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                return Err("layout.key holds an empty field name".into());
+            }
+            let base = crate::base_field_name(trimmed);
+            // `a.keyword.raw` would resolve through `a.keyword`, whose own
+            // base is `a`: the bounds could not describe the column a
+            // filter on it resolves to, so refuse it outright.
+            if crate::base_field_name(base) != base {
+                return Err(format!(
+                    "layout.key field {name:?}: at most one .keyword/.raw suffix"
+                ));
+            }
+            for candidate in [trimmed, base] {
+                if schema.store_only(candidate) {
+                    return Err(format!(
+                        "layout.key field {name:?} is store-only (indexed: false)"
+                    ));
+                }
+                let declared = schema
+                    .fields
+                    .get(candidate)
+                    .and_then(|f| f.field_type.as_ref())
+                    .and_then(|t| t.as_str())
+                    .map(|t| t.to_ascii_lowercase());
+                if let Some(t) = declared {
+                    if matches!(
+                        t.as_str(),
+                        "vector" | "sparse_vector" | "geo_point" | "geopoint"
+                    ) {
+                        return Err(format!(
+                            "layout.key field {name:?} has type {t:?}; only filterable \
+                             scalar fields can be a clustering key"
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Whole-segment retention policy (ILM equivalent, #708).
 ///
 /// Segments whose `max(field)` is older than `now - max_age` are dropped from
@@ -850,6 +987,11 @@ pub struct NamespaceSchema {
     /// Time-window segment partitioning & compaction policy (#709).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_partition: Option<TimePartitionConfig>,
+    /// Declared segment layout (G2/G3 phase A). `None` keeps today's
+    /// behaviour exactly: no per-segment key bounds are recorded and no
+    /// manifest entry changes. See [`LayoutConfig`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<LayoutConfig>,
     /// Whole-segment retention policy (ILM equivalent, #708).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retention: Option<RetentionPolicy>,
@@ -1056,6 +1198,59 @@ impl NamespaceSchema {
             .unwrap_or(DEFAULT_TIME_FIELD)
     }
 
+    /// Declared clustering-key columns ([`LayoutConfig::key_columns`]);
+    /// empty when the namespace declares no layout (today's behaviour).
+    /// `time_partition`'s key, the time field, is tracked separately in
+    /// `ManifestEntry::time_bounds` as before.
+    pub fn layout_key_columns(&self) -> Vec<String> {
+        self.layout
+            .as_ref()
+            .map(LayoutConfig::key_columns)
+            .unwrap_or_default()
+    }
+
+    /// This schema with `key` applied as the system-chosen (learned)
+    /// layout, through the same `layout` member an override uses, with its
+    /// provenance. `Ok(None)` when an override (a declared key or
+    /// `disabled`) is in place: the system never replaces one. `Err` when
+    /// the key is not a valid clustering key for this schema.
+    pub fn with_learned_layout(
+        &self,
+        key: Vec<String>,
+        applied_at_ms: i64,
+        evidence: Option<String>,
+    ) -> Result<Option<NamespaceSchema>, String> {
+        if self.layout.as_ref().is_some_and(LayoutConfig::is_override) {
+            return Ok(None);
+        }
+        let layout = LayoutConfig {
+            key,
+            source: KeySource::Learned {
+                applied_at_ms,
+                evidence,
+            },
+            disabled: false,
+        };
+        layout.validate(self)?;
+        Ok(Some(NamespaceSchema {
+            layout: Some(layout),
+            ..self.clone()
+        }))
+    }
+
+    /// `incoming` as it should be stored over `self`: a schema sent without
+    /// `layout` keeps a system-chosen (learned) layout, so a client
+    /// updating analyzers does not erase what Kosha learned. A `layout` in
+    /// `incoming` (a pin or `disabled`) always wins.
+    pub fn keep_learned_layout(&self, mut incoming: NamespaceSchema) -> NamespaceSchema {
+        if incoming.layout.is_none() {
+            if let Some(layout) = self.layout.as_ref().filter(|l| !l.is_override()) {
+                incoming.layout = Some(layout.clone());
+            }
+        }
+        incoming
+    }
+
     /// The fields that declare a server-side embedding model. Empty for every
     /// schema that does not opt in.
     pub fn embedded_fields(&self) -> impl Iterator<Item = (&String, &EmbeddingSpec)> {
@@ -1167,6 +1362,9 @@ impl NamespaceSchema {
         }
         if let Some(ref tp) = self.time_partition {
             tp.validate()?;
+        }
+        if let Some(ref layout) = self.layout {
+            layout.validate(self)?;
         }
         if let Some(ref retention) = self.retention {
             retention.validate()?;

@@ -301,6 +301,19 @@ caches regardless and only read per scrape.
 | `kosha_retention_bytes_expired_total` | counter | Approximate segment bytes expired by whole-segment retention policies |
 | `kosha_retention_oldest_retained_timestamp_seconds` | gauge | Oldest retained segment timestamp (epoch seconds) across namespaces with a retention policy |
 
+## Filtered-search segments (G3 learned-key evidence)
+
+| Metric | Type | Description |
+| --- | --- | --- |
+| `kosha_search_filtered_segments_opened_total` | counter | Segments opened by searches with a filter |
+| `kosha_search_filtered_segments_wasted_total` | counter | Segments opened by searches with a filter where the filter matched no live document |
+| `kosha_search_filtered_segments_pruned_total` | counter | Segments ruled out before opening by manifest bounds or footer stats, in searches with a filter |
+
+Per-field, per-namespace counts of the same (plus queries and documents matched / total)
+are kept in memory on each query pod (`kosha_query::filter_field_stats`, at most 10,000
+namespaces × 64 fields) as the evidence a learned clustering key is chosen from; they carry
+no Prometheus label.
+
 ## Overhead
 
 Recording is atomic adds only, with no locks on the search path (unless namespace labels are

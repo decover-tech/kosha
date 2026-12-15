@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
 
+pub mod filter_field_stats;
 mod hll;
 mod quantile;
 pub mod rerank;
@@ -8134,8 +8135,14 @@ pub struct SearchPhaseStats {
     pub wand_segments_skipped: usize,
     /// Segments skipped before opening because their footer's column stats
     /// put every value outside the query's `range` (#702), where the filter
-    /// blooms alone would have kept them.
+    /// blooms alone would have kept them, or because the manifest entry's
+    /// `time_bounds` / clustering-key bounds (`ManifestEntry::key_bounds`,
+    /// G3) ruled the filter out before the footer was read.
     pub segments_pruned_by_range: usize,
+    /// Segments opened on the main scoring path whose filter then matched
+    /// no live document ("wasted opens", G3 learned-key evidence; see
+    /// [`filter_field_stats`]).
+    pub segments_opened_no_filter_match: usize,
     /// Whether segments shared one top-k floor and were visited in
     /// descending order of their score ceiling (issue #248). Only plain
     /// ranked lexical queries over more than one segment do.
@@ -8249,6 +8256,8 @@ struct OpenStatsCollector {
     wand_segments_skipped: AtomicUsize,
     /// See [`SearchPhaseStats::segments_pruned_by_range`].
     segments_pruned_by_range: AtomicUsize,
+    /// See [`SearchPhaseStats::segments_opened_no_filter_match`].
+    segments_opened_no_filter_match: AtomicUsize,
     /// See [`SearchPhaseStats::and_join_early_exits`].
     and_join_early_exits: AtomicUsize,
     /// See [`SearchPhaseStats::and_join_members_past_cap`].
@@ -10956,6 +10965,9 @@ impl Searcher {
         };
         if filter_set.as_ref().is_some_and(|set| set.is_empty()) {
             // The bloom said "maybe"; the real answer is no document here.
+            open_stats
+                .segments_opened_no_filter_match
+                .fetch_add(1, Ordering::Relaxed);
             return Ok(None);
         }
         // A sparse pre-filter also lets the single-term walk skip whole
@@ -15352,6 +15364,9 @@ impl Searcher {
             open_stats.wand_segments_skipped.load(Ordering::Relaxed);
         phase_stats.segments_pruned_by_range =
             open_stats.segments_pruned_by_range.load(Ordering::Relaxed);
+        phase_stats.segments_opened_no_filter_match = open_stats
+            .segments_opened_no_filter_match
+            .load(Ordering::Relaxed);
         phase_stats.and_join_early_exits = open_stats.and_join_early_exits.load(Ordering::Relaxed);
         phase_stats.and_join_members_past_cap =
             open_stats.and_join_members_past_cap.load(Ordering::Relaxed);
@@ -20986,6 +21001,7 @@ mod tests {
     use kosha_core::{DocumentId, Field, ManifestEntry, SegmentId, SortOrder};
     use kosha_segment::SegmentWriter;
 
+    mod key_bounds_pruning;
     mod knn_plan_prune;
     mod knn_plan_two_stage;
 
@@ -21265,6 +21281,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             });
             manifest.remember_segment_footer(footer);
         }
@@ -21304,6 +21321,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             });
             manifest.remember_segment_footer(footer);
         }
@@ -21603,6 +21621,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -21713,6 +21732,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -21837,6 +21857,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -21936,6 +21957,7 @@ mod tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    key_bounds: None,
                 })
                 .collect(),
             segment_footers: Default::default(),
@@ -22187,6 +22209,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             });
         }
         (
@@ -22400,6 +22423,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             });
         }
         let query = serde_json::from_value(serde_json::json!({
@@ -22449,6 +22473,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             });
         }
         let mut query = mk_query("", 10);
@@ -22807,6 +22832,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             });
         }
         let manifest = Manifest {
@@ -22978,6 +23004,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             });
         }
         let manifest = Manifest {
@@ -23772,6 +23799,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -23831,6 +23859,7 @@ mod tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    key_bounds: None,
                 },
                 ManifestEntry {
                     segment_id: SegmentId("s2".into()),
@@ -23838,6 +23867,7 @@ mod tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    key_bounds: None,
                 },
             ],
             segment_footers: Default::default(),
@@ -23916,6 +23946,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             });
         }
         let manifest = Manifest {
@@ -24016,6 +24047,7 @@ mod tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    key_bounds: None,
                 },
                 ManifestEntry {
                     segment_id: SegmentId("s2".into()),
@@ -24023,6 +24055,7 @@ mod tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    key_bounds: None,
                 },
             ],
             segment_footers: Default::default(),
@@ -24111,6 +24144,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             });
         }
         (
@@ -24613,6 +24647,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -24678,6 +24713,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -24901,6 +24937,7 @@ mod tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    key_bounds: None,
                 },
                 ManifestEntry {
                     segment_id: SegmentId("s2".into()),
@@ -24908,6 +24945,7 @@ mod tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    key_bounds: None,
                 },
             ],
             segment_footers: Default::default(),
@@ -25039,6 +25077,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             }],
             ..Default::default()
         };
@@ -25140,6 +25179,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: true,
+                key_bounds: None,
             }],
             ..Default::default()
         };
@@ -25255,6 +25295,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -25337,6 +25378,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -25406,6 +25448,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -25506,6 +25549,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -25645,6 +25689,7 @@ mod tests {
             size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
+            key_bounds: None,
         });
 
         // Verify the dilution math holds before trusting the rest of the
@@ -25688,6 +25733,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             });
         }
 
@@ -25806,6 +25852,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             });
         }
         let manifest = Manifest {
@@ -26406,6 +26453,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             });
         }
         let manifest = Manifest {
@@ -26532,6 +26580,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             });
         }
         let manifest = Manifest {
@@ -26643,6 +26692,7 @@ mod tests {
             size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
+            key_bounds: None,
         });
 
         const DECOYS: usize = 50;
@@ -26662,6 +26712,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             });
         }
 
@@ -26765,6 +26816,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -26851,6 +26903,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -26945,6 +26998,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -27078,6 +27132,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -27152,6 +27207,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -27245,6 +27301,7 @@ mod tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    key_bounds: None,
                 })
                 .collect(),
             segment_footers: Default::default(),
@@ -27403,6 +27460,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -27495,6 +27553,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -27555,6 +27614,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -27623,6 +27683,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -27725,6 +27786,7 @@ mod tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    key_bounds: None,
                 },
                 ManifestEntry {
                     segment_id: SegmentId("s-miss".into()),
@@ -27732,6 +27794,7 @@ mod tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    key_bounds: None,
                 },
             ],
             segment_footers: Default::default(),
@@ -27787,6 +27850,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -27856,6 +27920,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -27918,6 +27983,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -27972,6 +28038,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             });
         }
         manifest
@@ -28222,6 +28289,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -28363,6 +28431,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -28543,6 +28612,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -28712,6 +28782,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -28827,6 +28898,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -28890,6 +28962,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -29039,6 +29112,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -29112,6 +29186,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -29306,6 +29381,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -29365,6 +29441,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -29490,6 +29567,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -29589,6 +29667,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -29743,6 +29822,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -29823,6 +29903,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -29886,6 +29967,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -29963,6 +30045,7 @@ mod tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    key_bounds: None,
                 },
                 ManifestEntry {
                     segment_id: SegmentId("s2".into()),
@@ -29970,6 +30053,7 @@ mod tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    key_bounds: None,
                 },
                 ManifestEntry {
                     segment_id: SegmentId("s3".into()),
@@ -29977,6 +30061,7 @@ mod tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    key_bounds: None,
                 },
             ],
             segment_footers: Default::default(),
@@ -30083,6 +30168,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             });
         }
         let manifest = Manifest {
@@ -30183,6 +30269,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -30272,6 +30359,7 @@ mod columnar_filter_tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             });
         }
         Manifest {
@@ -30468,6 +30556,7 @@ mod columnar_eval_differential_tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             });
         }
         Manifest {
@@ -30802,6 +30891,7 @@ mod columnar_eval_differential_tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             });
         }
         let mut m = Manifest {
@@ -31102,6 +31192,7 @@ mod corpus_stats_tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -31134,6 +31225,7 @@ mod corpus_stats_tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             });
             let key = corpus_key(&ns, &with_tail);
             assert!(key.3);
@@ -31251,6 +31343,7 @@ mod corpus_stats_tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             });
         }
         (manifest, locations)
@@ -32922,6 +33015,7 @@ mod rrf_tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             });
         }
         (manifest, locations)
@@ -33559,6 +33653,7 @@ mod rrf_tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             });
         }
         let searcher = Searcher::new(dir.clone());
@@ -33853,6 +33948,7 @@ mod analyzer_tests {
             size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
+            key_bounds: None,
         });
     }
 
@@ -33906,6 +34002,7 @@ mod analyzer_tests {
             size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
+            key_bounds: None,
         });
         let unicode = schema(&["standard@2"], &[]).resolve().unwrap();
         add_segment(
@@ -34299,6 +34396,7 @@ mod field_tests {
             size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
+            key_bounds: None,
         });
     }
 
@@ -34625,6 +34723,7 @@ mod field_tests {
             size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
+            key_bounds: None,
         });
         // A segment written with the field index switched off.
         add_segment(
@@ -34911,6 +35010,7 @@ mod field_tests {
             size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
+            key_bounds: None,
         });
 
         // Direct inverted open fails loudly.
@@ -35307,6 +35407,7 @@ mod limit_per_tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             });
         }
         (manifest, locations)
@@ -35824,6 +35925,7 @@ mod rank_by_tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             });
         }
         (manifest, locations)
@@ -36467,6 +36569,7 @@ mod rank_by_tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    key_bounds: None,
                 }],
                 ..Default::default()
             };
@@ -36645,6 +36748,7 @@ mod rank_by_tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             });
         }
         let manifest = Manifest {
@@ -36849,6 +36953,7 @@ mod fuzzy_tests {
             size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
+            key_bounds: None,
         });
     }
 
@@ -37424,6 +37529,7 @@ mod nested_attribute_tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             });
             manifest.remember_segment_footer(footer);
         }
@@ -37844,6 +37950,7 @@ mod prefix_filter_tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             });
         }
         let manifest = Manifest {
@@ -38175,6 +38282,7 @@ mod prefix_filter_tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             });
         }
         let manifest = Manifest {
@@ -38437,6 +38545,7 @@ mod metric_aggregation_tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             });
             manifest.remember_segment_footer(footer);
         }
@@ -40248,6 +40357,7 @@ mod vector_column_tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    key_bounds: None,
                 })
                 .collect(),
             segment_footers: Default::default(),
@@ -41077,6 +41187,7 @@ mod filtered_knn_tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             });
         }
         Corpus {
@@ -41385,6 +41496,7 @@ mod filtered_knn_tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             });
         }
         let manifest = Manifest {
@@ -41997,6 +42109,7 @@ mod sort_keys_tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             });
         }
         let manifest = Manifest {
@@ -42346,6 +42459,7 @@ mod knn_rabitq_depth_tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             });
             docs.extend(segment);
         }
@@ -42916,6 +43030,7 @@ mod aggregation_identity_tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             });
         }
         let manifest = Manifest {
@@ -43296,6 +43411,7 @@ mod aggregation_identity_tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             });
             manifest.remember_segment_footer(footer);
         }
@@ -43412,6 +43528,7 @@ mod aggregation_identity_tests {
                 size_bytes: None,
                 time_bounds: footer.time_bounds.as_ref().map(|tb| [tb.min_ms, tb.max_ms]),
                 inverted_prefix_index: footer.inverted_prefix_index,
+                key_bounds: None,
             });
             manifest.remember_segment_footer(footer);
 
@@ -43726,6 +43843,7 @@ mod unseen_bm25_pruning_tests {
                         size_bytes: None,
                         time_bounds: None,
                         inverted_prefix_index: footer.inverted_prefix_index,
+                        key_bounds: None,
                     });
                 }
                 Manifest {
@@ -43967,6 +44085,7 @@ mod unseen_bm25_pruning_tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    key_bounds: None,
                 },
                 ManifestEntry {
                     segment_id: s1,
@@ -43974,6 +44093,7 @@ mod unseen_bm25_pruning_tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    key_bounds: None,
                 },
             ],
             tombstones,
@@ -44095,6 +44215,7 @@ mod unseen_bm25_pruning_tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             }],
             schema: Some(schema),
             ..Default::default()
@@ -44183,6 +44304,7 @@ mod unseen_bm25_pruning_tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             }],
             schema: Some(schema),
             ..Default::default()
@@ -44290,6 +44412,7 @@ mod unseen_bm25_pruning_tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             }],
             schema: Some(schema),
             ..Default::default()
@@ -44386,6 +44509,7 @@ mod unseen_bm25_pruning_tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             }],
             schema: Some(schema),
             ..Default::default()
@@ -44488,6 +44612,7 @@ mod unseen_bm25_pruning_tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    key_bounds: None,
                 },
                 ManifestEntry {
                     segment_id: s1,
@@ -44495,6 +44620,7 @@ mod unseen_bm25_pruning_tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    key_bounds: None,
                 },
             ],
             schema: Some(schema.clone()),
@@ -44639,6 +44765,7 @@ mod unseen_bm25_pruning_tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             }],
             schema: Some(schema),
             ..Default::default()

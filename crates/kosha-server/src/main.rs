@@ -16815,9 +16815,7 @@ fn delete_in(
             .filter(|e| {
                 // Prune segments whose manifest time bounds or cached footer
                 // column stats cannot overlap the delete filter (#702).
-                let bounds_ok = e.time_bounds.is_none_or(|b| {
-                    kosha_core::manifest_entry_may_match_range(filter, time_field, b)
-                });
+                let bounds_ok = kosha_core::manifest_entry_may_match(filter, time_field, e);
                 let footer_ok = manifest
                     .segment_footer(&e.segment_id)
                     .is_none_or(|f| kosha_core::footer_stats_may_match(filter, f));
@@ -17590,6 +17588,14 @@ fn search_post_in(
                 phases.score_wall_ms,
                 result.knn_degraded_segments.unwrap_or(0),
             );
+            record_filter_field_stats(
+                state,
+                &ns,
+                manifest,
+                search_query,
+                &phases,
+                result.total_hits,
+            );
             if state.pinned_pool {
                 state.pinning.qps.record(&ns.0);
             }
@@ -17911,6 +17917,7 @@ fn search_plan(
         })),
         "filter": query.filter.is_some().then(|| serde_json::json!({
             "segments_pruned_by_range": phases.segments_pruned_by_range,
+            "segments_opened_no_filter_match": phases.segments_opened_no_filter_match,
         })),
         "segments_opened": phases.open_cold + phases.open_cached,
         "unindexed_docs_scored": result.exhaustive_search_count,
@@ -18487,6 +18494,7 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
                 phases.score_wall_ms,
                 result.knn_degraded_segments.unwrap_or(0),
             );
+            record_filter_field_stats(state, &ns, manifest, &query, &phases, result.total_hits);
             state.record_search_access(&ns, manifest, &query, &phases, &hydration);
             state.record_cache_reads(&ns, manifest, &query, &phases, cache_read_at);
             #[cfg(feature = "s3")]
@@ -18889,6 +18897,40 @@ fn handle_put_schema_with_ns(
         "changed": changed,
         "changes": changes,
     }))
+}
+
+/// One served search's filter evidence for learned clustering keys (G3):
+/// per-field counters in [`kosha_query::filter_field_stats`] (in memory,
+/// bounded) and the pod-wide `kosha_search_filtered_segments_*` counters.
+/// Searches without a filter record nothing.
+fn record_filter_field_stats(
+    state: &AppState,
+    ns: &NamespaceId,
+    manifest: &kosha_core::Manifest,
+    query: &SearchQuery,
+    phases: &kosha_query::SearchPhaseStats,
+    total_hits: usize,
+) {
+    if !query.has_prunable_filter() {
+        return;
+    }
+    let outcome = kosha_query::filter_field_stats::SearchFilterOutcome {
+        segments_opened: (phases.open_cold + phases.open_cached) as u64,
+        wasted_opens: phases.segments_opened_no_filter_match as u64,
+        segments_pruned: phases.segments_pruned_by_range as u64,
+        docs_matched: total_hits as u64,
+        docs_total: manifest
+            .segments
+            .iter()
+            .map(|e| u64::from(e.doc_count))
+            .sum(),
+    };
+    state.metrics.record_filtered_search(
+        outcome.segments_opened,
+        outcome.wasted_opens,
+        outcome.segments_pruned,
+    );
+    kosha_query::filter_field_stats::record(&ns.0, query, outcome);
 }
 
 /// Set `schema` on every shard of sharded root `ns` and publish the shards
@@ -22754,6 +22796,7 @@ fn manifest_from_footers(footers: Vec<kosha_core::Footer>) -> kosha_core::Manife
             size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
+            key_bounds: None,
         });
         segment_footers.insert(footer.segment_id.clone(), std::sync::Arc::new(footer));
     }
@@ -23544,6 +23587,12 @@ fn log_search_timing(
         knn_rescore.push_str(&format!(
             " segments_pruned_by_range={}",
             phases.segments_pruned_by_range
+        ));
+    }
+    if phases.segments_opened_no_filter_match > 0 {
+        knn_rescore.push_str(&format!(
+            " segments_opened_no_filter_match={}",
+            phases.segments_opened_no_filter_match
         ));
     }
     println!(
@@ -26423,6 +26472,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -30662,6 +30712,7 @@ mod tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    key_bounds: None,
                 },
                 kosha_core::ManifestEntry {
                     segment_id: kosha_core::SegmentId("seg-2".into()),
@@ -30669,6 +30720,7 @@ mod tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    key_bounds: None,
                 },
                 kosha_core::ManifestEntry {
                     segment_id: kosha_core::SegmentId("seg-3".into()),
@@ -30676,6 +30728,7 @@ mod tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    key_bounds: None,
                 },
             ],
             segment_footers: Default::default(),
@@ -33360,6 +33413,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             }],
             segment_footers: HashMap::new(),
             footer_crc32: Default::default(),
@@ -33788,6 +33842,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             }],
             segment_footers: HashMap::new(),
             footer_crc32: Default::default(),
@@ -33850,6 +33905,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
             }],
             segment_footers: HashMap::new(),
             footer_crc32: Default::default(),

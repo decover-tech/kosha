@@ -807,7 +807,8 @@ impl TailSegment {
             }
         }
         if let Some((segment_id, footer)) = &self.segment {
-            let mut entry = ManifestEntry::from_footer(footer, manifest.effective_time_field());
+            let mut entry = ManifestEntry::from_footer(footer, manifest.effective_time_field())
+                .with_key_bounds(footer, &manifest.layout_key_columns());
             entry.segment_id = segment_id.clone();
             manifest.segments.push(entry);
             manifest.remember_segment_footer(Arc::clone(footer));

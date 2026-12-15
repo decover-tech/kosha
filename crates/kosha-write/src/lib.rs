@@ -1925,11 +1925,9 @@ impl Indexer {
         let mut segments_pruned = 0usize;
         let time_field = state.manifest.effective_time_field().to_string();
         for entry in &state.manifest.segments {
-            if let Some(bounds) = entry.time_bounds {
-                if !kosha_core::manifest_entry_may_match_range(filter, &time_field, bounds) {
-                    segments_pruned += 1;
-                    continue;
-                }
+            if !kosha_core::manifest_entry_may_match(filter, &time_field, entry) {
+                segments_pruned += 1;
+                continue;
             }
             let seg_dir = state
                 .manifest
@@ -3859,7 +3857,9 @@ impl Indexer {
                 replacements.len()
             ],
         });
-        let entry = ManifestEntry::from_footer(&footer, &time_field).with_size_bytes(size_bytes);
+        let entry = ManifestEntry::from_footer(&footer, &time_field)
+            .with_key_bounds(&footer, &state.manifest.layout_key_columns())
+            .with_size_bytes(size_bytes);
         state.manifest.segments.push(entry);
         state.manifest.remember_segment_footer(footer);
         state.manifest.version += 1;
@@ -4118,7 +4118,9 @@ impl Indexer {
                 replacements.len()
             ],
         });
-        let entry = ManifestEntry::from_footer(&footer, &time_field).with_size_bytes(size_bytes);
+        let entry = ManifestEntry::from_footer(&footer, &time_field)
+            .with_key_bounds(&footer, &state.manifest.layout_key_columns())
+            .with_size_bytes(size_bytes);
         state.manifest.segments.push(entry);
         state.manifest.remember_segment_footer(footer);
         state.manifest.version += 1;
@@ -4816,8 +4818,9 @@ impl Indexer {
                 }
                 state.known = true;
                 state.manifest.version += 1;
-                let entry =
-                    ManifestEntry::from_footer(&footer, &time_field).with_size_bytes(size_bytes);
+                let entry = ManifestEntry::from_footer(&footer, &time_field)
+                    .with_key_bounds(&footer, &state.manifest.layout_key_columns())
+                    .with_size_bytes(size_bytes);
                 state.manifest.segments.push(entry);
                 state.manifest.remember_segment_footer(footer);
             }
@@ -5142,7 +5145,9 @@ impl Indexer {
 
         state.known = true;
         state.manifest.version += 1;
-        let entry = ManifestEntry::from_footer(&footer, &time_field).with_size_bytes(size_bytes);
+        let entry = ManifestEntry::from_footer(&footer, &time_field)
+            .with_key_bounds(&footer, &state.manifest.layout_key_columns())
+            .with_size_bytes(size_bytes);
         state.manifest.segments.push(entry);
         state.manifest.remember_segment_footer(footer);
         Ok(())
@@ -5894,6 +5899,7 @@ impl Indexer {
             let merged_segment_id = seg_id.clone();
             if let Some(footer) = footer {
                 let entry = ManifestEntry::from_footer(&footer, &time_field)
+                    .with_key_bounds(&footer, &state.manifest.layout_key_columns())
                     .with_size_bytes(output_size_bytes);
                 state.manifest.segments.push(entry);
                 state.manifest.remember_segment_footer(footer);
@@ -6209,6 +6215,33 @@ impl Indexer {
         self.set_schema_inner(namespace, schema, false)
     }
 
+    /// Apply `key` as the system-chosen clustering key of `namespace`
+    /// (G3 learned keys), through the same schema path an override takes,
+    /// with its provenance. `Ok(false)` when an override (a declared key or
+    /// `disabled`) is in place or nothing changed. A sharded root's caller
+    /// applies it to every shard as the schema route does.
+    pub fn apply_learned_layout(
+        &self,
+        namespace: &NamespaceId,
+        key: Vec<String>,
+        evidence: Option<String>,
+    ) -> Result<bool, KoshaError> {
+        let current = self
+            .manifest_cloned(namespace)
+            .and_then(|m| m.schema)
+            .unwrap_or_default();
+        let applied_at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
+        match current
+            .with_learned_layout(key, applied_at_ms, evidence)
+            .map_err(|e| KoshaError::InvalidQuery(format!("invalid learned layout: {e}")))?
+        {
+            Some(schema) => self.set_schema(namespace, schema),
+            None => Ok(false),
+        }
+    }
+
     /// Sets the initial schema of a newly created namespace (allows choosing
     /// any valid `embedding.distance_metric`, which is fixed from creation
     /// onward, #815).
@@ -6234,6 +6267,12 @@ impl Indexer {
         let (existing_known, current) = {
             let st = handle.state.lock().unwrap();
             (st.known, st.manifest.schema.clone())
+        };
+        // A schema sent without `layout` keeps the system-chosen (learned)
+        // clustering key (G3); a `layout` override always replaces it.
+        let schema = match current.as_ref() {
+            Some(current) => current.keep_learned_layout(schema),
+            None => schema,
         };
         // Distance metric is fixed at namespace creation (#815): any change on
         // an existing namespace is a 400 (even with zero documents).
@@ -12755,6 +12794,7 @@ mod tests {
             size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
+            key_bounds: None,
         });
         segment
     }
@@ -15716,6 +15756,7 @@ mod tests {
             size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
+            key_bounds: None,
         });
         mixed_manifest.segments.push(kosha_core::ManifestEntry {
             segment_id: s_cos,
@@ -15723,6 +15764,7 @@ mod tests {
             size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
+            key_bounds: None,
         });
         idx.restore_manifest(mixed_ns.clone(), mixed_manifest);
         let err = idx

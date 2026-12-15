@@ -34,8 +34,9 @@ pub mod split;
 pub mod tenancy;
 pub use analysis::{
     AnalysisConfig, AnalyzerSpec, DistanceMetric, DynamicMappingMode, EmbeddingSpec, FieldSchema,
-    NamespaceEmbeddingSpec, NamespaceSchema, Pinning, RetentionPolicy, SegmentAnalysis,
-    TimePartitionConfig, TokenFilterSpec, TokenizerKind, MAX_PINNED_REPLICAS,
+    KeySource, LayoutConfig, NamespaceEmbeddingSpec, NamespaceSchema, Pinning, RetentionPolicy,
+    SegmentAnalysis, TimePartitionConfig, TokenFilterSpec, TokenizerKind, MAX_LAYOUT_KEY_COLUMNS,
+    MAX_PINNED_REPLICAS,
 };
 pub use docset::{check_filter, evaluate_filter, DocSet};
 pub use fields::{FieldBoost, FieldIndex, FieldStats, ALL_FIELD};
@@ -5423,13 +5424,24 @@ fn geo_distance_may_match(columns: &[FilterColumnMeta], geo: &GeoDistanceFilter)
 }
 
 fn range_may_match(columns: &[FilterColumnMeta], field: &str, bound: &RangeBound) -> bool {
-    let find = |kind| find_column(columns, field, kind);
-    if let Some(column) = find(FilterColumnKind::Integer) {
-        integer_range_may_match(&column.stats, bound)
-    } else if let Some(column) = find(FilterColumnKind::Float) {
-        float_range_may_match(&column.stats, bound)
-    } else if let Some(column) = find(FilterColumnKind::String) {
-        string_range_may_match(&column.stats, bound)
+    range_stats_may_match(
+        |kind| find_column(columns, field, kind).map(|c| &c.stats),
+        bound,
+    )
+}
+
+/// [`range_may_match`] over a stats lookup, shared with the manifest-level
+/// clustering-key bounds ([`key_bounds_may_match`]).
+fn range_stats_may_match<'a>(
+    find: impl Fn(FilterColumnKind) -> Option<&'a FilterColumnStats>,
+    bound: &RangeBound,
+) -> bool {
+    if let Some(stats) = find(FilterColumnKind::Integer) {
+        integer_range_may_match(stats, bound)
+    } else if let Some(stats) = find(FilterColumnKind::Float) {
+        float_range_may_match(stats, bound)
+    } else if let Some(stats) = find(FilterColumnKind::String) {
+        string_range_may_match(stats, bound)
     } else {
         true
     }
@@ -5641,6 +5653,170 @@ pub fn manifest_entry_may_match_range(
     manifest_range_may_match_inner(filter, time_field, bounds)
 }
 
+/// Every pre-footer prune of one manifest entry (#702, G3 phase A): its
+/// `time_bounds` on `time_field` ([`manifest_entry_may_match_range`]) and
+/// its declared clustering-key bounds ([`key_bounds_may_match`]). Returns
+/// `false` only when one of them proves no document of the segment can
+/// match `filter`. Shared by search planning, scoring and delete-by-query.
+pub fn manifest_entry_may_match(
+    filter: &FilterClause,
+    time_field: &str,
+    entry: &ManifestEntry,
+) -> bool {
+    if let Some(bounds) = entry.time_bounds {
+        if !manifest_entry_may_match_range(filter, time_field, bounds) {
+            return false;
+        }
+    }
+    match entry.key_bounds.as_deref() {
+        Some(bounds) => key_bounds_may_match(filter, bounds),
+        None => true,
+    }
+}
+
+/// Whether a segment whose declared clustering-key columns have `bounds`
+/// ([`ManifestEntry::key_bounds`]) could hold a document matching
+/// `filter`. Judges `range`, `term` and `terms` on key fields with the
+/// footer's own leaf predicates ([`range_stats_may_match`],
+/// [`term_stats_may_match`]), combines `bool` like
+/// [`segment_filter_may_match`], and keeps the segment for everything else,
+/// for any field that is not a key, and (as
+/// [`manifest_entry_may_match_range`]) for any filter holding a pattern
+/// clause, so a numeric-pattern HTTP 400 is never masked.
+pub fn key_bounds_may_match(filter: &FilterClause, bounds: &[KeyColumnBounds]) -> bool {
+    if bounds.is_empty() || contains_pattern_clause(filter) {
+        return true;
+    }
+    key_bounds_may_match_inner(filter, bounds)
+}
+
+/// `field`'s `kind` bounds when `field` is covered by `bounds`: its base
+/// name is a recorded key, so every column the footer could resolve it to
+/// (`field` itself, then its base name) was recorded and [`find_column`]'s
+/// exact-then-base lookup picks the same column here as in the footer.
+/// `None` for an uncovered field, which therefore never prunes.
+fn key_bounds_stats<'a>(
+    bounds: &'a [KeyColumnBounds],
+    field: &str,
+    kind: FilterColumnKind,
+) -> Option<&'a FilterColumnStats> {
+    let base = base_field_name(field);
+    if !bounds.iter().any(|b| base_field_name(&b.name) == base) {
+        return None;
+    }
+    let named = |name: &str| {
+        bounds
+            .iter()
+            .find(|b| b.kind == kind && b.name == name)
+            .map(|b| &b.stats)
+    };
+    named(field).or_else(|| (base.len() != field.len()).then(|| named(base)).flatten())
+}
+
+fn key_bounds_may_match_inner(filter: &FilterClause, bounds: &[KeyColumnBounds]) -> bool {
+    match filter {
+        FilterClause::Range { range } => {
+            range.is_empty()
+                || range.iter().any(|(field, bound)| {
+                    range_stats_may_match(|kind| key_bounds_stats(bounds, field, kind), bound)
+                })
+        }
+        FilterClause::Term { term } => {
+            term.is_empty()
+                || term.iter().any(|(field, value)| {
+                    term_stats_may_match(
+                        |kind| key_bounds_stats(bounds, field, kind),
+                        std::slice::from_ref(value),
+                    )
+                })
+        }
+        FilterClause::Terms { terms } => {
+            terms.is_empty()
+                || terms.iter().any(|(field, values)| {
+                    term_stats_may_match(|kind| key_bounds_stats(bounds, field, kind), values)
+                })
+        }
+        FilterClause::Bool { bool: b } => {
+            for child in &b.must {
+                if !key_bounds_may_match_inner(child, bounds) {
+                    return false;
+                }
+            }
+            if !b.should.is_empty() && b.minimum_should_match > 0 {
+                let matching = b
+                    .should
+                    .iter()
+                    .filter(|c| key_bounds_may_match_inner(c, bounds))
+                    .count();
+                if matching < b.minimum_should_match {
+                    return false;
+                }
+            }
+            // must_not cannot prove a segment has no matches.
+            true
+        }
+        _ => true,
+    }
+}
+
+/// Whether a column whose stats `find(kind)` returns could hold one of
+/// `values` under `term`/`terms`, resolving the field as
+/// `kosha_segment::filter_eval::mark_equal` does: the string column if
+/// there is one, else the integer column, else the float column. Exact:
+/// a value outside a column's `[min, max]` is not in it. A value that does
+/// not parse as the column's type, unknown bounds, a column that may hold
+/// list values (#206, see [`string_list_free`]) or non-finite floats keep
+/// the segment.
+fn term_stats_may_match<'a>(
+    find: impl Fn(FilterColumnKind) -> Option<&'a FilterColumnStats>,
+    values: &[String],
+) -> bool {
+    if let Some(stats) = find(FilterColumnKind::String) {
+        let (Some(FilterStatValue::String(min)), Some(FilterStatValue::String(max))) =
+            (&stats.min, &stats.max)
+        else {
+            return true;
+        };
+        if !string_list_free(min, max) {
+            return true;
+        }
+        values
+            .iter()
+            .any(|v| min.as_str() <= v.as_str() && v.as_str() <= max.as_str())
+    } else if let Some(stats) = find(FilterColumnKind::Integer) {
+        let (Some(FilterStatValue::Integer(min)), Some(FilterStatValue::Integer(max))) =
+            (&stats.min, &stats.max)
+        else {
+            return true;
+        };
+        values.iter().any(|v| match v.trim().parse::<i64>() {
+            Ok(x) => *min <= x && x <= *max,
+            Err(_) => true,
+        })
+    } else if let Some(stats) = find(FilterColumnKind::Float) {
+        if stats.non_finite {
+            return true;
+        }
+        let as_f64 = |v: &Option<FilterStatValue>| match v {
+            Some(FilterStatValue::Float(f)) => Some(*f),
+            Some(FilterStatValue::Integer(i)) => Some(*i as f64),
+            _ => None,
+        };
+        let (Some(min), Some(max)) = (as_f64(&stats.min), as_f64(&stats.max)) else {
+            return true;
+        };
+        // Same JSON round-trip widening as `float_range_may_match`.
+        let (min, max) = (min.next_down().next_down(), max.next_up().next_up());
+        values.iter().any(|v| match v.trim().parse::<f64>() {
+            Ok(x) if x.is_nan() => false,
+            Ok(x) => min <= x && x <= max,
+            Err(_) => true,
+        })
+    } else {
+        true
+    }
+}
+
 fn manifest_range_may_match_inner(
     filter: &FilterClause,
     time_field: &str,
@@ -5682,6 +5858,22 @@ fn manifest_range_may_match_inner(
     }
 }
 
+/// Whether a string column whose dictionary spans `[min, max]` provably
+/// holds no list value (#206): every term's first byte lies between those
+/// of `min` and `max`, so when both fall on the same side of `[` and above
+/// ASCII whitespace (and below the lead bytes of Unicode whitespace) no
+/// term can start, even after trimming, with `[`.
+fn string_list_free(min: &str, max: &str) -> bool {
+    let first = |s: &str| s.as_bytes().first().copied();
+    match (first(min), first(max)) {
+        (Some(lo), Some(hi)) => {
+            ((b'!'..b'[').contains(&lo) && (b'!'..b'[').contains(&hi))
+                || ((b'\\'..0x80).contains(&lo) && (b'\\'..0x80).contains(&hi))
+        }
+        _ => false,
+    }
+}
+
 fn string_range_may_match(stats: &FilterColumnStats, bound: &RangeBound) -> bool {
     // Chronological date pruning when every value in the column parsed as a
     // date and every supplied range bound parses as a date or epoch-ms (#702).
@@ -5705,15 +5897,7 @@ fn string_range_may_match(stats: &FilterColumnStats, bound: &RangeBound) -> bool
     // lies between those of min and max, so when both fall on the same
     // side of `[` and above ASCII whitespace (and below the lead bytes of
     // Unicode whitespace) no value can start, even after trimming, with `[`.
-    let first = |s: &str| s.as_bytes().first().copied();
-    let list_free = match (first(min), first(max)) {
-        (Some(lo), Some(hi)) => {
-            ((b'!'..b'[').contains(&lo) && (b'!'..b'[').contains(&hi))
-                || ((b'\\'..0x80).contains(&lo) && (b'\\'..0x80).contains(&hi))
-        }
-        _ => false,
-    };
-    if !list_free {
+    if !string_list_free(min, max) {
         return true;
     }
     let (min, max) = (min.as_str(), max.as_str());
@@ -5748,6 +5932,116 @@ pub struct ManifestEntry {
     /// in Round 1 without an extra footer round trip.
     #[serde(default, rename = "ipx", skip_serializing_if = "std::ops::Not::not")]
     pub inverted_prefix_index: bool,
+    /// Value bounds of the namespace's declared clustering-key columns
+    /// (`NamespaceSchema::layout`, G3 phase A), copied from the footer's
+    /// column stats when the segment was written. Omitted (0 B) when the
+    /// namespace declares no layout and on every older segment; a missing
+    /// entry means "unknown" and never prunes. See [`KeyColumnBounds`].
+    #[serde(default, rename = "ck", skip_serializing_if = "Option::is_none")]
+    pub key_bounds: Option<Vec<KeyColumnBounds>>,
+}
+
+/// One filter column's bounds in [`ManifestEntry::key_bounds`]: the subset
+/// of its footer [`FilterColumnStats`] that segment pruning reads (min,
+/// max, non-finite flag, chronological epoch bounds). Self-describing by
+/// name and kind, so the bounds stay true for their segment whatever later
+/// happens to the namespace's layout or field types.
+///
+/// For a declared key `k`, every footer column named `k`, `k.keyword` or
+/// `k.raw` is recorded (all kinds, with or without known bounds), so a
+/// filter on any of those names resolves to the same column here as in the
+/// footer ([`find_column`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "RawKeyColumnBounds", into = "RawKeyColumnBounds")]
+pub struct KeyColumnBounds {
+    pub name: String,
+    pub kind: FilterColumnKind,
+    /// Only `min`, `max`, `non_finite`, `min_epoch_ms` and `max_epoch_ms`
+    /// are kept; the counters are zero.
+    pub stats: FilterColumnStats,
+}
+
+/// Compact wire form of [`KeyColumnBounds`] (short keys, empty bounds
+/// omitted) so a manifest entry grows by tens of bytes per column.
+#[derive(Serialize, Deserialize)]
+struct RawKeyColumnBounds {
+    #[serde(rename = "n")]
+    name: String,
+    #[serde(rename = "k")]
+    kind: FilterColumnKind,
+    #[serde(default, rename = "lo", skip_serializing_if = "Option::is_none")]
+    min: Option<FilterStatValue>,
+    #[serde(default, rename = "hi", skip_serializing_if = "Option::is_none")]
+    max: Option<FilterStatValue>,
+    #[serde(default, rename = "nf", skip_serializing_if = "std::ops::Not::not")]
+    non_finite: bool,
+    #[serde(default, rename = "ms", skip_serializing_if = "Option::is_none")]
+    epoch_ms: Option<[i64; 2]>,
+}
+
+impl From<RawKeyColumnBounds> for KeyColumnBounds {
+    fn from(raw: RawKeyColumnBounds) -> Self {
+        Self {
+            name: raw.name,
+            kind: raw.kind,
+            stats: FilterColumnStats {
+                min: raw.min,
+                max: raw.max,
+                non_finite: raw.non_finite,
+                min_epoch_ms: raw.epoch_ms.map(|[lo, _]| lo),
+                max_epoch_ms: raw.epoch_ms.map(|[_, hi]| hi),
+                ..FilterColumnStats::default()
+            },
+        }
+    }
+}
+
+impl From<KeyColumnBounds> for RawKeyColumnBounds {
+    fn from(b: KeyColumnBounds) -> Self {
+        Self {
+            name: b.name,
+            kind: b.kind,
+            min: b.stats.min,
+            max: b.stats.max,
+            non_finite: b.stats.non_finite,
+            epoch_ms: b
+                .stats
+                .min_epoch_ms
+                .zip(b.stats.max_epoch_ms)
+                .map(|(lo, hi)| [lo, hi]),
+        }
+    }
+}
+
+/// The [`KeyColumnBounds`] of every `footer` filter column whose
+/// [`base_field_name`] is one of `key_columns` (already base names, see
+/// `LayoutConfig::key_columns`). `None` when no key is declared, the
+/// segment is row-format (`filters.bin`), or it holds no key column.
+pub fn footer_key_bounds(footer: &Footer, key_columns: &[String]) -> Option<Vec<KeyColumnBounds>> {
+    if key_columns.is_empty() {
+        return None;
+    }
+    let columns = footer.filter_columns.as_deref()?;
+    let bounds: Vec<KeyColumnBounds> = columns
+        .iter()
+        .filter(|c| {
+            let base = base_field_name(&c.name);
+            key_columns.iter().any(|k| k == base)
+        })
+        .map(|c| KeyColumnBounds {
+            name: c.name.clone(),
+            kind: c.kind,
+            stats: FilterColumnStats {
+                min: c.stats.min.clone(),
+                max: c.stats.max.clone(),
+                non_finite: c.stats.non_finite,
+                min_epoch_ms: c.stats.min_epoch_ms,
+                max_epoch_ms: c.stats.max_epoch_ms,
+                ..FilterColumnStats::default()
+            },
+        })
+        .collect();
+    (!bounds.is_empty()).then_some(bounds)
 }
 
 impl ManifestEntry {
@@ -5758,7 +6052,16 @@ impl ManifestEntry {
             size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
+            key_bounds: None,
         }
+    }
+
+    /// Record the declared clustering-key bounds of `footer`'s segment
+    /// ([`footer_key_bounds`]). A no-op when `key_columns` is empty, so a
+    /// namespace without a layout writes exactly the entry it wrote before.
+    pub fn with_key_bounds(mut self, footer: &Footer, key_columns: &[String]) -> Self {
+        self.key_bounds = footer_key_bounds(footer, key_columns);
+        self
     }
 
     /// Build a manifest entry from a freshly finalized segment footer,
@@ -5776,6 +6079,7 @@ impl ManifestEntry {
             size_bytes: None,
             time_bounds,
             inverted_prefix_index: footer.inverted_prefix_index,
+            key_bounds: None,
         }
     }
 
@@ -6080,6 +6384,15 @@ impl Manifest {
         self.schema
             .as_ref()
             .map_or(analysis::DEFAULT_TIME_FIELD, |s| s.effective_time_field())
+    }
+
+    /// Declared clustering-key columns (`NamespaceSchema::layout_key_columns`),
+    /// empty without a layout.
+    pub fn layout_key_columns(&self) -> Vec<String> {
+        self.schema
+            .as_ref()
+            .map(|s| s.layout_key_columns())
+            .unwrap_or_default()
     }
 
     /// True if any segment in this manifest carries persisted `time_bounds`.
@@ -7667,11 +7980,16 @@ impl SearchQuery {
 
     /// Whether a manifest entry's persisted `time_bounds` allows this query's
     /// range filters to match, without opening or fetching `footer.json` (#702).
+    ///
+    /// Also consults the entry's declared clustering-key bounds
+    /// ([`ManifestEntry::key_bounds`], G3 phase A) through
+    /// [`manifest_entry_may_match`], so every pre-footer check site prunes
+    /// on the same predicate. An entry without either keeps the segment.
     pub fn manifest_entry_may_match_range(&self, time_field: &str, entry: &ManifestEntry) -> bool {
-        let Some(bounds) = entry.time_bounds else {
+        if entry.time_bounds.is_none() && entry.key_bounds.is_none() {
             return true;
-        };
-        self.filters_may_match(|filter| manifest_entry_may_match_range(filter, time_field, bounds))
+        }
+        self.filters_may_match(|filter| manifest_entry_may_match(filter, time_field, entry))
     }
 
     /// True when `entry` is definitely ruled out by its manifest `time_bounds`
@@ -9599,6 +9917,7 @@ mod tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    key_bounds: None,
                 })
                 .collect(),
             segment_footers: Default::default(),
@@ -11588,5 +11907,448 @@ mod id_and_uuid_tests {
         assert!(json.contains(r#""size_bytes":98765"#), "{json}");
         let decoded: ManifestEntry = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded.size_bytes, Some(98_765));
+    }
+}
+
+#[cfg(test)]
+mod key_bounds_tests {
+    //! G3 phase A: `ManifestEntry::key_bounds` wire format, recording, and
+    //! the manifest-level predicate ([`key_bounds_may_match`]).
+    use super::*;
+    use serde_json::json;
+
+    fn stats(min: Option<FilterStatValue>, max: Option<FilterStatValue>) -> FilterColumnStats {
+        FilterColumnStats {
+            values: 9,
+            docs: 9,
+            distinct: 9,
+            min,
+            max,
+            ..FilterColumnStats::default()
+        }
+    }
+
+    fn s(v: &str) -> Option<FilterStatValue> {
+        Some(FilterStatValue::String(v.into()))
+    }
+
+    fn i(v: i64) -> Option<FilterStatValue> {
+        Some(FilterStatValue::Integer(v))
+    }
+
+    fn fl(v: f64) -> Option<FilterStatValue> {
+        Some(FilterStatValue::Float(v))
+    }
+
+    fn footer(columns: Vec<(&str, FilterColumnKind, FilterColumnStats)>) -> Footer {
+        let mut footer: Footer = serde_json::from_value(serde_json::json!({
+            "segment_id": "s", "doc_count": 9, "total_field_length": 0,
+            "avg_field_length": 0.0, "bm25_params": {"k1": 1.2, "b": 0.75},
+            "created_at": ""}))
+        .unwrap();
+        footer.filter_columns = Some(
+            columns
+                .into_iter()
+                .enumerate()
+                .map(|(id, (name, kind, stats))| FilterColumnMeta {
+                    name: name.into(),
+                    kind,
+                    id: id as u32,
+                    bytes: 0,
+                    pack_offset: None,
+                    stats,
+                })
+                .collect(),
+        );
+        footer
+    }
+
+    fn keys(k: &[&str]) -> Vec<String> {
+        LayoutConfig {
+            key: k.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        }
+        .key_columns()
+    }
+
+    fn clause(json: serde_json::Value) -> FilterClause {
+        serde_json::from_value(json).unwrap()
+    }
+
+    fn entry_for(f: &Footer, k: &[&str]) -> ManifestEntry {
+        ManifestEntry::from_footer(f, "@timestamp").with_key_bounds(f, &keys(k))
+    }
+
+    fn may(entry: &ManifestEntry, json: serde_json::Value) -> bool {
+        manifest_entry_may_match(&clause(json), "@timestamp", entry)
+    }
+
+    #[test]
+    fn without_a_layout_the_entry_and_its_json_are_unchanged() {
+        let f = footer(vec![(
+            "cat",
+            FilterColumnKind::String,
+            stats(s("a"), s("m")),
+        )]);
+        let plain = ManifestEntry::from_footer(&f, "@timestamp");
+        let with_none = plain.clone().with_key_bounds(&f, &[]);
+        assert!(with_none.key_bounds.is_none());
+        let json = serde_json::to_string(&with_none).unwrap();
+        assert_eq!(json, serde_json::to_string(&plain).unwrap());
+        assert!(!json.contains("ck"), "{json}");
+        // An old manifest entry (no `ck`) parses to "unknown".
+        let old: ManifestEntry =
+            serde_json::from_str(r#"{"segment_id":"s","doc_count":3,"tb":[1,2]}"#).unwrap();
+        assert!(old.key_bounds.is_none());
+        assert!(may(&old, serde_json::json!({"term": {"cat": "zzz"}})));
+        // A schema without `layout` serializes as before.
+        let schema = NamespaceSchema {
+            time_partition: Some(TimePartitionConfig {
+                field: None,
+                window_secs: 3600,
+                sort_within_segment: true,
+                split_late_events: true,
+                max_windows_per_flush: 8,
+            }),
+            ..Default::default()
+        };
+        assert!(!serde_json::to_string(&schema).unwrap().contains("layout"));
+        assert!(schema.layout_key_columns().is_empty());
+    }
+
+    #[test]
+    fn key_bounds_wire_form_is_compact_and_round_trips() {
+        let mut date = stats(s("2026-01-01T00:00:00Z"), s("2026-01-02T00:00:00Z"));
+        date.min_epoch_ms = Some(1_767_225_600_000);
+        date.max_epoch_ms = Some(1_767_312_000_000);
+        let mut nonfinite = stats(fl(0.5), fl(2.5));
+        nonfinite.non_finite = true;
+        let f = footer(vec![
+            ("cat", FilterColumnKind::String, stats(s("c00"), s("c09"))),
+            ("n", FilterColumnKind::Integer, stats(i(-5), i(1_000))),
+            ("x", FilterColumnKind::Float, nonfinite),
+            ("d", FilterColumnKind::String, date),
+            ("long", FilterColumnKind::String, stats(None, None)),
+            ("other", FilterColumnKind::String, stats(s("a"), s("b"))),
+        ]);
+        let e = entry_for(&f, &["cat", "n", "x", "d", "long"]);
+        let json = serde_json::to_string(&e).unwrap();
+        assert!(
+            json.contains(
+                r#""ck":[{"n":"cat","k":"string","lo":"c00","hi":"c09"},{"n":"n","k":"integer","lo":-5,"hi":1000},{"n":"x","k":"float","lo":0.5,"hi":2.5,"nf":true},{"n":"d","k":"string","lo":"2026-01-01T00:00:00Z","hi":"2026-01-02T00:00:00Z","ms":[1767225600000,1767312000000]},{"n":"long","k":"string"}]"#
+            ),
+            "{json}"
+        );
+        assert!(!json.contains("other"), "a non-key column is not recorded");
+        let back: ManifestEntry = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.key_bounds, e.key_bounds);
+        // Size of the addition [measured here]: printed for the handoff.
+        let plain = serde_json::to_string(&ManifestEntry::from_footer(&f, "@timestamp")).unwrap();
+        eprintln!(
+            "key bounds add {} B to a {} B entry (5 columns)",
+            json.len() - plain.len(),
+            plain.len()
+        );
+    }
+
+    #[test]
+    fn footer_key_bounds_records_every_variant_of_a_key_and_nothing_else() {
+        let f = footer(vec![
+            ("tag", FilterColumnKind::String, stats(s("t1"), s("t2"))),
+            (
+                "tag.keyword",
+                FilterColumnKind::String,
+                stats(s("k1"), s("k2")),
+            ),
+            ("tag.raw", FilterColumnKind::Integer, stats(i(1), i(2))),
+            (
+                "tag.keyword.raw",
+                FilterColumnKind::String,
+                stats(s("z"), s("z")),
+            ),
+            ("tagx", FilterColumnKind::String, stats(s("a"), s("a"))),
+        ]);
+        // Declaring `tag.keyword` declares `tag`.
+        for declared in [["tag"], ["tag.keyword"]] {
+            let names: Vec<String> = footer_key_bounds(&f, &keys(&declared))
+                .unwrap()
+                .into_iter()
+                .map(|b| b.name)
+                .collect();
+            assert_eq!(names, ["tag", "tag.keyword", "tag.raw"]);
+        }
+        assert!(footer_key_bounds(&f, &keys(&["absent"])).is_none());
+        let mut row = f.clone();
+        row.filter_columns = None;
+        assert!(footer_key_bounds(&row, &keys(&["tag"])).is_none());
+    }
+
+    #[test]
+    fn term_terms_and_range_prune_on_key_bounds() {
+        let mut date = stats(s("2026-01-05T00:00:00Z"), s("2026-01-06T00:00:00Z"));
+        date.min_epoch_ms = Some(1_767_571_200_000);
+        date.max_epoch_ms = Some(1_767_657_600_000);
+        let f = footer(vec![
+            ("cat", FilterColumnKind::String, stats(s("c10"), s("c19"))),
+            ("n", FilterColumnKind::Integer, stats(i(100), i(199))),
+            ("x", FilterColumnKind::Float, stats(fl(1.0), fl(2.0))),
+            ("d", FilterColumnKind::String, date),
+            ("g", FilterColumnKind::String, stats(s("g0"), s("g1"))),
+        ]);
+        let e = entry_for(&f, &["cat", "n", "x", "d"]);
+        // String term / terms, including `.keyword` falling back to `cat`.
+        assert!(may(&e, json!({"term": {"cat": "c15"}})));
+        assert!(may(&e, json!({"term": {"cat": "c10"}})));
+        assert!(may(&e, json!({"term": {"cat": "c19"}})));
+        assert!(!may(&e, json!({"term": {"cat": "c20"}})));
+        assert!(!may(&e, json!({"term": {"cat.keyword": "c09"}})));
+        assert!(!may(&e, json!({"terms": {"cat": ["a", "c2", "d"]}})));
+        assert!(may(&e, json!({"terms": {"cat": ["a", "c11"]}})));
+        // Integer: wrong-type values never prune.
+        assert!(!may(&e, json!({"term": {"n": "200"}})));
+        assert!(may(&e, json!({"term": {"n": " 150 "}})));
+        assert!(may(&e, json!({"term": {"n": "abc"}})));
+        assert!(may(&e, json!({"term": {"n": "150.5"}})));
+        assert!(!may(&e, json!({"range": {"n": {"gte": "200"}}})));
+        assert!(!may(&e, json!({"range": {"n": {"lt": "100"}}})));
+        assert!(may(&e, json!({"range": {"n": {"lte": "100"}}})));
+        // Float.
+        assert!(may(&e, json!({"term": {"x": "1.5"}})));
+        assert!(may(&e, json!({"term": {"x": "2"}})));
+        assert!(!may(&e, json!({"term": {"x": "2.5"}})));
+        assert!(!may(&e, json!({"term": {"x": "NaN"}})));
+        assert!(may(&e, json!({"term": {"x": "one"}})));
+        assert!(!may(&e, json!({"range": {"x": {"gt": "2.0001"}}})));
+        // Date: chronological range, exact-string term.
+        assert!(!may(
+            &e,
+            json!({"range": {"d": {"gte": "2026-01-07T00:00:00Z"}}})
+        ));
+        assert!(may(
+            &e,
+            json!({"range": {"d": {"gte": "2026-01-05T12:00:00+02:00"}}})
+        ));
+        assert!(!may(&e, json!({"term": {"d": "2026-01-07T00:00:00Z"}})));
+        // A field that is not a key never prunes, whatever its stats say.
+        assert!(may(&e, json!({"term": {"g": "zzz"}})));
+        assert!(may(&e, json!({"term": {"missing": "1"}})));
+        // Term fields are OR'd: one possible alternative keeps it.
+        assert!(may(&e, json!({"term": {"cat": "zzz", "g": "zzz"}})));
+        assert!(!may(&e, json!({"term": {"cat": "zzz", "n": "5"}})));
+        // bool: must AND, should with minimum_should_match, must_not never.
+        assert!(!may(
+            &e,
+            json!({"bool": {"must": [{"term": {"cat": "c11"}}, {"term": {"n": "5"}}]}})
+        ));
+        assert!(may(
+            &e,
+            json!({"bool": {"must_not": [{"term": {"cat": "c11"}}]}})
+        ));
+        assert!(!may(
+            &e,
+            json!({"bool": {"must_not": [], "should": [{"term": {"cat": "a"}}, {"term": {"n": "5"}}], "minimum_should_match": 1}})
+        ));
+        assert!(may(
+            &e,
+            json!({"bool": {"should": [{"term": {"cat": "a"}}, {"term": {"n": "150"}}], "minimum_should_match": 1}})
+        ));
+        assert!(!may(
+            &e,
+            json!({"bool": {"should": [{"term": {"cat": "a"}}, {"term": {"n": "150"}}], "minimum_should_match": 2}})
+        ));
+        assert!(may(
+            &e,
+            json!({"bool": {"should": [{"term": {"cat": "a"}}], "minimum_should_match": 0}})
+        ));
+        // A pattern clause anywhere keeps the segment (numeric-pattern 400s).
+        assert!(may(
+            &e,
+            json!({"bool": {"must": [{"term": {"cat": "zzz"}}, {"prefix": {"n": {"value": "1"}}}]}})
+        ));
+        // Other clause types never prune.
+        assert!(may(&e, json!({"exists": {"field": "cat"}})));
+        assert!(may(&e, json!({"match_all": {}})));
+    }
+
+    #[test]
+    fn unprovable_bounds_keep_the_segment() {
+        let mut nonfinite = stats(fl(1.0), fl(2.0));
+        nonfinite.non_finite = true;
+        let f = footer(vec![
+            // A list value (#206): `[` sorts below letters, elements are
+            // not bounded by min/max.
+            (
+                "cat",
+                FilterColumnKind::String,
+                stats(s("[\"a\",\"z\"]"), s("c19")),
+            ),
+            ("long", FilterColumnKind::String, stats(None, s("m"))),
+            ("x", FilterColumnKind::Float, nonfinite),
+            ("n", FilterColumnKind::Integer, stats(None, None)),
+        ]);
+        let e = entry_for(&f, &["cat", "long", "x", "n"]);
+        assert!(may(&e, json!({"term": {"cat": "z"}})));
+        assert!(may(&e, json!({"term": {"long": "zzz"}})));
+        assert!(may(&e, json!({"term": {"x": "99"}})));
+        assert!(may(&e, json!({"range": {"x": {"gte": "99"}}})));
+        assert!(may(&e, json!({"term": {"n": "99"}})));
+    }
+
+    /// The column a filter field resolves to is the footer's: exact name
+    /// first, then the base name, and the string column before numeric
+    /// ones for `term` (as `mark_equal`), integer before float before
+    /// string for `range` (as `mark_in_range`).
+    #[test]
+    fn a_field_resolves_to_the_same_column_as_in_the_footer() {
+        let f = footer(vec![
+            ("tag", FilterColumnKind::String, stats(s("t1"), s("t2"))),
+            (
+                "tag.keyword",
+                FilterColumnKind::String,
+                stats(s("k1"), s("k2")),
+            ),
+            ("mix", FilterColumnKind::String, stats(s("a"), s("b"))),
+            ("mix", FilterColumnKind::Integer, stats(i(1), i(2))),
+        ]);
+        let e = entry_for(&f, &["tag", "mix"]);
+        assert!(may(&e, json!({"term": {"tag.keyword": "k1"}})));
+        assert!(!may(&e, json!({"term": {"tag.keyword": "t1"}})));
+        assert!(may(&e, json!({"term": {"tag": "t1"}})));
+        assert!(!may(&e, json!({"term": {"tag": "k1"}})));
+        // `tag.raw` has no column of its own: it falls back to `tag`.
+        assert!(!may(&e, json!({"term": {"tag.raw": "k1"}})));
+        // `term` on `mix` reads the string column only (5 is not in a..b).
+        assert!(!may(&e, json!({"term": {"mix": "1"}})));
+        assert!(may(&e, json!({"term": {"mix": "a"}})));
+        // `range` on `mix` reads the integer column.
+        assert!(may(&e, json!({"range": {"mix": {"gte": "2"}}})));
+        assert!(!may(&e, json!({"range": {"mix": {"gte": "3"}}})));
+        // A name two suffixes deep is not covered (its fallback, `tag.keyword`,
+        // is not described by `tag`'s bounds as a key column of its own).
+        assert!(may(&e, json!({"term": {"tag.keyword.raw": "zzz"}})));
+    }
+
+    /// Range pruning from manifest bounds is never stricter than the
+    /// footer's own (#702) on the same columns: random columns, random
+    /// range / bool filters over key and non-key fields.
+    #[test]
+    fn manifest_range_pruning_never_stricter_than_the_footer() {
+        let state = std::cell::Cell::new(0x9e37_79b9_7f4a_7c15u64);
+        let next = |n: u64| {
+            let v = state
+                .get()
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            state.set(v);
+            (v >> 33) % n
+        };
+        let fields = ["a", "a.keyword", "b", "c", "c.raw", "d"];
+        let kinds = [
+            FilterColumnKind::String,
+            FilterColumnKind::Integer,
+            FilterColumnKind::Float,
+        ];
+        let mut pruned = 0;
+        for _ in 0..4000 {
+            let mut columns = Vec::new();
+            for name in fields {
+                for kind in kinds {
+                    if next(3) != 0 {
+                        continue;
+                    }
+                    let (lo, hi) = (next(50) as i64, next(50) as i64);
+                    let (lo, hi) = (lo.min(hi), lo.max(hi));
+                    let st = match kind {
+                        FilterColumnKind::String => {
+                            stats(s(&format!("v{lo:02}")), s(&format!("v{hi:02}")))
+                        }
+                        FilterColumnKind::Integer => stats(i(lo), i(hi)),
+                        FilterColumnKind::Float => stats(fl(lo as f64), fl(hi as f64 + 0.5)),
+                    };
+                    columns.push((name, kind, st));
+                }
+            }
+            let f = footer(columns);
+            let e = entry_for(&f, &["a", "c"]);
+            let leaf = || {
+                let field = fields[next(fields.len() as u64) as usize];
+                let v = next(55);
+                let bound = if next(2) == 0 {
+                    serde_json::json!(v.to_string())
+                } else {
+                    serde_json::json!(format!("v{v:02}"))
+                };
+                let op = ["gte", "gt", "lte", "lt"][next(4) as usize];
+                serde_json::json!({"range": {field: {op: bound}}})
+            };
+            let filter = if next(2) == 0 {
+                leaf()
+            } else {
+                let must: Vec<_> = (0..next(3)).map(|_| leaf()).collect();
+                let should: Vec<_> = (0..next(3)).map(|_| leaf()).collect();
+                let msm = next(should.len() as u64 + 1);
+                serde_json::json!({"bool": {"must": must, "should": should, "minimum_should_match": msm}})
+            };
+            let c = clause(filter.clone());
+            let manifest = manifest_entry_may_match(&c, "@timestamp", &e);
+            let footer_says = footer_stats_may_match(&c, &f);
+            assert!(
+                manifest || !footer_says,
+                "manifest pruned what the footer keeps: {filter} over {:?}",
+                f.filter_columns
+            );
+            pruned += usize::from(!manifest);
+        }
+        assert!(pruned > 100, "vacuous: {pruned}");
+    }
+
+    #[test]
+    fn shard_merge_carries_key_bounds() {
+        let f = footer(vec![(
+            "cat",
+            FilterColumnKind::String,
+            stats(s("c1"), s("c2")),
+        )]);
+        let mut entry = entry_for(&f, &["cat"]);
+        entry.segment_id = SegmentId("seg-a".into());
+        let shard = Manifest {
+            version: 1,
+            segments: vec![entry.clone()],
+            ..Default::default()
+        };
+        let merged =
+            sharding::merge_shard_manifests(&Manifest::empty(1), &[Some(Arc::new(shard)), None]);
+        assert_eq!(merged.segments.len(), 1);
+        assert_eq!(merged.segments[0].key_bounds, entry.key_bounds);
+    }
+
+    #[test]
+    fn layout_validation() {
+        let schema = |layout: serde_json::Value| -> Result<(), String> {
+            let s: NamespaceSchema = serde_json::from_value(serde_json::json!({
+                "fields": {"emb": {"type": "vector"}, "loc": {"type": "geo_point"},
+                           "blob": {"type": "text", "indexed": false}},
+                "honours_indexed": true,
+                "layout": layout,
+            }))
+            .unwrap();
+            s.resolve().map(|_| ())
+        };
+        assert!(schema(json!({"key": ["matter_id"]})).is_ok());
+        assert!(schema(json!({"key": ["a", "b.keyword", "c", "d"]})).is_ok());
+        assert!(schema(json!({"key": []})).is_err());
+        assert!(schema(json!({"key": ["a", "b", "c", "d", "e"]})).is_err());
+        assert!(schema(json!({"key": [" "]})).is_err());
+        assert!(schema(json!({"key": ["emb"]})).is_err());
+        assert!(schema(json!({"key": ["loc"]})).is_err());
+        assert!(schema(json!({"key": ["blob"]})).is_err());
+        assert!(schema(json!({"key": ["a.keyword.raw"]})).is_err());
+        assert!(schema(json!({"disabled": true})).is_ok());
+        let off: NamespaceSchema =
+            serde_json::from_value(json!({"layout": {"key": ["a"], "disabled": true}})).unwrap();
+        assert!(off.layout_key_columns().is_empty());
+        let s: NamespaceSchema =
+            serde_json::from_value(json!({"layout": {"key": ["a.keyword", "a", "b"]}})).unwrap();
+        assert_eq!(s.layout_key_columns(), ["a", "b"]);
     }
 }
