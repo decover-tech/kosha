@@ -1,3 +1,4 @@
+mod clustered_merge;
 pub mod compaction;
 mod id_index;
 pub mod layout_compaction;
@@ -5407,6 +5408,8 @@ impl Indexer {
             segments_merged: first.segments_merged + live.segments_merged,
             merged_inputs,
             output: live.output,
+            outputs: live.outputs,
+            keep_local: live.keep_local,
         })
     }
 
@@ -5489,6 +5492,7 @@ impl Indexer {
             time_field,
             sort_by_time,
             input_dirs,
+            layout_cfg,
         ) = {
             let mut state = handle.state.lock().unwrap();
             if !state.known {
@@ -5558,6 +5562,11 @@ impl Indexer {
                     (entry.segment_id.clone(), dir)
                 })
                 .collect();
+            let layout_cfg = state
+                .manifest
+                .schema
+                .as_ref()
+                .and_then(|s| s.layout.clone());
             (
                 plan,
                 tombstones,
@@ -5567,6 +5576,7 @@ impl Indexer {
                 time_field,
                 sort_by_time,
                 input_dirs,
+                layout_cfg,
             )
         };
 
@@ -5583,6 +5593,28 @@ impl Indexer {
 
         after_plan();
         fail::fail_point!("compaction.planned");
+
+        // G2 phase B: a clustered plan (levels, trivial move, rewrite).
+        if let Some(pl) = plan.layout.clone() {
+            return self.compact_clustered(
+                namespace,
+                &handle,
+                &plan,
+                pl,
+                clustered_merge::Snapshot {
+                    tombstones,
+                    bm25_params,
+                    segments_before,
+                    analysis,
+                    time_field,
+                    input_dirs,
+                    dead_inputs,
+                    layout: layout_cfg,
+                },
+                vector_index,
+            );
+        }
+        let _ = layout_cfg;
 
         // ── Merge I/O with state lock released (DESIGN.md §7.1) ──────────
         let ns_dir = self.data_dir.join(&namespace.0);
@@ -6041,7 +6073,9 @@ impl Indexer {
             segments_after,
             segments_merged: old_segment_ids.len(),
             merged_inputs: old_segment_ids,
+            outputs: output_segment_id.iter().cloned().collect(),
             output: output_segment_id,
+            keep_local: Vec::new(),
         })
     }
 
@@ -11951,6 +11985,112 @@ mod tests {
     /// lands the delete deterministically instead of racing real threads
     /// against merge I/O timing that's too fast in a test fixture to hit
     /// reliably.
+    /// G2 phase B: a clustered merge cuts several outputs; a delete that
+    /// lands mid-merge must follow each document into the output it was
+    /// copied to (the global-sequence map partitioned by output), and every
+    /// other document must stay live exactly once.
+    #[test]
+    fn clustered_merge_carries_a_mid_merge_delete_into_the_right_output() {
+        let dir =
+            std::env::temp_dir().join(format!("kosha-test-clustered-carry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ns = NamespaceId("cl".into());
+        let policy = CompactionPolicy {
+            max_mergeable_docs: 0,
+            max_segments_per_merge: 32,
+            min_mergeable_segments: 2,
+            trigger_mergeable_segments: 4,
+            max_merged_segment_bytes: 0,
+            tombstone_ratio_bp: None,
+            layout: crate::layout_compaction::LayoutPolicy::on(),
+        };
+        let idx = Indexer::new(dir.clone())
+            .with_wal(false)
+            .with_compaction_policy(policy.clone());
+        idx.set_initial_schema(
+            &ns,
+            kosha_core::NamespaceSchema {
+                layout: Some(kosha_core::LayoutConfig {
+                    key: vec!["k".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for flush in 0..4i64 {
+            let docs = (0..25i64)
+                .map(|i| Document {
+                    id: DocumentId(format!("d{flush}-{i}")),
+                    fields: vec![
+                        Field::text("title", "hello"),
+                        Field::integer("k", i * 4 + flush),
+                        Field::keyword("odd", if (i * 4 + flush) % 7 == 0 { "y" } else { "n" }),
+                    ],
+                })
+                .collect();
+            idx.index_documents(ns.clone(), docs).unwrap();
+            idx.flush_namespace(&ns).unwrap();
+        }
+        let before = idx.manifest(&ns).unwrap();
+        assert!(before
+            .segments
+            .iter()
+            .all(|e| e.level.as_ref().is_some_and(|t| t.level == 0)));
+        // About three outputs: the cap is a third of the inputs' bytes.
+        let total: u64 = before.segments.iter().filter_map(|e| e.size_bytes).sum();
+        let policy = CompactionPolicy {
+            max_merged_segment_bytes: total / 3,
+            ..policy
+        };
+        let filter: FilterClause = serde_json::from_str(r#"{"term": {"odd": "y"}}"#).unwrap();
+        let deleted = std::cell::Cell::new(0usize);
+        let result = idx
+            .compact_namespace_with_options_impl(&ns, CompactOptions::tiered(policy), || {
+                deleted.set(idx.delete_by_query(&ns, &before, &filter).unwrap());
+            })
+            .unwrap();
+        assert_eq!(deleted.get(), 15, "k in 0..100 divisible by 7");
+        assert!(result.merged);
+        assert!(result.outputs.len() >= 2, "{:?}", result.outputs);
+        assert_eq!(result.output.as_ref(), result.outputs.first());
+        let after = idx.manifest(&ns).unwrap();
+        assert_eq!(after.segments.len(), result.outputs.len());
+        let tombstones = idx.ns_handle(&ns).state.lock().unwrap().tombstones.clone();
+        let mut live = Vec::new();
+        let mut dead = Vec::new();
+        for e in &after.segments {
+            let tag = e.level.as_ref().unwrap();
+            assert_eq!(tag.level, 1);
+            let reader =
+                kosha_segment::SegmentReader::open(dir.join("cl").join(&e.segment_id.0)).unwrap();
+            for rec in reader.iter_doc_records_raw() {
+                let rec = rec.unwrap().record;
+                let k: i64 = rec
+                    .fields
+                    .iter()
+                    .find(|f| f.name == "k")
+                    .unwrap()
+                    .value
+                    .parse()
+                    .unwrap();
+                let is_dead = tombstones
+                    .get(&e.segment_id)
+                    .is_some_and(|t| t.contains(&rec.doc_seq));
+                if is_dead {
+                    dead.push(k);
+                } else {
+                    live.push(k);
+                }
+            }
+        }
+        dead.sort();
+        assert_eq!(dead, (0..100).filter(|k| k % 7 == 0).collect::<Vec<_>>());
+        live.sort();
+        assert_eq!(live, (0..100).filter(|k| k % 7 != 0).collect::<Vec<_>>());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn compact_carries_forward_a_delete_that_lands_mid_merge() {
         let dir = std::env::temp_dir().join("kosha-test-compact-tombstone-race");

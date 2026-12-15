@@ -367,6 +367,15 @@ pub struct CompactResult {
     /// The segment the merge produced, if it merged. `None` after a merge
     /// whose inputs held no live document: they only left the manifest.
     pub output: Option<SegmentId>,
+    /// Every segment the merge produced (`output` is the first). A
+    /// clustered merge (G2 phase B) cuts its output at the target size, so
+    /// it may write several; every other merge writes at most one.
+    pub outputs: Vec<SegmentId>,
+    /// Outputs the next merge of this namespace will likely read (an upper
+    /// level of a clustered layout): an indexer may keep their local copy
+    /// instead of evicting it, so the next job does not download them again
+    /// (RC2). Always a subset of `outputs`.
+    pub keep_local: Vec<SegmentId>,
 }
 
 impl CompactResult {
@@ -379,6 +388,8 @@ impl CompactResult {
             segments_merged: 0,
             merged_inputs: Vec::new(),
             output: None,
+            outputs: Vec::new(),
+            keep_local: Vec::new(),
         }
     }
 }
@@ -484,6 +495,9 @@ pub fn needs_compaction(manifest: &Manifest, policy: &CompactionPolicy) -> bool 
     if crate::layout_compaction::uses_arrival(manifest, policy) {
         return crate::layout_compaction::arrival_needs_compaction(manifest, policy);
     }
+    if crate::layout_compaction::uses_levels(manifest, policy) {
+        return crate::layout_compaction::levelled_needs_compaction(manifest, policy);
+    }
     mergeable_segment_count(manifest, policy) >= policy.trigger_mergeable_segments
 }
 
@@ -550,6 +564,16 @@ where
         && crate::layout_compaction::uses_arrival(manifest, &opts.policy)
     {
         return crate::layout_compaction::select_arrival(
+            manifest,
+            opts,
+            &candidates,
+            &mut segment_bytes,
+        );
+    }
+    if opts.mode == CompactMode::Tiered
+        && crate::layout_compaction::uses_levels(manifest, &opts.policy)
+    {
+        return crate::layout_compaction::select_levelled(
             manifest,
             opts,
             &candidates,

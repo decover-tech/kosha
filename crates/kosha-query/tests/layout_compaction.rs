@@ -215,3 +215,320 @@ fn arrival_neighbour_merges_keep_arrival_filters_prunable() {
     let windows = on.0.len() - 8;
     assert!(on.1 <= 2 * windows, "{} opens for {windows} windows", on.1);
 }
+
+// ─── Step 2: clustered levels ──────────────────────────────────────────────
+
+const DIM: usize = 8;
+
+fn vec_of(i: u64) -> Vec<f32> {
+    let mut r = Lcg(i.wrapping_mul(0x9E37_79B9) ^ 0x55);
+    (0..DIM)
+        .map(|_| (r.below(2000) as f32 / 1000.0) - 1.0)
+        .collect()
+}
+
+fn cdoc(i: u64, rng: &mut Lcg, version: u64) -> Document {
+    let mut d = doc(i, rng);
+    d.fields
+        .push(Field::vector("emb", vec_of(i * 31 + version)));
+    d.fields.push(Field::integer("ver", version as i64));
+    d
+}
+
+fn layout_schema(key: &[&str]) -> kosha_core::NamespaceSchema {
+    kosha_core::NamespaceSchema {
+        layout: Some(kosha_core::LayoutConfig {
+            key: key.iter().map(|k| k.to_string()).collect(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+struct Run {
+    dir: PathBuf,
+    idx: Indexer,
+    policy: CompactionPolicy,
+    /// Bytes written by flushes and by compaction (every segment ever
+    /// published, by its manifest size).
+    flushed: u64,
+    compacted: u64,
+}
+
+impl Run {
+    fn wa(&self) -> f64 {
+        (self.flushed + self.compacted) as f64 / self.flushed.max(1) as f64
+    }
+}
+
+/// Add the sizes of segments not seen before to (flushed, compacted).
+fn account(m: &Manifest, seen: &mut std::collections::HashSet<String>, acc: &mut (u64, u64)) {
+    for e in &m.segments {
+        if seen.insert(e.segment_id.0.clone()) {
+            let b = e.size_bytes.unwrap_or(0);
+            if e.segment_id.0.contains("-compact-") {
+                acc.1 += b;
+            } else {
+                acc.0 += b;
+            }
+        }
+    }
+}
+
+/// The same write history into a namespace: flushes of random sizes,
+/// re-indexed ids (new versions), delete-by-query, with the scheduler's
+/// tiered loop after every flush.
+fn write_history(
+    name: &str,
+    layout: LayoutPolicy,
+    key: Option<&[&str]>,
+    seg_cap: u64,
+    flushes: u64,
+) -> Run {
+    let dir = temp_dir(name);
+    let ns = NamespaceId("cl".into());
+    let mut p = policy(layout);
+    p.max_mergeable_docs = 0;
+    p.max_merged_segment_bytes = seg_cap;
+    let idx = Indexer::new(dir.clone())
+        .with_wal(false)
+        .with_compaction_policy(p.clone());
+    if let Some(key) = key {
+        idx.set_initial_schema(&ns, layout_schema(key)).unwrap();
+    }
+    let mut rng = Lcg(42);
+    let mut next = 0u64;
+    let mut seen = std::collections::HashSet::new();
+    let mut acc = (0u64, 0u64);
+    for flush in 0..flushes {
+        let n = 60 + rng.below(80);
+        let mut docs = Vec::new();
+        for _ in 0..n {
+            // One in eight writes re-indexes an existing id.
+            let id = if next > 100 && rng.below(8) == 0 {
+                rng.below(next)
+            } else {
+                next += 1;
+                next
+            };
+            docs.push(cdoc(id, &mut rng, flush));
+        }
+        idx.index_documents(ns.clone(), docs).unwrap();
+        idx.flush_namespace(&ns).unwrap();
+        account(&idx.manifest(&ns).unwrap(), &mut seen, &mut acc);
+        if flush % 7 == 3 {
+            let m = idx.manifest(&ns).unwrap();
+            let f: kosha_core::FilterClause = serde_json::from_value(serde_json::json!({
+                "bool": {"must": [
+                    {"term": {"lo": format!("v{}", flush % 8)}},
+                    {"range": {"amount": {"lt": "150000"}}}
+                ]}
+            }))
+            .unwrap();
+            idx.delete_by_query(&ns, &m, &f).unwrap();
+        }
+        settle(&idx, &ns, &p);
+        account(&idx.manifest(&ns).unwrap(), &mut seen, &mut acc);
+    }
+    Run {
+        dir,
+        idx,
+        policy: p,
+        flushed: acc.0,
+        compacted: acc.1,
+    }
+}
+
+fn level_report(m: &Manifest) -> BTreeMap<u8, usize> {
+    let mut out = BTreeMap::new();
+    for e in &m.segments {
+        *out.entry(e.level.as_ref().map_or(255, |t| t.level))
+            .or_default() += 1;
+    }
+    out
+}
+
+/// Every level >= 1 of the current epoch is non-overlapping, and every
+/// tagged segment's rows really lie in its key range.
+fn check_levels(run: &Run, ns: &NamespaceId, key: &[&str]) {
+    let m = run.idx.manifest(ns).unwrap();
+    let epoch = m.schema.as_ref().unwrap().layout.as_ref().unwrap().epoch;
+    let spec = kosha_core::layout::SortKeySpec::from_layout(
+        m.schema.as_ref().unwrap().layout.as_ref().unwrap(),
+    )
+    .unwrap();
+    let mut by_level: BTreeMap<u8, Vec<&kosha_core::layout::LevelTag>> = BTreeMap::new();
+    for e in &m.segments {
+        let Some(tag) = e.level.as_ref().filter(|t| t.epoch == epoch) else {
+            continue;
+        };
+        by_level.entry(tag.level).or_default().push(tag);
+        let reader =
+            kosha_segment::SegmentReader::open(m.segment_dir(&run.dir, ns, &e.segment_id)).unwrap();
+        let mut prev: Option<Vec<u8>> = None;
+        for rec in reader.iter_doc_records_raw() {
+            let rec = rec.unwrap();
+            let k = spec.sort_key(&rec.record.fields);
+            assert!(
+                k >= tag.lo && k <= tag.hi,
+                "{} row outside its range",
+                e.segment_id.0
+            );
+            if let Some(p) = &prev {
+                assert!(*p <= k, "{} not sorted", e.segment_id.0);
+            }
+            prev = Some(k);
+        }
+    }
+    for (level, mut tags) in by_level {
+        if level == 0 {
+            continue;
+        }
+        tags.sort_by(|a, b| a.lo.cmp(&b.lo));
+        for w in tags.windows(2) {
+            assert!(w[0].hi <= w[1].lo, "level {level} overlaps ({key:?})");
+        }
+    }
+}
+
+fn knn_query(i: u64, filter: Option<serde_json::Value>) -> serde_json::Value {
+    let mut q = serde_json::json!({
+        "query_text": "",
+        "max_results": 10,
+        "knn": {"field": "emb", "vector": vec_of(i * 7 + 3), "k": 10, "num_candidates": 10000, "exact": true},
+    });
+    if let Some(f) = filter {
+        q["knn"]["filter"] = f;
+    }
+    q
+}
+
+/// Random filters, keywords and exact kNN over the clustered namespace
+/// and the same history written with the switch off: identical answers.
+/// Returns (answers equal count, opens on, opens off) for key filters.
+fn compare(
+    on: &Run,
+    off: &Run,
+    key_filter: impl Fn(&mut Lcg) -> serde_json::Value,
+) -> (usize, usize) {
+    let ns = NamespaceId("cl".into());
+    let mon = on.idx.manifest(&ns).unwrap();
+    let moff = off.idx.manifest(&ns).unwrap();
+    let mut rng = Lcg(99);
+    let (mut opens_on, mut opens_off) = (0, 0);
+    for case in 0..120u64 {
+        let q = match case % 6 {
+            0 => filtered(key_filter(&mut rng)),
+            1 => filtered(
+                serde_json::json!({"range": {"amount": {"gte": (rng.below(900_000)).to_string(), "lt": (rng.below(900_000) + 100_000).to_string()}}}),
+            ),
+            2 => filtered(
+                serde_json::json!({"bool": {"must": [key_filter(&mut rng)], "must_not": [{"term": {"lo": "v1"}}]}}),
+            ),
+            3 => {
+                serde_json::json!({"query_text": "alpha", "max_results": 2000, "exact_total_hits": true})
+            }
+            4 => knn_query(case, None),
+            _ => knn_query(case, Some(key_filter(&mut rng))),
+        };
+        let (a, o_on) = search(&on.dir, &ns, &mon, q.clone());
+        let (b, o_off) = search(&off.dir, &ns, &moff, q.clone());
+        assert_eq!(a, b, "case {case}: {q}");
+        if case % 6 == 0 {
+            opens_on += o_on;
+            opens_off += o_off;
+        }
+    }
+    (opens_on, opens_off)
+}
+
+fn cust_term(rng: &mut Lcg) -> serde_json::Value {
+    serde_json::json!({"term": {"cust": format!("custodian-{:05}", rng.below(400))}})
+}
+
+/// Step 2, Single key: levels are non-overlapping and sorted, answers are
+/// identical to the unclustered run (filters, keywords, exact kNN with
+/// and without filters, deletes and re-indexed ids), and a key filter
+/// opens far fewer segments.
+#[test]
+fn clustered_single_key_levels_prune_and_answer_identically() {
+    columnar();
+    let ns = NamespaceId("cl".into());
+    // ~60 KB segments: about 4 flushes each.
+    let cap = 200_000;
+    let off = write_history("cl-off", LayoutPolicy::off(), None, cap, 120);
+    let on = write_history("cl-on", LayoutPolicy::on(), Some(&["cust"]), cap, 120);
+    let mon = on.idx.manifest(&ns).unwrap();
+    println!(
+        "single: on {} segments levels {:?} WA {:.2}; off {} segments WA {:.2}",
+        mon.segments.len(),
+        level_report(&mon),
+        on.wa(),
+        off.idx.manifest(&ns).unwrap().segments.len(),
+        off.wa()
+    );
+    check_levels(&on, &ns, &["cust"]);
+    let (o_on, o_off) = compare(&on, &off, cust_term);
+    println!("single: key-filter opens on {o_on} off {o_off} (20 queries)");
+    assert!(
+        o_on * 3 < o_off,
+        "clustering did not cut opens: {o_on} vs {o_off}"
+    );
+    for r in [&on, &off] {
+        let _ = std::fs::remove_dir_all(&r.dir);
+    }
+    let _ = (&on.policy, &off.policy);
+}
+
+fn amount_range(rng: &mut Lcg) -> serde_json::Value {
+    let lo = rng.below(1_000_000);
+    serde_json::json!({"range": {"amount": {"gte": lo.to_string(), "lt": (lo + 20_000).to_string()}}})
+}
+
+/// Step 2, Z-order on (cust, amount): `cust` values share the 10-byte
+/// prefix `custodian-`, so raw 8-byte images carry no `cust` information
+/// and the curve degenerates to `amount` order. Quantile normalisation
+/// (sampled at the epoch's first rewrite) restores pruning on `cust`
+/// while keeping it on `amount`. Answers identical in every variant.
+#[test]
+fn clustered_z_order_quantiles_separate_shared_prefixes() {
+    columnar();
+    let ns = NamespaceId("cl".into());
+    let cap = 200_000;
+    let off = write_history("z-off", LayoutPolicy::off(), None, cap, 120);
+    let mut rows = Vec::new();
+    for quantiles in [false, true] {
+        let mut lp = LayoutPolicy::on();
+        lp.quantiles = quantiles;
+        let on = write_history(
+            if quantiles { "z-q" } else { "z-raw" },
+            lp,
+            Some(&["cust", "amount"]),
+            cap,
+            120,
+        );
+        // Finish any rewrite the quantile epoch left behind.
+        settle(&on.idx, &ns, &on.policy);
+        let m = on.idx.manifest(&ns).unwrap();
+        let layout = m.schema.as_ref().unwrap().layout.clone().unwrap();
+        assert_eq!(layout.quantiles.is_some(), quantiles);
+        check_levels(&on, &ns, &["cust", "amount"]);
+        let (cust_on, cust_off) = compare(&on, &off, cust_term);
+        let (amt_on, amt_off) = compare(&on, &off, amount_range);
+        println!(
+            "z-order quantiles={quantiles}: epoch {} segments {} levels {:?}; cust-term opens {cust_on} (off {cust_off}); amount-range opens {amt_on} (off {amt_off})",
+            layout.epoch,
+            m.segments.len(),
+            level_report(&m)
+        );
+        rows.push((cust_on, amt_on, cust_off, amt_off));
+        let _ = std::fs::remove_dir_all(&on.dir);
+    }
+    let (raw, q) = (rows[0], rows[1]);
+    assert!(
+        q.0 * 2 < raw.0,
+        "quantiles did not help cust: {q:?} vs {raw:?}"
+    );
+    assert!(q.1 < q.3, "z-order lost amount pruning: {q:?}");
+    let _ = std::fs::remove_dir_all(&off.dir);
+}

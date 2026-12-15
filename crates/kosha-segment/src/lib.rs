@@ -16056,16 +16056,29 @@ impl SegmentReader {
     pub fn iter_doc_records_raw(
         &self,
     ) -> impl Iterator<Item = Result<RawDocRecord, KoshaError>> + '_ {
-        (0..self.doc_count()).map(move |seq| {
-            let record = self.doc_record_stored(seq)?.ok_or_else(|| {
-                KoshaError::NotFound(format!(
-                    "doc_seq {seq} missing from doc_store in segment {:?} (doc_count={})",
-                    self.segment_dir,
-                    self.doc_count()
-                ))
-            })?;
-            let vectors = self.sidecar_vectors(&record)?;
-            Ok(RawDocRecord { record, vectors })
+        (0..self.doc_count()).map(move |seq| self.doc_record_raw(seq))
+    }
+
+    /// One document of [`Self::iter_doc_records_raw`], by doc_seq: a
+    /// clustered merge (G2) reads an unsorted input in key order through
+    /// this, one record at a time.
+    pub fn doc_record_raw(&self, seq: u32) -> Result<RawDocRecord, KoshaError> {
+        let record = self.doc_record_fields(seq)?;
+        let vectors = self.sidecar_vectors(&record)?;
+        Ok(RawDocRecord { record, vectors })
+    }
+
+    /// One stored document by doc_seq without its sidecar vectors (their
+    /// fields stay placeholders): what a clustered merge needs to compute
+    /// a sort key. A missing doc_seq is an error, as in
+    /// [`Self::iter_doc_records_raw`].
+    pub fn doc_record_fields(&self, seq: u32) -> Result<DocRecord, KoshaError> {
+        self.doc_record_stored(seq)?.ok_or_else(|| {
+            KoshaError::NotFound(format!(
+                "doc_seq {seq} missing from doc_store in segment {:?} (doc_count={})",
+                self.segment_dir,
+                self.doc_count()
+            ))
         })
     }
 

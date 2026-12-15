@@ -288,7 +288,8 @@ impl SortKeySpec {
                             .map(|b| from_hex(b))
                             .collect::<Option<Vec<_>>>()
                     })
-                    .filter(|b| !b.is_empty())
+                    // Sampled (even with no bounds: too few distinct
+                    // values) means "do not sample again for this epoch".
                     .map_or(ZImage::Raw, ZImage::Quantiles)
             })
             .collect();

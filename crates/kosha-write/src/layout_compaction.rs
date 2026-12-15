@@ -46,6 +46,20 @@ pub fn layout_compaction_from_env() -> bool {
     })
 }
 
+fn quantiles_from_env() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("KOSHA_LAYOUT_QUANTILES")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+}
+
 /// Layout knobs carried in [`CompactionPolicy`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LayoutPolicy {
@@ -62,6 +76,9 @@ pub struct LayoutPolicy {
     /// rewrite. `None` = unthrottled (local `compact_namespace`); `Some(0)`
     /// = no rewrite now.
     pub rewrite_budget: Option<u64>,
+    /// Quantile-normalise Z-order images (`KOSHA_LAYOUT_QUANTILES`, on
+    /// unless `off`/`0`). Off keeps raw 8-byte images (for comparison).
+    pub quantiles: bool,
 }
 
 impl LayoutPolicy {
@@ -90,6 +107,7 @@ impl Default for LayoutPolicy {
             scratch_bytes: None,
             concurrency: 1,
             rewrite_budget: None,
+            quantiles: quantiles_from_env(),
         }
     }
 }
@@ -184,7 +202,9 @@ where
 {
     debug_assert_eq!(opts.mode, CompactMode::Tiered);
     let policy = &opts.policy;
-    let is_candidate = |e: &ManifestEntry| candidates.iter().any(|c| c.segment_id == e.segment_id);
+    let candidate_ids: std::collections::HashSet<&SegmentId> =
+        candidates.iter().map(|c| &c.segment_id).collect();
+    let is_candidate = |e: &ManifestEntry| candidate_ids.contains(&e.segment_id);
 
     let mut heavy: Vec<&ManifestEntry> = candidates
         .iter()
@@ -368,6 +388,338 @@ pub fn place_flushed(
     entry
 }
 
+// ─── Step 2: clustered levels ─────────────────────────────────────────────
+
+/// Whether `manifest` is compacted by the levelled selector: switch on, no
+/// `time_partition`, and a usable clustering key (learned or declared).
+pub fn uses_levels(manifest: &Manifest, policy: &CompactionPolicy) -> bool {
+    policy.layout.enabled && !has_time_partition(manifest) && sort_spec(manifest).is_some()
+}
+
+/// The level shape of a clustered namespace (design §4.2, §4.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LevelShape {
+    /// Size ratio between adjacent levels.
+    pub t: u32,
+    /// Output target (and segment size) S: the segment byte cap.
+    pub s_target: u64,
+    /// Bytes one job may hold on local disk (inputs): scratch / concurrency,
+    /// or (T + 3) x S when scratch is unknown.
+    pub job_max: u64,
+}
+
+impl LevelShape {
+    pub fn of(manifest: &Manifest, policy: &CompactionPolicy) -> Self {
+        let cap = policy.max_merged_segment_bytes;
+        let s_target = if cap == 0 { u64::MAX / 4 } else { cap };
+        let t = manifest
+            .schema
+            .as_ref()
+            .and_then(|s| s.layout.as_ref())
+            .and_then(|l| l.size_ratio)
+            .filter(|t| *t >= 2)
+            .unwrap_or_else(|| {
+                derive_size_ratio(policy.layout.scratch_bytes, policy.layout.concurrency, cap)
+            });
+        let job_max = policy
+            .layout
+            .scratch_bytes
+            .map(|s| s / policy.layout.concurrency.max(1) as u64)
+            .unwrap_or_else(|| s_target.saturating_mul(t as u64 + 3));
+        Self {
+            t,
+            s_target,
+            job_max,
+        }
+    }
+
+    /// Capacity of level `i >= 1`: S x T^i (static levels: level 1 holds
+    /// T segments, each deeper level T times more).
+    pub fn capacity(&self, level: u8) -> u64 {
+        let mut c = self.s_target;
+        for _ in 0..level {
+            c = c.saturating_mul(self.t as u64);
+        }
+        c
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Placed<'a> {
+    entry: &'a ManifestEntry,
+    tag: &'a kosha_core::layout::LevelTag,
+    bytes: u64,
+}
+
+fn overlapping<'a>(level: &[Placed<'a>], lo: &[u8], hi: &[u8]) -> Vec<Placed<'a>> {
+    level
+        .iter()
+        .filter(|p| p.tag.overlaps_range(lo, hi))
+        .cloned()
+        .collect()
+}
+
+fn union_range(parts: &[Placed<'_>]) -> (Vec<u8>, Vec<u8>) {
+    let lo = parts
+        .iter()
+        .map(|p| p.tag.lo.clone())
+        .min()
+        .unwrap_or_default();
+    let hi = parts
+        .iter()
+        .map(|p| p.tag.hi.clone())
+        .max()
+        .unwrap_or_default();
+    (lo, hi)
+}
+
+fn merge_plan(inputs: Vec<ManifestEntry>, epoch: u32, level: u8, s_target: u64) -> MergePlan {
+    MergePlan {
+        inputs,
+        layout: Some(PlanLayout {
+            kind: PlanKind::Merge,
+            epoch,
+            target_level: level,
+            target_bytes: s_target,
+        }),
+    }
+}
+
+/// Levelled selection for a clustered namespace (design §4.2), tiered
+/// mode only, in priority order:
+///
+/// 1. a tombstone-heavy current-epoch segment is rewritten alone at its
+///    level (its range only shrinks, so its level stays non-overlapping);
+/// 2. **L0 -> L1** once level 0 holds `trigger_mergeable_segments`: the
+///    oldest L0 segments (up to `max_segments_per_merge`) plus every L1
+///    segment overlapping their union, dropping the newest L0 inputs until
+///    the job fits `job_max`;
+/// 3. **level i over capacity** (S x T^i): the segment of level i with the
+///    least overlap (bytes) in level i+1 per own byte, plus that overlap;
+///    segments with no overlap move down without a rewrite (one plan moves
+///    every such segment needed to bring the level under capacity);
+/// 4. **rewrite** of legacy segments (written unclustered or under another
+///    epoch), oldest first, within `rewrite_budget` and `job_max`. A
+///    namespace with no current-epoch segment, rewritten whole in one job,
+///    goes straight to level 1; otherwise outputs enter level 0.
+///
+/// A job always takes every overlapping lower segment and never consumes
+/// part of a segment; a lower segment that is not a candidate (not local)
+/// blocks the job rather than being skipped. Every non-candidate is also
+/// never an input.
+pub fn select_levelled<G>(
+    manifest: &Manifest,
+    opts: &CompactOptions,
+    candidates: &[ManifestEntry],
+    segment_bytes: &mut G,
+) -> Option<MergePlan>
+where
+    G: FnMut(&SegmentId) -> Option<u64>,
+{
+    let policy = &opts.policy;
+    let spec = sort_spec(manifest)?;
+    let shape = LevelShape::of(manifest, policy);
+    let candidate_ids: std::collections::HashSet<&SegmentId> =
+        candidates.iter().map(|c| &c.segment_id).collect();
+    let is_candidate = |e: &ManifestEntry| candidate_ids.contains(&e.segment_id);
+    let order: Vec<&ManifestEntry> = arrival_order(manifest);
+
+    let mut levels: std::collections::BTreeMap<u8, Vec<Placed<'_>>> = Default::default();
+    let mut legacy: Vec<(&ManifestEntry, Option<u64>)> = Vec::new();
+    let mut blocked: std::collections::BTreeSet<u8> = Default::default();
+    for e in &order {
+        if is_fully_deleted(e, manifest.tombstones.get(&e.segment_id)) {
+            continue;
+        }
+        let bytes = segment_bytes(&e.segment_id);
+        match e.level.as_ref().filter(|t| t.epoch == spec.epoch) {
+            Some(tag) => {
+                if !is_candidate(e) || bytes.is_none() {
+                    // An unreadable segment in a level: no job may touch
+                    // the levels it sits between.
+                    blocked.insert(tag.level);
+                    if tag.level > 0 {
+                        blocked.insert(tag.level - 1);
+                    }
+                    continue;
+                }
+                levels.entry(tag.level).or_default().push(Placed {
+                    entry: e,
+                    tag,
+                    bytes: bytes.unwrap(),
+                });
+            }
+            None => {
+                if is_candidate(e) {
+                    legacy.push((e, bytes));
+                }
+            }
+        }
+    }
+
+    // 1. Tombstone-heavy rewrite at its level.
+    let mut heavy: Vec<&Placed<'_>> = levels
+        .values()
+        .flatten()
+        .filter(|p| over_tombstone_ratio_pub(manifest, policy, p.entry))
+        .collect();
+    heavy.sort_by(|a, b| {
+        tombstone_ratio(manifest, b.entry)
+            .total_cmp(&tombstone_ratio(manifest, a.entry))
+            .then_with(|| a.entry.segment_id.0.cmp(&b.entry.segment_id.0))
+    });
+    if let Some(p) = heavy.first() {
+        return Some(merge_plan(
+            vec![p.entry.clone()],
+            spec.epoch,
+            p.tag.level,
+            shape.s_target,
+        ));
+    }
+
+    // 2. L0 -> L1.
+    let l0: Vec<Placed<'_>> = levels.get(&0).cloned().unwrap_or_default();
+    let empty = Vec::new();
+    let l1 = levels.get(&1).unwrap_or(&empty);
+    if l0.len() >= policy.trigger_mergeable_segments.max(2) && !blocked.contains(&0) {
+        let mut take = l0.len().min(policy.max_segments_per_merge.max(2));
+        while take >= 1 {
+            let chosen = &l0[..take];
+            let (lo, hi) = union_range(chosen);
+            let lower = overlapping(l1, &lo, &hi);
+            let bytes: u64 = chosen.iter().chain(&lower).map(|p| p.bytes).sum();
+            if bytes <= shape.job_max {
+                let inputs: Vec<ManifestEntry> = chosen
+                    .iter()
+                    .chain(&lower)
+                    .map(|p| p.entry.clone())
+                    .collect();
+                if inputs.len() == 1 {
+                    // One L0 run overlapping nothing in L1: relabel.
+                    return Some(MergePlan {
+                        inputs,
+                        layout: Some(PlanLayout {
+                            kind: PlanKind::Move,
+                            epoch: spec.epoch,
+                            target_level: 1,
+                            target_bytes: shape.s_target,
+                        }),
+                    });
+                }
+                return Some(merge_plan(inputs, spec.epoch, 1, shape.s_target));
+            }
+            take -= 1;
+        }
+        // The L1 overlap does not fit beside even one L0 segment: push L1
+        // down first (below) and come back.
+    }
+
+    // 3. Levels over capacity, shallowest first.
+    let deepest = levels.keys().copied().max().unwrap_or(0);
+    for level in 1..=deepest {
+        let Some(segs) = levels.get(&level) else {
+            continue;
+        };
+        if blocked.contains(&level) {
+            continue;
+        }
+        let total: u64 = segs.iter().map(|p| p.bytes).sum();
+        let cap = shape.capacity(level);
+        if total <= cap {
+            continue;
+        }
+        let next = levels.get(&(level + 1)).unwrap_or(&empty);
+        // Trivial moves: every segment with no overlap below, until the
+        // level is under capacity. One plan, one publish.
+        let mut moves = Vec::new();
+        let mut left = total;
+        for p in segs {
+            if left <= cap {
+                break;
+            }
+            if overlapping(next, &p.tag.lo, &p.tag.hi).is_empty() {
+                // Two moved segments must not overlap each other either
+                // (they cannot: one level is non-overlapping).
+                moves.push(p.entry.clone());
+                left -= p.bytes;
+            }
+        }
+        if !moves.is_empty() {
+            return Some(MergePlan {
+                inputs: moves,
+                layout: Some(PlanLayout {
+                    kind: PlanKind::Move,
+                    epoch: spec.epoch,
+                    target_level: level + 1,
+                    target_bytes: shape.s_target,
+                }),
+            });
+        }
+        // Least overlap per own byte (RocksDB kMinOverlappingRatio).
+        let mut best: Option<(u128, Vec<ManifestEntry>)> = None;
+        for p in segs {
+            let lower = overlapping(next, &p.tag.lo, &p.tag.hi);
+            let lower_bytes: u64 = lower.iter().map(|q| q.bytes).sum();
+            if p.bytes.saturating_add(lower_bytes) > shape.job_max {
+                continue;
+            }
+            let ratio = (lower_bytes as u128) * 1_000_000 / (p.bytes.max(1) as u128);
+            if best.as_ref().is_none_or(|(r, _)| ratio < *r) {
+                let mut inputs = vec![p.entry.clone()];
+                inputs.extend(lower.iter().map(|q| q.entry.clone()));
+                best = Some((ratio, inputs));
+            }
+        }
+        if let Some((_, inputs)) = best {
+            return Some(merge_plan(inputs, spec.epoch, level + 1, shape.s_target));
+        }
+    }
+
+    // 4. Rewrite legacy segments into the current layout (throttled).
+    let budget = policy.layout.rewrite_budget.unwrap_or(u64::MAX);
+    if budget == 0 || legacy.is_empty() {
+        return None;
+    }
+    let mut total = 0u64;
+    let mut inputs = Vec::new();
+    for (e, bytes) in &legacy {
+        let Some(bytes) = bytes else {
+            continue;
+        };
+        if inputs.len() >= policy.max_segments_per_merge.max(1)
+            || total.saturating_add(*bytes) > shape.job_max.min(budget)
+        {
+            break;
+        }
+        total += bytes;
+        inputs.push((*e).clone());
+    }
+    if inputs.is_empty() {
+        return None;
+    }
+    let current = levels.values().map(Vec::len).sum::<usize>();
+    let whole = inputs.len() == legacy.len() && current == 0;
+    let level = if whole { 1 } else { 0 };
+    Some(merge_plan(inputs, spec.epoch, level, shape.s_target))
+}
+
+/// `needs_compaction` under the levelled selector: exactly "a plan exists",
+/// from manifest sizes. The rewrite counts only when the policy's budget
+/// allows it now.
+pub fn levelled_needs_compaction(manifest: &Manifest, policy: &CompactionPolicy) -> bool {
+    let opts = CompactOptions::tiered(policy.clone());
+    let candidates: Vec<ManifestEntry> = manifest.segments.clone();
+    let sizes: std::collections::HashMap<&SegmentId, Option<u64>> = manifest
+        .segments
+        .iter()
+        .map(|e| (&e.segment_id, e.size_bytes))
+        .collect();
+    select_levelled(manifest, &opts, &candidates, &mut |id| {
+        sizes.get(id).copied().flatten()
+    })
+    .is_some()
+}
+
 /// What a clustered plan does with its inputs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlanKind {
@@ -519,5 +871,446 @@ mod arrival_tests {
         let legacy = entry("l", 1, None, 1);
         assert_eq!(merged_arrival([&a, &b, &legacy]), Some([3, 9]));
         assert_eq!(merged_arrival([&legacy]), None);
+    }
+}
+
+/// Write amplification and point-filter opens of the real selectors on a
+/// synthetic stream (design §2's g2sim shapes, here through
+/// `plan_merge_group` itself). The unit is one flush of `F` keys; the
+/// segment cap is 5 flushes; L0 trigger 8, as the design's model.
+#[cfg(test)]
+pub(crate) mod wa_sim {
+    use super::*;
+    use std::collections::HashMap;
+
+    pub const F: u64 = 1000;
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub enum Policy {
+        Today,
+        Arrival,
+        Levelled(u32),
+    }
+
+    pub struct Outcome {
+        pub wa: f64,
+        pub segments: usize,
+        pub opens: f64,
+        pub levels: usize,
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+    }
+
+    fn tag(epoch: u32, level: u8, keys: &[u64]) -> kosha_core::layout::LevelTag {
+        kosha_core::layout::LevelTag {
+            epoch,
+            level,
+            lo: keys[0].to_be_bytes().to_vec(),
+            hi: keys[keys.len() - 1].to_be_bytes().to_vec(),
+        }
+    }
+
+    pub fn run(policy: Policy, flushes: u64, correlated: bool) -> Outcome {
+        let cap = 5 * F;
+        let mut p = CompactionPolicy {
+            max_mergeable_docs: 0,
+            max_segments_per_merge: 32,
+            min_mergeable_segments: 2,
+            trigger_mergeable_segments: 8,
+            max_merged_segment_bytes: cap,
+            tombstone_ratio_bp: None,
+            layout: LayoutPolicy::off(),
+        };
+        let mut m = Manifest::default();
+        if policy != Policy::Today {
+            p.layout = LayoutPolicy::on();
+        }
+        if let Policy::Levelled(t) = policy {
+            m.schema = Some(kosha_core::NamespaceSchema {
+                layout: Some(kosha_core::LayoutConfig {
+                    key: vec!["k".into()],
+                    size_ratio: Some(t),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+        }
+        let opts = CompactOptions::tiered(p);
+        let mut keys: HashMap<SegmentId, Vec<u64>> = HashMap::new();
+        let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+        let (mut written, mut ingested) = (0u64, 0u64);
+        let mut next_id = 0u64;
+        let mut new_seg = |m: &mut Manifest,
+                           keys: &mut HashMap<SegmentId, Vec<u64>>,
+                           ks: Vec<u64>,
+                           level: Option<u8>,
+                           arrival: Option<[u64; 2]>| {
+            next_id += 1;
+            let id = SegmentId(format!("s{next_id:08}"));
+            let mut e = ManifestEntry::new(id.clone(), ks.len() as u32);
+            e.size_bytes = Some(ks.len() as u64);
+            e.arrival = arrival;
+            e.level = level.map(|l| tag(0, l, &ks));
+            m.segments.push(e);
+            keys.insert(id, ks);
+        };
+        for f in 0..flushes {
+            let mut ks: Vec<u64> = (0..F)
+                .map(|i| if correlated { f * F + i } else { rng.next() })
+                .collect();
+            ks.sort_unstable();
+            ingested += F;
+            m.version += 1;
+            let level = matches!(policy, Policy::Levelled(_)).then_some(0);
+            let v = m.version;
+            new_seg(&mut m, &mut keys, ks, level, Some([v, v]));
+            for _ in 0..1000 {
+                let sizes: HashMap<SegmentId, u64> = m
+                    .segments
+                    .iter()
+                    .map(|e| (e.segment_id.clone(), e.doc_count as u64))
+                    .collect();
+                let Some(plan) =
+                    crate::compaction::plan_merge_group(&m, &opts, |id| sizes.get(id).copied())
+                else {
+                    break;
+                };
+                let ids: Vec<SegmentId> = plan.input_ids();
+                m.version += 1;
+                match plan
+                    .layout
+                    .as_ref()
+                    .map(|l| (l.kind, l.target_level, l.target_bytes))
+                {
+                    Some((PlanKind::Move, level, _)) => {
+                        for e in m
+                            .segments
+                            .iter_mut()
+                            .filter(|e| ids.contains(&e.segment_id))
+                        {
+                            e.level.as_mut().unwrap().level = level;
+                        }
+                    }
+                    other => {
+                        let arrival = merged_arrival(&plan.inputs);
+                        let mut all: Vec<u64> =
+                            ids.iter().flat_map(|id| keys.remove(id).unwrap()).collect();
+                        m.segments.retain(|e| !ids.contains(&e.segment_id));
+                        written += all.len() as u64;
+                        match other {
+                            Some((_, level, target)) => {
+                                all.sort_unstable();
+                                for chunk in all.chunks(target as usize) {
+                                    new_seg(
+                                        &mut m,
+                                        &mut keys,
+                                        chunk.to_vec(),
+                                        Some(level),
+                                        arrival,
+                                    );
+                                }
+                            }
+                            None => {
+                                // Input order; only min/max matter here.
+                                all.sort_unstable();
+                                new_seg(&mut m, &mut keys, all, None, arrival);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Point-filter opens: segments whose [min, max] holds the key.
+        let mut opens = 0u64;
+        let probes = 200;
+        for i in 0..probes {
+            let k = if correlated {
+                (rng.next() % (flushes * F)).max(i)
+            } else {
+                rng.next()
+            };
+            opens += keys
+                .values()
+                .filter(|ks| ks[0] <= k && k <= ks[ks.len() - 1])
+                .count() as u64;
+        }
+        let levels = m
+            .segments
+            .iter()
+            .filter_map(|e| e.level.as_ref().map(|t| t.level))
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
+        Outcome {
+            wa: (ingested + written) as f64 / ingested as f64,
+            segments: m.segments.len(),
+            opens: opens as f64 / probes as f64,
+            levels,
+        }
+    }
+
+    /// A small run in the normal suite: the orderings the model predicts.
+    #[test]
+    fn selectors_write_amplification_orders_as_the_model() {
+        let today = run(Policy::Today, 400, false);
+        let arrival = run(Policy::Arrival, 400, false);
+        let lev = run(Policy::Levelled(4), 400, false);
+        for (name, o) in [
+            ("today", &today),
+            ("arrival", &arrival),
+            ("levelled T=4", &lev),
+        ] {
+            println!(
+                "{name}: WA {:.2} segments {} point opens {:.1} levels {}",
+                o.wa, o.segments, o.opens, o.levels
+            );
+        }
+        assert!(
+            arrival.wa < today.wa,
+            "arrival {} vs today {}",
+            arrival.wa,
+            today.wa
+        );
+        assert!((arrival.wa - 2.0).abs() < 0.3, "arrival WA {}", arrival.wa);
+        assert!(lev.opens * 4.0 < today.opens);
+        assert!(lev.wa > today.wa);
+    }
+
+    /// The design's table at 800 segments (4,000 flushes). Release only:
+    /// `cargo test --release -p kosha-write --lib wa_sim -- --ignored --nocapture`
+    #[test]
+    #[ignore = "measurement; run in release with --ignored --nocapture"]
+    fn selectors_write_amplification_table() {
+        for correlated in [false, true] {
+            for policy in [
+                Policy::Today,
+                Policy::Arrival,
+                Policy::Levelled(4),
+                Policy::Levelled(7),
+                Policy::Levelled(10),
+            ] {
+                let o = run(policy, 4000, correlated);
+                println!(
+                    "keys {}: {policy:?}: WA {:.2} segments {} point opens {:.1} levels {}",
+                    if correlated { "time" } else { "uniform" },
+                    o.wa,
+                    o.segments,
+                    o.opens,
+                    o.levels
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod levelled_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn seg(id: &str, level: Option<(u32, u8, u8, u8)>, bytes: u64) -> ManifestEntry {
+        let mut e = ManifestEntry::new(SegmentId(id.into()), bytes as u32);
+        e.size_bytes = Some(bytes);
+        e.level = level.map(|(epoch, l, lo, hi)| kosha_core::layout::LevelTag {
+            epoch,
+            level: l,
+            lo: vec![lo],
+            hi: vec![hi],
+        });
+        e
+    }
+
+    fn clustered(segments: Vec<ManifestEntry>, t: u32) -> Manifest {
+        Manifest {
+            segments,
+            schema: Some(kosha_core::NamespaceSchema {
+                layout: Some(kosha_core::LayoutConfig {
+                    key: vec!["k".into()],
+                    size_ratio: Some(t),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn opts(cap: u64, budget: Option<u64>) -> CompactOptions {
+        let mut layout = LayoutPolicy::on();
+        layout.rewrite_budget = budget;
+        CompactOptions::tiered(CompactionPolicy {
+            max_mergeable_docs: 0,
+            max_segments_per_merge: 32,
+            min_mergeable_segments: 2,
+            trigger_mergeable_segments: 4,
+            max_merged_segment_bytes: cap,
+            tombstone_ratio_bp: None,
+            layout,
+        })
+    }
+
+    fn plan_of(m: &Manifest, o: &CompactOptions, local: Option<&[&str]>) -> Option<MergePlan> {
+        let sizes: HashMap<SegmentId, u64> = m
+            .segments
+            .iter()
+            .map(|e| (e.segment_id.clone(), e.size_bytes.unwrap()))
+            .collect();
+        crate::compaction::select_merge_inputs(
+            m,
+            o,
+            |id| local.is_none_or(|l| l.contains(&id.0.as_str())),
+            |id| sizes.get(id).copied(),
+        )
+    }
+
+    fn ids(p: &MergePlan) -> Vec<&str> {
+        p.inputs.iter().map(|e| e.segment_id.0.as_str()).collect()
+    }
+
+    #[test]
+    fn l0_merges_with_the_overlapping_l1_only() {
+        let m = clustered(
+            vec![
+                seg("a", Some((0, 1, 0, 9)), 10),
+                seg("b", Some((0, 1, 10, 19)), 10),
+                seg("c", Some((0, 1, 20, 29)), 10),
+                seg("f1", Some((0, 0, 11, 12)), 2),
+                seg("f2", Some((0, 0, 12, 15)), 2),
+                seg("f3", Some((0, 0, 13, 22)), 2),
+                seg("f4", Some((0, 0, 14, 14)), 2),
+            ],
+            4,
+        );
+        let p = plan_of(&m, &opts(10, None), None).unwrap();
+        let l = p.layout.as_ref().unwrap();
+        assert_eq!((l.kind, l.target_level), (PlanKind::Merge, 1));
+        assert_eq!(ids(&p), ["f1", "f2", "f3", "f4", "b", "c"]);
+        // L1 segment `c` not local: no job may skip it.
+        assert!(plan_of(
+            &m,
+            &opts(10, None),
+            Some(&["a", "b", "f1", "f2", "f3", "f4"])
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn over_capacity_level_moves_without_rewrite_when_nothing_overlaps() {
+        // T=2, S=10: level 1 holds 20 bytes; 40 is over.
+        let m = clustered(
+            vec![
+                seg("a", Some((0, 1, 0, 9)), 10),
+                seg("b", Some((0, 1, 10, 19)), 10),
+                seg("c", Some((0, 1, 20, 29)), 10),
+                seg("d", Some((0, 1, 30, 39)), 10),
+                seg("x", Some((0, 2, 12, 14)), 10),
+            ],
+            2,
+        );
+        let p = plan_of(&m, &opts(10, None), None).unwrap();
+        let l = p.layout.as_ref().unwrap();
+        assert_eq!((l.kind, l.target_level), (PlanKind::Move, 2));
+        assert_eq!(
+            ids(&p),
+            ["a", "c"],
+            "b overlaps x; two moves bring 40 to 20"
+        );
+    }
+
+    #[test]
+    fn over_capacity_level_merges_least_overlap_and_respects_job_bound() {
+        let m = clustered(
+            vec![
+                seg("a", Some((0, 1, 0, 9)), 10),
+                seg("b", Some((0, 1, 10, 19)), 10),
+                seg("c", Some((0, 1, 20, 29)), 10),
+                seg("x", Some((0, 2, 0, 5)), 10),
+                seg("y", Some((0, 2, 6, 9)), 10),
+                seg("z", Some((0, 2, 10, 29)), 10),
+            ],
+            2,
+        );
+        let mut o = opts(10, None);
+        // b overlaps 10 bytes, c 10, a 20 -> b (first least).
+        let p = plan_of(&m, &o, None).unwrap();
+        assert_eq!(ids(&p), ["b", "z"]);
+        assert_eq!(p.layout.as_ref().unwrap().target_level, 2);
+        // Job bound below any upper+overlap: nothing (never partial).
+        o.policy.layout.scratch_bytes = Some(15);
+        assert!(plan_of(&m, &o, None).is_none());
+    }
+
+    #[test]
+    fn legacy_segments_are_rewritten_within_the_budget() {
+        let m = clustered(
+            vec![
+                seg("old1", None, 10),
+                seg("old2", Some((7, 1, 0, 9)), 10),
+                seg("old3", None, 10),
+            ],
+            4,
+        );
+        let p = plan_of(&m, &opts(10, None), None).unwrap();
+        assert_eq!(ids(&p), ["old1", "old2", "old3"]);
+        assert_eq!(
+            p.layout.as_ref().unwrap().target_level,
+            1,
+            "whole namespace"
+        );
+        let p = plan_of(&m, &opts(10, Some(20)), None).unwrap();
+        assert_eq!(ids(&p).len(), 2);
+        assert_eq!(p.layout.as_ref().unwrap().target_level, 0, "partial -> L0");
+        assert!(plan_of(&m, &opts(10, Some(0)), None).is_none());
+        assert!(!crate::compaction::needs_compaction(
+            &m,
+            &opts(10, Some(0)).policy
+        ));
+    }
+
+    #[test]
+    fn tombstone_heavy_segment_is_rewritten_at_its_level() {
+        let mut m = clustered(vec![seg("a", Some((0, 2, 0, 9)), 10)], 4);
+        m.tombstones.insert(SegmentId("a".into()), (0..5).collect());
+        let mut o = opts(10, None);
+        o.policy.tombstone_ratio_bp = Some(2000);
+        let p = plan_of(&m, &o, None).unwrap();
+        assert_eq!(ids(&p), ["a"]);
+        assert_eq!(p.layout.as_ref().unwrap().target_level, 2);
+    }
+
+    #[test]
+    fn time_partition_and_switch_off_keep_todays_selector() {
+        let mut m = clustered(vec![seg("a", None, 1), seg("b", None, 1)], 4);
+        assert!(uses_levels(&m, &opts(10, None).policy));
+        let mut off = opts(10, None);
+        off.policy.layout = LayoutPolicy::off();
+        assert!(!uses_levels(&m, &off.policy));
+        assert!(plan_of(&m, &off, None).is_some_and(|p| p.layout.is_none()));
+        m.schema.as_mut().unwrap().time_partition =
+            Some(serde_json::from_value(serde_json::json!({"window_secs": 3600})).unwrap());
+        assert!(!uses_levels(&m, &opts(10, None).policy));
+        assert!(!uses_arrival(&m, &opts(10, None).policy));
+    }
+
+    #[test]
+    fn size_ratio_derivation() {
+        let gib = 1u64 << 30;
+        assert_eq!(derive_size_ratio(Some(100 * gib), 2, 5 * gib), 7);
+        assert_eq!(
+            derive_size_ratio(Some(20 * gib), 2, 5 * gib),
+            MIN_SIZE_RATIO
+        );
+        assert_eq!(
+            derive_size_ratio(Some(1000 * gib), 1, 5 * gib),
+            MAX_SIZE_RATIO
+        );
+        assert_eq!(derive_size_ratio(None, 2, 5 * gib), MIN_SIZE_RATIO);
     }
 }

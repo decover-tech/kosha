@@ -22519,31 +22519,33 @@ fn compaction_pass_with(
         };
         publish.map_err(|e| format!("publication failed: {e}"))?;
 
-        let output_bytes = result
-            .output
-            .as_ref()
-            .and_then(|id| local_dir_bytes(&ns_dir.join(&id.0)))
-            .unwrap_or(0);
+        // A clustered merge (G2 phase B) may write several outputs.
+        let output_sizes: Vec<(kosha_core::SegmentId, u64)> = result
+            .outputs
+            .iter()
+            .map(|id| {
+                (
+                    id.clone(),
+                    local_dir_bytes(&ns_dir.join(&id.0)).unwrap_or(0),
+                )
+            })
+            .collect();
+        let output_bytes: u64 = output_sizes.iter().map(|(_, b)| *b).sum();
         if let Some(ref mut known) = cached_sizes {
             for id in &result.merged_inputs {
                 known.remove(id);
                 known_unknown.remove(id);
             }
-            if let Some(ref output_id) = result.output {
-                if output_bytes > 0 {
-                    known.insert(output_id.clone(), output_bytes);
+            for (id, bytes) in &output_sizes {
+                if *bytes > 0 {
+                    known.insert(id.clone(), *bytes);
                 }
             }
         }
-        state.update_compaction_size_cache(
-            ns,
-            &result.merged_inputs,
-            result
-                .output
-                .as_ref()
-                .filter(|_| output_bytes > 0)
-                .map(|id| (id, output_bytes)),
-        );
+        state.update_compaction_size_cache(ns, &result.merged_inputs, None);
+        for (id, bytes) in &output_sizes {
+            state.update_compaction_size_cache(ns, &[], Some((id, *bytes)));
+        }
         outcome.peak_local_bytes = outcome
             .peak_local_bytes
             .max(local_inputs.saturating_add(output_bytes));
@@ -22554,9 +22556,16 @@ fn compaction_pass_with(
             // An indexer pod never serves reads; once a merged output segment
             // is durably uploaded and published to object storage, keeping its
             // local copy only fills the scratch volume across consecutive
-            // merge groups (ENOSPC).
+            // merge groups (ENOSPC). Exception (G2 phase B, RC2): an output
+            // of an upper clustered level is the next job's input, so its
+            // copy stays in the LRU-bounded cache instead of being downloaded
+            // again; the cache's own byte cap still evicts it under pressure.
             if state.role == role::Role::Indexer {
-                if let Some(ref output_id) = result.output {
+                for output_id in result
+                    .outputs
+                    .iter()
+                    .filter(|id| !result.keep_local.contains(id))
+                {
                     let key = format!("{}/{}", ns.0, output_id.0);
                     match state.cache.evict_dir_unless_pinned(&key) {
                         Ok(Some(bytes)) => outcome.bytes_evicted += bytes,
