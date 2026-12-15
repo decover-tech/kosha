@@ -22,15 +22,12 @@
 
 //!
 //! **Coordination (phase B step 4).**
-//! - RC3 carry-deletes (#1018, not in this base) keeps one
-//!   `CompactionRemap { output, seqs }` per input for `rebase_onto`. Its
-//!   multi-output form is what this kernel already holds: `Input::remap`
-//!   (global sequence per input doc) plus each output's `start`; when #1018
-//!   lands, the publish below records `(outputs with starts, remap)` per
-//!   input and the rebase resolves `(output, seq)` by `partition_point`.
-//!   Until then a remote delete on a segment compacted away here makes the
-//!   rebase abort (`ManifestConflict`), as for every merge: nothing
-//!   resurrects. Trivial moves change no segment and need no remap.
+//! - RC3 carry-deletes (#1018, merged into this branch) keeps one
+//!   `CompactionRemap` per input for `rebase_onto`; it is multi-output:
+//!   each input's global map (`Input::remap`) plus every output's `start`,
+//!   recorded by the publish below, so a remote delete or upsert tombstone
+//!   on an input lands on the output that holds the document. Trivial moves
+//!   change no segment and need no remap.
 //! - C3 memory admission (`fix/compaction-memory-admission`, not in this
 //!   base) estimates one writer holding every input doc. A clustered job
 //!   holds one output's writer at a time; its bound is
@@ -483,6 +480,30 @@ impl crate::Indexer {
                 carried.entry(o).or_default().insert(g - outputs[o].start);
             }
         }
+        // RC3 (#1018), multi-output: until this merge is published, a
+        // competing writer may delete in its inputs; keep each input's
+        // global map and the outputs' starts so a rebase carries those
+        // deletes onto the output that holds each document.
+        let maps: Vec<Vec<u32>> = old_ids
+            .iter()
+            .map(|id| {
+                inputs
+                    .iter_mut()
+                    .find(|i| &i.entry.segment_id == id)
+                    .map(|i| std::mem::take(&mut i.remap))
+                    .unwrap_or_default()
+            })
+            .collect();
+        Self::record_compaction_remaps_in(
+            &mut state,
+            &old_ids,
+            maps,
+            outputs
+                .iter()
+                .map(|o| (o.seg_id.clone(), o.start))
+                .collect(),
+            global,
+        );
         state
             .manifest
             .segments

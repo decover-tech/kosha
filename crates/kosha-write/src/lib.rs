@@ -389,24 +389,38 @@ fn unix_now_ms() -> u64 {
 /// How many prepared-but-unacknowledged publication bases a namespace keeps.
 const MAX_PENDING_BASES: usize = 4;
 
-/// Where one input segment of a local compaction went: the merge output
-/// and, per input `doc_seq`, the document's `doc_seq` in it (`u32::MAX`, or
-/// past the end: not copied, i.e. already deleted when the merge planned).
-/// Kept until the compaction is published, so a rebase can carry deletes a
-/// competing writer added to the input onto the output
-/// ([`Indexer::rebase_onto`]). 4 bytes per input document.
+/// Where one input segment of a local compaction went: per input
+/// `doc_seq`, the document's *global* sequence in the merge (`u32::MAX`, or
+/// past the end: not copied, i.e. already deleted when the merge planned),
+/// and the merge's outputs, each covering the contiguous global range from
+/// its start (G2 phase B: a clustered merge cuts several outputs; every
+/// other merge has one output at start 0, so the global sequence is the
+/// output doc_seq, as before). Kept until the compaction is published, so a
+/// rebase can carry deletes a competing writer added to the input onto the
+/// output holding the document ([`Indexer::rebase_onto`]). 4 bytes per
+/// input document, plus one entry per output.
 #[derive(Clone)]
 struct CompactionRemap {
-    output: Option<SegmentId>,
+    /// `(output, first global sequence)`, ascending by start.
+    outputs: Arc<Vec<(SegmentId, u32)>>,
     seqs: Arc<Vec<u32>>,
 }
 
 impl CompactionRemap {
-    fn get(&self, seq: u32) -> Option<u32> {
-        self.seqs
+    /// The output and its doc_seq that input `seq` was copied to.
+    fn get(&self, seq: u32) -> Option<(&SegmentId, u32)> {
+        let global = self
+            .seqs
             .get(seq as usize)
             .copied()
-            .filter(|&new| new != u32::MAX)
+            .filter(|&new| new != u32::MAX)?;
+        let at = self.outputs.partition_point(|(_, start)| *start <= global);
+        let (output, start) = self.outputs.get(at.checked_sub(1)?)?;
+        Some((output, global - start))
+    }
+
+    fn targets(&self) -> impl Iterator<Item = &SegmentId> {
+        self.outputs.iter().map(|(id, _)| id)
     }
 }
 
@@ -6029,7 +6043,8 @@ impl Indexer {
                 &mut state,
                 &old_segment_ids,
                 std::mem::take(&mut input_maps),
-                output_segment_id.clone(),
+                output_segment_id.iter().map(|id| (id.clone(), 0)).collect(),
+                next_new_seq,
             );
 
             state
@@ -8151,32 +8166,55 @@ impl Indexer {
         state: &mut NamespaceState,
         inputs: &[SegmentId],
         maps: Vec<Vec<u32>>,
-        output: Option<SegmentId>,
+        outputs: Vec<(SegmentId, u32)>,
+        total: u32,
     ) {
         let fresh: HashMap<&SegmentId, Vec<u32>> = inputs.iter().zip(maps).collect();
-        let mut intermediates: HashSet<&SegmentId> = HashSet::new();
+        let new_outputs = Arc::new(outputs);
+        // Resolve a fresh map's global sequence for (input, local seq).
+        let mut intermediates: HashSet<SegmentId> = HashSet::new();
         for remap in state.compaction_remaps.values_mut() {
-            let Some((&mid, next)) = remap
-                .output
-                .as_ref()
-                .and_then(|prev| fresh.get_key_value(prev))
-            else {
+            if !remap.targets().any(|t| fresh.contains_key(t)) {
                 continue;
-            };
-            let composed: Vec<u32> = remap
-                .seqs
-                .iter()
-                .map(|&seq| {
-                    if seq == u32::MAX {
-                        u32::MAX
-                    } else {
-                        next.get(seq as usize).copied().unwrap_or(u32::MAX)
-                    }
+            }
+            // Earlier outputs this merge did not consume keep their
+            // documents: append them after the new merge's global range,
+            // so one sequence space covers both.
+            let mut outputs: Vec<(SegmentId, u32)> = new_outputs.as_ref().clone();
+            let mut kept_offset: HashMap<SegmentId, u32> = HashMap::new();
+            let mut next = total;
+            for (i, (id, start)) in remap.outputs.iter().enumerate() {
+                if fresh.contains_key(id) {
+                    intermediates.insert(id.clone());
+                    continue;
+                }
+                let end = remap.outputs.get(i + 1).map_or_else(
+                    || {
+                        remap
+                            .seqs
+                            .iter()
+                            .filter(|&&g| g != u32::MAX)
+                            .map(|&g| g + 1)
+                            .max()
+                            .unwrap_or(*start)
+                    },
+                    |(_, e)| *e,
+                );
+                kept_offset.insert(id.clone(), next);
+                outputs.push((id.clone(), next));
+                next += end.saturating_sub(*start);
+            }
+            let composed: Vec<u32> = (0..remap.seqs.len() as u32)
+                .map(|seq| match remap.get(seq) {
+                    None => u32::MAX,
+                    Some((out, local)) => match fresh.get(out) {
+                        Some(next_map) => next_map.get(local as usize).copied().unwrap_or(u32::MAX),
+                        None => kept_offset[out] + local,
+                    },
                 })
                 .collect();
             remap.seqs = Arc::new(composed);
-            remap.output = output.clone();
-            intermediates.insert(mid);
+            remap.outputs = Arc::new(outputs);
         }
         for (input, mut seqs) in fresh {
             if intermediates.contains(input) && !state.published_base.segments.contains(input) {
@@ -8186,7 +8224,7 @@ impl Indexer {
             state.compaction_remaps.insert(
                 input.clone(),
                 CompactionRemap {
-                    output: output.clone(),
+                    outputs: Arc::clone(&new_outputs),
                     seqs: Arc::new(seqs),
                 },
             );
@@ -8213,7 +8251,7 @@ impl Indexer {
             if !keep.insert(id.clone()) {
                 continue;
             }
-            if let Some(output) = remaps[id].output.as_ref() {
+            for output in remaps[id].targets() {
                 if remaps.contains_key(output) {
                     next.push(output);
                 }
@@ -8359,8 +8397,8 @@ impl Indexer {
                         segment.0, at.0
                     ));
                 };
-                match (remap.get(seq), remap.output.as_ref()) {
-                    (Some(new_seq), Some(output)) => {
+                match remap.get(seq) {
+                    Some((output, new_seq)) => {
                         at = output;
                         seq = new_seq;
                     }
@@ -14486,7 +14524,7 @@ mod tests {
                 state
                     .compaction_remaps
                     .values()
-                    .all(|r| r.output.as_ref() == Some(&m2)),
+                    .all(|r| r.targets().eq([&m2])),
                 "every map points at the newest output"
             );
             state.compaction_remaps.keys().cloned().collect()
