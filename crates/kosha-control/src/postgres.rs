@@ -324,6 +324,8 @@ const MIGRATIONS: &[Migration] = &[
     ),
     // Per-key document- and field-level security policies (#991).
     migration!("021_api_key_dls_fls.sql", "migration 021 failed"),
+    // Layout learner evidence, state and rewrite throttle (G2/G3 phase C).
+    migration!("022_layout_learner.sql", "migration 022 failed"),
 ];
 
 /// The migrator's own bookkeeping: one row per embedded migration file
