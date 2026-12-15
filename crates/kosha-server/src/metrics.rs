@@ -749,6 +749,9 @@ pub(crate) struct Metrics {
     deletion_vectors_loaded: [Counter; 2],
     namespace_loads: Counter,
     knn_degraded_segments: Counter,
+    /// The namespace-wide top-k floor (#248), in segments:
+    /// `[considered, scored, skipped, no_terms, ceiling_opens]`.
+    topk_segments: [Counter; 5],
     knn_failed_searches: [Counter; KnnFailure::ALL.len()],
     knn_self_heals: [Counter; KnnSelfHeal::ALL.len()],
     tenant_rejections: Family<Labels, Counter>,
@@ -901,6 +904,30 @@ impl Metrics {
             "Segments a kNN search could not search by vector and skipped",
         );
 
+        let topk_segments = [
+            (
+                "kosha_search_segments_considered_by_topk",
+                "Segments searches visited under the namespace-wide top-k floor",
+            ),
+            (
+                "kosha_search_segments_scored_by_topk",
+                "Segments under the top-k floor whose blocks were scored",
+            ),
+            (
+                "kosha_search_segments_skipped_by_topk",
+                "Segments under the top-k floor skipped whole because their score ceiling was below it",
+            ),
+            (
+                "kosha_search_segments_without_terms_by_topk",
+                "Segments under the top-k floor opened but holding none of the query's terms to score",
+            ),
+            (
+                "kosha_search_topk_ceiling_opens",
+                "Segment opens the top-k ceiling pass made for query terms not yet cached",
+            ),
+        ]
+        .map(|(name, help)| counter(&mut registry, name, help));
+
         // Each label value resolved once (and so exported at 0 from the
         // start): recording is an atomic add.
         let knn_failed_family = Family::<Labels, Counter>::default();
@@ -1003,6 +1030,7 @@ impl Metrics {
             deletion_vectors_loaded,
             namespace_loads,
             knn_degraded_segments,
+            topk_segments,
             knn_failed_searches,
             knn_self_heals,
             tenant_rejections,
@@ -1102,6 +1130,23 @@ impl Metrics {
         if knn_degraded_segments > 0 {
             self.knn_degraded_segments
                 .inc_by(u64::from(knn_degraded_segments));
+        }
+    }
+
+    /// The namespace-wide top-k floor's segment counts for one scored
+    /// search (#248); all zero, and nothing recorded, when it did not run.
+    pub(crate) fn record_topk_segments(&self, phases: &kosha_query::SearchPhaseStats) {
+        let [considered, scored, skipped, no_terms, ceiling_opens] = &self.topk_segments;
+        for (counter, n) in [
+            (considered, phases.wand_segments_considered),
+            (scored, phases.wand_segments_scored),
+            (skipped, phases.wand_segments_skipped),
+            (no_terms, phases.wand_segments_no_terms),
+            (ceiling_opens, phases.wand_ceiling_opens),
+        ] {
+            if n > 0 {
+                counter.inc_by(n as u64);
+            }
         }
     }
 
@@ -1512,6 +1557,11 @@ pub(crate) mod tests {
             "kosha_hydrations_total",
             "kosha_hydration_lease_outcome_total",
             "kosha_knn_degraded_segments_total",
+            "kosha_search_segments_considered_by_topk_total",
+            "kosha_search_segments_scored_by_topk_total",
+            "kosha_search_segments_skipped_by_topk_total",
+            "kosha_search_segments_without_terms_by_topk_total",
+            "kosha_search_topk_ceiling_opens_total",
             "kosha_knn_failed_searches_total",
             "kosha_knn_self_heals_total",
             "kosha_segment_checksum_failures_total",
