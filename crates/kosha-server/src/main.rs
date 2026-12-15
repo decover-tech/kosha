@@ -17251,6 +17251,9 @@ fn search_post_in(
     // every manifest-version keyed cache use the plain snapshot,
     // `view.base`.
     let owned_view;
+    // The view's own time (#690 wait included): a pinned view was resolved
+    // by the caller and costs this search nothing here.
+    let t_view = Instant::now();
     let view: &unindexed::SearchView = match pinned {
         Some(view) => view,
         None => {
@@ -17275,6 +17278,7 @@ fn search_post_in(
             &owned_view
         }
     };
+    let view_timing = ViewTiming::of(view, pinned.is_none().then(|| t_view.elapsed()));
     let manifest: &kosha_core::Manifest = &view.base;
     let searched: &kosha_core::Manifest = &view.search;
     let tombstones = Some(&searched.tombstones);
@@ -17677,6 +17681,7 @@ fn search_post_in(
                 log_search_timing(
                     &ns,
                     &hydration,
+                    view_timing,
                     hydrate_ms,
                     queue_ms,
                     &phases,
@@ -18365,11 +18370,13 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
     // namespace's (or each shard's) unindexed tail (#255); hydration and
     // every manifest-version keyed cache use the plain snapshot,
     // `view.base`.
+    let t_view = Instant::now();
     let view = match state.search_view(&ns, consistency, max_staleness) {
         Ok(Some(view)) => view,
         Ok(None) => return namespace_not_found(&ns.0),
         Err(response) => return response,
     };
+    let view_timing = ViewTiming::of(&view, Some(t_view.elapsed()));
     let manifest: &kosha_core::Manifest = &view.base;
     let searched: &kosha_core::Manifest = &view.search;
     let tombstones = Some(&searched.tombstones);
@@ -18583,6 +18590,7 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
             log_search_timing(
                 &ns,
                 &hydration,
+                view_timing,
                 hydrate_ms,
                 queue_ms,
                 &phases,
@@ -19534,15 +19542,38 @@ pub(crate) fn handle_msearch_with_ns(
         Err(e) => return api_error(ErrorCode::InvalidArgument, &e),
     };
     let ns = NamespaceId(scoped_ns.clone());
+    let t_view = Instant::now();
     let view = match state.search_view(&ns, consistency, max_staleness) {
         Ok(Some(view)) => view,
         Ok(None) => return namespace_not_found(&ns.0),
         Err(response) => return response,
     };
+    log_msearch_view(
+        &ns,
+        queries.len(),
+        ViewTiming::of(&view, Some(t_view.elapsed())),
+    );
     let responses = msearch_fan_out(queries, |query| {
         msearch_one(query, &scoped_ns, state, &view)
     });
     json_ok(&serde_json::json!({ "responses": responses }))
+}
+
+/// The one view an msearch batch shares: its resolution (and a strong
+/// read's publication wait) is logged here once, under the same
+/// `KOSHA_SLOW_SEARCH_LOG_MS` gate as `search timing:`, while each query's
+/// own line says `view=shared` with `view_ms=0.0`.
+fn log_msearch_view(ns: &NamespaceId, queries: usize, view: ViewTiming) {
+    if !search_timing_logged(view.view_ms, 0.0, slow_search_log_ms()) {
+        return;
+    }
+    println!(
+        "msearch view: ns={} queries={queries} view_ms={:.1} publication_wait_ms={:.1}{}",
+        ns.0,
+        view.view_ms,
+        view.publication_wait_ms,
+        request_id()
+    );
 }
 
 /// Run `one` over `queries` concurrently, answers in input order: the
@@ -23525,10 +23556,48 @@ const SLOW_BM25_STATS_MS: f64 = 1000.0;
 /// cold-open cost). `hydrate_files`/`hydrate_mb` count only this request's
 /// own S3 fetches; a fully-warm NVMe cache logs 0/0.0 with a small
 /// residual `hydrate_ms` (local existence checks).
+/// What resolving a search's view cost ([`AppState::search_view`]): the
+/// replica freshness check, the strong read's tail fetch and build, and the
+/// publication wait (#690) inside it. It runs before any other phase of
+/// [`log_search_timing`], so it is its own term of `total_ms`.
+#[derive(Clone, Copy, Debug, Default)]
+struct ViewTiming {
+    /// Wall time of the `search_view` call; 0 for a view resolved by the
+    /// caller (`pinned`).
+    view_ms: f64,
+    /// [`unindexed::SearchView::publication_wait`], part of `view_ms`; 0
+    /// for a pinned view, whose wait the caller logs once
+    /// (`msearch view:`) rather than on every query of the batch.
+    publication_wait_ms: f64,
+    /// The view was resolved by the caller and shared (an msearch batch):
+    /// the line says `view=shared`.
+    shared: bool,
+}
+
+impl ViewTiming {
+    /// `resolved_in`: how long this search's own `search_view` call took;
+    /// `None` for a view pinned by the caller.
+    fn of(view: &unindexed::SearchView, resolved_in: Option<Duration>) -> Self {
+        match resolved_in {
+            Some(d) => Self {
+                view_ms: d.as_secs_f64() * 1e3,
+                publication_wait_ms: view.publication_wait.as_secs_f64() * 1e3,
+                shared: false,
+            },
+            None => Self {
+                view_ms: 0.0,
+                publication_wait_ms: 0.0,
+                shared: true,
+            },
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn log_search_timing(
     ns: &NamespaceId,
     hydration: &HydrationOutcome,
+    view: ViewTiming,
     hydrate_ms: f64,
     queue_ms: f64,
     phases: &kosha_query::SearchPhaseStats,
@@ -23540,7 +23609,8 @@ fn log_search_timing(
     // The handler's wall time up to the built response.
     wall_ms: f64,
 ) {
-    let total_ms = hydrate_ms
+    let total_ms = view.view_ms
+        + hydrate_ms
         + queue_ms
         + phases.admit_wall_ms
         + phases.bm25_stats_ms
@@ -23568,6 +23638,7 @@ fn log_search_timing(
         search_timing_line(
             ns,
             hydration,
+            view,
             hydrate_ms,
             queue_ms,
             phases,
@@ -23586,6 +23657,7 @@ fn log_search_timing(
 fn search_timing_line(
     ns: &NamespaceId,
     hydration: &HydrationOutcome,
+    view: ViewTiming,
     hydrate_ms: f64,
     queue_ms: f64,
     phases: &kosha_query::SearchPhaseStats,
@@ -23647,8 +23719,12 @@ fn search_timing_line(
             phases.segments_pruned_by_range
         ));
     }
+    if view.shared {
+        knn_rescore.push_str(" view=shared");
+    }
     format!(
-        "search timing: ns={} total_ms={:.1} wall_ms={:.1} hydrate_ms={:.1} hydrate_files={} \
+        "search timing: ns={} total_ms={:.1} wall_ms={:.1} view_ms={:.1} \
+         publication_wait_ms={:.1} hydrate_ms={:.1} hydrate_files={} \
          hydrate_mb={:.1} queue_ms={:.1} admit_ms={:.1} bm25_stats={} bm25_stats_ms={:.2} \
          score_ms={:.1} materialize_ms={:.1} opens_cold={} opens_cached={} \
          open_total_ms={:.1} knn_postings={} knn_segments={} knn_centroids={} knn_plan_ms={:.1} knn_plan_exact_centroids={} knn_mode={} knn_exact_vectors={} \
@@ -23661,6 +23737,8 @@ fn search_timing_line(
         ns.0,
         total_ms,
         wall_ms,
+        view.view_ms,
+        view.publication_wait_ms,
         hydrate_ms,
         hydration.files_fetched,
         hydration.bytes_fetched as f64 / (1024.0 * 1024.0),
@@ -30639,6 +30717,7 @@ mod tests {
         let line = search_timing_line(
             &NamespaceId("ns".into()),
             &HydrationOutcome::default(),
+            ViewTiming::default(),
             0.0,
             0.0,
             &phases,
@@ -30657,6 +30736,7 @@ mod tests {
         let line = search_timing_line(
             &NamespaceId("ns".into()),
             &HydrationOutcome::default(),
+            ViewTiming::default(),
             0.0,
             0.0,
             &kosha_query::SearchPhaseStats::default(),
@@ -39094,6 +39174,93 @@ mod tests {
         assert!(
             reason.contains("this node's manifest version") && reason.contains("is unpublished"),
             "{strong}"
+        );
+    }
+
+    /// The #690 publication wait is timed: a strong view that waited out
+    /// `KOSHA_STRONG_PUBLICATION_WAIT_MS` (200 ms under test) carries that
+    /// wait and counts a fallback; one whose versions agree at once carries
+    /// none. Both land in `/metrics`.
+    #[test]
+    fn strong_view_times_the_publication_wait() {
+        let store = outage_store();
+        let (ingest, query) = read_your_writes_pods(&store, |_, _| {});
+        let ns = "tenant/ryw-wait-timed";
+        let ns_id = NamespaceId(ns.into());
+        ryw_index(&ingest, ns, vec![ryw_doc("a", "timed words", "x")]);
+        flush_and_publish_namespace(&ingest, &ns_id).unwrap();
+        ryw_index(&ingest, ns, vec![ryw_doc("b", "timed words", "x")]);
+        let token = ingest.indexer.read_token(&ns_id).unwrap();
+        // Flushed locally, not published: the writer is a version ahead.
+        ingest.indexer.flush_namespace(&ns_id).unwrap();
+
+        let pending = query
+            .search_view(&ns_id, unindexed::Consistency::Strong, None)
+            .unwrap()
+            .unwrap();
+        assert!(pending.fallback.is_some());
+        assert!(
+            pending.publication_wait >= Duration::from_millis(100),
+            "waited {:?}",
+            pending.publication_wait
+        );
+        let eventual = query
+            .search_view(&ns_id, unindexed::Consistency::Eventual, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(eventual.publication_wait, Duration::ZERO);
+        // A read_after token that cannot be covered waits out the same
+        // limit and answers 503: that wait is observed too, and counted.
+        let Err(refused) = query.search_view_after(&ns_id, &token, None) else {
+            panic!("read_after past the wait must be refused");
+        };
+        assert!(refused.contains("read_snapshot_unavailable"), "{refused}");
+        let metrics = handle_metrics(&query, &HashMap::new());
+        assert!(
+            metrics.contains("kosha_strong_read_unavailable_total 1\n"),
+            "{metrics}"
+        );
+        assert!(
+            metrics.contains("kosha_strong_publication_wait_seconds_count 2\n"),
+            "{metrics}"
+        );
+        // Not under the 0.1 s bucket: it waited the 200 ms limit.
+        assert!(
+            metrics.contains("kosha_strong_publication_wait_seconds_bucket{le=\"0.1\"} 0\n"),
+            "{metrics}"
+        );
+
+        flush_and_publish_namespace(&ingest, &ns_id).unwrap();
+        let settled = query
+            .search_view(&ns_id, unindexed::Consistency::Strong, None)
+            .unwrap()
+            .unwrap();
+        assert!(settled.fallback.is_none());
+        // This node followed the publication within the view (one refresh,
+        // well inside the limit), so that much wait is recorded. Loose
+        // bound: only that it is not some unrelated, much longer interval.
+        assert!(
+            settled.publication_wait < Duration::from_secs(5),
+            "waited {:?}",
+            settled.publication_wait
+        );
+        let agreed = query
+            .search_view(&ns_id, unindexed::Consistency::Strong, None)
+            .unwrap()
+            .unwrap();
+        assert!(agreed.fallback.is_none());
+        assert_eq!(agreed.publication_wait, Duration::ZERO);
+
+        let metrics = handle_metrics(&query, &HashMap::new());
+        assert!(
+            metrics.contains("kosha_strong_read_fallbacks_total 1\n"),
+            "{metrics}"
+        );
+        // Four strong views observed, the refused read_after one included
+        // (the eventual one is not).
+        assert!(
+            metrics.contains("kosha_strong_publication_wait_seconds_count 4\n"),
+            "{metrics}"
         );
     }
 
