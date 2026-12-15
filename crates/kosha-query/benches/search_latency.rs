@@ -80,6 +80,8 @@ fn build_corpus(dir: &PathBuf) -> (NamespaceId, Manifest) {
             time_bounds: None,
             inverted_prefix_index: false,
             key_bounds: None,
+            arrival: None,
+            level: None,
         }],
         segment_footers: Default::default(),
         footer_crc32: Default::default(),
@@ -165,6 +167,8 @@ fn build_term_bloom_corpus(dir: &PathBuf) -> (NamespaceId, Manifest) {
             time_bounds: None,
             inverted_prefix_index: false,
             key_bounds: None,
+            arrival: None,
+            level: None,
         });
     }
     (
@@ -225,6 +229,8 @@ fn build_broad_query_corpus(dir: &PathBuf) -> (NamespaceId, Manifest) {
             time_bounds: None,
             inverted_prefix_index: false,
             key_bounds: None,
+            arrival: None,
+            level: None,
         });
     }
     (
@@ -499,6 +505,8 @@ fn build_many_segment_corpus(dir: &PathBuf) -> (NamespaceId, Manifest) {
             time_bounds: None,
             inverted_prefix_index: false,
             key_bounds: None,
+            arrival: None,
+            level: None,
         });
     }
     (

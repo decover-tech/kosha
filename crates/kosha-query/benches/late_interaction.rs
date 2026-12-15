@@ -162,6 +162,8 @@ fn main() {
             time_bounds: None,
             inverted_prefix_index: false,
             key_bounds: None,
+            arrival: None,
+            level: None,
         });
     }
     let write = t_write.elapsed();

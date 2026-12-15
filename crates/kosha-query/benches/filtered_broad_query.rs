@@ -108,6 +108,8 @@ fn run(work: &std::path::Path, label: &str, version: u32, segs: usize, docs: usi
             time_bounds: None,
             inverted_prefix_index: false,
             key_bounds: None,
+            arrival: None,
+            level: None,
         });
     }
     let manifest = Manifest {

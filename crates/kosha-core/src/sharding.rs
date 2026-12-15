@@ -301,6 +301,10 @@ pub fn merge_shard_manifests_for(
             time_bounds: item.time_bounds,
             inverted_prefix_index: item.inverted_prefix_index,
             key_bounds: item.key_bounds,
+            // Placement (arrival / level) only steers a shard's own
+            // compaction; this merged view is read-only.
+            arrival: None,
+            level: None,
         });
         if let Some(home) = item.external_home {
             segment_homes.insert(item.merged_id.clone(), home);
@@ -430,6 +434,8 @@ mod tests {
             time_bounds: None,
             inverted_prefix_index: false,
             key_bounds: None,
+            arrival: None,
+            level: None,
         }];
         shard
             .tombstones
@@ -465,6 +471,8 @@ mod tests {
                     time_bounds: None,
                     inverted_prefix_index: false,
                     key_bounds: None,
+                    arrival: None,
+                    level: None,
                 }],
                 branch: Some(crate::branch::BranchInfo {
                     parent: root_ns.clone(),
@@ -510,6 +518,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             ..Default::default()
         };
@@ -525,6 +535,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             branch: Some(crate::branch::BranchInfo {
                 parent: shard0_ns.clone(),
@@ -579,6 +591,8 @@ mod tests {
                     time_bounds: None,
                     inverted_prefix_index: false,
                     key_bounds: None,
+                    arrival: None,
+                    level: None,
                 }],
                 branch: Some(crate::branch::BranchInfo {
                     parent: root_ns.clone(),

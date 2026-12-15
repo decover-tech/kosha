@@ -21296,6 +21296,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             });
             manifest.remember_segment_footer(footer);
         }
@@ -21336,6 +21338,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             });
             manifest.remember_segment_footer(footer);
         }
@@ -21636,6 +21640,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -21747,6 +21753,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -21872,6 +21880,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -21972,6 +21982,8 @@ mod tests {
                     time_bounds: None,
                     inverted_prefix_index: false,
                     key_bounds: None,
+                    arrival: None,
+                    level: None,
                 })
                 .collect(),
             segment_footers: Default::default(),
@@ -22224,6 +22236,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             });
         }
         (
@@ -22438,6 +22452,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             });
         }
         let query = serde_json::from_value(serde_json::json!({
@@ -22488,6 +22504,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             });
         }
         let mut query = mk_query("", 10);
@@ -22847,6 +22865,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             });
         }
         let manifest = Manifest {
@@ -23019,6 +23039,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             });
         }
         let manifest = Manifest {
@@ -23814,6 +23836,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -23874,6 +23898,8 @@ mod tests {
                     time_bounds: None,
                     inverted_prefix_index: false,
                     key_bounds: None,
+                    arrival: None,
+                    level: None,
                 },
                 ManifestEntry {
                     segment_id: SegmentId("s2".into()),
@@ -23882,6 +23908,8 @@ mod tests {
                     time_bounds: None,
                     inverted_prefix_index: false,
                     key_bounds: None,
+                    arrival: None,
+                    level: None,
                 },
             ],
             segment_footers: Default::default(),
@@ -23961,6 +23989,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             });
         }
         let manifest = Manifest {
@@ -24062,6 +24092,8 @@ mod tests {
                     time_bounds: None,
                     inverted_prefix_index: false,
                     key_bounds: None,
+                    arrival: None,
+                    level: None,
                 },
                 ManifestEntry {
                     segment_id: SegmentId("s2".into()),
@@ -24070,6 +24102,8 @@ mod tests {
                     time_bounds: None,
                     inverted_prefix_index: false,
                     key_bounds: None,
+                    arrival: None,
+                    level: None,
                 },
             ],
             segment_footers: Default::default(),
@@ -24159,6 +24193,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             });
         }
         (
@@ -24662,6 +24698,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -24728,6 +24766,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -24952,6 +24992,8 @@ mod tests {
                     time_bounds: None,
                     inverted_prefix_index: false,
                     key_bounds: None,
+                    arrival: None,
+                    level: None,
                 },
                 ManifestEntry {
                     segment_id: SegmentId("s2".into()),
@@ -24960,6 +25002,8 @@ mod tests {
                     time_bounds: None,
                     inverted_prefix_index: false,
                     key_bounds: None,
+                    arrival: None,
+                    level: None,
                 },
             ],
             segment_footers: Default::default(),
@@ -25092,6 +25136,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             ..Default::default()
         };
@@ -25194,6 +25240,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: true,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             ..Default::default()
         };
@@ -25310,6 +25358,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -25393,6 +25443,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -25463,6 +25515,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -25564,6 +25618,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -25704,6 +25760,8 @@ mod tests {
             time_bounds: None,
             inverted_prefix_index: false,
             key_bounds: None,
+            arrival: None,
+            level: None,
         });
 
         // Verify the dilution math holds before trusting the rest of the
@@ -25748,6 +25806,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             });
         }
 
@@ -25867,6 +25927,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             });
         }
         let manifest = Manifest {
@@ -26468,6 +26530,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             });
         }
         let manifest = Manifest {
@@ -26595,6 +26659,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             });
         }
         let manifest = Manifest {
@@ -26707,6 +26773,8 @@ mod tests {
             time_bounds: None,
             inverted_prefix_index: false,
             key_bounds: None,
+            arrival: None,
+            level: None,
         });
 
         const DECOYS: usize = 50;
@@ -26727,6 +26795,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             });
         }
 
@@ -26831,6 +26901,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -26918,6 +26990,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -27013,6 +27087,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -27147,6 +27223,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -27222,6 +27300,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -27316,6 +27396,8 @@ mod tests {
                     time_bounds: None,
                     inverted_prefix_index: false,
                     key_bounds: None,
+                    arrival: None,
+                    level: None,
                 })
                 .collect(),
             segment_footers: Default::default(),
@@ -27475,6 +27557,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -27568,6 +27652,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -27629,6 +27715,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -27698,6 +27786,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -27801,6 +27891,8 @@ mod tests {
                     time_bounds: None,
                     inverted_prefix_index: false,
                     key_bounds: None,
+                    arrival: None,
+                    level: None,
                 },
                 ManifestEntry {
                     segment_id: SegmentId("s-miss".into()),
@@ -27809,6 +27901,8 @@ mod tests {
                     time_bounds: None,
                     inverted_prefix_index: false,
                     key_bounds: None,
+                    arrival: None,
+                    level: None,
                 },
             ],
             segment_footers: Default::default(),
@@ -27865,6 +27959,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -27935,6 +28031,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -27998,6 +28096,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -28053,6 +28153,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             });
         }
         manifest
@@ -28304,6 +28406,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -28446,6 +28550,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -28627,6 +28733,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -28797,6 +28905,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -28913,6 +29023,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -28977,6 +29089,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -29127,6 +29241,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -29201,6 +29317,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -29396,6 +29514,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -29456,6 +29576,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -29582,6 +29704,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -29682,6 +29806,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -29837,6 +29963,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -29918,6 +30046,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -29982,6 +30112,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -30060,6 +30192,8 @@ mod tests {
                     time_bounds: None,
                     inverted_prefix_index: false,
                     key_bounds: None,
+                    arrival: None,
+                    level: None,
                 },
                 ManifestEntry {
                     segment_id: SegmentId("s2".into()),
@@ -30068,6 +30202,8 @@ mod tests {
                     time_bounds: None,
                     inverted_prefix_index: false,
                     key_bounds: None,
+                    arrival: None,
+                    level: None,
                 },
                 ManifestEntry {
                     segment_id: SegmentId("s3".into()),
@@ -30076,6 +30212,8 @@ mod tests {
                     time_bounds: None,
                     inverted_prefix_index: false,
                     key_bounds: None,
+                    arrival: None,
+                    level: None,
                 },
             ],
             segment_footers: Default::default(),
@@ -30183,6 +30321,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             });
         }
         let manifest = Manifest {
@@ -30284,6 +30424,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -30374,6 +30516,8 @@ mod columnar_filter_tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             });
         }
         Manifest {
@@ -30571,6 +30715,8 @@ mod columnar_eval_differential_tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             });
         }
         Manifest {
@@ -30906,6 +31052,8 @@ mod columnar_eval_differential_tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             });
         }
         let mut m = Manifest {
@@ -31207,6 +31355,8 @@ mod corpus_stats_tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -31240,6 +31390,8 @@ mod corpus_stats_tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             });
             let key = corpus_key(&ns, &with_tail);
             assert!(key.3);
@@ -31358,6 +31510,8 @@ mod corpus_stats_tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             });
         }
         (manifest, locations)
@@ -33030,6 +33184,8 @@ mod rrf_tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             });
         }
         (manifest, locations)
@@ -33668,6 +33824,8 @@ mod rrf_tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             });
         }
         let searcher = Searcher::new(dir.clone());
@@ -33963,6 +34121,8 @@ mod analyzer_tests {
             time_bounds: None,
             inverted_prefix_index: false,
             key_bounds: None,
+            arrival: None,
+            level: None,
         });
     }
 
@@ -34017,6 +34177,8 @@ mod analyzer_tests {
             time_bounds: None,
             inverted_prefix_index: false,
             key_bounds: None,
+            arrival: None,
+            level: None,
         });
         let unicode = schema(&["standard@2"], &[]).resolve().unwrap();
         add_segment(
@@ -34411,6 +34573,8 @@ mod field_tests {
             time_bounds: None,
             inverted_prefix_index: false,
             key_bounds: None,
+            arrival: None,
+            level: None,
         });
     }
 
@@ -34738,6 +34902,8 @@ mod field_tests {
             time_bounds: None,
             inverted_prefix_index: false,
             key_bounds: None,
+            arrival: None,
+            level: None,
         });
         // A segment written with the field index switched off.
         add_segment(
@@ -35025,6 +35191,8 @@ mod field_tests {
             time_bounds: None,
             inverted_prefix_index: false,
             key_bounds: None,
+            arrival: None,
+            level: None,
         });
 
         // Direct inverted open fails loudly.
@@ -35422,6 +35590,8 @@ mod limit_per_tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             });
         }
         (manifest, locations)
@@ -35940,6 +36110,8 @@ mod rank_by_tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             });
         }
         (manifest, locations)
@@ -36584,6 +36756,8 @@ mod rank_by_tests {
                     time_bounds: None,
                     inverted_prefix_index: false,
                     key_bounds: None,
+                    arrival: None,
+                    level: None,
                 }],
                 ..Default::default()
             };
@@ -36763,6 +36937,8 @@ mod rank_by_tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             });
         }
         let manifest = Manifest {
@@ -36968,6 +37144,8 @@ mod fuzzy_tests {
             time_bounds: None,
             inverted_prefix_index: false,
             key_bounds: None,
+            arrival: None,
+            level: None,
         });
     }
 
@@ -37544,6 +37722,8 @@ mod nested_attribute_tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             });
             manifest.remember_segment_footer(footer);
         }
@@ -37965,6 +38145,8 @@ mod prefix_filter_tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             });
         }
         let manifest = Manifest {
@@ -38297,6 +38479,8 @@ mod prefix_filter_tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             });
         }
         let manifest = Manifest {
@@ -38560,6 +38744,8 @@ mod metric_aggregation_tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             });
             manifest.remember_segment_footer(footer);
         }
@@ -40372,6 +40558,8 @@ mod vector_column_tests {
                     time_bounds: None,
                     inverted_prefix_index: false,
                     key_bounds: None,
+                    arrival: None,
+                    level: None,
                 })
                 .collect(),
             segment_footers: Default::default(),
@@ -41202,6 +41390,8 @@ mod filtered_knn_tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             });
         }
         Corpus {
@@ -41511,6 +41701,8 @@ mod filtered_knn_tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             });
         }
         let manifest = Manifest {
@@ -42124,6 +42316,8 @@ mod sort_keys_tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             });
         }
         let manifest = Manifest {
@@ -42474,6 +42668,8 @@ mod knn_rabitq_depth_tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             });
             docs.extend(segment);
         }
@@ -43045,6 +43241,8 @@ mod aggregation_identity_tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             });
         }
         let manifest = Manifest {
@@ -43426,6 +43624,8 @@ mod aggregation_identity_tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             });
             manifest.remember_segment_footer(footer);
         }
@@ -43543,6 +43743,8 @@ mod aggregation_identity_tests {
                 time_bounds: footer.time_bounds.as_ref().map(|tb| [tb.min_ms, tb.max_ms]),
                 inverted_prefix_index: footer.inverted_prefix_index,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             });
             manifest.remember_segment_footer(footer);
 
@@ -43858,6 +44060,8 @@ mod unseen_bm25_pruning_tests {
                         time_bounds: None,
                         inverted_prefix_index: footer.inverted_prefix_index,
                         key_bounds: None,
+                        arrival: None,
+                        level: None,
                     });
                 }
                 Manifest {
@@ -44100,6 +44304,8 @@ mod unseen_bm25_pruning_tests {
                     time_bounds: None,
                     inverted_prefix_index: false,
                     key_bounds: None,
+                    arrival: None,
+                    level: None,
                 },
                 ManifestEntry {
                     segment_id: s1,
@@ -44108,6 +44314,8 @@ mod unseen_bm25_pruning_tests {
                     time_bounds: None,
                     inverted_prefix_index: false,
                     key_bounds: None,
+                    arrival: None,
+                    level: None,
                 },
             ],
             tombstones,
@@ -44230,6 +44438,8 @@ mod unseen_bm25_pruning_tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             schema: Some(schema),
             ..Default::default()
@@ -44319,6 +44529,8 @@ mod unseen_bm25_pruning_tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             schema: Some(schema),
             ..Default::default()
@@ -44427,6 +44639,8 @@ mod unseen_bm25_pruning_tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             schema: Some(schema),
             ..Default::default()
@@ -44524,6 +44738,8 @@ mod unseen_bm25_pruning_tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             schema: Some(schema),
             ..Default::default()
@@ -44627,6 +44843,8 @@ mod unseen_bm25_pruning_tests {
                     time_bounds: None,
                     inverted_prefix_index: false,
                     key_bounds: None,
+                    arrival: None,
+                    level: None,
                 },
                 ManifestEntry {
                     segment_id: s1,
@@ -44635,6 +44853,8 @@ mod unseen_bm25_pruning_tests {
                     time_bounds: None,
                     inverted_prefix_index: false,
                     key_bounds: None,
+                    arrival: None,
+                    level: None,
                 },
             ],
             schema: Some(schema.clone()),
@@ -44780,6 +45000,8 @@ mod unseen_bm25_pruning_tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             schema: Some(schema),
             ..Default::default()

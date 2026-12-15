@@ -22810,6 +22810,8 @@ fn manifest_from_footers(footers: Vec<kosha_core::Footer>) -> kosha_core::Manife
             time_bounds: None,
             inverted_prefix_index: false,
             key_bounds: None,
+            arrival: None,
+            level: None,
         });
         segment_footers.insert(footer.segment_id.clone(), std::sync::Arc::new(footer));
     }
@@ -26542,6 +26544,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -30782,6 +30786,8 @@ mod tests {
                     time_bounds: None,
                     inverted_prefix_index: false,
                     key_bounds: None,
+                    arrival: None,
+                    level: None,
                 },
                 kosha_core::ManifestEntry {
                     segment_id: kosha_core::SegmentId("seg-2".into()),
@@ -30790,6 +30796,8 @@ mod tests {
                     time_bounds: None,
                     inverted_prefix_index: false,
                     key_bounds: None,
+                    arrival: None,
+                    level: None,
                 },
                 kosha_core::ManifestEntry {
                     segment_id: kosha_core::SegmentId("seg-3".into()),
@@ -30798,6 +30806,8 @@ mod tests {
                     time_bounds: None,
                     inverted_prefix_index: false,
                     key_bounds: None,
+                    arrival: None,
+                    level: None,
                 },
             ],
             segment_footers: Default::default(),
@@ -33483,6 +33493,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             segment_footers: HashMap::new(),
             footer_crc32: Default::default(),
@@ -33912,6 +33924,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             segment_footers: HashMap::new(),
             footer_crc32: Default::default(),
@@ -33975,6 +33989,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             segment_footers: HashMap::new(),
             footer_crc32: Default::default(),
@@ -36658,6 +36674,7 @@ mod tests {
         // Merge all three, then pin a file of one superseded input.
         let plan = kosha_write::MergePlan {
             inputs: state.indexer.manifest_cloned(&ns).unwrap().segments,
+            layout: None,
         };
         assert!(state.indexer.compact_planned(&ns, &plan).unwrap().merged);
         let pinned_key = format!("{}/{}/doc_store.bin", ns.0, ids[1].0);

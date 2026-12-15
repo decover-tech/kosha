@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod datetime;
 pub mod histogram;
+pub mod layout;
 pub use histogram::{
     AggDateHistogram, AggHistogram, DateHistogramBounds, DurationValue, HistogramBounds,
 };
@@ -5947,6 +5948,17 @@ pub struct ManifestEntry {
     /// entry means "unknown" and never prunes. See [`KeyColumnBounds`].
     #[serde(default, rename = "ck", skip_serializing_if = "Option::is_none")]
     pub key_bounds: Option<Vec<KeyColumnBounds>>,
+    /// G2 phase B, arrival interval: the manifest versions `[first, last]`
+    /// whose flushes this segment's rows came from (a merge spans its
+    /// inputs). Written only while layout compaction is on; the arrival
+    /// selector merges only neighbours in this order. Omitted (0 B) on
+    /// every segment written with it off.
+    #[serde(default, rename = "av", skip_serializing_if = "Option::is_none")]
+    pub arrival: Option<[u64; 2]>,
+    /// G2 phase B: clustered-layout placement (epoch, level, sort-key
+    /// range). `None` = legacy / unclustered.
+    #[serde(default, rename = "lv", skip_serializing_if = "Option::is_none")]
+    pub level: Option<layout::LevelTag>,
 }
 
 /// One filter column's bounds in [`ManifestEntry::key_bounds`]: the subset
@@ -6066,6 +6078,8 @@ impl ManifestEntry {
             time_bounds: None,
             inverted_prefix_index: false,
             key_bounds: None,
+            arrival: None,
+            level: None,
         }
     }
 
@@ -6093,6 +6107,8 @@ impl ManifestEntry {
             time_bounds,
             inverted_prefix_index: footer.inverted_prefix_index,
             key_bounds: None,
+            arrival: None,
+            level: None,
         }
     }
 
@@ -9949,6 +9965,8 @@ mod tests {
                     time_bounds: None,
                     inverted_prefix_index: false,
                     key_bounds: None,
+                    arrival: None,
+                    level: None,
                 })
                 .collect(),
             segment_footers: Default::default(),

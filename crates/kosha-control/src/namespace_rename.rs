@@ -368,6 +368,8 @@ mod pg {
                             time_bounds: None,
                             inverted_prefix_index: false,
                             key_bounds: None,
+                            arrival: None,
+                            level: None,
                         })
                         .collect();
                 }
@@ -755,6 +757,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             });
         }
         manifest

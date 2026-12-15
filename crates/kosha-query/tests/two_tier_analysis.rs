@@ -66,6 +66,8 @@ fn build(root: &Path, ns: &NamespaceId, sizes: &[usize]) -> Manifest {
             time_bounds: None,
             inverted_prefix_index: false,
             key_bounds: None,
+            arrival: None,
+            level: None,
         });
     }
     Manifest {
@@ -142,6 +144,8 @@ fn tiered_search_certifies_or_fetches_and_matches_full_postings() {
             time_bounds: None,
             inverted_prefix_index: false,
             key_bounds: None,
+            arrival: None,
+            level: None,
         });
     }
 

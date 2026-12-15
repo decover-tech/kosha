@@ -1123,6 +1123,8 @@ fn cold_filter_agg_and_desc_sort_skip_inverted_and_older_doc_offsets() {
             time_bounds: footer.time_bounds.as_ref().map(|tb| [tb.min_ms, tb.max_ms]),
             inverted_prefix_index: footer.inverted_prefix_index,
             key_bounds: None,
+            arrival: None,
+            level: None,
         });
     }
     // Realistic persisted manifest: no cached footers.

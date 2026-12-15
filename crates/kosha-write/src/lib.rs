@@ -1,5 +1,6 @@
 pub mod compaction;
 mod id_index;
+pub mod layout_compaction;
 pub mod object_wal;
 pub mod wal;
 pub mod write_stats;
@@ -1929,6 +1930,7 @@ impl Indexer {
             self.wal_enabled,
             self.wal.stripe_for(namespace),
             self.segment_format_defaults.as_ref(),
+            self.compaction_policy.layout.enabled,
         )?;
         // First compute every match; read failure must not leave a partial
         // deletion in memory that the caller was told failed.
@@ -3803,10 +3805,18 @@ impl Indexer {
             });
         }
 
-        let replacements: Vec<Document> = applied_order
+        let mut replacements: Vec<Document> = applied_order
             .into_iter()
             .filter_map(|id| in_batch.remove(&id).map(|fields| Document { id, fields }))
             .collect();
+        // G2 phase B: a clustered namespace's segment is written in key
+        // order (no-op with the switch off).
+        layout_compaction::sort_flush_docs(
+            &snapshot.manifest,
+            self.compaction_policy.layout.enabled,
+            &mut replacements,
+            None,
+        );
 
         if replacements.is_empty() {
             return Ok((0, results));
@@ -3873,6 +3883,12 @@ impl Indexer {
         let entry = ManifestEntry::from_footer(&footer, &time_field)
             .with_key_bounds(&footer, &state.manifest.layout_key_columns())
             .with_size_bytes(size_bytes);
+        let entry = layout_compaction::place_flushed(
+            entry,
+            &state.manifest,
+            self.compaction_policy.layout.enabled,
+            &replacements,
+        );
         state.manifest.segments.push(entry);
         state.manifest.remember_segment_footer(footer);
         state.manifest.version += 1;
@@ -4071,6 +4087,12 @@ impl Indexer {
             }
             replacements.push(doc);
         }
+        layout_compaction::sort_flush_docs(
+            &snapshot.manifest,
+            self.compaction_policy.layout.enabled,
+            &mut replacements,
+            None,
+        );
         // WAL fsync and segment I/O happen with state unlocked. The operation
         // lock orders writes; compaction cannot move the old doc locations.
         let sequence = if self.wal_enabled {
@@ -4134,6 +4156,12 @@ impl Indexer {
         let entry = ManifestEntry::from_footer(&footer, &time_field)
             .with_key_bounds(&footer, &state.manifest.layout_key_columns())
             .with_size_bytes(size_bytes);
+        let entry = layout_compaction::place_flushed(
+            entry,
+            &state.manifest,
+            self.compaction_policy.layout.enabled,
+            &replacements,
+        );
         state.manifest.segments.push(entry);
         state.manifest.remember_segment_footer(footer);
         state.manifest.version += 1;
@@ -4615,6 +4643,7 @@ impl Indexer {
                 &mut state,
                 self.max_concurrent_flush_writers,
                 self.min_docs_per_flush_writer,
+                self.compaction_policy.layout.enabled,
             );
             let (chunks, chunk_seqs): (Vec<_>, Vec<_>) = raw_chunks
                 .into_iter()
@@ -4834,6 +4863,12 @@ impl Indexer {
                 let entry = ManifestEntry::from_footer(&footer, &time_field)
                     .with_key_bounds(&footer, &state.manifest.layout_key_columns())
                     .with_size_bytes(size_bytes);
+                let entry = layout_compaction::place_flushed(
+                    entry,
+                    &state.manifest,
+                    self.compaction_policy.layout.enabled,
+                    &docs,
+                );
                 state.manifest.segments.push(entry);
                 state.manifest.remember_segment_footer(footer);
             }
@@ -4903,6 +4938,7 @@ impl Indexer {
         state: &mut NamespaceState,
         max_writers: usize,
         min_docs_per_writer: usize,
+        layout_enabled: bool,
     ) -> (
         Vec<(Vec<Document>, Vec<u64>, SegmentId, Bm25Params)>,
         usize,
@@ -4914,6 +4950,11 @@ impl Indexer {
             .as_ref()
             .and_then(|s| s.time_partition.clone());
         let time_field = state.manifest.effective_time_field().to_string();
+        // Only the schema is read (cheap: the sort key), never the segments.
+        let layout_manifest = kosha_core::Manifest {
+            schema: state.manifest.schema.clone().filter(|_| layout_enabled),
+            ..Default::default()
+        };
         let Some(buf) = state.buffer.as_mut() else {
             return (Vec::new(), 0, 0);
         };
@@ -4924,6 +4965,11 @@ impl Indexer {
         let min_docs_per_writer = min_docs_per_writer.max(1);
 
         let (docs, seqs, taken_bytes) = buf.take_all_with_bytes();
+        let layout_order = if time_partition.is_none() {
+            layout_compaction::flush_sort_order(&layout_manifest, layout_enabled, &docs)
+        } else {
+            None
+        };
         let taken_docs = docs.len();
         let bm25_params = buf.bm25_params.clone();
         let ns_prefix = buf.segment_prefix.clone();
@@ -5003,6 +5049,15 @@ impl Indexer {
             return (chunks, taken_docs, taken_bytes);
         }
 
+        // G2 phase B: a clustered namespace flushes in key order, so its
+        // chunks are key-contiguous and the flush is one sorted run.
+        let (docs, seqs) = match layout_order {
+            Some(order) if seqs.len() == docs.len() => (
+                layout_compaction::apply_order(docs, &order),
+                layout_compaction::apply_order(seqs, &order),
+            ),
+            _ => (docs, seqs),
+        };
         let total = docs.len();
         let n_chunks = (total / min_docs_per_writer).clamp(1, max_writers);
         let chunk_size = total.div_ceil(n_chunks);
@@ -5056,6 +5111,7 @@ impl Indexer {
         wal_enabled: bool,
         wal: &crate::wal::WalWriter,
         segment_format: Option<&SegmentFormatDefaults>,
+        layout_enabled: bool,
     ) -> Result<(), KoshaError> {
         if state.buffer.as_ref().is_none_or(|b| b.documents.is_empty()) {
             return Ok(());
@@ -5101,6 +5157,13 @@ impl Indexer {
             paired.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.id.0.cmp(&b.0.id.0)));
             paired.into_iter().map(|(d, s, _)| (d, s)).unzip()
         } else {
+            let (mut docs, mut seqs) = (docs, seqs);
+            layout_compaction::sort_flush_docs(
+                &state.manifest,
+                layout_enabled,
+                &mut docs,
+                Some(&mut seqs),
+            );
             (docs, seqs)
         };
         let writer = SegmentWriter::new(seg_id.clone(), seg_dir.clone())
@@ -5161,6 +5224,7 @@ impl Indexer {
         let entry = ManifestEntry::from_footer(&footer, &time_field)
             .with_key_bounds(&footer, &state.manifest.layout_key_columns())
             .with_size_bytes(size_bytes);
+        let entry = layout_compaction::place_flushed(entry, &state.manifest, layout_enabled, &docs);
         state.manifest.segments.push(entry);
         state.manifest.remember_segment_footer(footer);
         Ok(())
@@ -5391,7 +5455,10 @@ impl Indexer {
                 }
                 let mut inputs = dead;
                 inputs.extend(live);
-                (!inputs.is_empty()).then_some(MergePlan { inputs })
+                (!inputs.is_empty()).then_some(MergePlan {
+                    inputs,
+                    layout: plan.layout.clone(),
+                })
             },
             None,
             || {},
@@ -5911,9 +5978,12 @@ impl Indexer {
             state.manifest.version += 1;
             let merged_segment_id = seg_id.clone();
             if let Some(footer) = footer {
-                let entry = ManifestEntry::from_footer(&footer, &time_field)
+                let mut entry = ManifestEntry::from_footer(&footer, &time_field)
                     .with_key_bounds(&footer, &state.manifest.layout_key_columns())
                     .with_size_bytes(output_size_bytes);
+                if self.compaction_policy.layout.enabled {
+                    entry.arrival = layout_compaction::merged_arrival(&plan.inputs);
+                }
                 state.manifest.segments.push(entry);
                 state.manifest.remember_segment_footer(footer);
             }
@@ -6719,6 +6789,7 @@ impl Indexer {
                 self.wal_enabled,
                 self.wal.stripe_for(ns),
                 self.segment_format_defaults.as_ref(),
+                self.compaction_policy.layout.enabled,
             )?;
             if state.known {
                 let mut m = state.manifest.clone();
@@ -11717,6 +11788,7 @@ mod tests {
         std::fs::remove_dir_all(dir.join("test").join(&ids[2].0)).unwrap();
         let plan = MergePlan {
             inputs: before.segments[..3].to_vec(),
+            layout: None,
         };
         let result = idx.compact_planned(&ns, &plan).unwrap();
         assert!(result.merged);
@@ -11737,6 +11809,7 @@ mod tests {
                 .find(|e| e.segment_id == ids[3])
                 .unwrap()
                 .clone()],
+            layout: None,
         };
         let noop = idx.compact_planned(&ns, &lone).unwrap();
         assert!(!noop.merged);
@@ -12350,6 +12423,7 @@ mod tests {
         // hydrate) drops the dead one and does not rewrite the live one.
         let mixed = MergePlan {
             inputs: before.segments.clone(),
+            layout: None,
         };
         let result = idx.compact_planned(&ns, &mixed).unwrap();
         let after = idx.manifest_cloned(&ns).unwrap();
@@ -12848,6 +12922,8 @@ mod tests {
             time_bounds: None,
             inverted_prefix_index: false,
             key_bounds: None,
+            arrival: None,
+            level: None,
         });
         segment
     }
@@ -15810,6 +15886,8 @@ mod tests {
             time_bounds: None,
             inverted_prefix_index: false,
             key_bounds: None,
+            arrival: None,
+            level: None,
         });
         mixed_manifest.segments.push(kosha_core::ManifestEntry {
             segment_id: s_cos,
@@ -15818,6 +15896,8 @@ mod tests {
             time_bounds: None,
             inverted_prefix_index: false,
             key_bounds: None,
+            arrival: None,
+            level: None,
         });
         idx.restore_manifest(mixed_ns.clone(), mixed_manifest);
         let err = idx

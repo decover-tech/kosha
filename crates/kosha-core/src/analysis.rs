@@ -710,6 +710,28 @@ pub struct LayoutConfig {
     /// not learn or apply a key for this namespace.
     #[serde(default, skip_serializing_if = "is_false")]
     pub disabled: bool,
+    /// G2 phase B: how rows are ordered by the key. `None` = derived
+    /// ([`crate::layout::KeyCurve::derived`]: one column sorts by value,
+    /// 2..=4 by Z-order).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curve: Option<crate::layout::KeyCurve>,
+    /// Layout epoch: bumped whenever the sort key changes (key, curve or
+    /// quantiles). Segments tagged with another epoch are re-sorted by the
+    /// background rewrite.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub epoch: u32,
+    /// Per-column quantile bounds for Z-order, sampled from the data at
+    /// the epoch's first rewrite (`None` until then).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quantiles: Option<Vec<crate::layout::KeyQuantiles>>,
+    /// Override of the levelled size ratio T (normally derived from the
+    /// scratch disk and the segment cap).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_ratio: Option<u32>,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 /// Provenance of a [`LayoutConfig`] key.
@@ -1223,6 +1245,19 @@ impl NamespaceSchema {
         if self.layout.as_ref().is_some_and(LayoutConfig::is_override) {
             return Ok(None);
         }
+        // A new key (or curve) is a new sort order: bump the epoch past
+        // the current one so its segments are re-sorted; the same key again
+        // keeps the epoch and the quantiles already sampled for it.
+        let current = self.layout.as_ref();
+        let same_key = current.is_some_and(|l| {
+            !l.disabled
+                && l.key_columns()
+                    == LayoutConfig {
+                        key: key.clone(),
+                        ..Default::default()
+                    }
+                    .key_columns()
+        });
         let layout = LayoutConfig {
             key,
             source: KeySource::Learned {
@@ -1230,6 +1265,16 @@ impl NamespaceSchema {
                 evidence,
             },
             disabled: false,
+            curve: None,
+            epoch: match current {
+                Some(l) if same_key => l.epoch,
+                Some(l) => l.epoch.saturating_add(1),
+                None => 0,
+            },
+            quantiles: current
+                .filter(|_| same_key)
+                .and_then(|l| l.quantiles.clone()),
+            size_ratio: current.and_then(|l| l.size_ratio),
         };
         layout.validate(self)?;
         Ok(Some(NamespaceSchema {

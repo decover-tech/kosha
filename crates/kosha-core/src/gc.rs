@@ -720,6 +720,8 @@ mod tests {
                     time_bounds: None,
                     inverted_prefix_index: false,
                     key_bounds: None,
+                    arrival: None,
+                    level: None,
                 })
                 .collect(),
             segment_footers: Default::default(),
@@ -949,6 +951,8 @@ mod tests {
                 time_bounds: None,
                 inverted_prefix_index: false,
                 key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             branch: Some(crate::branch::BranchInfo {
                 parent: root_ns.clone(),

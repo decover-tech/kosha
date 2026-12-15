@@ -198,6 +198,8 @@ fn build_corpus(root: &Path, docs: usize, blocked_v9: bool) -> Manifest {
             time_bounds: None,
             inverted_prefix_index: blocked_v9,
             key_bounds: None,
+            arrival: None,
+            level: None,
         });
     }
     manifest

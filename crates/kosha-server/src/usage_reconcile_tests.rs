@@ -108,6 +108,8 @@ fn manifest(segments: &[&str]) -> Manifest {
             time_bounds: None,
             inverted_prefix_index: false,
             key_bounds: None,
+            arrival: None,
+            level: None,
         })
         .collect();
     manifest
@@ -282,6 +284,8 @@ fn segments_and_bitmaps_held_by_a_branch_are_neither_metered_nor_orphaned() {
         time_bounds: None,
         inverted_prefix_index: false,
         key_bounds: None,
+        arrival: None,
+        level: None,
     });
     // The branch deleted a document of an inherited segment: the bitmap
     // lands under the branch's own prefix.
@@ -510,6 +514,8 @@ fn what_a_deleted_branch_left_for_its_descendant_is_referenced_not_orphaned() {
         time_bounds: None,
         inverted_prefix_index: false,
         key_bounds: None,
+        arrival: None,
+        level: None,
     });
     // `b1` also deleted a document of the segment it inherited from docs.
     b1.deletion_vectors.insert(
@@ -528,6 +534,8 @@ fn what_a_deleted_branch_left_for_its_descendant_is_referenced_not_orphaned() {
         time_bounds: None,
         inverted_prefix_index: false,
         key_bounds: None,
+        arrival: None,
+        level: None,
     });
     // `b1` has been deleted since: only docs and b2 are left.
     let control = control_with(vec![("acme/docs", docs), ("acme/b2", b2)]);
