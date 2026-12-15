@@ -20,6 +20,24 @@
 //! A delete that lands mid-merge is carried through it; vector postings
 //! are seeded per output from the same map.
 
+//!
+//! **Coordination (phase B step 4).**
+//! - RC3 carry-deletes (#1018, not in this base) keeps one
+//!   `CompactionRemap { output, seqs }` per input for `rebase_onto`. Its
+//!   multi-output form is what this kernel already holds: `Input::remap`
+//!   (global sequence per input doc) plus each output's `start`; when #1018
+//!   lands, the publish below records `(outputs with starts, remap)` per
+//!   input and the rebase resolves `(output, seq)` by `partition_point`.
+//!   Until then a remote delete on a segment compacted away here makes the
+//!   rebase abort (`ManifestConflict`), as for every merge: nothing
+//!   resurrects. Trivial moves change no segment and need no remap.
+//! - C3 memory admission (`fix/compaction-memory-admission`, not in this
+//!   base) estimates one writer holding every input doc. A clustered job
+//!   holds one output's writer at a time; its bound is
+//!   `writer_est(min(target_bytes, sum of inputs)) + sum over inputs of
+//!   (reader_base + 4 B x docs [+ (8 + key) B x live docs when the input is
+//!   read through a sorted view]) + fixed` (`outputs_bound`).
+
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::path::PathBuf;
 
