@@ -292,10 +292,9 @@ fn unskippable_shapes_match_today() {
         "no sidecar fetched when nothing is deferred"
     );
 
-    // Capped (the server default) under a filter: deferred, but a segment
-    // can only be skipped once the count budget (10,000) is spent, which
-    // 8,600 matches never do: every segment is fetched lazily, the answer
-    // is today's.
+    // Capped (the server default) under a filter: not deferred either (a
+    // filtered query skips only once its 10,000 count budget is spent):
+    // hydrated as today, no sidecar fetched.
     let capped_filtered = serde_json::json!({"filter": {"term": {"matter": "m0"}}});
     let (_, want) = search(&eager, "alpha", capped_filtered.clone());
     let lazy = node(&s3, &manifest, true);
@@ -303,7 +302,9 @@ fn unskippable_shapes_match_today() {
     let (status, got) = search(&lazy, "alpha", capped_filtered);
     assert_eq!(status, 200, "{got}");
     assert_eq!(answer(&got), answer(&want));
-    assert_eq!(scoring_fetched(&gets_by_segment(&s3, from)).len(), 41);
+    let gets = gets_by_segment(&s3, from);
+    assert_eq!(scoring_fetched(&gets).len(), 41);
+    assert_eq!(sidecar_gets(&gets), 0);
     assert_eq!(skipped_unhydrated(&lazy), 0.0);
 
     // A term in one weak segment's sidecar tail: the `df` pass must open
@@ -474,4 +475,56 @@ fn hydration_ceiling_covers_lazy_fetches() {
     eager.hydrate_request_max_bytes = lazy_upper;
     let (status, body) = search(&eager, "alpha", serde_json::json!({}));
     assert_eq!(status, 429, "eager needs all 41 segments: {body}");
+}
+
+/// A lazy fetch the `df` pass needs fails (the segment holding a tail term
+/// cannot be read from S3): the search answers the eager pass's 503, never
+/// a 200 scored with per-segment statistics.
+#[test]
+fn failed_df_pass_fetch_is_a_503_not_other_scores() {
+    let (s3, manifest) = bucket_of(&clustered());
+    let seg = manifest.segments[3].segment_id.0.clone();
+    s3.fail(
+        "GET",
+        &format!("{seg}/inverted"),
+        crate::doc_store_fallback_tests::Fault::Status("404 Not Found", "NoSuchKey"),
+        1_000,
+    );
+    let lazy = node(&s3, &manifest, true);
+    let (status, body) = search(
+        &lazy,
+        &unique(3, 7),
+        serde_json::json!({"exact_total_hits": true}),
+    );
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(body["details"]["reason"], "hydration_failed", "{body}");
+}
+
+/// Warm latency, lazy vs eager node (`cargo test -- --ignored warm_latency
+/// --nocapture`): the per-search cost of the plan once everything it
+/// fetches is local.
+#[test]
+#[ignore]
+fn warm_latency_lazy_vs_eager() {
+    let (s3, manifest) = bucket_of(&clustered());
+    for (name, lazy) in [
+        ("eager", false),
+        ("lazy", true),
+        ("eager", false),
+        ("lazy", true),
+    ] {
+        let state = node(&s3, &manifest, lazy);
+        let (status, _) = search(&state, "alpha", serde_json::json!({}));
+        assert_eq!(status, 200);
+        let runs = 300;
+        let started = Instant::now();
+        for _ in 0..runs {
+            let (status, _) = search(&state, "alpha", serde_json::json!({}));
+            assert_eq!(status, 200);
+        }
+        eprintln!(
+            "G5c warm {name}: {:.0} us/search over {runs}",
+            started.elapsed().as_secs_f64() * 1e6 / runs as f64
+        );
+    }
 }

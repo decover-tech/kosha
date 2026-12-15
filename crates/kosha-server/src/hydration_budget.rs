@@ -674,6 +674,12 @@ pub struct RequestHydration {
     /// the request is done with them. At most the bytes the request
     /// fetched, which its `ceiling` bounds.
     held_spans: Mutex<SpanHolds>,
+    /// G5c: a fetch for this request stops waiting for in-flight budget at
+    /// this instant (the search's deadline, set for fetches made while it
+    /// holds a scoring slot). `None`: only the budget's own wait limit.
+    wait_deadline: Mutex<Option<std::time::Instant>>,
+    /// Set when a budget wait was cut short by `wait_deadline`.
+    deadline_passed: AtomicBool,
 }
 
 impl RequestHydration {
@@ -690,7 +696,27 @@ impl RequestHydration {
             rid: crate::request_id(),
             background: false,
             held_spans: Mutex::new(SpanHolds::new()),
+            wait_deadline: Mutex::new(None),
+            deadline_passed: AtomicBool::new(false),
         }
+    }
+
+    /// G5c: bound every later budget wait of this request by `deadline`.
+    pub fn set_wait_deadline(&self, deadline: std::time::Instant) {
+        *self.wait_deadline.lock().unwrap() = Some(deadline);
+    }
+
+    pub fn wait_deadline(&self) -> Option<std::time::Instant> {
+        *self.wait_deadline.lock().unwrap()
+    }
+
+    pub fn note_deadline_passed(&self) {
+        self.deadline_passed.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether a budget wait of this request was cut short by its deadline.
+    pub fn deadline_passed(&self) -> bool {
+        self.deadline_passed.load(Ordering::Relaxed)
     }
 
     /// Keep `spans` readable until this request's accountant drops (see

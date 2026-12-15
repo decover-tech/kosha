@@ -3698,14 +3698,30 @@ async fn wait_for_budget_inner(
         return Ok(None);
     };
     let t_wait = std::time::Instant::now();
-    let permit = budget
-        .acquire_for(
-            kosha_core::tenancy::tenant_of_file_key(path),
-            path,
-            bytes,
-            request.is_background(),
-        )
-        .await;
+    let acquire = budget.acquire_for(
+        kosha_core::tenancy::tenant_of_file_key(path),
+        path,
+        bytes,
+        request.is_background(),
+    );
+    // G5c: a search fetching while it holds a scoring slot waits no longer
+    // than its own deadline.
+    let permit = match request.wait_deadline() {
+        Some(deadline) => {
+            match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), acquire).await {
+                Ok(permit) => permit,
+                Err(_) => {
+                    request.record_wait(t_wait.elapsed());
+                    request.note_deadline_passed();
+                    return Err(KoshaError::Overloaded(format!(
+                        "{what} {path} skipped: the search deadline passed while it \
+                         waited for in-flight budget"
+                    )));
+                }
+            }
+        }
+        None => acquire.await,
+    };
     let waited = t_wait.elapsed();
     request.record_wait(waited);
     let aborted = if abort_on_ceiling {

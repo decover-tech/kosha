@@ -8845,13 +8845,91 @@ impl Searcher {
             && !analysis.has_active_synonyms()
             && wand_eligible_query(query, analysis.has_text())
             && unopened_skip_shape_ok(query, analysis)
+            // Unfiltered only. A filtered query skips unopened only once its
+            // capped count budget (10,000 by default) is spent namespace-
+            // wide, which matter-filtered queries rarely reach: deferring
+            // them only adds round trips. (A separate opt-in, if staging
+            // shows a real filtered skip rate.)
+            && query.filter.is_none()
             && (!effective_exact_total_hits(query)
-                || (query.filter.is_none()
-                    && (query.operator == Some(kosha_core::QueryOperator::Or)
-                        || analysis
-                            .for_segment(None)
-                            .iter()
-                            .all(|reading| reading.terms.len() <= 1))))
+                || query.operator == Some(kosha_core::QueryOperator::Or)
+                || analysis
+                    .for_segment(None)
+                    .iter()
+                    .all(|reading| reading.terms.len() <= 1))
+    }
+
+    /// G5c: the search deadline ([`Self::with_search_deadline`]).
+    pub fn search_deadline(&self) -> Option<Duration> {
+        self.search_deadline
+    }
+
+    /// G5c: what a lazy search (see [`Self::search_with_lazy_segments`])
+    /// will fetch first, fetched now through `hydrator` — before the caller
+    /// takes its scoring slot, so the first round trips do not hold one:
+    /// the segments its `df` pass must open (terms the sidecars cannot
+    /// answer), then the segment with the highest score ceiling, which the
+    /// search scores first and alone, picked with the search's own ceilings.
+    /// Opens nothing: when a term's `df` needs a segment opened (a tail
+    /// term, or a segment without a sidecar), the namespace statistics are
+    /// not known here, so only the `df` pass's segments are fetched and the
+    /// search fetches its first segment under the slot.
+    pub fn prepare_lazy_search(
+        &self,
+        namespace: &NamespaceId,
+        manifest: &Manifest,
+        query: &SearchQuery,
+        synonyms: &ResolvedSynonyms,
+        hydrator: &(dyn Fn(&[&ManifestEntry]) -> Result<(), KoshaError> + Sync),
+    ) -> Result<(), KoshaError> {
+        let analysis_config = manifest.schema.as_ref().and_then(|s| s.resolve().ok());
+        let analysis = QueryAnalysis::new_with_analysis(query, analysis_config.as_ref(), synonyms);
+        if !self.may_skip_segments_unopened(query, &analysis, manifest.segments.len()) {
+            return Ok(());
+        }
+        let stats = OpenStatsCollector::default();
+        // The namespace `df`s when the sidecars answer every term (cached
+        // for the search too); `None` when some segment must be opened for
+        // one, and the order below is by per-segment statistics.
+        let corpus = if uses_namespace_stats(query) {
+            let corpus = self.namespace_corpus_stats(
+                namespace,
+                manifest,
+                query,
+                &analysis,
+                None,
+                &stats,
+                Some(hydrator),
+            )?;
+            if corpus.is_none() {
+                // Some `df` needs an open: the order would be a guess, and
+                // a wrong guess is a fetch for nothing. The search fetches
+                // its first segment alone, under the slot.
+                return Ok(());
+            }
+            corpus
+        } else {
+            None
+        };
+        let ceilings = self.segment_score_ceilings(
+            namespace,
+            manifest,
+            query,
+            &analysis,
+            None,
+            &stats,
+            corpus.as_ref(),
+            None,
+        );
+        let first = ceilings
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.bound.is_finite())
+            .max_by(|a, b| a.1.bound.total_cmp(&b.1.bound).then(b.0.cmp(&a.0)));
+        match first {
+            Some((index, _)) => hydrator(&[&manifest.segments[index]]),
+            None => Ok(()),
+        }
     }
 
     /// Turn the namespace-wide block-max WAND floor (issue #248) on or
@@ -10642,11 +10720,15 @@ impl Searcher {
         // The `df` terms are every reading of the query by any segment's
         // analysis chains — see [`namespace_stats_terms`].
         analysis: &QueryAnalysis,
-        permit: &AdmissionPermit,
+        // `None` (G5c's [`Self::prepare_lazy_search`]): fetch what the
+        // opens need through `segment_hydrator`, then stop — open nothing,
+        // compute nothing, return `Ok(None)`.
+        permit: Option<&AdmissionPermit>,
         open_stats: &OpenStatsCollector,
-        // G5c: see [`SegmentHydrator`].
+        // G5c: see [`SegmentHydrator`]. A failed fetch fails the search:
+        // falling back to per-segment statistics would change the scores.
         segment_hydrator: SegmentHydrator<'_>,
-    ) -> Option<Arc<CorpusStats>> {
+    ) -> Result<Option<Arc<CorpusStats>>, KoshaError> {
         let seg_dir = |entry: &ManifestEntry| {
             manifest.segment_dir(&self.data_dir, namespace, &entry.segment_id)
         };
@@ -10676,7 +10758,10 @@ impl Searcher {
                 let mut has_unfielded_segment = false;
                 let (mut num_docs, mut total_field_length) = (0u64, 0u64);
                 let mut fields: HashMap<String, FieldTotals> = HashMap::new();
-                for (docs, length, segment_analysis, field_index) in totals? {
+                let Some(totals) = totals else {
+                    return Ok(None);
+                };
+                for (docs, length, segment_analysis, field_index) in totals {
                     num_docs = num_docs.saturating_add(docs);
                     total_field_length = total_field_length.saturating_add(length);
                     if !analyses.contains(&segment_analysis) {
@@ -10781,6 +10866,7 @@ impl Searcher {
             // G5c: the segments the opens below need, fetched in one batch
             // when the caller left some unhydrated (a segment whose terms
             // the sidecar answered is never fetched for its `df`).
+            let mut opens_needed = true;
             if let Some(hydrate) = segment_hydrator {
                 let needs_open: Vec<bool> = map_segments(&manifest.segments, |entry| {
                     resolve(entry).is_some_and(|(_, candidates, ..)| !candidates.is_empty())
@@ -10791,9 +10877,15 @@ impl Searcher {
                     .zip(&needs_open)
                     .filter_map(|(entry, needed)| needed.then_some(entry))
                     .collect();
-                if !batch.is_empty() {
-                    hydrate(&batch).ok()?;
+                opens_needed = !batch.is_empty();
+                if opens_needed {
+                    hydrate(&batch)?;
                 }
+            }
+            // Without a permit nothing is opened: the statistics are only
+            // computed when the footers and sidecars answer every term.
+            if permit.is_none() && opens_needed {
+                return Ok(None);
             }
             let per_segment: Option<Vec<Vec<u64>>> = map_segments(&manifest.segments, |entry| {
                 let (mut dfs, candidates, by_summary, footer, dir) = resolve(entry)?;
@@ -10821,7 +10913,7 @@ impl Searcher {
                         dir,
                         load_vectors,
                         manifest.segment_footer_arc(&entry.segment_id),
-                        Some(permit),
+                        permit,
                         Some(open_stats),
                     )
                     .ok()?;
@@ -10832,7 +10924,9 @@ impl Searcher {
                 }
                 Some(dfs)
             });
-            let per_segment = per_segment?;
+            let Some(per_segment) = per_segment else {
+                return Ok(None);
+            };
             let mut cached = corpus.doc_frequencies.lock().unwrap();
             if cached.len() + missing.len() > CORPUS_STATS_MAX_TERMS {
                 cached.clear();
@@ -10845,12 +10939,12 @@ impl Searcher {
                 doc_frequencies.insert(term, df);
             }
         }
-        Some(Arc::new(CorpusStats {
+        Ok(Some(Arc::new(CorpusStats {
             num_docs: corpus.num_docs,
             total_field_length: corpus.total_field_length,
             doc_frequencies,
             fields: corpus.fields.clone(),
-        }))
+        })))
     }
 
     /// The scoring pass under a namespace-wide WAND floor (issue #248).
@@ -10904,7 +10998,7 @@ impl Searcher {
             manifest,
             query,
             analysis,
-            permit,
+            Some(permit),
             bound_open_stats,
             corpus,
             segment_hydrator,
@@ -10954,6 +11048,12 @@ impl Searcher {
                 // local costs nothing. The strongest segment goes alone:
                 // no floor exists yet, so every segment would qualify.
                 if let Some(hydrate) = segment_hydrator {
+                    // A wave is S3 round trips under the scoring slot: not
+                    // started once the search is past its deadline.
+                    if let Err(err) = permit.check_deadline("fetching segments") {
+                        failed.store(true, Ordering::Relaxed);
+                        return Err(err);
+                    }
                     let mut batch: Vec<&ManifestEntry> = vec![&segments[index]];
                     if position > 0 {
                         let current = floor.get();
@@ -11037,7 +11137,9 @@ impl Searcher {
         manifest: &Manifest,
         query: &SearchQuery,
         analysis: &QueryAnalysis,
-        permit: &AdmissionPermit,
+        // `None` (G5c's [`Self::prepare_lazy_search`]): open nothing; a
+        // segment that needs an open for its bound is `+∞`, uncached.
+        permit: Option<&AdmissionPermit>,
         open_stats: &OpenStatsCollector,
         corpus: Option<&Arc<CorpusStats>>,
         // G5c: a segment without a usable sidecar is fetched before it is
@@ -11161,6 +11263,9 @@ impl Searcher {
                             return (out, false);
                         }
                     }
+                    let Some(permit) = permit else {
+                        return unknown();
+                    };
                     if segment_hydrator.is_some_and(|hydrate| hydrate(&[entry]).is_err()) {
                         return unknown();
                     }
@@ -15686,7 +15791,7 @@ impl Searcher {
                             manifest,
                             query,
                             &query_analysis,
-                            permit,
+                            Some(permit),
                             &stats_open_stats,
                             segment_hydrator,
                         );
@@ -15706,7 +15811,7 @@ impl Searcher {
                         permit,
                         &open_stats,
                     );
-                    ((res, t.elapsed().as_secs_f64() * 1e3), (None, 0.0))
+                    ((res, t.elapsed().as_secs_f64() * 1e3), (Ok(None), 0.0))
                 }
                 (None, true) => {
                     let t = Instant::now();
@@ -15715,7 +15820,7 @@ impl Searcher {
                         manifest,
                         query,
                         &query_analysis,
-                        permit,
+                        Some(permit),
                         &stats_open_stats,
                         segment_hydrator,
                     );
@@ -15724,8 +15829,10 @@ impl Searcher {
                         (corpus, t.elapsed().as_secs_f64() * 1e3),
                     )
                 }
-                (None, false) => ((Ok(KnnPlan::default()), 0.0), (None, 0.0)),
+                (None, false) => ((Ok(KnnPlan::default()), 0.0), (Ok(None), 0.0)),
             };
+        // A failed G5c fetch in the `df` pass fails the search.
+        let corpus_opt = corpus_opt?;
         let knn_plan = knn_plan_res?;
         if knn_plan_target.is_some() {
             phase_stats.knn_plan_ms = knn_plan_ms;
@@ -33275,15 +33382,17 @@ mod corpus_stats_tests {
                 let analysis = QueryAnalysis::new(&q);
                 let corpus = uses_namespace_stats(&q)
                     .then(|| {
-                        searcher.namespace_corpus_stats(
-                            &ns,
-                            &manifest,
-                            &q,
-                            &analysis,
-                            &permit,
-                            &open_stats,
-                            None,
-                        )
+                        searcher
+                            .namespace_corpus_stats(
+                                &ns,
+                                &manifest,
+                                &q,
+                                &analysis,
+                                Some(&permit),
+                                &open_stats,
+                                None,
+                            )
+                            .unwrap()
                     })
                     .flatten();
                 let ceilings = searcher.segment_score_ceilings(
@@ -33291,7 +33400,7 @@ mod corpus_stats_tests {
                     &manifest,
                     &q,
                     &analysis,
-                    &permit,
+                    Some(&permit),
                     &open_stats,
                     corpus.as_ref(),
                     None,
@@ -33510,8 +33619,15 @@ mod corpus_stats_tests {
                         let corpus = uses_namespace_stats(&q)
                             .then(|| {
                                 s.namespace_corpus_stats(
-                                    &ns, &manifest, &q, &analysis, &permit, stats, None,
+                                    &ns,
+                                    &manifest,
+                                    &q,
+                                    &analysis,
+                                    Some(&permit),
+                                    stats,
+                                    None,
                                 )
+                                .unwrap()
                             })
                             .flatten();
                         s.segment_score_ceilings(
@@ -33519,7 +33635,7 @@ mod corpus_stats_tests {
                             &manifest,
                             &q,
                             &analysis,
-                            &permit,
+                            Some(&permit),
                             stats,
                             corpus.as_ref(),
                             None,
@@ -33902,7 +34018,7 @@ mod corpus_stats_tests {
                     let one_term = !text.contains(' ');
                     assert_eq!(
                         may_skip,
-                        plan && (*or || (filter.is_none() && one_term)),
+                        plan && filter.is_none() && (*or || one_term),
                         "{label}"
                     );
                     let asked: Mutex<Vec<SegmentId>> = Mutex::new(Vec::new());
@@ -33916,6 +34032,17 @@ mod corpus_stats_tests {
                         Ok(())
                     };
                     let empty = ResolvedSynonyms::new();
+                    // What the caller fetches before taking its scoring
+                    // slot: the strongest segment, when deferral applies.
+                    searcher
+                        .prepare_lazy_search(&ns, &manifest, &q, &empty, &hydrate)
+                        .unwrap();
+                    let prepared = asked.lock().unwrap().clone();
+                    if may_skip {
+                        assert_eq!(prepared, vec![strong.clone()], "{label}: prepared");
+                    } else {
+                        assert!(prepared.is_empty(), "{label}: nothing prepared");
+                    }
                     let (lazy, stats) = pool.install(|| {
                         searcher
                             .search_with_lazy_segments(
@@ -34085,6 +34212,46 @@ mod corpus_stats_tests {
                 );
             }
         }
+        // A failed fetch fails the search, in the `df` pass too: falling
+        // back to per-segment statistics would answer 200 with different
+        // scores.
+        for entry in &manifest.segments {
+            let dir = data.join(&ns.0).join(&entry.segment_id.0);
+            for file in std::fs::read_dir(&dir).unwrap().flatten() {
+                if file.file_name() != kosha_segment::term_maxima::TERM_MAXIMA_FILE {
+                    std::fs::remove_file(file.path()).unwrap();
+                }
+            }
+        }
+        let df_batches = Mutex::new(0usize);
+        let failing = |_: &[&ManifestEntry]| -> Result<(), KoshaError> {
+            *df_batches.lock().unwrap() += 1;
+            Err(KoshaError::NotFound(
+                "injected: scoring files missing".into(),
+            ))
+        };
+        let lazy = Searcher::new(data.clone()).with_term_maxima_plan(true);
+        let q = query(&word(17), 10);
+        let err = lazy
+            .search_with_lazy_segments(
+                &ns,
+                &manifest,
+                &q,
+                None,
+                None,
+                None,
+                None,
+                None,
+                &empty,
+                Some(&failing),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("injected"), "{err}");
+        assert_eq!(
+            *df_batches.lock().unwrap(),
+            1,
+            "failed in the df pass, first fetch"
+        );
         let _ = std::fs::remove_dir_all(&bucket);
         let _ = std::fs::remove_dir_all(&data);
     }
