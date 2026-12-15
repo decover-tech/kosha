@@ -364,9 +364,11 @@ fn run_search(
     })
 }
 
-/// Filters cannot match `_id`, so an id is a one-hit seek instead: sort by
-/// `_id` descending from just after it, and the first hit is the id itself
-/// when the document exists.
+/// The document `id`, by an `ids` filter: a segment with an id column
+/// answers it with a dictionary lookup, any other segment as every `ids`
+/// filter (`kosha_query::IdsLookup`). It used to be a one-hit `_id` seek
+/// (`search_after` just past the id, `_id` descending), which visited every
+/// document of every segment.
 fn seek_id(
     namespace: &str,
     tenant: &str,
@@ -377,9 +379,7 @@ fn seek_id(
     let search = serde_json::json!({
         "query_text": "",
         "max_results": 1,
-        "filter": {"match_all": {}},
-        "sort": [{"_id": {"order": "desc"}}],
-        "search_after": [format!("{id}\0")],
+        "filter": {"ids": {"values": [id]}},
         "source_includes": includes,
     });
     let hits = run_search(namespace, tenant, state, &search)?;
