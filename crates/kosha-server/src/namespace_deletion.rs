@@ -467,6 +467,9 @@ impl AppState {
         // this pod, not at its next purge pass (#347). Other pods purge
         // theirs from the record.
         self.purge_deleted_from_memory(&id.0);
+        // G2/G3 phase C: its learner evidence and state (and its shards')
+        // go too, so a namespace recreated under the name starts afresh.
+        crate::layout_learner::forget_deleted(self, &id.0);
         let mut storage_error = None;
         if let Err(e) = local_cleanup {
             eprintln!(

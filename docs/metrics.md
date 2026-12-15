@@ -316,6 +316,7 @@ caches regardless and only read per scrape.
 | `kosha_layout_evidence_flushed_rows_total` | counter | Learner evidence rows this pod flushed to the control store (additive upserts) |
 | `kosha_layout_evidence_flush_failures_total` | counter | Evidence flushes that failed (deltas kept for the next flush) |
 | `kosha_layout_evidence_dropped_observations_total` | counter | Searches not recorded because the pod's pending map was full (more than 10,000 namespaces within one flush interval) |
+| `kosha_layout_evidence_dropped_rows_total` | counter | Evidence rows the store can never take (name bounds, a value the database refuses), dropped instead of failing the flush |
 
 Per-field, per-namespace counts of the same (plus queries and documents matched / total)
 are kept in memory on each query pod (`kosha_query::filter_field_stats`, at most 10,000

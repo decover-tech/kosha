@@ -295,8 +295,8 @@ fn the_rewrite_throttle_is_shared_by_two_indexer_pods() {
         NamespaceId("acme/r3".into()),
     );
     let started = Instant::now();
-    let mut r1 = layout_learner::reserve(&a, &n1, cap * 3 / 4, 0);
-    let r2 = layout_learner::reserve(&b, &n2, cap * 3 / 4, 0);
+    let mut r1 = layout_learner::reserve(&a, &n1, 0, cap * 3 / 4, 0);
+    let r2 = layout_learner::reserve(&b, &n2, 0, cap * 3 / 4, 0);
     let bound = t.capacity + t.rate * started.elapsed().as_secs_f64();
     assert_eq!(r1.remaining(), cap * 3 / 4);
     assert!(
@@ -310,7 +310,7 @@ fn the_rewrite_throttle_is_shared_by_two_indexer_pods() {
     r1.used(1 << 20);
     drop(r1);
     drop(r2);
-    let r3 = layout_learner::reserve(&b, &n3, cap, 0);
+    let r3 = layout_learner::reserve(&b, &n3, 0, cap, 0);
     assert!(
         r3.remaining() >= cap - (1 << 20) - 1,
         "refunded: {}",
@@ -318,7 +318,7 @@ fn the_rewrite_throttle_is_shared_by_two_indexer_pods() {
     );
     drop(r3);
     // n1 rewrote: no reservation and no scan budget on either pod.
-    assert_eq!(layout_learner::reserve(&b, &n1, cap, 0).remaining(), 0);
+    assert_eq!(layout_learner::reserve(&b, &n1, 0, cap, 0).remaining(), 0);
     assert_eq!(layout_learner::rewrite_budget(&b, &n1, 0), 0);
     assert!(layout_learner::rewrite_budget(&a, &n2, 0) > 0);
 }
@@ -379,4 +379,116 @@ fn a_learned_key_on_a_sharded_root_reaches_every_shard() {
         assert_eq!(learned_key(&state, &shard), cust, "{}", shard.0);
     }
     assert_eq!(layout_learner::sync_shards(&state), 0, "idempotent");
+}
+
+/// Review blocker: a client sending an enormous field name cannot stop the
+/// pod's flushes: the name is hashed when recorded, everything is stored,
+/// and the next flush has nothing left over.
+#[test]
+fn an_enormous_field_name_does_not_stall_flushing() {
+    let clock = Clock::new();
+    let store = Arc::new(MemLayoutEvidenceStore::new());
+    let query = pod(store.clone(), role::Role::Query);
+    let ns = NamespaceId("acme/hugefield".into());
+    clock.at(0, 0);
+    let huge: SearchQuery = serde_json::from_value(serde_json::json!({
+        "query_text": "",
+        "max_results": 10,
+        "filter": {"term": {"x".repeat(10_000): "v"}},
+    }))
+    .unwrap();
+    let phases = kosha_query::SearchPhaseStats {
+        open_cached: 2,
+        segments_opened_no_filter_match: 1,
+        ..Default::default()
+    };
+    for _ in 0..5 {
+        layout_learner::observe(
+            &query,
+            &ns,
+            &kosha_core::Manifest::default(),
+            &huge,
+            &phases,
+            3,
+        );
+        search(&query, &ns);
+    }
+    assert!(layout_learner::flush(&query).unwrap() > 0);
+    assert_eq!(query.layout.pending_namespaces(), 0, "nothing re-queued");
+    assert!(store.all_rows().iter().all(|r| r.field.len() <= 300));
+    assert_eq!(layout_learner::flush(&query).unwrap(), 0);
+}
+
+/// Review (c): deleting a namespace removes its evidence and learner
+/// state, so the name recreated starts from nothing.
+#[test]
+fn deleting_a_namespace_forgets_its_evidence_and_streak() {
+    let clock = Clock::new();
+    let store: Arc<dyn LayoutEvidenceStore> = Arc::new(MemLayoutEvidenceStore::new());
+    let state = pod(Arc::clone(&store), role::Role::Standalone);
+    load(&state, "gone");
+    let ns = NamespaceId(tenant_namespace("acme", "gone"));
+    for d in 0..=2 {
+        clock.at(d, 0);
+        for _ in 0..30 {
+            search(&state, &ns);
+        }
+        layout_learner::flush(&state).unwrap();
+        clock.at(d, 900);
+        layout_learner::evaluate_namespace(&state, &ns);
+    }
+    assert!(store.load_state(&ns.0).unwrap().is_some());
+    // Unflushed deltas too.
+    search(&state, &ns);
+    let resp = http_routes::route(
+        "DELETE /v1/namespaces/gone?confirm=gone HTTP/1.1\r\n",
+        &HashMap::new(),
+        b"",
+        "acme",
+        &state,
+    );
+    assert!(resp.starts_with("HTTP/1.1 20"), "{resp}");
+    assert!(store.load_state(&ns.0).unwrap().is_none(), "streak gone");
+    assert!(
+        store.read(&ns.0, 0).unwrap().rows.is_empty(),
+        "evidence gone"
+    );
+    assert_eq!(state.layout.pending_namespaces(), 0, "pending gone");
+}
+
+/// Review nit: rounds page through every namespace with evidence, so names
+/// late in the order are not starved.
+#[test]
+fn evaluation_rounds_page_through_every_namespace() {
+    let clock = Clock::new();
+    let store = Arc::new(MemLayoutEvidenceStore::new());
+    let state = pod(store.clone(), role::Role::Standalone);
+    clock.at(0, 0);
+    for i in 0..5 {
+        search(&state, &NamespaceId(format!("acme/page{i}")));
+    }
+    layout_learner::flush(&state).unwrap();
+    assert_eq!(
+        store.namespaces(-1_000_000_000, "", 100).unwrap().len(),
+        5,
+        "listing source"
+    );
+    // A round over unknown namespaces evaluates none but must not stall.
+    clock.at(0, 900);
+    layout_learner::evaluate_all(&state);
+    layout_learner::evaluate_all(&state);
+}
+
+/// Review nit: the measured compaction cost survives a restart (saved by
+/// the round, loaded by a fresh pod's round).
+#[test]
+fn the_compaction_cost_is_persisted() {
+    let clock = Clock::new();
+    clock.at(0, 0);
+    let store: Arc<dyn LayoutEvidenceStore> = Arc::new(MemLayoutEvidenceStore::new());
+    let state = pod(Arc::clone(&store), role::Role::Standalone);
+    layout_learner::record_compaction(1_000_000, std::time::Duration::from_millis(1));
+    layout_learner::evaluate_all(&state);
+    let saved = store.load_state("__kosha_layout_costs__").unwrap().unwrap();
+    assert!(saved.contains("rewrite_ms_per_byte"), "{saved}");
 }

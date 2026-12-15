@@ -22457,12 +22457,13 @@ fn compaction_pass_with(
     // every path). No legacy segment, no round trip.
     let mut rewrite = None;
     if opts.policy.layout.enabled {
-        if layout_learner::has_legacy(&manifest_before) {
+        if let Some(smallest) = layout_learner::smallest_legacy(&manifest_before) {
             let shape =
                 kosha_write::layout_compaction::LevelShape::of(&manifest_before, &opts.policy);
             let r = layout_learner::reserve(
                 state,
                 ns,
+                smallest.min(shape.job_max),
                 shape.job_max,
                 opts.policy.max_merged_segment_bytes,
             );

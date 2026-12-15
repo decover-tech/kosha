@@ -70,6 +70,33 @@ pub const SORT_PREFIX: &str = "sort:";
 /// the phase B selector simulation (`layout_compaction::wa_sim`: 2.00).
 pub const ARRIVAL_WA: f64 = 2.0;
 
+/// Longest field name recorded verbatim; longer ones are recorded as
+/// `#<fnv1a-64 hex>` (as `kosha_query::filter_field_stats` does), so every
+/// stored key stays far below Postgres' btree row limit whatever a client
+/// sends. A hashed name still counts for the regression estimate but is
+/// never a candidate key (it names no field).
+pub const MAX_FIELD_NAME_BYTES: usize = 128;
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// The name a field is recorded under (see [`MAX_FIELD_NAME_BYTES`]).
+pub fn stored_name(field: &str) -> String {
+    if field.len() > MAX_FIELD_NAME_BYTES || field.contains('\0') {
+        format!("#{:016x}", fnv1a(field.as_bytes()))
+    } else {
+        field.to_string()
+    }
+}
+
+/// Whether `field` is a hashed stand-in for an over-long name.
+pub fn is_hashed_name(field: &str) -> bool {
+    field.len() == 17 && field.starts_with('#')
+}
+
 /// The field a (pseudo-)field name stands for: `sort:ts` -> `ts`.
 pub fn base_name(field: &str) -> &str {
     field.strip_prefix(SORT_PREFIX).unwrap_or(field)
@@ -291,6 +318,8 @@ impl NamespaceEvidence {
         if s.fields.is_empty() && s.sort_fields.is_empty() {
             return;
         }
+        let fields: Vec<String> = s.fields.iter().map(|f| stored_name(f)).collect();
+        let sorts: Vec<String> = s.sort_fields.iter().map(|f| stored_name(f)).collect();
         let Some(bucket) = self.bucket(now_ms, cfg) else {
             return;
         };
@@ -299,7 +328,7 @@ impl NamespaceEvidence {
         if !s.fields.is_empty() {
             bucket.filtered_queries += 1;
         }
-        for f in s.fields {
+        for f in &fields {
             bucket.add_field(
                 f,
                 &FieldDay {
@@ -311,7 +340,7 @@ impl NamespaceEvidence {
                 },
             );
         }
-        for f in s.sort_fields {
+        for f in &sorts {
             bucket.add_field(
                 &format!("{SORT_PREFIX}{f}"),
                 &FieldDay {
@@ -323,10 +352,10 @@ impl NamespaceEvidence {
                 },
             );
         }
-        let n = s.fields.len().min(MAX_PAIR_FIELDS_PER_SEARCH);
+        let n = fields.len().min(MAX_PAIR_FIELDS_PER_SEARCH);
         for i in 0..n {
             for j in i + 1..n {
-                bucket.add_pair(&pair_key(&s.fields[i], &s.fields[j]), 1);
+                bucket.add_pair(&pair_key(&fields[i], &fields[j]), 1);
             }
         }
     }
@@ -574,8 +603,11 @@ pub fn evaluate(
     state.last_eval_day = Some(day);
 
     // Candidate.
-    let mut ranked: Vec<(&String, &FieldDay)> =
-        totals.fields.iter().filter(|(_, c)| c.wasted > 0).collect();
+    let mut ranked: Vec<(&String, &FieldDay)> = totals
+        .fields
+        .iter()
+        .filter(|(f, c)| c.wasted > 0 && !is_hashed_name(f))
+        .collect();
     ranked.sort_by(|a, b| b.1.wasted.cmp(&a.1.wasted).then(a.0.cmp(b.0)));
     if let Some((a, ca)) = ranked.first() {
         let mut key = vec![(*a).clone()];
@@ -1049,6 +1081,52 @@ mod tests {
         stale.observe(0, &c, &s(&["y"]), 1, 1, 1);
         merged.merge(&c, &stale);
         assert_eq!(merged.days, one.days);
+    }
+
+    /// Review blocker: any client field name is recorded within bounds
+    /// (pairs and `sort:` too), and a hashed stand-in is never a key.
+    #[test]
+    fn over_long_field_names_are_hashed_and_never_candidates() {
+        let c = cfg();
+        let long = "x".repeat(5000);
+        let mut ev = NamespaceEvidence::default();
+        for d in 0..8 {
+            for q in 0..40 {
+                let f = vec![long.clone(), "nul\0name".to_string()];
+                let sorts = vec![long.clone()];
+                ev.observe_search(
+                    d * 1000 + q,
+                    &c,
+                    &SearchObservation {
+                        fields: &f,
+                        sort_fields: &sorts,
+                        opened: 12,
+                        wasted: 10,
+                        matched: 5,
+                        k: 10,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        let t = ev.totals(7999, &c);
+        let longest = t
+            .fields
+            .keys()
+            .chain(t.pairs.keys())
+            .map(String::len)
+            .max()
+            .unwrap();
+        assert!(
+            longest <= 2 * MAX_FIELD_NAME_BYTES + 1 + SORT_PREFIX.len(),
+            "{longest}"
+        );
+        assert!(t.fields.keys().all(|k| !k.contains('\0')));
+        assert_eq!(t.fields.len(), 3, "{:?}", t.fields.keys());
+        let mut st = LearnerState::default();
+        let e = evaluate(&mut st, &ev, None, &costs(), 7999, &c);
+        assert!(e.candidate.is_empty(), "{e:?}");
+        assert_eq!(e.outcome, Outcome::NoEvidence);
     }
 
     #[test]

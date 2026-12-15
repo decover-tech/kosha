@@ -42,8 +42,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use kosha_control::layout_evidence::{
-    evidence_from_rows, rows_from_evidence, LayoutEvidenceStore, MemLayoutEvidenceStore,
-    RewriteSnapshot, Throttle,
+    evidence_from_rows, rows_by_namespace, rows_from_evidence, EvidenceRead, LayoutEvidenceStore,
+    MemLayoutEvidenceStore, RewriteSnapshot, Throttle,
 };
 use kosha_core::layout_learner::{
     evaluate, levelled_rewrite_wa, Costs, Evaluation, LearnerConfig, LearnerState,
@@ -59,8 +59,12 @@ pub(crate) const PENDING_SHARDS: usize = 16;
 /// One flush interval holds ~1 day bucket per namespace (<= ~5 KB), so
 /// <= ~50 MB worst case, typically far less.
 pub(crate) const MAX_PENDING_NAMESPACES: usize = 10_000;
-/// Namespaces one evaluation round considers.
-const MAX_EVALUATED_NAMESPACES: usize = 100_000;
+/// Namespaces one evaluation round considers; the next round continues
+/// after the last (a cursor), so every namespace gets its turn.
+const NAMESPACES_PER_ROUND: usize = 10_000;
+/// The learner-state key the pod-measured compaction cost is persisted
+/// under (namespaces are `tenant/name`, never this).
+const COSTS_KEY: &str = "__kosha_layout_costs__";
 /// Local "evaluated on day d" cache entries before it is cleared.
 const MAX_EVAL_CACHE: usize = 100_000;
 /// How long the throttle snapshot the scheduler scan uses is reused.
@@ -78,6 +82,7 @@ struct Registry {
     rewrite_bytes: u64,
     flushed_rows: u64,
     flush_failures: u64,
+    dropped_rows: u64,
     dropped_observations: u64,
     /// Layout compaction jobs and bytes written, by kind.
     jobs: HashMap<&'static str, (u64, u64)>,
@@ -105,6 +110,9 @@ pub(crate) struct LayoutPod {
     /// lease + state round trips until it is due again.
     evaluated: Mutex<HashMap<String, i64>>,
     last_prune: Mutex<Option<Instant>>,
+    /// Where the next evaluation round's namespace page starts (rounds
+    /// page through every namespace, bytewise).
+    cursor: Mutex<String>,
 }
 
 impl LayoutPod {
@@ -115,6 +123,7 @@ impl LayoutPod {
             hint: Mutex::new(None),
             evaluated: Mutex::new(HashMap::new()),
             last_prune: Mutex::new(None),
+            cursor: Mutex::new(String::new()),
         }
     }
 
@@ -373,10 +382,13 @@ pub(crate) fn record_ingest(
     }
 }
 
-/// Write every pending delta to the store: one transaction. On failure the
-/// deltas go back into the pending map (re-merged under the same bounds)
-/// and are retried next time; a transaction that committed but timed out
-/// on the way back is the only case that can count a delta twice.
+/// Write every pending delta to the store, in bounded transactions
+/// (`kosha_control::layout_evidence::DEFAULT_TX_ROWS` rows each). Rows of
+/// a transaction that failed transiently go back into the pending map
+/// (re-merged under the same bounds) for the next flush; rows the store can
+/// never take are dropped and counted. A transaction that committed but
+/// timed out on the way back is the only case that can count a delta twice.
+/// `Ok(rows stored)`; `Err` when some rows were kept for a retry.
 pub(crate) fn flush(state: &AppState) -> Result<usize, String> {
     let pod = &state.layout;
     let mut taken: Vec<(String, NamespaceEvidence)> = Vec::new();
@@ -391,19 +403,66 @@ pub(crate) fn flush(state: &AppState) -> Result<usize, String> {
         .iter()
         .flat_map(|(ns, ev)| rows_from_evidence(ns, ev))
         .collect();
-    match pod.store().add(&rows) {
-        Ok(()) => {
-            with(|r| r.flushed_rows += rows.len() as u64);
-            Ok(rows.len())
-        }
-        Err(e) => {
-            with(|r| r.flush_failures += 1);
-            let cfg = config();
-            for (ns, ev) in &taken {
-                pod.with_pending(ns, |p| p.merge(cfg, ev));
-            }
-            Err(e)
-        }
+    drop(taken);
+    let out = pod.store().add(&rows);
+    drop(rows);
+    with(|r| {
+        r.flushed_rows += out.stored as u64;
+        r.dropped_rows += out.dropped as u64;
+    });
+    if out.retry.is_empty() {
+        return Ok(out.stored);
+    }
+    with(|r| r.flush_failures += 1);
+    let cfg = config();
+    for (ns, rows) in rows_by_namespace(out.retry) {
+        let ev = evidence_from_rows(
+            &EvidenceRead {
+                rows,
+                first_day: None,
+            },
+            cfg,
+        );
+        pod.with_pending(&ns, |p| p.merge(cfg, &ev));
+    }
+    Err(out
+        .error
+        .unwrap_or_else(|| "evidence flush incomplete".into()))
+}
+
+/// Forget `subject` (a namespace, or a tenant) and everything under
+/// `subject/` in this pod's pending evidence: called wherever a pod purges
+/// a deleted namespace from memory.
+pub(crate) fn forget_pending(state: &AppState, subject: &str) {
+    let below = format!("{subject}/");
+    for shard in &state.layout.pending {
+        shard
+            .lock()
+            .unwrap()
+            .map
+            .retain(|ns, _| ns != subject && !ns.starts_with(&below));
+    }
+    state
+        .layout
+        .evaluated
+        .lock()
+        .unwrap()
+        .retain(|ns, _| ns != subject && !ns.starts_with(&below));
+}
+
+/// A namespace (or tenant) was deleted: its evidence and learner state go
+/// from the store too, so a namespace recreated under the name starts
+/// from nothing (no evidence, no streak). Run by the pod that deletes.
+/// Another pod's unflushed deltas of the old namespace can still arrive
+/// within one flush interval (at most `KOSHA_LAYOUT_EVIDENCE_FLUSH_SECS` of
+/// searches, never a streak).
+pub(crate) fn forget_deleted(state: &AppState, subject: &str) {
+    forget_pending(state, subject);
+    if !enabled(state) {
+        return;
+    }
+    if let Err(e) = state.layout.store().forget(subject) {
+        eprintln!("WARN: layout learner: evidence of deleted {subject} not removed ({e})");
     }
 }
 
@@ -549,10 +608,14 @@ impl Drop for Reservation {
     }
 }
 
-/// Reserve up to `want` rewrite bytes for one pass on `ns`, before it plans.
+/// Reserve up to `want` rewrite bytes for one pass on `ns`, before it
+/// plans: at least `want_min` (its smallest legacy segment) whenever the
+/// shared bucket is not in debt, so a namespace with large segments is not
+/// starved by others' small jobs.
 pub(crate) fn reserve(
     state: &AppState,
     ns: &NamespaceId,
+    want_min: u64,
     want: u64,
     segment_cap: u64,
 ) -> Reservation {
@@ -562,7 +625,7 @@ pub(crate) fn reserve(
         0
     } else {
         store
-            .reserve_rewrite(&ns.0, want, &throttle)
+            .reserve_rewrite(&ns.0, want_min, want, &throttle)
             .unwrap_or_else(|e| {
                 eprintln!(
                     "WARN: layout learner: rewrite reserve for {} failed ({e})",
@@ -589,15 +652,18 @@ pub(crate) fn record_rewrite(bytes: u64) {
     }
 }
 
-/// Whether `manifest` has segments outside its current layout epoch (the
-/// rewrite's work), and its key's epoch.
-pub(crate) fn has_legacy(manifest: &kosha_core::Manifest) -> bool {
-    current_epoch(manifest).is_some_and(|epoch| {
-        manifest
-            .segments
-            .iter()
-            .any(|e| e.level.as_ref().is_none_or(|t| t.epoch != epoch))
-    })
+/// The rewrite's work in `manifest`: `None` when no segment is outside the
+/// current layout epoch, else the smallest such segment's known size (0
+/// when no size is known).
+pub(crate) fn smallest_legacy(manifest: &kosha_core::Manifest) -> Option<u64> {
+    let epoch = current_epoch(manifest)?;
+    let mut legacy = manifest
+        .segments
+        .iter()
+        .filter(|e| e.level.as_ref().is_none_or(|t| t.epoch != epoch))
+        .peekable();
+    legacy.peek()?;
+    Some(legacy.filter_map(|e| e.size_bytes).min().unwrap_or(0))
 }
 
 fn current_epoch(manifest: &kosha_core::Manifest) -> Option<u32> {
@@ -757,6 +823,11 @@ pub(crate) fn evaluate_namespace(state: &AppState, ns: &NamespaceId) -> Option<E
     state
         .writer_leases
         .release_learner_lease(ns, &state.controller);
+    // The shard push runs after the lease is released: it may publish many
+    // shards (minutes), and it is idempotent and safe to run on any pod.
+    if root.shards.is_some() && result.as_ref().is_some_and(|e| e.outcome == Outcome::Apply) {
+        sync_root(state, ns);
+    }
     result
 }
 
@@ -809,7 +880,7 @@ fn evaluate_leased(
     if eval.outcome != Outcome::NotDue {
         with(|r| *r.evaluations.entry(outcome_name(eval.outcome)).or_default() += 1);
     }
-    if eval.outcome == Outcome::Apply && apply(state, ns, root, &eval) {
+    if eval.outcome == Outcome::Apply && apply(state, ns, &eval) {
         learner.applied(&eval);
         with(|r| r.applied += 1);
     }
@@ -820,12 +891,7 @@ fn evaluate_leased(
 
 /// Apply `eval`'s key to `ns` (and every shard of a root). `true` when the
 /// key is now `ns`'s.
-fn apply(
-    state: &AppState,
-    ns: &NamespaceId,
-    root: &kosha_core::Manifest,
-    eval: &Evaluation,
-) -> bool {
+fn apply(state: &AppState, ns: &NamespaceId, eval: &Evaluation) -> bool {
     let evidence = format!(
         "wasted_opens={} queries={} days={} incumbent={}",
         eval.candidate_score,
@@ -849,9 +915,6 @@ fn apply(
                 "layout learner: ns={} applied learned key {:?} (score {} vs incumbent {:?} {})",
                 ns.0, eval.candidate, eval.candidate_score, eval.incumbent, eval.incumbent_score
             );
-            if root.shards.is_some() {
-                sync_root(state, ns);
-            }
             true
         }
         Ok(false) => false,
@@ -944,23 +1007,66 @@ fn prune(state: &AppState) {
     drop(last);
     let keep = retention_days(cfg);
     let idle = Duration::from_millis((keep * cfg.day_ms).max(0) as u64);
-    if let Err(e) = state.layout.store().prune(today(cfg) - keep, idle) {
+    // Today and yesterday are trimmed back to the per-day caps; older days
+    // were trimmed when they were recent.
+    let day = today(cfg);
+    if let Err(e) = state.layout.store().prune(day - keep, day - 1, idle) {
         eprintln!("WARN: layout learner: retention failed ({e})");
     }
 }
 
-/// One evaluation round: retention, every namespace with evidence in the
-/// window (one pod each, through the learner lease), then the shard push.
+/// The pod-measured compaction cost survives restarts: saved to the store
+/// when measured here, loaded when not (a restarted indexer would
+/// otherwise answer `no_cost` until its first compaction).
+fn sync_costs(state: &AppState) {
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Saved {
+        rewrite_ms_per_byte: f64,
+    }
+    let store = state.layout.store();
+    match with(|r| r.rewrite_ms_per_byte) {
+        Some(v) => {
+            let json = serde_json::to_string(&Saved {
+                rewrite_ms_per_byte: v,
+            })
+            .unwrap_or_default();
+            if let Err(e) = store.save_state(COSTS_KEY, &json) {
+                eprintln!("WARN: layout learner: compaction cost not saved ({e})");
+            }
+        }
+        None => {
+            if let Ok(Some(json)) = store.load_state(COSTS_KEY) {
+                if let Ok(saved) = serde_json::from_str::<Saved>(&json) {
+                    with(|r| {
+                        r.rewrite_ms_per_byte
+                            .get_or_insert(saved.rewrite_ms_per_byte);
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// One evaluation round: retention, the persisted compaction cost, the
+/// next page of namespaces with evidence in the window (one pod each,
+/// through the learner lease; the page cursor wraps), then the shard push.
 pub(crate) fn evaluate_all(state: &AppState) {
     prune(state);
+    sync_costs(state);
     let cfg = config();
     let from = today(cfg) - cfg.score_window_days.max(1) as i64 + 1;
+    let after = state.layout.cursor.lock().unwrap().clone();
     match state
         .layout
         .store()
-        .namespaces(from, MAX_EVALUATED_NAMESPACES)
+        .namespaces(from, &after, NAMESPACES_PER_ROUND)
     {
         Ok(names) => {
+            *state.layout.cursor.lock().unwrap() = if names.len() < NAMESPACES_PER_ROUND {
+                String::new()
+            } else {
+                names.last().cloned().unwrap_or_default()
+            };
             for name in names {
                 evaluate_namespace(state, &NamespaceId(name));
             }
@@ -1042,6 +1148,7 @@ pub(crate) fn explain(state: &AppState, ns: &NamespaceId) -> Option<serde_json::
                 "rows": r.flushed_rows,
                 "failures": r.flush_failures,
                 "dropped_observations": r.dropped_observations,
+                "dropped_rows": r.dropped_rows,
             }),
         )
     });
@@ -1114,20 +1221,22 @@ impl prometheus_client::collector::Collector for LayoutCollector {
         use prometheus_client::encoding::EncodeMetric;
         use prometheus_client::metrics::counter::ConstCounter;
         use prometheus_client::metrics::MetricType;
-        let (applied, rewrite, mut evals, mut jobs, flushed, failures, dropped) = with(|r| {
-            (
-                r.applied,
-                r.rewrite_bytes,
-                r.evaluations
-                    .iter()
-                    .map(|(k, v)| (*k, *v))
-                    .collect::<Vec<_>>(),
-                r.jobs.iter().map(|(k, v)| (*k, *v)).collect::<Vec<_>>(),
-                r.flushed_rows,
-                r.flush_failures,
-                r.dropped_observations,
-            )
-        });
+        let (applied, rewrite, mut evals, mut jobs, flushed, failures, dropped, dropped_rows) =
+            with(|r| {
+                (
+                    r.applied,
+                    r.rewrite_bytes,
+                    r.evaluations
+                        .iter()
+                        .map(|(k, v)| (*k, *v))
+                        .collect::<Vec<_>>(),
+                    r.jobs.iter().map(|(k, v)| (*k, *v)).collect::<Vec<_>>(),
+                    r.flushed_rows,
+                    r.flush_failures,
+                    r.dropped_observations,
+                    r.dropped_rows,
+                )
+            });
         for (name, help, v) in [
             (
                 "kosha_layout_evidence_flushed_rows",
@@ -1143,6 +1252,11 @@ impl prometheus_client::collector::Collector for LayoutCollector {
                 "kosha_layout_evidence_dropped_observations",
                 "Searches not recorded because the pending evidence map was full.",
                 dropped,
+            ),
+            (
+                "kosha_layout_evidence_dropped_rows",
+                "Evidence rows the store cannot take (bounds, refused values), dropped.",
+                dropped_rows,
             ),
         ] {
             let c = ConstCounter::new(v);
