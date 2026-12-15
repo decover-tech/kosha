@@ -13124,6 +13124,21 @@ mod tests {
             .row_ids
             .unwrap();
         assert_eq!((other_span.lo, other_span.hi), (2, 11));
+        // The winner also published a namespace index: a rebase keeps it.
+        let reference = kosha_core::row_ids::VectorIndexRef {
+            generation: 7,
+            prefix: "ns/ivf/v/g7".into(),
+            dim: 4,
+            metric: kosha_core::DistanceMetric::Cosine,
+            cells: 1,
+            clusters: 1,
+            docs: 12,
+            covered_below: 12,
+            built_from_version: remote.version,
+            bytes: 1,
+            built_at_ms: 7,
+        };
+        remote.vector_indexes.insert("v".into(), reference.clone());
         assert_eq!(
             idx.rebase_onto(&ns, remote).unwrap(),
             RebaseOutcome::Rebased
@@ -13140,6 +13155,7 @@ mod tests {
             .unwrap();
         assert_eq!((mine.lo, mine.hi), (12, 14));
         assert_eq!(retry.next_row_id, 15);
+        assert_eq!(retry.vector_indexes.get("v"), Some(&reference));
         kosha_core::row_ids::set_namespace_ivf_enabled_for_tests(None);
         let _ = std::fs::remove_dir_all(&dir);
     }
