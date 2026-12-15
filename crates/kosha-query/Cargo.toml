@@ -103,6 +103,10 @@ name = "id_paging"
 harness = false
 
 [[bench]]
+name = "page_load"
+harness = false
+
+[[bench]]
 name = "late_interaction"
 harness = false
 

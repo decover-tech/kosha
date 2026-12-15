@@ -36312,6 +36312,75 @@ mod tests {
         }
     }
 
+    /// A read by id in a namespace whose documents carry their id in an
+    /// `id` keyword field (the turbopuffer port's shape, so each segment has
+    /// an id column and the `ids` lookup answers from it): the newest
+    /// version wins across the unflushed tail, a re-written id's old copy
+    /// and a second flush; a deleted id and a missing one are 404.
+    #[test]
+    fn read_by_id_returns_the_latest_version_through_the_id_column() {
+        let _legacy = auth::override_legacy_policy(true, "");
+        let state = test_state();
+        let doc = |id: &str, body: &str| Document {
+            id: DocumentId(id.into()),
+            fields: vec![Field::keyword("id", id), Field::text("body", body)],
+        };
+        let send = |line: &str, body: &[u8]| route(line, &HashMap::new(), body, "test", &state);
+        let index = |docs: Vec<Document>| {
+            let req = IndexRequest {
+                disable_backpressure: false,
+                condition: None,
+                namespace: NamespaceId("idcol-ns".into()),
+                documents: docs,
+            };
+            let r = send(
+                "POST /index HTTP/1.1\r\n",
+                &serde_json::to_vec(&req).unwrap(),
+            );
+            assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        };
+        let flush = || {
+            let _ = send("POST /flush HTTP/1.1\r\n", br#"{"namespace":"idcol-ns"}"#);
+        };
+        let read = |id: &str| {
+            send(
+                "POST /v1/namespaces/idcol-ns/read HTTP/1.1\r\n",
+                serde_json::json!({"id": id, "field": "body"})
+                    .to_string()
+                    .as_bytes(),
+            )
+        };
+        let text = |id: &str| {
+            let r = read(id);
+            assert!(r.starts_with("HTTP/1.1 200"), "{id}: {r}");
+            response_body_json(&r)["text"].as_str().unwrap().to_string()
+        };
+        index(
+            (0..50)
+                .map(|i| doc(&format!("k{i:03}"), &format!("v1 {i}")))
+                .collect(),
+        );
+        flush();
+        assert_eq!(text("k007"), "v1 7");
+        // Re-written after the flush: the tail copy wins over the flushed one.
+        index(vec![doc("k007", "v2 7")]);
+        assert_eq!(text("k007"), "v2 7");
+        flush();
+        assert_eq!(text("k007"), "v2 7");
+        assert_eq!(text("k049"), "v1 49");
+        let r = send(
+            "POST /v1/namespaces/idcol-ns/delete HTTP/1.1\r\n",
+            br#"{"ids": ["k011"]}"#,
+        );
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        flush();
+        for gone in ["k011", "k999"] {
+            let r = read(gone);
+            assert!(r.starts_with("HTTP/1.1 404"), "{gone}: {r}");
+        }
+        assert_eq!(text("k012"), "v1 12");
+    }
+
     #[test]
     fn exists_recovers_after_remote_compaction_and_keeps_buffered_documents() {
         let shared = shared_store();

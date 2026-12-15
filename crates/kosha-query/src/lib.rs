@@ -8,8 +8,12 @@ use rayon::prelude::*;
 
 mod hll;
 #[cfg(test)]
+mod id_lookup_tests;
+#[cfg(test)]
 mod id_order_tests;
 pub mod instr;
+#[cfg(test)]
+mod page_load_tests;
 mod quantile;
 pub mod rerank;
 /// Offline head/tail analysis (research #387); not on the query path.
@@ -695,6 +699,9 @@ pub struct TrackedSegment {
     /// Field → whether its string column holds exactly each document's own
     /// `_id`. See [`Self::id_column`].
     id_columns: Mutex<HashMap<String, bool>>,
+    /// Fields whose footer statistics allow an id column, `id` first. See
+    /// [`Self::resident_id_column`].
+    id_column_candidates: std::sync::OnceLock<Vec<String>>,
 }
 
 /// Id-column verdicts ([`TrackedSegment::id_column`]) that outlive one open
@@ -717,9 +724,12 @@ struct IdColumnVerdicts {
 type IdColumnKey = (PathBuf, String, String, u32, String);
 
 /// Verdicts kept before the map is cleared and refilled: one per
-/// (segment, id field). 4,096 covers several namespaces of Haven's size
-/// (776 live segments, one `id` field each) at ~200 B an entry (~0.8 MB).
-const MAX_ID_COLUMN_VERDICTS: usize = 4096;
+/// (segment, id field). Gets reuse a verdict but never compute one
+/// ([`TrackedSegment::resident_id_column`]), so a cleared map makes gets
+/// slow until pages re-verify. 65,536 holds every segment of ~4 namespaces
+/// of Haven's 16.5K segments; an entry is ~250 B (directory path, segment
+/// id, `created_at`, field, hash slot), so at most ~16 MB (arithmetic).
+const MAX_ID_COLUMN_VERDICTS: usize = 65_536;
 
 impl IdColumnVerdicts {
     fn key(reader: &SegmentReader, field: &str) -> IdColumnKey {
@@ -731,6 +741,11 @@ impl IdColumnVerdicts {
             footer.doc_count,
             field.to_string(),
         )
+    }
+
+    /// The kept verdict for `key`, if any; never runs a check.
+    fn known(&self, key: &IdColumnKey) -> Option<bool> {
+        self.known.lock().unwrap().get(key).copied()
     }
 
     /// The kept verdict for `key`, or `check()`'s, run by one caller at a
@@ -796,7 +811,62 @@ impl TrackedSegment {
             tenant: tenant.to_string(),
             filter_sets: Mutex::new(HashMap::new()),
             id_columns: Mutex::new(HashMap::new()),
+            id_column_candidates: std::sync::OnceLock::new(),
         }
+    }
+
+    /// This segment's id column ([`Self::id_column`]) for a request that
+    /// names no field for it (a get by `_id`, a `search_after`-only `_id`
+    /// page), **only when it costs nothing**: the column is already decoded
+    /// on this open segment and already verified (by an `_id` page's range
+    /// seek, on this open or a previous one: [`IdColumnVerdicts`]).
+    ///
+    /// Such a request names no filter field, so a query node has not
+    /// fetched any column file for it: asking for one could fail with "not
+    /// local" (a document that exists reported missing), and decoding and
+    /// verifying one would add the column (~36 B a row) and the check
+    /// (~0.9 s per 10M rows) to a get. Otherwise `None`, and the request
+    /// takes the general path; nothing is remembered, so a later request
+    /// can use the column once a page has loaded and verified it.
+    ///
+    /// Candidates: string columns whose footer statistics say one distinct
+    /// value per document (`values == docs == distinct == doc_count`), `id`
+    /// first, then footer order; computed once per open segment.
+    fn resident_id_column(
+        &self,
+        verdicts: &IdColumnVerdicts,
+    ) -> Option<(String, Arc<kosha_segment::filter_columns::FilterColumn>)> {
+        let candidates = self.id_column_candidates.get_or_init(|| {
+            let docs = u64::from(self.reader.doc_count());
+            let mut names: Vec<String> = self
+                .reader
+                .footer()
+                .filter_columns
+                .iter()
+                .flatten()
+                .filter(|m| {
+                    m.kind == kosha_core::FilterColumnKind::String
+                        && docs > 0
+                        && m.stats.values == docs
+                        && m.stats.docs == docs
+                        && m.stats.distinct == docs
+                })
+                .map(|m| m.name.clone())
+                .collect();
+            names.dedup();
+            // Stable: `id` first, the rest in footer order.
+            names.sort_by_key(|name| name != "id");
+            names
+        });
+        candidates.iter().find_map(|field| {
+            let column = self
+                .reader
+                .loaded_filter_column(field, kosha_core::FilterColumnKind::String)?;
+            let local = self.id_columns.lock().unwrap().get(field).copied();
+            let holds =
+                local.or_else(|| verdicts.known(&IdColumnVerdicts::key(&self.reader, field)));
+            (holds == Some(true)).then(|| (field.clone(), column))
+        })
     }
 
     /// `field`'s string column when it is an index of this segment's
@@ -8809,6 +8879,13 @@ pub struct SearchPhaseStats {
     /// capped count past the page. Bounded by the page and the
     /// `total_hits` cap, not by the rows after the cursor.
     pub id_order_docs_visited: usize,
+    /// Segments that answered an `ids` filter from their id column
+    /// ([`IdsLookup`]): a dictionary lookup per requested id instead of a
+    /// pass over every document's id.
+    pub id_lookup_segments: usize,
+    /// Dictionary entries those lookups found (at most one per requested
+    /// id per segment).
+    pub id_lookup_docs_visited: usize,
     /// Whether segments shared one top-k floor and were visited in
     /// descending order of their score ceiling (issue #248). Only plain
     /// ranked lexical queries over more than one segment do.
@@ -8933,6 +9010,10 @@ struct OpenStatsCollector {
     id_order_segments: AtomicUsize,
     /// See [`SearchPhaseStats::id_order_docs_visited`].
     id_order_docs_visited: AtomicUsize,
+    /// See [`SearchPhaseStats::id_lookup_segments`].
+    id_lookup_segments: AtomicUsize,
+    /// See [`SearchPhaseStats::id_lookup_docs_visited`].
+    id_lookup_docs_visited: AtomicUsize,
     /// See [`SearchPhaseStats::and_join_early_exits`].
     and_join_early_exits: AtomicUsize,
     /// See [`SearchPhaseStats::and_join_members_past_cap`].
@@ -9752,9 +9833,10 @@ impl Searcher {
         self
     }
 
-    /// Test/bench hook: `false` sends `_id`-ordered filter-only pages down
-    /// the general path ([`IdOrderPlan`]), so tests can compare the two and
-    /// benches can measure both. The pages are the same either way.
+    /// Test/bench hook: `false` sends `_id`-ordered filter-only pages
+    /// ([`IdOrderPlan`]) and `ids` filters ([`IdsLookup`]) down the general
+    /// path, so tests can compare the two and benches can measure both. The
+    /// pages are the same either way.
     #[doc(hidden)]
     pub fn with_id_order_paging(mut self, on: bool) -> Self {
         self.id_order_paging = on;
@@ -11973,6 +12055,88 @@ impl Searcher {
                     return Ok(output);
                 }
             }
+            // No `range` on an id column (a `search_after`-only page, or
+            // ranges on other fields): the segment's own id column, found
+            // without a field name, with the whole filter as the rest. An
+            // `ids` filter is looked up instead (below), which is cheaper
+            // than evaluating it as the rest.
+            if self.id_order_paging && filter_keys.ids.is_none() {
+                if let Some((field, _)) = reader.resident_id_column(&self.id_column_verdicts) {
+                    let rest = match (&query.filter, &filter_keys.query) {
+                        (Some(FilterClause::MatchAll { .. }), _) => Some(None),
+                        (Some(clause), Some(key)) => Some(Some((key.clone(), clause.clone()))),
+                        _ => None,
+                    };
+                    // A seek on `field` already ran above when the filter
+                    // has a range on it (and answered: it is an id column).
+                    if let (Some(rest), false) =
+                        (rest, plan.seeks.iter().any(|seek| seek.field == field))
+                    {
+                        let seek = IdSeek {
+                            field,
+                            bounds: Vec::new(),
+                            rest,
+                        };
+                        if let Some(output) = id_order_seek_segment(
+                            &reader,
+                            query,
+                            plan,
+                            &seek,
+                            cap,
+                            segment_tombstones,
+                            corpus,
+                            open_stats,
+                            &self.id_column_verdicts,
+                        )? {
+                            return Ok(output);
+                        }
+                    }
+                }
+            }
+        }
+
+        // A get by id: each wanted id is one binary search of the
+        // segment's id column, instead of reading every document's id.
+        let mut ids_set: Option<Arc<DocSet>> = None;
+        if let (Some(lookup), false, true) = (
+            filter_keys.ids.as_ref(),
+            count_only_segment,
+            self.id_order_paging,
+        ) {
+            if let Some((_, column)) = reader.resident_id_column(&self.id_column_verdicts) {
+                if let kosha_segment::filter_columns::FilterColumn::String(c) = &*column {
+                    let found = ids_lookup_docs(c, &lookup.values);
+                    open_stats
+                        .id_lookup_segments
+                        .fetch_add(1, Ordering::Relaxed);
+                    open_stats
+                        .id_lookup_docs_visited
+                        .fetch_add(found.len(), Ordering::Relaxed);
+                    let rest = match &lookup.rest {
+                        Some((key, clause)) => Some(reader.filter_set(key, clause)?),
+                        None => None,
+                    };
+                    let live: Vec<u32> = found
+                        .into_iter()
+                        .filter(|doc| {
+                            rest.as_ref().is_none_or(|set| set.contains(*doc))
+                                && segment_tombstones.is_none_or(|dead| !dead.contains(doc))
+                        })
+                        .collect();
+                    if lookup.direct && live.len() <= lookup.k {
+                        let count = live.len();
+                        return Ok(filter_only_segment_output(
+                            &reader, query, corpus, live, count, false,
+                        ));
+                    }
+                    // Not cached: the next get names other ids.
+                    let mut set = DocSet::empty(reader.doc_count());
+                    for doc in live {
+                        set.insert(doc);
+                    }
+                    ids_set = Some(Arc::new(set));
+                }
+            }
         }
 
         // ── Which documents of this segment may be a hit at all ──
@@ -11983,20 +12147,25 @@ impl Searcher {
         // Filtering used to happen after scoring, which is why a filtered
         // query could not take the block-max WAND path and paid to score
         // every match in the segment first.
-        let filter_set: Option<Arc<DocSet>> = match (&query.filter, &filter_keys.query) {
-            (Some(clause), Some(key)) => Some(reader.filter_set(key, clause)?),
-            _ => None,
-        };
-        // The pre-filter: the filter's documents less this request's
-        // deleted ones, so a candidate costs one bit test either way. The
-        // cached set is shared, so the deletes go into a copy.
-        let filter_set = match (filter_set, segment_tombstones) {
-            (Some(set), Some(dead)) => {
-                let mut live = (*set).clone();
-                live.remove_all(dead);
-                Some(Arc::new(live))
+        // An id lookup's set is already less the deletes.
+        let filter_set = if let Some(set) = ids_set {
+            Some(set)
+        } else {
+            let filter_set: Option<Arc<DocSet>> = match (&query.filter, &filter_keys.query) {
+                (Some(clause), Some(key)) => Some(reader.filter_set(key, clause)?),
+                _ => None,
+            };
+            // The pre-filter: the filter's documents less this request's
+            // deleted ones, so a candidate costs one bit test either way.
+            // The cached set is shared, so the deletes go into a copy.
+            match (filter_set, segment_tombstones) {
+                (Some(set), Some(dead)) => {
+                    let mut live = (*set).clone();
+                    live.remove_all(dead);
+                    Some(Arc::new(live))
+                }
+                (set, _) => set,
             }
-            (set, _) => set,
         };
         if filter_set.as_ref().is_some_and(|set| set.is_empty()) {
             // The bloom said "maybe"; the real answer is no document here.
@@ -16798,6 +16967,9 @@ impl Searcher {
         phase_stats.id_order_segments = open_stats.id_order_segments.load(Ordering::Relaxed);
         phase_stats.id_order_docs_visited =
             open_stats.id_order_docs_visited.load(Ordering::Relaxed);
+        phase_stats.id_lookup_segments = open_stats.id_lookup_segments.load(Ordering::Relaxed);
+        phase_stats.id_lookup_docs_visited =
+            open_stats.id_lookup_docs_visited.load(Ordering::Relaxed);
         phase_stats.and_join_early_exits = open_stats.and_join_early_exits.load(Ordering::Relaxed);
         phase_stats.and_join_members_past_cap =
             open_stats.and_join_members_past_cap.load(Ordering::Relaxed);
@@ -17224,13 +17396,47 @@ impl Searcher {
         // from disk (one seek+read per document, not the whole segment).
         // Every page document is now local — whole file or cached span —
         // so reading it needs no further S3 round trip.
-        let mut page = Vec::with_capacity(candidates.len());
-        for (cand, &i) in candidates.iter().zip(&page_idx) {
+        // Read each segment's page documents in `doc_seq` order, which is
+        // their order in `doc_store.bin`: one open file (or cached span)
+        // read front to back per segment, not a seek around it per hit in
+        // page order. Each document is finished (highlighted, cut to the
+        // returned fields) as soon as it is read, so the page never holds
+        // more than one whole record at a time, as before.
+        let mut order: Vec<usize> = (0..candidates.len()).collect();
+        order.sort_unstable_by_key(|&n| (page_idx[n], candidates[n].doc_seq));
+        // `returns_field` per distinct field name, not per stored field of
+        // every document: names repeat on every document of a page.
+        let mut returned: HashMap<String, bool> = HashMap::new();
+        let mut slots: Vec<Option<ScoredDocument>> = Vec::new();
+        slots.resize_with(candidates.len(), || None);
+        for (pos, &n) in order.iter().enumerate() {
+            let (cand, i) = (&candidates[n], page_idx[n]);
+            // The previous segment's reads are over: close its doc store
+            // (file handle, read buffer, span listing) now, so a page over
+            // many segments holds one open at a time, not one per segment.
+            if pos > 0 && page_idx[order[pos - 1]] != i {
+                page_readers[page_idx[order[pos - 1]]].2 = Default::default();
+            }
             let (reader, vectors, spans) = &mut page_readers[i];
             // A hit's `doc_seq` came from this segment's own postings or
             // vectors, so a record that is not there is a damaged segment,
             // not a hit to leave off the page.
-            let Some(doc_rec) = reader.page_doc_record(cand.doc_seq, *vectors, spans)? else {
+            // Fields the response drops are never decoded, unless a
+            // highlight still reads them.
+            let mut keep_returned = |name: &str| match returned.get(name) {
+                Some(&keep) => keep,
+                None => {
+                    let keep = query.returns_field(name);
+                    returned.insert(name.to_string(), keep);
+                    keep
+                }
+            };
+            let keep: Option<&mut dyn FnMut(&str) -> bool> = (query.highlight.is_none()
+                && (query.source_includes.is_some() || query.source_excludes.is_some()))
+            .then_some(&mut keep_returned);
+            let Some(doc_rec) =
+                reader.page_doc_record_keeping(cand.doc_seq, *vectors, spans, keep)?
+            else {
                 return Err(KoshaError::CorruptSegment(format!(
                     "{}: hit doc_seq {} has no stored record",
                     cand.reader.segment_dir().display(),
@@ -17264,12 +17470,19 @@ impl Searcher {
             // After highlighting, which reads the field it marks up even
             // when that field is not being returned.
             if query.source_includes.is_some() || query.source_excludes.is_some() {
-                doc.fields.retain(|field| query.returns_field(&field.name));
+                doc.fields.retain(|field| match returned.get(&field.name) {
+                    Some(&keep) => keep,
+                    None => {
+                        let keep = query.returns_field(&field.name);
+                        returned.insert(field.name.clone(), keep);
+                        keep
+                    }
+                });
             }
-            page.push(doc);
+            slots[n] = Some(doc);
         }
 
-        Ok(page)
+        Ok(slots.into_iter().flatten().collect())
     }
 }
 
@@ -19734,6 +19947,8 @@ struct FilterKeys {
     knn: Option<String>,
     /// The request is an `_id`-ordered filter-only page; see [`IdOrderPlan`].
     id_order: Option<IdOrderPlan>,
+    /// The request's filter names documents by id; see [`IdsLookup`].
+    ids: Option<IdsLookup>,
 }
 
 impl FilterKeys {
@@ -19747,8 +19962,133 @@ impl FilterKeys {
                 .and_then(|knn| knn.filter.as_ref())
                 .and_then(key),
             id_order: IdOrderPlan::for_query(query),
+            ids: IdsLookup::for_query(query),
         }
     }
+}
+
+/// A request whose filter names its documents by id: an `ids` clause alone
+/// or required (`bool.must`) next to others. A get by id
+/// (`doc_read::seek_id`, OpenSearch `GET _doc` / `_mget`, `exists` under a
+/// mandatory filter) sends one.
+///
+/// `SegmentReader::evaluate_filter` answers `ids` by reading every
+/// document's id and testing it against the wanted set: work in proportion
+/// to the segment, ~10 ns a document, on every request (a different id is
+/// a different filter, so the cached set never helps). A segment with an
+/// id column ([`TrackedSegment::resident_id_column`]) has its ids
+/// sorted: each wanted id is a binary search of the column's dictionary,
+/// which names its one document ([`ids_lookup_docs`]). Only a column that
+/// is already decoded and verified is used: a get never loads or checks
+/// one (see `resident_id_column`).
+///
+/// * `direct`: a plain filter-only request in no order or `_id` order and
+///   no cursor. Every live match fits the segment's `k`, so the segment's
+///   hits are its matches, built straight from the looked-up documents
+///   (no set over the segment, nothing cached).
+/// * otherwise the looked-up documents become the segment's filter set (not
+///   cached), intersected with the rest of the filter, and the request goes
+///   on as before.
+///
+/// Segments without an id column take the general path unchanged.
+#[derive(Debug, Clone)]
+struct IdsLookup {
+    values: Vec<String>,
+    /// The rest of the filter and its cache key; `None` when the `ids`
+    /// clause is the whole filter.
+    rest: Option<(String, FilterClause)>,
+    /// Hits a segment may hand back when `direct`.
+    k: usize,
+    direct: bool,
+}
+
+impl IdsLookup {
+    fn for_query(query: &SearchQuery) -> Option<Self> {
+        let (values, rest) = match query.filter.as_ref()? {
+            FilterClause::Ids { ids } => (ids.values.clone(), None),
+            FilterClause::Bool { bool: b } => {
+                let at = b
+                    .must
+                    .iter()
+                    .position(|c| matches!(c, FilterClause::Ids { .. }))?;
+                let FilterClause::Ids { ids } = &b.must[at] else {
+                    return None;
+                };
+                // `must` clauses intersect whatever else the bool holds (a
+                // `should` is required on its own, see `token_bool`), so
+                // taking the `ids` clause out and intersecting it back is
+                // the same filter.
+                let mut must = b.must.clone();
+                must.remove(at);
+                let rest = if must.is_empty() && b.must_not.is_empty() && b.should.is_empty() {
+                    None
+                } else {
+                    let clause = FilterClause::Bool {
+                        bool: kosha_core::BoolFilter {
+                            must,
+                            must_not: b.must_not.clone(),
+                            should: b.should.clone(),
+                            minimum_should_match: b.minimum_should_match,
+                        },
+                    };
+                    Some((serde_json::to_string(&clause).ok()?, clause))
+                };
+                (ids.values.clone(), rest)
+            }
+            _ => return None,
+        };
+        let no_cursor = query.search_after.as_ref().is_none_or(|a| a.is_empty());
+        let direct = plain_filter_only(query)
+            && no_cursor
+            && (query.sort.is_empty() || id_sort_order(&query.sort).is_some());
+        Some(Self {
+            values,
+            rest,
+            k: query.collect_depth(),
+            direct,
+        })
+    }
+}
+
+/// No text, vector, rank, rerank, collapse, per-group limit or aggregation:
+/// the request's hits are its filter's documents.
+fn plain_filter_only(query: &SearchQuery) -> bool {
+    query.query_text.trim().is_empty()
+        && query.wildcard.is_none()
+        && query.fuzzy.is_none()
+        && query.match_bool_prefix.is_none()
+        && query.match_phrase.is_none()
+        && query.knn.is_none()
+        && query.sparse_knn.is_none()
+        && query.rank_by.is_none()
+        && query.rank.is_none()
+        && query.mode.is_none()
+        && query.rerank.is_none()
+        && query.collapse.is_none()
+        && query.limit_per.is_none()
+        && query.aggs.is_empty()
+}
+
+/// The documents of `column` (an id column: entry `i` is document `i`, each
+/// term names one document, which it is the id of) whose id is in `values`,
+/// ascending: one dictionary binary search per value.
+fn ids_lookup_docs(
+    column: &kosha_segment::filter_columns::StringColumn,
+    values: &[String],
+) -> Vec<u32> {
+    let mut docs: Vec<u32> = values
+        .iter()
+        .filter_map(|id| {
+            let ords = column.ordinal_range(Some((id, true)), Some((id, true)));
+            // An id column's terms are distinct: at most one ordinal.
+            (ords.start < ords.end)
+                .then(|| column.single_doc(ords.start))
+                .flatten()
+        })
+        .collect();
+    docs.sort_unstable();
+    docs.dedup();
+    docs
 }
 
 /// A filter-only request ordered by `_id` alone: how a client walks a
@@ -19804,20 +20144,7 @@ struct IdSeek {
 impl IdOrderPlan {
     fn for_query(query: &SearchQuery) -> Option<Self> {
         let descending = id_sort_order(&query.sort)?;
-        let plain = query.query_text.trim().is_empty()
-            && query.wildcard.is_none()
-            && query.fuzzy.is_none()
-            && query.match_bool_prefix.is_none()
-            && query.match_phrase.is_none()
-            && query.knn.is_none()
-            && query.sparse_knn.is_none()
-            && query.rank_by.is_none()
-            && query.rank.is_none()
-            && query.mode.is_none()
-            && query.rerank.is_none()
-            && query.collapse.is_none()
-            && query.limit_per.is_none()
-            && query.aggs.is_empty();
+        let plain = plain_filter_only(query);
         let filter = query.filter.as_ref()?;
         if !plain {
             return None;
@@ -20100,6 +20427,20 @@ fn finish_id_order_segment(
     open_stats
         .id_order_docs_visited
         .fetch_add(visited, Ordering::Relaxed);
+    filter_only_segment_output(reader, query, corpus, picked, count, capped)
+}
+
+/// `picked` as a segment's filter-only hits, scored as the general path
+/// scores them, with `count` as the segment's total. `None` when nothing
+/// passed, as the general path answers for such a segment.
+fn filter_only_segment_output(
+    reader: &Arc<TrackedSegment>,
+    query: &SearchQuery,
+    corpus: Option<&Arc<CorpusStats>>,
+    picked: Vec<u32>,
+    count: usize,
+    capped: bool,
+) -> Option<SegmentOutput> {
     if count == 0 {
         return None;
     }

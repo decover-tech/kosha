@@ -115,6 +115,19 @@ fn query(shape: &str, cursor: Option<&str>, page: usize) -> SearchQuery {
     serde_json::from_value(body).unwrap()
 }
 
+/// `doc_read::seek_id`'s body before (`seek`) and after (`ids`).
+fn get_query(shape: &str, id: &str) -> SearchQuery {
+    let body = if shape == "seek" {
+        serde_json::json!({"query_text": "", "max_results": 1,
+            "filter": {"match_all": {}}, "sort": [{"_id": {"order": "desc"}}],
+            "search_after": [format!("{id}\0")], "source_includes": ["id"]})
+    } else {
+        serde_json::json!({"query_text": "", "max_results": 1,
+            "filter": {"ids": {"values": [id]}}, "source_includes": ["id"]})
+    };
+    serde_json::from_value(body).unwrap()
+}
+
 fn main() {
     let segs = env_usize("KOSHA_BENCH_SEGS", 5);
     let docs = env_usize("KOSHA_BENCH_DOCS", 200_000);
@@ -129,6 +142,60 @@ fn main() {
         .collect();
     all.sort_unstable();
     println!("\n  {segs} segs x {docs} docs = {total} rows, page = {page}");
+    // `KOSHA_BENCH_GET=1`: get by id only (`doc_read::seek_id`'s old body,
+    // a `search_after` seek, and its new `ids` filter), warm, 200 random
+    // ids each.
+    if std::env::var("KOSHA_BENCH_GET").is_ok_and(|v| v == "1") {
+        let searcher = Searcher::new(work.clone());
+        let t = Instant::now();
+        searcher
+            .search(&ns, &manifest, &get_query("ids", &all[0]), None)
+            .unwrap();
+        println!(
+            "    cold first get (segment opens): {:.1} ms",
+            t.elapsed().as_secs_f64() * 1e3
+        );
+        // Gets use an id column only once an `id` range page has loaded
+        // and verified it (a get never loads or checks one): first without
+        // (the general path), then after one such page.
+        for (phase, shape) in [
+            ("cold", "seek"),
+            ("cold", "ids"),
+            ("paged", "seek"),
+            ("paged", "ids"),
+        ] {
+            if phase == "paged" && shape == "seek" {
+                let page: SearchQuery = serde_json::from_value(serde_json::json!({
+                    "query_text": "", "max_results": 1, "sort": [{"_id": {"order": "asc"}}],
+                    "filter": {"range": {"id": {"gt": ""}}}}))
+                .unwrap();
+                let t = Instant::now();
+                searcher.search(&ns, &manifest, &page, None).unwrap();
+                println!(
+                    "    first id page (column load + check): {:.1} ms",
+                    t.elapsed().as_secs_f64() * 1e3
+                );
+            }
+            let mut ms = Vec::new();
+            for i in 0..200usize {
+                let id = &all[(mix(i as u64 ^ 0xABCD) as usize) % total];
+                let t = Instant::now();
+                let r = searcher
+                    .search(&ns, &manifest, &get_query(shape, id), None)
+                    .unwrap();
+                ms.push(t.elapsed().as_secs_f64() * 1e3);
+                assert_eq!(r.results.len(), 1, "{shape} {id}");
+                assert_eq!(&r.results[0].doc_id.0, id);
+            }
+            let p50 = median_ms(ms.clone());
+            ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            println!(
+                "    get by id {phase:>5} {shape:>4}: p50 {p50:>8.3} ms, p95 {:>8.3} ms",
+                ms[ms.len() * 95 / 100]
+            );
+        }
+        return;
+    }
     // `KOSHA_BENCH_PATHS=general|id-order` runs one path only, so a
     // process-level peak RSS (`/usr/bin/time -l`) is that path's.
     let paths = std::env::var("KOSHA_BENCH_PATHS").unwrap_or_default();
