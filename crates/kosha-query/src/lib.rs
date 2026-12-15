@@ -577,9 +577,9 @@ pub struct TrackedSegment {
     /// Field → whether its string column holds exactly each document's own
     /// `_id`. See [`Self::id_column`].
     id_columns: Mutex<HashMap<String, bool>>,
-    /// This segment's id column found without a field name, once known
-    /// (`Some(None)`: it has none). See [`Self::discovered_id_column`].
-    discovered_id_field: Mutex<Option<Option<String>>>,
+    /// Fields whose footer statistics allow an id column, `id` first. See
+    /// [`Self::resident_id_column`].
+    id_column_candidates: std::sync::OnceLock<Vec<String>>,
 }
 
 /// Id-column verdicts ([`TrackedSegment::id_column`]) that outlive one open
@@ -602,9 +602,12 @@ struct IdColumnVerdicts {
 type IdColumnKey = (PathBuf, String, String, u32, String);
 
 /// Verdicts kept before the map is cleared and refilled: one per
-/// (segment, id field). 4,096 covers several namespaces of Haven's size
-/// (776 live segments, one `id` field each) at ~200 B an entry (~0.8 MB).
-const MAX_ID_COLUMN_VERDICTS: usize = 4096;
+/// (segment, id field). Gets reuse a verdict but never compute one
+/// ([`TrackedSegment::resident_id_column`]), so a cleared map makes gets
+/// slow until pages re-verify. 65,536 holds every segment of ~4 namespaces
+/// of Haven's 16.5K segments; an entry is ~250 B (directory path, segment
+/// id, `created_at`, field, hash slot), so at most ~16 MB (arithmetic).
+const MAX_ID_COLUMN_VERDICTS: usize = 65_536;
 
 impl IdColumnVerdicts {
     fn key(reader: &SegmentReader, field: &str) -> IdColumnKey {
@@ -616,6 +619,11 @@ impl IdColumnVerdicts {
             footer.doc_count,
             field.to_string(),
         )
+    }
+
+    /// The kept verdict for `key`, if any; never runs a check.
+    fn known(&self, key: &IdColumnKey) -> Option<bool> {
+        self.known.lock().unwrap().get(key).copied()
     }
 
     /// The kept verdict for `key`, or `check()`'s, run by one caller at a
@@ -679,61 +687,62 @@ impl TrackedSegment {
             tenant: tenant.to_string(),
             filter_sets: Mutex::new(HashMap::new()),
             id_columns: Mutex::new(HashMap::new()),
-            discovered_id_field: Mutex::new(None),
+            id_column_candidates: std::sync::OnceLock::new(),
         }
     }
 
-    /// This segment's id column ([`Self::id_column`]) when the request
-    /// names no field for it: a get by `_id` (an `ids` filter) or a
-    /// `search_after`-only `_id` page. The candidates are the string
-    /// columns whose footer statistics already say one distinct value per
-    /// document (`values == docs == distinct == doc_count`), `id` first
-    /// (the turbopuffer port's field), then in footer order; each is
-    /// checked as `id_column` checks a range field (verdict kept across
-    /// reopen). The field found, or that there is none, is kept on this
-    /// open segment, so a later request costs one lock.
-    fn discovered_id_column(
+    /// This segment's id column ([`Self::id_column`]) for a request that
+    /// names no field for it (a get by `_id`, a `search_after`-only `_id`
+    /// page), **only when it costs nothing**: the column is already decoded
+    /// on this open segment and already verified (by an `_id` page's range
+    /// seek, on this open or a previous one: [`IdColumnVerdicts`]).
+    ///
+    /// Such a request names no filter field, so a query node has not
+    /// fetched any column file for it: asking for one could fail with "not
+    /// local" (a document that exists reported missing), and decoding and
+    /// verifying one would add the column (~36 B a row) and the check
+    /// (~0.9 s per 10M rows) to a get. Otherwise `None`, and the request
+    /// takes the general path; nothing is remembered, so a later request
+    /// can use the column once a page has loaded and verified it.
+    ///
+    /// Candidates: string columns whose footer statistics say one distinct
+    /// value per document (`values == docs == distinct == doc_count`), `id`
+    /// first, then footer order; computed once per open segment.
+    fn resident_id_column(
         &self,
         verdicts: &IdColumnVerdicts,
-    ) -> Result<Option<(String, Arc<kosha_segment::filter_columns::FilterColumn>)>, KoshaError>
-    {
-        let known = self.discovered_id_field.lock().unwrap().clone();
-        let candidates: Vec<String> = match known {
-            Some(None) => return Ok(None),
-            Some(Some(field)) => vec![field],
-            None => {
-                let docs = u64::from(self.reader.doc_count());
-                let mut names: Vec<String> = self
-                    .reader
-                    .footer()
-                    .filter_columns
-                    .iter()
-                    .flatten()
-                    .filter(|m| {
-                        m.kind == kosha_core::FilterColumnKind::String
-                            && docs > 0
-                            && m.stats.values == docs
-                            && m.stats.docs == docs
-                            && m.stats.distinct == docs
-                    })
-                    .map(|m| m.name.clone())
-                    .collect();
-                names.dedup();
-                // Stable: `id` first, the rest in footer order.
-                names.sort_by_key(|name| name != "id");
-                names
-            }
-        };
-        let mut found = None;
-        for field in candidates {
-            if let Some(column) = self.id_column(&field, verdicts)? {
-                found = Some((field, column));
-                break;
-            }
-        }
-        *self.discovered_id_field.lock().unwrap() =
-            Some(found.as_ref().map(|(field, _)| field.clone()));
-        Ok(found)
+    ) -> Option<(String, Arc<kosha_segment::filter_columns::FilterColumn>)> {
+        let candidates = self.id_column_candidates.get_or_init(|| {
+            let docs = u64::from(self.reader.doc_count());
+            let mut names: Vec<String> = self
+                .reader
+                .footer()
+                .filter_columns
+                .iter()
+                .flatten()
+                .filter(|m| {
+                    m.kind == kosha_core::FilterColumnKind::String
+                        && docs > 0
+                        && m.stats.values == docs
+                        && m.stats.docs == docs
+                        && m.stats.distinct == docs
+                })
+                .map(|m| m.name.clone())
+                .collect();
+            names.dedup();
+            // Stable: `id` first, the rest in footer order.
+            names.sort_by_key(|name| name != "id");
+            names
+        });
+        candidates.iter().find_map(|field| {
+            let column = self
+                .reader
+                .loaded_filter_column(field, kosha_core::FilterColumnKind::String)?;
+            let local = self.id_columns.lock().unwrap().get(field).copied();
+            let holds =
+                local.or_else(|| verdicts.known(&IdColumnVerdicts::key(&self.reader, field)));
+            (holds == Some(true)).then(|| (field.clone(), column))
+        })
     }
 
     /// `field`'s string column when it is an index of this segment's
@@ -11234,7 +11243,7 @@ impl Searcher {
             // `ids` filter is looked up instead (below), which is cheaper
             // than evaluating it as the rest.
             if self.id_order_paging && filter_keys.ids.is_none() {
-                if let Some((field, _)) = reader.discovered_id_column(&self.id_column_verdicts)? {
+                if let Some((field, _)) = reader.resident_id_column(&self.id_column_verdicts) {
                     let rest = match (&query.filter, &filter_keys.query) {
                         (Some(FilterClause::MatchAll { .. }), _) => Some(None),
                         (Some(clause), Some(key)) => Some(Some((key.clone(), clause.clone()))),
@@ -11276,7 +11285,7 @@ impl Searcher {
             count_only_segment,
             self.id_order_paging,
         ) {
-            if let Some((_, column)) = reader.discovered_id_column(&self.id_column_verdicts)? {
+            if let Some((_, column)) = reader.resident_id_column(&self.id_column_verdicts) {
                 if let kosha_segment::filter_columns::FilterColumn::String(c) = &*column {
                     let found = ids_lookup_docs(c, &lookup.values);
                     open_stats
@@ -16200,8 +16209,14 @@ impl Searcher {
         let mut returned: HashMap<String, bool> = HashMap::new();
         let mut slots: Vec<Option<ScoredDocument>> = Vec::new();
         slots.resize_with(candidates.len(), || None);
-        for n in order {
+        for (pos, &n) in order.iter().enumerate() {
             let (cand, i) = (&candidates[n], page_idx[n]);
+            // The previous segment's reads are over: close its doc store
+            // (file handle, read buffer, span listing) now, so a page over
+            // many segments holds one open at a time, not one per segment.
+            if pos > 0 && page_idx[order[pos - 1]] != i {
+                page_readers[page_idx[order[pos - 1]]].2 = Default::default();
+            }
             let (reader, vectors, spans) = &mut page_readers[i];
             // A hit's `doc_seq` came from this segment's own postings or
             // vectors, so a record that is not there is a damaged segment,
@@ -18765,9 +18780,11 @@ impl FilterKeys {
 /// document's id and testing it against the wanted set: work in proportion
 /// to the segment, ~10 ns a document, on every request (a different id is
 /// a different filter, so the cached set never helps). A segment with an
-/// id column ([`TrackedSegment::discovered_id_column`]) has its ids
+/// id column ([`TrackedSegment::resident_id_column`]) has its ids
 /// sorted: each wanted id is a binary search of the column's dictionary,
-/// which names its one document ([`ids_lookup_docs`]).
+/// which names its one document ([`ids_lookup_docs`]). Only a column that
+/// is already decoded and verified is used: a get never loads or checks
+/// one (see `resident_id_column`).
 ///
 /// * `direct`: a plain filter-only request in no order or `_id` order and
 ///   no cursor. Every live match fits the segment's `k`, so the segment's
