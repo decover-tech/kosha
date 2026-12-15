@@ -406,13 +406,17 @@ pub(crate) type Handler = Arc<dyn Fn(Request) -> Response + Send + Sync + 'stati
 
 /// Resolves a request to the tenant-qualified namespace id the
 /// per-namespace in-flight cap is keyed by ([`Config::namespace_tenant`]):
-/// `(headers, namespace) -> Some("{tenant}/{namespace}")`.
+/// `(method, path, headers) -> Some("{tenant}/{namespace}")`.
 #[derive(Clone)]
 pub(crate) struct NamespaceTenant(pub Arc<NamespaceTenantFn>);
 
-/// `(headers, namespace) -> Some("{tenant}/{namespace}")`.
+/// `(method, path, headers) -> Some("{tenant}/{namespace}")`, `None` for a
+/// request that targets no single namespace or whose credential maps to no
+/// tenant. `headers` builds the request's headers as the handler sees them;
+/// it is called only once the path names a namespace, so other routes pay
+/// no header copy.
 pub(crate) type NamespaceTenantFn =
-    dyn Fn(&HashMap<String, String>, &str) -> Option<String> + Send + Sync;
+    dyn Fn(&str, &str, &dyn Fn() -> HashMap<String, String>) -> Option<String> + Send + Sync;
 
 impl std::fmt::Debug for NamespaceTenant {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -431,12 +435,16 @@ pub(crate) struct Config {
     /// from saturating all global `KOSHA_HTTP_MAX_INFLIGHT` permits.
     pub max_inflight_per_namespace: Option<usize>,
     /// Which tenant's namespace a request targets, for the per-namespace cap:
-    /// given the request's headers and the namespace name from its path,
-    /// the `{tenant}/{namespace}` id the handler will act on, or `None` when
-    /// the credential maps to no tenant (the handler then answers 401/403
-    /// without a per-namespace slot). Unset (tests of this module only), the
-    /// cap is keyed by the bare name. `main.rs` always sets it, so two
-    /// tenants' namespaces of the same name never share one cap.
+    /// given the request's method, path and headers, the
+    /// `{tenant}/{namespace}` id the handler will act on (the namespace
+    /// decoded and resolved as the handler resolves it, on every route
+    /// family that names one), or `None` when it names no single namespace
+    /// or the credential maps to no tenant (the handler then answers
+    /// 401/403 without a per-namespace slot). Unset (tests of this module
+    /// only), the cap is keyed by the raw `/v1/namespaces/{name}` segment.
+    /// `main.rs` always sets it, so two tenants' namespaces of the same
+    /// name never share one cap, and two spellings of one namespace never
+    /// get two.
     pub namespace_tenant: Option<NamespaceTenant>,
     /// Time to receive a request's headers, counted from when the server
     /// starts waiting for them. On a kept-alive connection that includes
@@ -627,10 +635,12 @@ pub(crate) async fn os_shutdown_signal() {
 /// are saturated.
 const METRICS_MAX_INFLIGHT: usize = 8;
 
-/// Extracts the target namespace from `/v1/namespaces/{ns}/...` routes for
-/// per-namespace inflight isolation. Returns `None` for non-namespaced routes
-/// (e.g., `/metrics`, `/internal/*`, `/v1/admin/*`, `/v1/namespaces`).
-fn inflight_namespace_key(path: &str) -> Option<&str> {
+/// Extracts the raw target namespace segment from `/v1/namespaces/{ns}/...`
+/// routes. Returns `None` for non-namespaced routes (e.g., `/metrics`,
+/// `/internal/*`, `/v1/admin/*`, `/v1/namespaces`). The per-namespace cap's
+/// key when [`Config::namespace_tenant`] is unset (this module's tests);
+/// `main.rs` decodes and resolves the segment itself.
+pub(crate) fn inflight_namespace_key(path: &str) -> Option<&str> {
     let rest = path.strip_prefix("/v1/namespaces/")?;
     let (ns, tail) = rest.split_once('/')?;
     if ns.is_empty() || tail.is_empty() {
@@ -691,24 +701,25 @@ struct Shared {
 impl Shared {
     fn try_acquire_namespace_permit(
         &self,
+        method: &str,
         path: &str,
         headers: &hyper::HeaderMap,
     ) -> Result<Option<NamespaceInflightPermit>, ()> {
         let Some(cap) = self.config.max_inflight_per_namespace.filter(|c| *c > 0) else {
             return Ok(None);
         };
-        let Some(ns) = inflight_namespace_key(path) else {
-            return Ok(None);
-        };
         // Keyed by tenant and namespace, as everything else that isolates
         // tenants is: by name alone, one tenant's busy namespace would take
         // the slots of every other tenant's namespace of the same name.
         let key = match &self.config.namespace_tenant {
-            Some(resolve) => match (resolve.0)(&credential_headers(headers), ns) {
+            Some(resolve) => match (resolve.0)(method, path, &|| credential_headers(headers)) {
                 Some(key) => key,
                 None => return Ok(None),
             },
-            None => ns.to_string(),
+            None => match inflight_namespace_key(path) {
+                Some(ns) => ns.to_string(),
+                None => return Ok(None),
+            },
         };
         let sem = {
             let mut guard = self.ns_inflight.lock().unwrap_or_else(|p| p.into_inner());
@@ -1104,7 +1115,11 @@ async fn answer(
     let ns_permit = if is_metrics {
         None
     } else {
-        match shared.try_acquire_namespace_permit(path, request.headers()) {
+        match shared.try_acquire_namespace_permit(
+            request.method().as_str(),
+            path,
+            request.headers(),
+        ) {
             Ok(permit) => permit,
             Err(()) => {
                 return busy(
@@ -2219,8 +2234,12 @@ mod tests {
         config.max_inflight_per_namespace = Some(1);
         // Stands in for `main.rs`'s credential lookup: key `sk-<t>` is tenant `<t>`.
         config.namespace_tenant = Some(NamespaceTenant(Arc::new(
-            |headers: &HashMap<String, String>, ns: &str| {
-                let tenant = headers.get("authorization")?.strip_prefix("Bearer sk-")?;
+            |_method: &str, path: &str, headers: &dyn Fn() -> HashMap<String, String>| {
+                let ns = inflight_namespace_key(path)?;
+                let tenant = headers()
+                    .get("authorization")?
+                    .strip_prefix("Bearer sk-")?
+                    .to_string();
                 Some(format!("{tenant}/{ns}"))
             },
         )));
