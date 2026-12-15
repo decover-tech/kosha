@@ -6525,6 +6525,17 @@ pub struct DocVectors {
 pub struct PageSpans {
     doc_store: Option<span_cache::SpanIndex>,
     doc_vectors: Option<span_cache::SpanIndex>,
+    /// The page's `doc_store.bin` reads of this segment
+    /// ([`span_cache::LocalRangeReader`]): the whole file (or the cached
+    /// span in use) opened once and read with positional reads into one
+    /// buffer. A read per document used to `stat`, `open`, `seek`, `read`
+    /// and `close`, which was two thirds of a warm 10,000-row page
+    /// (MEASURED, `benches/page_load.rs`).
+    doc_store_reader: Option<span_cache::LocalRangeReader>,
+    /// Whether the whole `doc_store.bin` was complete on local disk when
+    /// this page first asked ([`SegmentReader::page_doc_is_local`]): one
+    /// `stat` per page segment, not one per document.
+    doc_store_whole: Option<bool>,
 }
 
 /// Which sidecar vectors a visit reads, in which runs: see
@@ -16346,7 +16357,24 @@ impl SegmentReader {
         vectors: bool,
         spans: &mut PageSpans,
     ) -> Result<Option<DocRecord>, KoshaError> {
-        let mut record = self.doc_record_stored_reusing(doc_seq, &mut spans.doc_store)?;
+        self.page_doc_record_keeping(doc_seq, vectors, spans, None)
+    }
+
+    /// [`Self::page_doc_record`] building only the stored fields `keep`
+    /// accepts by name, in their stored order: the page's `source_includes`
+    /// / `source_excludes`, so a field the response drops is never decoded
+    /// or copied. Ignored (every field kept) when `vectors` is set, since
+    /// the sidecar vectors pair up with the record's vector placeholders by
+    /// position, and for a legacy (eager) record.
+    pub fn page_doc_record_keeping(
+        &self,
+        doc_seq: u32,
+        vectors: bool,
+        spans: &mut PageSpans,
+        keep: Option<&mut dyn FnMut(&str) -> bool>,
+    ) -> Result<Option<DocRecord>, KoshaError> {
+        let keep = if vectors { None } else { keep };
+        let mut record = self.page_doc_record_stored(doc_seq, spans, keep)?;
         if let Some(record) = record.as_mut().filter(|_| vectors) {
             for (index, vector) in self.sidecar_vectors_reusing(record, &mut spans.doc_vectors)? {
                 record.fields[index].value = serde_json::to_string(&vector)?;
@@ -16368,6 +16396,45 @@ impl SegmentReader {
                 .vector_fields
                 .as_ref()
                 .is_none_or(|cols| cols.iter().any(|c| returns(&c.name)))
+    }
+
+    /// [`Self::doc_record_stored_reusing`] for one document of a page: the
+    /// same sources in the same order (the whole local file when complete,
+    /// else the span cache, else the whole file again; then the plain read
+    /// that fails with the IO error), through the page's
+    /// [`span_cache::LocalRangeReader`] for this segment.
+    fn page_doc_record_stored(
+        &self,
+        doc_seq: u32,
+        spans: &mut PageSpans,
+        keep: Option<&mut dyn FnMut(&str) -> bool>,
+    ) -> Result<Option<DocRecord>, KoshaError> {
+        match self.doc_store_loaded()? {
+            DocStoreAccess::Eager(records) => Ok(records.get(doc_seq as usize).cloned()),
+            DocStoreAccess::Lazy {
+                doc_store_path,
+                index,
+                decoder,
+            } => {
+                let Some(entry) = index.entries.get(doc_seq as usize) else {
+                    return Ok(None);
+                };
+                let reader = spans.doc_store_reader.get_or_insert_with(|| {
+                    span_cache::LocalRangeReader::new(&self.segment_dir, DOC_STORE_FILE)
+                });
+                if let Some(buf) =
+                    reader.read(index.complete_len(), entry.offset, entry.length as u64)
+                {
+                    return parse_stored_doc_record_keeping(decoder.as_deref(), buf, doc_seq, keep)
+                        .map(Some);
+                }
+                let mut file = fs::File::open(doc_store_path)?;
+                file.seek(SeekFrom::Start(entry.offset))?;
+                let mut buf = vec![0u8; entry.length as usize];
+                file.read_exact(&mut buf)?;
+                parse_stored_doc_record_keeping(decoder.as_deref(), &buf, doc_seq, keep).map(Some)
+            }
+        }
     }
 
     /// The record as stored in `doc_store.bin`, vector placeholders and all.
@@ -16514,14 +16581,12 @@ impl SegmentReader {
             // The read that would serve it fails the same way.
             Err(_) => return false,
         };
-        let record_local =
+        let record_local = *spans.doc_store_whole.get_or_insert_with(|| {
             file_is_complete(&self.segment_dir.join(DOC_STORE_FILE), index.complete_len())
-                || spans
-                    .doc_store
-                    .get_or_insert_with(|| {
-                        span_cache::SpanIndex::load(&self.segment_dir, DOC_STORE_FILE)
-                    })
-                    .covers(offset, offset + length as u64);
+        }) || spans
+            .doc_store
+            .get_or_insert_with(|| span_cache::SpanIndex::load(&self.segment_dir, DOC_STORE_FILE))
+            .covers(offset, offset + length as u64);
         if !record_local {
             return false;
         }
@@ -17715,15 +17780,27 @@ fn parse_stored_doc_record(
     stored: &[u8],
     doc_seq: u32,
 ) -> Result<DocRecord, KoshaError> {
+    parse_stored_doc_record_keeping(decoder, stored, doc_seq, None)
+}
+
+/// [`parse_stored_doc_record`] building only the fields `keep` accepts
+/// (by name); the others are still walked and bounds-checked but never
+/// UTF-8-decoded or copied. `None` keeps every field.
+fn parse_stored_doc_record_keeping(
+    decoder: Option<&DocStoreDecoder>,
+    stored: &[u8],
+    doc_seq: u32,
+    keep: Option<&mut dyn FnMut(&str) -> bool>,
+) -> Result<DocRecord, KoshaError> {
     match decoder {
         None => {
             let mut cursor = stored;
-            parse_one_doc_record(&mut cursor, doc_seq)
+            parse_doc_record_keeping(&mut cursor, doc_seq, keep)
         }
         Some(decoder) => {
             let raw = decoder.decode(stored, doc_seq)?;
             let mut cursor = &raw[..];
-            parse_one_doc_record(&mut cursor, doc_seq)
+            parse_doc_record_keeping(&mut cursor, doc_seq, keep)
         }
     }
 }
@@ -17793,6 +17870,14 @@ pub(crate) fn doc_record_extent(rest: &[u8]) -> doc_store_zstd::Extent {
 }
 
 fn parse_one_doc_record(cursor: &mut &[u8], doc_seq: u32) -> Result<DocRecord, KoshaError> {
+    parse_doc_record_keeping(cursor, doc_seq, None)
+}
+
+fn parse_doc_record_keeping(
+    cursor: &mut &[u8],
+    doc_seq: u32,
+    mut keep: Option<&mut dyn FnMut(&str) -> bool>,
+) -> Result<DocRecord, KoshaError> {
     fn take<'a>(cursor: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
         if cursor.len() < n {
             return None;
@@ -17841,6 +17926,13 @@ fn parse_one_doc_record(cursor: &mut &[u8], doc_seq: u32) -> Result<DocRecord, K
             _ => FieldType::Text,
         };
         let val_len = u64_of(cursor);
+        if let Some(keep) = keep.as_mut() {
+            if !keep(&name) {
+                let len = val_len.and_then(|n| usize::try_from(n).ok());
+                take(cursor, len.ok_or_else(corrupt)?).ok_or_else(corrupt)?;
+                continue;
+            }
+        }
         let value = text(cursor, val_len).ok_or_else(corrupt)?;
         fields.push(Field {
             name,
@@ -24717,6 +24809,55 @@ mod doc_store_zstd_tests {
         let footer = w.finalize(Bm25Params::default()).unwrap();
         assert!(footer.doc_store_compression.is_none());
         assert_eq!(SegmentReader::open(dir.clone()).unwrap().doc_count(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A page read through one [`PageSpans`] (one open doc store, records
+    /// in any order) building only the kept fields equals each record read
+    /// on its own and cut afterwards, raw and compressed; the keep filter
+    /// is ignored when the page reads sidecar vectors (they pair with the
+    /// placeholders by position); a record cut short still fails.
+    #[test]
+    fn page_records_keep_only_the_kept_fields_in_stored_order() {
+        for (name, zstd) in [
+            ("keep-raw", None),
+            ("keep-zstd", Some(DocStoreZstdConfig::default())),
+        ] {
+            let dir = scratch(name);
+            write(&dir, 90, zstd, VectorStoreMode::Sidecar);
+            let r = SegmentReader::open(dir.clone()).unwrap();
+            let mut spans = PageSpans::default();
+            let mut kept = |n: &str| n == "n" || n == "tag";
+            for seq in [5u32, 89, 0, 44, 45, 3] {
+                let whole = r.doc_record_full(seq).unwrap().unwrap();
+                let mut want = whole.clone();
+                want.fields.retain(|f| f.name == "n" || f.name == "tag");
+                let got = r
+                    .page_doc_record_keeping(seq, false, &mut spans, Some(&mut kept))
+                    .unwrap()
+                    .unwrap();
+                assert_same(&got, &want);
+                // Vectors read: every field, as `doc_record_full`.
+                let got = r
+                    .page_doc_record_keeping(seq, true, &mut spans, Some(&mut kept))
+                    .unwrap()
+                    .unwrap();
+                assert_same(&got, &whole);
+                let got = r.page_doc_record(seq, true, &mut spans).unwrap().unwrap();
+                assert_same(&got, &whole);
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
+        // A truncated raw record fails even when the cut field is skipped.
+        let dir = scratch("keep-trunc");
+        write(&dir, 10, None, VectorStoreMode::Sidecar);
+        let r = SegmentReader::open(dir.clone()).unwrap();
+        let (off, len) = r.doc_span(4).unwrap();
+        let store = fs::read(dir.join(DOC_STORE_FILE)).unwrap();
+        let stored = &store[off as usize..(off + len as u64 - 3) as usize];
+        let mut none = |_: &str| false;
+        assert!(parse_stored_doc_record_keeping(None, stored, 4, Some(&mut none)).is_err());
+        assert!(parse_stored_doc_record_keeping(None, stored, 4, None).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 
