@@ -5430,6 +5430,25 @@ impl Indexer {
                     return Ok(CompactResult::unchanged(segments_before));
                 }
             };
+            // G4 step 1: a merge copies its inputs' row ids. An input of an
+            // opted-in namespace without a span yet (not published, or
+            // published by another writer this one has not followed since)
+            // would leave the merge without its documents' ids, and a
+            // namespace index built over them would lose those documents.
+            // Wait for the span instead: it arrives with the next
+            // publication this writer makes or adopts.
+            if state.manifest.row_ids_wanted() {
+                let unspanned = plan.inputs.iter().find(|e| {
+                    e.row_ids.is_none() && !is_fully_deleted(e, state.tombstones.get(&e.segment_id))
+                });
+                if let Some(entry) = unspanned {
+                    eprintln!(
+                        "INFO: compaction of {} deferred: input {} has no row ids yet",
+                        namespace.0, entry.segment_id.0
+                    );
+                    return Ok(CompactResult::unchanged(segments_before));
+                }
+            }
             let mut tombstones = HashMap::new();
             for entry in &plan.inputs {
                 if let Some(ts) = state.tombstones.get(&entry.segment_id) {
@@ -8544,7 +8563,10 @@ impl MergedRowIds {
 
     /// Write the output's row-id file into `seg_dir` and return its span;
     /// `None` (and no file) when no copied document has a row id.
-    fn write(&mut self, seg_dir: &Path) -> Result<Option<kosha_core::row_ids::RowIdSpan>, KoshaError> {
+    fn write(
+        &mut self,
+        seg_dir: &Path,
+    ) -> Result<Option<kosha_core::row_ids::RowIdSpan>, KoshaError> {
         let live = self
             .out
             .iter()
@@ -13000,7 +13022,10 @@ mod tests {
         write_docs(&idx, &ns, &["d", "e"]);
         write_docs(&idx, &ns, &["f"]);
         let first = publish(&idx, &ns);
-        assert!(first.segments.iter().all(|e| e.row_ids.is_some_and(|s| !s.f)));
+        assert!(first
+            .segments
+            .iter()
+            .all(|e| e.row_ids.is_some_and(|s| !s.f)));
         let before = row_ids_of(&dir, &ns, &first);
         assert_eq!(before.len(), 6);
         assert_eq!(first.next_row_id, 6);
@@ -13016,7 +13041,10 @@ mod tests {
         assert!(idx.compact_namespace(&ns).unwrap().merged);
         let merged = publish(&idx, &ns);
         assert_eq!(merged.segments.len(), 1);
-        assert!(merged.segments[0].row_ids.unwrap().f, "a merge writes row_ids.bin");
+        assert!(
+            merged.segments[0].row_ids.unwrap().f,
+            "a merge writes row_ids.bin"
+        );
         let after = row_ids_of(&dir, &ns, &merged);
         let mut expected = before.clone();
         expected.remove("b");
@@ -13039,6 +13067,29 @@ mod tests {
     }
 
     #[test]
+    fn a_merge_waits_for_its_inputs_row_ids() {
+        let _switch = ROW_ID_SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+        kosha_core::row_ids::set_namespace_ivf_enabled_for_tests(Some(true));
+        let dir = rebase_dir("rowids-defer");
+        let ns = NamespaceId("ns".into());
+        let idx = Indexer::new(dir.clone());
+        opt_in_row_ids(&idx, &ns);
+        write_docs(&idx, &ns, &["a", "b"]);
+        write_docs(&idx, &ns, &["c"]);
+        // Nothing published yet: no input has a span, so no merge.
+        let deferred = idx.compact_namespace(&ns).unwrap();
+        assert!(!deferred.merged);
+        assert_eq!(idx.manifest(&ns).unwrap().segments.len(), 2);
+        let published = publish(&idx, &ns);
+        let before = row_ids_of(&dir, &ns, &published);
+        assert!(idx.compact_namespace(&ns).unwrap().merged);
+        let merged = publish(&idx, &ns);
+        assert_eq!(row_ids_of(&dir, &ns, &merged), before);
+        kosha_core::row_ids::set_namespace_ivf_enabled_for_tests(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_writer_that_loses_the_cas_reassigns_row_ids_from_the_winner() {
         let _switch = ROW_ID_SWITCH.lock().unwrap_or_else(|e| e.into_inner());
         kosha_core::row_ids::set_namespace_ivf_enabled_for_tests(Some(true));
@@ -13048,7 +13099,10 @@ mod tests {
         opt_in_row_ids(&idx, &ns);
         write_docs(&idx, &ns, &["a", "b"]);
         let base = commit(&idx, &ns);
-        assert_eq!(base.next_row_id, 0, "commit() returns the pre-assignment snapshot");
+        assert_eq!(
+            base.next_row_id, 0,
+            "commit() returns the pre-assignment snapshot"
+        );
         let committed = idx.manifest(&ns).unwrap();
         assert_eq!(committed.next_row_id, 2);
 
@@ -13070,7 +13124,10 @@ mod tests {
             .row_ids
             .unwrap();
         assert_eq!((other_span.lo, other_span.hi), (2, 11));
-        assert_eq!(idx.rebase_onto(&ns, remote).unwrap(), RebaseOutcome::Rebased);
+        assert_eq!(
+            idx.rebase_onto(&ns, remote).unwrap(),
+            RebaseOutcome::Rebased
+        );
         // The retry assigns after the winner's ids, never inside them.
         let (_, retry) = idx.prepare_publication(&ns).unwrap().unwrap();
         idx.acknowledge_manifest(&ns, &retry).unwrap();
@@ -13107,7 +13164,10 @@ mod tests {
             assert!(m.segments.iter().all(|e| e.row_ids.is_none()));
             assert_eq!(m.next_row_id, 0);
             let json = serde_json::to_string(&m).unwrap();
-            assert!(!json.contains("\"rid\"") && !json.contains("next_row_id"), "{json}");
+            assert!(
+                !json.contains("\"rid\"") && !json.contains("next_row_id"),
+                "{json}"
+            );
             let seg = m.segment_dir(&dir, &ns, &m.segments[0].segment_id);
             assert!(!seg.join(kosha_core::row_ids::ROW_IDS_FILE).exists());
             let _ = std::fs::remove_dir_all(&dir);
