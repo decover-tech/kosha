@@ -8708,6 +8708,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A materialized upsert and a replace of a flushed id extend the
+    /// state's id index in place (same `Arc` allocation): no snapshot still
+    /// shares it when `remember_flushed_ids_in` calls `Arc::make_mut`, so
+    /// the index is not deep-copied per write.
+    #[test]
+    fn upsert_and_replace_keep_the_id_index_allocation() {
+        let dir = std::env::temp_dir().join(format!("kosha-id-index-cow-{}", uuid::Uuid::new_v4()));
+        let ns = NamespaceId("ns".into());
+        let idx = Indexer::new(dir.clone()).with_flush_threshold(usize::MAX);
+        let doc = |id: &str, t: &str| Document {
+            id: DocumentId(id.into()),
+            fields: vec![Field::text("text", t)],
+        };
+        idx.index_documents(
+            ns.clone(),
+            vec![doc("a", "x"), doc("b", "x"), doc("c", "x")],
+        )
+        .unwrap();
+        idx.flush_namespace(&ns).unwrap();
+        let handle = idx.ns_handle(&ns);
+        idx.ensure_id_index(&ns, &handle).unwrap();
+        let ptr = || {
+            let state = handle.state.lock().unwrap();
+            Arc::as_ptr(state.id_index.as_ref().expect("index built")) as usize
+        };
+        let before = ptr();
+        idx.index_documents(ns.clone(), vec![doc("a", "y")])
+            .unwrap();
+        assert_eq!(ptr(), before, "upsert deep-copied the id index");
+        idx.replace_documents_with_options(
+            ns.clone(),
+            vec![(doc("b", "z"), vec!["text".into()])],
+            true,
+        )
+        .unwrap();
+        assert_eq!(ptr(), before, "replace deep-copied the id index");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// `prepare_recovery` without a built id index builds one from the
     /// local segments on copies, finding the same flushed copies as with
     /// the index built, and leaves the state's index untouched.
