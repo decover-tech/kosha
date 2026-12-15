@@ -953,7 +953,7 @@ fn locally_cached_rejected_sidecar_is_repaired_by_hydration() {
         .join(&manifest.segments[0].segment_id.0);
     let mut sidecar = fs::read(seg.join("doc_store.offsets")).unwrap();
     sidecar[..4].copy_from_slice(&999u32.to_le_bytes());
-    fs::write(seg.join("doc_store.offsets"), &sidecar).unwrap();
+    kosha_core::atomic_write(&seg.join("doc_store.offsets"), &sidecar).unwrap();
     assert!(!seg.join("doc_store.bin").exists());
 
     let (status, body) = search(&state, "alpha");

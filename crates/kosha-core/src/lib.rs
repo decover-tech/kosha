@@ -4127,6 +4127,41 @@ pub fn note_local_removal(path: &std::path::Path) {
     }
 }
 
+/// Bytes of files the local segment cache removed that still occupy disk
+/// because the process holds them open (kosha-segment's mapped
+/// `doc_store.offsets`, `KOSHA_DOC_IDS_MMAP=1`): an unlinked inode keeps its
+/// blocks until its last map closes. kosha-cache counts them as in use
+/// against its byte budget until then. Lives here because neither crate
+/// depends on the other.
+static REMOVED_LOCAL_BYTES_HELD: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// `bytes` of a removed file are still held on disk (see
+/// [`removed_local_bytes_held`]).
+pub fn hold_removed_local_bytes(bytes: u64) {
+    REMOVED_LOCAL_BYTES_HELD.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `bytes` held by [`hold_removed_local_bytes`] were released (the last
+/// map of the unlinked file closed).
+pub fn release_removed_local_bytes(bytes: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut held = REMOVED_LOCAL_BYTES_HELD.load(Relaxed);
+    while let Err(now) = REMOVED_LOCAL_BYTES_HELD.compare_exchange_weak(
+        held,
+        held.saturating_sub(bytes),
+        Relaxed,
+        Relaxed,
+    ) {
+        held = now;
+    }
+}
+
+/// Bytes of removed local files still held on disk by the process.
+pub fn removed_local_bytes_held() -> u64 {
+    REMOVED_LOCAL_BYTES_HELD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 impl StorageBackend for LocalStorage {
     fn read(&self, path: &str) -> Result<Vec<u8>, KoshaError> {
         Ok(std::fs::read(self.root.join(path))?)

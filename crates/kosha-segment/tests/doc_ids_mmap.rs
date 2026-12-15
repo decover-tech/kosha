@@ -11,8 +11,9 @@ use std::sync::Mutex;
 
 use kosha_core::{Bm25Params, DocumentId, Field, SegmentId};
 use kosha_segment::{
-    doc_ids_mapped_bytes, doc_index_resident_bytes, doc_index_sidecar_wanted, segment_doc_ids,
-    set_doc_ids_mmap, DocStoreZstdConfig, SegmentReader, SegmentWriter,
+    doc_ids_evicted_mapped_bytes, doc_ids_mapped_bytes, doc_index_resident_bytes,
+    doc_index_sidecar_wanted, segment_doc_ids, set_doc_ids_mmap, DocStoreZstdConfig, SegmentReader,
+    SegmentWriter,
 };
 
 static MODE: Mutex<()> = Mutex::new(());
@@ -218,7 +219,7 @@ fn a_mapped_reader_keeps_answering_after_the_sidecar_is_evicted_or_replaced() {
     drop(r);
 
     // A new reader after the sidecar comes back answers the same.
-    std::fs::write(&sidecar, &original).unwrap();
+    replace(&sidecar, &original);
     assert_eq!(with_mode(true, || answers(&dir)), expected);
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -312,5 +313,94 @@ fn a_non_utf8_id_keeps_ids_in_the_heap_when_mapped() {
     // Heap-held ids and resident spans in both modes.
     assert_eq!(off.1, on.1);
     assert!(on.1 > 8 * docs + 16 * docs);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn an_evicted_mapped_sidecar_counts_as_held_disk_until_its_last_reader_drops() {
+    let _g = MODE.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = temp_dir("held");
+    build(&dir, 1_000, false);
+    let sidecar = dir.join("doc_store.offsets");
+    let len = std::fs::metadata(&sidecar).unwrap().len();
+    let (held0, evicted0) = (
+        kosha_core::removed_local_bytes_held(),
+        doc_ids_evicted_mapped_bytes(),
+    );
+    // Two readers map the same inode (the kNN and plain cache entries).
+    let (a, b) = with_mode(true, || {
+        (
+            SegmentReader::open(dir.clone()).unwrap(),
+            SegmentReader::open(dir.clone()).unwrap(),
+        )
+    });
+    assert_eq!(kosha_core::removed_local_bytes_held(), held0);
+    std::fs::remove_file(&sidecar).unwrap();
+    kosha_core::note_local_removal(&sidecar);
+    // One inode: counted once, however many maps hold it.
+    assert_eq!(kosha_core::removed_local_bytes_held(), held0 + len);
+    assert_eq!(doc_ids_evicted_mapped_bytes(), evicted0 + len);
+    // Reported again (the directory going): still once.
+    kosha_core::note_local_removal(&dir);
+    assert_eq!(kosha_core::removed_local_bytes_held(), held0 + len);
+    drop(a);
+    assert_eq!(kosha_core::removed_local_bytes_held(), held0 + len);
+    assert!(b.doc_meta(0).is_some());
+    drop(b);
+    assert_eq!(kosha_core::removed_local_bytes_held(), held0);
+    assert_eq!(doc_ids_evicted_mapped_bytes(), evicted0);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_charge_follows_the_mode_a_live_reader_ended_in() {
+    let _g = MODE.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = temp_dir("charge");
+    let docs = 1_500;
+    let id_bytes = build(&dir, docs, false) as u64;
+    let heap = id_bytes + 8 * docs as u64;
+    let mapped = 8 * docs as u64;
+    // No live reader: the charge predicts the flag's mode.
+    assert_eq!(
+        with_mode(false, || doc_index_resident_bytes(&dir)),
+        Some(heap)
+    );
+    assert_eq!(
+        with_mode(true, || doc_index_resident_bytes(&dir)),
+        Some(mapped)
+    );
+    // A heap-mode reader is live: heap charge even with the flag on now.
+    let r = with_mode(false, || SegmentReader::open(dir.clone()).unwrap());
+    assert_eq!(
+        with_mode(true, || doc_index_resident_bytes(&dir)),
+        Some(heap)
+    );
+    drop(r);
+    // A mapped reader is live: its exact heap even with the flag off now.
+    let r = with_mode(true, || SegmentReader::open(dir.clone()).unwrap());
+    assert_eq!(r.doc_index_heap_bytes() as u64, mapped);
+    assert_eq!(
+        with_mode(false, || doc_index_resident_bytes(&dir)),
+        Some(mapped)
+    );
+    drop(r);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn id_bytes_order_matches_id_order() {
+    let _g = MODE.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = temp_dir("bytes");
+    build(&dir, 700, true);
+    for on in [false, true] {
+        let r = with_mode(on, || SegmentReader::open(dir.clone()).unwrap());
+        for seq in 0..r.doc_count() {
+            assert_eq!(
+                r.doc_id_bytes(seq).unwrap(),
+                r.doc_meta(seq).unwrap().doc_id.as_bytes()
+            );
+        }
+        assert!(r.doc_id_bytes(r.doc_count()).is_none());
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }

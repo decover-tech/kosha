@@ -105,6 +105,8 @@ plus `+Inf`.
 | --- | --- | --- | --- |
 | `kosha_process_resident_bytes` | gauge | none | Resident set size of the server process (`VmRSS`). Linux only; 0 elsewhere |
 | `kosha_process_resident_anon_bytes` | gauge | none | Its anonymous part (`RssAnon`): heap and thread stacks, without file mappings or the page cache. Linux only; 0 elsewhere |
+| `kosha_doc_ids_mapped_bytes` | gauge | none | Bytes of `doc_store.offsets` mapped by open readers with `KOSHA_DOC_IDS_MMAP=1`: page cache, not heap, so they show in `kosha_process_resident_bytes` (file-backed) but not in `_anon_bytes` or `kosha_allocator_bytes`. 0 with the flag off |
+| `kosha_doc_ids_evicted_mapped_bytes` | gauge | none | Of those, bytes the disk cache removed while still mapped: the unlinked files keep their disk blocks until the readers drop, and the disk cache counts them against its budget until then |
 | `kosha_allocator_bytes` | gauge | `state` | The heap allocator (jemalloc, #785). `allocated`: bytes in live allocations. `active`: bytes in the pages that hold them. `resident`: the allocator's memory in RAM, including freed pages not yet returned to the OS. `retained`: returned to the OS but still mapped (virtual only) |
 
 `resident` well above `allocated` for minutes is memory the allocator has not returned yet;

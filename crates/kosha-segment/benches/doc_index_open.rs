@@ -203,6 +203,29 @@ fn main() {
     );
     drop(order);
 
+    // The same sort through `doc_id_bytes`, which the query comparators use.
+    let mut runs = Vec::new();
+    let mut order: Vec<u32> = Vec::new();
+    for _ in 0..3 {
+        order = (0..docs as u32).rev().collect();
+        let t = Instant::now();
+        order.sort_unstable_by(|&a, &b| {
+            reader
+                .doc_id_bytes(a)
+                .unwrap()
+                .cmp(reader.doc_id_bytes(b).unwrap())
+        });
+        runs.push(t.elapsed().as_secs_f64() * 1e3);
+    }
+    runs.sort_by(f64::total_cmp);
+    sink = sink.wrapping_add(u64::from(order[docs / 2]));
+    println!(
+        "sort all docs by id bytes (query comparators): p50 {:.1} ms ({:.1} ns/doc)",
+        pct(&runs, 0.5),
+        pct(&runs, 0.5) * 1e6 / docs as f64
+    );
+    drop(order);
+
     // Span lookups alone (what hydration adds per document), random order.
     let mut rng = Lcg(7);
     let seqs: Vec<u32> = (0..200_000)

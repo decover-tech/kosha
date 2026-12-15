@@ -2,7 +2,7 @@
 //!
 //! This crate is the workspace's one `unsafe_code` exception: every other
 //! crate has `unsafe_code = "forbid"`. Here the lint is `deny`, lifted for
-//! the single `memmap2` map call in [`MappedFile::map`]. Its callers get a
+//! the single `memmap2` map call in [`MappedFile::map_published_segment_file`]. Its callers get a
 //! plain `&[u8]` ([`MappedFile::bytes`]) and bounds-check every read
 //! against it, so a short file is an `Err`/`None` in the caller, never an
 //! out-of-bounds read.
@@ -14,6 +14,7 @@
 
 use std::fs::File;
 use std::io;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Bytes of every [`MappedFile`] alive in the process (address space, not
@@ -28,15 +29,32 @@ pub fn mapped_bytes() -> u64 {
 /// A whole file mapped read-only, shared (`MAP_SHARED`, `PROT_READ`).
 pub struct MappedFile {
     map: memmap2::Mmap,
+    /// `(st_dev, st_ino)` of the mapped file (unix), so callers can tell
+    /// two maps of one inode apart from maps of two files.
+    file_id: Option<(u64, u64)>,
 }
 
 impl MappedFile {
-    /// Map all of `file`, which must be one of a published segment's files
-    /// (see the safety argument below for why that matters). Errors on a
-    /// file whose length changes while it is mapped, on a file larger than
-    /// the address space, and on platforms other than unix (the caller
-    /// keeps its heap copy there).
-    pub fn map(file: &File) -> io::Result<Self> {
+    /// Map all of the file at `path`, read-only.
+    ///
+    /// # Contract (the caller's obligation; soundness depends on it)
+    ///
+    /// `path` must name a file of a **published Kosha segment**: a file that
+    /// is never written, truncated or extended in place for as long as the
+    /// returned map lives. Such a file may be **replaced only by rename**
+    /// (`kosha_core::atomic_write`: temp file + rename) and may be
+    /// **unlinked** at any time (disk-cache eviction); both leave this map on
+    /// the original, unchanged inode. Any other file — one being written,
+    /// a log, a file another process edits — must not be mapped with this:
+    /// a change under the map breaks Rust's `&[u8]` guarantee, and a
+    /// truncation makes a read of the lost pages raise SIGBUS (the process
+    /// dies; there is no error to return). A disk read error on a page not
+    /// in RAM is also SIGBUS rather than an `io::Error`.
+    ///
+    /// Errors: the file cannot be opened, its length changes while it is
+    /// being mapped, it is larger than the address space, or the platform
+    /// is not unix (the caller keeps a heap copy there).
+    pub fn map_published_segment_file(path: &Path) -> io::Result<Self> {
         if !cfg!(unix) {
             // Windows refuses to delete a file while a view of it is open,
             // so a mapping would make the disk cache's eviction of the file
@@ -46,8 +64,10 @@ impl MappedFile {
                 "memory-mapped segment files are only used on unix",
             ));
         }
-        let len = file.metadata()?.len();
-        let len = usize::try_from(len).map_err(|_| {
+        let file = File::open(path)?;
+        let meta = file.metadata()?;
+        let file_id = file_id(&meta);
+        let len = usize::try_from(meta.len()).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidData, "file larger than address space")
         })?;
         #[allow(unsafe_code)]
@@ -55,7 +75,9 @@ impl MappedFile {
         // bytes never change while borrowed, and a mapped file can change
         // underneath the process. What keeps that promise here:
         //
-        // * Immutability. Callers map only files of a published segment.
+        // * Immutability. The function's documented contract: callers map
+        //   only files of a published segment (the one caller is
+        //   kosha-segment's doc index, mapping `doc_store.offsets`).
         //   Kosha never writes one in place: the writer builds a segment in
         //   its own directory and publishes it whole; later rewrites of a
         //   footer or `doc_store.offsets` go through
@@ -81,7 +103,7 @@ impl MappedFile {
         //   callers bounds-check each read against `bytes().len()`.
         // * Lifetime. Borrows of `bytes()` are tied to `&self`, so no slice
         //   outlives the unmap in `Drop`.
-        let map = unsafe { memmap2::MmapOptions::new().len(len).map(file)? };
+        let map = unsafe { memmap2::MmapOptions::new().len(len).map(&file)? };
         if file.metadata()?.len() != len as u64 || map.len() != len {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -89,7 +111,14 @@ impl MappedFile {
             ));
         }
         MAPPED_BYTES.fetch_add(len as u64, Ordering::Relaxed);
-        Ok(Self { map })
+        // The descriptor is not needed once mapped: the map holds the inode.
+        drop(file);
+        Ok(Self { map, file_id })
+    }
+
+    /// `(st_dev, st_ino)` of the mapped file; `None` off unix.
+    pub fn file_id(&self) -> Option<(u64, u64)> {
+        self.file_id
     }
 
     /// The file's bytes. Reading a page not in RAM is a page fault the
@@ -107,6 +136,17 @@ impl MappedFile {
     pub fn is_empty(&self) -> bool {
         self.map.is_empty()
     }
+}
+
+#[cfg(unix)]
+fn file_id(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_id(_meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+    None
 }
 
 impl Drop for MappedFile {
@@ -135,8 +175,9 @@ mod tests {
     fn maps_the_whole_file_and_counts_it() {
         let path = temp_file("whole", b"abcdef");
         let before = mapped_bytes();
-        let m = MappedFile::map(&File::open(&path).unwrap()).unwrap();
+        let m = MappedFile::map_published_segment_file(&path).unwrap();
         assert_eq!(m.bytes(), b"abcdef");
+        assert!(m.file_id().is_some());
         assert!(mapped_bytes() >= before + 6);
         drop(m);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
@@ -145,7 +186,7 @@ mod tests {
     #[test]
     fn a_mapping_survives_the_unlink_and_a_rename_over_its_path() {
         let path = temp_file("unlink", b"original");
-        let m = MappedFile::map(&File::open(&path).unwrap()).unwrap();
+        let m = MappedFile::map_published_segment_file(&path).unwrap();
         // Atomic replace (what `atomic_write` does), then unlink.
         let tmp = path.with_extension("tmp");
         std::fs::write(&tmp, b"replaced-with-longer").unwrap();
@@ -160,7 +201,7 @@ mod tests {
     #[test]
     fn an_empty_file_maps_to_no_bytes() {
         let path = temp_file("empty", b"");
-        let m = MappedFile::map(&File::open(&path).unwrap()).unwrap();
+        let m = MappedFile::map_published_segment_file(&path).unwrap();
         assert!(m.is_empty());
         drop(m);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();

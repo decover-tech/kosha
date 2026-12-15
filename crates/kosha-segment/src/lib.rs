@@ -9762,10 +9762,206 @@ enum DocIds {
     /// file's inode for the reader's life: when the disk cache evicts the
     /// sidecar ([`kosha_core::note_local_removal`]) the reader keeps
     /// reading the same bytes, and the unlinked file's disk blocks stay
-    /// allocated until the reader drops (no [`SidecarHandle`] is
-    /// registered, so nothing asks for a second copy on its behalf). See
-    /// the safety argument in `kosha_mmap::MappedFile::map`.
-    Mapped(Arc<kosha_mmap::MappedFile>),
+    /// allocated until the reader drops; [`MappedSidecar`] counts them as
+    /// still held ([`kosha_core::hold_removed_local_bytes`]) so the disk
+    /// cache keeps them inside its budget. No [`SidecarHandle`] is
+    /// registered, so nothing asks for a second copy on its behalf. See
+    /// the contract of `kosha_mmap::MappedFile::map_published_segment_file`.
+    Mapped(Arc<MappedSidecar>),
+}
+
+/// A mapped `doc_store.offsets` ([`DocIds::Mapped`]), registered by
+/// segment directory while a doc index reads from it.
+struct MappedSidecar {
+    map: kosha_mmap::MappedFile,
+    /// The segment directory (registry key).
+    dir: PathBuf,
+    /// Heap the index parsed from it holds: 8 B per record (id ends and
+    /// field lengths) plus the bytes after the records (a compressed doc
+    /// store's dictionary trailer, held by its decoder). The exact
+    /// segment-cache charge for a reader in this mode.
+    resident: AtomicU64,
+    /// The disk cache reported the file removed while it was mapped; its
+    /// bytes are counted as held until this drops.
+    evicted: AtomicBool,
+}
+
+impl MappedSidecar {
+    fn bytes(&self) -> &[u8] {
+        self.map.bytes()
+    }
+
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    /// Key for [`evicted_mapped_inodes`]: two maps of one inode hold one
+    /// set of blocks.
+    fn inode_key(&self) -> (u64, u64) {
+        self.map
+            .file_id()
+            .unwrap_or((u64::MAX, self as *const Self as u64))
+    }
+
+    /// The disk cache removed the file: count its blocks as held, once per
+    /// inode, until the last map of it drops.
+    fn note_evicted(&self) {
+        if self.evicted.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let mut inodes = evicted_mapped_inodes()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let entry = inodes.entry(self.inode_key()).or_insert((0, 0));
+        if entry.1 == 0 {
+            entry.0 = self.len() as u64;
+            kosha_core::hold_removed_local_bytes(entry.0);
+            EVICTED_MAPPED_BYTES.fetch_add(entry.0, Ordering::Relaxed);
+        }
+        entry.1 += 1;
+    }
+}
+
+impl Drop for MappedSidecar {
+    fn drop(&mut self) {
+        if *self.evicted.get_mut() {
+            let mut inodes = evicted_mapped_inodes()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let key = self.inode_key();
+            if let Some(entry) = inodes.get_mut(&key) {
+                entry.1 -= 1;
+                if entry.1 == 0 {
+                    let bytes = entry.0;
+                    inodes.remove(&key);
+                    kosha_core::release_removed_local_bytes(bytes);
+                    EVICTED_MAPPED_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+                }
+            }
+        }
+        let mut open = mapped_sidecars()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(slot) = open.get_mut(&self.dir) {
+            slot.retain(|m| m.strong_count() > 0);
+            if slot.is_empty() {
+                open.remove(&self.dir);
+            }
+        }
+    }
+}
+
+/// Every registered [`MappedSidecar`] alive, by segment directory (one per
+/// open reader with a mapped doc index, bounded by the segment cache).
+fn mapped_sidecars() -> &'static Mutex<HashMap<PathBuf, Vec<std::sync::Weak<MappedSidecar>>>> {
+    static OPEN: OnceLock<Mutex<HashMap<PathBuf, Vec<std::sync::Weak<MappedSidecar>>>>> =
+        OnceLock::new();
+    OPEN.get_or_init(Default::default)
+}
+
+/// Evicted-but-mapped inodes, by `(st_dev, st_ino)`: `(bytes, live maps)`.
+/// Entries leave when the last map drops.
+type EvictedInodes = HashMap<(u64, u64), (u64, usize)>;
+
+fn evicted_mapped_inodes() -> &'static Mutex<EvictedInodes> {
+    static INODES: OnceLock<Mutex<EvictedInodes>> = OnceLock::new();
+    INODES.get_or_init(Default::default)
+}
+
+static EVICTED_MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Bytes of mapped `doc_store.offsets` the disk cache has removed while a
+/// reader still maps them: disk still in use (counted against the disk
+/// cache's budget) until those readers drop.
+pub fn doc_ids_evicted_mapped_bytes() -> u64 {
+    EVICTED_MAPPED_BYTES.load(Ordering::Relaxed)
+}
+
+/// Register `sidecar` (its index parsed with `resident` heap bytes) for
+/// removal reports and exact charges.
+fn register_mapped_sidecar(sidecar: &Arc<MappedSidecar>, resident: u64) {
+    ensure_local_removal_observer();
+    sidecar.resident.store(resident, Ordering::Relaxed);
+    let mut open = mapped_sidecars()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let slot = open.entry(sidecar.dir.clone()).or_default();
+    slot.retain(|m| m.strong_count() > 0);
+    slot.push(Arc::downgrade(sidecar));
+}
+
+/// The heap a live mapped doc index of `segment_dir` holds, if one exists.
+fn live_mapped_resident(segment_dir: &Path) -> Option<u64> {
+    let open = mapped_sidecars()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    open.get(segment_dir)?
+        .iter()
+        .filter_map(std::sync::Weak::upgrade)
+        .map(|m| m.resident.load(Ordering::Relaxed))
+        .next()
+}
+
+/// Whether a live heap-mode doc index of `segment_dir` reads spans through
+/// a [`SidecarHandle`].
+fn live_sidecar_handle(segment_dir: &Path) -> bool {
+    let open = open_sidecars()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    open.get(segment_dir)
+        .is_some_and(|slot| slot.iter().any(|h| h.strong_count() > 0))
+}
+
+/// What a disk-cache removal of `path` covers: `doc_store.offsets` of one
+/// segment (`Some((dir, true))`), a directory and everything under it
+/// (`Some((path, false))`), or nothing a doc index reads (`None`: span
+/// files in a `*.spans` directory, segment files with an extension).
+fn doc_index_removal_scope(path: &Path) -> Option<(PathBuf, bool)> {
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if file_name == "doc_store.offsets" {
+        return path.parent().map(|dir| (dir.to_path_buf(), true));
+    }
+    if Path::new(file_name).extension().is_some()
+        || path
+            .parent()
+            .and_then(Path::extension)
+            .is_some_and(|ext| ext == "spans")
+    {
+        return None;
+    }
+    Some((path.to_path_buf(), false))
+}
+
+/// The disk cache removed `path`: every mapped sidecar under it counts its
+/// blocks as held ([`MappedSidecar::note_evicted`]).
+fn note_mapped_sidecars_removed(path: &Path) {
+    let Some((scope, exact)) = doc_index_removal_scope(path) else {
+        return;
+    };
+    let maps: Vec<Arc<MappedSidecar>> = {
+        let open = mapped_sidecars()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if open.is_empty() {
+            return;
+        }
+        open.iter()
+            .filter(|(dir, _)| {
+                if exact {
+                    **dir == scope
+                } else {
+                    dir.starts_with(&scope)
+                }
+            })
+            .flat_map(|(_, slot)| slot.iter().filter_map(std::sync::Weak::upgrade))
+            .collect()
+    };
+    for map in &maps {
+        map.note_evicted();
+    }
+    // Dropped outside the registry's lock (a last reference runs
+    // `MappedSidecar::drop`, which takes it).
+    drop(maps);
 }
 
 /// `KOSHA_DOC_IDS_MMAP`: `1`/`on`/`true` reads document ids and record
@@ -9807,9 +10003,9 @@ pub fn set_doc_ids_mmap(enabled: Option<bool>) {
     DOC_IDS_MMAP_OVERRIDE.store(v, Ordering::Relaxed);
 }
 
-/// Bytes of `doc_store.offsets` mapped by open readers
-/// (`KOSHA_DOC_IDS_MMAP=1`): address space backed by the page cache, not
-/// heap, and not charged to the segment cache.
+/// Bytes of files mapped by open readers (`KOSHA_DOC_IDS_MMAP=1`: their
+/// `doc_store.offsets`): address space backed by the page cache, not heap,
+/// and not charged to the segment cache.
 pub fn doc_ids_mapped_bytes() -> u64 {
     kosha_mmap::mapped_bytes()
 }
@@ -9829,7 +10025,7 @@ enum DocSpans {
     /// From the same map as [`DocIds::Mapped`]: bytes
     /// `12 + 20 * i + id_ends[i]` to `+ 12`. No positional read, and an
     /// eviction of the sidecar does not interrupt it.
-    Mapped(Arc<kosha_mmap::MappedFile>),
+    Mapped(Arc<MappedSidecar>),
 }
 
 /// The open `doc_store.offsets` a [`DocIndex`] reads spans through.
@@ -9986,7 +10182,9 @@ fn open_sidecars() -> &'static Mutex<HashMap<PathBuf, Vec<std::sync::Weak<Sideca
 /// Other files are ignored without touching the registry's lock: span
 /// files (in a `*.spans` directory) and segment files with an extension.
 fn note_sidecar_removed(path: &Path) {
-    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let Some((scope, exact)) = doc_index_removal_scope(path) else {
+        return;
+    };
     let handles: Vec<Arc<SidecarHandle>> = {
         let open = open_sidecars()
             .lock()
@@ -9994,21 +10192,14 @@ fn note_sidecar_removed(path: &Path) {
         if open.is_empty() {
             return;
         }
-        if file_name == "doc_store.offsets" {
-            match path.parent().and_then(|dir| open.get(dir)) {
+        if exact {
+            match open.get(&scope) {
                 Some(slot) => slot.iter().filter_map(std::sync::Weak::upgrade).collect(),
                 None => Vec::new(),
             }
-        } else if Path::new(file_name).extension().is_some()
-            || path
-                .parent()
-                .and_then(Path::extension)
-                .is_some_and(|ext| ext == "spans")
-        {
-            Vec::new()
         } else {
             open.iter()
-                .filter(|(dir, _)| dir.starts_with(path))
+                .filter(|(dir, _)| dir.starts_with(&scope))
                 .flat_map(|(_, slot)| slot.iter().filter_map(std::sync::Weak::upgrade))
                 .collect()
         }
@@ -10027,6 +10218,7 @@ fn note_sidecar_removed(path: &Path) {
 fn on_local_removal(path: &Path) {
     span_cache::note_removed(path);
     note_sidecar_removed(path);
+    note_mapped_sidecars_removed(path);
 }
 
 /// Register [`on_local_removal`]. Idempotent; reports once if another
@@ -10053,20 +10245,36 @@ impl DocIndex {
         self.complete_len
     }
 
-    fn id(&self, doc_seq: usize) -> Option<&str> {
+    /// Document `doc_seq`'s id range among the concatenated ids.
+    fn id_range(&self, doc_seq: usize) -> Option<(usize, usize)> {
         let end = *self.id_ends.get(doc_seq)? as usize;
         let start = match doc_seq {
             0 => 0,
             _ => self.id_ends[doc_seq - 1] as usize,
         };
+        Some((start, end))
+    }
+
+    fn id(&self, doc_seq: usize) -> Option<&str> {
+        let (start, end) = self.id_range(doc_seq)?;
         match &self.ids {
             DocIds::Pool(pool) => pool.get(start..end),
+            // Checked again on every read (the parse validated them): a
+            // `&str` must never be built from bytes not proven UTF-8.
+            // Comparators that only order ids use [`Self::id_bytes`].
+            DocIds::Mapped(_) => std::str::from_utf8(self.id_bytes(doc_seq)?).ok(),
+        }
+    }
+
+    /// Document `doc_seq`'s id as bytes, without the UTF-8 check: byte
+    /// order is `str` order, so id comparisons use this.
+    fn id_bytes(&self, doc_seq: usize) -> Option<&[u8]> {
+        let (start, end) = self.id_range(doc_seq)?;
+        match &self.ids {
+            DocIds::Pool(pool) => pool.as_bytes().get(start..end),
             DocIds::Mapped(map) => {
                 let base = 8 + 20 * doc_seq;
-                // Checked again on every read (the parse validated them):
-                // the slice is bounds-checked against the map, and a
-                // `&str` must never be built from bytes not proven UTF-8.
-                std::str::from_utf8(map.bytes().get(base + start..base + end)?).ok()
+                map.bytes().get(base + start..base + end)
             }
         }
     }
@@ -15824,6 +16032,19 @@ impl SegmentReader {
         }
     }
 
+    /// Zero-I/O: the document's id as bytes, for comparators that only
+    /// order ids (byte order is `str` order). Same answer as
+    /// `doc_meta(doc_seq).doc_id.as_bytes()`, without re-checking UTF-8 on
+    /// a mapped doc index (`KOSHA_DOC_IDS_MMAP=1`).
+    pub fn doc_id_bytes(&self, doc_seq: u32) -> Option<&[u8]> {
+        match self.doc_store_loaded().ok()? {
+            DocStoreAccess::Eager(records) => {
+                records.get(doc_seq as usize).map(|r| r.doc_id.0.as_bytes())
+            }
+            DocStoreAccess::Lazy { index, .. } => index.id_bytes(doc_seq as usize),
+        }
+    }
+
     /// On-demand: the document's full field content (`content` text + all
     /// metadata). Reads and parses only this one document's byte span from
     /// disk for `Lazy` segments — use only for documents actually being
@@ -17403,17 +17624,25 @@ pub fn doc_ids_readable(segment_dir: &Path) -> bool {
 /// whose ids are not valid UTF-8 holds 16 B per record more than this
 /// ([`DocSpans::Resident`]); writers never produce one.
 ///
-/// With `KOSHA_DOC_IDS_MMAP=1` the ids are read from a map of the file
-/// ([`DocIds::Mapped`]), not held: 8 B per record (id ends and field
-/// lengths) plus the dictionary (its length from `footer.json`). The
-/// mapped bytes are page cache, which the kernel reclaims under pressure;
-/// they are reported by [`doc_ids_mapped_bytes`], not charged here.
+/// A live mapped reader of the segment ([`DocIds::Mapped`]) holds 8 B per
+/// record (id ends and field lengths) plus the dictionary trailer: that
+/// exact figure, recorded at its parse, is returned, so the charge follows
+/// the mode the reader actually ended in. A live heap-mode reader gets the
+/// formula above. With no live reader the charge predicts the mode
+/// `KOSHA_DOC_IDS_MMAP` will give; for mapped that needs the dictionary's
+/// length, read from `footer.json` (only for a segment no reader holds,
+/// i.e. just before an open that parses the footer itself). The mapped
+/// bytes are page cache, which the kernel reclaims under pressure; they
+/// are reported by [`doc_ids_mapped_bytes`], not charged here.
 pub fn doc_index_resident_bytes(segment_dir: &Path) -> Option<u64> {
+    if let Some(resident) = live_mapped_resident(segment_dir) {
+        return Some(resident);
+    }
     let len = fs::metadata(segment_dir.join("doc_store.offsets"))
         .ok()?
         .len();
     let doc_count = doc_store_offsets_header_count(segment_dir)?;
-    if doc_ids_mmap_enabled() {
+    if doc_ids_mmap_enabled() && !live_sidecar_handle(segment_dir) {
         let dict = SegmentReader::read_footer(segment_dir)
             .ok()
             .and_then(|f| f.doc_store_compression)
@@ -17459,14 +17688,19 @@ fn try_read_doc_index_parts(
     expected_doc_count: u32,
 ) -> Option<(DocIndex, Vec<u8>)> {
     let path = segment_dir.join("doc_store.offsets");
-    // One handle for the parse and for the span reads after it, so both
-    // see the same inode even if the file is replaced or unlinked later.
-    let mut file = fs::File::open(&path).ok()?; // missing sidecar: legacy segment, not an error
-    if doc_ids_mmap_enabled() {
-        match kosha_mmap::MappedFile::map(&file) {
+    if doc_ids_mmap_enabled() && path.is_file() {
+        // `doc_store.offsets` of a segment on local disk: published, so
+        // never written in place (only replaced by rename or unlinked) —
+        // the mapping contract.
+        match kosha_mmap::MappedFile::map_published_segment_file(&path) {
             // Parsed in place: no heap copy of the file, even transiently.
             Ok(map) => {
-                let map = Arc::new(map);
+                let map = Arc::new(MappedSidecar {
+                    map,
+                    dir: segment_dir.to_path_buf(),
+                    resident: AtomicU64::new(0),
+                    evicted: AtomicBool::new(false),
+                });
                 return parse_doc_index(
                     map.bytes(),
                     &path,
@@ -17480,6 +17714,9 @@ fn try_read_doc_index_parts(
             ),
         }
     }
+    // One handle for the parse and for the span reads after it, so both
+    // see the same inode even if the file is replaced or unlinked later.
+    let mut file = fs::File::open(&path).ok()?; // missing sidecar: legacy segment, not an error
     let mut data = Vec::new();
     if let Err(e) = file.read_to_end(&mut data) {
         eprintln!(
@@ -17516,7 +17753,7 @@ enum DocIndexBacking {
     File(fs::File),
     /// A map whose bytes are the ones parsed: ids and spans are read from
     /// it ([`DocIds::Mapped`]).
-    Mapped(Arc<kosha_mmap::MappedFile>),
+    Mapped(Arc<MappedSidecar>),
 }
 
 /// Parse `doc_store.offsets` bytes. With [`DocIndexBacking::File`] the
@@ -17621,7 +17858,10 @@ fn parse_doc_index(
         .map(|(offset, length)| offset + u64::from(length))
         .unwrap_or(0);
     let (ids, spans) = match backing {
-        DocIndexBacking::Mapped(map) => (DocIds::Mapped(Arc::clone(&map)), DocSpans::Mapped(map)),
+        DocIndexBacking::Mapped(map) => {
+            register_mapped_sidecar(&map, 8 * u64::from(doc_count) + cursor.len() as u64);
+            (DocIds::Mapped(Arc::clone(&map)), DocSpans::Mapped(map))
+        }
         DocIndexBacking::File(file) => (
             DocIds::Pool(ids_pool),
             DocSpans::Sidecar(SidecarHandle::register(
@@ -19025,13 +19265,13 @@ mod tests {
         assert_eq!(r.doc_meta(3).unwrap().doc_id, reference[3].0);
 
         // Hydrated again with the wrong length: refused.
-        fs::write(&path, &original[..original.len() - 1]).unwrap();
+        atomic_write(&path, &original[..original.len() - 1]).unwrap();
         assert!(matches!(
             r.try_doc_span(3),
             Err(KoshaError::CorruptSegment(_))
         ));
         // Hydrated again: reopened, same answers.
-        fs::write(&path, &original).unwrap();
+        atomic_write(&path, &original).unwrap();
         assert!(
             !doc_index_sidecar_wanted(&dir),
             "local again: nothing to fetch"
@@ -19089,7 +19329,7 @@ mod tests {
         let path = dir.join("doc_store.offsets");
         let mut data = fs::read(&path).unwrap();
         data[8] = 0xFF;
-        fs::write(&path, &data).unwrap();
+        atomic_write(&path, &data).unwrap();
         let reference = reference_doc_index(&dir);
         assert!(reference[0].0.starts_with('\u{FFFD}'));
         let r = SegmentReader::open_with_options(dir.clone(), false).unwrap();
@@ -19998,7 +20238,7 @@ mod tests {
 
         let mut wrong_count = offsets.clone();
         wrong_count[..4].copy_from_slice(&9u32.to_le_bytes());
-        fs::write(dir.join("doc_store.offsets"), &wrong_count).unwrap();
+        atomic_write(&dir.join("doc_store.offsets"), &wrong_count).unwrap();
         assert!(!doc_store_opens_lazily(&dir, Some(&footer)));
         assert!(!doc_store_offsets_plausible(&dir, Some(&footer)));
         assert!(!doc_store_offsets_plausible(&dir, None));
@@ -20012,7 +20252,7 @@ mod tests {
 
         let mut truncated = offsets.clone();
         truncated.truncate(offsets.len() - 3);
-        fs::write(dir.join("doc_store.offsets"), &truncated).unwrap();
+        atomic_write(&dir.join("doc_store.offsets"), &truncated).unwrap();
         assert!(!doc_store_opens_lazily(&dir, Some(&footer)));
         assert!(doc_store_offsets_plausible(&dir, Some(&footer)));
 
@@ -23903,7 +24143,7 @@ mod doc_store_zstd_tests {
         let offsets_path = dir.join("doc_store.offsets");
         let offsets = fs::read(&offsets_path).unwrap();
         let store_path = dir.join(DOC_STORE_FILE);
-        fs::write(&offsets_path, &offsets[..offsets.len() - 10]).unwrap();
+        atomic_write(&offsets_path, &offsets[..offsets.len() - 10]).unwrap();
         fs::remove_file(&store_path).unwrap();
         assert!(!doc_store_opens_lazily(&dir, None));
         assert!(matches!(
