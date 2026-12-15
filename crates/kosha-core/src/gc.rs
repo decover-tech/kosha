@@ -719,6 +719,7 @@ mod tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    row_ids: None,
                 })
                 .collect(),
             segment_footers: Default::default(),
@@ -947,6 +948,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             }],
             branch: Some(crate::branch::BranchInfo {
                 parent: root_ns.clone(),

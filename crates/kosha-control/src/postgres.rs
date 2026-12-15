@@ -192,6 +192,7 @@ fn decode_manifest(version: u64, segments_json: &str) -> Option<Manifest> {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             })
             .collect(),
         segment_footers: Default::default(),

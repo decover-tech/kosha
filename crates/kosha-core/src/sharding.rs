@@ -295,6 +295,7 @@ pub fn merge_shard_manifests_for(
             size_bytes: item.size_bytes,
             time_bounds: item.time_bounds,
             inverted_prefix_index: item.inverted_prefix_index,
+            row_ids: None,
         });
         if let Some(home) = item.external_home {
             segment_homes.insert(item.merged_id.clone(), home);
@@ -423,6 +424,7 @@ mod tests {
             size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
+            row_ids: None,
         }];
         shard
             .tombstones
@@ -457,6 +459,7 @@ mod tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    row_ids: None,
                 }],
                 branch: Some(crate::branch::BranchInfo {
                     parent: root_ns.clone(),
@@ -501,6 +504,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             }],
             ..Default::default()
         };
@@ -515,6 +519,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             }],
             branch: Some(crate::branch::BranchInfo {
                 parent: shard0_ns.clone(),
@@ -568,6 +573,7 @@ mod tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    row_ids: None,
                 }],
                 branch: Some(crate::branch::BranchInfo {
                     parent: root_ns.clone(),

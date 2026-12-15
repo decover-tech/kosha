@@ -762,6 +762,7 @@ mod tests {
             size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
+            row_ids: None,
         }
     }
 
@@ -1298,6 +1299,7 @@ mod tests {
             size_bytes: None,
             time_bounds: Some([base + h * hour, base + h * hour + 60_000]),
             inverted_prefix_index: false,
+            row_ids: None,
         };
         let mut m = manifest(vec![
             timed("h0-a", 0, 100),

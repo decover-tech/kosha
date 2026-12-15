@@ -141,6 +141,7 @@ fn fixture(
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             });
         }
         out.push((ns, manifest));

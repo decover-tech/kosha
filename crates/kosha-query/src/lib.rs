@@ -21265,6 +21265,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             });
             manifest.remember_segment_footer(footer);
         }
@@ -21304,6 +21305,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             });
             manifest.remember_segment_footer(footer);
         }
@@ -21603,6 +21605,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -21713,6 +21716,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -21837,6 +21841,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -21936,6 +21941,7 @@ mod tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    row_ids: None,
                 })
                 .collect(),
             segment_footers: Default::default(),
@@ -22187,6 +22193,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             });
         }
         (
@@ -22400,6 +22407,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             });
         }
         let query = serde_json::from_value(serde_json::json!({
@@ -22449,6 +22457,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             });
         }
         let mut query = mk_query("", 10);
@@ -22807,6 +22816,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             });
         }
         let manifest = Manifest {
@@ -22978,6 +22988,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             });
         }
         let manifest = Manifest {
@@ -23772,6 +23783,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -23831,6 +23843,7 @@ mod tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    row_ids: None,
                 },
                 ManifestEntry {
                     segment_id: SegmentId("s2".into()),
@@ -23838,6 +23851,7 @@ mod tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    row_ids: None,
                 },
             ],
             segment_footers: Default::default(),
@@ -23916,6 +23930,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             });
         }
         let manifest = Manifest {
@@ -24016,6 +24031,7 @@ mod tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    row_ids: None,
                 },
                 ManifestEntry {
                     segment_id: SegmentId("s2".into()),
@@ -24023,6 +24039,7 @@ mod tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    row_ids: None,
                 },
             ],
             segment_footers: Default::default(),
@@ -24111,6 +24128,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             });
         }
         (
@@ -24613,6 +24631,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -24678,6 +24697,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -24901,6 +24921,7 @@ mod tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    row_ids: None,
                 },
                 ManifestEntry {
                     segment_id: SegmentId("s2".into()),
@@ -24908,6 +24929,7 @@ mod tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    row_ids: None,
                 },
             ],
             segment_footers: Default::default(),
@@ -25039,6 +25061,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             }],
             ..Default::default()
         };
@@ -25140,6 +25163,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: true,
+                row_ids: None,
             }],
             ..Default::default()
         };
@@ -25255,6 +25279,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -25337,6 +25362,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -25406,6 +25432,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -25506,6 +25533,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -25645,6 +25673,7 @@ mod tests {
             size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
+            row_ids: None,
         });
 
         // Verify the dilution math holds before trusting the rest of the
@@ -25688,6 +25717,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             });
         }
 
@@ -25806,6 +25836,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             });
         }
         let manifest = Manifest {
@@ -26406,6 +26437,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             });
         }
         let manifest = Manifest {
@@ -26532,6 +26564,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             });
         }
         let manifest = Manifest {
@@ -26643,6 +26676,7 @@ mod tests {
             size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
+            row_ids: None,
         });
 
         const DECOYS: usize = 50;
@@ -26662,6 +26696,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             });
         }
 
@@ -26765,6 +26800,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -26851,6 +26887,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -26945,6 +26982,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -27078,6 +27116,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -27152,6 +27191,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -27245,6 +27285,7 @@ mod tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    row_ids: None,
                 })
                 .collect(),
             segment_footers: Default::default(),
@@ -27403,6 +27444,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -27495,6 +27537,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -27555,6 +27598,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -27623,6 +27667,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -27725,6 +27770,7 @@ mod tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    row_ids: None,
                 },
                 ManifestEntry {
                     segment_id: SegmentId("s-miss".into()),
@@ -27732,6 +27778,7 @@ mod tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    row_ids: None,
                 },
             ],
             segment_footers: Default::default(),
@@ -27787,6 +27834,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -27856,6 +27904,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -27918,6 +27967,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -27972,6 +28022,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             });
         }
         manifest
@@ -28222,6 +28273,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -28363,6 +28415,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -28543,6 +28596,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -28712,6 +28766,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -28827,6 +28882,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -28890,6 +28946,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -29039,6 +29096,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -29112,6 +29170,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -29306,6 +29365,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -29365,6 +29425,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -29490,6 +29551,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -29589,6 +29651,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -29743,6 +29806,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -29823,6 +29887,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -29886,6 +29951,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -29963,6 +30029,7 @@ mod tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    row_ids: None,
                 },
                 ManifestEntry {
                     segment_id: SegmentId("s2".into()),
@@ -29970,6 +30037,7 @@ mod tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    row_ids: None,
                 },
                 ManifestEntry {
                     segment_id: SegmentId("s3".into()),
@@ -29977,6 +30045,7 @@ mod tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    row_ids: None,
                 },
             ],
             segment_footers: Default::default(),
@@ -30083,6 +30152,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             });
         }
         let manifest = Manifest {
@@ -30183,6 +30253,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -30272,6 +30343,7 @@ mod columnar_filter_tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             });
         }
         Manifest {
@@ -30468,6 +30540,7 @@ mod columnar_eval_differential_tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             });
         }
         Manifest {
@@ -30802,6 +30875,7 @@ mod columnar_eval_differential_tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             });
         }
         let mut m = Manifest {
@@ -31102,6 +31176,7 @@ mod corpus_stats_tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -31134,6 +31209,7 @@ mod corpus_stats_tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             });
             let key = corpus_key(&ns, &with_tail);
             assert!(key.3);
@@ -31251,6 +31327,7 @@ mod corpus_stats_tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             });
         }
         (manifest, locations)
@@ -32922,6 +32999,7 @@ mod rrf_tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             });
         }
         (manifest, locations)
@@ -33559,6 +33637,7 @@ mod rrf_tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             });
         }
         let searcher = Searcher::new(dir.clone());
@@ -33853,6 +33932,7 @@ mod analyzer_tests {
             size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
+            row_ids: None,
         });
     }
 
@@ -33906,6 +33986,7 @@ mod analyzer_tests {
             size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
+            row_ids: None,
         });
         let unicode = schema(&["standard@2"], &[]).resolve().unwrap();
         add_segment(
@@ -34299,6 +34380,7 @@ mod field_tests {
             size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
+            row_ids: None,
         });
     }
 
@@ -34625,6 +34707,7 @@ mod field_tests {
             size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
+            row_ids: None,
         });
         // A segment written with the field index switched off.
         add_segment(
@@ -34911,6 +34994,7 @@ mod field_tests {
             size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
+            row_ids: None,
         });
 
         // Direct inverted open fails loudly.
@@ -35307,6 +35391,7 @@ mod limit_per_tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             });
         }
         (manifest, locations)
@@ -35824,6 +35909,7 @@ mod rank_by_tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             });
         }
         (manifest, locations)
@@ -36467,6 +36553,7 @@ mod rank_by_tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    row_ids: None,
                 }],
                 ..Default::default()
             };
@@ -36645,6 +36732,7 @@ mod rank_by_tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             });
         }
         let manifest = Manifest {
@@ -36849,6 +36937,7 @@ mod fuzzy_tests {
             size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
+            row_ids: None,
         });
     }
 
@@ -37424,6 +37513,7 @@ mod nested_attribute_tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             });
             manifest.remember_segment_footer(footer);
         }
@@ -37844,6 +37934,7 @@ mod prefix_filter_tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             });
         }
         let manifest = Manifest {
@@ -38175,6 +38266,7 @@ mod prefix_filter_tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             });
         }
         let manifest = Manifest {
@@ -38437,6 +38529,7 @@ mod metric_aggregation_tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             });
             manifest.remember_segment_footer(footer);
         }
@@ -40248,6 +40341,7 @@ mod vector_column_tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    row_ids: None,
                 })
                 .collect(),
             segment_footers: Default::default(),
@@ -41077,6 +41171,7 @@ mod filtered_knn_tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             });
         }
         Corpus {
@@ -41385,6 +41480,7 @@ mod filtered_knn_tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             });
         }
         let manifest = Manifest {
@@ -41997,6 +42093,7 @@ mod sort_keys_tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             });
         }
         let manifest = Manifest {
@@ -42346,6 +42443,7 @@ mod knn_rabitq_depth_tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             });
             docs.extend(segment);
         }
@@ -42916,6 +43014,7 @@ mod aggregation_identity_tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             });
         }
         let manifest = Manifest {
@@ -43296,6 +43395,7 @@ mod aggregation_identity_tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             });
             manifest.remember_segment_footer(footer);
         }
@@ -43412,6 +43512,7 @@ mod aggregation_identity_tests {
                 size_bytes: None,
                 time_bounds: footer.time_bounds.as_ref().map(|tb| [tb.min_ms, tb.max_ms]),
                 inverted_prefix_index: footer.inverted_prefix_index,
+                row_ids: None,
             });
             manifest.remember_segment_footer(footer);
 
@@ -43726,6 +43827,7 @@ mod unseen_bm25_pruning_tests {
                         size_bytes: None,
                         time_bounds: None,
                         inverted_prefix_index: footer.inverted_prefix_index,
+                        row_ids: None,
                     });
                 }
                 Manifest {
@@ -43967,6 +44069,7 @@ mod unseen_bm25_pruning_tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    row_ids: None,
                 },
                 ManifestEntry {
                     segment_id: s1,
@@ -43974,6 +44077,7 @@ mod unseen_bm25_pruning_tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    row_ids: None,
                 },
             ],
             tombstones,
@@ -44095,6 +44199,7 @@ mod unseen_bm25_pruning_tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             }],
             schema: Some(schema),
             ..Default::default()
@@ -44183,6 +44288,7 @@ mod unseen_bm25_pruning_tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             }],
             schema: Some(schema),
             ..Default::default()
@@ -44290,6 +44396,7 @@ mod unseen_bm25_pruning_tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             }],
             schema: Some(schema),
             ..Default::default()
@@ -44386,6 +44493,7 @@ mod unseen_bm25_pruning_tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             }],
             schema: Some(schema),
             ..Default::default()
@@ -44488,6 +44596,7 @@ mod unseen_bm25_pruning_tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    row_ids: None,
                 },
                 ManifestEntry {
                     segment_id: s1,
@@ -44495,6 +44604,7 @@ mod unseen_bm25_pruning_tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    row_ids: None,
                 },
             ],
             schema: Some(schema.clone()),
@@ -44639,6 +44749,7 @@ mod unseen_bm25_pruning_tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             }],
             schema: Some(schema),
             ..Default::default()

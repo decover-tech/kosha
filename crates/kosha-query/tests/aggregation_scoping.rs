@@ -135,6 +135,7 @@ fn build(
             size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
+            row_ids: None,
         });
         manifest.remember_segment_footer(footer);
     }

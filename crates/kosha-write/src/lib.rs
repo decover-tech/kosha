@@ -12755,6 +12755,7 @@ mod tests {
             size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
+            row_ids: None,
         });
         segment
     }
@@ -15716,6 +15717,7 @@ mod tests {
             size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
+            row_ids: None,
         });
         mixed_manifest.segments.push(kosha_core::ManifestEntry {
             segment_id: s_cos,
@@ -15723,6 +15725,7 @@ mod tests {
             size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
+            row_ids: None,
         });
         idx.restore_manifest(mixed_ns.clone(), mixed_manifest);
         let err = idx

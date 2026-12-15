@@ -857,6 +857,11 @@ pub struct NamespaceSchema {
     /// Fixed at namespace creation; changing it on an existing namespace is a 400.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedding: Option<NamespaceEmbeddingSpec>,
+    /// Kosha extension (G4 step 1): opt this namespace into stable row ids
+    /// and a namespace-wide vector index (`{"mode": "shadow"}`). Has no
+    /// effect unless the server runs with `KOSHA_NAMESPACE_IVF=1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vector_index: Option<crate::row_ids::VectorIndexSetting>,
 }
 
 /// Vector distance metric configured per namespace or per vector field (#815).

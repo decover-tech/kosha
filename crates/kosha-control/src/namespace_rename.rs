@@ -367,6 +367,7 @@ mod pg {
                             size_bytes: None,
                             time_bounds: None,
                             inverted_prefix_index: false,
+                            row_ids: None,
                         })
                         .collect();
                 }
@@ -753,6 +754,7 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                row_ids: None,
             });
         }
         manifest
