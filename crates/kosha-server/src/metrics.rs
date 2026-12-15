@@ -749,6 +749,11 @@ pub(crate) struct Metrics {
     deletion_vectors_loaded: [Counter; 2],
     namespace_loads: Counter,
     knn_degraded_segments: Counter,
+    /// G5c: segments a search left unhydrated and never fetched (skipped
+    /// below the top-k floor on their term-maxima sidecar), and the
+    /// whole-file scoring GETs that saved.
+    segments_skipped_unhydrated: Counter,
+    scoring_files_not_fetched: Counter,
     knn_failed_searches: [Counter; KnnFailure::ALL.len()],
     knn_self_heals: [Counter; KnnSelfHeal::ALL.len()],
     tenant_rejections: Family<Labels, Counter>,
@@ -900,6 +905,16 @@ impl Metrics {
             "kosha_knn_degraded_segments",
             "Segments a kNN search could not search by vector and skipped",
         );
+        let segments_skipped_unhydrated = counter(
+            &mut registry,
+            "kosha_search_segments_skipped_unhydrated",
+            "Segments a search skipped below its top-k floor on their term-maxima sidecar without fetching their scoring files (KOSHA_TERM_MAXIMA_PLAN)",
+        );
+        let scoring_files_not_fetched = counter(
+            &mut registry,
+            "kosha_search_scoring_files_not_fetched",
+            "Whole-file scoring-set GETs not issued because their segment was skipped unhydrated (KOSHA_TERM_MAXIMA_PLAN)",
+        );
 
         // Each label value resolved once (and so exported at 0 from the
         // start): recording is an atomic add.
@@ -1003,6 +1018,8 @@ impl Metrics {
             deletion_vectors_loaded,
             namespace_loads,
             knn_degraded_segments,
+            segments_skipped_unhydrated,
+            scoring_files_not_fetched,
             knn_failed_searches,
             knn_self_heals,
             tenant_rejections,
@@ -1102,6 +1119,17 @@ impl Metrics {
         if knn_degraded_segments > 0 {
             self.knn_degraded_segments
                 .inc_by(u64::from(knn_degraded_segments));
+        }
+    }
+
+    /// G5c: one search's segments skipped without hydration and the
+    /// scoring-file GETs that saved.
+    pub(crate) fn record_unhydrated_skips(&self, segments: u64, files: u64) {
+        if segments > 0 {
+            self.segments_skipped_unhydrated.inc_by(segments);
+        }
+        if files > 0 {
+            self.scoring_files_not_fetched.inc_by(files);
         }
     }
 
@@ -1512,6 +1540,8 @@ pub(crate) mod tests {
             "kosha_hydrations_total",
             "kosha_hydration_lease_outcome_total",
             "kosha_knn_degraded_segments_total",
+            "kosha_search_segments_skipped_unhydrated_total",
+            "kosha_search_scoring_files_not_fetched_total",
             "kosha_knn_failed_searches_total",
             "kosha_knn_self_heals_total",
             "kosha_segment_checksum_failures_total",
