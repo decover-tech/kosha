@@ -490,6 +490,15 @@ pub struct UnindexedTail {
     /// out, and the reader should refresh its manifest and ask again.
     #[serde(default)]
     pub stale: bool,
+    /// Whether `manifest_version` is the version this writer last committed
+    /// to, or adopted from, the control store. Stored versions are unique
+    /// (compare-and-swap), but a writer's unpublished local version is not:
+    /// an indexer can publish a different manifest under the same number.
+    /// A reader holding a stored manifest can use this tail only when it is
+    /// `true` (see [`Indexer::published_unindexed_tail`]). `None`: an older
+    /// writer that does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_published: Option<bool>,
 }
 
 impl UnindexedTail {
@@ -7093,6 +7102,40 @@ impl Indexer {
         expected_version: Option<u64>,
         known_fingerprint: Option<&str>,
     ) -> Result<Option<UnindexedTail>, KoshaError> {
+        self.unindexed_tail_with(namespace, expected_version, known_fingerprint, false)
+    }
+
+    /// [`Self::unindexed_tail`] for a reader on another process, which only
+    /// ever holds manifests read from the control store (a query pod, or an
+    /// ingest pod that does not own the namespace).
+    ///
+    /// A local version this writer has not published yet is not the stored
+    /// manifest with the same number: an indexer may have published its own
+    /// (a compaction, a tombstone prune) under it meanwhile. So when the
+    /// expected version equals the local one but the local one is
+    /// unpublished, the answer is `stale` with `base_published: false`, and
+    /// the reader keeps waiting for the publication as it does for any other
+    /// version mismatch.
+    ///
+    /// Only a request that names a version (`expected_version: Some`) is
+    /// refused: without one there is nothing the tail is compared against,
+    /// and the answer is the same as [`Self::unindexed_tail`]'s.
+    pub fn published_unindexed_tail(
+        &self,
+        namespace: &NamespaceId,
+        expected_version: Option<u64>,
+        known_fingerprint: Option<&str>,
+    ) -> Result<Option<UnindexedTail>, KoshaError> {
+        self.unindexed_tail_with(namespace, expected_version, known_fingerprint, true)
+    }
+
+    fn unindexed_tail_with(
+        &self,
+        namespace: &NamespaceId,
+        expected_version: Option<u64>,
+        known_fingerprint: Option<&str>,
+        require_published: bool,
+    ) -> Result<Option<UnindexedTail>, KoshaError> {
         self.ensure_deletes(namespace);
         let Some(handle) = self.namespaces.read().unwrap().get(namespace).cloned() else {
             return Ok(None);
@@ -7122,9 +7165,17 @@ impl Indexer {
                         "{}-{}-{}",
                         self.instance, state.manifest.version, state.tail_epoch
                     ),
+                    base_published: Some(state.manifest.version == state.published_version),
                     ..UnindexedTail::default()
                 };
                 if expected_version.is_some_and(|v| v != tail.manifest_version) {
+                    tail.stale = true;
+                    return Ok(Some(tail));
+                }
+                if require_published
+                    && expected_version.is_some()
+                    && tail.base_published == Some(false)
+                {
                     tail.stale = true;
                     return Ok(Some(tail));
                 }
@@ -9617,6 +9668,76 @@ mod tests {
         assert_eq!(flushed.manifest_version, idx.manifest_version(&ns).unwrap());
         assert_eq!(idx.unindexed_usage(&ns), (0, 0));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A reader on another pod holds only stored manifests: a local version
+    /// the writer has not published is answered `stale` there even when the
+    /// numbers match (an indexer may have published a different manifest
+    /// under it), while the same-process reader still gets the tail.
+    #[test]
+    fn published_unindexed_tail_refuses_an_unpublished_local_version() {
+        let dir =
+            std::env::temp_dir().join(format!("kosha-tail-published-{}", uuid::Uuid::new_v4()));
+        let idx = Indexer::new(dir.clone()).with_flush_threshold(100);
+        let ns = NamespaceId("ns".into());
+        let doc = |id: &str| Document {
+            id: DocumentId(id.into()),
+            fields: vec![Field::text("text", "words")],
+        };
+        idx.index_documents(ns.clone(), vec![doc("a")]).unwrap();
+        idx.flush_namespace(&ns).unwrap();
+        idx.index_documents(ns.clone(), vec![doc("b")]).unwrap();
+        let local = idx.manifest_version(&ns).unwrap();
+        assert_ne!(Some(local), idx.published_version(&ns));
+
+        let own = idx.unindexed_tail(&ns, Some(local), None).unwrap().unwrap();
+        assert!(!own.stale && own.documents.len() == 1);
+        assert_eq!(own.base_published, Some(false));
+        let remote = idx
+            .published_unindexed_tail(&ns, Some(local), None)
+            .unwrap()
+            .unwrap();
+        assert!(remote.stale && remote.documents.is_empty() && remote.masked.is_empty());
+        assert_eq!(remote.base_published, Some(false));
+        assert_eq!(remote.manifest_version, local);
+        // A fingerprint the reader holds does not get past the check.
+        let known = idx
+            .published_unindexed_tail(&ns, Some(local), Some(&own.fingerprint))
+            .unwrap()
+            .unwrap();
+        assert!(known.stale && !known.not_modified);
+
+        let (_, manifest) = idx.prepare_publication(&ns).unwrap().unwrap();
+        idx.acknowledge_manifest(&ns, &manifest).unwrap();
+        assert_eq!(idx.published_version(&ns), Some(local));
+        let remote = idx
+            .published_unindexed_tail(&ns, Some(local), None)
+            .unwrap()
+            .unwrap();
+        assert!(!remote.stale);
+        assert_eq!(remote.base_published, Some(true));
+        let ids: Vec<_> = remote.documents.iter().map(|d| d.id.0.as_str()).collect();
+        assert_eq!(ids, ["b"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The wire field is additive: a tail from an older writer (no
+    /// `base_published`) parses as `None`, and `None` is not serialized.
+    #[test]
+    fn unindexed_tail_base_published_is_optional_on_the_wire() {
+        let old: UnindexedTail =
+            serde_json::from_str(r#"{"manifest_version":3,"fingerprint":"f"}"#).unwrap();
+        assert_eq!(old.base_published, None);
+        assert!(!serde_json::to_string(&old)
+            .unwrap()
+            .contains("base_published"));
+        let new = UnindexedTail {
+            base_published: Some(false),
+            stale: true,
+            ..UnindexedTail::default()
+        };
+        let json = serde_json::to_string(&new).unwrap();
+        assert!(json.contains(r#""base_published":false"#), "{json}");
     }
 
     #[test]

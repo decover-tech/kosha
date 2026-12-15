@@ -5854,6 +5854,23 @@ impl AppState {
         self.try_publish_namespace(ns).map(|_| ())
     }
 
+    /// Make sure a publication of `ns` is on its way, without waiting for
+    /// one that is running: queued for a flush worker when workers run
+    /// (idempotent while queued), else attempted here if no publication
+    /// holds the lock. Failures are left to the next writer publication
+    /// (a lost lease is fenced there). For `/unindexed` refusing an
+    /// unpublished version a strong read is waiting on.
+    pub(crate) fn kick_publication(&self, ns: &NamespaceId) {
+        if self.flush_queue.active() {
+            self.flush_queue.push_publish(ns);
+        } else if let Err(e) = self.publish_namespace_if_idle(ns) {
+            eprintln!(
+                "WARN: publication of namespace {} for a waiting strong read failed: {e}",
+                ns.0
+            );
+        }
+    }
+
     /// [`Self::publish_namespace`] if no publication of `ns` is running,
     /// else `Ok(false)` at once. For a thread that serves every namespace
     /// (the idle-flush timer, a flush worker): it must not wait out one
@@ -38442,6 +38459,423 @@ mod tests {
             fallback.is_some() || (a_hits.len() == 1 && a_hits[0].contains("alias words new")),
             "strong read served the wrong copies of upserted \"a\" with no fallback flag: \
              a hits {a_hits:?}, result {strong}"
+        );
+    }
+
+    /// T4 fallback reason: the aliased read falls back, and says why — the
+    /// writer's version is unpublished and only shares its number — rather
+    /// than reporting a version skew that does not exist (both are V+1).
+    #[test]
+    fn strong_search_with_aliased_version_falls_back_with_the_unpublished_reason() {
+        let ns = "tenant/ryw-alias-reason";
+        let (query, ingest, ns_id) = strong_read_alias_setup(ns, |ingest, ns_id| {
+            ingest
+                .indexer
+                .index_documents(ns_id.clone(), vec![ryw_doc("w", "alias words new", "x")])
+                .unwrap();
+            ingest.indexer.flush_namespace(ns_id).unwrap();
+        });
+        // A publication is running (or backing off) for the whole wait: the
+        // route's kick cannot publish.
+        let lock = ingest.publication_lock(&ns_id);
+        let _publishing = lock.lock().unwrap();
+        let strong = ryw_search(
+            &query,
+            serde_json::json!({"namespace": ns, "query_text": "alias", "consistency": "strong"}),
+        );
+        let reason = strong["consistency_fallback"].as_str().unwrap_or_default();
+        assert!(
+            reason.contains("the writer's manifest version")
+                && reason.contains("is unpublished and shares only its number"),
+            "{strong}"
+        );
+    }
+
+    /// The legitimate case is untouched: the writer's version is the stored
+    /// one the query pod holds (only buffered writes on top), so the first
+    /// tail fetch is accepted — no retry, no wait, no fallback.
+    #[test]
+    fn strong_search_on_the_published_version_takes_the_tail_on_the_first_fetch() {
+        let store = outage_store();
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&fetches);
+        let (ingest, query) = read_your_writes_pods(&store, move |_, _| {
+            counted.fetch_add(1, Ordering::SeqCst);
+        });
+        let ns = "tenant/ryw-published-match";
+        let ns_id = NamespaceId(ns.into());
+        ingest
+            .indexer
+            .index_documents(ns_id.clone(), vec![ryw_doc("a", "match words old", "x")])
+            .unwrap();
+        ingest.indexer.flush_namespace(&ns_id).unwrap();
+        ingest.publish_namespace(&ns_id).unwrap();
+        let loaded = ryw_search(
+            &query,
+            serde_json::json!({"namespace": ns, "query_text": "match", "consistency": "strong"}),
+        );
+        assert_eq!(loaded["total_hits"], 1, "{loaded}");
+        // Acknowledged, buffered, not flushed: the writer stays on the
+        // published version.
+        ingest
+            .indexer
+            .index_documents(ns_id.clone(), vec![ryw_doc("w", "match words new", "x")])
+            .unwrap();
+        assert_eq!(
+            ingest.indexer.manifest_version(&ns_id),
+            ingest.indexer.published_version(&ns_id)
+        );
+        fetches.store(0, Ordering::SeqCst);
+        let strong = ryw_search(
+            &query,
+            serde_json::json!({"namespace": ns, "query_text": "match", "consistency": "strong"}),
+        );
+        assert!(strong.get("consistency_fallback").is_none(), "{strong}");
+        let mut ids = hit_ids(&strong);
+        ids.sort();
+        assert_eq!(ids, ["a", "w"], "{strong}");
+        // The loop sleeps only before a second attempt.
+        assert_eq!(fetches.load(Ordering::SeqCst), 1, "one fetch, no retry");
+    }
+
+    /// Rolling deploy, old ingest pod: a writer that does not send
+    /// `base_published` (and does not refuse its unpublished version) gets
+    /// today's version-number rule. This pins the residual T4 risk until
+    /// the ingest pod is upgraded: the aliased tail is accepted, "w" is
+    /// missing and no fallback is reported.
+    #[test]
+    fn strong_search_against_an_older_writer_keeps_the_version_number_rule() {
+        let ns = "tenant/ryw-alias-old-writer";
+        let (mut query, ingest, _ns_id) = strong_read_alias_setup(ns, |ingest, ns_id| {
+            ingest
+                .indexer
+                .index_documents(ns_id.clone(), vec![ryw_doc("w", "alias words new", "x")])
+                .unwrap();
+            ingest.indexer.flush_namespace(ns_id).unwrap();
+        });
+        query.unindexed.fetcher = Some(Box::new(move |ns, version, known| {
+            // What a v0.9.6 ingest pod answers.
+            let mut tail = ingest
+                .indexer
+                .unindexed_tail(ns, Some(version), known)?
+                .unwrap();
+            tail.base_published = None;
+            Ok(tail)
+        }));
+        let strong = ryw_search(
+            &query,
+            serde_json::json!({"namespace": ns, "query_text": "alias", "consistency": "strong"}),
+        );
+        assert!(strong.get("consistency_fallback").is_none(), "{strong}");
+        assert!(!hit_ids(&strong).contains(&"w".to_string()), "{strong}");
+    }
+
+    /// Rolling deploy, old query pod: it ignores `base_published` but sees
+    /// the new writer's `stale`, so it waits and falls back as it does for
+    /// any version skew — it never applies the aliased tail.
+    #[test]
+    fn strong_search_from_an_older_query_pod_is_protected_by_the_new_writer() {
+        let ns = "tenant/ryw-alias-old-query";
+        let (mut query, ingest, ns_id) = strong_read_alias_setup(ns, |ingest, ns_id| {
+            ingest
+                .indexer
+                .index_documents(ns_id.clone(), vec![ryw_doc("w", "alias words new", "x")])
+                .unwrap();
+            ingest.indexer.flush_namespace(ns_id).unwrap();
+        });
+        let lock = ingest.publication_lock(&ns_id);
+        let _publishing = lock.lock().unwrap();
+        let fetch = query.unindexed.fetcher.take().unwrap();
+        query.unindexed.fetcher = Some(Box::new(move |ns, version, known| {
+            // The new writer's answer through the real route, minus the
+            // field an old query pod does not know.
+            let mut tail = fetch(ns, version, known)?;
+            tail.base_published = None;
+            Ok(tail)
+        }));
+        let strong = ryw_search(
+            &query,
+            serde_json::json!({"namespace": ns, "query_text": "alias", "consistency": "strong"}),
+        );
+        let reason = strong["consistency_fallback"].as_str().unwrap_or_default();
+        assert!(reason.contains("is at manifest version"), "{strong}");
+    }
+
+    /// Liveness of the alias refusal: nothing else publishes here (no flush
+    /// workers, no further writes), yet the route's refusal kicks a
+    /// publication, which conflicts with the compaction's V+1, rebases onto
+    /// it and publishes V+2; the strong read follows and returns "w" with
+    /// no fallback, and the new copy of an upserted id only.
+    #[test]
+    fn strong_search_with_aliased_version_converges_once_the_writer_publishes() {
+        // (namespace, the writer's change into local V+1, expected ids,
+        // text the hit "a" must carry)
+        type Change = fn(&AppState, &NamespaceId);
+        let flushed: Change = |ingest, ns_id| {
+            ingest
+                .indexer
+                .index_documents(ns_id.clone(), vec![ryw_doc("w", "alias words new", "x")])
+                .unwrap();
+            ingest.indexer.flush_namespace(ns_id).unwrap();
+        };
+        let upserted: Change = |ingest, ns_id| {
+            ingest
+                .indexer
+                .index_documents(ns_id.clone(), vec![ryw_doc("a", "alias words newer", "x")])
+                .unwrap();
+        };
+        let cases: [(&str, Change, &[&str], &str); 2] = [
+            (
+                "tenant/ryw-alias-converge-flush",
+                flushed,
+                &["a", "b", "w"],
+                "alias words old",
+            ),
+            (
+                "tenant/ryw-alias-converge-upsert",
+                upserted,
+                &["a", "b"],
+                "alias words newer",
+            ),
+        ];
+        for (ns, change, want, a_text) in cases {
+            let (query, ingest, ns_id) = strong_read_alias_setup(ns, change);
+            let stored_before = store_version(&ingest, &ns_id);
+            let strong = ryw_search_settled(
+                &query,
+                serde_json::json!({"namespace": ns, "query_text": "alias", "consistency": "strong"}),
+            );
+            assert!(strong.get("consistency_fallback").is_none(), "{strong}");
+            let mut ids = hit_ids(&strong);
+            ids.sort();
+            assert_eq!(ids, want, "{strong}");
+            let a = strong["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|hit| hit["doc_id"] == "a")
+                .unwrap()
+                .to_string();
+            assert!(a.contains(a_text), "{strong}");
+            assert!(store_version(&ingest, &ns_id) > stored_before);
+            assert_eq!(
+                ingest.indexer.manifest_version(&ns_id),
+                ingest.indexer.published_version(&ns_id)
+            );
+        }
+    }
+
+    /// How long a convergence test waits for the writer's publication to
+    /// land. Generous: it bounds a loaded CI host, not the code under test
+    /// (which settles within one publication).
+    const SETTLE_DEADLINE: Duration = Duration::from_secs(30);
+
+    /// A strong search repeated until it is served without a fallback. The
+    /// test-mode publication wait is 200 ms, which a kicked publication on
+    /// a loaded host can outlast: each attempt in between may fall back
+    /// (safe), and only the settled answer is checked.
+    fn ryw_search_settled(state: &AppState, body: serde_json::Value) -> serde_json::Value {
+        let deadline = Instant::now() + SETTLE_DEADLINE;
+        loop {
+            let result = ryw_search(state, body.clone());
+            if result.get("consistency_fallback").is_none() {
+                return result;
+            }
+            assert!(Instant::now() < deadline, "never settled: {result}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn store_version(state: &AppState, ns: &NamespaceId) -> u64 {
+        state
+            .controller
+            .lock()
+            .unwrap()
+            .manifest_version(ns)
+            .unwrap()
+            .unwrap()
+    }
+
+    /// read_after in the alias window: the token's write is in the writer's
+    /// unpublished V+1 only; the stored V+1 (a compaction) does not cover
+    /// it, and the aliased tail must not be used to prove coverage. With
+    /// publication held off for the whole wait it ends in the existing
+    /// `read_snapshot_unavailable` 503, never a result without the write.
+    #[test]
+    fn read_after_in_the_alias_window_is_unavailable_not_wrong() {
+        let ns = "tenant/ryw-alias-token";
+        let mut token = None;
+        let (query, ingest, ns_id) = strong_read_alias_setup(ns, |ingest, ns_id| {
+            let response = handle_index_with_ns(
+                "ryw-alias-token",
+                "tenant",
+                &serde_json::to_vec(&serde_json::json!({
+                    "return_read_token": true,
+                    "documents": [ryw_doc("w", "alias words new", "x")]
+                }))
+                .unwrap(),
+                ingest,
+            );
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            let body: serde_json::Value =
+                serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+            token = Some(body["read_token"].clone());
+            ingest.indexer.flush_namespace(ns_id).unwrap();
+        });
+        let lock = ingest.publication_lock(&ns_id);
+        let publishing = lock.lock().unwrap();
+        let request = serde_json::json!({
+            "namespace": ns, "query_text": "alias", "read_after": token.clone().unwrap()
+        });
+        let unavailable = handle_search_post(request.to_string().as_bytes(), &query);
+        assert!(unavailable.starts_with("HTTP/1.1 503"), "{unavailable}");
+        assert!(
+            unavailable.contains("read_snapshot_unavailable"),
+            "{unavailable}"
+        );
+        // Once publication may run, the same token is served with the write.
+        drop(publishing);
+        let deadline = Instant::now() + SETTLE_DEADLINE;
+        let served = loop {
+            let response = handle_search_post(request.to_string().as_bytes(), &query);
+            if response.starts_with("HTTP/1.1 200") {
+                break response;
+            }
+            // Only the publication wait may run out meanwhile.
+            assert!(response.contains("read_snapshot_unavailable"), "{response}");
+            assert!(Instant::now() < deadline, "never served: {response}");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let body: serde_json::Value =
+            serde_json::from_str(&served[served.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+        let ids = hit_ids(&body);
+        assert!(ids.contains(&"w".to_string()), "{ids:?}");
+    }
+
+    /// A lost compare-and-swap reply: the writer's V+1 is committed but not
+    /// acknowledged, so the writer still calls it unpublished and refuses
+    /// it (a false stale). The kicked publication meets its own commit,
+    /// recognizes it on rebase and acknowledges it; the strong read then
+    /// succeeds with no fallback.
+    #[test]
+    fn strong_search_converges_after_a_lost_publication_reply() {
+        let store = outage_store();
+        let (ingest, query) = read_your_writes_pods(&store, |_, _| {});
+        let ns = "tenant/ryw-lost-reply";
+        let ns_id = NamespaceId(ns.into());
+        ingest
+            .indexer
+            .index_documents(ns_id.clone(), vec![ryw_doc("a", "lost words old", "x")])
+            .unwrap();
+        ingest.indexer.flush_namespace(&ns_id).unwrap();
+        ingest.publish_namespace(&ns_id).unwrap();
+        let loaded = ryw_search(
+            &query,
+            serde_json::json!({"namespace": ns, "query_text": "lost", "consistency": "strong"}),
+        );
+        assert_eq!(loaded["total_hits"], 1, "{loaded}");
+        ingest
+            .indexer
+            .index_documents(ns_id.clone(), vec![ryw_doc("w", "lost words new", "x")])
+            .unwrap();
+        ingest.indexer.flush_namespace(&ns_id).unwrap();
+        // Commit without the acknowledgement (the reply was lost).
+        let (expected, manifest) = ingest.indexer.prepare_publication(&ns_id).unwrap().unwrap();
+        ingest
+            .controller
+            .lock()
+            .unwrap()
+            .compare_and_swap_manifest_fenced(&ns_id, expected, manifest.clone(), None)
+            .unwrap();
+        assert_eq!(store_version(&ingest, &ns_id), manifest.version);
+        assert_eq!(ingest.indexer.published_version(&ns_id), Some(expected));
+        assert_eq!(
+            ingest.indexer.manifest_version(&ns_id),
+            Some(manifest.version)
+        );
+        let strong = ryw_search_settled(
+            &query,
+            serde_json::json!({"namespace": ns, "query_text": "lost", "consistency": "strong"}),
+        );
+        assert!(strong.get("consistency_fallback").is_none(), "{strong}");
+        let mut ids = hit_ids(&strong);
+        ids.sort();
+        assert_eq!(ids, ["a", "w"], "{strong}");
+        assert_eq!(
+            ingest.indexer.published_version(&ns_id),
+            Some(manifest.version)
+        );
+    }
+
+    /// Reader-side alias (rendezvous / shard forwarding): pod A lost the
+    /// namespace and still holds its own unpublished V+1 (not fenced yet);
+    /// the new holder B published a different V+1. A's strong read asks B
+    /// for the tail at V+1 and B truthfully says V+1 is published — but A's
+    /// V+1 is not that one. A must not apply the tail to its own V+1.
+    #[test]
+    fn strong_search_from_a_pod_holding_an_unpublished_version_does_not_take_a_remote_tail() {
+        let store = outage_store();
+        let mut a = test_state();
+        *a.controller.lock().unwrap() = Box::new(store.clone());
+        let mut b = test_state();
+        *b.controller.lock().unwrap() = Box::new(store.clone());
+        b.internal_service_key = Some("tail-key".into());
+        let b = Arc::new(b);
+        let ns = "tenant/ryw-reader-alias";
+        let ns_id = NamespaceId(ns.into());
+        a.indexer
+            .index_documents(ns_id.clone(), vec![ryw_doc("a", "reader words", "x")])
+            .unwrap();
+        a.indexer.flush_namespace(&ns_id).unwrap();
+        a.publish_namespace(&ns_id).unwrap();
+        let v = store_version(&a, &ns_id);
+        // B takes over at V and publishes its own V+1 (segment with "x").
+        let stored = store.manifest_cloned(&ns_id).unwrap();
+        for segment in &stored.segments {
+            copy_dir(
+                &stored.segment_dir(&a.data_dir, &ns_id, &segment.segment_id),
+                &stored.segment_dir(&b.data_dir, &ns_id, &segment.segment_id),
+            );
+        }
+        b.indexer.restore_manifest(ns_id.clone(), stored);
+        b.indexer
+            .index_documents(ns_id.clone(), vec![ryw_doc("x", "reader words", "x")])
+            .unwrap();
+        b.indexer.flush_namespace(&ns_id).unwrap();
+        b.publish_namespace(&ns_id).unwrap();
+        assert_eq!(store_version(&b, &ns_id), v + 1);
+        // A, not fenced yet, acknowledges "w" into its own local V+1.
+        a.indexer
+            .index_documents(ns_id.clone(), vec![ryw_doc("w", "reader words", "x")])
+            .unwrap();
+        a.indexer.flush_namespace(&ns_id).unwrap();
+        assert_eq!(a.indexer.manifest_version(&ns_id), Some(v + 1));
+        assert_eq!(a.indexer.published_version(&ns_id), Some(v));
+        let holder = Arc::clone(&b);
+        a.unindexed.fetcher = Some(Box::new(move |ns, version, _known| {
+            let line = format!(
+                "GET /internal/namespaces/{}/unindexed?manifest_version={version} HTTP/1.1",
+                unindexed::encode_path_segment(&ns.0)
+            );
+            let headers =
+                HashMap::from([("authorization".to_string(), "Bearer tail-key".to_string())]);
+            let response = route(&line, &headers, b"", "service", &holder);
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            let body = &response[response.find("\r\n\r\n").unwrap() + 4..];
+            let tail: kosha_write::UnindexedTail = serde_json::from_str(body).unwrap();
+            // The holder's answer is honest: its V+1 is the stored one.
+            assert_eq!(tail.base_published, Some(true));
+            Ok(tail)
+        }));
+        let strong = ryw_search(
+            &a,
+            serde_json::json!({"namespace": ns, "query_text": "reader", "consistency": "strong"}),
+        );
+        let reason = strong["consistency_fallback"].as_str().unwrap_or_default();
+        assert!(
+            reason.contains("this node's manifest version") && reason.contains("is unpublished"),
+            "{strong}"
         );
     }
 
