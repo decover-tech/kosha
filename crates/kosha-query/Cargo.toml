@@ -107,3 +107,7 @@ harness = false
 [[bench]]
 name = "relevance"
 harness = false
+
+[[bench]]
+name = "field_wand_1m"
+harness = false
