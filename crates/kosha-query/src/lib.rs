@@ -9,6 +9,8 @@ use rayon::prelude::*;
 mod hll;
 #[cfg(test)]
 mod id_order_tests;
+#[cfg(test)]
+mod page_load_tests;
 mod quantile;
 pub mod rerank;
 /// Offline head/tail analysis (research #387); not on the query path.
@@ -16024,13 +16026,41 @@ impl Searcher {
         // from disk (one seek+read per document, not the whole segment).
         // Every page document is now local — whole file or cached span —
         // so reading it needs no further S3 round trip.
-        let mut page = Vec::with_capacity(candidates.len());
-        for (cand, &i) in candidates.iter().zip(&page_idx) {
+        // Read each segment's page documents in `doc_seq` order, which is
+        // their order in `doc_store.bin`: one open file (or cached span)
+        // read front to back per segment, not a seek around it per hit in
+        // page order. Each document is finished (highlighted, cut to the
+        // returned fields) as soon as it is read, so the page never holds
+        // more than one whole record at a time, as before.
+        let mut order: Vec<usize> = (0..candidates.len()).collect();
+        order.sort_unstable_by_key(|&n| (page_idx[n], candidates[n].doc_seq));
+        // `returns_field` per distinct field name, not per stored field of
+        // every document: names repeat on every document of a page.
+        let mut returned: HashMap<String, bool> = HashMap::new();
+        let mut slots: Vec<Option<ScoredDocument>> = Vec::new();
+        slots.resize_with(candidates.len(), || None);
+        for n in order {
+            let (cand, i) = (&candidates[n], page_idx[n]);
             let (reader, vectors, spans) = &mut page_readers[i];
             // A hit's `doc_seq` came from this segment's own postings or
             // vectors, so a record that is not there is a damaged segment,
             // not a hit to leave off the page.
-            let Some(doc_rec) = reader.page_doc_record(cand.doc_seq, *vectors, spans)? else {
+            // Fields the response drops are never decoded, unless a
+            // highlight still reads them.
+            let mut keep_returned = |name: &str| match returned.get(name) {
+                Some(&keep) => keep,
+                None => {
+                    let keep = query.returns_field(name);
+                    returned.insert(name.to_string(), keep);
+                    keep
+                }
+            };
+            let keep: Option<&mut dyn FnMut(&str) -> bool> = (query.highlight.is_none()
+                && (query.source_includes.is_some() || query.source_excludes.is_some()))
+            .then_some(&mut keep_returned);
+            let Some(doc_rec) =
+                reader.page_doc_record_keeping(cand.doc_seq, *vectors, spans, keep)?
+            else {
                 return Err(KoshaError::CorruptSegment(format!(
                     "{}: hit doc_seq {} has no stored record",
                     cand.reader.segment_dir().display(),
@@ -16064,12 +16094,19 @@ impl Searcher {
             // After highlighting, which reads the field it marks up even
             // when that field is not being returned.
             if query.source_includes.is_some() || query.source_excludes.is_some() {
-                doc.fields.retain(|field| query.returns_field(&field.name));
+                doc.fields.retain(|field| match returned.get(&field.name) {
+                    Some(&keep) => keep,
+                    None => {
+                        let keep = query.returns_field(&field.name);
+                        returned.insert(field.name.clone(), keep);
+                        keep
+                    }
+                });
             }
-            page.push(doc);
+            slots[n] = Some(doc);
         }
 
-        Ok(page)
+        Ok(slots.into_iter().flatten().collect())
     }
 }
 
