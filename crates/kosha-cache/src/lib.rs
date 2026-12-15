@@ -17,7 +17,7 @@
 //! cold namespace larger than the cache cannot flush another tenant's warm
 //! working set below its floor.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Bound;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -29,6 +29,45 @@ use kosha_core::tenancy::{
     TenantShares,
 };
 use kosha_core::KoshaError;
+
+/// How many removals [`Cache::evicted_since`] remembers: about 400 KB of
+/// keys at ~100 B each. A burst larger than this between two looks makes
+/// the caller fall back to re-checking everything.
+pub const EVICTION_LOG_CAPACITY: usize = 4096;
+
+/// What [`Cache::evicted_since`] returns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvictedSince {
+    /// [`Cache::eviction_generation`] now: the caller's next cursor.
+    pub generation: u64,
+    /// Keys removed after the cursor, oldest first (trimmed of `/`).
+    pub keys: Vec<String>,
+    /// `false` when removals after the cursor fell off the log, so `keys`
+    /// is not everything that left.
+    pub complete: bool,
+}
+
+/// Bounded log of `(generation, key)` per counted removal.
+struct EvictionLog {
+    capacity: usize,
+    entries: VecDeque<(u64, Arc<str>)>,
+}
+
+impl EvictionLog {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            entries: VecDeque::new(),
+        }
+    }
+
+    fn push(&mut self, generation: u64, key: &str) {
+        if self.entries.len() >= self.capacity {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((generation, Arc::from(key)));
+    }
+}
 
 /// The tenant of a directory key: a segment directory
 /// (`{namespace}/{segment}`) or a per-file span-cache directory
@@ -376,6 +415,10 @@ pub struct Cache {
     /// `evict_dir_unless_pinned`, `evict_prefix`) — not by
     /// `drop_superseded_dir_unless_pinned`. See `eviction_generation()`.
     eviction_generation: AtomicU64,
+    /// The keys of the most recent removals counted in
+    /// `eviction_generation`, for [`Self::evicted_since`]. Bounded; a
+    /// leaf lock (nothing else is taken while it is held).
+    eviction_log: Mutex<EvictionLog>,
     /// Whether the last `enforce_limit_protecting` ended over `max_bytes` because every
     /// remaining file was pinned. Logged on each change, not on every write.
     over_budget: AtomicBool,
@@ -503,6 +546,7 @@ impl Cache {
             max_bytes: options.max_bytes,
             total_bytes: AtomicU64::new(total_bytes),
             eviction_generation: AtomicU64::new(0),
+            eviction_log: Mutex::new(EvictionLog::new(EVICTION_LOG_CAPACITY)),
             over_budget: AtomicBool::new(false),
             recency: Mutex::new(Recency::from_order(recency)),
             pinned: Mutex::new(HashMap::new()),
@@ -1037,7 +1081,7 @@ impl Cache {
         if removed.as_ref().is_ok_and(|removed| *removed) {
             // After the pin lock is released (see `evict_files_unless_pinned`).
             kosha_core::note_local_removal(&path);
-            self.note_eviction(tenant_of_file_key(key));
+            self.note_eviction(tenant_of_file_key(key), key);
         }
         removed?;
         Ok(Some(self.forget_gone_under("evict", key.trim_matches('/'))))
@@ -1431,7 +1475,7 @@ impl Cache {
             tenant = Some(tenant_of_dir_key(key));
         }
         if let Some(tenant) = tenant {
-            self.note_eviction(tenant);
+            self.note_eviction(tenant, key);
         }
         // Only bytes the cache counted leave the totals: a directory can
         // hold files written by something that never reported them (an
@@ -1452,9 +1496,15 @@ impl Cache {
     /// [`Self::eviction_generation`]: right after the removal from disk,
     /// before the accounting catches up, so no presence verdict taken in
     /// between outlives the generation it was taken under.
-    fn note_eviction(&self, tenant: &str) {
+    /// `key` (the file or directory removed) goes to the eviction log for
+    /// [`Self::evicted_since`], under the generation it bumped to.
+    fn note_eviction(&self, tenant: &str, key: &str) {
         self.tracked.lock().unwrap().tenants.evicted(tenant);
-        self.eviction_generation.fetch_add(1, Ordering::Relaxed);
+        // Bumped under the log's lock, so the log's generations are
+        // consecutive and `evicted_since` can tell what fell off it.
+        let mut log = self.eviction_log.lock().unwrap();
+        let generation = self.eviction_generation.fetch_add(1, Ordering::Relaxed) + 1;
+        log.push(generation, key.trim_matches('/'));
     }
 
     /// Forget every tracked key that is `key` or under `key/` and whose
@@ -1733,7 +1783,7 @@ impl Cache {
             result = Err(e.into());
         }
         if !moved.is_empty() {
-            self.note_eviction(tenant_of_dir_key(&key));
+            self.note_eviction(tenant_of_dir_key(&key), &key);
             let keys: Vec<Arc<str>> = moved
                 .iter()
                 .map(|(_, rel, _)| Arc::from(rel.as_str()))
@@ -1809,7 +1859,7 @@ impl Cache {
             Some(removed) => removed,
         };
         if is_eviction {
-            self.note_eviction(tenant_of_dir_key(&key));
+            self.note_eviction(tenant_of_dir_key(&key), &key);
         }
         self.forget_gone_under("evict_dir_unless_pinned", &key);
         removed?;
@@ -1842,7 +1892,7 @@ impl Cache {
         } else {
             Ok(())
         };
-        self.note_eviction(tenant_of_namespace(prefix));
+        self.note_eviction(tenant_of_namespace(prefix), prefix);
         self.forget_gone_under("evict_prefix", prefix);
         result?;
         Ok(())
@@ -1867,6 +1917,45 @@ impl Cache {
     /// [`Self::tenant_stats`].
     pub fn eviction_generation(&self) -> u64 {
         self.eviction_generation.load(Ordering::Relaxed)
+    }
+
+    /// The keys removed since generation `cursor` of
+    /// [`Self::eviction_generation`] (files, segment directories or
+    /// namespace prefixes, oldest first), for a caller that keeps derived
+    /// state about what is on disk and wants to re-check only what left.
+    /// The log keeps the last [`EVICTION_LOG_CAPACITY`] removals:
+    /// [`EvictedSince::complete`] is `false` when some removal after
+    /// `cursor` already fell off it, and the caller must re-check
+    /// everything.
+    pub fn evicted_since(&self, cursor: u64) -> EvictedSince {
+        let log = self.eviction_log.lock().unwrap();
+        let generation = self.eviction_generation.load(Ordering::Relaxed);
+        let complete = generation <= cursor
+            || log
+                .entries
+                .front()
+                .is_some_and(|(oldest, _)| *oldest <= cursor + 1);
+        let keys = log
+            .entries
+            .iter()
+            .filter(|(g, _)| *g > cursor)
+            .map(|(_, k)| k.to_string())
+            .collect();
+        EvictedSince {
+            generation,
+            keys,
+            complete,
+        }
+    }
+
+    /// Change the eviction log's bound (tests: overflow it cheaply).
+    #[doc(hidden)]
+    pub fn set_eviction_log_capacity(&self, capacity: usize) {
+        let mut log = self.eviction_log.lock().unwrap();
+        log.capacity = capacity.max(1);
+        while log.entries.len() > log.capacity {
+            log.entries.pop_front();
+        }
     }
 
     /// Clear the entire cache.
@@ -2200,6 +2289,52 @@ mod tests {
             1,
             "the LRU eviction inside enforce_limit must bump the generation"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `evicted_since` names what each counted removal took (LRU file,
+    /// explicit directory, namespace prefix) after a cursor, and says when
+    /// the bounded log no longer covers the cursor.
+    #[test]
+    fn evicted_since_lists_removed_keys_and_detects_overflow() {
+        let dir = std::env::temp_dir().join("kosha-test-cache-evicted-since");
+        let _ = fs::remove_dir_all(&dir);
+        let cache = Cache::with_max_bytes(dir.clone(), Some(100));
+        let none = cache.evicted_since(0);
+        assert_eq!((none.generation, none.complete), (0, true));
+        assert!(none.keys.is_empty());
+
+        cache.put_bytes("t/ns/s1/a.bin", &[0u8; 60]).unwrap();
+        // Over 100 bytes: the LRU removes the older file.
+        cache.put_bytes("t/ns/s2/b.bin", &[0u8; 60]).unwrap();
+        let after_lru = cache.evicted_since(0);
+        assert_eq!(after_lru.keys, vec!["t/ns/s1/a.bin".to_string()]);
+        assert!(after_lru.complete);
+        cache.evict("/t/ns/s2/").unwrap();
+        cache.put_bytes("u/ns/s3/c.bin", &[0u8; 10]).unwrap();
+        cache.evict_prefix("u/ns").unwrap();
+        let since = cache.evicted_since(after_lru.generation);
+        assert_eq!(since.keys, vec!["t/ns/s2".to_string(), "u/ns".to_string()]);
+        assert!(since.complete);
+        assert_eq!(since.generation, cache.eviction_generation());
+        assert!(cache.evicted_since(since.generation).keys.is_empty());
+
+        // Two more removals than a log of 2 keeps: cursor 0 is not covered,
+        // the last generation is.
+        cache.set_eviction_log_capacity(2);
+        let gen = cache.eviction_generation();
+        for i in 0..3 {
+            let key = format!("t/ns/x{i}/f.bin");
+            cache.put_bytes(&key, &[0u8; 5]).unwrap();
+            cache.evict(&key).unwrap();
+        }
+        let overflowed = cache.evicted_since(gen);
+        assert!(!overflowed.complete);
+        assert_eq!(overflowed.keys.len(), 2);
+        let covered = cache.evicted_since(gen + 1);
+        assert!(covered.complete);
+        assert_eq!(covered.keys.len(), 2);
 
         let _ = fs::remove_dir_all(&dir);
     }

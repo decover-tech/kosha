@@ -39537,6 +39537,538 @@ mod tests {
         assert_eq!(pod.warmup_status_json()["rewarms"][0]["warmed_items"], 0);
     }
 
+    /// Bytes per `(segment, class)` warm-up downloads for `ns`'s published
+    /// segments (the plan's own numbers).
+    fn warm_sizes(
+        ingest: &AppState,
+        shared: &SharedManifestStore,
+        ns: &NamespaceId,
+    ) -> HashMap<(String, warm::FileClass), u64> {
+        let stored = shared.inner.lock().unwrap().manifest(ns).unwrap().clone();
+        warm_run::warm_class_sizes(
+            warm_run::local_objects(&ingest.data_dir.join(&ns.0)),
+            &stored,
+        )
+    }
+
+    fn summary_of<'a>(
+        report: &'a warm::WarmReport,
+        ns: &NamespaceId,
+    ) -> &'a warm::NamespaceSummary {
+        report
+            .namespaces
+            .iter()
+            .find(|s| s.namespace == ns.0)
+            .unwrap_or_else(|| panic!("no summary for {}: {report:?}", ns.0))
+    }
+
+    /// Prod 12-14: a re-warm (every 5 s while a hot namespace's manifest
+    /// grows) fetched only the new segments but then opened the WHOLE
+    /// manifest into the segment cache, so every old segment whose local
+    /// copy the disk cache had thinned (searches fetch only scoring files;
+    /// the evictor removes single files) failed to open on every pass —
+    /// 8,712 "failed to warm segment" lines, ~700 per segment. A re-warm now
+    /// opens only the segments it covered; a partial copy is "incomplete",
+    /// not a failure; and a pass that covers the segment fetches what is
+    /// missing and opens it.
+    #[test]
+    fn rewarm_opens_only_new_segments_and_partial_copies_are_not_failures() {
+        let _legacy = auth::override_legacy_policy(true, "");
+        let shared = shared_store();
+        let ingest = warm_ingest(&shared, &["hot"]);
+        let ns = seed_segments(&ingest, "hot", 3);
+        let mut query = warm_query_replica(&shared);
+        query.warmup_namespaces = vec![ns.0.clone()];
+        let storage = MirrorStorage::new(&ingest.data_dir, &query.data_dir, &scratch_dir("wp"));
+        let boot = query.run_boot_warmup(&storage);
+        assert!(boot.errors.is_empty(), "{:?}", boot.errors);
+        let old = stored_segments(&shared, &ns);
+        for seg in &old {
+            assert!(query.searcher.cached_segment_reader(&ns.0, seg).is_some());
+            // The in-memory segment cache let them go since.
+            query.searcher.invalidate_segment(&ns.0, seg);
+        }
+        // The disk cache evicted old[0]'s dictionary; old[1] is complete.
+        let partial = query.data_dir.join(&ns.0).join(&old[0]);
+        for f in ["inverted.idx", kosha_segment::INVERTED_PREFIX_FILE] {
+            let _ = fs::remove_file(partial.join(f));
+        }
+
+        index_one(&ingest, &ns.0, "late");
+        route(
+            "POST /flush HTTP/1.1\r\n",
+            &HashMap::new(),
+            br#"{"namespace":"hot"}"#,
+            "test",
+            &ingest,
+        );
+        let new: Vec<String> = stored_segments(&shared, &ns)
+            .into_iter()
+            .filter(|s| !old.contains(s))
+            .collect();
+        assert_eq!(new.len(), 1);
+
+        let rewarm = query.run_rewarm_tick(&storage).expect("manifest grew");
+        assert!(rewarm.errors.is_empty(), "{:?}", rewarm.errors);
+        let s = summary_of(&rewarm, &ns);
+        assert_eq!(
+            (
+                s.failed_segments,
+                s.incomplete_segments,
+                s.backed_off_segments
+            ),
+            (0, 0, 0),
+            "{s:?}"
+        );
+        assert!(query
+            .searcher
+            .cached_segment_reader(&ns.0, &new[0])
+            .is_some());
+        assert!(
+            query
+                .searcher
+                .cached_segment_reader(&ns.0, &old[1])
+                .is_none(),
+            "a re-warm opens only the segments it added, not the whole manifest"
+        );
+        assert!(query
+            .searcher
+            .cached_segment_reader(&ns.0, &old[0])
+            .is_none());
+        assert!(
+            !partial.join("inverted.idx").exists(),
+            "not this pass's segment"
+        );
+
+        // A pass that covers the partial segment fetches its scoring files
+        // and opens it.
+        let hint = query.run_warm_hint(&storage, &ns);
+        assert!(hint.errors.is_empty(), "{:?}", hint.errors);
+        let s = summary_of(&hint, &ns);
+        assert_eq!((s.failed_segments, s.incomplete_segments), (0, 0), "{s:?}");
+        assert!(partial.join("inverted.idx").is_file());
+        assert!(query
+            .searcher
+            .cached_segment_reader(&ns.0, &old[0])
+            .is_some());
+        assert_eq!(query.warming.failures.len(), 0);
+    }
+
+    /// A segment whose local copy is complete but unreadable used to be
+    /// opened, and logged, on every pass; now it fails once and backs off.
+    #[test]
+    fn a_segment_that_fails_to_open_backs_off_instead_of_retrying_every_pass() {
+        let _legacy = auth::override_legacy_policy(true, "");
+        let shared = shared_store();
+        let ingest = warm_ingest(&shared, &["bad"]);
+        let ns = seed_segments(&ingest, "bad", 2);
+        let query = warm_query_replica(&shared);
+        let storage = MirrorStorage::new(&ingest.data_dir, &query.data_dir, &scratch_dir("wb"));
+        copy_tree(&ingest.data_dir.join("test"), &query.data_dir.join("test"));
+        let segs = stored_segments(&shared, &ns);
+        let broken = query.data_dir.join(&ns.0).join(&segs[0]);
+        // Garbage dictionary (and prefix sidecar, which the open prefers).
+        let mut garbage = kosha_segment::INVERTED_MAGIC.to_le_bytes().to_vec();
+        garbage.extend_from_slice(&[0xEE; 60]);
+        fs::write(broken.join("inverted.idx"), &garbage).unwrap();
+        fs::write(broken.join(kosha_segment::INVERTED_PREFIX_FILE), &garbage).unwrap();
+
+        let first = query.run_warm_hint(&storage, &ns);
+        let s = summary_of(&first, &ns);
+        assert_eq!((s.failed_segments, s.backed_off_segments), (1, 0), "{s:?}");
+        assert!(query
+            .searcher
+            .cached_segment_reader(&ns.0, &segs[1])
+            .is_some());
+        assert_eq!(query.warming.failures.len(), 1);
+
+        let second = query.run_warm_hint(&storage, &ns);
+        let s = summary_of(&second, &ns);
+        assert_eq!(
+            (s.failed_segments, s.backed_off_segments),
+            (0, 1),
+            "the broken segment is not opened again within its backoff: {s:?}"
+        );
+        assert_eq!(query.warming.failures.len(), 1);
+    }
+
+    /// Prod 12-14: the warm budget sat full (median 3.5 MB free) and 981 of
+    /// 1,213 re-warms skipped new segments, because the ledger kept the
+    /// bytes it once charged after the disk cache evicted the files. An
+    /// eviction now gives the budget back, and a later re-warm warms the
+    /// new segment with it.
+    #[test]
+    fn disk_cache_eviction_gives_warm_budget_back_for_new_segments() {
+        let _legacy = auth::override_legacy_policy(true, "");
+        let shared = shared_store();
+        let ingest = warm_ingest(&shared, &["full"]);
+        let ns = seed_segments(&ingest, "full", 3);
+        let sizes = warm_sizes(&ingest, &shared, &ns);
+        let scoring_of = |seg: &str| sizes[&(seg.to_string(), warm::FileClass::Scoring)];
+        let segs = stored_segments(&shared, &ns);
+        let scoring: u64 = segs.iter().map(|s| scoring_of(s)).sum();
+
+        let mut pod = warm_query_replica(&shared);
+        pod.warmup_namespaces = vec![ns.0.clone()];
+        pod.warming = warm_run::Warming::new(
+            warm::WarmConfig {
+                budget_bytes: Some(scoring),
+                ..Default::default()
+            },
+            warm::AccessConfig::default(),
+        );
+        let storage = MirrorStorage::new(&ingest.data_dir, &pod.data_dir, &scratch_dir("we"));
+        let boot = pod.run_boot_warmup(&storage);
+        assert_eq!(boot.warmed_bytes, scoring);
+        assert_eq!(pod.warming.ledger.total(), scoring);
+        assert_eq!(pod.warmup_status_json()["budget_remaining_bytes"], 0);
+
+        // The disk cache evicts segs[0]'s files one by one and segs[1]
+        // whole.
+        let dir0 = pod.data_dir.join(&ns.0).join(&segs[0]);
+        for f in fs::read_dir(&dir0).unwrap().flatten() {
+            let name = f.file_name().to_string_lossy().into_owned();
+            if f.path().is_file() {
+                pod.cache
+                    .evict(&format!("{}/{}/{name}", ns.0, segs[0]))
+                    .unwrap();
+            }
+        }
+        pod.cache.evict(&format!("{}/{}", ns.0, segs[1])).unwrap();
+        let freed = scoring_of(&segs[0]) + scoring_of(&segs[1]);
+        // The status endpoint does not re-measure (it would list
+        // directories on every poll); the next pass does.
+        assert_eq!(pod.warmup_status_json()["budget_remaining_bytes"], 0);
+        let reconciled = pod.reconcile_warm_ledger();
+        assert_eq!(reconciled.released, freed);
+        assert_eq!(reconciled.segments_measured, 2, "only the evicted segments");
+        assert_eq!(
+            pod.warmup_status_json()["budget_remaining_bytes"],
+            freed,
+            "evicted bytes are no longer warm"
+        );
+        assert_eq!(pod.warming.ledger.total(), scoring_of(&segs[2]));
+
+        index_one(&ingest, &ns.0, "late");
+        route(
+            "POST /flush HTTP/1.1\r\n",
+            &HashMap::new(),
+            br#"{"namespace":"full"}"#,
+            "test",
+            &ingest,
+        );
+        let new: Vec<String> = stored_segments(&shared, &ns)
+            .into_iter()
+            .filter(|s| !segs.contains(s))
+            .collect();
+        let sizes = warm_sizes(&ingest, &shared, &ns);
+        let new_scoring = sizes[&(new[0].clone(), warm::FileClass::Scoring)];
+        assert!(new_scoring <= freed, "{new_scoring} > {freed}");
+        let rewarm = pod.run_rewarm_tick(&storage).expect("manifest grew");
+        assert_eq!(rewarm.available_bytes, Some(freed));
+        assert!(
+            rewarm
+                .warmed
+                .iter()
+                .any(|i| i.segment == new[0] && i.class == warm::FileClass::Scoring),
+            "{rewarm:?}"
+        );
+        assert!(pod
+            .data_dir
+            .join(&ns.0)
+            .join(&new[0])
+            .join("inverted.idx")
+            .is_file());
+        // What stays charged: segs[2]'s scaffolding and what the re-warm
+        // put on disk for the new segment.
+        let new_warmed: u64 = rewarm
+            .warmed
+            .iter()
+            .filter(|i| i.segment == new[0])
+            .map(|i| i.bytes)
+            .sum();
+        assert_eq!(
+            pod.warming.ledger.total(),
+            scoring_of(&segs[2]) + new_warmed
+        );
+    }
+
+    /// Pod booted warm over `n` segments of `name` with an unlimited budget.
+    fn warm_pod_with_segments(
+        name: &str,
+        n: usize,
+    ) -> (AppState, NamespaceId, Vec<String>, MirrorStorage) {
+        let shared = shared_store();
+        let ingest = warm_ingest(&shared, &[name]);
+        let ns = seed_segments(&ingest, name, n);
+        let segs = stored_segments(&shared, &ns);
+        let mut pod = warm_query_replica(&shared);
+        pod.warmup_namespaces = vec![ns.0.clone()];
+        let storage = MirrorStorage::new(&ingest.data_dir, &pod.data_dir, &scratch_dir(name));
+        let boot = pod.run_boot_warmup(&storage);
+        assert!(boot.errors.is_empty(), "{:?}", boot.errors);
+        assert_eq!(pod_charged_segments(&pod), n);
+        (pod, ns, segs, storage)
+    }
+
+    /// Review S1: the re-measure used to list every charged segment's
+    /// directory whenever anything at all was evicted (~16.5K listings per
+    /// 5 s tick on a busy pod). It now lists only the segments the evicted
+    /// keys touched; the cost follows the evictions, not the ledger. When
+    /// the cache's eviction log overflowed it lists everything, at most
+    /// once per `FULL_RECONCILE_MIN_INTERVAL`.
+    #[test]
+    fn ledger_remeasure_lists_only_segments_with_evictions() {
+        let _legacy = auth::override_legacy_policy(true, "");
+        let (pod, ns, segs, _storage) = warm_pod_with_segments("many", 6);
+        assert_eq!(
+            pod.reconcile_warm_ledger(),
+            Default::default(),
+            "no evictions"
+        );
+
+        // One file of one segment.
+        let dir = |seg: &str| pod.data_dir.join(&ns.0).join(seg);
+        let before = pod.warming.ledger.total();
+        let file = format!("{}/{}/inverted.idx", ns.0, segs[0]);
+        assert!(dir(&segs[0]).join("inverted.idx").is_file());
+        pod.cache.evict(&file).unwrap();
+        let r = pod.reconcile_warm_ledger();
+        assert_eq!((r.segments_measured, r.full), (1, false), "{r:?}");
+        assert!(r.released > 0);
+        assert_eq!(pod.warming.ledger.total(), before - r.released);
+        assert_eq!(
+            pod.reconcile_warm_ledger(),
+            Default::default(),
+            "nothing new"
+        );
+
+        // Two whole segments: two listings, still not six.
+        pod.cache.evict(&format!("{}/{}", ns.0, segs[1])).unwrap();
+        pod.cache.evict(&format!("{}/{}", ns.0, segs[2])).unwrap();
+        let r = pod.reconcile_warm_ledger();
+        assert_eq!((r.segments_measured, r.full), (2, false), "{r:?}");
+        assert_eq!(pod_charged_segments(&pod), 4);
+
+        // A removal outside any charged segment lists nothing.
+        pod.cache.put_bytes("elsewhere/x/y.bin", b"zz").unwrap();
+        pod.cache.evict("elsewhere/x/y.bin").unwrap();
+        assert_eq!(pod.reconcile_warm_ledger().segments_measured, 0);
+
+        // More removals than the log keeps: one full re-measure, then none
+        // within the interval (the cursor stays, so the next one after it
+        // still sees the overflow).
+        pod.cache.set_eviction_log_capacity(1);
+        for seg in &segs[3..5] {
+            pod.cache
+                .evict(&format!("{}/{}/inverted.idx", ns.0, seg))
+                .unwrap();
+        }
+        let charged = pod_charged_segments(&pod);
+        let r = pod.reconcile_warm_ledger();
+        assert!(r.full, "{r:?}");
+        assert_eq!(r.segments_measured, charged, "every charged segment");
+        pod.cache
+            .evict(&format!("{}/{}/inverted.idx", ns.0, segs[5]))
+            .unwrap();
+        pod.cache.evict(&format!("{}/{}", ns.0, segs[5])).unwrap();
+        let r = pod.reconcile_warm_ledger();
+        assert_eq!(r, Default::default(), "full re-measure is rate-limited");
+    }
+
+    /// The real evictor (an LRU pass of a bounded cache, not an explicit
+    /// `evict`) feeds the eviction log, and the re-measure lists only the
+    /// segments its victims belonged to.
+    #[test]
+    fn ledger_remeasure_follows_the_real_lru_evictor() {
+        let _legacy = auth::override_legacy_policy(true, "");
+        let (mut pod, ns, _segs, _storage) = warm_pod_with_segments("lru", 4);
+        // The pod's disk cache, bounded one byte under what is on disk.
+        let on_disk = Cache::new(pod.data_dir.clone()).total_size();
+        assert!(on_disk > 0);
+        pod.cache = Cache::with_max_bytes(pod.data_dir.clone(), Some(on_disk - 1));
+        *pod.warming.reconcile.lock().unwrap() = Default::default();
+        let before = pod.warming.ledger.total();
+        let pass = pod.cache.evict_over_budget(1);
+        let evicted = pod.cache.evicted_since(0);
+        assert_eq!(evicted.keys.len(), 1, "{pass:?}");
+        let keys = warm::EvictedKeys::new(&evicted.keys);
+        let touched: std::collections::HashSet<String> = pod
+            .warming
+            .ledger
+            .entries()
+            .into_iter()
+            .map(|((_, seg, _), _)| seg)
+            .filter(|seg| keys.touches(&format!("{}/{seg}", ns.0)))
+            .collect();
+        let r = pod.reconcile_warm_ledger();
+        assert_eq!(r.segments_measured, touched.len(), "{r:?} {evicted:?}");
+        assert!(r.segments_measured <= 1 && !r.full);
+        assert_eq!(pod.warming.ledger.total(), before - r.released);
+    }
+
+    fn pod_charged_segments(pod: &AppState) -> usize {
+        let segs: std::collections::HashSet<String> = pod
+            .warming
+            .ledger
+            .entries()
+            .into_iter()
+            .map(|((_, seg, _), _)| seg)
+            .collect();
+        segs.len()
+    }
+
+    /// Review S3: a namespace whose manifest is not loaded here (unloaded,
+    /// not yet refreshed) used to have every entry released by the next
+    /// re-measure though its files were still on disk, so the budget
+    /// under-counted. Its entries are now left alone.
+    #[test]
+    fn ledger_remeasure_leaves_namespaces_without_a_manifest_alone() {
+        let _legacy = auth::override_legacy_policy(true, "");
+        let (pod, ns, segs, _storage) = warm_pod_with_segments("loaded", 2);
+        // Charged earlier for a namespace this pod has no manifest for,
+        // whose files are on disk.
+        let ghost = "ghost/ns";
+        let ghost_dir = pod.data_dir.join(ghost).join("seg-g");
+        fs::create_dir_all(&ghost_dir).unwrap();
+        fs::write(ghost_dir.join("inverted.idx"), [0u8; 64]).unwrap();
+        fs::write(ghost_dir.join("doc_store.offsets"), [0u8; 8]).unwrap();
+        pod.warming.ledger.charge(&[warm::PlanItem {
+            namespace: ghost.into(),
+            segment: "seg-g".into(),
+            class: warm::FileClass::Scoring,
+            bytes: 72,
+            rate: 0.0,
+            source: warm::Source::Usage,
+        }]);
+        let before = pod.warming.ledger.total();
+        // An eviction under it, and one in the loaded namespace.
+        pod.cache
+            .put_bytes("ghost/ns/seg-g/postings-00.bin", b"p")
+            .unwrap();
+        pod.cache.evict("ghost/ns/seg-g/postings-00.bin").unwrap();
+        pod.cache.evict(&format!("{}/{}", ns.0, segs[0])).unwrap();
+        let r = pod.reconcile_warm_ledger();
+        assert_eq!(r.segments_measured, 1, "only the loaded namespace's");
+        let ghost_bytes: u64 = pod
+            .warming
+            .ledger
+            .entries()
+            .into_iter()
+            .filter(|((n, _, _), _)| n == ghost)
+            .map(|(_, e)| e.bytes)
+            .sum();
+        assert_eq!(ghost_bytes, 72, "left alone");
+        assert_eq!(pod.warming.ledger.total(), before - r.released);
+        // Same for a full re-measure.
+        pod.cache.set_eviction_log_capacity(1);
+        pod.cache.evict(&format!("{}/{}", ns.0, segs[1])).unwrap();
+        pod.cache
+            .put_bytes("ghost/ns/seg-g/postings-01.bin", b"p")
+            .unwrap();
+        pod.cache.evict("ghost/ns/seg-g/postings-01.bin").unwrap();
+        let r = pod.reconcile_warm_ledger();
+        assert!(r.full, "{r:?}");
+        assert_eq!(pod.warming.ledger.total(), 72);
+    }
+
+    /// Review N2: a segment backing off from a failed open that a search
+    /// has since opened is no longer counted as backed off.
+    #[test]
+    fn a_backed_off_segment_a_search_opened_is_not_reported_backed_off() {
+        let _legacy = auth::override_legacy_policy(true, "");
+        let (pod, ns, segs, storage) = warm_pod_with_segments("healed", 2);
+        assert!(pod
+            .searcher
+            .cached_segment_reader(&ns.0, &segs[0])
+            .is_some());
+        pod.warming
+            .failures
+            .record_failure(&ns.0, &segs[0], Instant::now());
+        let hint = pod.run_warm_hint(&storage, &ns);
+        let s = summary_of(&hint, &ns);
+        assert_eq!((s.failed_segments, s.backed_off_segments), (0, 0), "{s:?}");
+        assert_eq!(pod.warming.failures.len(), 0);
+    }
+
+    /// [`MirrorStorage`] whose batches never fetch `skip`'s files: a
+    /// download that failed.
+    struct LossyStorage {
+        inner: MirrorStorage,
+        skip: String,
+    }
+
+    impl warm_run::WarmStorage for LossyStorage {
+        fn list_objects(
+            &self,
+            ns: &NamespaceId,
+            manifest: &kosha_core::Manifest,
+            segments: &[String],
+        ) -> Result<Vec<(String, u64)>, String> {
+            self.inner.list_objects(ns, manifest, segments)
+        }
+        fn fetch_footers(&self, ns: &NamespaceId, manifest: &kosha_core::Manifest) -> (u64, u64) {
+            self.inner.fetch_footers(ns, manifest)
+        }
+        fn warm_batch(
+            &self,
+            ns: &NamespaceId,
+            manifest: &kosha_core::Manifest,
+            class: warm::FileClass,
+            segments: &[String],
+        ) -> warm_run::BatchOutcome {
+            let kept: Vec<String> = segments
+                .iter()
+                .filter(|s| **s != self.skip)
+                .cloned()
+                .collect();
+            let mut o = self.inner.warm_batch(ns, manifest, class, &kept);
+            o.missing += segments.len() - kept.len();
+            o
+        }
+        fn load_warm_set(&self, role: &str) -> Result<Option<warm::WarmSet>, String> {
+            self.inner.load_warm_set(role)
+        }
+        fn store_warm_set(&self, role: &str, set: &warm::WarmSet) -> Result<(), String> {
+            self.inner.store_warm_set(role, set)
+        }
+    }
+
+    /// A pass charged the bytes it PLANNED, even for files its batch never
+    /// fetched; it now charges only what is on disk afterwards.
+    #[test]
+    fn warm_budget_is_charged_only_for_files_that_landed() {
+        let _legacy = auth::override_legacy_policy(true, "");
+        let shared = shared_store();
+        let ingest = warm_ingest(&shared, &["lossy"]);
+        let ns = seed_segments(&ingest, "lossy", 3);
+        let sizes = warm_sizes(&ingest, &shared, &ns);
+        let segs = stored_segments(&shared, &ns);
+        let mut pod = warm_query_replica(&shared);
+        pod.warmup_namespaces = vec![ns.0.clone()];
+        pod.warming = warm_run::Warming::new(
+            warm::WarmConfig {
+                budget_bytes: Some(u64::MAX / 2),
+                ..Default::default()
+            },
+            warm::AccessConfig::default(),
+        );
+        let storage = LossyStorage {
+            inner: MirrorStorage::new(&ingest.data_dir, &pod.data_dir, &scratch_dir("wl")),
+            skip: segs[0].clone(),
+        };
+        let boot = pod.run_boot_warmup(&storage);
+        let planned: u64 = sizes.values().sum();
+        assert_eq!(boot.warmed_bytes, planned);
+        let landed: u64 = sizes
+            .iter()
+            .filter(|((seg, _), _)| *seg != segs[0])
+            .map(|(_, b)| *b)
+            .sum();
+        assert!(landed < planned);
+        assert_eq!(pod.warming.ledger.total(), landed);
+    }
+
     /// Finding 26: a boot pass plans its budget from the files it
     /// downloads. A query pod's manifest arrives without footers (#241), so
     /// the plan used to count every f32 `doc_vectors.bin` (never fetched,

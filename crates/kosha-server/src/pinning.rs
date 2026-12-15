@@ -413,6 +413,7 @@ pub(crate) fn release_pinned_namespace(state: &AppState, root_ns: &NamespaceId) 
             let _ = state.cache.evict_prefix(key);
         }
         state.warming.ledger.retain_segments(key, &HashSet::new());
+        state.warming.failures.retain_segments(key, &HashSet::new());
         state.warming.observed.lock().unwrap().remove(key);
         state.forget_namespace_caches(&NamespaceId(key.clone()));
     }
