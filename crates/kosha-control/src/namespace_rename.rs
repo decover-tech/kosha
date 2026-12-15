@@ -370,6 +370,7 @@ mod pg {
                             key_bounds: None,
                             arrival: None,
                             level: None,
+                            row_ids: None,
                         })
                         .collect();
                 }
@@ -759,6 +760,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             });
         }
         manifest

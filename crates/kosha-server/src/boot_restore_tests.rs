@@ -144,6 +144,7 @@ fn fixture(
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             });
         }
         out.push((ns, manifest));

@@ -54,6 +54,20 @@ plus `+Inf`.
 | `kosha_search_segments_skipped_by_topk_total` | counter | none | Of those, segments skipped whole because their score ceiling was already below the shared top-k floor (`wand_segments_skipped`). `rate(skipped) / rate(considered)` is the live skip rate. A skipped segment is still opened and its term's postings opened, so `total_hits` stays exact (the term's document count; blocks are read for that only when the segment has deletes); only its block scoring is saved. Only a segment in which exactly one of the query's terms is present can skip whole; one holding several prunes block by block against the floor instead |
 | `kosha_search_topk_ceiling_opens_total` | counter | none | Segment opens the ceiling pass made to read block summaries for query terms not yet in the per-manifest-version ceiling cache (`wand_ceiling_opens`). Near 0 once a namespace's common terms are cached; a steady rate means new terms or frequent manifest changes. Also counted for a search whose floor was poisoned and re-run without it, which records 0 in the four series above |
 | `kosha_knn_recall_samples_total` | counter | none | kNN searches re-run exactly in the background to measure recall (#805), at `KOSHA_RECALL_SAMPLE_RATE` (default 0, off) |
+| `kosha_ivf_builds_total` | counter | `outcome` | Namespace vector index builds (G4 step 1, `KOSHA_NAMESPACE_IVF`), `ok` or `error` |
+| `kosha_ivf_shadow_queries_total` | counter | `outcome` | kNN searches replayed on the namespace vector index in the background: `ok`, `error`, `dropped` (queue full) |
+| `kosha_ivf_shadow_hits_total` | counter | none | Served kNN hits the shadow probe also returned; `/ kosha_ivf_shadow_served_total` = shadow recall vs served |
+| `kosha_ivf_shadow_served_total` | counter | none | Served kNN hits compared by shadow probes |
+| `kosha_ivf_shadow_entries_scanned_total` | counter | none | Index entries shadow probes scanned |
+| `kosha_ivf_shadow_bytes_scanned_total` | counter | none | Index bytes shadow probes read (i8 entries + f32 rescore) |
+| `kosha_ivf_shadow_clusters_probed_total` | counter | none | Fine clusters shadow probes scanned |
+| `kosha_ivf_shadow_cells_probed_total` | counter | none | L1 cells shadow probes opened |
+| `kosha_ivf_shadow_centroids_scored_total` | counter | none | Centroids shadow probes scored (L1 + fine) |
+| `kosha_ivf_shadow_fetched_bytes_total` | counter | none | Index object bytes shadow probes made local |
+| `kosha_ivf_shadow_microseconds_total` | counter | none | Wall time of shadow probes, summed |
+| `kosha_ivf_served_microseconds_total` | counter | none | Wall time of the shadowed served kNN searches, summed |
+| `kosha_ivf_served_vectors_scored_total` | counter | none | Posting entries the shadowed served searches scored |
+| `kosha_ivf_uncovered_docs` | gauge | none | Live documents of the last shadowed namespace its index does not cover |
 | `kosha_knn_recall_found_total` | counter | none | Exact top-k neighbours the sampled indexed searches also returned. `rate(found) / rate(expected)` is the live recall |
 | `kosha_pinned_fallback_total` | counter | none | Searches of a pinned namespace (#808) that a shared-pool query pod served itself because the pinned pool (`KOSHA_PINNED_POOL_URL`) was unreachable |
 | `kosha_knn_recall_expected_total` | counter | none | Exact top-k neighbours of the sampled searches |

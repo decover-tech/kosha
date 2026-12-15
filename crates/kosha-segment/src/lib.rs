@@ -5,6 +5,7 @@ pub mod filter_columns;
 pub mod filter_eval;
 pub mod inverted_prefix;
 pub mod multivec;
+pub mod namespace_ivf;
 pub mod reorder;
 pub mod span_cache;
 mod span_filter;
@@ -6980,6 +6981,13 @@ fn cosine_against_unit_query(unit_q: &[f32], v: &[f32]) -> f64 {
     (d / nv).clamp(-1.0, 1.0) as f64
 }
 
+/// The clustering config every vector column's index is built with, as
+/// flush builds it (the namespace index's fine clusters use the same, so
+/// a cluster is built exactly like a segment posting).
+pub fn vector_cluster_config(dim: usize) -> kosha_vector_spfresh::ClusterIndexConfig {
+    vector_cluster_config_with(dim, None)
+}
+
 /// The clustering config every vector column's index is built with.
 fn vector_cluster_config_with(
     dim: usize,
@@ -11760,6 +11768,10 @@ pub struct KnnScanStats {
     /// Quantized probes whose estimates were returned as final scores:
     /// only with `KOSHA_VECTOR_RESCORE_FACTOR=0`, which disables rescoring.
     pub unrescored: usize,
+    /// Posting entries scored against the query (those the probe's accept
+    /// filter let through): the docs-scanned work of the probe (G4 step 1
+    /// measurement). Counted for every scanned posting, cached or not.
+    pub vectors_scored: usize,
 }
 
 impl KnnScanStats {
@@ -11772,6 +11784,7 @@ impl KnnScanStats {
         self.postings_decoded += other.postings_decoded;
         self.postings_scanned += other.postings_scanned;
         self.bound_skips += other.bound_skips;
+        self.vectors_scored += other.vectors_scored;
     }
 }
 
@@ -13491,6 +13504,33 @@ impl SegmentReader {
     /// already taken by the caller when `admission` is `Some` (see
     /// [`Self::second_touch_admissions`]); `None` takes it here.
     fn scan_posting_with(
+        &self,
+        scan: &mut PostingScan<'_>,
+        held: &PrefetchHolds<'_>,
+        range_idx: usize,
+        admission: Option<bool>,
+        f32_similarity: impl Fn(&[f32]) -> f32,
+        mut emit: impl FnMut(u32, f32, f32),
+    ) -> Result<(), KoshaError> {
+        let mut scored = 0usize;
+        let result = self.scan_posting_counted(
+            scan,
+            held,
+            range_idx,
+            admission,
+            f32_similarity,
+            |id, sim, bound| {
+                scored += 1;
+                emit(id, sim, bound)
+            },
+        );
+        scan.stats.vectors_scored += scored;
+        result
+    }
+
+    /// [`Self::scan_posting_with`]'s body; the caller counts what `emit`
+    /// receives.
+    fn scan_posting_counted(
         &self,
         scan: &mut PostingScan<'_>,
         held: &PrefetchHolds<'_>,

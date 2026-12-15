@@ -118,6 +118,7 @@ fn build_corpus(
             key_bounds: None,
             arrival: None,
             level: None,
+            row_ids: None,
         });
     }
     Manifest {

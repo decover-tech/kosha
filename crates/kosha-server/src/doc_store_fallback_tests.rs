@@ -1125,6 +1125,7 @@ fn cold_filter_agg_and_desc_sort_skip_inverted_and_older_doc_offsets() {
             key_bounds: None,
             arrival: None,
             level: None,
+            row_ids: None,
         });
     }
     // Realistic persisted manifest: no cached footers.
@@ -1268,6 +1269,7 @@ fn gets_by_id_on_a_cold_node_never_need_the_id_column_file() {
             key_bounds: None,
             arrival: None,
             level: None,
+            row_ids: None,
         });
     }
     manifest.segment_footers.clear();

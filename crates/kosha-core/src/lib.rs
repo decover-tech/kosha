@@ -9,6 +9,7 @@ pub mod gc;
 pub mod geo;
 pub mod prefix;
 pub mod rank;
+pub mod row_ids;
 pub mod schema_evolution;
 pub mod snapshot;
 pub mod stopwords;
@@ -6013,6 +6014,11 @@ pub struct ManifestEntry {
     /// range). `None` = legacy / unclustered.
     #[serde(default, rename = "lv", skip_serializing_if = "Option::is_none")]
     pub level: Option<layout::LevelTag>,
+    /// Stable row ids of this segment's documents (G4 step 1, see
+    /// [`row_ids`]). Assigned at first publish when the namespace opts in;
+    /// omitted otherwise (0 B on every other manifest).
+    #[serde(default, rename = "rid", skip_serializing_if = "Option::is_none")]
+    pub row_ids: Option<row_ids::RowIdSpan>,
 }
 
 /// One filter column's bounds in [`ManifestEntry::key_bounds`]: the subset
@@ -6134,6 +6140,7 @@ impl ManifestEntry {
             key_bounds: None,
             arrival: None,
             level: None,
+            row_ids: None,
         }
     }
 
@@ -6163,6 +6170,7 @@ impl ManifestEntry {
             key_bounds: None,
             arrival: None,
             level: None,
+            row_ids: None,
         }
     }
 
@@ -6288,6 +6296,22 @@ pub struct Manifest {
     /// cloning large `HashSet<u32>`s. Never persisted.
     #[serde(skip)]
     pub tombstone_bitmaps: HashMap<SegmentId, Arc<roaring::RoaringBitmap>>,
+    /// The next row id to hand out (G4 step 1, [`row_ids`]): every
+    /// [`ManifestEntry::row_ids`] span lies below it. Advanced only by
+    /// [`Manifest::assign_row_ids`], inside a publish's compare-and-swap.
+    /// Omitted while 0 (every namespace that never opted in).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub next_row_id: u64,
+    /// Namespace-wide vector indexes built for this namespace, by vector
+    /// field (G4 step 1). Written only by the index builder's
+    /// compare-and-swap; every other publisher carries it unchanged.
+    /// Omitted when empty.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub vector_indexes: std::collections::BTreeMap<String, row_ids::VectorIndexRef>,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 #[derive(Deserialize)]
@@ -6324,6 +6348,10 @@ struct RawManifest {
     min_reader_version: Option<u32>,
     #[serde(default)]
     shard_manifest_versions: HashMap<u32, u64>,
+    #[serde(default)]
+    next_row_id: u64,
+    #[serde(default)]
+    vector_indexes: std::collections::BTreeMap<String, row_ids::VectorIndexRef>,
 }
 
 impl TryFrom<RawManifest> for Manifest {
@@ -6356,6 +6384,8 @@ impl TryFrom<RawManifest> for Manifest {
             min_reader_version: raw.min_reader_version,
             shard_manifest_versions: raw.shard_manifest_versions,
             tombstone_bitmaps: Default::default(),
+            next_row_id: raw.next_row_id,
+            vector_indexes: raw.vector_indexes,
         })
     }
 }
@@ -6459,7 +6489,56 @@ impl Manifest {
             min_reader_version: None,
             shard_manifest_versions: Default::default(),
             tombstone_bitmaps: Default::default(),
+            next_row_id: 0,
+            vector_indexes: Default::default(),
         }
+    }
+
+    /// Whether this namespace assigns row ids (G4 step 1): the process
+    /// switch ([`row_ids::namespace_ivf_enabled`]) is on and the schema's
+    /// `vector_index.mode` is `shadow` (an unknown mode counts as off).
+    pub fn row_ids_wanted(&self) -> bool {
+        row_ids::namespace_ivf_enabled()
+            && self
+                .schema
+                .as_ref()
+                .and_then(|s| s.vector_index)
+                .is_some_and(|v| v.mode == row_ids::VectorIndexMode::Shadow)
+    }
+
+    /// Give every listed segment without a row-id span an implicit one
+    /// (`row_id = lo + doc_seq`) from [`Self::next_row_id`], in list order,
+    /// and advance the counter. Returns how many entries got a span.
+    ///
+    /// Call only on the manifest a compare-and-swap is about to commit: the
+    /// span and the counter then become durable together or not at all, so
+    /// a writer that loses the CAS re-assigns from the winner's counter
+    /// after its rebase, and no id is ever handed out twice. The counter
+    /// never moves backwards and never below an existing span or the
+    /// coverage of a built index, so ids are never reused even if an older
+    /// binary once republished the manifest without them.
+    pub fn assign_row_ids(&mut self) -> usize {
+        let floor = self
+            .segments
+            .iter()
+            .filter_map(|e| e.row_ids.map(|s| s.hi.saturating_add(1)))
+            .chain(self.vector_indexes.values().map(|v| v.covered_below))
+            .max()
+            .unwrap_or(0);
+        let mut next = self.next_row_id.max(floor);
+        let mut assigned = 0;
+        for entry in &mut self.segments {
+            if entry.row_ids.is_some() {
+                continue;
+            }
+            if let Some(span) = row_ids::RowIdSpan::implicit(next, entry.doc_count) {
+                entry.row_ids = Some(span);
+                next = span.hi + 1;
+                assigned += 1;
+            }
+        }
+        self.next_row_id = next;
+        assigned
     }
 
     /// Designated timestamp field tracked in [`ManifestEntry::time_bounds`] (#702).
@@ -10043,6 +10122,7 @@ mod tests {
                     key_bounds: None,
                     arrival: None,
                     level: None,
+                    row_ids: None,
                 })
                 .collect(),
             segment_footers: Default::default(),

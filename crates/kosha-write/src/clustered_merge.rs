@@ -90,6 +90,8 @@ struct Output {
     last_key: Vec<u8>,
     footer: kosha_core::Footer,
     size_bytes: Option<u64>,
+    /// G4 step 1: the output's row-id span (its documents keep their ids).
+    row_ids: Option<kosha_core::row_ids::RowIdSpan>,
 }
 
 /// The key of `fields` under `spec`, reusing `buf`.
@@ -391,13 +393,18 @@ impl crate::Indexer {
         let mut global: u32 = 0;
         let mut cur: Option<OpenOutput> = None;
         let mut contributors: HashSet<usize> = HashSet::new();
+        // G4 step 1: the outputs keep their documents' row ids (one
+        // row-id file per output), as a plain merge does.
+        let mut row_ids =
+            crate::MergedRowIds::for_inputs(&plan.inputs, &snap.input_dirs, &snap.dead_inputs);
 
         let finalize = |cur: OpenOutput,
                         end: u32,
                         contributors: &HashSet<usize>,
                         inputs: &[Input],
                         outputs: &mut Vec<Output>,
-                        cleanup: &mut Cleanup|
+                        cleanup: &mut Cleanup,
+                        row_ids: &mut Option<crate::MergedRowIds>|
          -> Result<(), KoshaError> {
             let (seg_id, mut writer, start, first_key, last_key) = cur;
             if seed_vectors {
@@ -419,6 +426,10 @@ impl crate::Indexer {
             let dir = ns_dir.join(&seg_id.0);
             let footer = writer.finalize(snap.bm25_params.clone())?;
             cleanup.0.push(dir.clone());
+            let row_id_span = match row_ids.as_mut() {
+                Some(ids) => ids.write_output(&dir)?,
+                None => None,
+            };
             outputs.push(Output {
                 seg_id,
                 start,
@@ -427,6 +438,7 @@ impl crate::Indexer {
                 last_key,
                 footer,
                 size_bytes: crate::segment_dir_bytes(&dir),
+                row_ids: row_id_span,
             });
             Ok(())
         };
@@ -445,6 +457,7 @@ impl crate::Indexer {
                     &inputs,
                     &mut outputs,
                     &mut cleanup,
+                    &mut row_ids,
                 )?;
                 contributors.clear();
             }
@@ -458,6 +471,9 @@ impl crate::Indexer {
                 vectors,
             } = heads[i].take().expect("heap entry has a head");
             inputs[i].remap[doc_rec.doc_seq as usize] = global;
+            if let Some(ids) = row_ids.as_mut() {
+                ids.push(&inputs[i].entry.segment_id, doc_rec.doc_seq);
+            }
             contributors.insert(i);
             global += 1;
             writer.add_document_with_vectors(doc_rec.doc_id, doc_rec.fields, vectors);
@@ -476,6 +492,7 @@ impl crate::Indexer {
                 &inputs,
                 &mut outputs,
                 &mut cleanup,
+                &mut row_ids,
             )?;
         }
         fail::fail_point!("compaction.output_written");
@@ -579,6 +596,7 @@ impl crate::Indexer {
                 .with_key_bounds(&o.footer, &key_columns)
                 .with_size_bytes(o.size_bytes);
             entry.arrival = arrival;
+            entry.row_ids = o.row_ids;
             entry.level = Some(LevelTag {
                 epoch: spec.epoch,
                 level: pl.target_level,

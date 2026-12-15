@@ -376,6 +376,12 @@ pub(crate) static ROUTES: &[Route] = &[
     ),
     admin(
         "POST",
+        "/v1/admin/namespace-ivf",
+        "AdminService_NamespaceIvf",
+        Write,
+    ),
+    admin(
+        "POST",
         "/v1/admin/compact-namespace",
         "AdminService_CompactNamespace",
         Write,
@@ -833,6 +839,7 @@ mod tests {
             false,
         ),
         ("POST /v1/admin/compact-namespace HTTP/1.1", true, false),
+        ("POST /v1/admin/namespace-ivf HTTP/1.1", true, false),
         ("GET /v1/admin/compaction-status HTTP/1.1", true, false),
         ("GET /v1/admin/compaction-jobs/j1 HTTP/1.1", true, false),
         ("POST /v1/admin/import-namespace HTTP/1.1", true, false),

@@ -80,6 +80,7 @@ fn corpus(name: &str) -> Corpus {
             key_bounds: None,
             arrival: None,
             level: None,
+            row_ids: None,
         });
     }
     Corpus {

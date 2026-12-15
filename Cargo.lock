@@ -2913,6 +2913,7 @@ dependencies = [
  "rayon",
  "rcgen",
  "reqwest 0.13.4",
+ "roaring",
  "rustix",
  "rustls-platform-verifier",
  "serde",

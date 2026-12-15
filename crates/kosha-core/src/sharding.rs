@@ -305,6 +305,7 @@ pub fn merge_shard_manifests_for(
             // compaction; this merged view is read-only.
             arrival: None,
             level: None,
+            row_ids: None,
         });
         if let Some(home) = item.external_home {
             segment_homes.insert(item.merged_id.clone(), home);
@@ -436,6 +437,7 @@ mod tests {
             key_bounds: None,
             arrival: None,
             level: None,
+            row_ids: None,
         }];
         shard
             .tombstones
@@ -473,6 +475,7 @@ mod tests {
                     key_bounds: None,
                     arrival: None,
                     level: None,
+                    row_ids: None,
                 }],
                 branch: Some(crate::branch::BranchInfo {
                     parent: root_ns.clone(),
@@ -520,6 +523,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             }],
             ..Default::default()
         };
@@ -537,6 +541,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             }],
             branch: Some(crate::branch::BranchInfo {
                 parent: shard0_ns.clone(),
@@ -593,6 +598,7 @@ mod tests {
                     key_bounds: None,
                     arrival: None,
                     level: None,
+                    row_ids: None,
                 }],
                 branch: Some(crate::branch::BranchInfo {
                     parent: root_ns.clone(),

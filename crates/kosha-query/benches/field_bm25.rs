@@ -91,6 +91,7 @@ fn build(root: &Path, docs: usize, field_index: bool) -> (Manifest, f64, u64) {
             key_bounds: None,
             arrival: None,
             level: None,
+            row_ids: None,
         });
     }
     let build_secs = start.elapsed().as_secs_f64();

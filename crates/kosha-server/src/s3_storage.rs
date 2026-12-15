@@ -6327,6 +6327,7 @@ mod error_path_tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
