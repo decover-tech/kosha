@@ -638,6 +638,18 @@ impl Collector for ScrapeCollector {
                  mappings; Linux only, else 0).",
                 memory.process_resident_anon,
             ),
+            (
+                "kosha_doc_ids_mapped_bytes",
+                "Bytes of doc_store.offsets mapped by open readers (KOSHA_DOC_IDS_MMAP=1): \
+                 page cache, not heap; 0 with the flag off.",
+                kosha_segment::doc_ids_mapped_bytes(),
+            ),
+            (
+                "kosha_doc_ids_evicted_mapped_bytes",
+                "Of those, bytes the disk cache removed while still mapped: disk still in \
+                 use until the readers drop, counted against the disk cache's budget.",
+                kosha_segment::doc_ids_evicted_mapped_bytes(),
+            ),
         ] {
             let gauge = ConstGauge::new(value);
             gauge.encode(encoder.encode_descriptor(name, help, None, gauge.metric_type())?)?;
@@ -1639,6 +1651,8 @@ pub(crate) mod tests {
             "kosha_tenant_rejections_total",
             "kosha_process_resident_bytes",
             "kosha_process_resident_anon_bytes",
+            "kosha_doc_ids_mapped_bytes",
+            "kosha_doc_ids_evicted_mapped_bytes",
             "kosha_allocator_bytes",
         ] {
             assert!(names.contains(name), "{name} missing from {names:?}");

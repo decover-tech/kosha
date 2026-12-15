@@ -159,6 +159,7 @@ See `k8s/README.md` ("Encryption at rest") for an IAM policy and a StorageClass 
 | `KOSHA_DICT_BLOCK_CACHE_MAX_BYTES` | Decoded v9 blocked-dictionary block LRU, **per open segment**; `0` disables (`kosha-segment`) | `4194304` (4 MiB) | bytes |
 | `KOSHA_VECTOR_POSTINGS_CACHE_MAX_BYTES` | Decoded vector-postings LRU, **one budget for the whole process** (every open segment's postings in one LRU); also counted in `KOSHA_SEGMENT_LIVE_MAX_BYTES`. Keep it a stated share of that watermark; `0` disables | `536870912` (512 MiB) | bytes |
 | `KOSHA_SPAN_LISTING_CACHE` | Cache each `*.spans` directory's listing in memory, valid while the directory's modification time is unchanged (a span is added by a rename and removed by an unlink, and both change it). Saves a `read_dir` and a stat per span on every ranged local read of a segment warmed by ranged fetches. `0`, `off` or `false` lists the directory every time | `1` | bool |
+| `KOSHA_DOC_IDS_MMAP` | Read each open segment's document ids (and record spans) from a read-only memory map of `doc_store.offsets` instead of holding the ids in the heap. The ids then live in the OS page cache, which the kernel can reclaim under memory pressure; the segment cache charges 8 B per document instead of 8 B plus the id bytes, and `doc_ids_mapped_bytes` reports the mapped total. Costs ~6 ns more per id read (UTF-8 is re-checked on each read). A mapped sidecar the disk cache evicts keeps its disk blocks until the reader drops. Unix only (`kosha-segment`) | `0` | bool |
 
 ## Hydration (fetching segments from S3)
 

@@ -647,10 +647,13 @@ impl Cache {
         self.max_bytes
     }
 
-    /// Tracked bytes above the bound (0 within it, or unbounded).
+    /// Tracked bytes above the bound (0 within it, or unbounded). Removed
+    /// files still held open on disk ([`kosha_core::removed_local_bytes_held`])
+    /// count against the bound.
     pub fn over_budget_bytes(&self) -> u64 {
-        self.max_bytes
-            .map_or(0, |max| self.total_size().saturating_sub(max))
+        self.max_bytes.map_or(0, |max| {
+            (self.total_size() + kosha_core::removed_local_bytes_held()).saturating_sub(max)
+        })
     }
 
     /// The configured opt-in policy, if any (`None` = per-tenant LRU).
@@ -1164,6 +1167,11 @@ impl Cache {
         let Some(max) = self.max_bytes else {
             return pass;
         };
+        // Removed files still held open (mapped) occupy disk the tracked
+        // total no longer counts: they count against the budget until
+        // released. Re-read each round, as this pass's own evictions can
+        // add to it.
+        let budget = || max.saturating_sub(kosha_core::removed_local_bytes_held());
         let _running = match self.eviction_pass.try_lock() {
             Ok(guard) => guard,
             Err(TryLockError::Poisoned(e)) => e.into_inner(),
@@ -1178,7 +1186,7 @@ impl Cache {
         let mut freed_deferred = false;
         let mut failed = 0u32;
         loop {
-            if self.total_bytes.load(Ordering::Relaxed) <= max {
+            if self.total_bytes.load(Ordering::Relaxed) <= budget() {
                 break;
             }
             let room = max_files.map_or(VICTIM_BATCH, |limit| {
@@ -1187,7 +1195,7 @@ impl Cache {
             if room == 0 {
                 break;
             }
-            let batch = self.select_victims(max, protect, &mut scan, room as usize);
+            let batch = self.select_victims(budget(), protect, &mut scan, room as usize);
             pass.forgotten += self.settle_empty(batch.empty);
             for (key, _) in batch.victims {
                 match self.evict_victim(&key) {
@@ -1223,14 +1231,15 @@ impl Cache {
                     rewalked = true;
                     continue;
                 }
-                pass.stuck = self.total_bytes.load(Ordering::Relaxed) > max && !deferred_progress;
+                pass.stuck =
+                    self.total_bytes.load(Ordering::Relaxed) > budget() && !deferred_progress;
                 break;
             }
             // Let a lookup or write that queued behind this batch in.
             std::thread::yield_now();
         }
         let now = self.total_bytes.load(Ordering::Relaxed);
-        let over = now > max;
+        let over = now > budget();
         // "Over budget" is reported once nothing more could go; a pass
         // that only reached its file limit leaves the rest to the next.
         if over && !pass.stuck {
