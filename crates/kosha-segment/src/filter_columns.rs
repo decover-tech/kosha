@@ -593,6 +593,14 @@ impl StringColumn {
         }
     }
 
+    /// The one document holding term `ord`, when exactly one does (such a
+    /// term is stored as its 4-byte doc_seq, never as a bitmap).
+    pub fn single_doc(&self, ord: u32) -> Option<u32> {
+        <[u8; 4]>::try_from(self.term_bytes(ord))
+            .ok()
+            .map(u32::from_le_bytes)
+    }
+
     /// Documents holding at least one value.
     pub fn present(&self) -> &RoaringBitmap {
         &self.present
