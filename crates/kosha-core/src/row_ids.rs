@@ -250,7 +250,10 @@ mod tests {
         // One byte per id after the first: the arrival-order case.
         assert!(bytes.len() <= 8 + 4 + consecutive.len(), "{}", bytes.len());
         assert_eq!(decode_row_ids(&bytes).unwrap(), consecutive);
-        assert_eq!(decode_row_ids(&encode_row_ids(&[])).unwrap(), Vec::<u64>::new());
+        assert_eq!(
+            decode_row_ids(&encode_row_ids(&[])).unwrap(),
+            Vec::<u64>::new()
+        );
     }
 
     #[test]
@@ -271,8 +274,10 @@ mod tests {
     fn manifest(docs: &[u32]) -> crate::Manifest {
         let mut m = crate::Manifest::empty(3);
         for (i, &n) in docs.iter().enumerate() {
-            m.segments
-                .push(crate::ManifestEntry::new(crate::SegmentId(format!("s{i}")), n));
+            m.segments.push(crate::ManifestEntry::new(
+                crate::SegmentId(format!("s{i}")),
+                n,
+            ));
         }
         m
     }
@@ -320,7 +325,11 @@ mod tests {
         // binary) still never hands out an id below a live span or the
         // coverage of a built index.
         let mut m = manifest(&[4]);
-        m.segments[0].row_ids = Some(RowIdSpan { lo: 90, hi: 99, f: true });
+        m.segments[0].row_ids = Some(RowIdSpan {
+            lo: 90,
+            hi: 99,
+            f: true,
+        });
         m.vector_indexes.insert(
             "v".into(),
             VectorIndexRef {
@@ -364,7 +373,10 @@ mod tests {
         assert!(!m.row_ids_wanted(), "switch off");
         set_namespace_ivf_enabled_for_tests(None);
         let json = serde_json::to_string(m.schema.as_ref().unwrap()).unwrap();
-        assert!(json.contains(r#""vector_index":{"mode":"shadow"}"#), "{json}");
+        assert!(
+            json.contains(r#""vector_index":{"mode":"shadow"}"#),
+            "{json}"
+        );
     }
 
     #[test]

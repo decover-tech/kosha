@@ -579,7 +579,9 @@ impl NamespaceIvf {
             return Err(corrupt("top.bin length"));
         }
         let centroids = le_f32s(&bytes[28..cents_end]);
-        let cell_clusters = (0..cells).map(|c| le_u32(bytes, cents_end + c * 8)).collect();
+        let cell_clusters = (0..cells)
+            .map(|c| le_u32(bytes, cents_end + c * 8))
+            .collect();
         Ok(Self {
             dim,
             cells,
@@ -633,9 +635,9 @@ impl CellHeader {
         for c in 0..clusters {
             let r = &bytes[16 + c * rec..16 + (c + 1) * rec];
             header.centroids.extend(le_f32s(&r[..dim * 4]));
-            header
-                .radius
-                .push(f32::from_le_bytes(r[dim * 4..dim * 4 + 4].try_into().unwrap()));
+            header.radius.push(f32::from_le_bytes(
+                r[dim * 4..dim * 4 + 4].try_into().unwrap(),
+            ));
             header.start.push(le_u32(r, dim * 4 + 4));
             header.count.push(le_u32(r, dim * 4 + 8));
         }
@@ -760,7 +762,11 @@ impl CellSource for LocalCells {
     }
 
     fn read(&self, cell: u32, f32: bool, offset: u64, len: usize) -> Result<Vec<u8>, KoshaError> {
-        let name = if f32 { cell_f32_file(cell) } else { cell_file(cell) };
+        let name = if f32 {
+            cell_f32_file(cell)
+        } else {
+            cell_file(cell)
+        };
         read_at(&self.path(&name)?, offset, len)
     }
 }
@@ -895,7 +901,12 @@ pub fn probe(
         if count == 0 {
             continue;
         }
-        let bytes = src.read(c, false, h.entries_offset + start as u64 * rec as u64, count * rec)?;
+        let bytes = src.read(
+            c,
+            false,
+            h.entries_offset + start as u64 * rec as u64,
+            count * rec,
+        )?;
         stats.bytes_scanned += bytes.len() as u64;
         for (j, e) in bytes.chunks_exact(rec).enumerate() {
             stats.entries_scanned += 1;
@@ -915,7 +926,10 @@ pub fn probe(
             };
             if heap.len() < keep {
                 heap.push(cand);
-            } else if heap.peek().is_some_and(|w| cand.cmp(w) == std::cmp::Ordering::Less) {
+            } else if heap
+                .peek()
+                .is_some_and(|w| cand.cmp(w) == std::cmp::Ordering::Less)
+            {
                 heap.pop();
                 heap.push(cand);
             }
@@ -1025,7 +1039,11 @@ mod tests {
         let centre = i % 48;
         (0..DIM)
             .map(|j| {
-                let c = if (centre as usize + j) % 6 == 0 { 1.0 } else { 0.0 };
+                let c = if (centre as usize + j) % 6 == 0 {
+                    1.0
+                } else {
+                    0.0
+                };
                 c + 0.25 * next()
             })
             .collect()
@@ -1065,12 +1083,19 @@ mod tests {
                     vec![Field::vector("v", vector(doc))],
                 );
                 // Segment 2 is a "merge": its ids are a permutation.
-                ids.push(if s == 2 { 10_000 + (q as u64 * 7919) % n as u64 } else { doc });
+                ids.push(if s == 2 {
+                    10_000 + (q as u64 * 7919) % n as u64
+                } else {
+                    doc
+                });
             }
             w.finalize(Bm25Params::default()).unwrap();
             let span = if s == 2 {
-                fs::write(dir.join(ROW_IDS_FILE), kosha_core::row_ids::encode_row_ids(&ids))
-                    .unwrap();
+                fs::write(
+                    dir.join(ROW_IDS_FILE),
+                    kosha_core::row_ids::encode_row_ids(&ids),
+                )
+                .unwrap();
                 RowIdSpan {
                     lo: *ids.iter().min().unwrap(),
                     hi: *ids.iter().max().unwrap(),
@@ -1110,7 +1135,12 @@ mod tests {
         }
     }
 
-    fn exact(live: &[(u64, Vec<f32>)], q: &[f32], k: usize, accept: impl Fn(u64) -> bool) -> Vec<u64> {
+    fn exact(
+        live: &[(u64, Vec<f32>)],
+        q: &[f32],
+        k: usize,
+        accept: impl Fn(u64) -> bool,
+    ) -> Vec<u64> {
         let mut qn = q.to_vec();
         normalize_in_place(&mut qn);
         let mut all: Vec<(f32, u64)> = live
@@ -1127,7 +1157,10 @@ mod tests {
             .unwrap()
             .map(|e| {
                 let e = e.unwrap();
-                (e.file_name().into_string().unwrap(), fs::read(e.path()).unwrap())
+                (
+                    e.file_name().into_string().unwrap(),
+                    fs::read(e.path()).unwrap(),
+                )
             })
             .collect();
         out.sort();
@@ -1153,8 +1186,14 @@ mod tests {
             let h = src.header(cell).unwrap();
             let n: u32 = h.count.iter().sum();
             let rec = 12 + DIM;
-            let bytes = src.read(cell, false, h.entries_offset, n as usize * rec).unwrap();
-            seen.extend(bytes.chunks_exact(rec).map(|e| u64::from_le_bytes(e[..8].try_into().unwrap())));
+            let bytes = src
+                .read(cell, false, h.entries_offset, n as usize * rec)
+                .unwrap();
+            seen.extend(
+                bytes
+                    .chunks_exact(rec)
+                    .map(|e| u64::from_le_bytes(e[..8].try_into().unwrap())),
+            );
         }
         seen.sort_unstable();
         let mut want: Vec<u64> = c.live.iter().map(|(r, _)| *r).collect();
@@ -1177,7 +1216,11 @@ mod tests {
         let accept = |r: u64| r % 8 == 1;
         for qi in 0..40u64 {
             let q = vector(100_000 + qi);
-            let params = ProbeParams { k, budget: 8, filter_scale: 1.0 };
+            let params = ProbeParams {
+                k,
+                budget: 8,
+                filter_scale: 1.0,
+            };
             let (got, stats) = probe(&ivf, &src, &q, &params, None).unwrap();
             // Scores are exact cosine similarities of the stored vectors.
             for (rid, sim) in &got {
@@ -1194,11 +1237,24 @@ mod tests {
 
             // Few clusters per cell here, so the widening shows at a small
             // budget: 2 x 8 clusters is ~2 cells, x8 for the filter is all.
-            let small = ProbeParams { budget: 2, k: 2, filter_scale: 1.0 };
+            let small = ProbeParams {
+                budget: 2,
+                k: 2,
+                filter_scale: 1.0,
+            };
             let narrow = probe(&ivf, &src, &q, &small, Some(&accept)).unwrap().1;
-            let widened = ProbeParams { filter_scale: 8.0, ..small };
-            wide_cells += probe(&ivf, &src, &q, &widened, Some(&accept)).unwrap().1.cells_probed;
-            let wide_params = ProbeParams { filter_scale: 8.0, ..params };
+            let widened = ProbeParams {
+                filter_scale: 8.0,
+                ..small
+            };
+            wide_cells += probe(&ivf, &src, &q, &widened, Some(&accept))
+                .unwrap()
+                .1
+                .cells_probed;
+            let wide_params = ProbeParams {
+                filter_scale: 8.0,
+                ..params
+            };
             let (fgot, _) = probe(&ivf, &src, &q, &wide_params, Some(&accept)).unwrap();
             assert!(fgot.iter().all(|(r, _)| accept(*r)));
             narrow_cells += narrow.cells_probed;
@@ -1221,7 +1277,11 @@ mod tests {
         let mut a = kosha_core::ManifestEntry::new(SegmentId("a".into()), 5);
         a.row_ids = RowIdSpan::implicit(100, 5);
         let mut b = kosha_core::ManifestEntry::new(SegmentId("b".into()), 3);
-        b.row_ids = Some(RowIdSpan { lo: 98, hi: 300, f: true });
+        b.row_ids = Some(RowIdSpan {
+            lo: 98,
+            hi: 300,
+            f: true,
+        });
         let c = kosha_core::ManifestEntry::new(SegmentId("c".into()), 3);
         m.segments = vec![a, b, c];
         let r = RowIdResolver::new(&m);
