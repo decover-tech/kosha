@@ -8139,17 +8139,37 @@ impl Indexer {
                 // A schema set on this writer since its last publication
                 // wins (it is the newer admin action); otherwise keep the
                 // remote's, which may carry another writer's change.
-                schema: if state.manifest.schema != base.schema {
-                    state.manifest.schema.clone()
-                } else {
-                    remote.schema.clone()
-                },
+                // G2 phase B: a user layout change (either side) beats a
+                // system one (learned key, rewrite epoch/quantiles), and a
+                // system change never overwrites a concurrent user schema;
+                // see `NamespaceSchema::merge_on_rebase`.
+                schema: kosha_core::NamespaceSchema::merge_on_rebase(
+                    base.schema.as_ref(),
+                    state.manifest.schema.as_ref(),
+                    remote.schema.as_ref(),
+                ),
                 retired: Default::default(),
                 // Fixed once set (#207): whichever side set it.
                 shards: state.manifest.shards.or(remote.shards),
                 ..Default::default()
             };
             let mut manifest = manifest;
+            // Segments this writer sorted under a layout the merge did not
+            // keep (a dropped system change) are no longer sorted under the
+            // namespace's layout: they become legacy and are rewritten.
+            let local_layout = state
+                .manifest
+                .schema
+                .as_ref()
+                .and_then(|s| s.layout.as_ref());
+            let kept_layout = manifest.schema.as_ref().and_then(|s| s.layout.as_ref());
+            if local_layout != kept_layout {
+                for entry in manifest.segments.iter_mut() {
+                    if !remote_ids.contains(&entry.segment_id) {
+                        entry.level = None;
+                    }
+                }
+            }
             manifest.retain_listed_segment_homes();
             (manifest, tombstones, RebaseOutcome::Rebased)
         } else {

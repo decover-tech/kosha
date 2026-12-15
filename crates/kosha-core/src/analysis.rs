@@ -1283,6 +1283,82 @@ impl NamespaceSchema {
         }))
     }
 
+    /// Whether going from `before` to `after` is a *system* layout change:
+    /// a learned key applied, or the epoch / quantiles of the same key
+    /// advanced by a rewrite. Anything else (a pin, `disabled`, a curve or
+    /// ratio set) is a user change.
+    pub fn is_system_layout_change(
+        before: Option<&LayoutConfig>,
+        after: Option<&LayoutConfig>,
+    ) -> bool {
+        match (before, after) {
+            (_, Some(a)) if matches!(a.source, KeySource::Learned { .. }) && !a.disabled => {
+                // Learned over nothing, over learned, or the same key's
+                // epoch/quantiles moving on.
+                before.is_none_or(|b| !b.is_override() || (b.key == a.key && b.source == a.source))
+            }
+            (Some(b), Some(a)) => {
+                b.key == a.key
+                    && b.source == a.source
+                    && b.disabled == a.disabled
+                    && b.curve == a.curve
+                    && b.size_ratio == a.size_ratio
+            }
+            _ => false,
+        }
+    }
+
+    /// The schema a rebase keeps when this writer's schema went from `base`
+    /// to `local` while the remote's went from `base` to `remote`.
+    ///
+    /// Everything but `layout`: the local change wins when there is one
+    /// (the newer admin action on this writer, as before), else the remote.
+    /// `layout`: a user change (either side) beats a system change (a
+    /// learned key or a rewrite's epoch/quantiles); two system changes keep
+    /// the remote's; one change wins over none. A merged layout that does
+    /// not validate against the merged fields is dropped for the other
+    /// side's, so the result always resolves.
+    pub fn merge_on_rebase(
+        base: Option<&NamespaceSchema>,
+        local: Option<&NamespaceSchema>,
+        remote: Option<&NamespaceSchema>,
+    ) -> Option<NamespaceSchema> {
+        let rest = |s: Option<&NamespaceSchema>| {
+            s.map(|s| NamespaceSchema {
+                layout: None,
+                ..s.clone()
+            })
+        };
+        let layout = |s: Option<&NamespaceSchema>| s.and_then(|s| s.layout.clone());
+        let (b_rest, l_rest, r_rest) = (rest(base), rest(local), rest(remote));
+        let (b_lay, l_lay, r_lay) = (layout(base), layout(local), layout(remote));
+        let merged_rest = if l_rest != b_rest { l_rest } else { r_rest };
+        let local_changed = l_lay != b_lay;
+        let remote_changed = r_lay != b_lay;
+        let local_system = Self::is_system_layout_change(b_lay.as_ref(), l_lay.as_ref());
+        let remote_system = Self::is_system_layout_change(b_lay.as_ref(), r_lay.as_ref());
+        let (first, second) = match (local_changed, remote_changed) {
+            (true, false) => (l_lay, r_lay),
+            (false, _) => (r_lay, l_lay),
+            (true, true) if local_system && !remote_system => (r_lay, l_lay),
+            (true, true) if !local_system && remote_system => (l_lay, r_lay),
+            (true, true) if local_system => (r_lay, l_lay),
+            (true, true) => (l_lay, r_lay),
+        };
+        let mut merged = merged_rest?;
+        for candidate in [first, second, None] {
+            merged.layout = candidate;
+            if merged
+                .layout
+                .as_ref()
+                .is_none_or(|l| l.validate(&merged).is_ok())
+            {
+                break;
+            }
+        }
+        Some(merged)
+    }
+
     /// `incoming` as it should be stored over `self`: a schema sent without
     /// `layout` keeps whatever layout is in place (learned, declared or
     /// disabled). Clients that know nothing of layouts (e.g. the Decover
@@ -1698,6 +1774,95 @@ pub fn segment_query_chains(analysis: Option<&SegmentAnalysis>) -> Vec<AnalyzerS
 
 #[cfg(test)]
 mod tests {
+    /// G2 phase B: a rebase keeps user schema and layout changes over the
+    /// system's (learned key, rewrite epoch/quantiles), on either side.
+    #[test]
+    fn merge_on_rebase_prefers_user_changes_over_system_layout_changes() {
+        let learned = |key: &str, epoch: u32| LayoutConfig {
+            key: vec![key.into()],
+            source: KeySource::Learned {
+                applied_at_ms: 1,
+                evidence: None,
+            },
+            epoch,
+            ..Default::default()
+        };
+        let declared = |key: &str| LayoutConfig {
+            key: vec![key.into()],
+            ..Default::default()
+        };
+        let with = |layout: Option<LayoutConfig>, analyzer: &str| NamespaceSchema {
+            layout,
+            default_analyzer: vec![analyzer.into()],
+            ..Default::default()
+        };
+        let merge = |b: &NamespaceSchema, l: &NamespaceSchema, r: &NamespaceSchema| {
+            NamespaceSchema::merge_on_rebase(Some(b), Some(l), Some(r)).unwrap()
+        };
+        let base = with(None, "standard");
+        // Local learned key + remote user analyzer change: both kept.
+        let got = merge(
+            &base,
+            &with(Some(learned("a", 0)), "standard"),
+            &with(None, "simple"),
+        );
+        assert_eq!(got, with(Some(learned("a", 0)), "simple"));
+        // Remote user disables while local learned: disabled wins.
+        let disabled = LayoutConfig {
+            disabled: true,
+            ..Default::default()
+        };
+        let got = merge(
+            &base,
+            &with(Some(learned("a", 0)), "standard"),
+            &with(Some(disabled.clone()), "standard"),
+        );
+        assert_eq!(got.layout, Some(disabled));
+        // Local rewrite bumps the epoch of a declared key; remote user pins
+        // another key: the pin wins.
+        let base_d = with(Some(declared("a")), "standard");
+        let bumped = LayoutConfig {
+            epoch: 1,
+            ..declared("a")
+        };
+        assert!(NamespaceSchema::is_system_layout_change(
+            Some(&declared("a")),
+            Some(&bumped)
+        ));
+        let got = merge(
+            &base_d,
+            &with(Some(bumped.clone()), "standard"),
+            &with(Some(declared("b")), "standard"),
+        );
+        assert_eq!(got.layout, Some(declared("b")));
+        // Both system changes: the remote's.
+        let got = merge(
+            &base,
+            &with(Some(learned("a", 0)), "standard"),
+            &with(Some(learned("b", 0)), "standard"),
+        );
+        assert_eq!(got.layout, Some(learned("b", 0)));
+        // Local user analyzer change + remote learned key: both kept.
+        let got = merge(
+            &base,
+            &with(None, "simple"),
+            &with(Some(learned("b", 0)), "standard"),
+        );
+        assert_eq!(got, with(Some(learned("b", 0)), "simple"));
+        // A merged layout that no longer validates is dropped.
+        let mut store_only = with(None, "standard");
+        store_only.honours_indexed = true;
+        store_only.fields.insert(
+            "a".into(),
+            serde_json::from_value(serde_json::json!({"indexed": false})).unwrap(),
+        );
+        let got = merge(&base, &with(Some(learned("a", 0)), "standard"), &store_only);
+        assert_eq!(got.layout, None);
+        // Only one side changed: unchanged behaviour.
+        let got = merge(&base_d, &base_d, &with(Some(bumped.clone()), "standard"));
+        assert_eq!(got.layout, Some(bumped));
+    }
+
     #[test]
     fn paths_inside_a_store_only_container_are_store_only() {
         let config = AnalysisConfig {
