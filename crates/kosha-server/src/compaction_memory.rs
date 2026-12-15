@@ -21,14 +21,17 @@
 //! - a group that cannot fit even with two inputs runs its two first inputs
 //!   alone: it waits until no other group holds memory and blocks new ones
 //!   while it runs (the smallest merge that still makes progress; the
-//!   planner would otherwise pick the same group forever).
+//!   planner would otherwise pick the same group forever). Its estimate is
+//!   above the budget, so it may still be OOM-killed: admission makes that
+//!   the only merge on the pod, it cannot make the merge smaller.
 //!
 //! Budget: `KOSHA_COMPACTION_MEMORY_BUDGET_BYTES` when set (`0` turns
 //! admission off). Unset, inside a cgroup: the memory limit, minus
-//! [`HEADROOM_DIVISOR`] of it, minus the process's resident anonymous memory
-//! with no group running (re-sampled at every admission; while groups run,
-//! resident growth beyond their reservations counts too). Outside a cgroup
-//! with no explicit budget admission is off.
+//! [`HEADROOM_DIVISOR`] of it, minus the memory the process uses with no
+//! group running (resident anonymous memory minus jemalloc's resident but
+//! unused pages; re-sampled at every admission; while groups run, use beyond
+//! their reservations counts too). Outside a cgroup with no explicit budget
+//! admission is off.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Condvar, Mutex};
@@ -81,9 +84,9 @@ const UNKNOWN_INPUT_BYTES: u64 = kosha_write::compaction::DEFAULT_MAX_MERGED_SEG
 /// Headroom kept below the cgroup limit: 1/10, the kernel's default
 /// `vm.dirty_background_ratio`. Dirty page cache from writing the merged
 /// output (vector.idx, doc_vectors.bin) is charged to the cgroup and stays
-/// around that level before writeback catches up; jemalloc pages freed by a
-/// finished group stay resident for its 10 s decay and are already in the
-/// resident baseline.
+/// around that level before writeback catches up. jemalloc pages a finished
+/// group freed stay resident for the 10 s decay; the baseline leaves them
+/// out (`in_use_bytes`) because the next merge reuses them.
 pub(crate) const HEADROOM_DIVISOR: u64 = 10;
 
 /// How often a waiting group re-checks whether the pod is shutting down.
@@ -322,6 +325,8 @@ pub(crate) struct MemoryReservation<'a> {
     metrics: &'a AdmissionMetrics,
     bytes: u64,
     exclusive: bool,
+    /// The budget it was admitted against (`u64::MAX` when admission is off).
+    budget: u64,
 }
 
 impl Drop for MemoryReservation<'_> {
@@ -342,6 +347,10 @@ impl MemoryReservation<'_> {
     pub(crate) fn bytes(&self) -> u64 {
         self.bytes
     }
+
+    pub(crate) fn budget(&self) -> u64 {
+        self.budget
+    }
 }
 
 /// What admission decided for one planned group.
@@ -354,12 +363,19 @@ pub(crate) enum GroupAdmission<'a> {
     Draining,
 }
 
-fn resident_bytes() -> u64 {
+/// Memory the process is using now: its resident anonymous set minus the
+/// pages jemalloc holds resident but unused (`resident - active`: dirty
+/// pages a finished merge freed, kept until the 10 s decay, which the next
+/// merge's allocations reuse). Without counting them out, the budget right
+/// after a merge would count that merge's peak a second time. Where the
+/// process set is not reported (macOS), jemalloc `active`.
+fn in_use_bytes() -> u64 {
     let stats = crate::memory::stats();
+    let unused = stats.allocator_resident.saturating_sub(stats.active);
     if stats.process_resident_anon > 0 {
-        stats.process_resident_anon
+        stats.process_resident_anon.saturating_sub(unused)
     } else {
-        stats.allocator_resident
+        stats.active
     }
 }
 
@@ -372,11 +388,11 @@ impl CompactionMemory {
             BudgetSource::Fixed(b) => format!("compaction memory admission: budget {b} B"),
             BudgetSource::Cgroup(l) => format!(
                 "compaction memory admission: budget = cgroup limit {l} B minus 1/{HEADROOM_DIVISOR} \
-                 headroom minus idle resident"
+                 headroom minus memory in use"
             ),
         };
         println!("{line}");
-        Self::with_source(source, resident_bytes)
+        Self::with_source(source, in_use_bytes)
     }
 
     fn with_source(source: BudgetSource, resident: fn() -> u64) -> Self {
@@ -422,10 +438,12 @@ impl CompactionMemory {
         self.ledger.lock().unwrap().queue.len()
     }
 
-    /// Bytes groups may reserve together. Re-samples resident memory every
+    /// Bytes groups may reserve together. Re-samples in-use memory every
     /// call: with no group running it is the idle baseline; with groups
-    /// running, resident growth beyond what they reserved (another
-    /// component growing) raises the baseline too.
+    /// running, `in_use - reserved` above that baseline (another component
+    /// growing) raises it too. Blind spot: while running groups are still
+    /// below their reservation, their unused share hides the same amount
+    /// of growth elsewhere until they reach their peak.
     fn budget_locked(&self, ledger: &mut Ledger) -> Option<u64> {
         match *self.source.lock().unwrap() {
             BudgetSource::Disabled => None,
@@ -457,11 +475,26 @@ impl CompactionMemory {
     /// at the head of the queue when it fits beside the running groups (or
     /// none runs); an `exclusive` one only when no group runs, and it then
     /// keeps every other group out until released. Returns `None` when
-    /// `draining()` turns true while waiting.
+    /// `draining()` turns true while waiting. Production goes through
+    /// [`Self::admit_group`] -> [`Self::reserve_with`].
+    #[cfg(test)]
     fn reserve<'a>(
         &'a self,
         bytes: u64,
         exclusive: bool,
+        metrics: &'a AdmissionMetrics,
+        draining: &dyn Fn() -> bool,
+    ) -> Option<(MemoryReservation<'a>, bool)> {
+        self.reserve_with(bytes, exclusive, None, metrics, draining)
+    }
+
+    /// [`Self::reserve`], deciding the first attempt on `first_budget`
+    /// (the sample the caller trimmed against) rather than a new one.
+    fn reserve_with<'a>(
+        &'a self,
+        bytes: u64,
+        exclusive: bool,
+        mut first_budget: Option<Option<u64>>,
         metrics: &'a AdmissionMetrics,
         draining: &dyn Fn() -> bool,
     ) -> Option<(MemoryReservation<'a>, bool)> {
@@ -472,7 +505,10 @@ impl CompactionMemory {
         let started = Instant::now();
         let mut waited = false;
         loop {
-            let budget = self.budget_locked(&mut ledger);
+            let budget = match first_budget.take() {
+                Some(sample) => sample,
+                None => self.budget_locked(&mut ledger),
+            };
             metrics.budget_bytes.set(budget.unwrap_or(0) as i64);
             let budget = budget.unwrap_or(u64::MAX);
             let head = ledger.queue.front() == Some(&ticket);
@@ -501,6 +537,7 @@ impl CompactionMemory {
                         metrics,
                         bytes,
                         exclusive,
+                        budget,
                     },
                     waited,
                 ));
@@ -532,6 +569,7 @@ impl CompactionMemory {
         metrics: &'a AdmissionMetrics,
         draining: &dyn Fn() -> bool,
     ) -> GroupAdmission<'a> {
+        // One sample decides the trim and the first admission attempt.
         let Some(budget) = self.budget() else {
             return GroupAdmission::Admitted(None);
         };
@@ -586,7 +624,7 @@ impl CompactionMemory {
             );
             (Outcome::Alone, true)
         };
-        match self.reserve(estimate, exclusive, metrics, draining) {
+        match self.reserve_with(estimate, exclusive, Some(Some(budget)), metrics, draining) {
             Some((reservation, waited)) => {
                 metrics.admitted(if waited && outcome == Outcome::Immediate {
                     Outcome::Waited

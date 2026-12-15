@@ -75,7 +75,7 @@ plus `+Inf`.
 | `kosha_compaction_memory_wait_seconds_total` | counter | none | Time merge groups spent queued for compaction memory |
 | `kosha_compaction_memory_waiters` | gauge | none | Merge groups queued for compaction memory now |
 | `kosha_compaction_memory_reserved_bytes` | gauge | none | Estimated peak bytes reserved by the merge groups running now |
-| `kosha_compaction_memory_budget_bytes` | gauge | none | Bytes running merge groups could reserve together at the last admission: the explicit budget, or the cgroup limit minus 1/10 headroom minus resident memory not reserved by a group. 0 when admission is off |
+| `kosha_compaction_memory_budget_bytes` | gauge | none | Bytes running merge groups could reserve together at the last admission: the explicit budget, or the cgroup limit minus 1/10 headroom minus the memory in use outside running groups (resident anonymous less jemalloc's unused resident pages). 0 when admission is off |
 | `kosha_flush_queue_depth` | gauge | none | Namespaces whose write buffer filled and that wait for a background flush worker (`KOSHA_FLUSH_WORKERS`), including namespaces a worker put back because another thread was publishing them. Persistently above zero means the workers are behind; a namespace buffering twice its flush trigger is then flushed by the writing request itself |
 | `kosha_publication_lag_seconds_max` | gauge | none | Age of the oldest change this writer acknowledged but has not published yet, over its namespaces, at scrape time; 0 when every namespace is caught up. Writes to a namespace past `KOSHA_MAX_PUBLICATION_LAG_MS` get a retryable 429. A steady climb means publication (S3 upload or the control-store commit) is slower than the write rate |
 

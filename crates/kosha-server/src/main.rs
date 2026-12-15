@@ -22379,7 +22379,7 @@ fn compaction_pass_with(
                         ns.0,
                         plan.inputs.len(),
                         reservation.as_ref().map_or(0, |r| r.bytes()),
-                        state.compaction_memory.budget().unwrap_or(0),
+                        reservation.as_ref().map_or(0, |r| r.budget()),
                     );
                 }
                 reservation
