@@ -3067,9 +3067,17 @@ struct SegmentCeiling {
 
 /// Parsed term-maxima sidecars (G5b) per `(namespace, segment)`, so a new
 /// manifest version (every write) does not re-read them from disk. Bounded
-/// by bytes; the oldest entries go first. Segments are immutable under
-/// their id, so an entry never goes stale; a retired segment's entry just
-/// ages out.
+/// by bytes (sidecar plus both copies of its key); the least recently used
+/// entry goes first, so the segments every search of a namespace touches
+/// stay while retired ones age out. Segments are immutable under their id,
+/// so an entry never goes stale.
+///
+/// Sizing: ≈34 KB per segment at the default 1024 head terms, so the
+/// default 64 MiB holds ≈1,900 segments. A pod serving more segments than
+/// that across its hot namespaces re-reads sidecars (one local ≈10 KB file
+/// read each) on every manifest version whose ceilings are not cached yet —
+/// still no segment open. Raise `KOSHA_TERM_MAXIMA_CACHE_BYTES` or lower
+/// the head (`KOSHA_SEGMENT_TERM_MAXIMA=<n>`) for such pods.
 struct TermMaximaCache {
     max_bytes: usize,
     inner: Mutex<TermMaximaEntries>,
@@ -3077,9 +3085,23 @@ struct TermMaximaCache {
 
 #[derive(Default)]
 struct TermMaximaEntries {
-    map: HashMap<(String, String), Arc<kosha_segment::term_maxima::TermMaxima>>,
-    order: std::collections::VecDeque<(String, String)>,
+    /// Sidecar, its last-use tick and its accounted bytes.
+    map: HashMap<(String, String), (Arc<kosha_segment::term_maxima::TermMaxima>, u64, usize)>,
+    /// Last-use tick → key: the first entry is the least recently used.
+    order: std::collections::BTreeMap<u64, (String, String)>,
+    tick: u64,
     bytes: usize,
+}
+
+/// Bytes an entry costs: the sidecar plus its key, held twice (map and
+/// recency order), plus the per-entry bookkeeping.
+fn term_maxima_entry_bytes(
+    key: &(String, String),
+    value: &kosha_segment::term_maxima::TermMaxima,
+) -> usize {
+    value.heap_bytes()
+        + 2 * (key.0.len() + key.1.len() + std::mem::size_of::<(String, String)>())
+        + 64
 }
 
 /// Default byte budget of [`TermMaximaCache`]; `KOSHA_TERM_MAXIMA_CACHE_BYTES`.
@@ -3094,11 +3116,20 @@ impl TermMaximaCache {
     }
 
     fn get(&self, key: &(String, String)) -> Option<Arc<kosha_segment::term_maxima::TermMaxima>> {
-        self.inner.lock().unwrap().map.get(key).cloned()
+        let mut inner = self.inner.lock().unwrap();
+        inner.tick += 1;
+        let tick = inner.tick;
+        let TermMaximaEntries { map, order, .. } = &mut *inner;
+        let (value, last, _) = map.get_mut(key)?;
+        if let Some(k) = order.remove(last) {
+            order.insert(tick, k);
+        }
+        *last = tick;
+        Some(Arc::clone(value))
     }
 
     fn insert(&self, key: (String, String), value: Arc<kosha_segment::term_maxima::TermMaxima>) {
-        let size = value.heap_bytes();
+        let size = term_maxima_entry_bytes(&key, &value);
         if size > self.max_bytes {
             return;
         }
@@ -3107,29 +3138,33 @@ impl TermMaximaCache {
             return;
         }
         while inner.bytes + size > self.max_bytes {
-            let Some(oldest) = inner.order.pop_front() else {
+            let Some((_, lru)) = inner.order.pop_first() else {
                 break;
             };
-            if let Some(old) = inner.map.remove(&oldest) {
-                inner.bytes -= old.heap_bytes();
+            if let Some((_, _, old)) = inner.map.remove(&lru) {
+                inner.bytes -= old;
             }
         }
+        inner.tick += 1;
+        let tick = inner.tick;
         inner.bytes += size;
-        inner.order.push_back(key.clone());
-        inner.map.insert(key, value);
+        inner.order.insert(tick, key.clone());
+        inner.map.insert(key, (value, tick, size));
     }
 
     fn retain_namespaces(&self, keep: impl Fn(&str) -> bool) {
         let mut inner = self.inner.lock().unwrap();
-        let TermMaximaEntries { map, order, bytes } = &mut *inner;
-        map.retain(|key, value| {
+        let TermMaximaEntries {
+            map, order, bytes, ..
+        } = &mut *inner;
+        map.retain(|key, (_, _, size)| {
             let kept = keep(&key.0);
             if !kept {
-                *bytes -= value.heap_bytes();
+                *bytes -= *size;
             }
             kept
         });
-        order.retain(|key| map.contains_key(key));
+        order.retain(|_, key| map.contains_key(key));
     }
 
     #[cfg(test)]
@@ -11037,13 +11072,21 @@ impl Searcher {
                     })
                     .sum();
                 // Counted per query term as read (duplicates included), so
-                // "one" means the WAND attempt gets exactly one source.
+                // "one" means the WAND attempt gets exactly one source. Under
+                // AND an absent term empties the segment (term-bloom prune or
+                // `missing_required_term`: 0 hits), so the present term's
+                // `df` is its count only when it is the query's only term;
+                // under OR the absent terms simply contribute nothing.
+                let operator = query.operator.unwrap_or(kosha_core::QueryOperator::And);
+                let count_is_df = operator == kosha_core::QueryOperator::Or || terms.len() == 1;
                 let mut present = terms
                     .iter()
                     .map(|term| &known[term.as_str()][index])
                     .filter(|ceiling| !matches!(ceiling, TermCeiling::Absent));
                 let sole_term_df = match (present.next(), present.next()) {
-                    (Some(TermCeiling::Frontier { df, .. }), None) => Some(u64::from(*df)),
+                    (Some(TermCeiling::Frontier { df, .. }), None) if count_is_df => {
+                        Some(u64::from(*df))
+                    }
                     _ => None,
                 };
                 SegmentCeiling {
@@ -33431,6 +33474,73 @@ mod corpus_stats_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// G5b regression (review of fe39e218): under AND, a segment holding
+    /// only one of the query's terms has no hit at all — its `df` must not
+    /// be reported as its count when it is skipped unopened.
+    #[test]
+    fn term_maxima_plan_and_query_counts_only_full_matches() {
+        let ns = NamespaceId("ns".into());
+        let dir = scratch("term-maxima-and-count");
+        let mut groups: Vec<Vec<Doc>> = (0..5)
+            .map(|g| {
+                (0..200)
+                    .map(|i| Doc {
+                        id: format!("alpha-only-{g}-{i:03}"),
+                        content: format!("alpha{}", " pad".repeat(20 + i % 7)),
+                        matter: "m0".into(),
+                    })
+                    .collect()
+            })
+            .collect();
+        groups.push(
+            (0..600)
+                .map(|i| Doc {
+                    id: format!("both-{i:03}"),
+                    content: format!("{}beta{}", "alpha ".repeat(5 + i % 3), " pad".repeat(i % 4)),
+                    matter: "m0".into(),
+                })
+                .collect(),
+        );
+        let (manifest, _) = write_segments_with_maxima(&dir, &ns.0, "s", &groups, 1, Some(64));
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        for (text, or) in [
+            ("alpha beta", false),
+            ("alpha beta", true),
+            ("alpha", false),
+        ] {
+            let mut q = query(text, 10);
+            if or {
+                // The OR join (which raises the floor) runs capped only; a
+                // cap no segment reaches keeps the budget unspent, so only
+                // the exact-count case can skip.
+                q.operator = Some(kosha_core::QueryOperator::Or);
+                q.exact_total_hits = Some(false);
+                q.total_hits_cap = Some(100_000);
+            }
+            let planned = Searcher::new(dir.clone()).with_term_maxima_plan(true);
+            let today = Searcher::new(dir.clone());
+            let (on, stats) =
+                pool.install(|| planned.search_with_stats(&ns, &manifest, &q, None).unwrap());
+            let off = pool.install(|| today.search(&ns, &manifest, &q, None).unwrap());
+            let label = format!("'{text}' or={or}");
+            same_page_exactly(&label, &on, &off);
+            assert_eq!(on.total_hits, off.total_hits, "{label}");
+            assert_eq!(on.total_hits_relation, off.total_hits_relation, "{label}");
+            if !or && text == "alpha beta" {
+                assert_eq!(off.total_hits, 600, "only the segment with both terms");
+                assert_eq!(stats.wand_segments_skipped_unopened, 0, "{label}");
+            } else {
+                // OR, and a one-term AND: the alpha-only segments' count is
+                // their df, so they still go unopened.
+                assert_eq!(stats.wand_segments_skipped_unopened, 5, "{label}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// G5b boundary: a count budget exactly spent (`counted == cap`) is not
     /// past it — a total of exactly `cap` is still reported `eq`, so no
     /// segment may be skipped as "count no longer matters".
@@ -33561,18 +33671,38 @@ mod corpus_stats_tests {
             assert!(size <= 64 + 32 * head as u64, "head {head}: {size} B");
             sizes.push((seg, parsed.heap_bytes()));
         }
-        let cache = TermMaximaCache::new(sizes[1].1 + sizes[0].1);
-        for (i, (seg, _)) in sizes.iter().enumerate() {
-            let parsed = Arc::new(
-                kosha_segment::term_maxima::TermMaxima::read(seg)
-                    .unwrap()
-                    .unwrap(),
-            );
-            cache.insert(("ns".into(), format!("s{i}")), parsed);
-            assert!(cache.bytes() <= sizes[1].1 + sizes[0].1);
-        }
+        // LRU by bytes, keys included: room for the two smaller sidecars.
+        let parsed: Vec<_> = sizes
+            .iter()
+            .map(|(seg, _)| {
+                Arc::new(
+                    kosha_segment::term_maxima::TermMaxima::read(seg)
+                        .unwrap()
+                        .unwrap(),
+                )
+            })
+            .collect();
+        let key = |i: usize| ("ns".to_string(), format!("s{i}"));
+        let cost = |i: usize| term_maxima_entry_bytes(&key(i), &parsed[i]);
+        assert!(cost(0) > parsed[0].heap_bytes(), "keys are counted");
+        let cache = TermMaximaCache::new(cost(0) + cost(1));
+        cache.insert(key(0), Arc::clone(&parsed[0]));
+        cache.insert(key(1), Arc::clone(&parsed[1]));
+        assert_eq!(cache.bytes(), cost(0) + cost(1));
         // The largest one does not fit next to anything: it is not cached.
-        assert!(cache.get(&("ns".into(), "s2".into())).is_none());
+        cache.insert(key(2), Arc::clone(&parsed[2]));
+        assert!(cache.get(&key(2)).is_none());
+        assert_eq!(cache.bytes(), cost(0) + cost(1));
+        // Recently used survives: touch s0, then a new s1-sized entry
+        // evicts s1 (least recently used), not s0.
+        assert!(cache.get(&key(0)).is_some());
+        cache.insert(key(3), Arc::clone(&parsed[1]));
+        assert!(cache.get(&key(0)).is_some(), "recently used kept");
+        assert!(cache.get(&key(1)).is_none(), "least recently used evicted");
+        assert!(cache.get(&key(3)).is_some());
+        assert!(cache.bytes() <= cost(0) + cost(1));
+        cache.retain_namespaces(|_| false);
+        assert_eq!(cache.bytes(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
