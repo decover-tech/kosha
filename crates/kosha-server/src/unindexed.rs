@@ -16,7 +16,11 @@
 //!    writer is at another one (a flush published between the snapshot and
 //!    the fetch), the query pod refreshes its manifest and asks again, a few
 //!    times, then fails the search rather than serve a result that misses or
-//!    double-counts the flushed documents.
+//!    double-counts the flushed documents. Equal numbers are not enough on
+//!    their own: a writer's unpublished local version can share its number
+//!    with a different manifest another pod published (a compaction), so the
+//!    internal route answers `stale` for an unpublished local version
+//!    (`UnindexedTail::base_published`).
 //! 3. The tail's documents are built into a transient segment with the
 //!    normal segment writer, the analysis chains of `V`'s schema and the
 //!    writer's BM25 parameters, and appended to a copy of the manifest. The
@@ -165,6 +169,17 @@ impl UnindexedCap {
         (self.max_bytes > 0 && bytes >= self.max_bytes)
             || self.max_docs.is_some_and(|max| docs >= max)
     }
+}
+
+/// Why a strong read's last tail attempt did not match its manifest.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mismatch {
+    /// Different versions (a publication in flight, a restarting writer).
+    Skew,
+    /// Equal numbers, but the writer's version is unpublished.
+    WriterUnpublished,
+    /// Equal numbers, but this node's own version is unpublished.
+    ReaderUnpublished,
 }
 
 /// A test hook standing in for the HTTP fetch of the ingest pod's tail:
@@ -1372,6 +1387,7 @@ impl AppState {
         };
         let mut wait = crate::instr_metrics::StrongWait::start();
         let mut last_mismatch = None;
+        let mut mismatch = Mismatch::Skew;
         let deadline = std::time::Instant::now() + publication_wait();
         let mut attempt = 0u32;
         loop {
@@ -1427,7 +1443,7 @@ impl AppState {
                     .cloned()
             };
             let known = cached.as_ref().map(|tail| tail.fingerprint.as_str());
-            let tail = self
+            let (tail, remote) = self
                 .fetch_unindexed_tail(namespace, base.version, known)
                 .map_err(|e| {
                     crate::ApiError::new(crate::ErrorCode::Unavailable, e.to_string())
@@ -1438,9 +1454,29 @@ impl AppState {
                         ))
                         .into_raw()
                 })?;
-            if tail.stale || tail.manifest_version != base.version {
+            // A tail from another process is relative to a stored manifest
+            // (its writer refuses an unpublished version), so this node's
+            // base must be the stored one too: an ingest pod that lost the
+            // namespace's lease still searches its own unpublished local
+            // version until it is fenced, which can share its number with
+            // the new holder's published one.
+            let reader_unpublished =
+                remote && self.indexer.published_version(namespace) != Some(base.version);
+            if tail.stale || tail.manifest_version != base.version || reader_unpublished {
                 waiting_since.get_or_insert_with(std::time::Instant::now);
                 last_mismatch = Some((tail.manifest_version, base.version));
+                // Same number, but one side's version is not the stored one
+                // the other holds (another pod published its own under it):
+                // a different reason to wait than a version skew.
+                mismatch = if tail.manifest_version != base.version {
+                    Mismatch::Skew
+                } else if tail.base_published == Some(false) {
+                    Mismatch::WriterUnpublished
+                } else if reader_unpublished {
+                    Mismatch::ReaderUnpublished
+                } else {
+                    Mismatch::Skew
+                };
                 if self.ingest_host.is_some() {
                     // The writer is ahead (a flush or delete published) or
                     // behind (restarting): re-read the stored manifest.
@@ -1463,6 +1499,7 @@ impl AppState {
             if required.is_some_and(|token| !snapshot.covers(token)) {
                 waiting_since.get_or_insert_with(std::time::Instant::now);
                 last_mismatch = Some((tail.manifest_version, base.version));
+                mismatch = Mismatch::Skew;
                 // Publication can advance without changing the cached tail's
                 // data. Refresh both sides before retrying its coverage proof.
                 if self.ingest_host.is_some() {
@@ -1559,24 +1596,46 @@ impl AppState {
         let Some(base) = self.indexer.manifest_shared(namespace) else {
             return Ok(None);
         };
+        let why = match mismatch {
+            Mismatch::Skew => None,
+            Mismatch::WriterUnpublished => Some(format!(
+                "the writer's manifest version {writer} is unpublished and shares only its \
+                 number with the stored version this node searches"
+            )),
+            Mismatch::ReaderUnpublished => Some(format!(
+                "this node's manifest version {local} is unpublished (it no longer writes the \
+                 namespace and has not been fenced yet) and shares only its number with the \
+                 writer's stored version"
+            )),
+        };
         self.consistency_fallbacks
-            .record(std::time::Instant::now(), || {
-                format!(
+            .record(std::time::Instant::now(), || match &why {
+                Some(why) => format!("namespace {}: {why} {instr_detail}", namespace.0),
+                None => format!(
                     "namespace {}: the writer is at manifest version {writer}, this node at \
-                 {local} {instr_detail}",
+                     {local} {instr_detail}",
                     namespace.0
-                )
+                ),
             });
         self.metrics.record_consistency_fallback();
         let mut view = plain(base);
         view.publication_wait = waited(waiting_since);
-        view.fallback = Some(format!(
-            "eventual: the writer of '{}' is at manifest version {writer} and this node \
-             searches version {local} (a publication is in progress or failing); \
-             searched published version {} without the unindexed tail",
-            crate::tenant_relative(&namespace.0),
-            view.base.version
-        ));
+        view.fallback = Some(match why {
+            Some(why) => format!(
+                "eventual: namespace '{}': {why} (another pod published under that number \
+                 and the unpublished side has not rebased and published yet); searched \
+                 version {} without the unindexed tail",
+                crate::tenant_relative(&namespace.0),
+                view.base.version
+            ),
+            None => format!(
+                "eventual: the writer of '{}' is at manifest version {writer} and this node \
+                 searches version {local} (a publication is in progress or failing); \
+                 searched published version {} without the unindexed tail",
+                crate::tenant_relative(&namespace.0),
+                view.base.version
+            ),
+        });
         Ok(Some(view))
     }
 
@@ -1611,9 +1670,12 @@ impl AppState {
         namespace: &NamespaceId,
         version: u64,
         known: Option<&str>,
-    ) -> Result<UnindexedTail, String> {
+    ) -> Result<(UnindexedTail, bool), String> {
         if let Some(fetch) = &self.unindexed.fetcher {
-            return fetch(namespace, version, known).map_err(|e| e.to_string());
+            // Stands in for the HTTP hop: a remote writer.
+            return fetch(namespace, version, known)
+                .map(|tail| (tail, true))
+                .map_err(|e| e.to_string());
         }
         // When multi-pod ingest records `holder_address` on the writer lease
         // row, route strong-read tail fetches straight to that shard's
@@ -1649,6 +1711,7 @@ impl AppState {
                 .indexer
                 .unindexed_tail(namespace, Some(version), known)
                 .map_err(|e| e.to_string())?
+                .map(|tail| (tail, false))
                 .ok_or_else(|| "the namespace is unknown to the writer".to_string());
         };
         let Some(key) = self.internal_service_key.as_deref() else {
@@ -1685,7 +1748,9 @@ impl AppState {
         if !status.is_success() {
             return Err(format!("ingest pod answered {status}: {body}"));
         }
-        serde_json::from_str(&body).map_err(|e| format!("malformed tail from the ingest pod: {e}"))
+        serde_json::from_str(&body)
+            .map(|tail| (tail, true))
+            .map_err(|e| format!("malformed tail from the ingest pod: {e}"))
     }
 
     /// Cache `tail` directly in memory for zero-disk inline scanning (#703).
@@ -1813,6 +1878,10 @@ impl AppState {
 /// `manifest_version` (the reader's version: on a mismatch only a `stale`
 /// marker is returned) and `if_none_match` (a fingerprint the reader holds:
 /// if still current only a `not_modified` marker is returned).
+///
+/// The reader holds only stored manifests, so a local version this writer
+/// has not published is answered `stale` even when its number matches
+/// ([`kosha_write::Indexer::published_unindexed_tail`]).
 pub fn handle_internal_unindexed(namespace: &str, query: &str, state: &AppState) -> String {
     if state.ingest_host.is_some() {
         return crate::api_error(
@@ -1839,10 +1908,11 @@ pub fn handle_internal_unindexed(namespace: &str, query: &str, state: &AppState)
         }
     }
     let namespace = NamespaceId(namespace.to_string());
-    let first =
-        state
-            .indexer
-            .unindexed_tail(&namespace, manifest_version, if_none_match.as_deref());
+    let first = state.indexer.published_unindexed_tail(
+        &namespace,
+        manifest_version,
+        if_none_match.as_deref(),
+    );
     // #756 / Phase V.1: if an indexer published a newer manifest ahead of this
     // ingest pod (`requested > local`), rebase the write manifest on demand so
     // strong reads succeed immediately instead of stalling 2 s and falling back
@@ -1853,12 +1923,27 @@ pub fn handle_internal_unindexed(namespace: &str, query: &str, state: &AppState)
                 && manifest_version.is_some_and(|wanted| wanted > tail.manifest_version) =>
         {
             let _ = state.refresh_write_manifest(&namespace);
-            state
-                .indexer
-                .unindexed_tail(&namespace, manifest_version, if_none_match.as_deref())
+            state.indexer.published_unindexed_tail(
+                &namespace,
+                manifest_version,
+                if_none_match.as_deref(),
+            )
         }
         other => other,
     };
+    // Refused because this writer's version is unpublished although its
+    // number matches: the reader waits for a publication, so make sure one
+    // is coming. Not every version bump queues one (a delete, a schema
+    // change), and a publication that conflicts with the version another
+    // pod published rebases onto it and publishes the next one.
+    if let Ok(Some(tail)) = &result {
+        if tail.stale
+            && tail.base_published == Some(false)
+            && manifest_version == Some(tail.manifest_version)
+        {
+            state.kick_publication(&namespace);
+        }
+    }
     match result {
         Ok(Some(tail)) => crate::json_ok(&tail),
         Ok(None) => crate::api_error(
