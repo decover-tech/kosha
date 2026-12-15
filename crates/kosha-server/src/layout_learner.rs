@@ -342,8 +342,7 @@ pub(crate) fn record_compaction(written_bytes: u64, elapsed: Duration) {
 /// inputs whose arrival interval is one flush (`av` = `[v, v]`). Persisted
 /// with the evidence (flushed by this pod's flusher), it is the ingest rate
 /// the learner prices the recurring write amplification on. Trivial moves
-/// consume nothing and are not counted (a key on an arrival-correlated
-/// field moves flushes at WA ~ 2, so under-counting there is harmless).
+/// (relabels) count too: their flushes entered the levels without a write.
 pub(crate) fn record_ingest(
     state: &AppState,
     ns: &NamespaceId,
