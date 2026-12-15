@@ -100,17 +100,62 @@ pub struct BuildSegment {
     pub dead: HashSet<u32>,
 }
 
+/// Where the build reads each segment's `doc_vectors.bin` from. The build
+/// visits the segments in two passes (sample, assign), one segment at a
+/// time, and releases each before the next: an implementation that has to
+/// fetch a file (a writer pod without the segment) holds one segment's
+/// vectors on disk at a time and deletes them on release.
+pub trait VectorSource: Sync {
+    /// A local path of segment `seg`'s `doc_vectors.bin`.
+    fn acquire(&self, seg: usize) -> Result<PathBuf, KoshaError>;
+    /// The pass is done with segment `seg`.
+    fn release(&self, _seg: usize) {}
+}
+
+/// [`VectorSource`] over segment directories that are already local.
+pub struct LocalVectors<'a>(pub &'a [BuildSegment]);
+
+impl VectorSource for LocalVectors<'_> {
+    fn acquire(&self, seg: usize) -> Result<PathBuf, KoshaError> {
+        Ok(self.0[seg].dir.join(DOC_VECTORS_FILE))
+    }
+}
+
+/// Build limits.
+#[derive(Debug, Clone, Copy)]
+pub struct BuildParams {
+    /// Vectors per L1 cell ([`CELL_TARGET_DOCS`]).
+    pub cell_target: usize,
+    /// Threads of the build's own pool (never the process-wide one).
+    pub threads: usize,
+    /// Refuse a build whose projected scratch + output disk exceeds this.
+    pub max_disk_bytes: u64,
+}
+
+impl Default for BuildParams {
+    fn default() -> Self {
+        Self {
+            cell_target: CELL_TARGET_DOCS,
+            threads: 2,
+            max_disk_bytes: 64 << 30,
+        }
+    }
+}
+
 /// What a build wrote and what it cost.
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct BuildReport {
     pub dim: u32,
     pub cells: u32,
     pub clusters: u32,
+    /// Coarse cells of a two-level build (0 = one level).
+    pub coarse_cells: u32,
     /// Vectors indexed.
     pub docs: u64,
     /// Live documents left out: no row id (a merge of an input without
     /// one) or no vector for the field.
     pub skipped: u64,
+    /// Vectors in the largest k-means sample held (top level or one coarse cell).
     pub sample: usize,
     /// `(file name, bytes)` of every object written, `top.bin` last.
     pub files: Vec<(String, u64)>,
@@ -120,11 +165,32 @@ pub struct BuildReport {
     pub entry_bytes: u64,
     pub rescore_bytes: u64,
     pub table_bytes: u64,
+    /// The disk the build projected before starting (spills + output).
+    pub projected_disk_bytes: u64,
+    /// Largest scratch (spill) bytes on disk at once, measured.
+    pub peak_spill_bytes: u64,
+    /// Spill files open at once, at most.
+    pub max_open_spills: usize,
+    pub threads: usize,
     pub sample_ms: f64,
     pub kmeans_ms: f64,
     pub assign_ms: f64,
     pub cells_ms: f64,
 }
+
+/// Most spill files a build holds open, and so the most cells one
+/// assignment fans out to: a two-level build splits the corpus into
+/// `ceil(cells / MAX_FANOUT)` coarse cells first, then each coarse cell
+/// into its fine cells. 256 keeps a build far under the default 1,024
+/// open-file soft limit; a one-level build (<= 256 cells = 2.1M vectors)
+/// is unchanged.
+const MAX_FANOUT: usize = 256;
+
+/// Most bytes one k-means sample may hold (top level, or one coarse cell
+/// at a time): 50K vectors at 384-d (the prototype's measured sample) fit;
+/// at 1536-d it is 21.8K vectors, still >= 85 per centroid of a 256-way
+/// split.
+const SAMPLE_MAX_BYTES: usize = 128 << 20;
 
 /// A segment's row id per `doc_seq` (implicit or from its file).
 pub enum SegmentRowIds {
@@ -162,67 +228,74 @@ fn field_meta(dir: &Path, field: &str) -> Result<Option<(u32, DistanceMetric)>, 
 }
 
 /// Calls `on_batch(row_ids, unit vectors flat)` for the live,
-/// row-id-bearing documents of `seg` with a `field` vector, in `doc_seq`
-/// order, [`VISIT_BATCH`] documents at a time (so one batch of vectors is
-/// in memory, never the segment's). Returns `(considered, visited)`:
-/// documents with a row id, and those of them with a vector.
+/// row-id-bearing documents of segment `si` with a `field` vector, in
+/// `doc_seq` order, [`VISIT_BATCH`] documents at a time (so one batch of
+/// vectors is in memory, never the segment's). Returns `(considered,
+/// visited)`: documents with a row id, and those of them with a vector.
 fn visit_segment(
+    si: usize,
     seg: &BuildSegment,
+    src: &dyn VectorSource,
     field: &str,
     d: usize,
     mut on_batch: impl FnMut(&[u64], &[f32]) -> Result<(), KoshaError>,
 ) -> Result<(usize, usize), KoshaError> {
     let ids = SegmentRowIds::load(&seg.span, &seg.dir)?;
-    let path = seg.dir.join(DOC_VECTORS_FILE);
+    let path = src.acquire(si)?;
     if !path.is_file() {
+        src.release(si);
         return Err(KoshaError::InvalidQuery(format!(
             "namespace ivf build: {} has no {DOC_VECTORS_FILE} (inline vectors are not supported)",
             seg.dir.display()
         )));
     }
-    let vectors = DocVectors::open(path)?;
-    let mut considered = 0usize;
-    let mut visited = 0usize;
-    let mut seqs = Vec::with_capacity(VISIT_BATCH);
-    let mut rids = Vec::with_capacity(VISIT_BATCH);
-    let mut flat = Vec::with_capacity(VISIT_BATCH * d);
-    let mut run = |seqs: &mut Vec<u32>| -> Result<(), KoshaError> {
-        rids.clear();
-        flat.clear();
-        let mut bad_dim = false;
-        visited += vectors.visit_field_vectors(field, seqs, |seq, v| {
-            if v.len() != d {
-                bad_dim = true;
-                return;
+    let result = (|| {
+        let vectors = DocVectors::open(path)?;
+        let mut considered = 0usize;
+        let mut visited = 0usize;
+        let mut seqs = Vec::with_capacity(VISIT_BATCH);
+        let mut rids = Vec::with_capacity(VISIT_BATCH);
+        let mut flat = Vec::with_capacity(VISIT_BATCH * d);
+        let mut run = |seqs: &mut Vec<u32>| -> Result<(), KoshaError> {
+            rids.clear();
+            flat.clear();
+            let mut bad_dim = false;
+            visited += vectors.visit_field_vectors(field, seqs, |seq, v| {
+                if v.len() != d {
+                    bad_dim = true;
+                    return;
+                }
+                rids.push(ids.get(seq));
+                let at = flat.len();
+                flat.extend_from_slice(v);
+                normalize_in_place(&mut flat[at..]);
+            })?;
+            if bad_dim {
+                return Err(KoshaError::InvalidQuery(format!(
+                    "namespace ivf build: a '{field}' vector of {} is not {d}-d",
+                    seg.dir.display()
+                )));
             }
-            rids.push(ids.get(seq));
-            let at = flat.len();
-            flat.extend_from_slice(v);
-            normalize_in_place(&mut flat[at..]);
-        })?;
-        if bad_dim {
-            return Err(KoshaError::InvalidQuery(format!(
-                "namespace ivf build: a '{field}' vector of {} is not {d}-d",
-                seg.dir.display()
-            )));
+            seqs.clear();
+            on_batch(&rids, &flat)
+        };
+        for seq in 0..seg.doc_count {
+            if seg.dead.contains(&seq) || ids.get(seq) == NO_ROW_ID {
+                continue;
+            }
+            considered += 1;
+            seqs.push(seq);
+            if seqs.len() == VISIT_BATCH {
+                run(&mut seqs)?;
+            }
         }
-        seqs.clear();
-        on_batch(&rids, &flat)
-    };
-    for seq in 0..seg.doc_count {
-        if seg.dead.contains(&seq) || ids.get(seq) == NO_ROW_ID {
-            continue;
-        }
-        considered += 1;
-        seqs.push(seq);
-        if seqs.len() == VISIT_BATCH {
+        if !seqs.is_empty() {
             run(&mut seqs)?;
         }
-    }
-    if !seqs.is_empty() {
-        run(&mut seqs)?;
-    }
-    Ok((considered, visited))
+        Ok((considered, visited))
+    })();
+    src.release(si);
+    result
 }
 
 fn nearest(v: &[f32], centroids: &[f32], dim: usize) -> u32 {
@@ -238,8 +311,9 @@ fn nearest(v: &[f32], centroids: &[f32], dim: usize) -> u32 {
 
 /// Spherical k-means over `sample` (unit rows): deterministic init (evenly
 /// strided rows), [`LLOYD_ROUNDS`] rounds, an empty cell keeps its
-/// centroid. Assignment runs in parallel; sums are accumulated in row
-/// order, so the result does not depend on the thread count.
+/// centroid. Assignment runs in parallel (on the build's pool); sums are
+/// accumulated in row order, so the result does not depend on the thread
+/// count.
 fn spherical_kmeans(sample: &[f32], dim: usize, k: usize) -> Vec<f32> {
     use rayon::prelude::*;
     let n = sample.len() / dim;
@@ -273,30 +347,176 @@ fn spherical_kmeans(sample: &[f32], dim: usize, k: usize) -> Vec<f32> {
     cents
 }
 
+/// The sample size for `n` vectors split into `k` cells: 256 per cell, at
+/// least 50K, at most [`SAMPLE_MAX_BYTES`], never more than `n`.
+fn sample_size(n: usize, k: usize, d: usize) -> usize {
+    n.min((k * SAMPLE_PER_CELL).max(MIN_SAMPLE))
+        .min((SAMPLE_MAX_BYTES / (4 * d)).max(k))
+}
+
+/// Spill files of one fan-out, created lazily, each a buffered writer of
+/// `[row_id u64][f32 x d]` records.
+struct Spills {
+    dir: PathBuf,
+    prefix: String,
+    writers: Vec<BufWriter<fs::File>>,
+    counts: Vec<u64>,
+}
+
+impl Spills {
+    fn new(dir: &Path, prefix: &str, n: usize) -> Result<Self, KoshaError> {
+        let writers = (0..n)
+            .map(|c| {
+                fs::File::create(dir.join(format!("{prefix}-{c:06}")))
+                    .map(|f| BufWriter::with_capacity(16 * 1024, f))
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            prefix: prefix.to_string(),
+            writers,
+            counts: vec![0; n],
+        })
+    }
+
+    fn path(dir: &Path, prefix: &str, c: usize) -> PathBuf {
+        dir.join(format!("{prefix}-{c:06}"))
+    }
+
+    /// Assign each row of `flat` to its nearest of `cents` (offset by
+    /// `first`: only cells `first..first + writers` are written) and append.
+    fn write(
+        &mut self,
+        rids: &[u64],
+        flat: &[f32],
+        cents: &[f32],
+        d: usize,
+        first: usize,
+    ) -> Result<(), KoshaError> {
+        use rayon::prelude::*;
+        let cells: Vec<u32> = flat
+            .par_chunks_exact(d)
+            .map(|v| nearest(v, cents, d))
+            .collect();
+        for ((rid, v), c) in rids.iter().zip(flat.chunks_exact(d)).zip(cells) {
+            let c = c as usize;
+            if c < first || c >= first + self.writers.len() {
+                continue;
+            }
+            let w = &mut self.writers[c - first];
+            w.write_all(&rid.to_le_bytes())?;
+            for x in v {
+                w.write_all(&x.to_le_bytes())?;
+            }
+            self.counts[c - first] += 1;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<(PathBuf, String, Vec<u64>), KoshaError> {
+        for w in &mut self.writers {
+            w.flush()?;
+        }
+        Ok((self.dir, self.prefix, self.counts))
+    }
+}
+
+/// Stream a spill file in [`VISIT_BATCH`]-record chunks.
+fn read_spill(
+    path: &Path,
+    d: usize,
+    mut on_batch: impl FnMut(&[u64], &[f32]) -> Result<(), KoshaError>,
+) -> Result<(), KoshaError> {
+    let rec = 8 + 4 * d;
+    let mut f = std::io::BufReader::with_capacity(1 << 20, fs::File::open(path)?);
+    let mut buf = vec![0u8; rec * VISIT_BATCH];
+    let mut rids = Vec::with_capacity(VISIT_BATCH);
+    let mut flat = Vec::with_capacity(VISIT_BATCH * d);
+    loop {
+        let mut got = 0;
+        while got < buf.len() {
+            let n = f.read(&mut buf[got..])?;
+            if n == 0 {
+                break;
+            }
+            got += n;
+        }
+        if !got.is_multiple_of(rec) {
+            return Err(corrupt("torn spill"));
+        }
+        if got == 0 {
+            return Ok(());
+        }
+        rids.clear();
+        flat.clear();
+        for r in buf[..got].chunks_exact(rec) {
+            rids.push(u64::from_le_bytes(r[..8].try_into().unwrap()));
+            flat.extend(le_f32s(&r[8..]));
+        }
+        on_batch(&rids, &flat)?;
+        if got < buf.len() {
+            return Ok(());
+        }
+    }
+}
+
+fn dir_bytes(dir: &Path) -> u64 {
+    fs::read_dir(dir)
+        .map(|it| {
+            it.flatten()
+                .filter_map(|e| e.metadata().ok())
+                .map(|m| m.len())
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
 /// Build the index over `segments` (in the given order, which must be
 /// deterministic: the caller sorts them by row-id span) into `out`,
-/// spilling per-cell vectors to `scratch`. Same input, same bytes out.
+/// spilling to `scratch`, on a pool of `params.threads` threads of its
+/// own. Same input, same bytes out.
 ///
-/// Memory: the k-means sample (`sample x 4 x dim`: 77 MB at 50K x 384-d),
-/// one visit batch, one 16 KiB buffer per cell while spilling, then per
-/// concurrently built cell its vectors twice (~25 MB at 8K x 384-d) plus
-/// the clustering's working set. Never the whole corpus.
+/// Bounded whatever N is:
+/// - **memory**: one k-means sample (<= [`SAMPLE_MAX_BYTES`]), one visit
+///   batch, <= [`MAX_FANOUT`] x 16 KiB spill buffers, and per cell being
+///   built (<= `threads` at once) its vectors twice plus the clustering's
+///   working set;
+/// - **open files**: <= [`MAX_FANOUT`] spills; above 256 cells the build
+///   is two-level (coarse k-means, then each coarse cell's fine k-means);
+/// - **CPU**: its own `threads`-wide pool; assignment costs N x (cells
+///   one level, or coarse + fine-per-coarse two level) dot products;
+/// - **disk**: refused up front when `2 x N x (8 + 4d)` (spills; a coarse
+///   cell and its fine spills coexist) `+ N x (12 + 5d)` (output) exceeds
+///   `params.max_disk_bytes`; each segment's vectors are acquired and
+///   released one at a time through `src`.
 pub fn build(
     field: &str,
     segments: &[BuildSegment],
+    src: &dyn VectorSource,
     scratch: &Path,
     out: &Path,
+    params: &BuildParams,
 ) -> Result<BuildReport, KoshaError> {
-    build_with(field, segments, scratch, out, CELL_TARGET_DOCS)
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(params.threads.max(1))
+        .thread_name(|i| format!("kosha-ivf-build-{i}"))
+        .build()
+        .map_err(|e| KoshaError::Io(std::io::Error::other(e.to_string())))?;
+    let result = pool.install(|| build_in_pool(field, segments, src, scratch, out, params));
+    let _ = fs::remove_dir_all(scratch);
+    result.map(|mut r| {
+        r.threads = params.threads.max(1);
+        r
+    })
 }
 
-/// [`build`] with another cell size (tests: many cells from few documents).
-pub(crate) fn build_with(
+fn build_in_pool(
     field: &str,
     segments: &[BuildSegment],
+    src: &dyn VectorSource,
     scratch: &Path,
     out: &Path,
-    cell_target: usize,
+    params: &BuildParams,
 ) -> Result<BuildReport, KoshaError> {
     let mut report = BuildReport::default();
     let mut dim: Option<u32> = None;
@@ -327,8 +547,6 @@ pub(crate) fn build_with(
     };
     let d = dim as usize;
     report.dim = dim;
-    fs::create_dir_all(scratch)?;
-    fs::create_dir_all(out)?;
 
     // Live, row-id-bearing documents of the field's segments: the ordinal
     // space the sample strides over.
@@ -344,16 +562,37 @@ pub(crate) fn build_with(
             "namespace ivf build: no live document has a row id".into(),
         ));
     }
-    let k = total.div_ceil(cell_target).max(1);
-    let sample_n = total.min((k * SAMPLE_PER_CELL).max(MIN_SAMPLE));
+    let spill_bytes = total as u64 * (8 + 4 * d as u64);
+    report.projected_disk_bytes = 2 * spill_bytes + total as u64 * (12 + 5 * d as u64);
+    if report.projected_disk_bytes > params.max_disk_bytes {
+        return Err(KoshaError::InvalidQuery(format!(
+            "namespace ivf build: needs ~{} MB of local disk (spills 2 x N x (8+4d) + output \
+             N x (12+5d), N={total}, d={d}), over the limit of {} MB",
+            report.projected_disk_bytes >> 20,
+            params.max_disk_bytes >> 20
+        )));
+    }
+    fs::create_dir_all(scratch)?;
+    fs::create_dir_all(out)?;
+    let cells = total.div_ceil(params.cell_target).max(1);
+    let coarse = cells.div_ceil(MAX_FANOUT);
+    // The top level: the cells themselves (one level), or the coarse cells.
+    let k_top = if coarse > 1 { coarse } else { cells };
+    if k_top > MAX_FANOUT {
+        return Err(KoshaError::InvalidQuery(format!(
+            "namespace ivf build: {cells} cells need a third level (more than {} vectors)",
+            MAX_FANOUT * MAX_FANOUT * params.cell_target
+        )));
+    }
+    let sample_n = sample_size(total, k_top, d);
     let stride = (total / sample_n).max(1);
 
     // Pass 1: strided sample of unit vectors.
     let started = Instant::now();
     let mut sample: Vec<f32> = Vec::with_capacity(sample_n * d);
     let mut ordinal = 0usize;
-    for (seg, _) in segments.iter().zip(&has_field).filter(|(_, has)| **has) {
-        visit_segment(seg, field, d, |rids, flat| {
+    for (si, seg) in segments.iter().enumerate().filter(|(i, _)| has_field[*i]) {
+        visit_segment(si, seg, src, field, d, |rids, flat| {
             for v in flat.chunks_exact(d).take(rids.len()) {
                 if ordinal.is_multiple_of(stride) && sample.len() < sample_n * d {
                     sample.extend_from_slice(v);
@@ -365,78 +604,125 @@ pub(crate) fn build_with(
     }
     report.sample = sample.len() / d;
     report.sample_ms = started.elapsed().as_secs_f64() * 1e3;
-    let k = k.min(report.sample.max(1));
+    let k_top = k_top.min(report.sample.max(1));
 
     let started = Instant::now();
-    let centroids = spherical_kmeans(&sample, d, k);
+    let top_cents = spherical_kmeans(&sample, d, k_top);
     drop(sample);
     report.kmeans_ms = started.elapsed().as_secs_f64() * 1e3;
 
-    // Pass 2: assign every vector to its cell; spill `[row_id][f32 x d]`.
+    // Pass 2: assign every vector to its top-level cell and spill it.
     let started = Instant::now();
-    let mut spills: Vec<BufWriter<fs::File>> = (0..k)
-        .map(|c| {
-            fs::File::create(scratch.join(format!("spill-{c:06}")))
-                .map(|f| BufWriter::with_capacity(16 * 1024, f))
-        })
-        .collect::<Result<_, _>>()?;
-    let mut counts = vec![0u32; k];
+    let mut spills = Spills::new(scratch, "top", k_top)?;
+    report.max_open_spills = k_top;
     let mut skipped = 0u64;
-    for (seg, has) in segments.iter().zip(&has_field) {
+    for (si, seg) in segments.iter().enumerate() {
         let live = seg.doc_count as u64 - seg.dead.len() as u64;
-        if !*has {
+        if !has_field[si] {
             skipped += live;
             continue;
         }
-        let (_, visited) = visit_segment(seg, field, d, |rids, flat| {
-            use rayon::prelude::*;
-            let cells: Vec<u32> = flat
-                .par_chunks_exact(d)
-                .map(|v| nearest(v, &centroids, d))
-                .collect();
-            for ((rid, v), c) in rids.iter().zip(flat.chunks_exact(d)).zip(cells) {
-                let w = &mut spills[c as usize];
-                w.write_all(&rid.to_le_bytes())?;
-                for x in v {
-                    w.write_all(&x.to_le_bytes())?;
-                }
-                counts[c as usize] += 1;
-            }
-            Ok(())
+        let (_, visited) = visit_segment(si, seg, src, field, d, |rids, flat| {
+            spills.write(rids, flat, &top_cents, d, 0)
         })?;
         skipped += live - visited as u64;
     }
-    for w in &mut spills {
-        w.flush()?;
-    }
-    drop(spills);
+    let (sdir, sprefix, top_counts) = spills.finish()?;
     report.skipped = skipped;
+    report.peak_spill_bytes = dir_bytes(scratch);
     report.assign_ms = started.elapsed().as_secs_f64() * 1e3;
 
-    // Pass 3: build each cell's clusters (in parallel, each independent).
+    // Pass 3: cells. One level: each top spill is a cell. Two level: each
+    // coarse spill is split by its own k-means into its fine cells, which
+    // are built, then the coarse spill is deleted.
     let started = Instant::now();
+    let mut centroids: Vec<f32> = Vec::new();
+    let mut cell_dir: Vec<(u32, u32)> = Vec::new();
+    let mut next_cell = 0u32;
+    let mut add_cells = |built: Vec<(u32, u32, u64, u64, u64)>,
+                         first: u32,
+                         report: &mut BuildReport|
+     -> Result<(), KoshaError> {
+        for (i, (clusters, docs, entry_bytes, rescore_bytes, table_bytes)) in
+            built.into_iter().enumerate()
+        {
+            let c = first + i as u32;
+            cell_dir.push((clusters, docs));
+            report.clusters += clusters;
+            report.docs += docs as u64;
+            report.entry_bytes += entry_bytes;
+            report.rescore_bytes += rescore_bytes;
+            report.table_bytes += table_bytes;
+            for name in [cell_file(c), cell_f32_file(c)] {
+                let len = fs::metadata(out.join(&name))?.len();
+                report.bytes += len;
+                report.files.push((name, len));
+            }
+        }
+        Ok(())
+    };
     use rayon::prelude::*;
-    let built: Vec<(u32, u32, u64, u64, u64)> = (0..k as u32)
-        .into_par_iter()
-        .map(|c| build_cell(c, d, scratch, out))
-        .collect::<Result<_, _>>()?;
-    report.cells_ms = started.elapsed().as_secs_f64() * 1e3;
-    let mut cell_dir = Vec::with_capacity(k);
-    for (c, (clusters, docs, entry_bytes, rescore_bytes, table_bytes)) in built.iter().enumerate() {
-        debug_assert_eq!(*docs, counts[c]);
-        cell_dir.push((*clusters, *docs));
-        report.clusters += clusters;
-        report.docs += *docs as u64;
-        report.entry_bytes += entry_bytes;
-        report.rescore_bytes += rescore_bytes;
-        report.table_bytes += table_bytes;
-        for name in [cell_file(c as u32), cell_f32_file(c as u32)] {
-            let len = fs::metadata(out.join(&name))?.len();
-            report.bytes += len;
-            report.files.push((name, len));
+    if coarse <= 1 {
+        let built: Vec<_> = (0..k_top)
+            .into_par_iter()
+            .map(|c| build_cell(c as u32, &Spills::path(&sdir, &sprefix, c), d, out))
+            .collect::<Result<_, _>>()?;
+        add_cells(built, 0, &mut report)?;
+        centroids = top_cents;
+        next_cell = k_top as u32;
+    } else {
+        report.coarse_cells = k_top as u32;
+        for (c, &n) in top_counts.iter().enumerate() {
+            let coarse_path = Spills::path(&sdir, &sprefix, c);
+            let n = n as usize;
+            if n == 0 {
+                let _ = fs::remove_file(&coarse_path);
+                continue;
+            }
+            let k_fine = n.div_ceil(params.cell_target).max(1);
+            let s_n = sample_size(n, k_fine.min(MAX_FANOUT), d);
+            let s_stride = (n / s_n).max(1);
+            let mut s: Vec<f32> = Vec::with_capacity(s_n * d);
+            let mut ord = 0usize;
+            read_spill(&coarse_path, d, |rids, flat| {
+                for v in flat.chunks_exact(d).take(rids.len()) {
+                    if ord.is_multiple_of(s_stride) && s.len() < s_n * d {
+                        s.extend_from_slice(v);
+                    }
+                    ord += 1;
+                }
+                Ok(())
+            })?;
+            report.sample = report.sample.max(s.len() / d);
+            let k_fine = k_fine.min((s.len() / d).max(1));
+            let fine_cents = spherical_kmeans(&s, d, k_fine);
+            drop(s);
+            // Fan out at most MAX_FANOUT fine cells per pass over the coarse spill.
+            let mut first = 0usize;
+            while first < k_fine {
+                let width = MAX_FANOUT.min(k_fine - first);
+                let mut fine = Spills::new(scratch, &format!("fine-{c:06}"), width)?;
+                read_spill(&coarse_path, d, |rids, flat| {
+                    fine.write(rids, flat, &fine_cents, d, first)
+                })?;
+                let (fdir, fprefix, _) = fine.finish()?;
+                report.peak_spill_bytes = report.peak_spill_bytes.max(dir_bytes(scratch));
+                let base = next_cell;
+                let built: Vec<_> = (0..width)
+                    .into_par_iter()
+                    .map(|j| build_cell(base + j as u32, &Spills::path(&fdir, &fprefix, j), d, out))
+                    .collect::<Result<_, _>>()?;
+                add_cells(built, base, &mut report)?;
+                centroids.extend_from_slice(&fine_cents[first * d..(first + width) * d]);
+                next_cell += width as u32;
+                first += width;
+            }
+            let _ = fs::remove_file(&coarse_path);
         }
     }
+    let k = next_cell as usize;
     report.cells = k as u32;
+    report.cells_ms = started.elapsed().as_secs_f64() * 1e3;
 
     let mut top = Vec::with_capacity(32 + k * (d * 4 + 8));
     top.extend_from_slice(&TOP_MAGIC.to_le_bytes());
@@ -455,21 +741,19 @@ pub(crate) fn build_with(
     kosha_core::atomic_write(&out.join(TOP_FILE), &top)?;
     report.bytes += top.len() as u64;
     report.files.push((TOP_FILE.to_string(), top.len() as u64));
-    let _ = fs::remove_dir_all(scratch);
     Ok(report)
 }
 
-/// Build one cell from its spill: `(clusters, docs, entry bytes, rescore
-/// bytes, table bytes)`.
+/// Build one cell from its spill (deleted after): `(clusters, docs, entry
+/// bytes, rescore bytes, table bytes)`.
 fn build_cell(
     cell: u32,
+    spill: &Path,
     d: usize,
-    scratch: &Path,
     out: &Path,
 ) -> Result<(u32, u32, u64, u64, u64), KoshaError> {
-    let spill = scratch.join(format!("spill-{cell:06}"));
     let mut raw = Vec::new();
-    fs::File::open(&spill)?.read_to_end(&mut raw)?;
+    fs::File::open(spill)?.read_to_end(&mut raw)?;
     let rec = 8 + d * 4;
     if !raw.len().is_multiple_of(rec) {
         return Err(corrupt("torn spill"));
@@ -525,7 +809,7 @@ fn build_cell(
     }
     kosha_core::atomic_write(&out.join(cell_file(cell)), &bin)?;
     kosha_core::atomic_write(&out.join(cell_f32_file(cell)), &f32s)?;
-    let _ = fs::remove_file(&spill);
+    let _ = fs::remove_file(spill);
     Ok((
         clusters as u32,
         n as u32,
@@ -1245,6 +1529,109 @@ mod tests {
             .collect();
         out.sort();
         out
+    }
+
+    fn build_with(
+        field: &str,
+        segs: &[BuildSegment],
+        scratch: &Path,
+        out: &Path,
+        cell_target: usize,
+    ) -> Result<BuildReport, KoshaError> {
+        let params = BuildParams {
+            cell_target,
+            ..BuildParams::default()
+        };
+        build(field, segs, &LocalVectors(segs), scratch, out, &params)
+    }
+
+    fn all_row_ids(dir: &Path) -> Vec<u64> {
+        let ivf = NamespaceIvf::parse(&fs::read(dir.join(TOP_FILE)).unwrap()).unwrap();
+        let src = LocalCells::new(dir.to_path_buf(), &ivf, usize::MAX, None);
+        let mut seen = Vec::new();
+        for cell in 0..ivf.cells as u32 {
+            let h = src.header(cell).unwrap();
+            let n: u32 = h.count.iter().sum();
+            let rec = 12 + DIM;
+            let bytes = src
+                .read(cell, false, h.entries_offset, n as usize * rec)
+                .unwrap();
+            seen.extend(
+                bytes
+                    .chunks_exact(rec)
+                    .map(|e| u64::from_le_bytes(e[..8].try_into().unwrap())),
+            );
+        }
+        seen.sort_unstable();
+        seen
+    }
+
+    /// Above MAX_FANOUT cells the build is two-level: never more than
+    /// MAX_FANOUT spills open, every live vector still indexed once, the
+    /// same bytes twice, and probes still find the neighbours.
+    #[test]
+    fn a_two_level_build_bounds_open_files_and_keeps_every_vector() {
+        let c = corpus("twolevel");
+        // 3,764 live vectors / 12 per cell = 314 cells > 256: two coarse cells.
+        let a = build_with("v", &c.segments, &c.root.join("s1"), &c.root.join("a"), 12).unwrap();
+        build_with("v", &c.segments, &c.root.join("s2"), &c.root.join("b"), 12).unwrap();
+        assert_eq!(files(&c.root.join("a")), files(&c.root.join("b")));
+        assert_eq!(a.coarse_cells, 2, "{a:?}");
+        assert!(a.cells as usize > MAX_FANOUT, "{a:?}");
+        assert!(a.max_open_spills <= MAX_FANOUT);
+        assert!(a.peak_spill_bytes > 0);
+        let mut want: Vec<u64> = c.live.iter().map(|(r, _)| *r).collect();
+        want.sort_unstable();
+        assert_eq!(all_row_ids(&c.root.join("a")), want);
+        let ivf = NamespaceIvf::parse(&fs::read(c.root.join("a").join(TOP_FILE)).unwrap()).unwrap();
+        assert_eq!(ivf.cells, a.cells as usize);
+        let src = LocalCells::new(c.root.join("a"), &ivf, usize::MAX, None);
+        let (mut hit, mut total) = (0, 0);
+        for qi in 0..20u64 {
+            let q = vector(200_000 + qi);
+            // Tiny 12-vector cells hold one cluster each: a budget of 40
+            // clusters is ~13 % of the corpus.
+            let params = ProbeParams {
+                k: 10,
+                budget: 40,
+                filter_scale: 1.0,
+            };
+            let got: HashSet<u64> = probe(&ivf, &src, &q, &params, None)
+                .unwrap()
+                .0
+                .iter()
+                .take(10)
+                .map(|(r, _)| *r)
+                .collect();
+            let truth = exact(&c.live, &q, 10, |_| true);
+            hit += truth.iter().filter(|r| got.contains(r)).count();
+            total += truth.len();
+        }
+        assert!(hit as f64 / total as f64 >= 0.9, "{hit}/{total}");
+        let _ = fs::remove_dir_all(&c.root);
+    }
+
+    #[test]
+    fn a_build_over_its_disk_limit_is_refused_before_writing() {
+        let c = corpus("disklimit");
+        let params = BuildParams {
+            max_disk_bytes: 1 << 20,
+            ..BuildParams::default()
+        };
+        let out = c.root.join("out");
+        let err = build(
+            "v",
+            &c.segments,
+            &LocalVectors(&c.segments),
+            &c.root.join("s"),
+            &out,
+            &params,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("local disk"), "{err}");
+        assert!(!out.exists() && !c.root.join("s").exists());
+        let _ = fs::remove_dir_all(&c.root);
     }
 
     #[test]
