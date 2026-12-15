@@ -7843,9 +7843,7 @@ impl AppState {
         let time_field = manifest.effective_time_field();
         let mut missing = Vec::new();
         for entry in &manifest.segments {
-            if query.is_some_and(|q| {
-                q.has_prunable_filter() && q.manifest_entry_pruned_by_range(time_field, entry)
-            }) {
+            if query.is_some_and(|q| manifest_prune(q, time_field, entry) == ManifestPrune::Skip) {
                 continue;
             }
             if manifest.segment_footer(&entry.segment_id).is_some() {
@@ -7977,11 +7975,13 @@ impl AppState {
         // `footer.json`, `inverted.idx`, and `doc_store.offsets` hydrate
         // together in one S3 round trip.
         let time_field = manifest.effective_time_field();
+        // Time-bound prunes only (#702): key-bound ones (G3) keep namespace
+        // BM25 statistics, see `manifest_prune`.
         let any_manifest_range_pruned = query.has_prunable_filter()
             && manifest
                 .segments
                 .iter()
-                .any(|entry| query.manifest_entry_pruned_by_range(time_field, entry));
+                .any(|entry| query.manifest_entry_pruned_by_time_bounds(time_field, entry));
         let all_footers_local = manifest.segments.iter().all(|entry| {
             manifest.segment_footer(&entry.segment_id).is_some()
                 || file_present_nonempty(
@@ -8129,16 +8129,22 @@ impl AppState {
                     .iter()
                     .cloned()
                     .zip(&manifest.segments)
-                    .filter(|(_, entry)| {
-                        !(query.has_prunable_filter()
-                            && query.manifest_entry_pruned_by_range(time_field, entry))
+                    .filter_map(|(path, entry)| {
+                        let prune = manifest_prune(query, time_field, entry);
+                        (prune != ManifestPrune::Skip).then_some((path, entry, prune))
                     })
-                    .filter(|(_, entry)| {
+                    .filter(|(_, entry, _)| {
                         knn_pruned
                             .as_ref()
                             .is_none_or(|pruned| !pruned.contains(&entry.segment_id))
                     })
-                    .map(|(path, entry)| (path, segment_footer(entry))),
+                    .map(|(path, entry, prune)| {
+                        (
+                            path,
+                            segment_footer(entry),
+                            prune == ManifestPrune::StatsOnly,
+                        )
+                    }),
             );
             if let Some((pins, _)) = search.as_mut() {
                 pins.hold_all(to_hydrate.iter().chain(&stats_only));
@@ -9171,18 +9177,23 @@ impl AppState {
         pins: &mut SegmentPins<'_>,
     ) -> HydrationOutcome {
         let time_field = manifest.effective_time_field();
-        let candidate_entries: Vec<&kosha_core::ManifestEntry> = manifest
+        let candidate_entries: Vec<(&kosha_core::ManifestEntry, bool)> = manifest
             .segments
             .iter()
-            .filter(|entry| {
-                !(query.has_prunable_filter()
-                    && query.manifest_entry_pruned_by_range(time_field, entry))
+            .filter_map(|entry| match manifest_prune(query, time_field, entry) {
+                ManifestPrune::Skip => None,
+                prune => Some((entry, prune == ManifestPrune::StatsOnly)),
             })
             .collect();
-        let any_manifest_range_pruned = candidate_entries.len() < manifest.segments.len();
+        // Time-bound prunes only (#702); see `manifest_prune`.
+        let any_manifest_range_pruned = query.has_prunable_filter()
+            && manifest
+                .segments
+                .iter()
+                .any(|entry| query.manifest_entry_pruned_by_time_bounds(time_field, entry));
         let seg_paths: Vec<PathBuf> = candidate_entries
             .iter()
-            .map(|entry| manifest.segment_dir(&self.data_dir, ns, &entry.segment_id))
+            .map(|(entry, _)| manifest.segment_dir(&self.data_dir, ns, &entry.segment_id))
             .collect();
         // Footers are local whenever the namespace verdict is cached (it
         // means every segment's scoring set is present). Held together for
@@ -9191,7 +9202,7 @@ impl AppState {
         let footers: Vec<Option<std::borrow::Cow<'_, kosha_core::Footer>>> = candidate_entries
             .iter()
             .zip(&seg_paths)
-            .map(|(entry, dir)| {
+            .map(|((entry, _), dir)| {
                 manifest.footer_or_read(&entry.segment_id, || {
                     kosha_segment::SegmentReader::read_footer(dir).ok()
                 })
@@ -9239,7 +9250,9 @@ impl AppState {
             seg_paths
                 .iter()
                 .cloned()
-                .zip(footers.iter().map(Option::as_deref)),
+                .zip(footers.iter().map(Option::as_deref))
+                .zip(candidate_entries.iter().map(|(_, stats_only)| *stats_only))
+                .map(|((path, footer), stats_only)| (path, footer, stats_only)),
         );
         pins.hold_all(scoring.iter().chain(&stats_only));
         let posting_files = posting_blob_files_for_segments(
@@ -23029,6 +23042,42 @@ fn segment_search_hydration(
     }
 }
 
+/// What a search does with a segment before reading its footer, judged
+/// from its manifest entry alone.
+#[cfg(feature = "s3")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ManifestPrune {
+    /// Not ruled out.
+    Keep,
+    /// Ruled out by its clustering-key bounds (G3) while the query scores
+    /// with namespace BM25 statistics: never scored, but its footer (and
+    /// postings, where they may hold a query term) are read for `N`,
+    /// `avgdl` and `df`, exactly as without key bounds.
+    StatsOnly,
+    /// Ruled out and not needed at all: by its `time_bounds` (#702, whose
+    /// rule drops namespace statistics), or by its key bounds when the
+    /// query needs no namespace statistics.
+    Skip,
+}
+
+/// The [`ManifestPrune`] of `entry` for `query`.
+#[cfg(feature = "s3")]
+fn manifest_prune(
+    query: &SearchQuery,
+    time_field: &str,
+    entry: &kosha_core::ManifestEntry,
+) -> ManifestPrune {
+    if !query.has_prunable_filter() || !query.manifest_entry_pruned_by_range(time_field, entry) {
+        ManifestPrune::Keep
+    } else if !query.manifest_entry_pruned_by_time_bounds(time_field, entry)
+        && kosha_query::key_pruned_segments_feed_stats(query)
+    {
+        ManifestPrune::StatsOnly
+    } else {
+        ManifestPrune::Skip
+    }
+}
+
 /// The segments a search for `query` reads beyond their footers, as
 /// [`segment_search_hydration`] decides each from its footer: the ones it
 /// scores (whose files later phases also read: page doc stores, vector
@@ -23040,19 +23089,39 @@ fn search_segment_sets<'f>(
     query: &SearchQuery,
     analysis: &kosha_query::QueryAnalysis,
     stats_terms: Option<&[String]>,
-    segments: impl IntoIterator<Item = (PathBuf, Option<&'f kosha_core::Footer>)>,
+    segments: impl IntoIterator<Item = (PathBuf, Option<&'f kosha_core::Footer>, bool)>,
 ) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let term_prune = kosha_query::term_bloom_prune_mode(query);
     let needs_bloom_check = query.has_prunable_filter() || term_prune.is_some();
     let (mut scoring, mut stats_only) = (Vec::new(), Vec::new());
-    for (seg_path, footer) in segments {
-        match segment_search_hydration(
+    for (seg_path, footer, key_pruned) in segments {
+        let hydration = segment_search_hydration(
             query,
             needs_bloom_check,
             term_prune.map(|mode| (analysis, mode)),
             stats_terms,
             footer,
-        ) {
+        );
+        // A segment its manifest key bounds ruled out (G3) is never scored;
+        // it is read only where today's footer verdict would read it for
+        // namespace `df`, so rankings do not change.
+        let hydration = match hydration {
+            SegmentHydration::Scoring if key_pruned => match (stats_terms, footer) {
+                (Some(terms), Some(footer))
+                    if segment_may_contain_terms(
+                        terms,
+                        TermBloomMode::Or,
+                        footer.term_bloom.as_ref(),
+                    ) =>
+                {
+                    SegmentHydration::StatsOnly
+                }
+                (Some(_), None) => SegmentHydration::StatsOnly,
+                _ => SegmentHydration::Skip,
+            },
+            other => other,
+        };
+        match hydration {
             SegmentHydration::Scoring => scoring.push(seg_path),
             SegmentHydration::StatsOnly => stats_only.push(seg_path),
             SegmentHydration::Skip => {}
@@ -43190,5 +43259,103 @@ mod internal_tls_tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// G3: a segment ruled out by its manifest key bounds is never scored, and
+/// is read for namespace BM25 statistics exactly where today's footer
+/// verdict would read it, so key bounds never change a ranking.
+#[cfg(all(test, feature = "s3"))]
+mod key_bounds_hydration_tests {
+    use super::*;
+
+    fn entry(key_bounds: bool, time_bounds: Option<[i64; 2]>) -> kosha_core::ManifestEntry {
+        let mut e: kosha_core::ManifestEntry = serde_json::from_value(serde_json::json!({
+            "segment_id": "s", "doc_count": 3,
+            "ck": [{"n": "m", "k": "string", "lo": "a", "hi": "c"}]}))
+        .unwrap();
+        if !key_bounds {
+            e.key_bounds = None;
+        }
+        e.time_bounds = time_bounds;
+        e
+    }
+
+    fn query(json: serde_json::Value) -> SearchQuery {
+        serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn manifest_prune_keeps_key_pruned_segments_for_namespace_stats() {
+        let lexical =
+            query(serde_json::json!({"query_text": "alpha", "filter": {"term": {"m": "z"}}}));
+        let filter_only =
+            query(serde_json::json!({"query_text": "", "filter": {"term": {"m": "z"}}}));
+        let segment_stats = query(serde_json::json!({"query_text": "alpha",
+            "bm25_params": {"stats": "segment"}, "filter": {"term": {"m": "z"}}}));
+        let admits =
+            query(serde_json::json!({"query_text": "alpha", "filter": {"term": {"m": "b"}}}));
+        let tf = "@timestamp";
+        assert_eq!(
+            manifest_prune(&lexical, tf, &entry(true, None)),
+            ManifestPrune::StatsOnly
+        );
+        // Filter-only hits carry a score from namespace N/avgdl too.
+        assert_eq!(
+            manifest_prune(&filter_only, tf, &entry(true, None)),
+            ManifestPrune::StatsOnly
+        );
+        assert_eq!(
+            manifest_prune(&segment_stats, tf, &entry(true, None)),
+            ManifestPrune::Skip
+        );
+        assert_eq!(
+            manifest_prune(&admits, tf, &entry(true, None)),
+            ManifestPrune::Keep
+        );
+        assert_eq!(
+            manifest_prune(&lexical, tf, &entry(false, None)),
+            ManifestPrune::Keep
+        );
+        // Time bounds keep the #702 rule: skipped outright.
+        let timed = query(
+            serde_json::json!({"query_text": "alpha", "filter": {"bool": {"must": [
+            {"term": {"m": "z"}}, {"range": {"@timestamp": {"gte": "2030-01-01T00:00:00Z"}}}]}}}),
+        );
+        assert_eq!(
+            manifest_prune(&timed, tf, &entry(true, Some([0, 1_000]))),
+            ManifestPrune::Skip
+        );
+    }
+
+    #[test]
+    fn a_key_pruned_segment_is_never_scored() {
+        let footer: kosha_core::Footer = serde_json::from_value(serde_json::json!({
+            "segment_id": "s", "doc_count": 3, "total_field_length": 0,
+            "avg_field_length": 0.0, "bm25_params": {"k1": 1.2, "b": 0.75},
+            "created_at": ""}))
+        .unwrap();
+        let q = query(serde_json::json!({"query_text": "alpha", "filter": {"term": {"m": "z"}}}));
+        let analysis = kosha_query::QueryAnalysis::new(&q);
+        let terms = vec!["alpha".to_string()];
+        let path = PathBuf::from("/x/s");
+        // No footer blooms: today's verdict would score it.
+        let (scoring, stats) = search_segment_sets(
+            &q,
+            &analysis,
+            Some(&terms),
+            [(path.clone(), Some(&footer), false)],
+        );
+        assert_eq!((scoring.len(), stats.len()), (1, 0));
+        let (scoring, stats) = search_segment_sets(
+            &q,
+            &analysis,
+            Some(&terms),
+            [(path.clone(), Some(&footer), true)],
+        );
+        assert_eq!((scoring.len(), stats.len()), (0, 1), "read for df only");
+        let (scoring, stats) =
+            search_segment_sets(&q, &analysis, None, [(path, Some(&footer), true)]);
+        assert_eq!((scoring.len(), stats.len()), (0, 0));
     }
 }

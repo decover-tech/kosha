@@ -294,6 +294,10 @@ fn learned_layout_is_applied_by_the_system_and_overrides_win() {
     assert!(!idx
         .apply_learned_layout(&ns, vec!["n".into()], None)
         .unwrap());
+    // A client that never sends `layout` (the Decover backend) keeps it.
+    idx.set_schema(&ns, client.clone()).unwrap();
+    let kept = idx.manifest(&ns).unwrap().schema.unwrap().layout.unwrap();
+    assert!(kept.disabled);
     let schema = idx.manifest(&ns).unwrap().schema.unwrap();
     assert!(schema.layout_key_columns().is_empty());
     idx.index_documents(ns.clone(), vec![doc("c", "m3", 3)])
@@ -321,6 +325,36 @@ fn learned_layout_is_applied_by_the_system_and_overrides_win() {
             .layout_key_columns(),
         ["n"]
     );
+    idx.set_schema(&ns, client.clone()).unwrap();
+    let pinned = idx.manifest(&ns).unwrap().schema.unwrap();
+    assert_eq!(
+        pinned.layout_key_columns(),
+        ["n"],
+        "no layout sent keeps the pin"
+    );
+    // A schema that makes the pinned key invalid is refused, not silently
+    // stripped of the operator's pin.
+    let store_only = |field: &str| -> NamespaceSchema {
+        serde_json::from_value(serde_json::json!({
+            "honours_indexed": true,
+            "fields": {field: {"type": "keyword", "indexed": false}},
+        }))
+        .unwrap()
+    };
+    let refused = idx
+        .set_schema(&ns, store_only("n"))
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("layout override"), "{refused}");
+    // A learned key the new schema rules out is dropped instead.
+    let ns2 = NamespaceId("learned-3".into());
+    idx.index_documents(ns2.clone(), vec![doc("y", "m1", 1)])
+        .unwrap();
+    assert!(idx
+        .apply_learned_layout(&ns2, vec!["matter".into()], None)
+        .unwrap());
+    idx.set_schema(&ns2, store_only("matter")).unwrap();
+    assert!(idx.manifest(&ns2).unwrap().schema.unwrap().layout.is_none());
     // An invalid learned key is refused.
     let other = NamespaceId("learned-2".into());
     idx.index_documents(other.clone(), vec![doc("x", "m1", 1)])

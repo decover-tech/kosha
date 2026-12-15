@@ -4537,6 +4537,14 @@ pub struct FilterColumnStats {
     /// pruning for `geo_bounding_box`, `geo_polygon`, and `geo_distance`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub geo_bounds: Option<[f64; 4]>,
+    /// `true` when the writer checked that no term of a string column is a
+    /// list value (#206: starts with `[`). Recorded only where `min`/`max`
+    /// cannot already show it ([`string_list_free`]), e.g. UUID or hex keys
+    /// whose values start with a digit or capital and end in lowercase, so
+    /// it costs bytes only on those columns. `false` = unknown. Read only by
+    /// manifest-level `term` pruning on clustering keys (G3).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_lists: bool,
 }
 
 /// Longest string min/max kept in [`FilterColumnStats`].
@@ -5777,7 +5785,7 @@ fn term_stats_may_match<'a>(
         else {
             return true;
         };
-        if !string_list_free(min, max) {
+        if !(stats.no_lists || string_list_free(min, max)) {
             return true;
         }
         values
@@ -5863,7 +5871,7 @@ fn manifest_range_may_match_inner(
 /// of `min` and `max`, so when both fall on the same side of `[` and above
 /// ASCII whitespace (and below the lead bytes of Unicode whitespace) no
 /// term can start, even after trimming, with `[`.
-fn string_list_free(min: &str, max: &str) -> bool {
+pub fn string_list_free(min: &str, max: &str) -> bool {
     let first = |s: &str| s.as_bytes().first().copied();
     match (first(min), first(max)) {
         (Some(lo), Some(hi)) => {
@@ -5977,6 +5985,8 @@ struct RawKeyColumnBounds {
     non_finite: bool,
     #[serde(default, rename = "ms", skip_serializing_if = "Option::is_none")]
     epoch_ms: Option<[i64; 2]>,
+    #[serde(default, rename = "nl", skip_serializing_if = "std::ops::Not::not")]
+    no_lists: bool,
 }
 
 impl From<RawKeyColumnBounds> for KeyColumnBounds {
@@ -5990,6 +6000,7 @@ impl From<RawKeyColumnBounds> for KeyColumnBounds {
                 non_finite: raw.non_finite,
                 min_epoch_ms: raw.epoch_ms.map(|[lo, _]| lo),
                 max_epoch_ms: raw.epoch_ms.map(|[_, hi]| hi),
+                no_lists: raw.no_lists,
                 ..FilterColumnStats::default()
             },
         }
@@ -6009,6 +6020,7 @@ impl From<KeyColumnBounds> for RawKeyColumnBounds {
                 .min_epoch_ms
                 .zip(b.stats.max_epoch_ms)
                 .map(|(lo, hi)| [lo, hi]),
+            no_lists: b.stats.no_lists,
         }
     }
 }
@@ -6037,6 +6049,7 @@ pub fn footer_key_bounds(footer: &Footer, key_columns: &[String]) -> Option<Vec<
                 non_finite: c.stats.non_finite,
                 min_epoch_ms: c.stats.min_epoch_ms,
                 max_epoch_ms: c.stats.max_epoch_ms,
+                no_lists: c.stats.no_lists,
                 ..FilterColumnStats::default()
             },
         })
@@ -7996,6 +8009,24 @@ impl SearchQuery {
     /// before fetching or reading `footer.json` (#702).
     pub fn manifest_entry_pruned_by_range(&self, time_field: &str, entry: &ManifestEntry) -> bool {
         !self.manifest_entry_may_match_range(time_field, entry)
+    }
+
+    /// [`Self::manifest_entry_pruned_by_range`] on the entry's `time_bounds`
+    /// alone (#702), ignoring its clustering-key bounds. The #702 rule that
+    /// a pre-open prune switches BM25 to segment-level statistics
+    /// (`KOSHA_RANGE_PRUNE_SKIPS_BM25_STATS`) keys on this, so key-bound
+    /// prunes (G3) never change a ranking: their segments still count in
+    /// namespace statistics.
+    pub fn manifest_entry_pruned_by_time_bounds(
+        &self,
+        time_field: &str,
+        entry: &ManifestEntry,
+    ) -> bool {
+        entry.time_bounds.is_some_and(|bounds| {
+            !self.filters_may_match(|filter| {
+                manifest_entry_may_match_range(filter, time_field, bounds)
+            })
+        })
     }
 
     fn filters_may_match(&self, may_match: impl Fn(&FilterClause) -> bool) -> bool {
@@ -10072,6 +10103,7 @@ mod tests {
             min_epoch_ms: Some(day1_start),
             max_epoch_ms: Some(day1_end),
             geo_bounds: None,
+            no_lists: false,
         };
         let bound: RangeBound =
             serde_json::from_value(serde_json::json!({"gte": "2026-12-01T20:00:00-08:00"}))
@@ -10231,6 +10263,7 @@ mod tests {
             min_epoch_ms: None,
             max_epoch_ms: None,
             geo_bounds: None,
+            no_lists: false,
         }
     }
 
@@ -12192,6 +12225,33 @@ mod key_bounds_tests {
         assert!(may(&e, json!({"term": {"x": "99"}})));
         assert!(may(&e, json!({"range": {"x": {"gte": "99"}}})));
         assert!(may(&e, json!({"term": {"n": "99"}})));
+    }
+
+    /// UUID/hex-like keys: min starts with a digit, max with a lowercase
+    /// letter, so min/max cannot rule out list values; the writer's
+    /// `no_lists` flag can, and survives the manifest round trip.
+    #[test]
+    fn no_lists_flag_enables_term_pruning() {
+        let mut flagged = stats(s("0a1b"), s("ab12"));
+        flagged.no_lists = true;
+        let f = footer(vec![
+            ("u", FilterColumnKind::String, flagged),
+            ("v", FilterColumnKind::String, stats(s("0a1b"), s("ab12"))),
+        ]);
+        let e = entry_for(&f, &["u", "v"]);
+        let json = serde_json::to_string(&e).unwrap();
+        assert!(
+            json.contains(r#""n":"u","k":"string","lo":"0a1b","hi":"ab12","nl":true"#),
+            "{json}"
+        );
+        let e: ManifestEntry = serde_json::from_str(&json).unwrap();
+        assert!(!may(&e, json!({"term": {"u": "zz"}})));
+        assert!(!may(&e, json!({"term": {"u": "0000"}})));
+        assert!(may(&e, json!({"term": {"u": "5"}})));
+        assert!(
+            may(&e, json!({"term": {"v": "zz"}})),
+            "unflagged: may hold a list"
+        );
     }
 
     /// The column a filter field resolves to is the footer's: exact name

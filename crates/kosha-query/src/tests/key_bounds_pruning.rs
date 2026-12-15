@@ -205,18 +205,16 @@ fn filter(rng: &mut Lcg, depth: u32) -> serde_json::Value {
                     "minimum_should_match": msm}})
 }
 
-/// The answer: total, every hit (all fit in one page) and aggregations.
-/// Filter-only queries (sorted by `_id`) compare hits in order, a lexical
-/// query its hit set. Scores are left out: when any segment is pruned
-/// before opening, scoring uses segment-level instead of namespace-wide
-/// BM25 statistics (`KOSHA_RANGE_PRUNE_SKIPS_BM25_STATS`, on by default,
-/// #702) — the existing rule for every pre-open prune, which moves scores
-/// (and so a lexical ranking) but never the matching set.
-fn summary(r: &SearchResult, lexical: bool) -> String {
-    let mut hits: Vec<String> = r.results.iter().map(|d| d.doc_id.0.clone()).collect();
-    if lexical {
-        hits.sort();
-    }
+/// The answer: total, every hit in order with its score (all fit in one
+/// page) and aggregations. Key-bound prunes do not trigger the #702 rule
+/// that switches BM25 to segment-level statistics, so lexical scores and
+/// order are identical too.
+fn summary(r: &SearchResult, _lexical: bool) -> String {
+    let hits: Vec<String> = r
+        .results
+        .iter()
+        .map(|d| format!("{}:{:.6}", d.doc_id.0, d.score))
+        .collect();
     let aggs = r
         .aggregations
         .as_ref()
@@ -232,6 +230,10 @@ fn summary(r: &SearchResult, lexical: bool) -> String {
 
 fn query(rng: &mut Lcg, filter: serde_json::Value) -> (SearchQuery, bool) {
     let lexical = rng.chance(30);
+    query_with(filter, lexical)
+}
+
+fn query_with(filter: serde_json::Value, lexical: bool) -> (SearchQuery, bool) {
     let q = serde_json::from_value(serde_json::json!({
         "query_text": if lexical { "alpha" } else { "" },
         "max_results": 500,
@@ -300,10 +302,17 @@ fn key_bounds_prune_clustered_segments_before_the_footer() {
         serde_json::json!({"range": {"d": {"gte": iso(BASE_DAY_MS + target * DAY_MS), "lt": iso(BASE_DAY_MS + (target + 1) * DAY_MS)}}}),
         serde_json::json!({"bool": {"must": [{"term": {"g": "g1"}}, {"range": {"f": {"gte": target.to_string(), "lt": format!("{}.99", target)}}}]}}),
     ];
-    let mut rng = Lcg(5);
+    // Segment-scoped BM25 statistics: a query scored with namespace
+    // statistics reads every segment's footer (and the postings of those
+    // that may hold its terms) for `N`, `avgdl` and `df`, pruned or not, so
+    // its scores match today's (covered by
+    // `key_bounds_never_change_an_answer`); it still never opens a pruned
+    // segment for scoring. Without namespace statistics nothing of a
+    // pruned segment is read, which is what deleting them proves here.
     let mut expected = Vec::new();
     for f in &cases {
-        let (q, lexical) = query(&mut rng, f.clone());
+        let (mut q, lexical) = query_with(f.clone(), false);
+        q.bm25_params.stats = Some(kosha_core::Bm25StatsScope::Segment);
         let (want, want_stats) = Searcher::new(corpus.root.clone())
             .search_with_stats(&corpus.ns, &corpus.without_bounds, &q, None)
             .unwrap();
@@ -417,5 +426,154 @@ fn wasted_opens_are_counted() {
         .unwrap();
     assert_eq!(res.total_hits, 2);
     assert_eq!(stats.segments_opened_no_filter_match, 1);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Edge values under declared keys: one field holding the string "5" and
+/// the integer 5 in the same segment (a string and an integer column),
+/// non-ASCII and over-length (> 64 B, so no recorded bound) strings, and
+/// UUID-like values whose min starts with a digit and max with a letter
+/// (min/max alone cannot rule out list values; the column's `no_lists`
+/// flag does). Every filter answers as without bounds, scores included.
+#[test]
+fn edge_values_answer_identically() {
+    let root = std::env::temp_dir().join(format!("kosha-q-kb-edge-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let ns = NamespaceId("edge".into());
+    let keys: Vec<String> = ["mix", "s", "u"].iter().map(|k| k.to_string()).collect();
+    let long = |c: char| c.to_string().repeat(70);
+    let segments: Vec<Vec<Vec<Field>>> = vec![
+        vec![
+            vec![
+                Field::keyword("mix", "5"),
+                Field::keyword("s", "été"),
+                Field::keyword("u", "0a1b-c"),
+            ],
+            vec![
+                Field::integer("mix", 5),
+                Field::keyword("s", "日本"),
+                Field::keyword("u", "9f00-a"),
+            ],
+            vec![
+                Field::integer("mix", 7),
+                Field::keyword("s", long('z')),
+                Field::keyword("u", "ab12-z"),
+            ],
+        ],
+        vec![
+            vec![
+                Field::keyword("mix", "x"),
+                Field::keyword("s", "abc"),
+                Field::keyword("u", "c0de-1"),
+            ],
+            vec![
+                Field::integer("mix", 50),
+                Field::keyword("s", "abd"),
+                Field::keyword("u", "f00d-2"),
+            ],
+        ],
+        vec![
+            vec![
+                Field::integer("mix", 100),
+                Field::keyword("s", long('a')),
+                Field::keyword("u", "1234-x"),
+            ],
+            vec![
+                Field::integer("mix", 200),
+                Field::keyword("s", "émile 🙂"),
+                Field::keyword("u", "dead-y"),
+            ],
+        ],
+    ];
+    let mut with = Vec::new();
+    let mut without = Vec::new();
+    for (s, docs) in segments.into_iter().enumerate() {
+        let id = SegmentId(format!("e{s}"));
+        let mut w = SegmentWriter::new(id.clone(), root.join(&ns.0).join(&id.0))
+            .with_filters_write_version(3);
+        for (d, mut fields) in docs.into_iter().enumerate() {
+            fields.push(Field::text("body", "alpha"));
+            w.add_document(DocumentId(format!("e{s}-{d}")), fields);
+        }
+        let footer = w.finalize(Bm25Params::default()).unwrap();
+        let entry = ManifestEntry::from_footer(&footer, "@timestamp");
+        without.push(entry.clone());
+        with.push(entry.with_key_bounds(&footer, &keys));
+    }
+    // Segment 1's `u` (c0de-1..f00d-2) is list-free by its bounds; segment
+    // 0's (0a1b-c..ab12-z) and 2's (1234-x..dead-y) are not (a digit and a
+    // lowercase letter straddle `[`), and carry the writer's `no_lists`
+    // flag instead.
+    let u_flag = |e: &ManifestEntry| {
+        e.key_bounds
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|b| b.name == "u")
+            .unwrap()
+            .stats
+            .no_lists
+    };
+    assert_eq!(
+        with.iter().map(u_flag).collect::<Vec<_>>(),
+        [true, false, true]
+    );
+    let manifest = |segments| Manifest {
+        version: 1,
+        segments,
+        ..Default::default()
+    };
+    let (with, without) = (manifest(with), manifest(without));
+    let filters = [
+        serde_json::json!({"term": {"mix": "5"}}),
+        serde_json::json!({"term": {"mix": "7"}}),
+        serde_json::json!({"term": {"mix": "100"}}),
+        serde_json::json!({"terms": {"mix": ["x", "200"]}}),
+        serde_json::json!({"range": {"mix": {"gte": "6", "lte": "60"}}}),
+        serde_json::json!({"range": {"mix": {"gte": "150"}}}),
+        serde_json::json!({"term": {"s": "été"}}),
+        serde_json::json!({"term": {"s": "日本"}}),
+        serde_json::json!({"term": {"s": "émile 🙂"}}),
+        serde_json::json!({"term": {"s": long('z')}}),
+        serde_json::json!({"term": {"s": long('a')}}),
+        serde_json::json!({"term": {"s": "abd"}}),
+        serde_json::json!({"range": {"s": {"gte": "é"}}}),
+        serde_json::json!({"range": {"s": {"lt": "abd"}}}),
+        serde_json::json!({"term": {"u": "ab12-z"}}),
+        serde_json::json!({"term": {"u": "dead-y"}}),
+        serde_json::json!({"term": {"u": "f00d-2"}}),
+        serde_json::json!({"term": {"u": "zzzz"}}),
+        serde_json::json!({"terms": {"u": ["0000", "9f00-a"]}}),
+    ];
+    let mut pruned = 0;
+    for f in &filters {
+        for lexical in [false, true] {
+            let (q, _) = query_with(f.clone(), lexical);
+            let want = Searcher::new(root.clone())
+                .search(&ns, &without, &q, None)
+                .unwrap();
+            let (got, stats) = Searcher::new(root.clone())
+                .search_with_stats(&ns, &with, &q, None)
+                .unwrap();
+            assert_eq!(
+                summary(&got, lexical),
+                summary(&want, lexical),
+                "{f} lexical={lexical}"
+            );
+            pruned += stats.segments_pruned_by_range;
+        }
+    }
+    // "0000" is below every segment's `u` minimum; segments 0 and 2 are
+    // pruned on it only thanks to `no_lists`.
+    let q: SearchQuery = serde_json::from_value(serde_json::json!({
+        "query_text": "", "filter": {"term": {"u": "0000"}}}))
+    .unwrap();
+    let kept: Vec<bool> = with
+        .segments
+        .iter()
+        .map(|e| !q.manifest_entry_pruned_by_range("@timestamp", e))
+        .collect();
+    assert_eq!(kept, [false, false, false]);
+    assert!(pruned > 0);
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -1198,6 +1198,19 @@ pub struct Indexer {
     segment_format_defaults: Option<SegmentFormatDefaults>,
 }
 
+/// What [`Indexer::set_schema_inner`] stores, decided under the
+/// namespace's `mutation` lock against the schema in place.
+enum SchemaUpdate {
+    /// A client/operator schema (keeps the current layout when it has none).
+    Replace(Box<kosha_core::NamespaceSchema>),
+    /// A system-chosen clustering key over the current schema (G3).
+    Learned {
+        key: Vec<String>,
+        applied_at_ms: i64,
+        evidence: Option<String>,
+    },
+}
+
 /// Server-level defaults for newly written segments (#985).
 ///
 /// Avoids 256-file posting shard sprawl (`sized` layout -> 1–4 shards for
@@ -6212,7 +6225,7 @@ impl Indexer {
         namespace: &NamespaceId,
         schema: kosha_core::NamespaceSchema,
     ) -> Result<bool, KoshaError> {
-        self.set_schema_inner(namespace, schema, false)
+        self.set_schema_inner(namespace, SchemaUpdate::Replace(Box::new(schema)), false)
     }
 
     /// Apply `key` as the system-chosen clustering key of `namespace`
@@ -6226,20 +6239,18 @@ impl Indexer {
         key: Vec<String>,
         evidence: Option<String>,
     ) -> Result<bool, KoshaError> {
-        let current = self
-            .manifest_cloned(namespace)
-            .and_then(|m| m.schema)
-            .unwrap_or_default();
         let applied_at_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as i64);
-        match current
-            .with_learned_layout(key, applied_at_ms, evidence)
-            .map_err(|e| KoshaError::InvalidQuery(format!("invalid learned layout: {e}")))?
-        {
-            Some(schema) => self.set_schema(namespace, schema),
-            None => Ok(false),
-        }
+        self.set_schema_inner(
+            namespace,
+            SchemaUpdate::Learned {
+                key,
+                applied_at_ms,
+                evidence,
+            },
+            false,
+        )
     }
 
     /// Sets the initial schema of a newly created namespace (allows choosing
@@ -6250,29 +6261,71 @@ impl Indexer {
         namespace: &NamespaceId,
         schema: kosha_core::NamespaceSchema,
     ) -> Result<bool, KoshaError> {
-        self.set_schema_inner(namespace, schema, true)
+        self.set_schema_inner(namespace, SchemaUpdate::Replace(Box::new(schema)), true)
     }
 
     fn set_schema_inner(
         &self,
         namespace: &NamespaceId,
-        schema: kosha_core::NamespaceSchema,
+        update: SchemaUpdate,
         is_creation: bool,
     ) -> Result<bool, KoshaError> {
-        schema
-            .resolve()
-            .map_err(|e| KoshaError::InvalidQuery(format!("invalid schema: {e}")))?;
+        if let SchemaUpdate::Replace(schema) = &update {
+            schema
+                .resolve()
+                .map_err(|e| KoshaError::InvalidQuery(format!("invalid schema: {e}")))?;
+        }
         let handle = self.ns_handle(namespace);
         let _mutation = handle.mutation.lock().unwrap();
         let (existing_known, current) = {
             let st = handle.state.lock().unwrap();
             (st.known, st.manifest.schema.clone())
         };
-        // A schema sent without `layout` keeps the system-chosen (learned)
-        // clustering key (G3); a `layout` override always replaces it.
-        let schema = match current.as_ref() {
-            Some(current) => current.keep_learned_layout(schema),
-            None => schema,
+        // The schema to store, decided under `mutation` against the schema
+        // in place now, so a learned apply never sends a stale full schema
+        // and a concurrent client update never loses the layout (G3).
+        let schema = match update {
+            SchemaUpdate::Replace(incoming) => {
+                let carried = incoming.layout.is_none()
+                    && current.as_ref().is_some_and(|c| c.layout.is_some());
+                let schema = match current.as_ref() {
+                    Some(current) => current.keep_layout(*incoming),
+                    None => *incoming,
+                };
+                // The carried layout is re-validated against the new fields.
+                match (carried, schema.resolve()) {
+                    (_, Ok(_)) | (false, Err(_)) => schema,
+                    (true, Err(e)) => {
+                        let learned = schema.layout.as_ref().is_some_and(|l| !l.is_override());
+                        if !learned {
+                            return Err(KoshaError::InvalidQuery(format!(
+                                "invalid schema: the namespace's layout override no longer \
+                                 fits it ({e}); send a `layout` with the schema"
+                            )));
+                        }
+                        // A learned key the new schema rules out is dropped;
+                        // the system may learn another.
+                        kosha_core::NamespaceSchema {
+                            layout: None,
+                            ..schema
+                        }
+                    }
+                }
+            }
+            SchemaUpdate::Learned {
+                key,
+                applied_at_ms,
+                evidence,
+            } => {
+                let base = current.clone().unwrap_or_default();
+                match base
+                    .with_learned_layout(key, applied_at_ms, evidence)
+                    .map_err(|e| KoshaError::InvalidQuery(format!("invalid learned layout: {e}")))?
+                {
+                    Some(schema) => schema,
+                    None => return Ok(false),
+                }
+            }
         };
         // Distance metric is fixed at namespace creation (#815): any change on
         // an existing namespace is a 400 (even with zero documents).

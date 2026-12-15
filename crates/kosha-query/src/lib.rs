@@ -1851,6 +1851,17 @@ pub fn range_prune_skips_bm25_stats() -> bool {
     })
 }
 
+/// Whether segments ruled out by their manifest clustering-key bounds
+/// (G3) must still be read for namespace BM25 statistics: their footers
+/// for `N`/`avgdl` (filter-only hits carry a score computed from them too),
+/// and their postings for `df` where they may hold a query term. True
+/// whenever the query scores with namespace statistics, so a key-bound
+/// prune never changes a score; such segments are still never opened for
+/// scoring. Pure kNN and `bm25_params.stats: segment` queries read nothing.
+pub fn key_pruned_segments_feed_stats(query: &SearchQuery) -> bool {
+    uses_namespace_stats(query)
+}
+
 /// Whether `query` scores with namespace-level BM25 statistics; see
 /// [`namespace_stats_terms`].
 pub fn uses_namespace_stats(query: &SearchQuery) -> bool {
@@ -15097,9 +15108,12 @@ impl Searcher {
         // with full-text `match` over 30 days of segments), avoid opening every
         // pruned segment solely for namespace-wide BM25 `df` (#702).
         let time_field = manifest.effective_time_field();
+        // Key-bound prunes (G3, `ManifestEntry::key_bounds`) are left out:
+        // their segments still count in namespace statistics, so clustering
+        // never changes a ranking.
         let any_range_pruned = query.has_prunable_filter()
             && manifest.segments.iter().any(|entry| {
-                query.manifest_entry_pruned_by_range(time_field, entry)
+                query.manifest_entry_pruned_by_time_bounds(time_field, entry)
                     || manifest
                         .segment_footer(&entry.segment_id)
                         .is_some_and(|footer| query.segment_pruned_by_range(footer))

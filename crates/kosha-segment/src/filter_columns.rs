@@ -654,16 +654,32 @@ impl StringColumn {
                 geo_bounds = Some([min_lat, max_lat, min_lon, max_lon]);
             }
         }
+        let (min, max) = if n > 0 {
+            (bound(0), bound(n - 1))
+        } else {
+            (None, None)
+        };
+        // Only where min/max cannot already prove it (G3 term pruning on
+        // clustering keys), so other columns' stats stay byte-identical.
+        let no_lists = match (&min, &max) {
+            (Some(FilterStatValue::String(lo)), Some(FilterStatValue::String(hi)))
+                if !kosha_core::string_list_free(lo, hi) =>
+            {
+                (0..n).all(|ord| !self.term(ord).trim_start().starts_with('['))
+            }
+            _ => false,
+        };
         FilterColumnStats {
             values: self.docs.len() as u64,
             docs: self.present.len(),
             distinct: n as u64,
-            min: if n > 0 { bound(0) } else { None },
-            max: if n > 0 { bound(n - 1) } else { None },
+            min,
+            max,
             non_finite: false,
             min_epoch_ms,
             max_epoch_ms,
             geo_bounds,
+            no_lists,
         }
     }
 }
@@ -811,6 +827,7 @@ impl<T: ColumnValue> NumericColumn<T> {
             min_epoch_ms: None,
             max_epoch_ms: None,
             geo_bounds: None,
+            no_lists: false,
         }
     }
 }

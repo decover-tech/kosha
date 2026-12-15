@@ -1239,14 +1239,14 @@ impl NamespaceSchema {
     }
 
     /// `incoming` as it should be stored over `self`: a schema sent without
-    /// `layout` keeps a system-chosen (learned) layout, so a client
-    /// updating analyzers does not erase what Kosha learned. A `layout` in
-    /// `incoming` (a pin or `disabled`) always wins.
-    pub fn keep_learned_layout(&self, mut incoming: NamespaceSchema) -> NamespaceSchema {
+    /// `layout` keeps whatever layout is in place (learned, declared or
+    /// disabled). Clients that know nothing of layouts (e.g. the Decover
+    /// backend, which never sends one) therefore never erase an operator's
+    /// pin or `disabled`, nor what Kosha learned. Only an explicit `layout`
+    /// in `incoming` changes it.
+    pub fn keep_layout(&self, mut incoming: NamespaceSchema) -> NamespaceSchema {
         if incoming.layout.is_none() {
-            if let Some(layout) = self.layout.as_ref().filter(|l| !l.is_override()) {
-                incoming.layout = Some(layout.clone());
-            }
+            incoming.layout = self.layout.clone();
         }
         incoming
     }
