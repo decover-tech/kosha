@@ -288,3 +288,178 @@ fn segment_of_key_is_synced_matches_any_namespace_depth() {
     assert!(!segment_of_key_is_synced(&synced, "warm_set.json"));
     assert!(!segment_of_key_is_synced(&synced, "tenant/s2/inverted.idx"));
 }
+
+/// OS2 fixture: a standalone node over a fake bucket holding namespace
+/// `ns` in two published segments of 40 documents each (ids
+/// `r{segment}-doc-{i:03}`, also a keyword field `id`, all matching
+/// "shared"). The bucket must outlive
+/// the state.
+fn two_segment_node(ns: &str) -> (FakeS3, Arc<AppState>, Vec<PathBuf>) {
+    let s3 = FakeS3::start(temp_dir(&format!("{ns}-bucket")));
+    let state = Arc::new(s3.attach(AppState::with_options(
+        temp_dir(ns),
+        StateOptions {
+            role: Some(role::Role::Standalone),
+            ..Default::default()
+        },
+    )));
+    let id = NamespaceId(ns.into());
+    drop(state.ensure_writable(&id).unwrap());
+    for round in 0..2 {
+        let docs = (0..40)
+            .map(|i| {
+                let id = format!("r{round}-doc-{i:03}");
+                Document {
+                    id: DocumentId(id.clone()),
+                    fields: vec![
+                        Field::text(
+                            "text",
+                            format!("shared round{round} body {i} {}", "word ".repeat(i % 9)),
+                        ),
+                        Field::keyword("id", id),
+                    ],
+                }
+            })
+            .collect();
+        state.indexer.index_documents(id.clone(), docs).unwrap();
+        state.indexer.flush_namespace(&id).unwrap();
+    }
+    state.publish_namespace(&id).unwrap();
+    let manifest = state.indexer.manifest_cloned(&id).unwrap();
+    let seg_dirs: Vec<PathBuf> = manifest
+        .segments
+        .iter()
+        .map(|e| manifest.segment_dir(&state.data_dir, &id, &e.segment_id))
+        .collect();
+    assert_eq!(seg_dirs.len(), 2, "test setup: two segments");
+    (s3, state, seg_dirs)
+}
+
+/// The hits of a hydrating search for "shared" (with `_source`), after
+/// asserting a 200. Timing fields differ per call; the documents must not.
+fn shared_hits(state: &AppState, ns: &str) -> serde_json::Value {
+    let body = serde_json::json!({
+        "namespace": ns,
+        "query_text": "shared",
+        "max_results": 100,
+        "no_cache": true,
+    });
+    let response = handle_search_post(body.to_string().as_bytes(), state);
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    assert!(head.contains(" 200 "), "{head}\n{body}");
+    let mut hits: serde_json::Value = serde_json::from_str(body).unwrap();
+    hits["results"].take()
+}
+
+/// Evict `seg_dir`'s `doc_store.offsets` through the disk cache, as LRU
+/// eviction does, and return its path.
+fn evict_offsets_sidecar(state: &AppState, seg_dir: &Path) -> PathBuf {
+    let offsets = seg_dir.join("doc_store.offsets");
+    let key = offsets
+        .strip_prefix(state.cache.root())
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    state.cache.evict(&key).unwrap();
+    assert!(!offsets.exists());
+    assert!(
+        kosha_segment::doc_index_sidecar_wanted(seg_dir),
+        "a cached reader lost its sidecar"
+    );
+    offsets
+}
+
+/// Bytes of every `doc_store.offsets` under the namespace dir against the
+/// segments' own: one copy of each on disk, none duplicated.
+fn assert_one_sidecar_copy_each(state: &AppState, ns: &str, seg_dirs: &[PathBuf]) {
+    let mut on_disk = Vec::new();
+    collect_test_files(&state.data_dir.join(ns), &mut on_disk);
+    let sidecar_bytes: u64 = on_disk
+        .iter()
+        .filter(|(p, _)| p.file_name().is_some_and(|n| n == "doc_store.offsets"))
+        .map(|(_, len)| len)
+        .sum();
+    let expected: u64 = seg_dirs
+        .iter()
+        .map(|d| fs::metadata(d.join("doc_store.offsets")).unwrap().len())
+        .sum();
+    assert_eq!(sidecar_bytes, expected, "one copy of each sidecar on disk");
+}
+
+/// OS2: an open reader reads record spans from `doc_store.offsets` on
+/// demand. When the disk cache evicts that file while the reader is cached,
+/// the reader closes its handle (the disk is freed), and the next hydrating
+/// search fetches the sidecar again before planning spans. Later searches
+/// all answer 200 with the same documents, and the cache's tracked size and
+/// the bytes on disk agree again (no unlinked copy held beside the new one).
+#[test]
+fn evicting_a_cached_readers_offsets_sidecar_is_refetched_by_the_next_search() {
+    const NS: &str = "os2-evict-offsets";
+    let (_s3, state, seg_dirs) = two_segment_node(NS);
+    let before = shared_hits(&state, NS);
+    assert_eq!(before.as_array().unwrap().len(), 80);
+    let tracked_before = state.cache.total_size();
+
+    let offsets = evict_offsets_sidecar(&state, &seg_dirs[0]);
+    for pass in 0..3 {
+        assert_eq!(
+            shared_hits(&state, NS),
+            before,
+            "pass {pass}: same documents after eviction"
+        );
+    }
+    assert!(offsets.is_file(), "the search fetched the sidecar again");
+    assert!(!kosha_segment::doc_index_sidecar_wanted(&seg_dirs[0]));
+    assert_eq!(state.cache.total_size(), tracked_before);
+    assert_one_sidecar_copy_each(&state, NS, &seg_dirs);
+}
+
+/// OS2, the write side: a delete by filter reads the matching records'
+/// spans (byte stats) through the cached readers. After the sidecar of a
+/// cached segment is evicted, the write hydration
+/// (`ensure_segments_local`) counts that segment as incomplete and fetches
+/// the sidecar, so the delete succeeds instead of failing until a search
+/// happens to fetch it, and later searches see exactly the delete.
+#[test]
+fn evicting_a_cached_readers_offsets_sidecar_is_refetched_by_the_next_write() {
+    const NS: &str = "os2-evict-offsets-write";
+    let (_s3, state, seg_dirs) = two_segment_node(NS);
+    // Cache the segments' readers, writer side included.
+    let first = serde_json::json!({
+        "namespace": NS,
+        "filter": {"term": {"id": "r0-doc-001"}},
+    });
+    let reply = handle_delete(first.to_string().as_bytes(), &state);
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    state.publish_namespace(&NamespaceId(NS.into())).unwrap();
+    let before = shared_hits(&state, NS);
+    assert_eq!(before.as_array().unwrap().len(), 79);
+
+    let offsets = evict_offsets_sidecar(&state, &seg_dirs[0]);
+    let second = serde_json::json!({
+        "namespace": NS,
+        "filter": {"term": {"id": "r0-doc-002"}},
+    });
+    let reply = handle_delete(second.to_string().as_bytes(), &state);
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    assert!(offsets.is_file(), "the write fetched the sidecar again");
+    assert!(!kosha_segment::doc_index_sidecar_wanted(&seg_dirs[0]));
+    state.publish_namespace(&NamespaceId(NS.into())).unwrap();
+
+    // Scores may move with the corpus statistics; the documents may not.
+    let ids = |hits: &serde_json::Value| -> Vec<String> {
+        let mut ids: Vec<String> = hits
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hit| hit["doc_id"].as_str().unwrap().to_string())
+            .collect();
+        ids.sort();
+        ids
+    };
+    let mut expected = ids(&before);
+    expected.retain(|id| id != "r0-doc-002");
+    assert_eq!(expected.len(), 78, "the delete matched one live document");
+    assert_eq!(ids(&shared_hits(&state, NS)), expected);
+    assert_one_sidecar_copy_each(&state, NS, &seg_dirs);
+}

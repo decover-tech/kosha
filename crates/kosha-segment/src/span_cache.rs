@@ -395,13 +395,8 @@ type Garbage = (Option<Listings>, Option<Arc<Vec<(u64, u64)>>>);
 fn listing_cache() -> &'static ListingCache {
     static CACHE: OnceLock<ListingCache> = OnceLock::new();
     CACHE.get_or_init(|| {
-        if !kosha_core::observe_local_removals(note_removed) {
-            eprintln!(
-                "ERROR: span listing cache could not observe disk cache removals \
-                 (another observer is registered); listings of written directories \
-                 may miss an eviction"
-            );
-        }
+        // Shared with the open doc-store sidecars: one observer per process.
+        crate::ensure_local_removal_observer();
         Default::default()
     })
 }
@@ -518,7 +513,7 @@ fn store_unless_changed(listed: SpanIndex, at: SystemTime, gen: &AtomicU64, seen
 /// a span file, whose directory's listing is dropped, or a directory, whose
 /// own listing is (a removed directory is otherwise seen at once, being
 /// gone, and a span directory created again is reported by its writer).
-fn note_removed(path: &Path) {
+pub(crate) fn note_removed(path: &Path) {
     if !listing_cache_enabled() {
         return;
     }

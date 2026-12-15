@@ -161,7 +161,11 @@ fn tiered_search_certifies_or_fetches_and_matches_full_postings() {
             ) || kosha_core::is_filter_column_file(name)
         })
         .map(|entry| entry.metadata().unwrap().len())
-        .sum();
+        .sum::<u64>()
+        // The doc index holds ids and field lengths, not the 12 span bytes
+        // per record (nor the header) it reads from the sidecar on demand.
+        - 4
+        - 12 * u64::from(kosha_segment::SegmentReader::read_footer(&seg).unwrap().doc_count);
     assert_eq!(
         kosha_query::approx_segment_bytes(&seg, false),
         pre_tier_estimate + tier_heap
