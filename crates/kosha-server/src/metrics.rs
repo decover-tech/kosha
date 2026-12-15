@@ -772,6 +772,11 @@ pub(crate) struct Metrics {
     /// The namespace-wide top-k floor (#248), in segments:
     /// `[considered, scored, skipped, no_terms, ceiling_opens]`.
     topk_segments: [Counter; 5],
+    /// G5c: segments a search left unhydrated and never fetched (skipped
+    /// below the top-k floor on their term-maxima sidecar), and the
+    /// whole-file scoring GETs that saved.
+    segments_skipped_unhydrated: Counter,
+    scoring_files_not_fetched: Counter,
     knn_failed_searches: [Counter; KnnFailure::ALL.len()],
     knn_self_heals: [Counter; KnnSelfHeal::ALL.len()],
     tenant_rejections: Family<Labels, Counter>,
@@ -953,6 +958,16 @@ impl Metrics {
             "kosha_knn_degraded_segments",
             "Segments a kNN search could not search by vector and skipped",
         );
+        let segments_skipped_unhydrated = counter(
+            &mut registry,
+            "kosha_search_segments_skipped_unhydrated",
+            "Segments a search skipped below its top-k floor on their term-maxima sidecar without fetching their scoring files (KOSHA_TERM_MAXIMA_PLAN)",
+        );
+        let scoring_files_not_fetched = counter(
+            &mut registry,
+            "kosha_search_scoring_files_not_fetched",
+            "Whole-file scoring-set GETs not issued because their segment was skipped unhydrated (KOSHA_TERM_MAXIMA_PLAN)",
+        );
 
         let topk_segments = [
             (
@@ -1086,6 +1101,8 @@ impl Metrics {
             namespace_loads,
             knn_degraded_segments,
             topk_segments,
+            segments_skipped_unhydrated,
+            scoring_files_not_fetched,
             knn_failed_searches,
             knn_self_heals,
             tenant_rejections,
@@ -1221,6 +1238,17 @@ impl Metrics {
             if n > 0 {
                 counter.inc_by(n as u64);
             }
+        }
+    }
+
+    /// G5c: one search's segments skipped without hydration and the
+    /// scoring-file GETs that saved.
+    pub(crate) fn record_unhydrated_skips(&self, segments: u64, files: u64) {
+        if segments > 0 {
+            self.segments_skipped_unhydrated.inc_by(segments);
+        }
+        if files > 0 {
+            self.scoring_files_not_fetched.inc_by(files);
         }
     }
 
@@ -1641,6 +1669,8 @@ pub(crate) mod tests {
             "kosha_search_segments_skipped_by_topk_total",
             "kosha_search_segments_without_terms_by_topk_total",
             "kosha_search_topk_ceiling_opens_total",
+            "kosha_search_segments_skipped_unhydrated_total",
+            "kosha_search_scoring_files_not_fetched_total",
             "kosha_knn_failed_searches_total",
             "kosha_knn_self_heals_total",
             "kosha_segment_checksum_failures_total",
