@@ -660,6 +660,19 @@ pub trait CellSource: Sync {
     /// `len` bytes at `offset` of the cell's `.bin` (`f32 = false`) or
     /// `.f32` file.
     fn read(&self, cell: u32, f32: bool, offset: u64, len: usize) -> Result<Vec<u8>, KoshaError>;
+    /// [`Self::read`] of several `(offset, len)` ranges of one file, in the
+    /// order given. A source holding files opens the file once.
+    fn read_many(
+        &self,
+        cell: u32,
+        f32: bool,
+        ranges: &[(u64, usize)],
+    ) -> Result<Vec<Vec<u8>>, KoshaError> {
+        ranges
+            .iter()
+            .map(|&(offset, len)| self.read(cell, f32, offset, len))
+            .collect()
+    }
 }
 
 /// [`CellSource`] over a local directory of index files, with a bounded
@@ -768,6 +781,30 @@ impl CellSource for LocalCells {
             cell_file(cell)
         };
         read_at(&self.path(&name)?, offset, len)
+    }
+
+    fn read_many(
+        &self,
+        cell: u32,
+        f32: bool,
+        ranges: &[(u64, usize)],
+    ) -> Result<Vec<Vec<u8>>, KoshaError> {
+        use std::io::{Seek, SeekFrom};
+        let name = if f32 {
+            cell_f32_file(cell)
+        } else {
+            cell_file(cell)
+        };
+        let mut file = fs::File::open(self.path(&name)?)?;
+        ranges
+            .iter()
+            .map(|&(offset, len)| {
+                file.seek(SeekFrom::Start(offset))?;
+                let mut buf = vec![0u8; len];
+                file.read_exact(&mut buf)?;
+                Ok(buf)
+            })
+            .collect()
     }
 }
 
@@ -895,57 +932,96 @@ pub fn probe(
     let keep = params.k * RESCORE_FACTOR;
     let rec = 12 + d;
     let mut heap: BinaryHeap<Cand> = BinaryHeap::with_capacity(keep + 1);
+    // One file open per cell, its clusters read in file order. The result
+    // does not depend on the order (the heap breaks ties by row id).
+    let mut by_cell: std::collections::BTreeMap<u32, Vec<(u32, usize)>> = Default::default();
     for &(_, c, i) in &ranked {
         let h = &headers[&c];
         let (start, count) = (h.start[i as usize], h.count[i as usize] as usize);
-        if count == 0 {
-            continue;
+        if count > 0 {
+            by_cell.entry(c).or_default().push((start, count));
         }
-        let bytes = src.read(
-            c,
-            false,
-            h.entries_offset + start as u64 * rec as u64,
-            count * rec,
-        )?;
-        stats.bytes_scanned += bytes.len() as u64;
-        for (j, e) in bytes.chunks_exact(rec).enumerate() {
-            stats.entries_scanned += 1;
-            let rid = u64::from_le_bytes(e[..8].try_into().unwrap());
-            if accept.is_some_and(|f| !f(rid)) {
-                continue;
-            }
-            stats.entries_accepted += 1;
-            let s = f32::from_le_bytes(e[8..12].try_into().unwrap());
-            let codes: &[i8] = bytemuck::cast_slice(&e[12..]);
-            let sim = dot_i8(&q, codes, s);
-            let cand = Cand {
-                sim,
-                cell: c,
-                entry: start + j as u32,
-                rid,
-            };
-            if heap.len() < keep {
-                heap.push(cand);
-            } else if heap
-                .peek()
-                .is_some_and(|w| cand.cmp(w) == std::cmp::Ordering::Less)
-            {
-                heap.pop();
-                heap.push(cand);
-            }
+    }
+    for (c, mut clusters) in by_cell {
+        clusters.sort_unstable();
+        let h = &headers[&c];
+        let ranges: Vec<(u64, usize)> = clusters
+            .iter()
+            .map(|&(start, count)| (h.entries_offset + start as u64 * rec as u64, count * rec))
+            .collect();
+        for ((start, _), bytes) in clusters.iter().zip(src.read_many(c, false, &ranges)?) {
+            let start = *start;
+            stats.bytes_scanned += bytes.len() as u64;
+            scan_entries(
+                &bytes, rec, c, start, &q, accept, keep, &mut heap, &mut stats,
+            );
         }
     }
 
-    // Rescore from the f32 copy.
+    // Rescore from the f32 copy, one file open per cell.
     let mut out: Vec<(u64, f32)> = Vec::with_capacity(heap.len());
+    let mut by_cell: std::collections::BTreeMap<u32, Vec<(u32, u64)>> = Default::default();
     for cand in heap.into_vec() {
-        let bytes = src.read(cand.cell, true, cand.entry as u64 * d as u64 * 4, d * 4)?;
-        stats.bytes_scanned += bytes.len() as u64;
-        stats.rescored += 1;
-        out.push((cand.rid, dot(&q, &le_f32s(&bytes))));
+        by_cell
+            .entry(cand.cell)
+            .or_default()
+            .push((cand.entry, cand.rid));
+    }
+    for (c, mut cands) in by_cell {
+        cands.sort_unstable();
+        let ranges: Vec<(u64, usize)> = cands
+            .iter()
+            .map(|&(entry, _)| (entry as u64 * d as u64 * 4, d * 4))
+            .collect();
+        for ((_, rid), bytes) in cands.iter().zip(src.read_many(c, true, &ranges)?) {
+            stats.bytes_scanned += bytes.len() as u64;
+            stats.rescored += 1;
+            out.push((*rid, dot(&q, &le_f32s(&bytes))));
+        }
     }
     out.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
     Ok((out, stats))
+}
+
+/// Score one cluster's i8 entries into the best-`keep` heap.
+#[allow(clippy::too_many_arguments)]
+fn scan_entries(
+    bytes: &[u8],
+    rec: usize,
+    c: u32,
+    start: u32,
+    q: &[f32],
+    accept: Option<&(dyn Fn(u64) -> bool + Sync)>,
+    keep: usize,
+    heap: &mut BinaryHeap<Cand>,
+    stats: &mut ProbeStats,
+) {
+    for (j, e) in bytes.chunks_exact(rec).enumerate() {
+        stats.entries_scanned += 1;
+        let rid = u64::from_le_bytes(e[..8].try_into().unwrap());
+        if accept.is_some_and(|f| !f(rid)) {
+            continue;
+        }
+        stats.entries_accepted += 1;
+        let s = f32::from_le_bytes(e[8..12].try_into().unwrap());
+        let codes: &[i8] = bytemuck::cast_slice(&e[12..]);
+        let sim = dot_i8(q, codes, s);
+        let cand = Cand {
+            sim,
+            cell: c,
+            entry: start + j as u32,
+            rid,
+        };
+        if heap.len() < keep {
+            heap.push(cand);
+        } else if heap
+            .peek()
+            .is_some_and(|w| cand.cmp(w) == std::cmp::Ordering::Less)
+        {
+            heap.pop();
+            heap.push(cand);
+        }
+    }
 }
 
 // ─── Row id → (segment, doc_seq) ───────────────────────────────────────────
