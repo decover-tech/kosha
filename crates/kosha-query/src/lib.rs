@@ -8054,6 +8054,10 @@ pub struct SearchPhaseStats {
     /// Budgeted postings the experimental `KOSHA_KNN_BOUND_STOP_ALPHA`
     /// skipped (#384). Zero with it off.
     pub knn_bound_skips: usize,
+    /// Posting entries scored across the probed postings (the documents a
+    /// kNN query scanned; exact plans count in `knn_exact_vectors`). G4
+    /// step 1 measurement; zero for non-kNN queries.
+    pub knn_vectors_scored: usize,
     /// Wall time of `knn_plan` (segment opens plus the centroid scan and
     /// budget cutoff), the part of a kNN query that is paid per segment
     /// before any posting is read. Zero for non-kNN queries. Disjoint
@@ -8217,6 +8221,8 @@ impl OpenStatsCollector {
             .fetch_add(scan.postings_cached, Ordering::Relaxed);
         self.knn_bound_skips
             .fetch_add(scan.bound_skips, Ordering::Relaxed);
+        self.knn_vectors_scored
+            .fetch_add(scan.vectors_scored, Ordering::Relaxed);
     }
 }
 
@@ -8243,6 +8249,8 @@ struct OpenStatsCollector {
     knn_rank_nanos: AtomicU64,
     knn_postings_cached: AtomicUsize,
     knn_bound_skips: AtomicUsize,
+    /// See [`SearchPhaseStats::knn_vectors_scored`].
+    knn_vectors_scored: AtomicUsize,
     /// See [`SearchPhaseStats::wand_docs_scored`].
     wand_docs_scored: AtomicUsize,
     /// See [`SearchPhaseStats::wand_segments_skipped`].
@@ -15381,6 +15389,7 @@ impl Searcher {
         phase_stats.knn_rank_ms = open_stats.knn_rank_nanos.load(Ordering::Relaxed) as f64 / 1e6;
         phase_stats.knn_postings_cached = open_stats.knn_postings_cached.load(Ordering::Relaxed);
         phase_stats.knn_bound_skips = open_stats.knn_bound_skips.load(Ordering::Relaxed);
+        phase_stats.knn_vectors_scored = open_stats.knn_vectors_scored.load(Ordering::Relaxed);
         phase_stats.knn_exact_vectors = open_stats.knn_exact_vectors.load(Ordering::Relaxed);
         if query.knn.is_some() && self.knn_rescore_stats_on() {
             phase_stats.knn_rescore_stats = true;
@@ -42599,6 +42608,32 @@ mod knn_rabitq_depth_tests {
             total += k;
         }
         assert_eq!(found, total, "recall@{k} vs brute force");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// G4 step 1: `knn_vectors_scored` counts the posting entries an f32
+    /// probe scored — at least `k`, at most the corpus, and exactly the
+    /// corpus when the budget covers every posting.
+    #[test]
+    fn knn_vectors_scored_counts_the_scanned_entries() {
+        let dir = temp_dir("vectors-scored");
+        let corpus = random_corpus(&dir, false);
+        let docs = corpus.docs.len();
+        let (_, stats) = searcher(&dir, None)
+            .search_with_stats(&corpus.ns, &corpus.manifest, &query(vector(7), 10, None), None)
+            .unwrap();
+        assert!(stats.knn_postings_probed > 0);
+        assert!(
+            (10..docs).contains(&stats.knn_vectors_scored),
+            "{} of {docs}",
+            stats.knn_vectors_scored
+        );
+        let mut all = query(vector(7), 10, None);
+        all.knn.as_mut().unwrap().num_candidates = 10_000;
+        let (_, stats) = searcher(&dir, None)
+            .search_with_stats(&corpus.ns, &corpus.manifest, &all, None)
+            .unwrap();
+        assert_eq!(stats.knn_vectors_scored, docs);
         std::fs::remove_dir_all(&dir).ok();
     }
 
