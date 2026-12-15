@@ -23664,6 +23664,7 @@ mod tests {
 
     mod knn_plan_prune;
     mod knn_plan_two_stage;
+    mod segment_cache_policy;
 
     #[test]
     fn namespace_centroid_cache_evicts_by_bytes_and_expires_misses() {
