@@ -9,8 +9,8 @@
 
 use super::*;
 use crate::warm::{
-    AccessConfig, AccessTracker, Candidate, FileClass, NamespaceRates, PlanItem, Source,
-    WarmConfig, WarmLedger, WarmReport, WarmSet,
+    AccessConfig, AccessTracker, Candidate, FileClass, NamespaceRates, PlanItem, ReconcileCursor,
+    ReconcileScope, Source, WarmConfig, WarmFailures, WarmLedger, WarmReport, WarmSet,
 };
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
@@ -23,6 +23,11 @@ pub(crate) struct Warming {
     pub cfg: WarmConfig,
     pub tracker: AccessTracker,
     pub ledger: WarmLedger,
+    /// How far [`AppState::reconcile_warm_ledger`] has followed the disk
+    /// cache's eviction log; held while a re-measure runs.
+    pub reconcile: Mutex<ReconcileCursor>,
+    /// Segments whose segment-cache open failed, backing off.
+    pub failures: WarmFailures,
     pub boot: Mutex<Option<WarmReport>>,
     /// Report of the non-blocking post-readiness deep boot warm-up
     /// (`Postings`, `DocStore`, `Vectors`) when `KOSHA_WARMUP_BACKGROUND_DEEP`
@@ -54,6 +59,17 @@ pub(crate) struct Warming {
     pub hint_passes: Arc<std::sync::atomic::AtomicUsize>,
 }
 
+/// What [`AppState::reconcile_warm_ledger`] did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct LedgerReconcile {
+    /// Bytes given back to the warm budget.
+    pub released: u64,
+    /// Segment directories listed.
+    pub segments_measured: usize,
+    /// Whether it re-measured every charged segment (log overflow).
+    pub full: bool,
+}
+
 /// Concurrent warm-hint passes per pod; a hint beyond it is answered
 /// `busy` and starts nothing.
 pub(crate) const MAX_HINT_PASSES: usize = 2;
@@ -71,8 +87,10 @@ impl Warming {
     pub fn new(cfg: WarmConfig, access: AccessConfig) -> Self {
         Self {
             cfg,
+            failures: WarmFailures::new(access.max_segments),
             tracker: AccessTracker::new(access),
             ledger: WarmLedger::default(),
+            reconcile: Mutex::new(ReconcileCursor::default()),
             boot: Mutex::new(None),
             deep_boot: Mutex::new(None),
             rewarms: Mutex::new(VecDeque::new()),
@@ -864,7 +882,13 @@ impl AppState {
                 .segment_footers
                 .values()
                 .any(|f| f.vector_fields.as_ref().is_some_and(|v| !v.is_empty()));
-            let _ = self.searcher.warm_segments(ns, manifest, has_vectors);
+            let mut summary = crate::warm::NamespaceSummary::default();
+            if let Err(e) = self.warm_segment_cache(ns, manifest, has_vectors, None, &mut summary) {
+                eprintln!(
+                    "warn: warmup[pinned]: '{}' segment cache warm failed: {e}",
+                    ns.0
+                );
+            }
         }
         missing == 0
     }
@@ -1127,6 +1151,192 @@ impl AppState {
         out
     }
 
+    /// Whether `inverted.idx` of a blocked segment is warmed as `Postings`
+    /// (ranged dictionary mode), as [`warm_file_class`] classifies it.
+    fn warm_ranged_dict(&self) -> bool {
+        #[cfg(feature = "s3")]
+        return self.dict_read_mode == doc_spans::ReadMode::Ranged;
+        #[cfg(not(feature = "s3"))]
+        return false;
+    }
+
+    /// Bytes per `(segment, class)` of `segments` that are on local disk
+    /// now, classified exactly as the plan classifies object-storage bytes
+    /// ([`warm_class_sizes_for_mode`]), so a charge and its plan agree.
+    fn resident_class_bytes(
+        &self,
+        ns: &NamespaceId,
+        manifest: &kosha_core::Manifest,
+        segments: &[String],
+    ) -> HashMap<(String, FileClass), u64> {
+        warm_class_sizes_for_mode(
+            local_objects_for_segments(&self.data_dir, ns, manifest, segments),
+            manifest,
+            self.warm_ranged_dict(),
+        )
+    }
+
+    /// Lower the warm ledger to the bytes still on disk for the segments
+    /// the disk cache removed something from since the last look
+    /// ([`kosha_cache::Cache::evicted_since`]): one directory listing per
+    /// charged segment a removal touched, not per charged segment. When
+    /// more removals happened than the cache's eviction log keeps, every
+    /// charged segment is listed, at most once per
+    /// [`crate::warm::FULL_RECONCILE_MIN_INTERVAL`] (in between the ledger
+    /// can only over-count). A namespace whose manifest is not loaded here
+    /// is left alone: its files may still be on disk and nothing says
+    /// where (`segment_home`) without the manifest. A re-measure already
+    /// running elsewhere makes this a no-op.
+    pub(crate) fn reconcile_warm_ledger(&self) -> LedgerReconcile {
+        let mut done = LedgerReconcile::default();
+        let Ok(mut cursor) = self.warming.reconcile.try_lock() else {
+            return done;
+        };
+        let ledger = &self.warming.ledger;
+        let since = self.cache.evicted_since(cursor.cursor);
+        let generation = since.generation;
+        if ledger.is_empty() {
+            cursor.cursor = generation;
+            return done;
+        }
+        let now = Instant::now();
+        let touched = match cursor.scope(since, now) {
+            ReconcileScope::Nothing => return done,
+            ReconcileScope::Evicted(keys) => Some(keys),
+            ReconcileScope::Everything => None,
+        };
+        done.full = touched.is_none();
+        let manifests: HashMap<String, (NamespaceId, Arc<kosha_core::Manifest>)> = ledger
+            .namespaces()
+            .into_iter()
+            .filter_map(|name| {
+                let ns = NamespaceId(name.clone());
+                let manifest = self.indexer.manifest_shared(&ns)?;
+                Some((name, (ns, manifest)))
+            })
+            .collect();
+        let entries = ledger.entries_where(|ns, seg| {
+            let Some((ns_id, manifest)) = manifests.get(ns) else {
+                return false;
+            };
+            match &touched {
+                None => true,
+                Some(keys) => {
+                    let home = manifest.segment_home(ns_id, &kosha_core::SegmentId(seg.into()));
+                    keys.touches(&format!("{}/{seg}", home.0))
+                }
+            }
+        });
+        let mut by_ns: HashMap<&str, Vec<&(crate::warm::LedgerKey, crate::warm::LedgerEntry)>> =
+            HashMap::new();
+        for entry in &entries {
+            by_ns.entry(entry.0 .0.as_str()).or_default().push(entry);
+        }
+        let mut updates = Vec::with_capacity(entries.len());
+        for (ns_name, items) in by_ns {
+            let (ns, manifest) = &manifests[ns_name];
+            let mut segs: Vec<String> = items.iter().map(|((_, seg, _), _)| seg.clone()).collect();
+            segs.sort_unstable();
+            segs.dedup();
+            done.segments_measured += segs.len();
+            let resident = self.resident_class_bytes(ns, manifest, &segs);
+            for ((n, seg, class), seen) in items {
+                let on_disk = resident.get(&(seg.clone(), *class)).copied().unwrap_or(0);
+                updates.push(((n.clone(), seg.clone(), *class), *seen, on_disk));
+            }
+        }
+        done.released = ledger.clamp(&updates);
+        cursor.cursor = generation;
+        if done.full {
+            cursor.last_full = Some(now);
+        }
+        if done.released > 0 {
+            println!(
+                "warmup: disk cache evictions released {:.1} MB of warm budget \
+                 ({} segment(s) re-measured{}, {} entries left)",
+                done.released as f64 / 1048576.0,
+                done.segments_measured,
+                if done.full { ", full" } else { "" },
+                ledger.len()
+            );
+        }
+        done
+    }
+
+    /// Open `only` (every manifest segment when `None`) into the
+    /// searcher's segment cache ([`kosha_query::Searcher::warm_segments`]),
+    /// skipping segments still backing off from a failed open, recording
+    /// new failures with backoff and clearing them on success. Counts go
+    /// to `summary`; a real failure logs one line, with its next attempt.
+    pub(crate) fn warm_segment_cache(
+        &self,
+        ns: &NamespaceId,
+        manifest: &kosha_core::Manifest,
+        load_vectors: bool,
+        only: Option<&HashSet<String>>,
+        summary: &mut crate::warm::NamespaceSummary,
+    ) -> Result<(), KoshaError> {
+        let failures = &self.warming.failures;
+        let now = Instant::now();
+        let mut try_now: HashSet<String> = HashSet::new();
+        for entry in &manifest.segments {
+            let seg = &entry.segment_id.0;
+            if only.is_some_and(|only| !only.contains(seg)) {
+                continue;
+            }
+            if failures.backing_off(&ns.0, seg, now) {
+                // A search opened it since (its own hydration repaired
+                // the local copy): no longer failing.
+                if self.searcher.cached_segment_reader(&ns.0, seg).is_some() {
+                    failures.record_success(&ns.0, seg);
+                } else {
+                    summary.backed_off_segments += 1;
+                }
+            } else {
+                try_now.insert(seg.clone());
+            }
+        }
+        if try_now.is_empty() {
+            return Ok(());
+        }
+        let outcome = self
+            .searcher
+            .warm_segments(ns, manifest, load_vectors, Some(&try_now))?;
+        let not_ok: HashSet<&str> = outcome
+            .incomplete
+            .iter()
+            .chain(&outcome.failed)
+            .chain(&outcome.unreadable)
+            .map(|(seg, _)| seg.as_str())
+            .collect();
+        for seg in &try_now {
+            if !not_ok.contains(seg.as_str()) {
+                failures.record_success(&ns.0, seg);
+            }
+        }
+        summary.incomplete_segments += outcome.incomplete.len();
+        summary.failed_segments += outcome.failed.len() + outcome.unreadable.len();
+        for (seg, error) in &outcome.failed {
+            let (count, wait) = failures.record_failure(&ns.0, seg, now);
+            eprintln!(
+                "warn: warmup: segment {}/{seg} failed to open (local copy complete, data \
+                 corrupt): {error}; next attempt in {}s (failure #{count})",
+                ns.0,
+                wait.as_secs()
+            );
+        }
+        for (seg, error) in &outcome.unreadable {
+            let (count, wait) = failures.record_failure(&ns.0, seg, now);
+            eprintln!(
+                "warn: warmup: segment {}/{seg} failed to open (I/O error): {error}; next \
+                 attempt in {}s (failure #{count})",
+                ns.0,
+                wait.as_secs()
+            );
+        }
+        Ok(())
+    }
+
     /// Plan and run one warm pass over `specs` within `available` bytes.
     ///
     /// Batches are small (8 segments, 2 for doc stores and vector indexes)
@@ -1224,10 +1434,7 @@ impl AppState {
                 .map(|e| e.segment_id.0.clone())
                 .filter(|s| spec.only.as_ref().is_none_or(|only| only.contains(s)))
                 .collect();
-            #[cfg(feature = "s3")]
-            let ranged_dict = self.dict_read_mode == doc_spans::ReadMode::Ranged;
-            #[cfg(not(feature = "s3"))]
-            let ranged_dict = false;
+            let ranged_dict = self.warm_ranged_dict();
             let sizes = match storage.list_objects(&spec.ns, &manifest, &segments) {
                 Ok(objects) => warm_class_sizes_for_mode(objects, &manifest, ranged_dict),
                 Err(e) => {
@@ -1305,12 +1512,40 @@ impl AppState {
             }
             i = j;
         }
-        let non_pinned_warm: Vec<PlanItem> = plan
+        // Charge what is resident now, never more than planned: a file
+        // the batch could not fetch is not warm and must not hold budget.
+        let mut non_pinned_warm: Vec<PlanItem> = plan
             .warm
             .iter()
             .filter(|item| item.source != Source::Pinned)
             .cloned()
             .collect();
+        let mut by_ns: HashMap<String, Vec<String>> = HashMap::new();
+        for item in &non_pinned_warm {
+            by_ns
+                .entry(item.namespace.clone())
+                .or_default()
+                .push(item.segment.clone());
+        }
+        let resident: HashMap<String, HashMap<(String, FileClass), u64>> = by_ns
+            .into_iter()
+            .map(|(ns_name, mut segs)| {
+                segs.sort_unstable();
+                segs.dedup();
+                let ns = NamespaceId(ns_name.clone());
+                let sizes = self.resident_class_bytes(&ns, &manifests[&ns_name], &segs);
+                (ns_name, sizes)
+            })
+            .collect();
+        for item in &mut non_pinned_warm {
+            let on_disk = resident
+                .get(item.namespace.as_str())
+                .and_then(|sizes| sizes.get(&(item.segment.clone(), item.class)))
+                .copied()
+                .unwrap_or(0);
+            item.bytes = item.bytes.min(on_disk);
+        }
+        drop(resident);
         self.warming.ledger.charge(&non_pinned_warm);
 
         // For pinned namespaces (#808), also fetch filter/doc_vector/sort_key
@@ -1360,25 +1595,54 @@ impl AppState {
         // indexes were warmed open with `load_vectors = true`; lexical-only
         // namespaces open with `load_vectors = false` (matching the exact
         // cache key BM25 scoring and `cached_posting_term_spans` read).
+        //
+        // Only the segments this pass covered (a re-warm's new ones, the
+        // whole manifest otherwise): before, every re-warm opened the full
+        // manifest, retrying each partial old segment on every tick.
         if self.warmup_hydrate_segment_cache {
+            let pass_segments = |ns_name: &str| -> HashSet<String> {
+                candidates
+                    .iter()
+                    .find(|c| c.namespace == ns_name)
+                    .map(|c| c.segments.iter().cloned().collect())
+                    .unwrap_or_default()
+            };
             for ns_name in &vector_namespaces {
                 let ns = NamespaceId((*ns_name).to_string());
-                if let Err(e) = self.searcher.warm_segments(&ns, &manifests[*ns_name], true) {
+                let only = pass_segments(ns_name);
+                let mut counts = crate::warm::NamespaceSummary::default();
+                if let Err(e) = self.warm_segment_cache(
+                    &ns,
+                    &manifests[*ns_name],
+                    true,
+                    Some(&only),
+                    &mut counts,
+                ) {
                     report.errors.push(format!(
                         "'{ns_name}' segment cache warm failed: {e} (first kNN queries cold-open)"
                     ));
                 }
+                report.summary_mut(ns_name).add_segment_cache(&counts);
             }
             for ns_name in scoring_namespaces {
                 if vector_namespaces.contains(&ns_name) {
                     continue;
                 }
                 let ns = NamespaceId(ns_name.to_string());
-                if let Err(e) = self.searcher.warm_segments(&ns, &manifests[ns_name], false) {
+                let only = pass_segments(ns_name);
+                let mut counts = crate::warm::NamespaceSummary::default();
+                if let Err(e) = self.warm_segment_cache(
+                    &ns,
+                    &manifests[ns_name],
+                    false,
+                    Some(&only),
+                    &mut counts,
+                ) {
                     report.errors.push(format!(
                         "'{ns_name}' segment cache warm failed: {e} (first lexical queries cold-open)"
                     ));
                 }
+                report.summary_mut(ns_name).add_segment_cache(&counts);
             }
         }
         report.duration_ms = started.elapsed().as_millis() as u64;
@@ -1495,6 +1759,7 @@ impl AppState {
         if specs.is_empty() || !self.warmup_posting_blobs {
             return None;
         }
+        self.reconcile_warm_ledger();
         let available = self
             .warming
             .cfg
@@ -1655,6 +1920,7 @@ impl AppState {
                 .map(|e| e.segment_id.0.clone())
                 .collect();
             self.warming.ledger.retain_segments(&ns.0, &live);
+            self.warming.failures.retain_segments(&ns.0, &live);
             self.warming.tracker.retain_segments(&ns.0, &live);
             let added: HashSet<String> = live
                 .iter()
@@ -1692,6 +1958,7 @@ impl AppState {
             }
             return None;
         }
+        self.reconcile_warm_ledger();
         let available = self
             .warming
             .cfg
@@ -1817,9 +2084,11 @@ impl AppState {
                     .iter()
                     .map(|e| e.segment_id.0.clone())
                     .collect();
+                self.warming.failures.retain_segments(&n.0, &live);
                 self.warming.ledger.retain_segments(&n.0, &live);
             }
         }
+        self.reconcile_warm_ledger();
         let available = self
             .warming
             .cfg
@@ -1909,7 +2178,8 @@ impl AppState {
             .expect("failed to spawn warm-set persistence thread");
     }
 
-    /// `GET /v1/admin/warmup-status`.
+    /// `GET /v1/admin/warmup-status`. Reports the ledger as the last pass
+    /// left it: re-measuring here would list directories on every poll.
     pub(crate) fn warmup_status_json(&self) -> serde_json::Value {
         let w = &self.warming;
         let warm_bytes = w.ledger.total();
@@ -1947,6 +2217,7 @@ impl AppState {
             "boot_namespaces": *w.boot_namespaces.lock().unwrap(),
             "warm_bytes": warm_bytes,
             "warm_items": w.ledger.len(),
+            "warm_open_failures_tracked": w.failures.len(),
             "budget_remaining_bytes": w.cfg.budget_bytes.map(|b| b.saturating_sub(warm_bytes)),
             "access": {
                 "tracked_segments": w.tracker.tracked_segments(),

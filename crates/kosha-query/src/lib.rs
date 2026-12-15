@@ -1561,6 +1561,34 @@ impl SegmentCache {
     }
 }
 
+/// The first file a full segment open ([`Searcher::warm_segments`]'s
+/// `open_segment`: footer, inverted index, doc store) needs that is not in
+/// `seg_dir`, or `None` when the local copy can be opened.
+///
+/// A query pod's segment directory is routinely partial: searches fetch
+/// only the scoring files they need and the disk cache evicts single files,
+/// so "the directory exists" says nothing about whether the segment opens.
+/// Mirrors what [`SegmentReader::open_with_arc_footer_lazy`] reads (and the
+/// file set [`approx_segment_bytes`] charges): `footer.json` unless the
+/// manifest supplies the footer, `inverted.prefix` or `inverted.idx`, and
+/// `doc_store.offsets` or (legacy / rebuild fallback) `doc_store.bin`.
+pub fn local_open_missing(
+    seg_dir: &std::path::Path,
+    has_manifest_footer: bool,
+) -> Option<&'static str> {
+    let present = |f: &str| seg_dir.join(f).is_file();
+    if !has_manifest_footer && !present("footer.json") {
+        return Some("footer.json");
+    }
+    if !present(kosha_segment::INVERTED_PREFIX_FILE) && !present("inverted.idx") {
+        return Some("inverted.idx");
+    }
+    if !present("doc_store.offsets") && !present(kosha_segment::DOC_STORE_FILE) {
+        return Some("doc_store.offsets");
+    }
+    None
+}
+
 /// Approximate the *resident* footprint of a parsed segment — the currency
 /// both [`SegmentCache`]'s byte budget and [`MemoryLedger`]'s admission
 /// estimate are denominated in.
@@ -8843,11 +8871,23 @@ impl NamespaceCentroidCache {
 /// Result of a [`Searcher::warm_segments`] pass — how many segments were
 /// newly opened/cached vs. already resident, and the estimated bytes
 /// charged against the admission ledger, for the caller to log.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WarmSegmentsOutcome {
     pub opened: usize,
     pub already_cached: usize,
     pub bytes: u64,
+    /// Segments not opened because their local copy is incomplete: the
+    /// segment id and a file the open needs that is not local (see
+    /// [`local_open_missing`]). Not an error — the files are in object
+    /// storage and the search that needs them hydrates them.
+    pub incomplete: Vec<(String, String)>,
+    /// Segments whose local copy looked complete but failed to open
+    /// (corrupt data): the segment id and the error text.
+    pub failed: Vec<(String, String)>,
+    /// Segments whose open failed with an I/O error other than "not
+    /// found" (too many open files, permission, EIO): the segment id and
+    /// the error text. Not evidence that the data is damaged.
+    pub unreadable: Vec<(String, String)>,
 }
 
 /// A point-in-time read of the live-memory admission ledger (see
@@ -9806,26 +9846,29 @@ impl Searcher {
     /// can't evict a segment this same call just opened — only once this
     /// call returns (and `pinned`/`permit` drop) does normal LRU eviction
     /// apply to the newly-warmed set, same as any other idle cache entry.
-    /// Per-segment open failures are logged and skipped, not fatal — a
-    /// missing/corrupt segment shouldn't block warming the rest, matching
-    /// how `knn_plan`'s `par_iter().filter_map(...)` already
-    /// treats a failed open as "contributes nothing" rather than an error.
+    /// Per-segment open failures are skipped, not fatal — a missing/corrupt
+    /// segment shouldn't block warming the rest, matching how `knn_plan`'s
+    /// `par_iter().filter_map(...)` already treats a failed open as
+    /// "contributes nothing" rather than an error. They are returned to the
+    /// caller (which logs them and backs off), split in two:
+    ///
+    /// - `incomplete`: the local directory exists but lacks a file the open
+    ///   needs ([`local_open_missing`]) — the normal state of a query pod's
+    ///   cache, where searches fetch only what they read and the disk cache
+    ///   evicts single files. Such a segment is not opened (nor charged to
+    ///   admission); an open error that turns out to be a missing file is
+    ///   reported here too.
+    /// - `failed`: the local copy looked complete and still failed to open.
+    ///
+    /// `only` restricts the pass to those segment ids (a re-warm's new
+    /// segments); `None` is every manifest segment.
     pub fn warm_segments(
         &self,
         namespace: &NamespaceId,
         manifest: &Manifest,
         load_vectors: bool,
+        only: Option<&HashSet<String>>,
     ) -> Result<WarmSegmentsOutcome, KoshaError> {
-        let present: Vec<&kosha_core::ManifestEntry> = manifest
-            .segments
-            .iter()
-            .filter(|entry| {
-                manifest
-                    .segment_dir(&self.data_dir, namespace, &entry.segment_id)
-                    .exists()
-            })
-            .collect();
-
         // Cached in the mode asked for: a lexical entry a vector warm adds
         // vectors to counts as opened (one entry per segment, OS1).
         let cached_as_asked = |entry: &kosha_core::ManifestEntry| {
@@ -9833,6 +9876,30 @@ impl Searcher {
                 .cached_vectors_enabled(&(namespace.0.clone(), entry.segment_id.0.clone()))
                 .is_some_and(|enabled| enabled || !load_vectors)
         };
+        let mut outcome = WarmSegmentsOutcome::default();
+        let mut present: Vec<&kosha_core::ManifestEntry> = Vec::new();
+        for entry in &manifest.segments {
+            if only.is_some_and(|only| !only.contains(&entry.segment_id.0)) {
+                continue;
+            }
+            let seg_dir = manifest.segment_dir(&self.data_dir, namespace, &entry.segment_id);
+            if !seg_dir.exists() {
+                continue;
+            }
+            // A cached reader already holds what the open read; only a
+            // cold open needs the files.
+            if !cached_as_asked(entry) {
+                let has_footer = manifest.segment_footer(&entry.segment_id).is_some();
+                if let Some(file) = local_open_missing(&seg_dir, has_footer) {
+                    outcome
+                        .incomplete
+                        .push((entry.segment_id.0.clone(), file.to_string()));
+                    continue;
+                }
+            }
+            present.push(entry);
+        }
+
         let already_cached = present
             .iter()
             .filter(|entry| cached_as_asked(entry))
@@ -9854,9 +9921,10 @@ impl Searcher {
             plan
         };
         let (permit, estimate) = self.admit_planned(namespace, manifest, plan)?;
+        outcome.already_cached = already_cached;
+        outcome.bytes = estimate;
 
         let mut pinned = Vec::with_capacity(present.len());
-        let mut opened = 0usize;
         for entry in &present {
             // `open_segment` itself returns `Ok` on a cache hit too — only
             // count entries that genuinely weren't cached yet as `opened`,
@@ -9871,7 +9939,7 @@ impl Searcher {
             match self.open_segment(
                 &namespace.0,
                 &entry.segment_id.0,
-                seg_dir,
+                seg_dir.clone(),
                 load_vectors,
                 manifest.segment_footer_arc(&entry.segment_id),
                 Some(&permit),
@@ -9879,23 +9947,42 @@ impl Searcher {
             ) {
                 Ok(tracked) => {
                     if !was_cached {
-                        opened += 1;
+                        outcome.opened += 1;
                     }
                     pinned.push(tracked);
                 }
                 Err(e) => {
-                    eprintln!("warmup: failed to warm segment {}: {e}", entry.segment_id.0);
+                    // The disk cache can evict a file between the check
+                    // above and the open: that is still an incomplete
+                    // local copy, not damaged data.
+                    let has_footer = manifest.segment_footer(&entry.segment_id).is_some();
+                    let vanished = local_open_missing(&seg_dir, has_footer);
+                    let not_found = matches!(
+                        &e,
+                        KoshaError::Io(io) if io.kind() == std::io::ErrorKind::NotFound
+                    );
+                    match vanished {
+                        Some(file) => outcome
+                            .incomplete
+                            .push((entry.segment_id.0.clone(), file.to_string())),
+                        None if not_found => outcome
+                            .incomplete
+                            .push((entry.segment_id.0.clone(), e.to_string())),
+                        None if matches!(&e, KoshaError::Io(_)) => outcome
+                            .unreadable
+                            .push((entry.segment_id.0.clone(), e.to_string())),
+                        None => outcome
+                            .failed
+                            .push((entry.segment_id.0.clone(), e.to_string())),
+                    }
                 }
             }
         }
         // `pinned` and `permit` drop here — unpins every segment this call
         // opened and returns any unconsumed reservation, same as the end of
         // a real search.
-        Ok(WarmSegmentsOutcome {
-            opened,
-            already_cached,
-            bytes: estimate,
-        })
+        drop(pinned);
+        Ok(outcome)
     }
 
     /// Score one manifest segment against `query`: open it (bloom-pruning
@@ -24616,7 +24703,7 @@ mod tests {
             .segment_cache
             .evict_idle(u64::MAX, "acme", 0, AdmissionEvict::OwnIdle, |_| false);
         searcher
-            .warm_segments(&acme_ns, &acme_manifest, false)
+            .warm_segments(&acme_ns, &acme_manifest, false, None)
             .unwrap();
         let after = tenant_cache_stats(&searcher, "beta");
         assert!(
@@ -26560,7 +26647,7 @@ mod tests {
 
         let searcher = Searcher::new(dir.clone());
 
-        let outcome = searcher.warm_segments(&ns, &manifest, true).unwrap();
+        let outcome = searcher.warm_segments(&ns, &manifest, true, None).unwrap();
         assert_eq!(outcome.opened, 1, "the one present segment must be opened");
         assert_eq!(outcome.already_cached, 0);
 
@@ -26594,12 +26681,112 @@ mod tests {
              cache warm_segments filled, not a fresh open"
         );
 
-        let second = searcher.warm_segments(&ns, &manifest, true).unwrap();
+        let second = searcher.warm_segments(&ns, &manifest, true, None).unwrap();
         assert_eq!(
             second.already_cached, 1,
             "a second warm pass should find the segment already cached"
         );
         assert_eq!(second.opened, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A query pod's segment directory is routinely partial (searches fetch
+    /// only what they read, the disk cache evicts single files). Warming
+    /// used to treat "directory exists" as "segment present", tried a full
+    /// open, and logged the missing file as a failure on every pass. A
+    /// partial copy is now skipped and reported `incomplete` (not opened,
+    /// not charged to admission), real damage is reported `failed`, and
+    /// `only` restricts the pass to the given segments.
+    #[test]
+    fn warm_segments_skips_partial_local_copies_and_reports_damage_apart() {
+        let dir =
+            std::env::temp_dir().join(format!("kosha-test-warm-partial-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ns = NamespaceId("warm-partial".into());
+        let mut entries = Vec::new();
+        for id in ["s1", "s2", "s3"] {
+            let mut w = SegmentWriter::new(SegmentId(id.into()), dir.join(&ns.0).join(id));
+            w.add_document(
+                DocumentId(format!("{id}-d")),
+                vec![Field::text("t", "horizon")],
+            );
+            w.finalize(Bm25Params::default()).unwrap();
+            entries.push(ManifestEntry {
+                segment_id: SegmentId(id.into()),
+                doc_count: 1,
+                size_bytes: None,
+                time_bounds: None,
+                inverted_prefix_index: false,
+            });
+        }
+        let manifest = Manifest {
+            version: 1,
+            segments: entries,
+            ..Default::default()
+        };
+        let seg = |id: &str| dir.join(&ns.0).join(id);
+        // s2: the evictor took its dictionary (and any prefix sidecar).
+        let s2_inv = std::fs::read(seg("s2").join("inverted.idx")).unwrap();
+        std::fs::remove_file(seg("s2").join("inverted.idx")).unwrap();
+        let _ = std::fs::remove_file(seg("s2").join(kosha_segment::INVERTED_PREFIX_FILE));
+        // s3: both doc store files gone.
+        let s3_offsets = std::fs::read(seg("s3").join("doc_store.offsets")).unwrap();
+        let s3_store = std::fs::read(seg("s3").join(kosha_segment::DOC_STORE_FILE)).ok();
+        std::fs::remove_file(seg("s3").join("doc_store.offsets")).unwrap();
+        let _ = std::fs::remove_file(seg("s3").join(kosha_segment::DOC_STORE_FILE));
+        assert_eq!(local_open_missing(&seg("s1"), false), None);
+        assert_eq!(local_open_missing(&seg("s2"), false), Some("inverted.idx"));
+        assert_eq!(
+            local_open_missing(&seg("s3"), false),
+            Some("doc_store.offsets")
+        );
+
+        let searcher = Searcher::new(dir.clone());
+        let outcome = searcher.warm_segments(&ns, &manifest, false, None).unwrap();
+        assert_eq!(outcome.opened, 1);
+        assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+        assert_eq!(
+            outcome.incomplete,
+            vec![
+                ("s2".to_string(), "inverted.idx".to_string()),
+                ("s3".to_string(), "doc_store.offsets".to_string()),
+            ]
+        );
+        assert_eq!(
+            outcome.bytes,
+            approx_segment_bytes(&seg("s1"), false),
+            "only the segment that opens is charged to admission"
+        );
+        assert!(searcher.cached_segment_reader(&ns.0, "s2").is_none());
+
+        // Once its files are back, `only` opens just that segment.
+        std::fs::write(seg("s2").join("inverted.idx"), &s2_inv).unwrap();
+        let only: HashSet<String> = ["s2".to_string()].into();
+        let outcome = searcher
+            .warm_segments(&ns, &manifest, false, Some(&only))
+            .unwrap();
+        assert_eq!((outcome.opened, outcome.already_cached), (1, 0));
+        assert!(outcome.incomplete.is_empty() && outcome.failed.is_empty());
+        assert!(searcher.cached_segment_reader(&ns.0, "s2").is_some());
+
+        // Damaged data with every file present is a failure, not "incomplete".
+        let mut bad = kosha_segment::INVERTED_MAGIC.to_le_bytes().to_vec();
+        bad.extend_from_slice(&[0xEE; 60]);
+        std::fs::write(seg("s3").join("doc_store.offsets"), &s3_offsets).unwrap();
+        if let Some(store) = &s3_store {
+            std::fs::write(seg("s3").join(kosha_segment::DOC_STORE_FILE), store).unwrap();
+        }
+        let _ = std::fs::remove_file(seg("s3").join(kosha_segment::INVERTED_PREFIX_FILE));
+        std::fs::write(seg("s3").join("inverted.idx"), &bad).unwrap();
+        let only: HashSet<String> = ["s3".to_string()].into();
+        let outcome = searcher
+            .warm_segments(&ns, &manifest, false, Some(&only))
+            .unwrap();
+        assert_eq!(outcome.opened, 0);
+        assert!(outcome.incomplete.is_empty(), "{:?}", outcome.incomplete);
+        assert_eq!(outcome.failed.len(), 1, "{:?}", outcome.failed);
+        assert_eq!(outcome.failed[0].0, "s3");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -26641,7 +26828,7 @@ mod tests {
                 .is_none());
 
             searcher
-                .warm_segments(&ns, &manifest, load_vectors)
+                .warm_segments(&ns, &manifest, load_vectors, None)
                 .unwrap();
 
             assert_eq!(searcher.cached_is_split_inverted(&ns.0, "s1"), Some(true));
@@ -27015,18 +27202,18 @@ mod tests {
         let manifest = mk_text_vector_corpus(&dir, "os1", 3, 8);
         let (lex, vec) = os1_charges(&dir, &ns, &manifest);
         let searcher = Searcher::new(dir.clone());
-        let first = searcher.warm_segments(&ns, &manifest, false).unwrap();
+        let first = searcher.warm_segments(&ns, &manifest, false, None).unwrap();
         assert_eq!(
             (first.opened, first.already_cached, first.bytes),
             (3, 0, lex)
         );
-        let second = searcher.warm_segments(&ns, &manifest, true).unwrap();
+        let second = searcher.warm_segments(&ns, &manifest, true, None).unwrap();
         assert_eq!(
             (second.opened, second.already_cached, second.bytes),
             (3, 0, vec),
             "the vector warm adds vectors to the lexical entries"
         );
-        let third = searcher.warm_segments(&ns, &manifest, false).unwrap();
+        let third = searcher.warm_segments(&ns, &manifest, false, None).unwrap();
         assert_eq!((third.opened, third.already_cached, third.bytes), (0, 3, 0));
         assert_eq!(searcher.segment_cache.entries.lock().unwrap().len(), 3);
         assert_eq!(searcher.segment_cache_bytes(), lex + vec);
@@ -27102,7 +27289,7 @@ mod tests {
             ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
-        searcher.warm_segments(&ns, &manifest, false).unwrap();
+        searcher.warm_segments(&ns, &manifest, false, None).unwrap();
         assert_eq!(
             searcher.cached_is_blocked_inverted(&ns.0, "blk"),
             Some(true)
