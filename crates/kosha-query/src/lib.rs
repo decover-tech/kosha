@@ -3012,6 +3012,11 @@ enum TermCeiling {
     /// the frontier — which is why it can be cached once and scored per
     /// request.
     Frontier { df: u32, pairs: Box<[(u32, u32)]> },
+    /// From a segment's term-maxima sidecar (G5b) for a term that is not
+    /// one of its head terms: `df` is no larger than the term's posting
+    /// count (if the term is there at all) and `pairs` dominate its blocks.
+    /// Scored like [`Self::Frontier`]; the count is not exact.
+    Bound { df: u32, pairs: Box<[(u32, u32)]> },
 }
 
 impl TermCeiling {
@@ -3023,20 +3028,135 @@ impl TermCeiling {
                 None => return Self::Unknown,
             }
         }
-        // Highest tf first, shortest field first among equal tf; keep a
-        // block only if it is shorter than every block kept before it.
-        summaries.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        let mut pairs: Vec<(u32, u32)> = Vec::new();
-        for (max_tf, min_fl) in summaries {
-            if pairs.last().is_none_or(|&(_, kept_fl)| min_fl < kept_fl) {
-                pairs.push((max_tf, min_fl));
-            }
-        }
+        // The same frontier the segment writer stores in its term-maxima
+        // sidecar (G5b), so both sources give one ceiling.
         Self::Frontier {
             df: u32::try_from(source.doc_count()).unwrap_or(u32::MAX),
-            pairs: pairs.into_boxed_slice(),
+            pairs: kosha_segment::term_maxima::pareto_frontier(&mut summaries).into_boxed_slice(),
         }
     }
+
+    /// What a term-maxima sidecar says about a term (G5b).
+    fn from_summary(bound: kosha_segment::term_maxima::TermBound<'_>) -> Self {
+        use kosha_segment::term_maxima::TermBound;
+        match bound {
+            TermBound::Absent => Self::Absent,
+            TermBound::Exact { df, pairs } => Self::Frontier {
+                df,
+                pairs: pairs.into(),
+            },
+            TermBound::AtMost { min_df, pairs } => Self::Bound {
+                df: min_df,
+                pairs: pairs.into(),
+            },
+            TermBound::Unknown => Self::Unknown,
+        }
+    }
+}
+
+/// One segment's score ceiling for a query (issue #248), and — when
+/// exactly one of the segment's query terms may be present and its posting
+/// count is known exactly — that count (G5b): what the single-term WAND
+/// path would report as the segment's `total_hits` with no deletes and no
+/// filter.
+#[derive(Clone, Copy, Debug)]
+struct SegmentCeiling {
+    bound: f64,
+    sole_term_df: Option<u64>,
+}
+
+/// Parsed term-maxima sidecars (G5b) per `(namespace, segment)`, so a new
+/// manifest version (every write) does not re-read them from disk. Bounded
+/// by bytes; the oldest entries go first. Segments are immutable under
+/// their id, so an entry never goes stale; a retired segment's entry just
+/// ages out.
+struct TermMaximaCache {
+    max_bytes: usize,
+    inner: Mutex<TermMaximaEntries>,
+}
+
+#[derive(Default)]
+struct TermMaximaEntries {
+    map: HashMap<(String, String), Arc<kosha_segment::term_maxima::TermMaxima>>,
+    order: std::collections::VecDeque<(String, String)>,
+    bytes: usize,
+}
+
+/// Default byte budget of [`TermMaximaCache`]; `KOSHA_TERM_MAXIMA_CACHE_BYTES`.
+const DEFAULT_TERM_MAXIMA_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+impl TermMaximaCache {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            inner: Mutex::new(TermMaximaEntries::default()),
+        }
+    }
+
+    fn get(&self, key: &(String, String)) -> Option<Arc<kosha_segment::term_maxima::TermMaxima>> {
+        self.inner.lock().unwrap().map.get(key).cloned()
+    }
+
+    fn insert(&self, key: (String, String), value: Arc<kosha_segment::term_maxima::TermMaxima>) {
+        let size = value.heap_bytes();
+        if size > self.max_bytes {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        if inner.map.contains_key(&key) {
+            return;
+        }
+        while inner.bytes + size > self.max_bytes {
+            let Some(oldest) = inner.order.pop_front() else {
+                break;
+            };
+            if let Some(old) = inner.map.remove(&oldest) {
+                inner.bytes -= old.heap_bytes();
+            }
+        }
+        inner.bytes += size;
+        inner.order.push_back(key.clone());
+        inner.map.insert(key, value);
+    }
+
+    fn retain_namespaces(&self, keep: impl Fn(&str) -> bool) {
+        let mut inner = self.inner.lock().unwrap();
+        let TermMaximaEntries { map, order, bytes } = &mut *inner;
+        map.retain(|key, value| {
+            let kept = keep(&key.0);
+            if !kept {
+                *bytes -= value.heap_bytes();
+            }
+            kept
+        });
+        order.retain(|key| map.contains_key(key));
+    }
+
+    #[cfg(test)]
+    fn bytes(&self) -> usize {
+        self.inner.lock().unwrap().bytes
+    }
+}
+
+/// `KOSHA_TERM_MAXIMA_PLAN` (G5b): `1`/`true` = compute segment score
+/// ceilings from term-maxima sidecars when a segment has one, and skip a
+/// segment whose ceiling is below the shared top-k floor without opening it
+/// when its hit count needs no open. Off by default.
+fn term_maxima_plan_from_env() -> bool {
+    matches!(
+        std::env::var("KOSHA_TERM_MAXIMA_PLAN")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("1") | Some("true") | Some("on")
+    )
+}
+
+fn term_maxima_cache_bytes_from_env() -> usize {
+    std::env::var("KOSHA_TERM_MAXIMA_CACHE_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_TERM_MAXIMA_CACHE_BYTES)
 }
 
 /// Per manifest version: each segment's [`SegmentShape`] (`None` when its
@@ -8132,6 +8252,13 @@ pub struct SearchPhaseStats {
     /// namespace-wide top-k floor, so no block of theirs was scored
     /// (issue #248).
     pub wand_segments_skipped: usize,
+    /// Of `wand_segments_skipped`, the segments skipped without being
+    /// opened at all (G5b, `KOSHA_TERM_MAXIMA_PLAN`).
+    pub wand_segments_skipped_unopened: usize,
+    /// Segment visits of the `df` pass and the ceiling pass answered from
+    /// the segment's term-maxima sidecar instead of opening it (G5b); only
+    /// terms not cached yet at this manifest version cost a visit.
+    pub wand_ceiling_summaries: usize,
     /// Segments skipped before opening because their footer's column stats
     /// put every value outside the query's `range` (#702), where the filter
     /// blooms alone would have kept them.
@@ -8247,6 +8374,10 @@ struct OpenStatsCollector {
     wand_docs_scored: AtomicUsize,
     /// See [`SearchPhaseStats::wand_segments_skipped`].
     wand_segments_skipped: AtomicUsize,
+    /// See [`SearchPhaseStats::wand_segments_skipped_unopened`].
+    wand_segments_skipped_unopened: AtomicUsize,
+    /// See [`SearchPhaseStats::wand_ceiling_summaries`].
+    wand_ceiling_summaries: AtomicUsize,
     /// See [`SearchPhaseStats::segments_pruned_by_range`].
     segments_pruned_by_range: AtomicUsize,
     /// See [`SearchPhaseStats::and_join_early_exits`].
@@ -8324,6 +8455,11 @@ pub struct Searcher {
     /// [`Searcher::with_knn_rabitq_budget_fraction`]. Default from
     /// `KOSHA_KNN_RABITQ_BUDGET_FRACTION`, off.
     knn_rabitq_budget_fraction: Option<f64>,
+    /// See [`Searcher::with_term_maxima_plan`]. Default from
+    /// `KOSHA_TERM_MAXIMA_PLAN`, off.
+    term_maxima_plan: bool,
+    /// Parsed term-maxima sidecars (G5b).
+    term_maxima: TermMaximaCache,
 }
 
 /// Weak handles to the readers of one released segment.
@@ -8539,7 +8675,47 @@ impl Searcher {
             knn_segment_prune: knn_segment_prune_from_env(),
             knn_rescore_stats: knn_rescore_stats_from_env(),
             knn_rabitq_budget_fraction: knn_rabitq_budget_fraction_from_env(),
+            term_maxima_plan: term_maxima_plan_from_env(),
+            term_maxima: TermMaximaCache::new(term_maxima_cache_bytes_from_env()),
         }
+    }
+
+    /// Plan the namespace-wide top-k floor (issue #248) with segments'
+    /// term-maxima sidecars (G5b): a segment that has one gets its score
+    /// ceiling from it without being opened, and a segment whose ceiling is
+    /// already below the floor when its turn comes is skipped without being
+    /// opened whenever its hit count is known without opening it (one
+    /// present term with an exact count, no deletes, no filter; or the
+    /// capped count budget already spent). Results are identical either
+    /// way. Default from `KOSHA_TERM_MAXIMA_PLAN`, off.
+    pub fn with_term_maxima_plan(mut self, enabled: bool) -> Self {
+        self.term_maxima_plan = enabled;
+        self
+    }
+
+    /// The segment's parsed term-maxima sidecar, cached; `None` when it has
+    /// none locally, it is unreadable, or it names another segment.
+    fn segment_term_maxima(
+        &self,
+        namespace: &NamespaceId,
+        entry: &ManifestEntry,
+        dir: &Path,
+    ) -> Option<Arc<kosha_segment::term_maxima::TermMaxima>> {
+        let key = (namespace.0.clone(), entry.segment_id.0.clone());
+        if let Some(hit) = self.term_maxima.get(&key) {
+            return Some(hit);
+        }
+        let summary = kosha_segment::term_maxima::TermMaxima::read(dir).ok()??;
+        // A merged sharded view (#207) lists a shard's segment under an id
+        // carrying the shard's path; the sidecar keeps the local id.
+        let own_id = kosha_core::sharding::split_merged_segment_id(&entry.segment_id)
+            .map_or_else(|| entry.segment_id.clone(), |(_, local)| local);
+        if summary.segment_id() != entry.segment_id.0 && summary.segment_id() != own_id.0 {
+            return None;
+        }
+        let summary = Arc::new(summary);
+        self.term_maxima.insert(key, Arc::clone(&summary));
+        Some(summary)
     }
 
     /// Turn the namespace-wide block-max WAND floor (issue #248) on or
@@ -8616,6 +8792,7 @@ impl Searcher {
             .lock()
             .unwrap()
             .retain(|key, _| !matches(&key.0));
+        self.term_maxima.retain_namespaces(|ns| !matches(ns));
         self.namespace_centroids
             .lock()
             .unwrap()
@@ -10428,6 +10605,40 @@ impl Searcher {
                 if candidates.is_empty() {
                     return Some(dfs);
                 }
+                // G5b: a head term's exact posting count, or a term the
+                // sidecar proves absent, needs no open. Any other term
+                // (in the tail, or per-field) still opens the segment.
+                let candidates = match self
+                    .term_maxima_plan
+                    .then(|| self.segment_term_maxima(namespace, entry, &dir))
+                    .flatten()
+                {
+                    Some(summary) => {
+                        use kosha_segment::term_maxima::TermBound;
+                        let mut unresolved = Vec::new();
+                        for term in candidates {
+                            match summary.lookup(&term) {
+                                TermBound::Absent => {}
+                                TermBound::Exact { df, .. } => {
+                                    if let Some(i) = missing.iter().position(|t| *t == term) {
+                                        dfs[i] = u64::from(df);
+                                    }
+                                }
+                                TermBound::AtMost { .. } | TermBound::Unknown => {
+                                    unresolved.push(term)
+                                }
+                            }
+                        }
+                        if unresolved.is_empty() {
+                            open_stats
+                                .wand_ceiling_summaries
+                                .fetch_add(1, Ordering::Relaxed);
+                            return Some(dfs);
+                        }
+                        unresolved
+                    }
+                    None => candidates,
+                };
                 if !dir.exists() {
                     return None;
                 }
@@ -10491,7 +10702,7 @@ impl Searcher {
     /// Returns one entry per manifest segment, in manifest order, so the
     /// merge that follows is as deterministic as the plain pass.
     #[allow(clippy::too_many_arguments)]
-    fn score_segments_by_upper_bound<F>(
+    fn score_segments_by_upper_bound<F, S>(
         &self,
         namespace: &NamespaceId,
         manifest: &Manifest,
@@ -10506,10 +10717,16 @@ impl Searcher {
         corpus: Option<&Arc<CorpusStats>>,
         floor: &GlobalWandFloor,
         score_one: &F,
+        // G5b (`KOSHA_TERM_MAXIMA_PLAN`): for a segment whose ceiling is
+        // already below the floor when its turn comes, the output it would
+        // produce, if that is known without opening it (given the sole
+        // present term's exact posting count, if any); `None` to score it.
+        skip_unopened: Option<&S>,
     ) -> Result<(Vec<Option<SegmentOutput>>, f64), KoshaError>
     where
         F: Fn(&ManifestEntry, Option<SharedWand<'_>>) -> Result<Option<SegmentOutput>, KoshaError>
             + Sync,
+        S: Fn(&ManifestEntry, Option<u64>, &GlobalWandFloor) -> Option<SegmentOutput> + Sync,
     {
         let segments = &manifest.segments;
         let t_bounds = Instant::now();
@@ -10524,8 +10741,8 @@ impl Searcher {
         );
         let bounds_ms = t_bounds.elapsed().as_secs_f64() * 1e3;
         // Highest ceiling first; manifest order among equals.
-        let mut order: Vec<(usize, f64)> = bounds.into_iter().enumerate().collect();
-        order.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let mut order: Vec<(usize, SegmentCeiling)> = bounds.into_iter().enumerate().collect();
+        order.sort_by(|a, b| b.1.bound.total_cmp(&a.1.bound).then(a.0.cmp(&b.0)));
 
         let next = AtomicUsize::new(0);
         let failed = std::sync::atomic::AtomicBool::new(false);
@@ -10539,11 +10756,19 @@ impl Searcher {
         let run_worker = |_| {
             let mut done = Vec::new();
             while !failed.load(Ordering::Relaxed) {
-                let Some(&(index, segment_upper_bound)) =
-                    order.get(next.fetch_add(1, Ordering::Relaxed))
+                let Some(&(index, ceiling)) = order.get(next.fetch_add(1, Ordering::Relaxed))
                 else {
                     break;
                 };
+                let segment_upper_bound = ceiling.bound;
+                // Strictly below, as the in-segment skip: a document tying
+                // the floor can still win the page on `_id`.
+                if let Some(skip) = skip_unopened.filter(|_| segment_upper_bound < floor.get()) {
+                    if let Some(output) = skip(&segments[index], ceiling.sole_term_df, floor) {
+                        done.push((index, Some(output)));
+                        continue;
+                    }
+                }
                 let shared = SharedWand {
                     floor,
                     segment_upper_bound,
@@ -10601,7 +10826,7 @@ impl Searcher {
         permit: &AdmissionPermit,
         open_stats: &OpenStatsCollector,
         corpus: Option<&Arc<CorpusStats>>,
-    ) -> Vec<f64> {
+    ) -> Vec<SegmentCeiling> {
         let seg_dir = |entry: &ManifestEntry| {
             manifest.segment_dir(&self.data_dir, namespace, &entry.segment_id)
         };
@@ -10703,6 +10928,22 @@ impl Searcher {
                     if candidates.is_empty() {
                         return (out, false);
                     }
+                    // G5b: the segment's term-maxima sidecar answers for
+                    // every candidate without opening it. Its bounds are
+                    // as cacheable as the opened ones (immutable segment).
+                    if self.term_maxima_plan {
+                        if let Some(summary) = self.segment_term_maxima(namespace, entry, &dir) {
+                            for term in &candidates {
+                                if let Some(slot) = missing.iter().position(|t| t == term) {
+                                    out[slot] = TermCeiling::from_summary(summary.lookup(term));
+                                }
+                            }
+                            open_stats
+                                .wand_ceiling_summaries
+                                .fetch_add(1, Ordering::Relaxed);
+                            return (out, false);
+                        }
+                    }
                     if !dir.exists() {
                         return unknown();
                     }
@@ -10769,7 +11010,10 @@ impl Searcher {
             .enumerate()
             .map(|(index, shape)| {
                 let (Some(shape), Some(terms)) = (shape, &segment_terms[index]) else {
-                    return f64::INFINITY;
+                    return SegmentCeiling {
+                        bound: f64::INFINITY,
+                        sole_term_df: None,
+                    };
                 };
                 let scorer = shape_scorer(
                     query,
@@ -10778,12 +11022,12 @@ impl Searcher {
                     &shape.bm25_params,
                     corpus,
                 );
-                terms
+                let bound = terms
                     .iter()
                     .map(|term| match &known[term.as_str()][index] {
                         TermCeiling::Absent => 0.0,
                         TermCeiling::Unknown => f64::INFINITY,
-                        TermCeiling::Frontier { df, pairs } => {
+                        TermCeiling::Frontier { df, pairs } | TermCeiling::Bound { df, pairs } => {
                             let df = scorer.doc_frequency(term, *df);
                             pairs
                                 .iter()
@@ -10791,7 +11035,21 @@ impl Searcher {
                                 .fold(0.0, f64::max)
                         }
                     })
-                    .sum()
+                    .sum();
+                // Counted per query term as read (duplicates included), so
+                // "one" means the WAND attempt gets exactly one source.
+                let mut present = terms
+                    .iter()
+                    .map(|term| &known[term.as_str()][index])
+                    .filter(|ceiling| !matches!(ceiling, TermCeiling::Absent));
+                let sole_term_df = match (present.next(), present.next()) {
+                    (Some(TermCeiling::Frontier { df, .. }), None) => Some(u64::from(*df)),
+                    _ => None,
+                };
+                SegmentCeiling {
+                    bound,
+                    sole_term_df,
+                }
             })
             .collect()
     }
@@ -15281,6 +15539,67 @@ impl Searcher {
                 count_only,
             )
         };
+        // G5b: a segment whose ceiling is below the shared floor when its
+        // turn comes, skipped without opening it, when what it would add is
+        // known without opening it. `score_segment`'s own skip (the
+        // single-present-term arm) returns no candidates and the term's
+        // posting count as `total_hits`; that count is the sole present
+        // term's exact `df` when nothing can reject a posting — no filter
+        // and no deletes in the segment. Once the capped count budget is
+        // spent namespace-wide (`counted` past the cap: the summed total
+        // is then over the cap, so the answer is `(cap, gte)` whatever this
+        // segment counts), its count no longer matters at all, filter or
+        // not: it reports 0 and `hits_capped`. Anything
+        // else is scored as before. Only the request shapes whose WAND
+        // attempt reaches that skip: no rank modifiers, per-field or
+        // phrase-field scoring, or sparse kNN.
+        let unopened_shape_ok = self.term_maxima_plan
+            && query.composite_rank().is_none()
+            && query.sparse_knn.is_none()
+            && query_analysis.fields().is_none()
+            && query_analysis.phrase_fields().is_none();
+        let skip_unopened =
+            |entry: &ManifestEntry, sole_term_df: Option<u64>, floor: &GlobalWandFloor| {
+                if pruned.contains(&entry.segment_id)
+                    || effective_count_only.is_some_and(|set| set.contains(&entry.segment_id))
+                {
+                    return None;
+                }
+                let budget_spent =
+                    count_budget.is_some_and(|cap| floor.counted.load(Ordering::Relaxed) > cap);
+                let total_hits = if budget_spent {
+                    0
+                } else {
+                    // A filter rejects postings: the count needs the set.
+                    if query.filter.is_some() {
+                        return None;
+                    }
+                    let df = sole_term_df?;
+                    let deleted = tombstones
+                        .and_then(|t| t.get(&entry.segment_id))
+                        .is_some_and(|seqs| !seqs.is_empty());
+                    if deleted {
+                        return None;
+                    }
+                    usize::try_from(df).ok()?
+                };
+                open_stats
+                    .wand_segments_skipped
+                    .fetch_add(1, Ordering::Relaxed);
+                open_stats
+                    .wand_segments_skipped_unopened
+                    .fetch_add(1, Ordering::Relaxed);
+                Some(SegmentOutput {
+                    candidates: Vec::new(),
+                    vector_candidates: Vec::new(),
+                    aggs: HashMap::new(),
+                    total_hits,
+                    hits_capped: budget_spent,
+                    prefix_expansions_truncated: false,
+                    knn_segment_degraded: None,
+                    knn_failed_segment: None,
+                })
+            };
         // ── Namespace-wide block-max WAND floor (issue #248) ───────────
         // A plain ranked lexical query over several segments shares one
         // top-k floor between them and visits segments best-ceiling first,
@@ -15309,6 +15628,7 @@ impl Searcher {
                 corpus.as_ref(),
                 &floor,
                 &score_one,
+                unopened_shape_ok.then_some(&skip_unopened),
             )?;
             phase_stats.wand_bounds_ms = bounds_ms;
             if floor.poisoned.load(Ordering::Relaxed) {
@@ -15319,6 +15639,9 @@ impl Searcher {
                 phase_stats.wand_global_threshold = false;
                 open_stats.wand_docs_scored.store(0, Ordering::Relaxed);
                 open_stats.wand_segments_skipped.store(0, Ordering::Relaxed);
+                open_stats
+                    .wand_segments_skipped_unopened
+                    .store(0, Ordering::Relaxed);
                 open_stats
                     .segments_pruned_by_range
                     .store(0, Ordering::Relaxed);
@@ -15350,6 +15673,15 @@ impl Searcher {
         phase_stats.wand_docs_scored = open_stats.wand_docs_scored.load(Ordering::Relaxed);
         phase_stats.wand_segments_skipped =
             open_stats.wand_segments_skipped.load(Ordering::Relaxed);
+        phase_stats.wand_segments_skipped_unopened = open_stats
+            .wand_segments_skipped_unopened
+            .load(Ordering::Relaxed);
+        phase_stats.wand_ceiling_summaries = bound_open_stats
+            .wand_ceiling_summaries
+            .load(Ordering::Relaxed)
+            + stats_open_stats
+                .wand_ceiling_summaries
+                .load(Ordering::Relaxed);
         phase_stats.segments_pruned_by_range =
             open_stats.segments_pruned_by_range.load(Ordering::Relaxed);
         phase_stats.and_join_early_exits = open_stats.and_join_early_exits.load(Ordering::Relaxed);
@@ -31229,11 +31561,25 @@ mod corpus_stats_tests {
         groups: &[Vec<Doc>],
         version: u64,
     ) -> (Manifest, HashMap<String, (SegmentId, u32)>) {
+        write_segments_with_maxima(dir, ns, prefix, groups, version, None)
+    }
+
+    /// [`write_segments`], with a term-maxima sidecar of `head` head terms
+    /// per segment (G5b) when `Some`.
+    fn write_segments_with_maxima(
+        dir: &Path,
+        ns: &str,
+        prefix: &str,
+        groups: &[Vec<Doc>],
+        version: u64,
+        head: Option<usize>,
+    ) -> (Manifest, HashMap<String, (SegmentId, u32)>) {
         let mut manifest = empty_manifest(version);
         let mut locations = HashMap::new();
         for (g, docs) in groups.iter().enumerate() {
             let id = SegmentId(format!("{prefix}-{g:03}"));
-            let mut w = SegmentWriter::new(id.clone(), dir.join(ns).join(&id.0));
+            let mut w =
+                SegmentWriter::new(id.clone(), dir.join(ns).join(&id.0)).with_term_maxima(head);
             for (seq, doc) in docs.iter().enumerate() {
                 w.add_document(
                     DocumentId(doc.id.clone()),
@@ -32634,13 +32980,14 @@ mod corpus_stats_tests {
                         .iter()
                         .position(|e| &e.segment_id == segment)
                         .unwrap();
-                    assert!(ceilings[index].is_finite(), "v5 segments have summaries");
+                    let ceiling = ceilings[index].bound;
+                    assert!(ceiling.is_finite(), "v5 segments have summaries");
                     assert!(
-                        hit.score <= ceilings[index],
+                        hit.score <= ceiling,
                         "{params:?} '{text}': {} scored {} above its segment's ceiling {}",
                         hit.doc_id.0,
                         hit.score,
-                        ceilings[index]
+                        ceiling
                     );
                     checked += 1;
                 }
@@ -32775,6 +33122,403 @@ mod corpus_stats_tests {
         assert_eq!(poisoned_stats.wand_segments_skipped, 0);
         same_page_exactly("poisoned rerun", &clean, &poisoned);
         assert_eq!(clean.total_hits, poisoned.total_hits);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `random_corpus` plus a long tail: each document also gets a few
+    /// rare words, so a small sidecar head leaves most terms in the tail.
+    fn corpus_with_tail(rng: &mut Rng, n: usize) -> Vec<Doc> {
+        random_corpus(rng, n)
+            .into_iter()
+            .map(|mut d| {
+                for _ in 0..rng.below(4) {
+                    let word = format!(" w{}", rng.below(n.max(1)));
+                    d.content.push_str(&word.repeat(1 + rng.below(3)));
+                }
+                d
+            })
+            .collect()
+    }
+
+    /// G5b: ceilings from the sidecar equal the opened segment's ceilings
+    /// for head terms, bound them from above for tail terms, and cost no
+    /// segment open — for every BM25 variant, since only tf / length / df
+    /// components are stored.
+    #[test]
+    fn term_maxima_ceilings_match_opened_and_open_nothing() {
+        let ns = NamespaceId("ns".into());
+        for (head, label) in [(Some(1024), "all-head"), (Some(3), "small-head")] {
+            let mut rng = Rng(0x5EED ^ head.unwrap() as u64);
+            let docs = corpus_with_tail(&mut rng, 1200);
+            let groups = split_into(&mut rng, &docs, 9, true);
+            let dir = scratch(&format!("term-maxima-ceilings-{label}"));
+            let (manifest, _) = write_segments_with_maxima(&dir, &ns.0, "s", &groups, 1, head);
+            for entry in &manifest.segments {
+                let seg = dir.join(&ns.0).join(&entry.segment_id.0);
+                let summary = kosha_segment::term_maxima::TermMaxima::read(&seg)
+                    .unwrap()
+                    .expect("sidecar written");
+                assert_eq!(summary.segment_id(), entry.segment_id.0);
+                assert_eq!(summary.head_len(), head.unwrap().min(summary.head_len()));
+            }
+            let opened = Searcher::new(dir.clone());
+            let planned = Searcher::new(dir.clone()).with_term_maxima_plan(true);
+            let permit = opened.ledger.admit("_legacy", 0, |_, _| {}).unwrap();
+            for params in [
+                Bm25Overrides::default(),
+                Bm25Overrides::new(2.0, 0.3),
+                Bm25Overrides::new(0.0, 0.0),
+                Bm25Overrides {
+                    stats: Some(Bm25StatsScope::Segment),
+                    ..Default::default()
+                },
+            ] {
+                for text in ["alpha", "kappa", "beta gamma", "theta w7 kappa", "w3 w11"] {
+                    let mut q = query(text, 10);
+                    q.bm25_params = params.clone();
+                    q.operator = Some(kosha_core::QueryOperator::Or);
+                    let analysis = QueryAnalysis::new(&q);
+                    let ceilings = |s: &Searcher, stats: &OpenStatsCollector| {
+                        let corpus = uses_namespace_stats(&q)
+                            .then(|| {
+                                s.namespace_corpus_stats(
+                                    &ns, &manifest, &q, &analysis, &permit, stats,
+                                )
+                            })
+                            .flatten();
+                        s.segment_score_ceilings(
+                            &ns,
+                            &manifest,
+                            &q,
+                            &analysis,
+                            &permit,
+                            stats,
+                            corpus.as_ref(),
+                        )
+                    };
+                    let open_stats = OpenStatsCollector::default();
+                    let want = ceilings(&opened, &open_stats);
+                    let plan_stats = OpenStatsCollector::default();
+                    let got = ceilings(&planned, &plan_stats);
+                    let case = format!("{label} {params:?} '{text}'");
+                    for (i, (w, g)) in want.iter().zip(&got).enumerate() {
+                        assert!(
+                            g.bound >= w.bound,
+                            "{case} seg {i}: summary {} below opened {}",
+                            g.bound,
+                            w.bound
+                        );
+                        if head == Some(1024) {
+                            assert_eq!(g.bound, w.bound, "{case} seg {i}");
+                            assert_eq!(g.sole_term_df, w.sole_term_df, "{case} seg {i}");
+                        }
+                    }
+                    if head == Some(1024) {
+                        // Every term is a head term: neither the df pass nor
+                        // the ceiling pass opens a segment.
+                        assert_eq!(plan_stats.cold.load(Ordering::Relaxed), 0, "{case}");
+                    }
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// G5b acceptance: with sidecars and the plan on, every page, score,
+    /// `total_hits` and relation equals the plan-off answer (sidecars
+    /// ignored) and the per-segment-floor answer — random corpora, random
+    /// and length-clustered splits, single/AND/OR, exact/capped, filters,
+    /// deletes, k from 1 to 50, small and large sidecar heads. One scoring
+    /// thread, so capped counts are deterministic too.
+    #[test]
+    fn term_maxima_plan_matches_today_on_random_corpora() {
+        let ns = NamespaceId("ns".into());
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let mut unopened = 0;
+        for seed in 1..=6u64 {
+            let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ seed.wrapping_mul(0xBF58_476D_1CE4_E5B9));
+            let n = 1500 + rng.below(1500);
+            let docs = corpus_with_tail(&mut rng, n);
+            let k = 10 + rng.below(25);
+            let groups = split_into(&mut rng, &docs, k, seed % 2 == 0);
+            let deleted: HashSet<String> = docs
+                .iter()
+                .filter(|_| rng.below(25) == 0)
+                .map(|d| d.id.clone())
+                .collect();
+            let head = [2, 8, 1024][seed as usize % 3];
+            let dir = scratch(&format!("term-maxima-plan-{seed}"));
+            let (manifest, locations) =
+                write_segments_with_maxima(&dir, &ns.0, "s", &groups, 1, Some(head));
+            let all_deletes = tombstones_for(&deleted, &locations);
+            let none = HashMap::new();
+            let planned = Searcher::new(dir.clone()).with_term_maxima_plan(true);
+            let today = Searcher::new(dir.clone());
+            let local = Searcher::new(dir.clone());
+            local.set_global_wand_threshold(false);
+            for text in [
+                "alpha",
+                "kappa",
+                "alpha beta",
+                "beta gamma delta",
+                "iota w5",
+                "w9",
+            ] {
+                for or in [false, true] {
+                    for capped in [false, true] {
+                        for filter in [None, matter_filter("m1")] {
+                            for deletes in [&none, &all_deletes] {
+                                let max = [1, 5, 10, 50][rng.below(4)];
+                                let mut q = query(text, max);
+                                q.filter = filter.clone();
+                                if rng.below(3) == 0 {
+                                    q.bm25_params = Bm25Overrides {
+                                        stats: Some(Bm25StatsScope::Segment),
+                                        ..Default::default()
+                                    };
+                                }
+                                if or {
+                                    q.operator = Some(kosha_core::QueryOperator::Or);
+                                }
+                                if capped {
+                                    q.exact_total_hits = Some(false);
+                                    q.total_hits_cap = Some(5 + rng.below(60));
+                                }
+                                let label = format!(
+                                    "seed {seed} head {head} ({} segs) '{text}' or={or} \
+                                     capped={capped} filter={} deletes={} max={max}",
+                                    groups.len(),
+                                    filter.is_some(),
+                                    !deletes.is_empty()
+                                );
+                                let run = |s: &Searcher| {
+                                    pool.install(|| {
+                                        s.search_with_stats(&ns, &manifest, &q, Some(deletes))
+                                            .unwrap()
+                                    })
+                                };
+                                let (on, on_stats) = run(&planned);
+                                let (base, _) = run(&today);
+                                let (per_segment, _) = run(&local);
+                                same_page_exactly(&format!("{label} plan vs today"), &on, &base);
+                                same_page_exactly(
+                                    &format!("{label} plan vs local"),
+                                    &on,
+                                    &per_segment,
+                                );
+                                assert_eq!(on.total_hits, base.total_hits, "{label}");
+                                assert_eq!(
+                                    on.total_hits_relation, base.total_hits_relation,
+                                    "{label}"
+                                );
+                                unopened += on_stats.wand_segments_skipped_unopened;
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        assert!(unopened > 0, "the plan never skipped an unopened segment");
+    }
+
+    /// One strong segment among 40 weak ones (spread ceilings). With the
+    /// plan, the 40 weak segments are neither opened for their ceilings
+    /// nor for scoring: one cold open in total, against 41 without it.
+    /// Neutered variants: a weak segment with a delete, or a filtered
+    /// query, needs its count — it is opened again.
+    #[test]
+    fn term_maxima_plan_skips_clustered_segments_without_opening_them() {
+        let ns = NamespaceId("ns".into());
+        let dir = scratch("term-maxima-clustered");
+        let weak = |g: usize| -> Vec<Doc> {
+            (0..200)
+                .map(|i| Doc {
+                    id: format!("weak-{g:02}-{i:03}"),
+                    content: format!("alpha beta{}", " pad".repeat(30 + i % 7)),
+                    matter: "m0".into(),
+                })
+                .collect()
+        };
+        let mut groups: Vec<Vec<Doc>> = (0..20).map(weak).collect();
+        groups.push(
+            (0..600)
+                .map(|i| Doc {
+                    id: format!("strong-{i:03}"),
+                    content: format!("{}beta{}", "alpha ".repeat(5 + i % 3), " pad".repeat(i % 4)),
+                    matter: "m0".into(),
+                })
+                .collect(),
+        );
+        groups.extend((20..40).map(weak));
+        let (manifest, locations) =
+            write_segments_with_maxima(&dir, &ns.0, "s", &groups, 1, Some(64));
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let no_deletes = HashMap::new();
+        let one_delete = tombstones_for(&HashSet::from(["weak-03-007".to_string()]), &locations);
+        let cases: Vec<(
+            &str,
+            bool,
+            Option<kosha_core::FilterClause>,
+            &HashMap<_, _>,
+            usize,
+        )> = vec![
+            // (text, OR capped, filter, deletes, weak segments skipped unopened)
+            ("alpha", false, None, &no_deletes, 40),
+            ("alpha", false, None, &one_delete, 39),
+            ("alpha", false, matter_filter("m0"), &no_deletes, 0),
+            // Two present terms: only the spent count budget (the strong
+            // segment's OR join counts 600 > cap) lets them go unopened.
+            ("alpha beta", true, None, &no_deletes, 40),
+            ("alpha beta", true, matter_filter("m0"), &one_delete, 40),
+            ("alpha beta", false, None, &no_deletes, 0),
+        ];
+        for (text, or, filter, deletes, want_unopened) in cases {
+            let mut q = query(text, 10);
+            q.filter = filter.clone();
+            if or {
+                q.operator = Some(kosha_core::QueryOperator::Or);
+                q.exact_total_hits = Some(false);
+                q.total_hits_cap = Some(20);
+            }
+            let label = format!(
+                "'{text}' or={or} filter={} deletes={}",
+                filter.is_some(),
+                !deletes.is_empty()
+            );
+            // Fresh searchers: every open is cold.
+            let planned = Searcher::new(dir.clone()).with_term_maxima_plan(true);
+            let today = Searcher::new(dir.clone());
+            let (on, on_stats) = pool.install(|| {
+                planned
+                    .search_with_stats(&ns, &manifest, &q, Some(deletes))
+                    .unwrap()
+            });
+            let (off, off_stats) = pool.install(|| {
+                today
+                    .search_with_stats(&ns, &manifest, &q, Some(deletes))
+                    .unwrap()
+            });
+            same_page_exactly(&label, &on, &off);
+            assert_eq!(on.total_hits, off.total_hits, "{label}");
+            assert_eq!(on.total_hits_relation, off.total_hits_relation, "{label}");
+            assert!(
+                on.results.iter().all(|d| d.doc_id.0.starts_with("strong-")),
+                "{label}"
+            );
+            assert_eq!(
+                on_stats.wand_segments_skipped_unopened, want_unopened,
+                "{label}"
+            );
+            assert_eq!(off_stats.wand_segments_skipped_unopened, 0, "{label}");
+            assert_eq!(
+                off_stats.open_cold, 41,
+                "{label}: today opens every segment"
+            );
+            assert_eq!(
+                on_stats.open_cold,
+                41 - want_unopened,
+                "{label}: opened = scored segments only"
+            );
+            assert!(on_stats.wand_ceiling_summaries >= 41, "{label}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// G5b: segments without a sidecar (written before it, or with it off)
+    /// and a sidecar naming another segment or failing its checksum are
+    /// planned by opening, exactly as today.
+    #[test]
+    fn term_maxima_plan_falls_back_to_opening_without_a_valid_sidecar() {
+        let ns = NamespaceId("ns".into());
+        let mut rng = Rng(4242);
+        let docs = random_corpus(&mut rng, 900);
+        let groups = split_into(&mut rng, &docs, 6, true);
+        let dir = scratch("term-maxima-fallback");
+        let (manifest, _) = write_segments_with_maxima(&dir, &ns.0, "s", &groups, 1, Some(16));
+        let seg = |i: usize| dir.join(&ns.0).join(&manifest.segments[i].segment_id.0);
+        let file = kosha_segment::term_maxima::TERM_MAXIMA_FILE;
+        // 0: none at all. 1: another segment's. 2: corrupt.
+        std::fs::remove_file(seg(0).join(file)).unwrap();
+        std::fs::copy(seg(3).join(file), seg(1).join(file)).unwrap();
+        let mut bytes = std::fs::read(seg(2).join(file)).unwrap();
+        let mid = bytes.len() / 2;
+        bytes[mid] ^= 0xFF;
+        std::fs::write(seg(2).join(file), bytes).unwrap();
+        let planned = Searcher::new(dir.clone()).with_term_maxima_plan(true);
+        let today = Searcher::new(dir.clone());
+        for text in ["alpha", "kappa", "alpha beta"] {
+            let q = query(text, 10);
+            let (on, stats) = planned.search_with_stats(&ns, &manifest, &q, None).unwrap();
+            let off = today.search(&ns, &manifest, &q, None).unwrap();
+            same_page_exactly(text, &on, &off);
+            assert_eq!(on.total_hits, off.total_hits, "{text}");
+            assert!(
+                stats.wand_ceiling_summaries <= 2 * 3,
+                "{text}: only 3 valid sidecars"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// G5b: no sidecar unless asked for; its size stays small and bounded
+    /// by the head, whatever the vocabulary; the query-pod cache evicts by
+    /// bytes.
+    #[test]
+    fn term_maxima_sidecar_is_opt_in_and_small() {
+        let ns = NamespaceId("ns".into());
+        let mut rng = Rng(77);
+        let docs = corpus_with_tail(&mut rng, 4000);
+        let dir = scratch("term-maxima-size");
+        let file = kosha_segment::term_maxima::TERM_MAXIMA_FILE;
+        let (plain, _) = write_segments(&dir, &ns.0, "plain", std::slice::from_ref(&docs), 1);
+        let plain_dir = dir.join(&ns.0).join(&plain.segments[0].segment_id.0);
+        assert!(!plain_dir.join(file).exists(), "off by default");
+        let mut sizes = Vec::new();
+        for head in [16, 256, 1024] {
+            let (m, _) = write_segments_with_maxima(
+                &dir,
+                &ns.0,
+                &format!("h{head}"),
+                std::slice::from_ref(&docs),
+                1,
+                Some(head),
+            );
+            let seg = dir.join(&ns.0).join(&m.segments[0].segment_id.0);
+            let size = std::fs::metadata(seg.join(file)).unwrap().len();
+            let inverted = std::fs::metadata(seg.join("inverted.idx")).unwrap().len();
+            let parsed = kosha_segment::term_maxima::TermMaxima::read(&seg)
+                .unwrap()
+                .unwrap();
+            eprintln!(
+                "term_maxima head={head}: {size} B on disk, {} B parsed, {} head + {} tail terms \
+                 (inverted.idx {inverted} B)",
+                parsed.heap_bytes(),
+                parsed.head_len(),
+                parsed.tail_terms()
+            );
+            // Under 32 bytes per head term plus a fixed part.
+            assert!(size <= 64 + 32 * head as u64, "head {head}: {size} B");
+            sizes.push((seg, parsed.heap_bytes()));
+        }
+        let cache = TermMaximaCache::new(sizes[1].1 + sizes[0].1);
+        for (i, (seg, _)) in sizes.iter().enumerate() {
+            let parsed = Arc::new(
+                kosha_segment::term_maxima::TermMaxima::read(seg)
+                    .unwrap()
+                    .unwrap(),
+            );
+            cache.insert(("ns".into(), format!("s{i}")), parsed);
+            assert!(cache.bytes() <= sizes[1].1 + sizes[0].1);
+        }
+        // The largest one does not fit next to anything: it is not cached.
+        assert!(cache.get(&("ns".into(), "s2".into())).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
