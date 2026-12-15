@@ -1396,6 +1396,7 @@ Read by `kosha` (`crates/kosha-cli`). The Python client (`clients/python`) reads
 | `KOSHA_PRINT_GOLDEN` | Print computed vector build golden hashes in `kosha-segment`'s `vector_build_golden_tests` | unset | flag |
 | `KOSHA_DOC_STORE_REBUILD_MEMORY_CHILD` | Set internally by `kosha-segment`'s `doc_store_rebuild_memory` test on the child process it re-runs to measure one operation's peak heap (`<op>:<dir>`); never set by hand | unset | `<op>:<dir>` |
 | `KOSHA_OS5_FIXTURE_DIR` | Set internally by `kosha-segment`'s `compat_row_store_memory` test on the child process it runs to build the segment fixture outside the measured process; never set by hand | unset | path |
+| `KOSHA_BLOOM_REWRITE_FIXTURE_DIR` | Set internally by `kosha-segment`'s `bloom_rewrite_memory` test on the child process it runs to build the segment fixture outside the measured process; never set by hand | unset | path |
 
 ## Benchmark harness (`KOSHA_BENCH_*`)
 
