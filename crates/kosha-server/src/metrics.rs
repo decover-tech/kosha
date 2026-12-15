@@ -760,6 +760,8 @@ pub(crate) struct Metrics {
     retention_oldest_retained_timestamp_seconds: Gauge,
     /// The write path's series (#785).
     pub(crate) write: crate::ingest_stats::WriteMetrics,
+    /// Compaction memory admission (`compaction_memory`).
+    pub(crate) compaction_memory: crate::compaction_memory::AdmissionMetrics,
 }
 
 impl Default for Metrics {
@@ -952,6 +954,7 @@ impl Metrics {
         );
 
         let write = crate::ingest_stats::WriteMetrics::register(&mut registry);
+        let compaction_memory = crate::compaction_memory::AdmissionMetrics::register(&mut registry);
 
         let scrape = Arc::new(ScrapeCollector {
             tenant_labels: config.tenant_labels,
@@ -1012,6 +1015,7 @@ impl Metrics {
             retention_bytes_expired,
             retention_oldest_retained_timestamp_seconds,
             write,
+            compaction_memory,
         }
     }
 

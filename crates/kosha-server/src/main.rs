@@ -22358,15 +22358,17 @@ fn compaction_pass_with(
         // A group of segments with no live document only drops them: it
         // reads nothing, and a tiered pass goes on to its live group.
         let drops_only = plan.drops_only(&manifest);
-        // Reserve the group's estimated peak memory before hydrating it:
-        // wait for other groups, trim a group larger than the budget, or
-        // refuse one that cannot fit with two inputs (`compaction_memory`).
+        // Reserve the group's estimated peak memory before hydrating it, in
+        // arrival order: wait for other groups, trim a group larger than the
+        // budget, or run an oversized group's smallest merge with no other
+        // group beside it (`compaction_memory`).
         let mut plan = plan;
         let planned_inputs = plan.inputs.len();
         let _memory = match state.compaction_memory.admit_group(
             &manifest,
             &mut plan,
             sizes,
+            &state.metrics.compaction_memory,
             &|| state.shutdown.draining(),
         ) {
             compaction_memory::GroupAdmission::Admitted(reservation) => {
@@ -22388,17 +22390,6 @@ fn compaction_pass_with(
                     ns.0, outcome.groups
                 );
                 break;
-            }
-            compaction_memory::GroupAdmission::Refused { estimate, budget } => {
-                let message = format!(
-                    "memory admission: the smallest merge of this group needs an estimated \
-                     {estimate} B, over the compaction memory budget of {budget} B"
-                );
-                eprintln!("WARN: compaction: ns={} {message}", ns.0);
-                if outcome.merged {
-                    break;
-                }
-                return Err(PassError::retryable("memory_budget", message));
             }
         };
         // A branch's inherited inputs live under their home namespace's
@@ -36340,45 +36331,290 @@ mod tests {
         let _ = fs::remove_dir_all(&remote);
     }
 
-    /// C3: when not even two inputs fit the budget the pass is refused with
-    /// a retryable `memory_budget` error before anything is hydrated, and
-    /// the manifest is untouched.
+    /// Measurement, not a regression test: build a Decover-shaped namespace
+    /// (~30 keyword/text/date/number fields + one 1536-d vector per doc) in
+    /// `KOSHA_BENCH_MEASURE_SEGMENTS` segments of `KOSHA_BENCH_MEASURE_DOCS / segments`
+    /// docs, merge it in one group with admission off, and report the
+    /// jemalloc allocated/resident peak above the pre-merge baseline next to
+    /// the admission estimate. `KOSHA_BENCH_MEASURE_VECTORS=0` drops the vector,
+    /// `KOSHA_BENCH_MEASURE_FIELDS=0` drops the metadata fields.
+    /// cargo test --release -p kosha-server --bin kosha-server -- --ignored measure_decover_merge_peak --nocapture
     #[test]
-    fn pass_is_refused_when_two_inputs_exceed_the_compaction_memory_budget() {
+    #[ignore]
+    fn measure_decover_merge_peak() {
+        let env = |k: &str, d: usize| -> usize {
+            std::env::var(k)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(d)
+        };
+        let total = env("KOSHA_BENCH_MEASURE_DOCS", 20_000);
+        let segments = env("KOSHA_BENCH_MEASURE_SEGMENTS", 10).max(2);
+        let with_vectors = env("KOSHA_BENCH_MEASURE_VECTORS", 1) != 0;
+        let with_fields = env("KOSHA_BENCH_MEASURE_FIELDS", 1) != 0;
+        let dim = 1536;
+        let state = test_state();
+        state.compaction_memory.set_fixed_budget(None);
+        let ns = NamespaceId("measure-decover".into());
+        let mut rng: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let words = [
+            "contract",
+            "invoice",
+            "meeting",
+            "privileged",
+            "counsel",
+            "timber",
+            "harvest",
+            "permit",
+            "schedule",
+            "draft",
+            "review",
+            "board",
+            "minutes",
+            "lease",
+            "royalty",
+            "settlement",
+            "deposition",
+            "exhibit",
+            "memo",
+            "forecast",
+        ];
+        let per = total / segments;
+        for s in 0..segments {
+            let mut docs = Vec::with_capacity(per);
+            for i in 0..per {
+                let n = s * per + i;
+                let mut fields = Vec::new();
+                let sentence = |k: usize, r: &mut dyn FnMut() -> u64| {
+                    (0..k)
+                        .map(|_| words[(r() % words.len() as u64) as usize])
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
+                fields.push(Field::text("chunk_text", sentence(120, &mut next)));
+                if with_fields {
+                    for t in ["title", "subject", "file_name", "summary", "author_name"] {
+                        fields.push(Field::text(t, sentence(8, &mut next)));
+                    }
+                    let kw: [(&str, String); 14] = [
+                        ("matter_id", "f2a5c03c-1b7e-4c55-9d1e-2b8f0c9a7e11".into()),
+                        ("org_id", "8d0b6a52-4a35-4b8e-8f0a-6c1d2e3f4a5b".into()),
+                        (
+                            "file_id",
+                            format!("{:032x}", next() as u128 * 7919 + n as u128),
+                        ),
+                        ("parent_file_id", format!("{:032x}", next() as u128)),
+                        (
+                            "drive_path",
+                            format!(
+                                "/matters/cascade/custodian_{}/mail/{:08}/attachments/doc_{n}.pdf",
+                                next() % 40,
+                                next() % 100_000
+                            ),
+                        ),
+                        ("custodian", format!("custodian_{}", next() % 40)),
+                        (
+                            "doc_type",
+                            ["email", "attachment", "pdf", "xlsx", "docx"][(next() % 5) as usize]
+                                .into(),
+                        ),
+                        (
+                            "file_extension",
+                            ["pdf", "msg", "docx", "xlsx", "txt"][(next() % 5) as usize].into(),
+                        ),
+                        ("isFiltered", "false".into()),
+                        ("sender", format!("person{}@example.com", next() % 500)),
+                        ("recipients", format!("person{}@example.com", next() % 500)),
+                        ("thread_id", format!("thread-{:016x}", next() % 50_000)),
+                        ("language", "en".into()),
+                        ("chunk_id", format!("{n}-{}", next() % 64)),
+                    ];
+                    for (k, v) in kw {
+                        fields.push(Field::keyword(k, v));
+                    }
+                    for d in ["sent_date", "created_date", "modified_date", "indexed_at"] {
+                        fields.push(Field::date_val(
+                            d,
+                            format!(
+                                "2024-{:02}-{:02}T10:00:00Z",
+                                1 + next() % 12,
+                                1 + next() % 28
+                            ),
+                        ));
+                    }
+                    for k in ["page_number", "chunk_index", "file_size", "token_count"] {
+                        fields.push(Field::integer(k, (next() % 1_000_000) as i64));
+                    }
+                    fields.push(Field::float_val("score_hint", (next() % 1000) as f64 / 7.0));
+                    fields.push(Field::boolean("has_attachments", next() % 2 == 0));
+                    fields.push(Field::boolean("is_privileged", next() % 2 == 0));
+                }
+                if with_vectors {
+                    let mut v: Vec<f32> = (0..dim)
+                        .map(|_| (next() % 20_000) as f32 / 10_000.0 - 1.0)
+                        .collect();
+                    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+                    v.iter_mut().for_each(|x| *x /= norm);
+                    fields.push(Field::vector("embedding", v));
+                }
+                docs.push(Document {
+                    id: DocumentId(format!("doc{n}")),
+                    fields,
+                });
+            }
+            state.indexer.index_documents(ns.clone(), docs).unwrap();
+            state.indexer.flush_namespace(&ns).unwrap();
+        }
+        let manifest = state.indexer.manifest_cloned(&ns).unwrap();
+        let (sizes, _) = CompactionStorage::segment_sizes(&state, &ns, &manifest);
+        let variable: u64 = manifest
+            .segments
+            .iter()
+            .map(|e| {
+                compaction_memory::input_estimate(
+                    e,
+                    manifest.segment_footers.get(&e.segment_id).map(|f| &**f),
+                    sizes.get(&e.segment_id).copied(),
+                )
+            })
+            .sum();
+        let on_disk: u64 = sizes.values().sum();
+        drop(manifest);
+        let base = crate::memory::stats();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sampler = {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let (mut a, mut r) = (0u64, 0u64);
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let m = crate::memory::stats();
+                    a = a.max(m.allocated);
+                    r = r.max(m.allocator_resident);
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                (a, r)
+            })
+        };
+        let opts = compact_options(
+            &state,
+            kosha_write::CompactMode::Full,
+            Some(u64::MAX / 4),
+            Some(4096),
+        );
+        let started = Instant::now();
+        let outcome = compaction_pass_with(&state, &state, &ns, opts, |_| {}).unwrap();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (peak_alloc, peak_res) = sampler.join().unwrap();
+        let docs = (per * segments) as f64;
+        let alloc = peak_alloc.saturating_sub(base.allocated);
+        let res = peak_res.saturating_sub(base.allocator_resident);
+        println!(
+            "MEASURE docs={} segments={segments} vectors={with_vectors} fields={with_fields} \
+             groups={} merged={} in {:?} on_disk={on_disk} ({:.0} B/doc)\n\
+             baseline allocated={} resident={}\n\
+             peak above baseline: allocated={alloc} ({:.0} B/doc) resident={res} ({:.0} B/doc) \
+             resident/allocated={:.3}\n\
+             estimate variable={variable} ({:.0} B/doc) + fixed={} => estimate/peak_alloc={:.2} \
+             variable/peak_alloc={:.2}",
+            per * segments,
+            outcome.groups,
+            outcome.segments_merged,
+            started.elapsed(),
+            on_disk as f64 / docs,
+            base.allocated,
+            base.allocator_resident,
+            alloc as f64 / docs,
+            res as f64 / docs,
+            res as f64 / alloc.max(1) as f64,
+            variable as f64 / docs,
+            compaction_memory::group_fixed_bytes(),
+            (variable + compaction_memory::group_fixed_bytes()) as f64 / alloc.max(1) as f64,
+            variable as f64 / alloc.max(1) as f64,
+        );
+    }
+
+    /// C3: when not even two inputs fit the budget, the group's two first
+    /// inputs run with no other group beside them instead of failing (the
+    /// planner would re-pick the same group forever). The pass waits for a
+    /// group that already holds memory, then converges with no lost doc.
+    #[test]
+    fn oversized_group_runs_alone_after_other_groups_release() {
         let _legacy = auth::override_legacy_policy(true, "");
         let state = test_state();
         let n = 4;
         let (ns, store, remote, estimates) =
-            cold_namespace_for_admission(&state, "mem-admission-refuse", n);
+            cold_namespace_for_admission(&state, "mem-admission-alone", n);
         let smallest = *estimates.iter().min().unwrap();
         state
             .compaction_memory
             .set_fixed_budget(Some(compaction_memory::group_fixed_bytes() + smallest));
-        let before = state.indexer.manifest_cloned(&ns).unwrap();
+        let metrics = &state.metrics.compaction_memory;
+        let alone_before = metrics.admitted_count("alone");
 
-        let opts = compact_options(
-            &state,
-            kosha_write::CompactMode::Full,
-            Some(u64::MAX / 4),
-            None,
-        );
-        let err = compaction_pass_with(&state, &store, &ns, opts, |_| {}).unwrap_err();
-        assert_eq!(err.reason, Some("memory_budget"), "{err}");
-        assert!(store.calls.lock().unwrap().is_empty(), "hydrated anyway");
-        let after = state.indexer.manifest_cloned(&ns).unwrap();
-        assert_eq!(after.segments.len(), before.segments.len());
-        assert_eq!(state.compaction_memory.reserved(), 0);
-
-        // With admission off the same pass merges (today's behaviour).
-        state.compaction_memory.set_fixed_budget(None);
-        let opts = compact_options(
-            &state,
-            kosha_write::CompactMode::Full,
-            Some(u64::MAX / 4),
-            None,
-        );
-        let outcome = compaction_pass_with(&state, &store, &ns, opts, |_| {}).unwrap();
+        // Another group holds memory: the oversized group must not start.
+        let held = state.compaction_memory.hold_for_test(1, metrics);
+        let released = std::sync::atomic::AtomicBool::new(false);
+        let outcome = std::thread::scope(|scope| {
+            let pass = scope.spawn(|| {
+                let opts = compact_options(
+                    &state,
+                    kosha_write::CompactMode::Full,
+                    Some(u64::MAX / 4),
+                    None,
+                );
+                let outcome = compaction_pass_with(&state, &store, &ns, opts, |_| {}).unwrap();
+                assert!(
+                    released.load(std::sync::atomic::Ordering::SeqCst),
+                    "ran beside a group holding memory"
+                );
+                outcome
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(
+                store.calls.lock().unwrap().is_empty(),
+                "hydrated while waiting"
+            );
+            released.store(true, std::sync::atomic::Ordering::SeqCst);
+            drop(held);
+            pass.join().unwrap()
+        });
+        let calls = store.calls.lock().unwrap().clone();
+        assert!(!calls.is_empty());
+        for (requested, _, _) in &calls {
+            assert!(
+                requested.len() <= 2,
+                "oversized group not cut to 2: {requested:?}"
+            );
+        }
         assert!(outcome.merged, "{outcome:?}");
+        assert!(metrics.admitted_count("alone") > alone_before);
+        assert_eq!(state.compaction_memory.reserved(), 0);
+        let after = state.indexer.manifest_cloned(&ns).unwrap();
+        let paths: Vec<PathBuf> = after
+            .segments
+            .iter()
+            .map(|e| state.data_dir.join(&ns.0).join(&e.segment_id.0))
+            .collect();
+        store.hydrate(&paths);
+        for i in 0..n {
+            let search = route(
+                &format!("GET /search?ns=mem-admission-alone&q=segment+number+{i} HTTP/1.1\r\n"),
+                &HashMap::new(),
+                b"",
+                "test",
+                &state,
+            );
+            assert!(
+                search.contains(&format!("\"doc{i}\"")),
+                "doc{i} lost: {search}"
+            );
+        }
         let _ = fs::remove_dir_all(&remote);
     }
 

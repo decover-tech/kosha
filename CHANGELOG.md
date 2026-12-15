@@ -11,11 +11,13 @@ A `v*` tag publishes `decoverai/kosha:X.Y.Z`, `:X.Y` and `:latest`
 ### Fixed
 
 - Compaction no longer takes memory beyond what the pod has. Every merge
-  group reserves its estimated peak from a pod-wide budget before it
-  hydrates (`KOSHA_COMPACTION_MEMORY_BUDGET_BYTES`, default: cgroup limit
-  minus idle heap): it waits for running groups, is cut to the inputs
-  that fit, or the pass fails with retryable `memory_budget`, instead of two
-  concurrent merges running the indexer into the OOM killer.
+  group reserves its estimated peak (vectors, filter values, per-document
+  structures) from a pod-wide budget before it hydrates
+  (`KOSHA_COMPACTION_MEMORY_BUDGET_BYTES`, default: cgroup limit minus 1/10
+  minus resident): groups queue first come, first served, a group larger
+  than the budget is cut to the inputs that fit, and one that cannot fit
+  with two inputs runs alone, instead of two concurrent merges running the
+  indexer into the OOM killer. New `kosha_compaction_memory_*` metrics.
 
 ### Added
 
