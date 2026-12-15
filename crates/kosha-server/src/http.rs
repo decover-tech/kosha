@@ -404,6 +404,26 @@ pub(crate) type Handler = Arc<dyn Fn(Request) -> Response + Send + Sync + 'stati
 
 // ─── Configuration ──────────────────────────────────────────────────────────
 
+/// Resolves a request to the tenant-qualified namespace id the
+/// per-namespace in-flight cap is keyed by ([`Config::namespace_tenant`]):
+/// `(method, path, headers) -> Some("{tenant}/{namespace}")`.
+#[derive(Clone)]
+pub(crate) struct NamespaceTenant(pub Arc<NamespaceTenantFn>);
+
+/// `(method, path, headers) -> Some("{tenant}/{namespace}")`, `None` for a
+/// request that targets no single namespace or whose credential maps to no
+/// tenant. `headers` builds the request's headers as the handler sees them;
+/// it is called only once the path names a namespace, so other routes pay
+/// no header copy.
+pub(crate) type NamespaceTenantFn =
+    dyn Fn(&str, &str, &dyn Fn() -> HashMap<String, String>) -> Option<String> + Send + Sync;
+
+impl std::fmt::Debug for NamespaceTenant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NamespaceTenant(..)")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct Config {
     /// Connections served normally at once (`KOSHA_HTTP_MAX_CONNECTIONS`).
@@ -414,6 +434,18 @@ pub(crate) struct Config {
     /// (`KOSHA_HTTP_MAX_INFLIGHT_PER_NAMESPACE`). Prevents one slow namespace
     /// from saturating all global `KOSHA_HTTP_MAX_INFLIGHT` permits.
     pub max_inflight_per_namespace: Option<usize>,
+    /// Which tenant's namespace a request targets, for the per-namespace cap:
+    /// given the request's method, path and headers, the
+    /// `{tenant}/{namespace}` id the handler will act on (the namespace
+    /// decoded and resolved as the handler resolves it, on every route
+    /// family that names one), or `None` when it names no single namespace
+    /// or the credential maps to no tenant (the handler then answers
+    /// 401/403 without a per-namespace slot). Unset (tests of this module
+    /// only), the cap is keyed by the raw `/v1/namespaces/{name}` segment.
+    /// `main.rs` always sets it, so two tenants' namespaces of the same
+    /// name never share one cap, and two spellings of one namespace never
+    /// get two.
+    pub namespace_tenant: Option<NamespaceTenant>,
     /// Time to receive a request's headers, counted from when the server
     /// starts waiting for them. On a kept-alive connection that includes
     /// the idle time since the previous response, so this is also the
@@ -458,6 +490,7 @@ impl Config {
             max_connections: 1024,
             max_inflight: 256,
             max_inflight_per_namespace: None,
+            namespace_tenant: None,
             header_timeout: io_timeout.min(Duration::from_secs(30)),
             io_timeout,
             shutdown_grace: Duration::from_secs(25),
@@ -602,16 +635,32 @@ pub(crate) async fn os_shutdown_signal() {
 /// are saturated.
 const METRICS_MAX_INFLIGHT: usize = 8;
 
-/// Extracts the target namespace from `/v1/namespaces/{ns}/...` routes for
-/// per-namespace inflight isolation. Returns `None` for non-namespaced routes
-/// (e.g., `/metrics`, `/internal/*`, `/v1/admin/*`, `/v1/namespaces`).
-fn inflight_namespace_key(path: &str) -> Option<&str> {
+/// Extracts the raw target namespace segment from `/v1/namespaces/{ns}/...`
+/// routes. Returns `None` for non-namespaced routes (e.g., `/metrics`,
+/// `/internal/*`, `/v1/admin/*`, `/v1/namespaces`). The per-namespace cap's
+/// key when [`Config::namespace_tenant`] is unset (this module's tests);
+/// `main.rs` decodes and resolves the segment itself.
+pub(crate) fn inflight_namespace_key(path: &str) -> Option<&str> {
     let rest = path.strip_prefix("/v1/namespaces/")?;
     let (ns, tail) = rest.split_once('/')?;
     if ns.is_empty() || tail.is_empty() {
         return None;
     }
     Some(ns)
+}
+
+/// A request's headers as the handler sees them (lowercased names, trimmed
+/// values), for [`Config::namespace_tenant`] to read the credential from.
+fn credential_headers(headers: &hyper::HeaderMap) -> HashMap<String, String> {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_string(),
+                String::from_utf8_lossy(value.as_bytes()).trim().to_string(),
+            )
+        })
+        .collect()
 }
 
 /// Releases a per-namespace inflight permit and prunes the map entry once idle
@@ -652,25 +701,37 @@ struct Shared {
 impl Shared {
     fn try_acquire_namespace_permit(
         &self,
+        method: &str,
         path: &str,
+        headers: &hyper::HeaderMap,
     ) -> Result<Option<NamespaceInflightPermit>, ()> {
         let Some(cap) = self.config.max_inflight_per_namespace.filter(|c| *c > 0) else {
             return Ok(None);
         };
-        let Some(ns) = inflight_namespace_key(path) else {
-            return Ok(None);
+        // Keyed by tenant and namespace, as everything else that isolates
+        // tenants is: by name alone, one tenant's busy namespace would take
+        // the slots of every other tenant's namespace of the same name.
+        let key = match &self.config.namespace_tenant {
+            Some(resolve) => match (resolve.0)(method, path, &|| credential_headers(headers)) {
+                Some(key) => key,
+                None => return Ok(None),
+            },
+            None => match inflight_namespace_key(path) {
+                Some(ns) => ns.to_string(),
+                None => return Ok(None),
+            },
         };
         let sem = {
             let mut guard = self.ns_inflight.lock().unwrap_or_else(|p| p.into_inner());
             Arc::clone(
                 guard
-                    .entry(ns.to_string())
+                    .entry(key.clone())
                     .or_insert_with(|| Arc::new(Semaphore::new(cap))),
             )
         };
         match sem.try_acquire_owned() {
             Ok(permit) => Ok(Some(NamespaceInflightPermit {
-                key: ns.to_string(),
+                key,
                 cap,
                 permit: Some(permit),
                 map: Arc::clone(&self.ns_inflight),
@@ -1054,7 +1115,11 @@ async fn answer(
     let ns_permit = if is_metrics {
         None
     } else {
-        match shared.try_acquire_namespace_permit(path) {
+        match shared.try_acquire_namespace_permit(
+            request.method().as_str(),
+            path,
+            request.headers(),
+        ) {
             Ok(permit) => permit,
             Err(()) => {
                 return busy(
@@ -2158,5 +2223,87 @@ mod tests {
             .unwrap();
         let (after_head, _) = read_response(&mut after).unwrap();
         assert_eq!(status(&after_head), 200, "{after_head}");
+    }
+    /// Two tenants each with a namespace called `docs`: tenant A filling its
+    /// `docs` cap must not refuse tenant B's `docs` (#1015 keyed the cap by
+    /// the bare name, so it did), while A itself stays capped.
+    #[test]
+    fn per_namespace_inflight_limit_is_per_tenant() {
+        let mut config = test_config();
+        config.max_inflight = 4;
+        config.max_inflight_per_namespace = Some(1);
+        // Stands in for `main.rs`'s credential lookup: key `sk-<t>` is tenant `<t>`.
+        config.namespace_tenant = Some(NamespaceTenant(Arc::new(
+            |_method: &str, path: &str, headers: &dyn Fn() -> HashMap<String, String>| {
+                let ns = inflight_namespace_key(path)?;
+                let tenant = headers()
+                    .get("authorization")?
+                    .strip_prefix("Bearer sk-")?
+                    .to_string();
+                Some(format!("{tenant}/{ns}"))
+            },
+        )));
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let entered_h = Arc::clone(&entered);
+        let release_h = Arc::clone(&release);
+        let handler: Handler = Arc::new(move |req: Request| {
+            if req.headers.get("authorization").map(String::as_str) == Some("Bearer sk-a") {
+                entered_h.wait();
+                release_h.wait();
+            }
+            Response::json(200, "{}")
+        });
+        let server = TestServer::start(config, handler);
+        let request = |key: &str| {
+            format!(
+                "POST /v1/namespaces/docs/documents HTTP/1.1\r\nhost: x\r\n\
+                 authorization: Bearer {key}\r\ncontent-length: 2\r\n\r\n{{}}"
+            )
+        };
+
+        let addr = server.addr;
+        let first_a = request("sk-a");
+        let slow = std::thread::spawn(move || {
+            let mut s = connect(addr);
+            s.write_all(first_a.as_bytes()).unwrap();
+            let (head, _) = read_response(&mut s).unwrap();
+            assert_eq!(status(&head), 200, "{head}");
+        });
+        entered.wait();
+
+        // Tenant A's second request to its `docs` is over A's cap.
+        let mut again_a = connect(server.addr);
+        again_a.write_all(request("sk-a").as_bytes()).unwrap();
+        let (head, body) = read_response(&mut again_a).unwrap();
+        assert_eq!(status(&head), 503, "{head}");
+        assert!(
+            String::from_utf8_lossy(&body).contains("namespace_inflight_limit"),
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+
+        // Tenant B's `docs` is a different namespace with its own cap.
+        let mut b = connect(server.addr);
+        b.write_all(request("sk-b").as_bytes()).unwrap();
+        let (head, _) = read_response(&mut b).unwrap();
+        assert_eq!(
+            status(&head),
+            200,
+            "tenant B refused by tenant A's load: {head}"
+        );
+
+        // A credential that maps to no tenant takes no per-namespace slot
+        // (the handler answers it).
+        let mut anon = connect(server.addr);
+        anon.write_all(
+            b"POST /v1/namespaces/docs/documents HTTP/1.1\r\nhost: x\r\ncontent-length: 2\r\n\r\n{}",
+        )
+        .unwrap();
+        let (head, _) = read_response(&mut anon).unwrap();
+        assert_eq!(status(&head), 200, "{head}");
+
+        release.wait();
+        slow.join().unwrap();
     }
 }
