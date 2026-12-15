@@ -10,8 +10,8 @@ mod cache_policy;
 mod hll;
 mod quantile;
 pub mod rerank;
-pub use cache_policy::SegmentCachePolicy;
 use cache_policy::{Region, UsageScores};
+pub use cache_policy::{SegmentCachePolicy, SegmentCachePolicyStats};
 /// Offline head/tail analysis (research #387); not on the query path.
 pub mod two_tier;
 
@@ -332,6 +332,9 @@ struct AdmissionPlan {
     /// Those readers, held from planning on (see
     /// [`MemoryLedger::admit_with_pins`]).
     pins: Vec<Arc<TrackedSegment>>,
+    /// W-TinyLFU only: every segment the pass reads (one usage access
+    /// each). Empty under LRU.
+    accessed: Vec<String>,
 }
 
 /// What [`MemoryLedger::admit`] asks the segment cache to evict (see
@@ -948,7 +951,8 @@ impl Drop for AdmissionPermit {
     }
 }
 
-/// In-memory LRU cache of parsed segments, keyed by
+/// In-memory cache of parsed segments (LRU, or W-TinyLFU under
+/// `KOSHA_SEGMENT_CACHE_POLICY=wtinylfu`, see [`cache_policy`]), keyed by
 /// `(namespace, segment_id)`: one reader per segment serves lexical and
 /// vector searches (OS1).
 ///
@@ -1015,6 +1019,16 @@ struct SegmentCache {
     /// `Some` under [`SegmentCachePolicy::WTinyLfu`]; `None` is the LRU
     /// cache, every path of which is unchanged.
     lfu: Option<Lfu>,
+    /// W-TinyLFU only: entries that lost admission while a search still
+    /// read them, kept outside the byte budget until it ends (gauges, as of
+    /// the last walk), and admission outcomes (monotonic).
+    rejected_in_use: AtomicU64,
+    rejected_in_use_bytes: AtomicU64,
+    admitted_total: AtomicU64,
+    rejected_total: AtomicU64,
+    /// Duration of every `enforce_budget` call (tests: lock hold time).
+    #[cfg(test)]
+    walk_nanos: Mutex<Vec<u64>>,
 }
 
 /// W-TinyLFU state (see [`cache_policy`]).
@@ -1049,6 +1063,12 @@ impl SegmentCache {
             tenants: Mutex::new(TenantLedger::default()),
             shares: std::sync::RwLock::new(TenantShares::from_env()),
             lfu: None,
+            rejected_in_use: AtomicU64::new(0),
+            rejected_in_use_bytes: AtomicU64::new(0),
+            admitted_total: AtomicU64::new(0),
+            rejected_total: AtomicU64::new(0),
+            #[cfg(test)]
+            walk_nanos: Mutex::new(Vec::new()),
         }
     }
 
@@ -1241,39 +1261,54 @@ impl SegmentCache {
 
     /// Evict idle entries until the cache is back under both its entry
     /// and byte budgets, or no idle entries remain. Called after every
-    /// insert and at the start of every search — the latter catches
+    /// insert and at the start of every search (under W-TinyLFU also when
+    /// a search's permit drops) — the latter catches
     /// segments that were pinned by in-flight requests at insert time
     /// (skipped below) and have since become idle.
     fn enforce_budget(&self) {
+        #[cfg(test)]
+        let started = Instant::now();
         if let Some(lfu) = &self.lfu {
             self.enforce_budget_lfu(lfu);
-            return;
+        } else {
+            self.evict_idle_until(|len, total, _freed| {
+                len <= self.capacity && total <= self.max_bytes
+            });
         }
-        self.evict_idle_until(|len, total, _freed| len <= self.capacity && total <= self.max_bytes);
+        #[cfg(test)]
+        self.walk_nanos
+            .lock()
+            .unwrap()
+            .push(started.elapsed().as_nanos() as u64);
     }
 
     /// [`Self::enforce_budget`] under W-TinyLFU (see [`cache_policy`]).
     ///
-    /// Promotes probation entries hit since they entered it, demotes the
-    /// least recent protected entries past protected's share, then, while
-    /// over budget, judges the window's least recent *idle* entry `c`: the
-    /// whole set of main entries it would displace is chosen first (least
-    /// recent probation, then least recent protected; never a pinned entry;
-    /// another tenant's only while that tenant keeps its share and floor),
-    /// and `c` is admitted, evicting all of them, only if its score beats
-    /// their summed scores (or theirs has faded to 0). Otherwise `c` alone
-    /// is evicted, also when no such set exists. Summing (rather than comparing per byte) keeps one
-    /// large candidate from displacing many small segments it is no more
-    /// used than.
+    /// One pass, planned before anything changes: promote probation
+    /// entries hit since they entered it; demote the least recent protected
+    /// entries past protected's share; evict rejected entries no search
+    /// reads any more; then, while over budget, judge the window's least
+    /// recent entry `c`. The whole set of main entries `c` would displace
+    /// is chosen first (least recent probation, then least recent
+    /// protected; never a pinned entry; another tenant's only while that
+    /// tenant keeps its share and floor), and `c` is admitted, evicting all
+    /// of them, only if its score beats their summed scores (or theirs has
+    /// faded to 0). Otherwise `c` alone is evicted, also when no such set
+    /// exists. Summing (rather than comparing per byte) keeps one large
+    /// candidate from displacing many small segments it is no more used
+    /// than.
     ///
-    /// A window entry still pinned by its search is not judged until it is
-    /// idle (the next walk: every insert and every search start), so a
-    /// search's later passes find the segments it opened. Until then the
-    /// cache may sit over budget by those bytes, as LRU does for pinned
-    /// entries; the live-bytes watermark bounds memory meanwhile. Main over
-    /// its share with nothing to judge (a cached reader grew), or the entry
-    /// bound exceeded, evicts idle entries in policy order with the LRU
-    /// walk's tenant choice.
+    /// A candidate a search still reads is judged too (so an admitted one
+    /// frees its victims at once and the cache stays within budget plus
+    /// what searches pin, as under LRU); if it loses it is kept as
+    /// *rejected*, outside the budget, until idle, so the search's later
+    /// passes still find it; the walk at that search's permit drop evicts
+    /// it. Main over budget with no window entry to judge (a cached reader
+    /// grew), or the entry bound exceeded, evicts idle entries lowest score
+    /// first, the tenant chosen as the LRU walk chooses.
+    ///
+    /// Cost: one scan of the cached keys and one sort of the idle main
+    /// entries per call, keys borrowed; only keys that change are cloned.
     fn enforce_budget_lfu(&self, lfu: &Lfu) {
         {
             let len = self.entries.lock().unwrap().len();
@@ -1293,233 +1328,327 @@ impl SegmentCache {
         let mut entries = self.entries.lock().unwrap();
         let mut tenants = self.tenants.lock().unwrap();
         let mut regions = lfu.regions.lock().unwrap();
-        stamps.retain(|key, _| entries.contains_key(key));
-        regions.retain(|key, _| entries.contains_key(key));
-        for key in entries.keys() {
-            if !regions.contains_key(key) {
-                let stamp = stamps.get(key).copied().unwrap_or(0);
-                regions.insert(key.clone(), (Region::Window, stamp));
+        if regions.len() != entries.len() || entries.keys().any(|k| !regions.contains_key(k)) {
+            regions.retain(|key, _| entries.contains_key(key));
+            for key in entries.keys() {
+                if !regions.contains_key(key) {
+                    let stamp = stamps.get(key).copied().unwrap_or(0);
+                    regions.insert(key.clone(), (Region::Window, stamp));
+                }
             }
         }
         lfu.scores.set_cached(entries.len());
-        // A hit in probation promotes (lazily: a hit only stamps).
-        for (key, (region, entered)) in regions.iter_mut() {
-            let stamp = stamps.get(key).copied().unwrap_or(0);
-            if *region == Region::Probation && stamp > *entered {
-                *region = Region::Protected;
-                *entered = stamp;
-            }
-        }
-        let mut protected: Vec<(u64, SegmentCacheKey, u64)> = regions
-            .iter()
-            .filter(|(_, (region, _))| *region == Region::Protected)
-            .map(|(key, _)| {
-                let stamp = stamps.get(key).copied().unwrap_or(0);
-                (
-                    stamp,
-                    key.clone(),
-                    entries.get(key).map_or(0, |(_, size)| *size),
-                )
-            })
-            .collect();
-        let mut protected_bytes: u64 = protected.iter().map(|(.., size)| *size).sum();
-        if protected_bytes > protected_target {
-            protected.sort_unstable_by_key(|(stamp, ..)| *stamp);
-            for (stamp, key, size) in protected {
-                if protected_bytes <= protected_target {
-                    break;
-                }
-                regions.insert(key, (Region::Probation, stamp));
-                protected_bytes -= size;
-            }
-        }
 
-        let (mut freed, mut admitted, mut rejected) = (0u64, 0usize, 0usize);
-        loop {
-            let total = self.total_bytes.load(Ordering::Relaxed);
-            let len = entries.len();
-            if len <= self.capacity && total <= self.max_bytes {
-                break;
-            }
+        /// What the plan does to one key.
+        enum Change {
+            To(Region, u64),
+            Evict,
+        }
+        let mut changes: Vec<(SegmentCacheKey, Change)> = Vec::new();
+        let (mut admitted, mut rejected) = (0usize, 0usize);
+        {
             let stamp_of = |key: &SegmentCacheKey| stamps.get(key).copied().unwrap_or(0);
-            let idle = |key: &SegmentCacheKey| {
-                entries
-                    .get(key)
-                    .is_some_and(|(arc, _)| Arc::strong_count(arc) == 1)
+            let entry_of = |key: &SegmentCacheKey| {
+                entries.get(key).map_or((0, false), |(arc, size)| {
+                    (*size, Arc::strong_count(arc) == 1)
+                })
             };
-            let size_of = |key: &SegmentCacheKey| entries.get(key).map_or(0, |(_, size)| *size);
+            let score = |key: &SegmentCacheKey| lfu.scores.score(&key.0, &key.1) as u64;
+            // One scan: regions after promotion, sizes, idle flags.
+            struct Item<'a> {
+                key: &'a SegmentCacheKey,
+                region: Region,
+                stamp: u64,
+                size: u64,
+                idle: bool,
+            }
+            let mut items: Vec<Item> = Vec::with_capacity(regions.len());
+            let mut protected_bytes = 0u64;
+            for (key, (region, entered)) in regions.iter() {
+                let stamp = stamp_of(key);
+                let (size, idle) = entry_of(key);
+                let mut region = *region;
+                if region == Region::Probation && stamp > *entered {
+                    region = Region::Protected;
+                    changes.push((key.clone(), Change::To(Region::Protected, stamp)));
+                }
+                if region == Region::Protected {
+                    protected_bytes += size;
+                }
+                items.push(Item {
+                    key,
+                    region,
+                    stamp,
+                    size,
+                    idle,
+                });
+            }
+            if protected_bytes > protected_target {
+                let mut protected: Vec<usize> = (0..items.len())
+                    .filter(|&i| items[i].region == Region::Protected)
+                    .collect();
+                protected.sort_unstable_by_key(|&i| items[i].stamp);
+                for i in protected {
+                    if protected_bytes <= protected_target {
+                        break;
+                    }
+                    items[i].region = Region::Probation;
+                    changes.push((
+                        items[i].key.clone(),
+                        Change::To(Region::Probation, items[i].stamp),
+                    ));
+                    protected_bytes -= items[i].size;
+                }
+            }
+            let mut len = entries.len();
+            let mut total = self.total_bytes.load(Ordering::Relaxed);
             let (mut window_bytes, mut rejected_bytes) = (0u64, 0u64);
-            let mut candidate: Option<(u64, &SegmentCacheKey)> = None;
-            let mut main: Vec<(bool, u64, SegmentCacheKey)> = Vec::new();
-            let mut gone: Vec<SegmentCacheKey> = Vec::new();
-            for (key, (region, _)) in regions.iter() {
-                match region {
-                    Region::Window => {
-                        window_bytes += size_of(key);
-                        let stamp = stamp_of(key);
-                        if candidate.is_none_or(|(oldest, _)| stamp < oldest) {
-                            candidate = Some((stamp, key));
-                        }
+            for item in &items {
+                match item.region {
+                    Region::Window => window_bytes += item.size,
+                    Region::Rejected if item.idle => {
+                        changes.push((item.key.clone(), Change::Evict));
+                        total -= item.size;
+                        len -= 1;
                     }
-                    Region::Rejected => {
-                        rejected_bytes += size_of(key);
-                        if idle(key) {
-                            gone.push(key.clone());
-                        }
-                    }
-                    // Eviction order: probation before protected, least
-                    // recent first within each.
-                    region if idle(key) => {
-                        main.push((*region == Region::Protected, stamp_of(key), key.clone()))
-                    }
+                    Region::Rejected => rejected_bytes += item.size,
                     _ => {}
                 }
             }
-            main.sort_unstable_by_key(|(protected, stamp, _)| (*protected, *stamp));
-            // Rejected entries are on their way out (they leave once idle,
-            // like LRU's pinned overage): the budget is for the rest.
-            let over = total
-                .saturating_sub(rejected_bytes)
-                .saturating_sub(self.max_bytes);
-            if gone.is_empty() && over == 0 && len <= self.capacity {
-                break;
-            }
-            let usage_owned: Vec<(String, u64)> = tenants
-                .usage()
-                .into_iter()
-                .map(|(t, bytes)| (t.to_string(), bytes))
+            let mut window: Vec<usize> = (0..items.len())
+                .filter(|&i| items[i].region == Region::Window)
                 .collect();
-            let usage: Vec<(&str, u64)> =
-                usage_owned.iter().map(|(t, b)| (t.as_str(), *b)).collect();
-            let bytes_of = |t: &str| usage.iter().find(|(u, _)| *u == t).map_or(0, |(_, b)| *b);
-
-            let mut doomed: Vec<SegmentCacheKey> = Vec::new();
-            let candidate = candidate
-                .filter(|_| window_bytes > window_target || len > self.capacity)
-                .map(|(_, key)| key.clone());
-            if !gone.is_empty() {
-                // Rejected while in use: leaves once idle.
-                doomed = gone;
-            } else if let Some(c) = candidate {
+            window.sort_unstable_by_key(|&i| items[i].stamp);
+            // Idle main entries, eviction order: probation before
+            // protected, least recent first.
+            let mut main: Vec<usize> = (0..items.len())
+                .filter(|&i| {
+                    matches!(items[i].region, Region::Probation | Region::Protected)
+                        && items[i].idle
+                })
+                .collect();
+            main.sort_unstable_by_key(|&i| (items[i].region == Region::Protected, items[i].stamp));
+            let mut taken = vec![false; items.len()];
+            let mut first_free = 0usize;
+            let usage = tenants.usage();
+            let weighted = shares.shares(self.max_bytes, &usage);
+            let floor = shares.floor(self.max_bytes, weighted.len());
+            let mut given: HashMap<&str, u64> = HashMap::new();
+            let over = |total: u64, rejected_bytes: u64| {
+                total
+                    .saturating_sub(rejected_bytes)
+                    .saturating_sub(self.max_bytes)
+            };
+            let main_bytes_of = |total: u64, window_bytes: u64, rejected_bytes: u64| {
+                total.saturating_sub(window_bytes + rejected_bytes)
+            };
+            let evict = |i: usize,
+                         taken: &mut Vec<bool>,
+                         total: &mut u64,
+                         len: &mut usize,
+                         changes: &mut Vec<(SegmentCacheKey, Change)>| {
+                taken[i] = true;
+                *total -= items[i].size;
+                *len -= 1;
+                changes.push((items[i].key.clone(), Change::Evict));
+            };
+            let mut judged = vec![false; items.len()];
+            for &c in &window {
+                let need_count = len.saturating_sub(self.capacity);
+                if over(total, rejected_bytes) == 0 && need_count == 0 {
+                    break;
+                }
+                // Over budget: the window's oldest is judged even when the
+                // window is under its share. (Main may have grown into the
+                // window's unused share; evicting main without a judgement
+                // to make room for new entries would be plain LRU again.)
                 // `c` competes for its own bytes only: main may use the
                 // budget less what the rest of the window holds, up to the
-                // window's share (so a window smaller than one segment
-                // costs main no capacity). Entries still in the window
-                // are judged in their own turn.
-                let c_size = size_of(&c);
+                // window's share (a window smaller than one segment costs
+                // main no capacity). The rest is judged in its own turn.
+                let c_size = items[c].size;
                 let window_rest = window_bytes.saturating_sub(c_size).min(window_target);
-                let main_bytes = total.saturating_sub(window_bytes + rejected_bytes);
+                let main_bytes = main_bytes_of(total, window_bytes, rejected_bytes);
                 let need = (main_bytes + c_size)
                     .saturating_sub(self.max_bytes.saturating_sub(window_rest));
-                let need_count = len.saturating_sub(self.capacity);
+                window_bytes -= c_size;
+                judged[c] = true;
                 if need == 0 && need_count == 0 {
-                    let stamp = stamp_of(&c);
-                    regions.insert(c, (Region::Probation, stamp));
+                    changes.push((
+                        items[c].key.clone(),
+                        Change::To(Region::Probation, items[c].stamp),
+                    ));
                     continue;
                 }
                 // Decide before evicting: the full victim set first.
-                let weighted = shares.shares(self.max_bytes, &usage);
-                let floor = shares.floor(self.max_bytes, weighted.len());
-                let own = tenant_of_namespace(&c.0);
-                let mut taken: HashMap<&str, u64> = HashMap::new();
-                let (mut victims, mut victim_bytes) = (Vec::new(), 0u64);
-                for (_, _, key) in &main {
-                    if victim_bytes >= need && victims.len() >= need_count {
+                let own = tenant_of_namespace(&items[c].key.0);
+                let mut picked: Vec<usize> = Vec::new();
+                let mut picked_bytes = 0u64;
+                let mut local: HashMap<&str, u64> = HashMap::new();
+                while first_free < main.len() && taken[main[first_free]] {
+                    first_free += 1;
+                }
+                for &v in &main[first_free..] {
+                    if picked_bytes >= need && picked.len() >= need_count {
                         break;
                     }
-                    let tenant = tenant_of_namespace(&key.0);
-                    let size = size_of(key);
-                    let given = taken.get(tenant).copied().unwrap_or(0);
+                    if taken[v] {
+                        continue;
+                    }
+                    let tenant = tenant_of_namespace(&items[v].key.0);
+                    let size = items[v].size;
+                    let gone = given.get(tenant).copied().unwrap_or(0)
+                        + local.get(tenant).copied().unwrap_or(0);
                     if tenant != own {
                         let share = weighted
                             .iter()
                             .find(|(t, _)| *t == tenant)
                             .map_or(0, |(_, s)| *s);
-                        let left = bytes_of(tenant).saturating_sub(given + size);
-                        if left < floor.max(share) {
+                        let bytes = usage
+                            .iter()
+                            .find(|(t, _)| *t == tenant)
+                            .map_or(0, |(_, b)| *b);
+                        if bytes.saturating_sub(gone + size) < floor.max(share) {
                             continue;
                         }
                     }
-                    taken.insert(tenant, given + size);
-                    victims.push(key.clone());
-                    victim_bytes += size;
+                    *local.entry(tenant).or_insert(0) += size;
+                    picked.push(v);
+                    picked_bytes += size;
                 }
-                let complete = victim_bytes >= need && victims.len() >= need_count;
-                let score = |key: &SegmentCacheKey| lfu.scores.score(&key.0, &key.1) as u64;
-                let victims_score: u64 = victims.iter().map(score).sum();
-                // Victims with no use left in their score (it faded to 0)
-                // lose to the newer entry, as under LRU: otherwise a
-                // workload whose scores fade between its accesses could
-                // never displace a dead one.
-                if complete && (score(&c) > victims_score || victims_score == 0) {
-                    let stamp = stamp_of(&c);
-                    regions.insert(c, (Region::Probation, stamp));
-                    doomed = victims;
+                let complete = picked_bytes >= need && picked.len() >= need_count;
+                let victims_score: u64 = if complete {
+                    picked.iter().map(|&v| score(items[v].key)).sum()
+                } else {
+                    0
+                };
+                if complete && (score(items[c].key) > victims_score || victims_score == 0) {
+                    for v in picked {
+                        evict(v, &mut taken, &mut total, &mut len, &mut changes);
+                    }
+                    for (t, b) in local {
+                        *given.entry(t).or_insert(0) += b;
+                    }
+                    changes.push((
+                        items[c].key.clone(),
+                        Change::To(Region::Probation, items[c].stamp),
+                    ));
                     admitted += 1;
                 } else {
                     rejected += 1;
-                    if idle(&c) {
-                        doomed.push(c);
+                    if items[c].idle {
+                        evict(c, &mut taken, &mut total, &mut len, &mut changes);
                     } else {
-                        // Its search still reads it: it stays (outside the
-                        // window and main) until idle, then leaves.
-                        let stamp = stamp_of(&c);
-                        regions.insert(c, (Region::Rejected, stamp));
-                        continue;
+                        // Its search still reads it: kept, outside the
+                        // budget, until idle.
+                        rejected_bytes += c_size;
+                        changes.push((
+                            items[c].key.clone(),
+                            Change::To(Region::Rejected, items[c].stamp),
+                        ));
                     }
                 }
-            } else if over > 0 || len > self.capacity {
-                // Nothing to judge: give up idle main entries (past the
-                // entry bound, idle window entries too), the tenant chosen
-                // as the LRU walk chooses.
-                let mut order: Vec<&SegmentCacheKey> = main.iter().map(|(.., key)| key).collect();
-                if len > self.capacity {
-                    let mut window: Vec<(u64, &SegmentCacheKey)> = regions
-                        .iter()
-                        .filter(|(key, (region, _))| *region == Region::Window && idle(key))
-                        .map(|(key, _)| (stamp_of(key), key))
-                        .collect();
-                    window.sort_unstable_by_key(|(stamp, _)| *stamp);
-                    order.extend(window.into_iter().map(|(_, key)| key));
-                }
-                let mut oldest: HashMap<&str, (&SegmentCacheKey, u64)> = HashMap::new();
-                for key in &order {
-                    oldest
-                        .entry(tenant_of_namespace(&key.0))
-                        .or_insert((*key, size_of(key)));
-                }
-                let victim = shares
-                    .pick_victim(self.max_bytes, &usage, |t| oldest.get(t).map(|(_, s)| *s))
-                    .and_then(|t| oldest.get(t).map(|(key, _)| *key))
-                    .or(order.first().copied());
-                match victim {
-                    Some(key) => doomed.push(key.clone()),
-                    None => break,
-                }
-            } else {
-                // Over only by the window, below its share: nothing to do.
-                break;
             }
-            drop(main);
-            for key in doomed {
-                regions.remove(&key);
-                stamps.remove(&key);
-                if let Some((_, size)) = entries.remove(&key) {
-                    // The Arc drops here, taking the ledger lock: allowed
-                    // by the lock-order invariant.
-                    self.total_bytes.fetch_sub(size, Ordering::Relaxed);
-                    freed = freed.saturating_add(size);
-                    let tenant = tenant_of_namespace(&key.0);
-                    tenants.sub_bytes(tenant, size);
-                    tenants.evicted(tenant);
+            // Nothing left to judge but still over (a cached reader grew,
+            // or the entry bound): idle main entries, lowest score first,
+            // then (past the entry bound) idle window entries.
+            if over(total, rejected_bytes) > 0 || len > self.capacity {
+                let mut rest: Vec<(u64, usize)> = main
+                    .iter()
+                    .copied()
+                    .filter(|&i| !taken[i])
+                    .map(|i| (score(items[i].key), i))
+                    .collect();
+                rest.sort_unstable_by_key(|&(s, i)| {
+                    (s, items[i].region == Region::Protected, items[i].stamp)
+                });
+                let mut order: Vec<usize> = rest.into_iter().map(|(_, i)| i).collect();
+                if len > self.capacity {
+                    order.extend(
+                        window
+                            .iter()
+                            .copied()
+                            .filter(|&i| items[i].idle && !taken[i] && !judged[i]),
+                    );
+                }
+                // Per tenant, its next entry in that order.
+                let mut queues: HashMap<&str, std::collections::VecDeque<usize>> = HashMap::new();
+                for &i in &order {
+                    queues
+                        .entry(tenant_of_namespace(&items[i].key.0))
+                        .or_default()
+                        .push_back(i);
+                }
+                let mut usage_now: Vec<(&str, u64)> = usage
+                    .iter()
+                    .map(|(t, b)| (*t, b.saturating_sub(given.get(t).copied().unwrap_or(0))))
+                    .collect();
+                while over(total, rejected_bytes) > 0 || len > self.capacity {
+                    let pick = shares
+                        .pick_victim(self.max_bytes, &usage_now, |t| {
+                            queues
+                                .get(t)
+                                .and_then(|q| q.front())
+                                .map(|&i| items[i].size)
+                        })
+                        .and_then(|t| queues.get_mut(t).and_then(|q| q.pop_front()))
+                        .or_else(|| queues.values_mut().find_map(|q| q.pop_front()));
+                    let Some(i) = pick else {
+                        break;
+                    };
+                    let tenant = tenant_of_namespace(&items[i].key.0);
+                    if let Some((_, b)) = usage_now.iter_mut().find(|(t, _)| *t == tenant) {
+                        *b = b.saturating_sub(items[i].size);
+                    }
+                    evict(i, &mut taken, &mut total, &mut len, &mut changes);
                 }
             }
         }
+
+        // Apply.
+        let mut freed = 0u64;
+        for (key, change) in changes {
+            match change {
+                Change::To(region, stamp) => {
+                    if let Some(slot) = regions.get_mut(&key) {
+                        *slot = (region, stamp);
+                    }
+                }
+                Change::Evict => {
+                    regions.remove(&key);
+                    stamps.remove(&key);
+                    if let Some((_, size)) = entries.remove(&key) {
+                        // The Arc drops here, taking the ledger lock:
+                        // allowed by the lock-order invariant.
+                        self.total_bytes.fetch_sub(size, Ordering::Relaxed);
+                        freed = freed.saturating_add(size);
+                        let tenant = tenant_of_namespace(&key.0);
+                        tenants.sub_bytes(tenant, size);
+                        tenants.evicted(tenant);
+                    }
+                }
+            }
+        }
+        // Rejected entries kept while in use, now (a gauge): outside the
+        // byte budget until their searches end.
+        let (busy, busy_bytes) = regions
+            .iter()
+            .filter(|(_, (region, _))| *region == Region::Rejected)
+            .fold((0u64, 0u64), |(n, b), (key, _)| {
+                (n + 1, b + entries.get(key).map_or(0, |(_, size)| *size))
+            });
+        self.rejected_in_use.store(busy, Ordering::Relaxed);
+        self.rejected_in_use_bytes
+            .store(busy_bytes, Ordering::Relaxed);
+        self.admitted_total
+            .fetch_add(admitted as u64, Ordering::Relaxed);
+        self.rejected_total
+            .fetch_add(rejected as u64, Ordering::Relaxed);
         lfu.scores.set_cached(entries.len());
         if freed > 0 {
             println!(
                 "segment cache evicted: policy=wtinylfu freed_mb={:.1} admitted={admitted} \
-                 rejected={rejected} segments_left={} size_mb={:.1}",
+                 rejected={rejected} rejected_in_use={busy} segments_left={} size_mb={:.1}",
                 freed as f64 / 1048576.0,
                 entries.len(),
                 self.total_bytes.load(Ordering::Relaxed) as f64 / 1048576.0
@@ -9211,6 +9340,17 @@ impl Searcher {
         self
     }
 
+    /// W-TinyLFU admission counters (all zero under LRU).
+    pub fn segment_cache_policy_stats(&self) -> SegmentCachePolicyStats {
+        let c = &self.segment_cache;
+        SegmentCachePolicyStats {
+            admitted: c.admitted_total.load(Ordering::Relaxed),
+            rejected: c.rejected_total.load(Ordering::Relaxed),
+            rejected_in_use: c.rejected_in_use.load(Ordering::Relaxed),
+            rejected_in_use_bytes: c.rejected_in_use_bytes.load(Ordering::Relaxed),
+        }
+    }
+
     /// The segment cache's replacement policy.
     pub fn segment_cache_policy(&self) -> SegmentCachePolicy {
         if self.segment_cache.lfu.is_some() {
@@ -9277,11 +9417,12 @@ impl Searcher {
     /// be removed afterwards; searches already holding it finish on their
     /// copy.
     pub fn forget_segment(&self, namespace: &NamespaceId, segment_id: &kosha_core::SegmentId) {
+        // The usage score stays: a forgotten segment may be reopened at
+        // once (the kNN self-heal reopens one this way). A segment that
+        // leaves the manifest loses its score at the next manifest version
+        // (`UsageScores::observe`).
         self.segment_cache
             .remove_segment(&namespace.0, &segment_id.0);
-        if let Some(lfu) = &self.segment_cache.lfu {
-            lfu.scores.forget_segment(&namespace.0, &segment_id.0);
-        }
     }
 
     pub fn set_global_wand_threshold(&self, enabled: bool) {
@@ -15502,9 +15643,10 @@ impl Searcher {
     ) {
         let key = (namespace.0.clone(), entry.segment_id.0.clone());
         let knn = load_modes.contains(&true);
-        if let Some(lfu) = &self.segment_cache.lfu {
-            // One access per segment per search (or warm) pass.
-            lfu.scores.record(&key.0, &key.1);
+        if self.segment_cache.lfu.is_some() {
+            // One access per segment per search (or warm) pass, recorded
+            // as one batch by `admit_planned`.
+            plan.accessed.push(entry.segment_id.0.clone());
         }
         match self.segment_cache.peek(&key) {
             None => {
@@ -15557,7 +15699,12 @@ impl Searcher {
             estimate,
             cached,
             mut pins,
+            accessed,
         } = plan();
+        if let Some(lfu) = &self.segment_cache.lfu {
+            lfu.scores
+                .record_many(&namespace.0, accessed.iter().map(String::as_str));
+        }
         let mut permit = self.ledger.admit_with_pins(
             tenant,
             estimate,
