@@ -1162,10 +1162,10 @@ Read in `GroupCommitConfig::from_env` (`crates/kosha-write/src/wal.rs`).
 | `KOSHA_COMPACT_MAX_SEGMENT_BYTES` | Largest merged segment; `0` removes the cap. A request's own value overrides it (`compact_options`) | `5368709120` (5 GiB) | bytes |
 | `KOSHA_COMPACT_MAX_SEGMENTS_PER_MERGE` | Cap on how many segments one tiered compaction pass may merge (must be >= 2). A request's `max_segments_per_merge` overrides it | `32` | segments |
 | `KOSHA_COMPACT_MAX_MERGEABLE_DOCS` | Per-segment document ceiling for tiered compaction inputs; segments at or above this count are skipped unless tombstone-heavy. `0` disables the doc-count cap so tiered merges are bounded solely by `KOSHA_COMPACT_MAX_SEGMENT_BYTES` (`compaction.rs`) | `500000` | docs |
-| `KOSHA_LAYOUT_COMPACTION` | G2/G3 phase B global switch (`layout_compaction.rs`): arrival-neighbour merges for namespaces without a clustering key, clustered levels (sorted flushes, levelled partial merges, trivial moves, multi-output merges) for namespaces with one, learned keys applied automatically, and the background rewrite. Off writes no `av`/`lv` manifest fields and selects exactly as before. A namespace's `layout.disabled` turns it off for that namespace | off | flag |
+| `KOSHA_LAYOUT_COMPACTION` | G2/G3 phase B global switch (`layout_compaction.rs`): arrival-neighbour merges for namespaces without a clustering key, clustered levels (sorted flushes, levelled partial merges, trivial moves, multi-output merges) for namespaces with one, learned keys applied automatically, and the background rewrite. Off writes no `av`/`lv` manifest fields and selects exactly as before. A namespace's `layout.disabled` turns it off for that namespace **Set it on every role that should take part, query pods included**: a query pod with it off records no learner evidence, so its searches never count | off | flag |
 | `KOSHA_LAYOUT_QUANTILES` | Quantile-normalise Z-order key images (sampled once at a key's first rewrite, stored in the layout). Measured to move pruning between the key columns rather than cut it in total, hence off | off | flag |
-| `KOSHA_LAYOUT_REWRITE_BYTES_PER_SEC` | Pod-wide rate of the background rewrite of legacy segments into a new layout epoch (token bucket; 10 minutes of burst, at least one segment cap). Proposal, not tuned | `33554432` (32 MiB/s) | bytes/s |
-| `KOSHA_LAYOUT_REWRITE_INTERVAL_SECS` | At most one rewrite job per namespace per this interval. Proposal | `600` | seconds |
+| `KOSHA_LAYOUT_REWRITE_BYTES_PER_SEC` | Cluster-wide rate of the background rewrite of legacy segments into a new layout epoch: one token bucket in the control store (`kosha.layout_rewrite_budget`) that every indexer reserves from before a pass and refunds after it (10 minutes of burst, at least one segment cap). Per process without a Postgres control plane. Proposal, not tuned | `33554432` (32 MiB/s) | bytes/s |
+| `KOSHA_LAYOUT_REWRITE_INTERVAL_SECS` | At most one rewrite job per namespace per this interval, cluster-wide (`kosha.layout_namespace_state.last_rewrite_at`). Proposal | `600` | seconds |
 | `KOSHA_LAYOUT_LEARN_TICK_SECS` | How often the learned-key evaluation round runs on a pod that runs the compaction scheduler (each namespace is evaluated at most once per learner day) | `3600` | seconds |
 | `KOSHA_LAYOUT_LEARN_DAY_SECS` | Length of a learner "day" (evidence buckets, dwell, payback); compressible for tests | `86400` | seconds |
 | `KOSHA_LAYOUT_LEARN_WINDOW_DAYS` | Days of wasted-open evidence a field is scored on | `14` | days |
@@ -1176,6 +1176,8 @@ Read in `GroupCommitConfig::from_env` (`crates/kosha-write/src/wal.rs`).
 | `KOSHA_LAYOUT_LEARN_PAYBACK_DAYS` | Days of predicted saving that must pay for the measured rewrite cost | `30` | days |
 | `KOSHA_LAYOUT_LEARN_DWELL_DAYS` | No key change within this many days of the last | `30` | days |
 | `KOSHA_LAYOUT_LEARN_COOCCUR` | Share of searches the top two fields must share for a Z-order key of both | `0.30` | ratio |
+| `KOSHA_LAYOUT_LEARN_RETENTION_DAYS` | Learner days of evidence kept in `kosha.namespace_filter_stats` (and idle learner states); at least the window + 1 | `30` | days |
+| `KOSHA_LAYOUT_EVIDENCE_FLUSH_SECS` | How often a pod flushes its learner evidence deltas (searches on query pods, flushed bytes entering compaction on indexers) to the control store in one additive-upsert transaction; also once when the pod drains. A pod killed between flushes loses at most this much evidence | `300` | seconds |
 
 ## Segment garbage collection
 

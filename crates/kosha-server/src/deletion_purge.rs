@@ -916,6 +916,8 @@ impl AppState {
     pub(crate) fn purge_deleted_from_memory(&self, subject: &str) -> u64 {
         let below = format!("{subject}/");
         let matches = |ns: &str| ns == subject || ns.starts_with(&below);
+        // Unflushed learner evidence of the deleted namespace(s) on this pod.
+        crate::layout_learner::forget_pending(self, subject);
         let dropped = self.searcher.forget_namespaces(matches) as u64;
         let mut names: HashSet<String> = HashSet::from([subject.to_string()]);
         names.extend(

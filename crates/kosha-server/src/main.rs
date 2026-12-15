@@ -54,6 +54,8 @@ mod cache_reads;
 mod compaction_memory;
 mod compaction_sched;
 mod layout_learner;
+#[cfg(test)]
+mod layout_learner_tests;
 mod local_crypto;
 mod opensearch_byquery;
 mod opensearch_docs;
@@ -558,6 +560,10 @@ struct AppState {
     /// Background builds (WAL-indexer and compaction passes) that SIGTERM
     /// waits for, and whether shutdown has begun (see `shutdown`).
     shutdown: shutdown::Shutdown,
+    /// G2/G3 phase C: the layout learner's evidence store (Postgres with a
+    /// Postgres control plane and `KOSHA_LAYOUT_COMPACTION` on, else in
+    /// process), unflushed evidence deltas and throttle snapshot.
+    layout: layout_learner::LayoutPod,
     /// Compaction jobs and per-namespace scheduler state (#242): every pass,
     /// scheduled or requested through the API, is registered here, so the
     /// global concurrency budget and one-pass-per-namespace hold across both.
@@ -3444,6 +3450,11 @@ impl AppState {
             segment_checksum_failures: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "s3")]
             doc_store_fallbacks: std::sync::atomic::AtomicU64::new(0),
+            // Before `indexer` moves: the switch lives in its policy.
+            layout: layout_learner::LayoutPod::for_process(
+                control_plane_kind == "postgres",
+                indexer.compaction_policy().layout.enabled,
+            ),
             indexer,
             searcher,
             data_dir,
@@ -11806,6 +11817,7 @@ fn main() {
     if state.runs_compaction_scheduler() {
         layout_learner::spawn(Arc::clone(&state));
     }
+    layout_learner::spawn_flusher(Arc::clone(&state));
     wal_indexer::spawn_wal_indexer(&state);
     if state.namespace_centroids_enabled
         && matches!(state.role, role::Role::Indexer | role::Role::Standalone)
@@ -19888,6 +19900,9 @@ fn record_filter_field_stats(
     phases: &kosha_query::SearchPhaseStats,
     total_hits: usize,
 ) {
+    // Every search (filtered or sorted) is learner evidence; inert with
+    // KOSHA_LAYOUT_COMPACTION off.
+    layout_learner::observe(state, ns, manifest, query, phases, total_hits);
     if !query.has_prunable_filter() {
         return;
     }
@@ -19908,7 +19923,6 @@ fn record_filter_field_stats(
         outcome.segments_pruned,
     );
     kosha_query::filter_field_stats::record(&ns.0, query, outcome);
-    layout_learner::observe(state, ns, query, phases, total_hits);
 }
 
 /// Set `schema` on every shard of sharded root `ns` and publish the shards
@@ -23026,6 +23040,7 @@ fn layout_policy_for(
         .and_then(|v| v.trim().parse().ok());
     policy.layout.concurrency = state.compaction.config().max_concurrent.max(1);
     policy.layout.rewrite_budget = Some(layout_learner::rewrite_budget(
+        state,
         ns,
         policy.max_merged_segment_bytes,
     ));
@@ -23458,12 +23473,33 @@ fn compaction_pass_with(
             .indexer_follow_namespace(ns)
             .map_err(|e| format!("cannot read the committed manifest: {e}"))?;
     }
-    let segments_before = state
+    let manifest_before = state
         .indexer
         .manifest_cloned(ns)
-        .ok_or_else(|| format!("namespace '{}' not found", ns.0))?
-        .segments
-        .len();
+        .ok_or_else(|| format!("namespace '{}' not found", ns.0))?;
+    let segments_before = manifest_before.segments.len();
+    // G2/G3 phase C: reserve this pass's rewrite bytes from the
+    // cluster-wide bucket before planning (settled when the pass ends, on
+    // every path). No legacy segment, no round trip.
+    let mut rewrite = None;
+    if opts.policy.layout.enabled {
+        if let Some(smallest) = layout_learner::smallest_legacy(&manifest_before) {
+            let shape =
+                kosha_write::layout_compaction::LevelShape::of(&manifest_before, &opts.policy);
+            let r = layout_learner::reserve(
+                state,
+                ns,
+                smallest.min(shape.job_max),
+                shape.job_max,
+                opts.policy.max_merged_segment_bytes,
+            );
+            opts.policy.layout.rewrite_budget = Some(r.remaining());
+            rewrite = Some(r);
+        } else {
+            opts.policy.layout.rewrite_budget = Some(0);
+        }
+    }
+    drop(manifest_before);
     let ns_dir = state.data_dir.join(&ns.0);
     let mut outcome = compaction_sched::PassOutcome {
         merged: false,
@@ -23657,10 +23693,16 @@ fn compaction_pass_with(
         let output_bytes: u64 = output_sizes.iter().map(|(_, b)| *b).sum();
         if opts.policy.layout.enabled {
             layout_learner::record_compaction(output_bytes, merge_elapsed);
-            let manifest_now = state.indexer.manifest_cloned(ns).unwrap_or_default();
-            let legacy =
-                layout_learner::legacy_input_bytes(&manifest_now, &plan, sizes_now(&cached_sizes));
-            layout_learner::debit_rewrite(ns, legacy);
+            let sizes = sizes_now(&cached_sizes);
+            let legacy = layout_learner::legacy_input_bytes(&plan, sizes);
+            layout_learner::record_ingest(state, ns, &plan, sizes);
+            layout_learner::record_rewrite(legacy);
+            // The pass's reservation shrinks by what this group rewrote
+            // (a full pass plans again with the rest).
+            if let Some(r) = rewrite.as_mut() {
+                r.used(legacy);
+                opts.policy.layout.rewrite_budget = Some(r.remaining());
+            }
             layout_learner::record_job(layout_learner::job_kind(&plan, legacy), output_bytes);
         }
         if let Some(ref mut known) = cached_sizes {
