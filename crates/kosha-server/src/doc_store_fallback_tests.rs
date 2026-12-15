@@ -1225,3 +1225,119 @@ fn cold_filter_agg_and_desc_sort_skip_inverted_and_older_doc_offsets() {
     assert_eq!(body["total_hits"].as_u64(), Some(expected_timeout as u64));
     assert_eq!(s3_sort.gets_ending_with("/doc_store.offsets").len(), 4);
 }
+
+/// A cold query node fetches only the filter columns a query names, and a
+/// get by id or an `_id` `search_after` page names none. `/read` by id,
+/// OpenSearch `GET _doc` and `_mget`, and a `search_after` page must answer
+/// from such a node with the id column never fetched, and keep answering
+/// once an `id` range page has fetched and verified it (then the get is a
+/// dictionary lookup). Before the fix the get asked for the unfetched
+/// column, failed "filter file not local" (NotFound) and answered 404 for
+/// documents that exist.
+#[test]
+fn gets_by_id_on_a_cold_node_never_need_the_id_column_file() {
+    let _legacy = crate::auth::override_legacy_policy(true, "");
+    let bucket_root = temp_dir("bucket-idcol-cold");
+    let ns = "t/idcol";
+    let mut manifest = kosha_core::Manifest::empty(1);
+    let mut all: Vec<String> = Vec::new();
+    for s in 0..3u32 {
+        let seg_id = kosha_core::SegmentId(format!("seg-{s}"));
+        let mut w =
+            kosha_segment::SegmentWriter::new(seg_id.clone(), bucket_root.join(ns).join(&seg_id.0))
+                .with_filters_write_version(2);
+        for i in 0..300u32 {
+            let id = format!("{:08x}", (s * 7919 + i * 104_729) % 0xFFFF_FFFF);
+            w.add_document(
+                DocumentId(id.clone()),
+                vec![
+                    Field::keyword("id", id.clone()),
+                    Field::text("body", format!("body of {id}")),
+                    Field::keyword("m", format!("m{}", i % 3)),
+                ],
+            );
+            all.push(id);
+        }
+        let footer = w.finalize(kosha_core::Bm25Params::default()).unwrap();
+        manifest.segments.push(kosha_core::ManifestEntry {
+            segment_id: seg_id,
+            doc_count: footer.doc_count,
+            size_bytes: None,
+            time_bounds: None,
+            inverted_prefix_index: footer.inverted_prefix_index,
+        });
+    }
+    manifest.segment_footers.clear();
+    all.sort();
+    let s3 = FakeS3::start(bucket_root.clone());
+    let state = cold_node(&s3, ns, manifest);
+    let status_body = |response: String| -> (u16, serde_json::Value) {
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+        (status, serde_json::from_str(body).unwrap_or_default())
+    };
+    let no_realtime: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_value(serde_json::json!({"realtime": false})).unwrap();
+    let check = |phase: &str| {
+        for id in [&all[0], &all[450], &all[899]] {
+            let body = serde_json::json!({"id": id, "field": "body"}).to_string();
+            let (status, v) = status_body(crate::doc_read::handle_read_with_ns(
+                "idcol",
+                "t",
+                body.as_bytes(),
+                &state,
+            ));
+            assert_eq!(status, 200, "{phase} /read {id}: {v}");
+            assert_eq!(v["text"].as_str(), Some(format!("body of {id}").as_str()));
+            let (status, doc) =
+                crate::opensearch_docs::get_doc("idcol", id, &no_realtime, "t", &state)
+                    .unwrap_or_else(|e| panic!("{phase} GET _doc {id}: {e:?}"));
+            assert_eq!(status, 200, "{phase} GET _doc {id}: {doc}");
+            assert_eq!(doc["found"], true);
+        }
+        let mget_body: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_value(serde_json::json!({"ids": [all[3], "nope", all[600]]})).unwrap();
+        let (status, v) =
+            crate::opensearch_docs::mget("idcol", &mget_body, &no_realtime, "t", &state)
+                .unwrap_or_else(|e| panic!("{phase} _mget: {e:?}"));
+        assert_eq!(status, 200, "{phase} _mget: {v}");
+        let found: Vec<bool> = v["docs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["found"] == true)
+            .collect();
+        assert_eq!(found, vec![true, false, true], "{phase} _mget: {v}");
+        let page = serde_json::json!({"query_text": "", "max_results": 50, "no_cache": true,
+            "filter": {"match_all": {}}, "sort": [{"_id": {"order": "asc"}}],
+            "search_after": [all[100]], "source_includes": ["m"]});
+        let (status, v) = status_body(handle_search_post_with_ns(
+            "idcol",
+            "t",
+            page.to_string().as_bytes(),
+            &state,
+        ));
+        assert_eq!(status, 200, "{phase} search_after: {v}");
+        let got: Vec<&str> = v["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["doc_id"].as_str().unwrap())
+            .collect();
+        let want: Vec<&str> = all[101..151].iter().map(String::as_str).collect();
+        assert_eq!(got, want, "{phase} search_after");
+    };
+    check("never fetched");
+    // The port's `iter_rows` page names `id`: the node fetches and
+    // verifies the column; gets then look ids up in it.
+    let page = serde_json::json!({"query_text": "", "max_results": 10, "no_cache": true,
+        "filter": {"range": {"id": {"gt": all[10]}}}, "sort": [{"_id": {"order": "asc"}}]});
+    let (status, v) = status_body(handle_search_post_with_ns(
+        "idcol",
+        "t",
+        page.to_string().as_bytes(),
+        &state,
+    ));
+    assert_eq!(status, 200, "{v}");
+    check("fetched and verified");
+}

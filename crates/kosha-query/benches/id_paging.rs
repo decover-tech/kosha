@@ -152,10 +152,30 @@ fn main() {
             .search(&ns, &manifest, &get_query("ids", &all[0]), None)
             .unwrap();
         println!(
-            "    cold first get (opens + id-column check): {:.1} ms",
+            "    cold first get (segment opens): {:.1} ms",
             t.elapsed().as_secs_f64() * 1e3
         );
-        for shape in ["seek", "ids"] {
+        // Gets use an id column only once an `id` range page has loaded
+        // and verified it (a get never loads or checks one): first without
+        // (the general path), then after one such page.
+        for (phase, shape) in [
+            ("cold", "seek"),
+            ("cold", "ids"),
+            ("paged", "seek"),
+            ("paged", "ids"),
+        ] {
+            if phase == "paged" && shape == "seek" {
+                let page: SearchQuery = serde_json::from_value(serde_json::json!({
+                    "query_text": "", "max_results": 1, "sort": [{"_id": {"order": "asc"}}],
+                    "filter": {"range": {"id": {"gt": ""}}}}))
+                .unwrap();
+                let t = Instant::now();
+                searcher.search(&ns, &manifest, &page, None).unwrap();
+                println!(
+                    "    first id page (column load + check): {:.1} ms",
+                    t.elapsed().as_secs_f64() * 1e3
+                );
+            }
             let mut ms = Vec::new();
             for i in 0..200usize {
                 let id = &all[(mix(i as u64 ^ 0xABCD) as usize) % total];
@@ -170,7 +190,7 @@ fn main() {
             let p50 = median_ms(ms.clone());
             ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
             println!(
-                "    get by id {shape:>4}: p50 {p50:>8.3} ms, p95 {:>8.3} ms",
+                "    get by id {phase:>5} {shape:>4}: p50 {p50:>8.3} ms, p95 {:>8.3} ms",
                 ms[ms.len() * 95 / 100]
             );
         }

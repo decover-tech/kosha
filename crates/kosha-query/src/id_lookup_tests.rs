@@ -133,6 +133,18 @@ fn query(body: Value) -> SearchQuery {
     serde_json::from_value(body).unwrap()
 }
 
+/// What makes a get able to use a segment's id column: an `_id` page with
+/// a range on the column (the port's `iter_rows`), which loads the column
+/// and verifies it. Gets themselves never do either.
+fn warm(s: &Searcher, ns: &NamespaceId, manifest: &Manifest) {
+    for field in ["id", "uid"] {
+        let page = json!({"query_text": "", "max_results": 1,
+                          "sort": [{"_id": {"order": "asc"}}],
+                          "filter": {"range": {field: {"gt": ""}}}});
+        s.search(ns, manifest, &query(page), None).unwrap();
+    }
+}
+
 type Page = (
     Vec<(String, u64, Value, Value)>,
     usize,
@@ -299,7 +311,10 @@ fn shapes(ids: &[String], first: &str) -> Vec<Shape> {
 #[test]
 fn ids_lookup_equals_the_general_path_and_the_oracle() {
     let c = corpus("equal");
+    // Cold: no column loaded, every segment takes the general path.
+    let cold = Searcher::new(c.root.clone());
     let fast = Searcher::new(c.root.clone());
+    warm(&fast, &c.ns, &c.manifest);
     let general = Searcher::new(c.root.clone()).with_id_order_paging(false);
     let mut cases = 0;
     for (list, ids) in id_lists(&c) {
@@ -314,6 +329,11 @@ fn ids_lookup_equals_the_general_path_and_the_oracle() {
                 .0;
             let b = general.search(&c.ns, &c.manifest, &q, None).unwrap();
             assert_eq!(page_of(&a), page_of(&b), "{label}");
+            let (r_cold, cold_stats) = cold
+                .search_with_stats(&c.ns, &c.manifest, &q, None)
+                .unwrap();
+            assert_eq!(page_of(&r_cold), page_of(&b), "cold: {label}");
+            assert_eq!(cold_stats.id_lookup_segments, 0, "cold: {label}");
             // The oracle: every live document named and passing the rest.
             if body.get("from").is_none()
                 && body.get("search_after").is_none()
@@ -343,6 +363,23 @@ fn ids_lookup_work_follows_the_ids_not_the_segment() {
     let off = Searcher::new(c.root.clone()).with_id_order_paging(false);
     let id = c.docs[400].id.clone();
     let body = json!({"query_text": "", "max_results": 1, "filter": {"ids": {"values": [id]}}});
+    // Before any page: no column loaded, so no lookup and no check.
+    let checks = fast
+        .id_column_verdicts
+        .checks
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let (_, stats) = fast
+        .search_with_stats(&c.ns, &c.manifest, &query(body.clone()), None)
+        .unwrap();
+    assert_eq!(stats.id_lookup_segments, 0);
+    assert_eq!(
+        fast.id_column_verdicts
+            .checks
+            .load(std::sync::atomic::Ordering::Relaxed),
+        checks,
+        "a get ran an id-column check"
+    );
+    warm(&fast, &c.ns, &c.manifest);
     let (r, stats) = fast
         .search_with_stats(&c.ns, &c.manifest, &query(body.clone()), None)
         .unwrap();
@@ -415,6 +452,9 @@ fn get_by_id_costs_about_the_same_on_a_hundred_times_larger_segment() {
             query(json!({"query_text": "", "max_results": 1,
                          "filter": {"ids": {"values": [id]}}}))
         };
+        let page = json!({"query_text": "", "max_results": 1, "sort": [{"_id": {"order": "asc"}}],
+                          "filter": {"range": {"id": {"gt": ""}}}});
+        s.search(ns, m, &query(page), None).unwrap();
         s.search(ns, m, &get(&ids[0]), None).unwrap();
         let mut ms: Vec<f64> = (0..40)
             .map(|i| {
@@ -447,6 +487,7 @@ fn get_by_id_costs_about_the_same_on_a_hundred_times_larger_segment() {
 fn search_after_pages_seek_the_discovered_id_column() {
     let c = corpus("after");
     let fast = Searcher::new(c.root.clone());
+    warm(&fast, &c.ns, &c.manifest);
     let general = Searcher::new(c.root.clone()).with_id_order_paging(false);
     let mut ids: Vec<String> = c
         .docs
@@ -485,4 +526,98 @@ fn search_after_pages_seek_the_discovered_id_column() {
         }
     }
     assert!(seeks > 0, "no segment sought its discovered id column");
+}
+
+/// A query node holds only the filter column files its queries name, and
+/// a get names none. With the id column's file absent (never fetched, or
+/// evicted) the request bodies of `/read` (`doc_read::seek_id`), `_mget` /
+/// `GET _doc` (OpenSearch `ids` lookups) and an OpenSearch `search_after`
+/// page must still answer from the general path: before, the lookup asked
+/// for the column, got "filter file not local" (NotFound), and the server
+/// answered 404 for documents that exist. A column decoded before the
+/// file went away keeps serving the open segment.
+#[test]
+fn gets_and_search_after_pages_never_need_the_id_column_file() {
+    let c = corpus("evicted");
+    let general = Searcher::new(c.root.clone()).with_id_order_paging(false);
+    let ids: Vec<String> = (0..40)
+        .map(|i| c.docs[(mix(i + 7) as usize) % c.docs.len()].id.clone())
+        .collect();
+    let mut sorted: Vec<String> = c
+        .docs
+        .iter()
+        .filter(|d| d.live)
+        .map(|d| d.id.clone())
+        .collect();
+    sorted.sort();
+    let bodies = |ids: &[String]| -> Vec<(String, Value)> {
+        let mut out = Vec::new();
+        for id in ids.iter().take(8) {
+            out.push((format!("/read {id}"), json!({"query_text": "", "max_results": 1,
+                "filter": {"ids": {"values": [id]}}, "source_includes": ["m", "page", "page_count"]})));
+            out.push((
+                format!("GET _doc {id}"),
+                json!({"query_text": "", "max_results": 1,
+                "filter": {"ids": {"values": [id]}}}),
+            ));
+        }
+        out.push((
+            "_mget".into(),
+            json!({"query_text": "", "max_results": ids.len(),
+            "filter": {"ids": {"values": ids}}, "source_includes": ["v"]}),
+        ));
+        for cur in ["", sorted[sorted.len() / 2].as_str()] {
+            out.push((
+                format!("search_after {cur:?}"),
+                json!({"query_text": "", "max_results": 50,
+                "filter": {"match_all": {}}, "sort": [{"_id": {"order": "asc"}}],
+                "search_after": [cur]}),
+            ));
+        }
+        out
+    };
+    let want: Vec<Page> = bodies(&ids)
+        .iter()
+        .map(|(_, b)| {
+            page_of(
+                &general
+                    .search(&c.ns, &c.manifest, &query(b.clone()), None)
+                    .unwrap(),
+            )
+        })
+        .collect();
+
+    // Load and verify the columns, then remove every filter column file.
+    let resident = Searcher::new(c.root.clone());
+    warm(&resident, &c.ns, &c.manifest);
+    let mut removed = 0;
+    for e in &c.manifest.segments {
+        let dir = c.root.join(&c.ns.0).join(&e.segment_id.0);
+        for f in std::fs::read_dir(&dir).unwrap().flatten() {
+            let name = f.file_name().to_string_lossy().to_string();
+            if kosha_core::is_filter_column_file(&name) {
+                std::fs::remove_file(f.path()).unwrap();
+                removed += 1;
+            }
+        }
+    }
+    assert!(removed >= 5, "{removed}");
+
+    // Never-loaded segments (a fresh searcher) and resident columns.
+    let cold = Searcher::new(c.root.clone());
+    for (label, s) in [("evicted", &cold), ("resident", &resident)] {
+        for ((name, body), want) in bodies(&ids).into_iter().zip(&want) {
+            let (r, stats) = s
+                .search_with_stats(&c.ns, &c.manifest, &query(body), None)
+                .unwrap_or_else(|e| panic!("{label} {name}: {e}"));
+            assert_eq!(&page_of(&r), want, "{label} {name}");
+            if label == "evicted" {
+                assert_eq!(
+                    stats.id_lookup_segments + stats.id_order_segments,
+                    0,
+                    "{name}"
+                );
+            }
+        }
+    }
 }

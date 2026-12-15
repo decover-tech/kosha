@@ -10437,6 +10437,15 @@ impl DocIndex {
         Some((start, end))
     }
 
+    /// `doc_seq`'s record as `(offset, length)` in `doc_store.bin`, for
+    /// every reader of one record (the one place that knows how entries
+    /// are held).
+    fn record_span(&self, doc_seq: u32) -> Result<Option<(u64, u64)>, KoshaError> {
+        Ok(self
+            .span(doc_seq as usize)?
+            .map(|(offset, length)| (offset, u64::from(length))))
+    }
+
     fn id(&self, doc_seq: usize) -> Option<&str> {
         let (start, end) = self.id_range(doc_seq)?;
         match &self.ids {
@@ -10840,6 +10849,17 @@ impl LazyFilters {
             }
         }
         Ok(out)
+    }
+
+    /// `name`'s column of `kind` when an earlier call already decoded it;
+    /// never reads a file.
+    fn loaded(
+        &self,
+        name: &str,
+        kind: kosha_core::FilterColumnKind,
+    ) -> Option<Arc<filter_columns::FilterColumn>> {
+        let state = self.state.lock().unwrap();
+        state.columns.get(&(name.to_string(), kind)).cloned()
     }
 
     /// One column, decoded and cached. `Ok(None)` when the segment has no
@@ -15791,6 +15811,18 @@ impl SegmentReader {
         self.filters.column(field, kind)
     }
 
+    /// `field`'s column of `kind` (exact name) when this open segment has
+    /// already decoded it for an earlier query: no file read, no load. A
+    /// query node holds only the column files its queries name, so a caller
+    /// that names no field must not ask [`Self::filter_column`] for one.
+    pub fn loaded_filter_column(
+        &self,
+        field: &str,
+        kind: kosha_core::FilterColumnKind,
+    ) -> Option<Arc<filter_columns::FilterColumn>> {
+        self.filters.loaded(field, kind)
+    }
+
     /// Fast columnar lookup of a single condition field across a batch of
     /// `doc_seq`s without decompressing `doc_store.bin` or `doc_vectors.bin`.
     ///
@@ -16416,21 +16448,19 @@ impl SegmentReader {
                 index,
                 decoder,
             } => {
-                let Some(entry) = index.entries.get(doc_seq as usize) else {
+                let Some((offset, length)) = index.record_span(doc_seq)? else {
                     return Ok(None);
                 };
                 let reader = spans.doc_store_reader.get_or_insert_with(|| {
                     span_cache::LocalRangeReader::new(&self.segment_dir, DOC_STORE_FILE)
                 });
-                if let Some(buf) =
-                    reader.read(index.complete_len(), entry.offset, entry.length as u64)
-                {
+                if let Some(buf) = reader.read(index.complete_len(), offset, length) {
                     return parse_stored_doc_record_keeping(decoder.as_deref(), buf, doc_seq, keep)
                         .map(Some);
                 }
                 let mut file = fs::File::open(doc_store_path)?;
-                file.seek(SeekFrom::Start(entry.offset))?;
-                let mut buf = vec![0u8; entry.length as usize];
+                file.seek(SeekFrom::Start(offset))?;
+                let mut buf = vec![0u8; length as usize];
                 file.read_exact(&mut buf)?;
                 parse_stored_doc_record_keeping(decoder.as_deref(), &buf, doc_seq, keep).map(Some)
             }
@@ -16455,7 +16485,7 @@ impl SegmentReader {
                 index,
                 decoder,
             } => {
-                let Some((offset, length)) = index.span(doc_seq as usize)? else {
+                let Some((offset, length)) = index.record_span(doc_seq)? else {
                     return Ok(None);
                 };
                 // The whole file when it is complete, else the sparse span
@@ -16466,7 +16496,7 @@ impl SegmentReader {
                     DOC_STORE_FILE,
                     index.complete_len(),
                     offset,
-                    length as u64,
+                    length,
                     spans,
                 ) {
                     Some(buf) => buf,
