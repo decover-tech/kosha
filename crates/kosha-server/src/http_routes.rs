@@ -395,6 +395,9 @@ pub(super) fn route_inner(
     if let Some(ns) = extract_namespace(request_line, "GET /v1/namespaces/", "/schema") {
         return handle_get_schema_with_ns(&ns, tenant, state);
     }
+    if let Some(ns) = extract_namespace(request_line, "GET /v1/namespaces/", "/layout") {
+        return crate::handle_get_layout_with_ns(&ns, tenant, state);
+    }
 
     if let Some(ns) = extract_namespace(request_line, "POST /v1/namespaces/", "/shards") {
         return handle_put_shards_with_ns(&ns, tenant, body, state);

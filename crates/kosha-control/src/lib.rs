@@ -1082,6 +1082,9 @@ mod tests {
             size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
+            key_bounds: None,
+            arrival: None,
+            level: None,
         });
         manifest
     }
@@ -1514,6 +1517,9 @@ mod tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    key_bounds: None,
+                    arrival: None,
+                    level: None,
                 }],
                 segment_footers: Default::default(),
                 footer_crc32: Default::default(),
@@ -1576,6 +1582,9 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),

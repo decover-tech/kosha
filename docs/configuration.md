@@ -1161,6 +1161,20 @@ Read in `GroupCommitConfig::from_env` (`crates/kosha-write/src/wal.rs`).
 | `KOSHA_COMPACT_MAX_SEGMENT_BYTES` | Largest merged segment; `0` removes the cap. A request's own value overrides it (`compact_options`) | `5368709120` (5 GiB) | bytes |
 | `KOSHA_COMPACT_MAX_SEGMENTS_PER_MERGE` | Cap on how many segments one tiered compaction pass may merge (must be >= 2). A request's `max_segments_per_merge` overrides it | `32` | segments |
 | `KOSHA_COMPACT_MAX_MERGEABLE_DOCS` | Per-segment document ceiling for tiered compaction inputs; segments at or above this count are skipped unless tombstone-heavy. `0` disables the doc-count cap so tiered merges are bounded solely by `KOSHA_COMPACT_MAX_SEGMENT_BYTES` (`compaction.rs`) | `500000` | docs |
+| `KOSHA_LAYOUT_COMPACTION` | G2/G3 phase B global switch (`layout_compaction.rs`): arrival-neighbour merges for namespaces without a clustering key, clustered levels (sorted flushes, levelled partial merges, trivial moves, multi-output merges) for namespaces with one, learned keys applied automatically, and the background rewrite. Off writes no `av`/`lv` manifest fields and selects exactly as before. A namespace's `layout.disabled` turns it off for that namespace | off | flag |
+| `KOSHA_LAYOUT_QUANTILES` | Quantile-normalise Z-order key images (sampled once at a key's first rewrite, stored in the layout). Measured to move pruning between the key columns rather than cut it in total, hence off | off | flag |
+| `KOSHA_LAYOUT_REWRITE_BYTES_PER_SEC` | Pod-wide rate of the background rewrite of legacy segments into a new layout epoch (token bucket; 10 minutes of burst, at least one segment cap). Proposal, not tuned | `33554432` (32 MiB/s) | bytes/s |
+| `KOSHA_LAYOUT_REWRITE_INTERVAL_SECS` | At most one rewrite job per namespace per this interval. Proposal | `600` | seconds |
+| `KOSHA_LAYOUT_LEARN_TICK_SECS` | How often the learned-key evaluation round runs on a pod that runs the compaction scheduler (each namespace is evaluated at most once per learner day) | `3600` | seconds |
+| `KOSHA_LAYOUT_LEARN_DAY_SECS` | Length of a learner "day" (evidence buckets, dwell, payback); compressible for tests | `86400` | seconds |
+| `KOSHA_LAYOUT_LEARN_WINDOW_DAYS` | Days of wasted-open evidence a field is scored on | `14` | days |
+| `KOSHA_LAYOUT_LEARN_MIN_DAYS` | Days since the first observation before any key is applied | `7` | days |
+| `KOSHA_LAYOUT_LEARN_MIN_QUERIES` | Filtered searches in the window before any key is applied | `1000` | searches |
+| `KOSHA_LAYOUT_LEARN_MARGIN` | A challenger must score this multiple of the current key | `2.0` | ratio |
+| `KOSHA_LAYOUT_LEARN_CONSECUTIVE` | Evaluations in a row the same challenger must win | `2` | evaluations |
+| `KOSHA_LAYOUT_LEARN_PAYBACK_DAYS` | Days of predicted saving that must pay for the measured rewrite cost | `30` | days |
+| `KOSHA_LAYOUT_LEARN_DWELL_DAYS` | No key change within this many days of the last | `30` | days |
+| `KOSHA_LAYOUT_LEARN_COOCCUR` | Share of searches the top two fields must share for a Z-order key of both | `0.30` | ratio |
 
 ## Segment garbage collection
 
@@ -1404,6 +1418,7 @@ Read by `kosha` (`crates/kosha-cli`). The Python client (`clients/python`) reads
 | `KOSHA_TEST_MINIO_ENDPOINT` / `KOSHA_TEST_MINIO_BUCKET` / `KOSHA_TEST_MINIO_ACCESS_KEY` / `KOSHA_TEST_MINIO_SECRET_KEY` | Live MinIO endpoint, bucket, and credentials for the ignored S3 conformance test in `kosha-server` (#816) | unset (`dsearch-dev`) | URL / string |
 | `KOSHA_STATS_BENCH_SEGMENTS` | Segment count for an `#[ignore]`d stats timing test in `kosha-query` | test default | segments |
 | `KOSHA_RRF_BENCH_BACKGROUND` | Background document count for an `#[ignore]`d RRF timing test in `kosha-query` | test default | documents |
+| `KOSHA_CURVE_N` | Comma-separated corpus sizes for the `#[ignore]`d in-process scale curve in `kosha-query`'s `layout_compaction` test (G2 phase B) | `100000,300000` | documents |
 | `KOSHA_INTERLEAVING_SCHEDULES` | Randomized schedules per scenario in `kosha-write`'s `interleavings` test (needs `--features failpoints`; see `docs/testing.md`). The nightly fuzz workflow runs 2500 | `250` | schedules |
 | `KOSHA_PRINT_GOLDEN` | Print computed vector build golden hashes in `kosha-segment`'s `vector_build_golden_tests` | unset | flag |
 | `KOSHA_DOC_STORE_REBUILD_MEMORY_CHILD` | Set internally by `kosha-segment`'s `doc_store_rebuild_memory` test on the child process it re-runs to measure one operation's peak heap (`<op>:<dir>`); never set by hand | unset | `<op>:<dir>` |

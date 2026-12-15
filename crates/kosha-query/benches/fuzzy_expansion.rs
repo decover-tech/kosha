@@ -109,6 +109,9 @@ fn build(root: &Path, docs: usize) -> Manifest {
             size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
+            key_bounds: None,
+            arrival: None,
+            level: None,
         });
     }
     manifest

@@ -47,6 +47,9 @@ pub struct CompactionPolicy {
     /// `None` (the default: `KOSHA_COMPACT_TOMBSTONE_RATIO` unset) is that
     /// behaviour.
     pub tombstone_ratio_bp: Option<u32>,
+    /// G2 phase B layout knobs, including the global switch (off by
+    /// default). See [`crate::layout_compaction`].
+    pub layout: crate::layout_compaction::LayoutPolicy,
 }
 
 /// Default `KOSHA_COMPACT_MAX_SEGMENTS_PER_MERGE`.
@@ -63,6 +66,7 @@ impl Default for CompactionPolicy {
             trigger_mergeable_segments: 8,
             max_merged_segment_bytes: DEFAULT_MAX_MERGED_SEGMENT_BYTES,
             tombstone_ratio_bp: tombstone_ratio_bp_from_env(),
+            layout: crate::layout_compaction::LayoutPolicy::default(),
         }
     }
 }
@@ -251,6 +255,15 @@ fn over_tombstone_ratio(
     deleted > 0 && deleted * 10_000 >= bp as u64 * entry.doc_count as u64
 }
 
+/// [`over_tombstone_ratio`] for the layout selectors.
+pub(crate) fn over_tombstone_ratio_pub(
+    manifest: &Manifest,
+    policy: &CompactionPolicy,
+    entry: &ManifestEntry,
+) -> bool {
+    over_tombstone_ratio(manifest, policy, entry)
+}
+
 /// Segments at or above the policy's tombstone ratio (#464); empty when
 /// the trigger is off.
 pub fn tombstone_heavy_segments<'a>(
@@ -354,6 +367,15 @@ pub struct CompactResult {
     /// The segment the merge produced, if it merged. `None` after a merge
     /// whose inputs held no live document: they only left the manifest.
     pub output: Option<SegmentId>,
+    /// Every segment the merge produced (`output` is the first). A
+    /// clustered merge (G2 phase B) cuts its output at the target size, so
+    /// it may write several; every other merge writes at most one.
+    pub outputs: Vec<SegmentId>,
+    /// Outputs the next merge of this namespace will likely read (an upper
+    /// level of a clustered layout): an indexer may keep their local copy
+    /// instead of evicting it, so the next job does not download them again
+    /// (RC2). Always a subset of `outputs`.
+    pub keep_local: Vec<SegmentId>,
 }
 
 impl CompactResult {
@@ -366,17 +388,34 @@ impl CompactResult {
             segments_merged: 0,
             merged_inputs: Vec::new(),
             output: None,
+            outputs: Vec::new(),
+            keep_local: Vec::new(),
         }
     }
 }
 
 /// Planned merge inputs (segment ids + doc counts at selection time).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct MergePlan {
     pub inputs: Vec<ManifestEntry>,
+    /// G2 phase B: how a clustered merge orders and places its outputs.
+    /// `None` = today's merge (one output, input order). A plan with a
+    /// layout is **all-or-nothing**: `compact_planned` merges every input or
+    /// none, and memory admission (C3) must not trim it; its memory bound
+    /// is one output's writer, not the sum of inputs (`outputs_bound`, see
+    /// `clustered_merge`).
+    pub layout: Option<crate::layout_compaction::PlanLayout>,
 }
 
 impl MergePlan {
+    /// A plain merge of `inputs` (today's kind).
+    pub fn new(inputs: Vec<ManifestEntry>) -> Self {
+        Self {
+            inputs,
+            layout: None,
+        }
+    }
+
     pub fn input_ids(&self) -> Vec<SegmentId> {
         self.inputs.iter().map(|e| e.segment_id.clone()).collect()
     }
@@ -457,6 +496,12 @@ pub fn needs_compaction(manifest: &Manifest, policy: &CompactionPolicy) -> bool 
         }
         return false;
     }
+    if crate::layout_compaction::uses_arrival(manifest, policy) {
+        return crate::layout_compaction::arrival_needs_compaction(manifest, policy);
+    }
+    if crate::layout_compaction::uses_levels(manifest, policy) {
+        return crate::layout_compaction::levelled_needs_compaction(manifest, policy);
+    }
     mergeable_segment_count(manifest, policy) >= policy.trigger_mergeable_segments
 }
 
@@ -500,7 +545,7 @@ where
         }
     }
     if !dead.is_empty() {
-        return Some(MergePlan { inputs: dead });
+        return Some(MergePlan::new(dead));
     }
     select_live_inputs(manifest, opts, candidates, segment_bytes)
 }
@@ -518,6 +563,26 @@ where
 {
     if let Some(tp) = twcs_config(manifest) {
         return select_twcs_inputs(manifest, opts, tp, candidates, &mut segment_bytes);
+    }
+    if opts.mode == CompactMode::Tiered
+        && crate::layout_compaction::uses_arrival(manifest, &opts.policy)
+    {
+        return crate::layout_compaction::select_arrival(
+            manifest,
+            opts,
+            &candidates,
+            &mut segment_bytes,
+        );
+    }
+    if opts.mode == CompactMode::Tiered
+        && crate::layout_compaction::uses_levels(manifest, &opts.policy)
+    {
+        return crate::layout_compaction::select_levelled(
+            manifest,
+            opts,
+            &candidates,
+            &mut segment_bytes,
+        );
     }
     select_unbucketed_inputs(manifest, opts, candidates, &mut segment_bytes)
 }
@@ -599,7 +664,7 @@ where
             inputs.push(entry);
         }
         if inputs.len() >= 2 {
-            return Some(MergePlan { inputs });
+            return Some(MergePlan::new(inputs));
         }
     }
 
@@ -641,7 +706,7 @@ where
     match opts.mode {
         CompactMode::Full => {
             if cap == 0 {
-                return Some(MergePlan { inputs: candidates });
+                return Some(MergePlan::new(candidates));
             }
             // Greedy smallest-first group under the cap: one group per
             // pass; repeated passes converge to ~ceil(total/cap) segments.
@@ -667,7 +732,7 @@ where
             if inputs.len() < 2 {
                 return None;
             }
-            Some(MergePlan { inputs })
+            Some(MergePlan::new(inputs))
         }
         CompactMode::Tiered => {
             let policy = &opts.policy;
@@ -721,7 +786,7 @@ where
             {
                 return None;
             }
-            Some(MergePlan { inputs: candidates })
+            Some(MergePlan::new(candidates))
         }
     }
 }
@@ -762,6 +827,9 @@ mod tests {
             size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
+            key_bounds: None,
+            arrival: None,
+            level: None,
         }
     }
 
@@ -1115,6 +1183,7 @@ mod tests {
             trigger_mergeable_segments: 8,
             max_merged_segment_bytes: 0,
             tombstone_ratio_bp: trigger_bp,
+            layout: crate::layout_compaction::LayoutPolicy::off(),
         }
     }
 
@@ -1298,6 +1367,9 @@ mod tests {
             size_bytes: None,
             time_bounds: Some([base + h * hour, base + h * hour + 60_000]),
             inverted_prefix_index: false,
+            key_bounds: None,
+            arrival: None,
+            level: None,
         };
         let mut m = manifest(vec![
             timed("h0-a", 0, 100),

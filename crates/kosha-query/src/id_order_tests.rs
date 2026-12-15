@@ -115,6 +115,9 @@ fn corpus(name: &str) -> Corpus {
             size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
+            key_bounds: None,
+            arrival: None,
+            level: None,
         });
     }
     let manifest = Manifest {
@@ -713,6 +716,9 @@ fn id_order_first_page_costs_about_the_last_timing() {
             size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
+            key_bounds: None,
+            arrival: None,
+            level: None,
         });
     }
     ids.sort();

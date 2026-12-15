@@ -114,6 +114,9 @@ fn corpus(name: &str) -> Corpus {
             size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
+            key_bounds: None,
+            arrival: None,
+            level: None,
         });
     }
     Corpus {
@@ -441,6 +444,9 @@ fn get_by_id_costs_about_the_same_on_a_hundred_times_larger_segment() {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             ..Default::default()
         };

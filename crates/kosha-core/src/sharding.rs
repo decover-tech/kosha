@@ -152,6 +152,7 @@ pub fn merge_shard_manifests_for(
         size_bytes: Option<u64>,
         time_bounds: Option<[i64; 2]>,
         inverted_prefix_index: bool,
+        key_bounds: Option<Vec<crate::KeyColumnBounds>>,
         external_home: Option<NamespaceId>,
         footer: Option<Arc<crate::Footer>>,
         footer_crc32: Option<u32>,
@@ -245,6 +246,7 @@ pub fn merge_shard_manifests_for(
                             size_bytes: entry.size_bytes,
                             time_bounds: entry.time_bounds,
                             inverted_prefix_index: entry.inverted_prefix_index,
+                            key_bounds: entry.key_bounds.clone(),
                             external_home,
                             footer: shard_footer,
                             footer_crc32: shard_crc,
@@ -270,6 +272,9 @@ pub fn merge_shard_manifests_for(
                         existing.time_bounds = entry.time_bounds;
                     }
                     existing.inverted_prefix_index |= entry.inverted_prefix_index;
+                    if existing.key_bounds.is_none() {
+                        existing.key_bounds = entry.key_bounds.clone();
+                    }
                     // Intersect tombstones: a doc is dead in the merged view
                     // iff it is dead in EVERY shard that lists this segment.
                     existing.tombstones = match (existing.tombstones.take(), shard_bm) {
@@ -295,6 +300,11 @@ pub fn merge_shard_manifests_for(
             size_bytes: item.size_bytes,
             time_bounds: item.time_bounds,
             inverted_prefix_index: item.inverted_prefix_index,
+            key_bounds: item.key_bounds,
+            // Placement (arrival / level) only steers a shard's own
+            // compaction; this merged view is read-only.
+            arrival: None,
+            level: None,
         });
         if let Some(home) = item.external_home {
             segment_homes.insert(item.merged_id.clone(), home);
@@ -423,6 +433,9 @@ mod tests {
             size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
+            key_bounds: None,
+            arrival: None,
+            level: None,
         }];
         shard
             .tombstones
@@ -457,6 +470,9 @@ mod tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    key_bounds: None,
+                    arrival: None,
+                    level: None,
                 }],
                 branch: Some(crate::branch::BranchInfo {
                     parent: root_ns.clone(),
@@ -501,6 +517,9 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             ..Default::default()
         };
@@ -515,6 +534,9 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             branch: Some(crate::branch::BranchInfo {
                 parent: shard0_ns.clone(),
@@ -568,6 +590,9 @@ mod tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    key_bounds: None,
+                    arrival: None,
+                    level: None,
                 }],
                 branch: Some(crate::branch::BranchInfo {
                     parent: root_ns.clone(),

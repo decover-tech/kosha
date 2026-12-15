@@ -672,6 +672,165 @@ impl TimePartitionConfig {
     }
 }
 
+/// Most clustering-key columns a [`LayoutConfig`] may declare. Bounds the
+/// per-segment manifest growth (`ManifestEntry::key_bounds`): each declared
+/// column adds at most a few columns of two <= 64 B bounds per segment.
+pub const MAX_LAYOUT_KEY_COLUMNS: usize = 4;
+
+/// Clustering key of a namespace (G2/G3 phase A).
+///
+/// The layout is a **system property**: Kosha chooses the key from its own
+/// query and data statistics (`source: learned`, set through
+/// [`NamespaceSchema::with_learned_layout`]) and a client or operator
+/// setting is only an override — pin a key (`source: declared`, the default
+/// for a `layout` a client sends) or turn the layout off (`disabled: true`).
+/// No client has to declare anything; a namespace without `layout` keeps
+/// today's behaviour exactly until the system (phase B) applies a key.
+///
+/// The general form of #709's `time_partition`, whose key is the time
+/// field and whose per-segment bounds are `ManifestEntry::time_bounds`
+/// (unchanged, so `time_partition` namespaces behave exactly as before).
+///
+/// Phase A records, for every segment flushed or compacted while a key is
+/// set, the min/max of each key column in its manifest entry
+/// (`ManifestEntry::key_bounds`) so the planner can rule a segment out
+/// before it fetches or opens its footer. It does not change which rows
+/// go into which segment nor which segments merge (that is phase B), so
+/// pruning only helps as far as segments are already clustered on the key.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayoutConfig {
+    /// Filter columns, 1..=[`MAX_LAYOUT_KEY_COLUMNS`] (empty only with
+    /// `disabled`). `x.keyword` and `x.raw` name the same key as `x`.
+    #[serde(default)]
+    pub key: Vec<String>,
+    /// Who chose `key`, and on what evidence (provenance only).
+    #[serde(default)]
+    pub source: KeySource,
+    /// Operator override: no key bounds are recorded and the system must
+    /// not learn or apply a key for this namespace.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub disabled: bool,
+    /// G2 phase B: how rows are ordered by the key. `None` = derived
+    /// ([`crate::layout::KeyCurve::derived`]: one column sorts by value,
+    /// 2..=4 by Z-order).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curve: Option<crate::layout::KeyCurve>,
+    /// Layout epoch: bumped whenever the sort key changes (key, curve or
+    /// quantiles). Segments tagged with another epoch are re-sorted by the
+    /// background rewrite.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub epoch: u32,
+    /// Per-column quantile bounds for Z-order, sampled from the data at
+    /// the epoch's first rewrite (`None` until then).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quantiles: Option<Vec<crate::layout::KeyQuantiles>>,
+    /// Override of the levelled size ratio T (normally derived from the
+    /// scratch disk and the segment cap).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_ratio: Option<u32>,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+/// Provenance of a [`LayoutConfig`] key.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum KeySource {
+    /// Set by a client or operator: an override the system never replaces.
+    #[default]
+    Declared,
+    /// Chosen by Kosha from its filter statistics. Replaced by a later
+    /// learned key or by any override.
+    Learned {
+        /// When the key was applied (epoch ms).
+        applied_at_ms: i64,
+        /// Short reference to the evidence (e.g. counters snapshot id).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        evidence: Option<String>,
+    },
+}
+
+impl LayoutConfig {
+    /// The declared key columns by [`crate::base_field_name`], deduplicated
+    /// in declaration order: the names whose columns (and their `.keyword`
+    /// / `.raw` variants) get per-segment bounds.
+    pub fn key_columns(&self) -> Vec<String> {
+        if self.disabled {
+            return Vec::new();
+        }
+        let mut out: Vec<String> = Vec::with_capacity(self.key.len());
+        for name in &self.key {
+            let base = crate::base_field_name(name.trim());
+            if !out.iter().any(|k| k == base) {
+                out.push(base.to_string());
+            }
+        }
+        out
+    }
+
+    /// Whether this is an operator/client override the system must keep.
+    pub fn is_override(&self) -> bool {
+        self.disabled || self.source == KeySource::Declared
+    }
+
+    fn validate(&self, schema: &NamespaceSchema) -> Result<(), String> {
+        if self.disabled {
+            return Ok(());
+        }
+        if self.key.is_empty() {
+            return Err("layout.key must name at least one field".into());
+        }
+        if self.key.len() > MAX_LAYOUT_KEY_COLUMNS {
+            return Err(format!(
+                "layout.key holds at most {MAX_LAYOUT_KEY_COLUMNS} fields, got {}",
+                self.key.len()
+            ));
+        }
+        for name in &self.key {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                return Err("layout.key holds an empty field name".into());
+            }
+            let base = crate::base_field_name(trimmed);
+            // `a.keyword.raw` would resolve through `a.keyword`, whose own
+            // base is `a`: the bounds could not describe the column a
+            // filter on it resolves to, so refuse it outright.
+            if crate::base_field_name(base) != base {
+                return Err(format!(
+                    "layout.key field {name:?}: at most one .keyword/.raw suffix"
+                ));
+            }
+            for candidate in [trimmed, base] {
+                if schema.store_only(candidate) {
+                    return Err(format!(
+                        "layout.key field {name:?} is store-only (indexed: false)"
+                    ));
+                }
+                let declared = schema
+                    .fields
+                    .get(candidate)
+                    .and_then(|f| f.field_type.as_ref())
+                    .and_then(|t| t.as_str())
+                    .map(|t| t.to_ascii_lowercase());
+                if let Some(t) = declared {
+                    if matches!(
+                        t.as_str(),
+                        "vector" | "sparse_vector" | "geo_point" | "geopoint"
+                    ) {
+                        return Err(format!(
+                            "layout.key field {name:?} has type {t:?}; only filterable \
+                             scalar fields can be a clustering key"
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Whole-segment retention policy (ILM equivalent, #708).
 ///
 /// Segments whose `max(field)` is older than `now - max_age` are dropped from
@@ -850,6 +1009,11 @@ pub struct NamespaceSchema {
     /// Time-window segment partitioning & compaction policy (#709).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_partition: Option<TimePartitionConfig>,
+    /// Declared segment layout (G2/G3 phase A). `None` keeps today's
+    /// behaviour exactly: no per-segment key bounds are recorded and no
+    /// manifest entry changes. See [`LayoutConfig`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<LayoutConfig>,
     /// Whole-segment retention policy (ILM equivalent, #708).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retention: Option<RetentionPolicy>,
@@ -1056,6 +1220,158 @@ impl NamespaceSchema {
             .unwrap_or(DEFAULT_TIME_FIELD)
     }
 
+    /// Declared clustering-key columns ([`LayoutConfig::key_columns`]);
+    /// empty when the namespace declares no layout (today's behaviour).
+    /// `time_partition`'s key, the time field, is tracked separately in
+    /// `ManifestEntry::time_bounds` as before.
+    pub fn layout_key_columns(&self) -> Vec<String> {
+        self.layout
+            .as_ref()
+            .map(LayoutConfig::key_columns)
+            .unwrap_or_default()
+    }
+
+    /// This schema with `key` applied as the system-chosen (learned)
+    /// layout, through the same `layout` member an override uses, with its
+    /// provenance. `Ok(None)` when an override (a declared key or
+    /// `disabled`) is in place: the system never replaces one. `Err` when
+    /// the key is not a valid clustering key for this schema.
+    pub fn with_learned_layout(
+        &self,
+        key: Vec<String>,
+        applied_at_ms: i64,
+        evidence: Option<String>,
+    ) -> Result<Option<NamespaceSchema>, String> {
+        if self.layout.as_ref().is_some_and(LayoutConfig::is_override) {
+            return Ok(None);
+        }
+        // A new key (or curve) is a new sort order: bump the epoch past
+        // the current one so its segments are re-sorted; the same key again
+        // keeps the epoch and the quantiles already sampled for it.
+        let current = self.layout.as_ref();
+        let same_key = current.is_some_and(|l| {
+            !l.disabled
+                && l.key_columns()
+                    == LayoutConfig {
+                        key: key.clone(),
+                        ..Default::default()
+                    }
+                    .key_columns()
+        });
+        let layout = LayoutConfig {
+            key,
+            source: KeySource::Learned {
+                applied_at_ms,
+                evidence,
+            },
+            disabled: false,
+            curve: None,
+            epoch: match current {
+                Some(l) if same_key => l.epoch,
+                Some(l) => l.epoch.saturating_add(1),
+                None => 0,
+            },
+            quantiles: current
+                .filter(|_| same_key)
+                .and_then(|l| l.quantiles.clone()),
+            size_ratio: current.and_then(|l| l.size_ratio),
+        };
+        layout.validate(self)?;
+        Ok(Some(NamespaceSchema {
+            layout: Some(layout),
+            ..self.clone()
+        }))
+    }
+
+    /// Whether going from `before` to `after` is a *system* layout change:
+    /// a learned key applied, or the epoch / quantiles of the same key
+    /// advanced by a rewrite. Anything else (a pin, `disabled`, a curve or
+    /// ratio set) is a user change.
+    pub fn is_system_layout_change(
+        before: Option<&LayoutConfig>,
+        after: Option<&LayoutConfig>,
+    ) -> bool {
+        match (before, after) {
+            (_, Some(a)) if matches!(a.source, KeySource::Learned { .. }) && !a.disabled => {
+                // Learned over nothing, over learned, or the same key's
+                // epoch/quantiles moving on.
+                before.is_none_or(|b| !b.is_override() || (b.key == a.key && b.source == a.source))
+            }
+            (Some(b), Some(a)) => {
+                b.key == a.key
+                    && b.source == a.source
+                    && b.disabled == a.disabled
+                    && b.curve == a.curve
+                    && b.size_ratio == a.size_ratio
+            }
+            _ => false,
+        }
+    }
+
+    /// The schema a rebase keeps when this writer's schema went from `base`
+    /// to `local` while the remote's went from `base` to `remote`.
+    ///
+    /// Everything but `layout`: the local change wins when there is one
+    /// (the newer admin action on this writer, as before), else the remote.
+    /// `layout`: a user change (either side) beats a system change (a
+    /// learned key or a rewrite's epoch/quantiles); two system changes keep
+    /// the remote's; one change wins over none. A merged layout that does
+    /// not validate against the merged fields is dropped for the other
+    /// side's, so the result always resolves.
+    pub fn merge_on_rebase(
+        base: Option<&NamespaceSchema>,
+        local: Option<&NamespaceSchema>,
+        remote: Option<&NamespaceSchema>,
+    ) -> Option<NamespaceSchema> {
+        let rest = |s: Option<&NamespaceSchema>| {
+            s.map(|s| NamespaceSchema {
+                layout: None,
+                ..s.clone()
+            })
+        };
+        let layout = |s: Option<&NamespaceSchema>| s.and_then(|s| s.layout.clone());
+        let (b_rest, l_rest, r_rest) = (rest(base), rest(local), rest(remote));
+        let (b_lay, l_lay, r_lay) = (layout(base), layout(local), layout(remote));
+        let merged_rest = if l_rest != b_rest { l_rest } else { r_rest };
+        let local_changed = l_lay != b_lay;
+        let remote_changed = r_lay != b_lay;
+        let local_system = Self::is_system_layout_change(b_lay.as_ref(), l_lay.as_ref());
+        let remote_system = Self::is_system_layout_change(b_lay.as_ref(), r_lay.as_ref());
+        let (first, second) = match (local_changed, remote_changed) {
+            (true, false) => (l_lay, r_lay),
+            (false, _) => (r_lay, l_lay),
+            (true, true) if local_system && !remote_system => (r_lay, l_lay),
+            (true, true) if !local_system && remote_system => (l_lay, r_lay),
+            (true, true) if local_system => (r_lay, l_lay),
+            (true, true) => (l_lay, r_lay),
+        };
+        let mut merged = merged_rest?;
+        for candidate in [first, second, None] {
+            merged.layout = candidate;
+            if merged
+                .layout
+                .as_ref()
+                .is_none_or(|l| l.validate(&merged).is_ok())
+            {
+                break;
+            }
+        }
+        Some(merged)
+    }
+
+    /// `incoming` as it should be stored over `self`: a schema sent without
+    /// `layout` keeps whatever layout is in place (learned, declared or
+    /// disabled). Clients that know nothing of layouts (e.g. the Decover
+    /// backend, which never sends one) therefore never erase an operator's
+    /// pin or `disabled`, nor what Kosha learned. Only an explicit `layout`
+    /// in `incoming` changes it.
+    pub fn keep_layout(&self, mut incoming: NamespaceSchema) -> NamespaceSchema {
+        if incoming.layout.is_none() {
+            incoming.layout = self.layout.clone();
+        }
+        incoming
+    }
+
     /// The fields that declare a server-side embedding model. Empty for every
     /// schema that does not opt in.
     pub fn embedded_fields(&self) -> impl Iterator<Item = (&String, &EmbeddingSpec)> {
@@ -1167,6 +1483,9 @@ impl NamespaceSchema {
         }
         if let Some(ref tp) = self.time_partition {
             tp.validate()?;
+        }
+        if let Some(ref layout) = self.layout {
+            layout.validate(self)?;
         }
         if let Some(ref retention) = self.retention {
             retention.validate()?;
@@ -1455,6 +1774,95 @@ pub fn segment_query_chains(analysis: Option<&SegmentAnalysis>) -> Vec<AnalyzerS
 
 #[cfg(test)]
 mod tests {
+    /// G2 phase B: a rebase keeps user schema and layout changes over the
+    /// system's (learned key, rewrite epoch/quantiles), on either side.
+    #[test]
+    fn merge_on_rebase_prefers_user_changes_over_system_layout_changes() {
+        let learned = |key: &str, epoch: u32| LayoutConfig {
+            key: vec![key.into()],
+            source: KeySource::Learned {
+                applied_at_ms: 1,
+                evidence: None,
+            },
+            epoch,
+            ..Default::default()
+        };
+        let declared = |key: &str| LayoutConfig {
+            key: vec![key.into()],
+            ..Default::default()
+        };
+        let with = |layout: Option<LayoutConfig>, analyzer: &str| NamespaceSchema {
+            layout,
+            default_analyzer: vec![analyzer.into()],
+            ..Default::default()
+        };
+        let merge = |b: &NamespaceSchema, l: &NamespaceSchema, r: &NamespaceSchema| {
+            NamespaceSchema::merge_on_rebase(Some(b), Some(l), Some(r)).unwrap()
+        };
+        let base = with(None, "standard");
+        // Local learned key + remote user analyzer change: both kept.
+        let got = merge(
+            &base,
+            &with(Some(learned("a", 0)), "standard"),
+            &with(None, "simple"),
+        );
+        assert_eq!(got, with(Some(learned("a", 0)), "simple"));
+        // Remote user disables while local learned: disabled wins.
+        let disabled = LayoutConfig {
+            disabled: true,
+            ..Default::default()
+        };
+        let got = merge(
+            &base,
+            &with(Some(learned("a", 0)), "standard"),
+            &with(Some(disabled.clone()), "standard"),
+        );
+        assert_eq!(got.layout, Some(disabled));
+        // Local rewrite bumps the epoch of a declared key; remote user pins
+        // another key: the pin wins.
+        let base_d = with(Some(declared("a")), "standard");
+        let bumped = LayoutConfig {
+            epoch: 1,
+            ..declared("a")
+        };
+        assert!(NamespaceSchema::is_system_layout_change(
+            Some(&declared("a")),
+            Some(&bumped)
+        ));
+        let got = merge(
+            &base_d,
+            &with(Some(bumped.clone()), "standard"),
+            &with(Some(declared("b")), "standard"),
+        );
+        assert_eq!(got.layout, Some(declared("b")));
+        // Both system changes: the remote's.
+        let got = merge(
+            &base,
+            &with(Some(learned("a", 0)), "standard"),
+            &with(Some(learned("b", 0)), "standard"),
+        );
+        assert_eq!(got.layout, Some(learned("b", 0)));
+        // Local user analyzer change + remote learned key: both kept.
+        let got = merge(
+            &base,
+            &with(None, "simple"),
+            &with(Some(learned("b", 0)), "standard"),
+        );
+        assert_eq!(got, with(Some(learned("b", 0)), "simple"));
+        // A merged layout that no longer validates is dropped.
+        let mut store_only = with(None, "standard");
+        store_only.honours_indexed = true;
+        store_only.fields.insert(
+            "a".into(),
+            serde_json::from_value(serde_json::json!({"indexed": false})).unwrap(),
+        );
+        let got = merge(&base, &with(Some(learned("a", 0)), "standard"), &store_only);
+        assert_eq!(got.layout, None);
+        // Only one side changed: unchanged behaviour.
+        let got = merge(&base_d, &base_d, &with(Some(bumped.clone()), "standard"));
+        assert_eq!(got.layout, Some(bumped));
+    }
+
     #[test]
     fn paths_inside_a_store_only_container_are_store_only() {
         let config = AnalysisConfig {

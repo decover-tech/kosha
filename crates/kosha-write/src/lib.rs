@@ -1,6 +1,8 @@
+mod clustered_merge;
 pub mod compaction;
 mod id_index;
 pub mod instr;
+pub mod layout_compaction;
 pub mod object_wal;
 pub mod wal;
 pub mod write_stats;
@@ -408,24 +410,38 @@ fn unix_now_ms() -> u64 {
 /// How many prepared-but-unacknowledged publication bases a namespace keeps.
 const MAX_PENDING_BASES: usize = 4;
 
-/// Where one input segment of a local compaction went: the merge output
-/// and, per input `doc_seq`, the document's `doc_seq` in it (`u32::MAX`, or
-/// past the end: not copied, i.e. already deleted when the merge planned).
-/// Kept until the compaction is published, so a rebase can carry deletes a
-/// competing writer added to the input onto the output
-/// ([`Indexer::rebase_onto`]). 4 bytes per input document.
+/// Where one input segment of a local compaction went: per input
+/// `doc_seq`, the document's *global* sequence in the merge (`u32::MAX`, or
+/// past the end: not copied, i.e. already deleted when the merge planned),
+/// and the merge's outputs, each covering the contiguous global range from
+/// its start (G2 phase B: a clustered merge cuts several outputs; every
+/// other merge has one output at start 0, so the global sequence is the
+/// output doc_seq, as before). Kept until the compaction is published, so a
+/// rebase can carry deletes a competing writer added to the input onto the
+/// output holding the document ([`Indexer::rebase_onto`]). 4 bytes per
+/// input document, plus one entry per output.
 #[derive(Clone)]
 struct CompactionRemap {
-    output: Option<SegmentId>,
+    /// `(output, first global sequence)`, ascending by start.
+    outputs: Arc<Vec<(SegmentId, u32)>>,
     seqs: Arc<Vec<u32>>,
 }
 
 impl CompactionRemap {
-    fn get(&self, seq: u32) -> Option<u32> {
-        self.seqs
+    /// The output and its doc_seq that input `seq` was copied to.
+    fn get(&self, seq: u32) -> Option<(&SegmentId, u32)> {
+        let global = self
+            .seqs
             .get(seq as usize)
             .copied()
-            .filter(|&new| new != u32::MAX)
+            .filter(|&new| new != u32::MAX)?;
+        let at = self.outputs.partition_point(|(_, start)| *start <= global);
+        let (output, start) = self.outputs.get(at.checked_sub(1)?)?;
+        Some((output, global - start))
+    }
+
+    fn targets(&self) -> impl Iterator<Item = &SegmentId> {
+        self.outputs.iter().map(|(id, _)| id)
     }
 }
 
@@ -1265,6 +1281,19 @@ pub struct Indexer {
     segment_format_defaults: Option<SegmentFormatDefaults>,
 }
 
+/// What [`Indexer::set_schema_inner`] stores, decided under the
+/// namespace's `mutation` lock against the schema in place.
+enum SchemaUpdate {
+    /// A client/operator schema (keeps the current layout when it has none).
+    Replace(Box<kosha_core::NamespaceSchema>),
+    /// A system-chosen clustering key over the current schema (G3).
+    Learned {
+        key: Vec<String>,
+        applied_at_ms: i64,
+        evidence: Option<String>,
+    },
+}
+
 /// Server-level defaults for newly written segments (#985).
 ///
 /// Avoids 256-file posting shard sprawl (`sized` layout -> 1–4 shards for
@@ -1983,6 +2012,7 @@ impl Indexer {
             self.wal_enabled,
             self.wal.stripe_for(namespace),
             self.segment_format_defaults.as_ref(),
+            self.compaction_policy.layout.enabled,
         )?;
         // First compute every match; read failure must not leave a partial
         // deletion in memory that the caller was told failed.
@@ -1992,11 +2022,9 @@ impl Indexer {
         let mut segments_pruned = 0usize;
         let time_field = state.manifest.effective_time_field().to_string();
         for entry in &state.manifest.segments {
-            if let Some(bounds) = entry.time_bounds {
-                if !kosha_core::manifest_entry_may_match_range(filter, &time_field, bounds) {
-                    segments_pruned += 1;
-                    continue;
-                }
+            if !kosha_core::manifest_entry_may_match(filter, &time_field, entry) {
+                segments_pruned += 1;
+                continue;
             }
             let seg_dir = state
                 .manifest
@@ -3839,12 +3867,22 @@ impl Indexer {
                     );
                     bases.insert(doc.id.clone(), base);
                 }
+                // G2 phase B: the flush sort key, not a manifest copy.
+                let flush_spec = layout_compaction::flush_sort_spec(
+                    &state.manifest,
+                    self.compaction_policy.layout.enabled,
+                );
                 drop(buffered);
                 drop(state);
-                break (writes, compact, mutation, (params, locations, bases));
+                break (
+                    writes,
+                    compact,
+                    mutation,
+                    (params, locations, bases, flush_spec),
+                );
             }
         };
-        let (params, locations, mut bases) = lookups;
+        let (params, locations, mut bases, flush_spec) = lookups;
         // Same seam as the merge upsert's: old locations and merge bases are
         // read, no segment opened yet.
         fail::fail_point!("upsert.before_io");
@@ -3890,10 +3928,13 @@ impl Indexer {
             });
         }
 
-        let replacements: Vec<Document> = applied_order
+        let mut replacements: Vec<Document> = applied_order
             .into_iter()
             .filter_map(|id| in_batch.remove(&id).map(|fields| Document { id, fields }))
             .collect();
+        // G2 phase B: a clustered namespace's segment is written in key
+        // order (no-op with the switch off).
+        layout_compaction::sort_flush_docs_by(flush_spec.as_ref(), &mut replacements);
 
         if replacements.is_empty() {
             return Ok((0, results));
@@ -3950,7 +3991,15 @@ impl Indexer {
                 replacements.len()
             ],
         });
-        let entry = ManifestEntry::from_footer(&footer, &time_field).with_size_bytes(size_bytes);
+        let entry = ManifestEntry::from_footer(&footer, &time_field)
+            .with_key_bounds(&footer, &state.manifest.layout_key_columns())
+            .with_size_bytes(size_bytes);
+        let entry = layout_compaction::place_flushed(
+            entry,
+            &state.manifest,
+            self.compaction_policy.layout.enabled,
+            &replacements,
+        );
         state.manifest.segments.push(entry);
         state.manifest.remember_segment_footer(footer);
         state.manifest.version += 1;
@@ -4230,12 +4279,22 @@ impl Indexer {
                         ));
                     }
                 }
+                // G2 phase B: the flush sort key, not a manifest copy.
+                let flush_spec = layout_compaction::flush_sort_spec(
+                    &state.manifest,
+                    self.compaction_policy.layout.enabled,
+                );
                 drop(buffered);
                 drop(state);
-                break (writes, compact, mutation, (params, locations, bases));
+                break (
+                    writes,
+                    compact,
+                    mutation,
+                    (params, locations, bases, flush_spec),
+                );
             }
         };
-        let (params, locations, bases) = lookups;
+        let (params, locations, bases, flush_spec) = lookups;
         before_io();
         fail::fail_point!("upsert.before_io");
         let mut replacements = Vec::with_capacity(count);
@@ -4246,6 +4305,7 @@ impl Indexer {
             }
             replacements.push(doc);
         }
+        layout_compaction::sort_flush_docs_by(flush_spec.as_ref(), &mut replacements);
         // WAL fsync and segment I/O happen with state unlocked. The operation
         // lock orders writes; compaction cannot move the old doc locations.
         let sequence = if self.wal_enabled {
@@ -4299,7 +4359,15 @@ impl Indexer {
                 replacements.len()
             ],
         });
-        let entry = ManifestEntry::from_footer(&footer, &time_field).with_size_bytes(size_bytes);
+        let entry = ManifestEntry::from_footer(&footer, &time_field)
+            .with_key_bounds(&footer, &state.manifest.layout_key_columns())
+            .with_size_bytes(size_bytes);
+        let entry = layout_compaction::place_flushed(
+            entry,
+            &state.manifest,
+            self.compaction_policy.layout.enabled,
+            &replacements,
+        );
         state.manifest.segments.push(entry);
         state.manifest.remember_segment_footer(footer);
         state.manifest.version += 1;
@@ -4781,6 +4849,7 @@ impl Indexer {
                 &mut state,
                 self.max_concurrent_flush_writers,
                 self.min_docs_per_flush_writer,
+                self.compaction_policy.layout.enabled,
             );
             let (chunks, chunk_seqs): (Vec<_>, Vec<_>) = raw_chunks
                 .into_iter()
@@ -4997,8 +5066,15 @@ impl Indexer {
                 }
                 state.known = true;
                 state.manifest.version += 1;
-                let entry =
-                    ManifestEntry::from_footer(&footer, &time_field).with_size_bytes(size_bytes);
+                let entry = ManifestEntry::from_footer(&footer, &time_field)
+                    .with_key_bounds(&footer, &state.manifest.layout_key_columns())
+                    .with_size_bytes(size_bytes);
+                let entry = layout_compaction::place_flushed(
+                    entry,
+                    &state.manifest,
+                    self.compaction_policy.layout.enabled,
+                    &docs,
+                );
                 state.manifest.segments.push(entry);
                 state.manifest.remember_segment_footer(footer);
             }
@@ -5068,6 +5144,7 @@ impl Indexer {
         state: &mut NamespaceState,
         max_writers: usize,
         min_docs_per_writer: usize,
+        layout_enabled: bool,
     ) -> (
         Vec<(Vec<Document>, Vec<u64>, SegmentId, Bm25Params)>,
         usize,
@@ -5079,6 +5156,11 @@ impl Indexer {
             .as_ref()
             .and_then(|s| s.time_partition.clone());
         let time_field = state.manifest.effective_time_field().to_string();
+        // Only the schema is read (cheap: the sort key), never the segments.
+        let layout_manifest = kosha_core::Manifest {
+            schema: state.manifest.schema.clone().filter(|_| layout_enabled),
+            ..Default::default()
+        };
         let Some(buf) = state.buffer.as_mut() else {
             return (Vec::new(), 0, 0);
         };
@@ -5089,6 +5171,11 @@ impl Indexer {
         let min_docs_per_writer = min_docs_per_writer.max(1);
 
         let (docs, seqs, taken_bytes) = buf.take_all_with_bytes();
+        let layout_order = if time_partition.is_none() {
+            layout_compaction::flush_sort_order(&layout_manifest, layout_enabled, &docs)
+        } else {
+            None
+        };
         let taken_docs = docs.len();
         let bm25_params = buf.bm25_params.clone();
         let ns_prefix = buf.segment_prefix.clone();
@@ -5168,6 +5255,15 @@ impl Indexer {
             return (chunks, taken_docs, taken_bytes);
         }
 
+        // G2 phase B: a clustered namespace flushes in key order, so its
+        // chunks are key-contiguous and the flush is one sorted run.
+        let (docs, seqs) = match layout_order {
+            Some(order) if seqs.len() == docs.len() => (
+                layout_compaction::apply_order(docs, &order),
+                layout_compaction::apply_order(seqs, &order),
+            ),
+            _ => (docs, seqs),
+        };
         let total = docs.len();
         let n_chunks = (total / min_docs_per_writer).clamp(1, max_writers);
         let chunk_size = total.div_ceil(n_chunks);
@@ -5221,6 +5317,7 @@ impl Indexer {
         wal_enabled: bool,
         wal: &crate::wal::WalWriter,
         segment_format: Option<&SegmentFormatDefaults>,
+        layout_enabled: bool,
     ) -> Result<(), KoshaError> {
         if state.buffer.as_ref().is_none_or(|b| b.documents.is_empty()) {
             return Ok(());
@@ -5266,6 +5363,13 @@ impl Indexer {
             paired.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.id.0.cmp(&b.0.id.0)));
             paired.into_iter().map(|(d, s, _)| (d, s)).unzip()
         } else {
+            let (mut docs, mut seqs) = (docs, seqs);
+            layout_compaction::sort_flush_docs(
+                &state.manifest,
+                layout_enabled,
+                &mut docs,
+                Some(&mut seqs),
+            );
             (docs, seqs)
         };
         let writer = SegmentWriter::new(seg_id.clone(), seg_dir.clone())
@@ -5323,7 +5427,10 @@ impl Indexer {
 
         state.known = true;
         state.manifest.version += 1;
-        let entry = ManifestEntry::from_footer(&footer, &time_field).with_size_bytes(size_bytes);
+        let entry = ManifestEntry::from_footer(&footer, &time_field)
+            .with_key_bounds(&footer, &state.manifest.layout_key_columns())
+            .with_size_bytes(size_bytes);
+        let entry = layout_compaction::place_flushed(entry, &state.manifest, layout_enabled, &docs);
         state.manifest.segments.push(entry);
         state.manifest.remember_segment_footer(footer);
         Ok(())
@@ -5506,6 +5613,8 @@ impl Indexer {
             segments_merged: first.segments_merged + live.segments_merged,
             merged_inputs,
             output: live.output,
+            outputs: live.outputs,
+            keep_local: live.keep_local,
         })
     }
 
@@ -5526,6 +5635,32 @@ impl Indexer {
         self.compact_with_selector(
             namespace,
             |manifest, seg_dir| {
+                // G2 phase B plans are all-or-nothing: every planned input
+                // must still be listed (and, unless the plan only relabels,
+                // on local disk). Merging a subset would break a level's
+                // non-overlap or join non-neighbours; nothing is merged and
+                // the caller retries.
+                if let Some(pl) = plan.layout.as_ref() {
+                    let relabel = pl.kind == layout_compaction::PlanKind::Move;
+                    let mut inputs = Vec::with_capacity(plan.inputs.len());
+                    for planned in &plan.inputs {
+                        let entry = manifest
+                            .segments
+                            .iter()
+                            .find(|e| e.segment_id == planned.segment_id)?;
+                        if !relabel
+                            && !is_fully_deleted(entry, manifest.tombstones.get(&entry.segment_id))
+                            && !seg_dir(&entry.segment_id).exists()
+                        {
+                            return None;
+                        }
+                        inputs.push(entry.clone());
+                    }
+                    return (!inputs.is_empty()).then_some(MergePlan {
+                        inputs,
+                        layout: plan.layout.clone(),
+                    });
+                }
                 let inputs: Vec<ManifestEntry> = plan
                     .inputs
                     .iter()
@@ -5554,7 +5689,10 @@ impl Indexer {
                 }
                 let mut inputs = dead;
                 inputs.extend(live);
-                (!inputs.is_empty()).then_some(MergePlan { inputs })
+                (!inputs.is_empty()).then_some(MergePlan {
+                    inputs,
+                    layout: plan.layout.clone(),
+                })
             },
             None,
             || {},
@@ -5585,6 +5723,7 @@ impl Indexer {
             time_field,
             sort_by_time,
             input_dirs,
+            layout_cfg,
         ) = {
             let mut state = handle.state.lock().unwrap();
             if !state.known {
@@ -5654,6 +5793,11 @@ impl Indexer {
                     (entry.segment_id.clone(), dir)
                 })
                 .collect();
+            let layout_cfg = state
+                .manifest
+                .schema
+                .as_ref()
+                .and_then(|s| s.layout.clone());
             (
                 plan,
                 tombstones,
@@ -5663,6 +5807,7 @@ impl Indexer {
                 time_field,
                 sort_by_time,
                 input_dirs,
+                layout_cfg,
             )
         };
 
@@ -5679,6 +5824,32 @@ impl Indexer {
 
         after_plan();
         fail::fail_point!("compaction.planned");
+
+        // G2 phase B: a clustered plan (levels, trivial move, rewrite).
+        if let Some(pl) = plan
+            .layout
+            .clone()
+            .filter(|l| l.kind != layout_compaction::PlanKind::Arrival)
+        {
+            return self.compact_clustered(
+                namespace,
+                &handle,
+                &plan,
+                pl,
+                clustered_merge::Snapshot {
+                    tombstones,
+                    bm25_params,
+                    segments_before,
+                    analysis,
+                    time_field,
+                    input_dirs,
+                    dead_inputs,
+                    layout: layout_cfg,
+                },
+                vector_index,
+            );
+        }
+        let _ = layout_cfg;
 
         // ── Merge I/O with state lock released (DESIGN.md §7.1) ──────────
         let ns_dir = self.data_dir.join(&namespace.0);
@@ -6066,7 +6237,8 @@ impl Indexer {
                 &mut state,
                 &old_segment_ids,
                 std::mem::take(&mut input_maps),
-                output_segment_id.clone(),
+                output_segment_id.iter().map(|id| (id.clone(), 0)).collect(),
+                next_new_seq,
             );
 
             state
@@ -6081,8 +6253,12 @@ impl Indexer {
             state.manifest.version += 1;
             let merged_segment_id = seg_id.clone();
             if let Some(footer) = footer {
-                let entry = ManifestEntry::from_footer(&footer, &time_field)
+                let mut entry = ManifestEntry::from_footer(&footer, &time_field)
+                    .with_key_bounds(&footer, &state.manifest.layout_key_columns())
                     .with_size_bytes(output_size_bytes);
+                if self.compaction_policy.layout.enabled {
+                    entry.arrival = layout_compaction::merged_arrival(&plan.inputs);
+                }
                 state.manifest.segments.push(entry);
                 state.manifest.remember_segment_footer(footer);
             }
@@ -6140,7 +6316,9 @@ impl Indexer {
             segments_after,
             segments_merged: old_segment_ids.len(),
             merged_inputs: old_segment_ids,
+            outputs: output_segment_id.iter().cloned().collect(),
             output: output_segment_id,
+            keep_local: Vec::new(),
         })
     }
 
@@ -6396,7 +6574,32 @@ impl Indexer {
         namespace: &NamespaceId,
         schema: kosha_core::NamespaceSchema,
     ) -> Result<bool, KoshaError> {
-        self.set_schema_inner(namespace, schema, false)
+        self.set_schema_inner(namespace, SchemaUpdate::Replace(Box::new(schema)), false)
+    }
+
+    /// Apply `key` as the system-chosen clustering key of `namespace`
+    /// (G3 learned keys), through the same schema path an override takes,
+    /// with its provenance. `Ok(false)` when an override (a declared key or
+    /// `disabled`) is in place or nothing changed. A sharded root's caller
+    /// applies it to every shard as the schema route does.
+    pub fn apply_learned_layout(
+        &self,
+        namespace: &NamespaceId,
+        key: Vec<String>,
+        evidence: Option<String>,
+    ) -> Result<bool, KoshaError> {
+        let applied_at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
+        self.set_schema_inner(
+            namespace,
+            SchemaUpdate::Learned {
+                key,
+                applied_at_ms,
+                evidence,
+            },
+            false,
+        )
     }
 
     /// Sets the initial schema of a newly created namespace (allows choosing
@@ -6407,23 +6610,71 @@ impl Indexer {
         namespace: &NamespaceId,
         schema: kosha_core::NamespaceSchema,
     ) -> Result<bool, KoshaError> {
-        self.set_schema_inner(namespace, schema, true)
+        self.set_schema_inner(namespace, SchemaUpdate::Replace(Box::new(schema)), true)
     }
 
     fn set_schema_inner(
         &self,
         namespace: &NamespaceId,
-        schema: kosha_core::NamespaceSchema,
+        update: SchemaUpdate,
         is_creation: bool,
     ) -> Result<bool, KoshaError> {
-        schema
-            .resolve()
-            .map_err(|e| KoshaError::InvalidQuery(format!("invalid schema: {e}")))?;
+        if let SchemaUpdate::Replace(schema) = &update {
+            schema
+                .resolve()
+                .map_err(|e| KoshaError::InvalidQuery(format!("invalid schema: {e}")))?;
+        }
         let handle = self.ns_handle(namespace);
         let _mutation = handle.mutation.lock().unwrap();
         let (existing_known, current) = {
             let st = handle.state.lock().unwrap();
             (st.known, st.manifest.schema.clone())
+        };
+        // The schema to store, decided under `mutation` against the schema
+        // in place now, so a learned apply never sends a stale full schema
+        // and a concurrent client update never loses the layout (G3).
+        let schema = match update {
+            SchemaUpdate::Replace(incoming) => {
+                let carried = incoming.layout.is_none()
+                    && current.as_ref().is_some_and(|c| c.layout.is_some());
+                let schema = match current.as_ref() {
+                    Some(current) => current.keep_layout(*incoming),
+                    None => *incoming,
+                };
+                // The carried layout is re-validated against the new fields.
+                match (carried, schema.resolve()) {
+                    (_, Ok(_)) | (false, Err(_)) => schema,
+                    (true, Err(e)) => {
+                        let learned = schema.layout.as_ref().is_some_and(|l| !l.is_override());
+                        if !learned {
+                            return Err(KoshaError::InvalidQuery(format!(
+                                "invalid schema: the namespace's layout override no longer \
+                                 fits it ({e}); send a `layout` with the schema"
+                            )));
+                        }
+                        // A learned key the new schema rules out is dropped;
+                        // the system may learn another.
+                        kosha_core::NamespaceSchema {
+                            layout: None,
+                            ..schema
+                        }
+                    }
+                }
+            }
+            SchemaUpdate::Learned {
+                key,
+                applied_at_ms,
+                evidence,
+            } => {
+                let base = current.clone().unwrap_or_default();
+                match base
+                    .with_learned_layout(key, applied_at_ms, evidence)
+                    .map_err(|e| KoshaError::InvalidQuery(format!("invalid learned layout: {e}")))?
+                {
+                    Some(schema) => schema,
+                    None => return Ok(false),
+                }
+            }
         };
         // Distance metric is fixed at namespace creation (#815): any change on
         // an existing namespace is a 400 (even with zero documents).
@@ -6817,6 +7068,7 @@ impl Indexer {
                 self.wal_enabled,
                 self.wal.stripe_for(ns),
                 self.segment_format_defaults.as_ref(),
+                self.compaction_policy.layout.enabled,
             )?;
             if state.known {
                 let mut m = state.manifest.clone();
@@ -8016,6 +8268,27 @@ impl Indexer {
                 .cloned()
                 .collect();
             segments.extend(added);
+            // G2 phase B: a trivial move only deepens a segment's level
+            // (same epoch, same rows), and only the namespace's compactor
+            // moves segments, so for a segment both sides list the deeper
+            // level is the newer placement: keep this writer's unpublished
+            // move across a rebase onto a remote flush.
+            let local_levels: HashMap<&SegmentId, &kosha_core::layout::LevelTag> = state
+                .manifest
+                .segments
+                .iter()
+                .filter_map(|l| l.level.as_ref().map(|t| (&l.segment_id, t)))
+                .collect();
+            for entry in &mut segments {
+                let Some(local) = local_levels.get(&entry.segment_id) else {
+                    continue;
+                };
+                if let Some(remote_tag) = entry.level.as_mut() {
+                    if remote_tag.epoch == local.epoch && local.level > remote_tag.level {
+                        remote_tag.level = local.level;
+                    }
+                }
+            }
 
             let mut tombstones: HashMap<SegmentId, HashSet<u32>> = HashMap::new();
             let mut footer_crc32 = HashMap::new();
@@ -8099,17 +8372,37 @@ impl Indexer {
                 // A schema set on this writer since its last publication
                 // wins (it is the newer admin action); otherwise keep the
                 // remote's, which may carry another writer's change.
-                schema: if state.manifest.schema != base.schema {
-                    state.manifest.schema.clone()
-                } else {
-                    remote.schema.clone()
-                },
+                // G2 phase B: a user layout change (either side) beats a
+                // system one (learned key, rewrite epoch/quantiles), and a
+                // system change never overwrites a concurrent user schema;
+                // see `NamespaceSchema::merge_on_rebase`.
+                schema: kosha_core::NamespaceSchema::merge_on_rebase(
+                    base.schema.as_ref(),
+                    state.manifest.schema.as_ref(),
+                    remote.schema.as_ref(),
+                ),
                 retired: Default::default(),
                 // Fixed once set (#207): whichever side set it.
                 shards: state.manifest.shards.or(remote.shards),
                 ..Default::default()
             };
             let mut manifest = manifest;
+            // Segments this writer sorted under a layout the merge did not
+            // keep (a dropped system change) are no longer sorted under the
+            // namespace's layout: they become legacy and are rewritten.
+            let local_layout = state
+                .manifest
+                .schema
+                .as_ref()
+                .and_then(|s| s.layout.as_ref());
+            let kept_layout = manifest.schema.as_ref().and_then(|s| s.layout.as_ref());
+            if local_layout != kept_layout {
+                for entry in manifest.segments.iter_mut() {
+                    if !remote_ids.contains(&entry.segment_id) {
+                        entry.level = None;
+                    }
+                }
+            }
             manifest.retain_listed_segment_homes();
             (manifest, tombstones, RebaseOutcome::Rebased)
         } else {
@@ -8177,32 +8470,55 @@ impl Indexer {
         state: &mut NamespaceState,
         inputs: &[SegmentId],
         maps: Vec<Vec<u32>>,
-        output: Option<SegmentId>,
+        outputs: Vec<(SegmentId, u32)>,
+        total: u32,
     ) {
         let fresh: HashMap<&SegmentId, Vec<u32>> = inputs.iter().zip(maps).collect();
-        let mut intermediates: HashSet<&SegmentId> = HashSet::new();
+        let new_outputs = Arc::new(outputs);
+        // Resolve a fresh map's global sequence for (input, local seq).
+        let mut intermediates: HashSet<SegmentId> = HashSet::new();
         for remap in state.compaction_remaps.values_mut() {
-            let Some((&mid, next)) = remap
-                .output
-                .as_ref()
-                .and_then(|prev| fresh.get_key_value(prev))
-            else {
+            if !remap.targets().any(|t| fresh.contains_key(t)) {
                 continue;
-            };
-            let composed: Vec<u32> = remap
-                .seqs
-                .iter()
-                .map(|&seq| {
-                    if seq == u32::MAX {
-                        u32::MAX
-                    } else {
-                        next.get(seq as usize).copied().unwrap_or(u32::MAX)
-                    }
+            }
+            // Earlier outputs this merge did not consume keep their
+            // documents: append them after the new merge's global range,
+            // so one sequence space covers both.
+            let mut outputs: Vec<(SegmentId, u32)> = new_outputs.as_ref().clone();
+            let mut kept_offset: HashMap<SegmentId, u32> = HashMap::new();
+            let mut next = total;
+            for (i, (id, start)) in remap.outputs.iter().enumerate() {
+                if fresh.contains_key(id) {
+                    intermediates.insert(id.clone());
+                    continue;
+                }
+                let end = remap.outputs.get(i + 1).map_or_else(
+                    || {
+                        remap
+                            .seqs
+                            .iter()
+                            .filter(|&&g| g != u32::MAX)
+                            .map(|&g| g + 1)
+                            .max()
+                            .unwrap_or(*start)
+                    },
+                    |(_, e)| *e,
+                );
+                kept_offset.insert(id.clone(), next);
+                outputs.push((id.clone(), next));
+                next += end.saturating_sub(*start);
+            }
+            let composed: Vec<u32> = (0..remap.seqs.len() as u32)
+                .map(|seq| match remap.get(seq) {
+                    None => u32::MAX,
+                    Some((out, local)) => match fresh.get(out) {
+                        Some(next_map) => next_map.get(local as usize).copied().unwrap_or(u32::MAX),
+                        None => kept_offset[out] + local,
+                    },
                 })
                 .collect();
             remap.seqs = Arc::new(composed);
-            remap.output = output.clone();
-            intermediates.insert(mid);
+            remap.outputs = Arc::new(outputs);
         }
         for (input, mut seqs) in fresh {
             if intermediates.contains(input) && !state.published_base.segments.contains(input) {
@@ -8212,7 +8528,7 @@ impl Indexer {
             state.compaction_remaps.insert(
                 input.clone(),
                 CompactionRemap {
-                    output: output.clone(),
+                    outputs: Arc::clone(&new_outputs),
                     seqs: Arc::new(seqs),
                 },
             );
@@ -8239,7 +8555,7 @@ impl Indexer {
             if !keep.insert(id.clone()) {
                 continue;
             }
-            if let Some(output) = remaps[id].output.as_ref() {
+            for output in remaps[id].targets() {
                 if remaps.contains_key(output) {
                     next.push(output);
                 }
@@ -8385,8 +8701,8 @@ impl Indexer {
                         segment.0, at.0
                     ));
                 };
-                match (remap.get(seq), remap.output.as_ref()) {
-                    (Some(new_seq), Some(output)) => {
+                match remap.get(seq) {
+                    Some((output, new_seq)) => {
                         at = output;
                         seq = new_seq;
                     }
@@ -12403,6 +12719,7 @@ mod tests {
         std::fs::remove_dir_all(dir.join("test").join(&ids[2].0)).unwrap();
         let plan = MergePlan {
             inputs: before.segments[..3].to_vec(),
+            layout: None,
         };
         let result = idx.compact_planned(&ns, &plan).unwrap();
         assert!(result.merged);
@@ -12423,6 +12740,7 @@ mod tests {
                 .find(|e| e.segment_id == ids[3])
                 .unwrap()
                 .clone()],
+            layout: None,
         };
         let noop = idx.compact_planned(&ns, &lone).unwrap();
         assert!(!noop.merged);
@@ -12564,6 +12882,112 @@ mod tests {
     /// lands the delete deterministically instead of racing real threads
     /// against merge I/O timing that's too fast in a test fixture to hit
     /// reliably.
+    /// G2 phase B: a clustered merge cuts several outputs; a delete that
+    /// lands mid-merge must follow each document into the output it was
+    /// copied to (the global-sequence map partitioned by output), and every
+    /// other document must stay live exactly once.
+    #[test]
+    fn clustered_merge_carries_a_mid_merge_delete_into_the_right_output() {
+        let dir =
+            std::env::temp_dir().join(format!("kosha-test-clustered-carry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ns = NamespaceId("cl".into());
+        let policy = CompactionPolicy {
+            max_mergeable_docs: 0,
+            max_segments_per_merge: 32,
+            min_mergeable_segments: 2,
+            trigger_mergeable_segments: 4,
+            max_merged_segment_bytes: 0,
+            tombstone_ratio_bp: None,
+            layout: crate::layout_compaction::LayoutPolicy::on(),
+        };
+        let idx = Indexer::new(dir.clone())
+            .with_wal(false)
+            .with_compaction_policy(policy.clone());
+        idx.set_initial_schema(
+            &ns,
+            kosha_core::NamespaceSchema {
+                layout: Some(kosha_core::LayoutConfig {
+                    key: vec!["k".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for flush in 0..4i64 {
+            let docs = (0..25i64)
+                .map(|i| Document {
+                    id: DocumentId(format!("d{flush}-{i}")),
+                    fields: vec![
+                        Field::text("title", "hello"),
+                        Field::integer("k", i * 4 + flush),
+                        Field::keyword("odd", if (i * 4 + flush) % 7 == 0 { "y" } else { "n" }),
+                    ],
+                })
+                .collect();
+            idx.index_documents(ns.clone(), docs).unwrap();
+            idx.flush_namespace(&ns).unwrap();
+        }
+        let before = idx.manifest(&ns).unwrap();
+        assert!(before
+            .segments
+            .iter()
+            .all(|e| e.level.as_ref().is_some_and(|t| t.level == 0)));
+        // About three outputs: the cap is a third of the inputs' bytes.
+        let total: u64 = before.segments.iter().filter_map(|e| e.size_bytes).sum();
+        let policy = CompactionPolicy {
+            max_merged_segment_bytes: total / 3,
+            ..policy
+        };
+        let filter: FilterClause = serde_json::from_str(r#"{"term": {"odd": "y"}}"#).unwrap();
+        let deleted = std::cell::Cell::new(0usize);
+        let result = idx
+            .compact_namespace_with_options_impl(&ns, CompactOptions::tiered(policy), || {
+                deleted.set(idx.delete_by_query(&ns, &before, &filter).unwrap());
+            })
+            .unwrap();
+        assert_eq!(deleted.get(), 15, "k in 0..100 divisible by 7");
+        assert!(result.merged);
+        assert!(result.outputs.len() >= 2, "{:?}", result.outputs);
+        assert_eq!(result.output.as_ref(), result.outputs.first());
+        let after = idx.manifest(&ns).unwrap();
+        assert_eq!(after.segments.len(), result.outputs.len());
+        let tombstones = idx.ns_handle(&ns).state.lock().unwrap().tombstones.clone();
+        let mut live = Vec::new();
+        let mut dead = Vec::new();
+        for e in &after.segments {
+            let tag = e.level.as_ref().unwrap();
+            assert_eq!(tag.level, 1);
+            let reader =
+                kosha_segment::SegmentReader::open(dir.join("cl").join(&e.segment_id.0)).unwrap();
+            for rec in reader.iter_doc_records_raw() {
+                let rec = rec.unwrap().record;
+                let k: i64 = rec
+                    .fields
+                    .iter()
+                    .find(|f| f.name == "k")
+                    .unwrap()
+                    .value
+                    .parse()
+                    .unwrap();
+                let is_dead = tombstones
+                    .get(&e.segment_id)
+                    .is_some_and(|t| t.contains(&rec.doc_seq));
+                if is_dead {
+                    dead.push(k);
+                } else {
+                    live.push(k);
+                }
+            }
+        }
+        dead.sort();
+        assert_eq!(dead, (0..100).filter(|k| k % 7 == 0).collect::<Vec<_>>());
+        live.sort();
+        assert_eq!(live, (0..100).filter(|k| k % 7 != 0).collect::<Vec<_>>());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn compact_carries_forward_a_delete_that_lands_mid_merge() {
         let dir = std::env::temp_dir().join("kosha-test-compact-tombstone-race");
@@ -13036,6 +13460,7 @@ mod tests {
         // hydrate) drops the dead one and does not rewrite the live one.
         let mixed = MergePlan {
             inputs: before.segments.clone(),
+            layout: None,
         };
         let result = idx.compact_planned(&ns, &mixed).unwrap();
         let after = idx.manifest_cloned(&ns).unwrap();
@@ -13533,6 +13958,9 @@ mod tests {
             size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
+            key_bounds: None,
+            arrival: None,
+            level: None,
         });
         segment
     }
@@ -14701,6 +15129,233 @@ mod tests {
         let _ = std::fs::remove_dir_all(compactor_dir);
     }
 
+    /// G2 phase B on the production path: the indexer plans a clustered
+    /// job from remote sizes (`plan_merge_group`), merges it with
+    /// `compact_planned` into several outputs, and loses the CAS to the
+    /// ingest writer, which meanwhile upserted documents inside the job's
+    /// inputs, deleted one, and flushed new rows. The rebase carries every
+    /// remote delete and upsert tombstone onto the output that holds the
+    /// document (multi-output RC3 remap); nothing is lost or resurrected.
+    /// Then, on the published state: a one-segment trivial move publishes
+    /// without reading any segment (inputs absent from local disk), and a
+    /// lone legacy segment is rewritten by a one-input plan.
+    #[test]
+    fn clustered_planned_merge_publishes_through_rebase_under_upserts_and_deletes() {
+        let ingest_dir = rebase_dir("cl-ingest");
+        let compactor_dir = rebase_dir("cl-compactor");
+        let ns = NamespaceId("ns".into());
+        let policy = |cap: u64| CompactionPolicy {
+            max_mergeable_docs: 0,
+            max_segments_per_merge: 32,
+            min_mergeable_segments: 2,
+            trigger_mergeable_segments: 4,
+            max_merged_segment_bytes: cap,
+            tombstone_ratio_bp: None,
+            layout: crate::layout_compaction::LayoutPolicy::on(),
+        };
+        let ingest = Indexer::new(ingest_dir.clone()).with_compaction_policy(policy(0));
+        ingest
+            .set_initial_schema(
+                &ns,
+                kosha_core::NamespaceSchema {
+                    layout: Some(kosha_core::LayoutConfig {
+                        key: vec!["id".into()],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let ids = |r: std::ops::Range<u32>, step: u32, off: u32| -> Vec<(String, u32)> {
+            r.map(|i| (format!("k{:03}", i * step + off), 1)).collect()
+        };
+        for f in 0..4 {
+            write_versioned(&ingest, &ns, &ids(0..25, 4, f));
+        }
+        let base = commit(&ingest, &ns);
+        assert!(base
+            .segments
+            .iter()
+            .all(|e| e.level.as_ref().is_some_and(|t| t.level == 0)));
+        let total: u64 = base.segments.iter().filter_map(|e| e.size_bytes).sum();
+
+        copy_dir(&ingest_dir.join(&ns.0), &compactor_dir.join(&ns.0));
+        let compactor =
+            Indexer::new(compactor_dir.clone()).with_compaction_policy(policy(total / 3));
+        compactor.restore_manifest(ns.clone(), base.clone());
+        let opts = CompactOptions::tiered(policy(total / 3));
+        let sizes = |m: &Manifest| -> HashMap<SegmentId, u64> {
+            m.segments
+                .iter()
+                .map(|e| (e.segment_id.clone(), e.size_bytes.unwrap()))
+                .collect()
+        };
+        let m = compactor.manifest(&ns).unwrap();
+        let sz = sizes(&m);
+        let plan = plan_merge_group(&m, &opts, |id| sz.get(id).copied()).unwrap();
+        assert_eq!(
+            plan.layout.as_ref().map(|l| (l.kind, l.target_level)),
+            Some((crate::layout_compaction::PlanKind::Merge, 1))
+        );
+        // An input that did not hydrate: nothing merges, never a subset.
+        let missing = m.segment_dir(&compactor_dir, &ns, &plan.inputs[1].segment_id);
+        let aside = missing.with_extension("aside");
+        std::fs::rename(&missing, &aside).unwrap();
+        let skipped = compactor.compact_planned(&ns, &plan).unwrap();
+        assert!(!skipped.merged, "merged a subset of a clustered plan");
+        std::fs::rename(&aside, &missing).unwrap();
+        let r = compactor.compact_planned(&ns, &plan).unwrap();
+        assert!(r.merged && r.outputs.len() >= 2, "{r:?}");
+
+        // Meanwhile the ingest upserts ids spread over every input and
+        // output, deletes one, and flushes new rows.
+        write_versioned(
+            &ingest,
+            &ns,
+            &(0..10)
+                .map(|i| (format!("k{:03}", i * 9), 2))
+                .collect::<Vec<_>>(),
+        );
+        delete_id(&ingest, &ns, "k050");
+        write_versioned(&ingest, &ns, &ids(0..5, 1, 500));
+        let remote = commit(&ingest, &ns);
+        let expected = live_versions(&ingest_dir, &ns, &remote);
+        assert_eq!(expected.len(), 104, "100 + 5 new - 1 deleted");
+
+        assert_eq!(
+            compactor.rebase_onto(&ns, remote.clone()).unwrap(),
+            RebaseOutcome::Rebased
+        );
+        hydrate_from(&ingest_dir, &compactor_dir, &ns, &remote);
+        let published = commit(&compactor, &ns);
+        assert_eq!(live_versions(&compactor_dir, &ns, &published), expected);
+        for o in &r.outputs {
+            assert!(published.segments.iter().any(|e| &e.segment_id == o));
+        }
+
+        // A one-segment trivial move: level 1 over a tiny capacity (T=2,
+        // S=1 byte) with nothing below. The inputs are not on local disk:
+        // a move reads nothing.
+        let tiny = CompactOptions::tiered(CompactionPolicy {
+            max_merged_segment_bytes: 1,
+            trigger_mergeable_segments: 100,
+            ..policy(1)
+        });
+        let m = compactor.manifest(&ns).unwrap();
+        let mut schema_t2 = m.schema.clone().unwrap();
+        schema_t2.layout.as_mut().unwrap().size_ratio = Some(2);
+        let m_t2 = Manifest {
+            schema: Some(schema_t2),
+            ..m.clone()
+        };
+        let sz = sizes(&m);
+        let mv = plan_merge_group(&m_t2, &tiny, |id| sz.get(id).copied()).unwrap();
+        assert_eq!(
+            mv.layout.as_ref().map(|l| l.kind),
+            Some(crate::layout_compaction::PlanKind::Move)
+        );
+        let one = MergePlan {
+            inputs: vec![mv.inputs[0].clone()],
+            layout: mv.layout.clone(),
+        };
+        let moved_dir = m.segment_dir(&compactor_dir, &ns, &one.inputs[0].segment_id);
+        let parked = moved_dir.with_extension("parked");
+        std::fs::rename(&moved_dir, &parked).unwrap();
+        let r = compactor.compact_planned(&ns, &one).unwrap();
+        assert!(r.merged && r.merged_inputs.is_empty() && r.outputs.is_empty());
+        let after = compactor.manifest(&ns).unwrap();
+        let tag = after
+            .segments
+            .iter()
+            .find(|e| e.segment_id == one.inputs[0].segment_id)
+            .and_then(|e| e.level.clone())
+            .unwrap();
+        assert_eq!(tag.level, one.layout.as_ref().unwrap().target_level);
+        std::fs::rename(&parked, &moved_dir).unwrap();
+        let published = commit(&compactor, &ns);
+        assert_eq!(live_versions(&compactor_dir, &ns, &published), expected);
+
+        // A lone legacy segment (no level) is rewritten by a one-input plan.
+        let lone_dir = rebase_dir("cl-lone");
+        let lone = Indexer::new(lone_dir.clone()).with_compaction_policy(policy(0));
+        write_versioned(&lone, &ns, &ids(0..20, 1, 0));
+        lone.apply_learned_layout(&ns, vec!["id".into()], None)
+            .unwrap();
+        let m = lone.manifest(&ns).unwrap();
+        assert!(m.segments.len() == 1 && m.segments[0].level.is_none());
+        let sz = sizes(&m);
+        let plan = plan_merge_group(&m, &CompactOptions::tiered(policy(0)), |id| {
+            sz.get(id).copied()
+        })
+        .unwrap();
+        assert_eq!(plan.inputs.len(), 1);
+        let r = lone.compact_planned(&ns, &plan).unwrap();
+        assert!(r.merged, "a lone legacy rewrite must publish");
+        let m = lone.manifest(&ns).unwrap();
+        assert!(m.segments.iter().all(|e| e.level.is_some()));
+
+        let _ = std::fs::remove_dir_all(lone_dir);
+        let _ = std::fs::remove_dir_all(ingest_dir);
+        let _ = std::fs::remove_dir_all(compactor_dir);
+    }
+
+    /// G2 phase B: the indexer applies a learned key and rewrites the
+    /// namespace under it while a user disables the layout on the ingest
+    /// writer. The rebase keeps the user's `disabled` (a system change
+    /// never overwrites a user one) and the indexer's outputs, sorted under
+    /// a layout that was not kept, lose their level tag (legacy again).
+    #[test]
+    fn rebase_keeps_a_user_layout_over_a_concurrent_learned_key() {
+        let ingest_dir = rebase_dir("lay-ingest");
+        let compactor_dir = rebase_dir("lay-compactor");
+        let ns = NamespaceId("ns".into());
+        let on = CompactionPolicy {
+            layout: crate::layout_compaction::LayoutPolicy::on(),
+            ..CompactionPolicy::default()
+        };
+        let ingest = Indexer::new(ingest_dir.clone());
+        write_versioned(&ingest, &ns, &[("a".into(), 1), ("b".into(), 1)]);
+        write_versioned(&ingest, &ns, &[("c".into(), 1)]);
+        let base = commit(&ingest, &ns);
+        copy_dir(&ingest_dir.join(&ns.0), &compactor_dir.join(&ns.0));
+        let compactor = Indexer::new(compactor_dir.clone()).with_compaction_policy(on.clone());
+        compactor.restore_manifest(ns.clone(), base.clone());
+        assert!(compactor
+            .apply_learned_layout(&ns, vec!["id".into()], None)
+            .unwrap());
+        let r = compactor
+            .compact_namespace_with_options(&ns, CompactOptions::tiered(on))
+            .unwrap();
+        assert!(r.merged);
+        assert!(compactor
+            .manifest(&ns)
+            .unwrap()
+            .segments
+            .iter()
+            .all(|e| e.level.is_some()));
+
+        let mut user = base.schema.clone().unwrap_or_default();
+        user.layout = Some(kosha_core::LayoutConfig {
+            disabled: true,
+            ..Default::default()
+        });
+        ingest.set_schema(&ns, user).unwrap();
+        let remote = commit(&ingest, &ns);
+        let expected = live_versions(&ingest_dir, &ns, &remote);
+        assert_eq!(
+            compactor.rebase_onto(&ns, remote.clone()).unwrap(),
+            RebaseOutcome::Rebased
+        );
+        let m = compactor.manifest(&ns).unwrap();
+        assert!(m.schema.as_ref().unwrap().layout.as_ref().unwrap().disabled);
+        assert!(m.segments.iter().all(|e| e.level.is_none()));
+        hydrate_from(&ingest_dir, &compactor_dir, &ns, &remote);
+        let published = commit(&compactor, &ns);
+        assert_eq!(live_versions(&compactor_dir, &ns, &published), expected);
+        let _ = std::fs::remove_dir_all(ingest_dir);
+        let _ = std::fs::remove_dir_all(compactor_dir);
+    }
+
     /// RC3 review: an indexer that keeps compacting on top of a compaction
     /// it could not publish keeps one map per published input, composed to
     /// the newest output, not one per pass; deletes in an original input
@@ -14747,7 +15402,7 @@ mod tests {
                 state
                     .compaction_remaps
                     .values()
-                    .all(|r| r.output.as_ref() == Some(&m2)),
+                    .all(|r| r.targets().eq([&m2])),
                 "every map points at the newest output"
             );
             state.compaction_remaps.keys().cloned().collect()
@@ -16844,6 +17499,9 @@ mod tests {
             size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
+            key_bounds: None,
+            arrival: None,
+            level: None,
         });
         mixed_manifest.segments.push(kosha_core::ManifestEntry {
             segment_id: s_cos,
@@ -16851,6 +17509,9 @@ mod tests {
             size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
+            key_bounds: None,
+            arrival: None,
+            level: None,
         });
         idx.restore_manifest(mixed_ns.clone(), mixed_manifest);
         let err = idx

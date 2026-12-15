@@ -359,6 +359,24 @@ Log lines (all prefixed `instr: event=`): `rebase_abort`, `rebase_refused`, `led
 0 = off; top 5 namespaces by resident segment-cache bytes), `gc_run`, `gc_http`,
 `strong_read_gave_up` (inside the throttled consistency_fallback WARN).
 
+## Filtered-search segments (G3 learned-key evidence)
+
+| Metric | Type | Description |
+| --- | --- | --- |
+| `kosha_search_filtered_segments_opened_total` | counter | Segments opened by searches with a filter |
+| `kosha_search_filtered_segments_wasted_total` | counter | Segments opened by searches with a filter where the filter matched no live document |
+| `kosha_search_filtered_segments_pruned_total` | counter | Segments ruled out before opening by manifest bounds or footer stats, in searches with a filter |
+| `kosha_layout_keys_applied_total` | counter | Learned clustering keys this pod applied (only with `KOSHA_LAYOUT_COMPACTION` on, as every `kosha_layout_*` family) |
+| `kosha_layout_rewrite_bytes_total` | counter | Legacy segment bytes rewritten into the current layout epoch |
+| `kosha_layout_evaluations_total{outcome}` | counter | Learned-key evaluations by outcome (`apply`, `keep`, `no_evidence`, `no_margin`, `pending`, `dwell`, `debt`, `no_cost`, `no_payback`, `override`) |
+| `kosha_layout_compaction_jobs_total{kind}` | counter | Layout compaction groups by kind (`plain`, `move`, `merge`, `rewrite`) |
+| `kosha_layout_compaction_written_bytes_total{kind}` | counter | Bytes those groups wrote; over flushed bytes, the measured write amplification |
+
+Per-field, per-namespace counts of the same (plus queries and documents matched / total)
+are kept in memory on each query pod (`kosha_query::filter_field_stats`, at most 10,000
+namespaces × 64 fields) as the evidence a learned clustering key is chosen from; they carry
+no Prometheus label.
+
 ## Overhead
 
 Recording is atomic adds only, with no locks on the search path (unless namespace labels are

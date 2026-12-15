@@ -201,6 +201,9 @@ mod tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    key_bounds: None,
+                    arrival: None,
+                    level: None,
                 })
                 .collect(),
             segment_footers: Default::default(),
@@ -263,6 +266,9 @@ mod tests {
             size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
+            key_bounds: None,
+            arrival: None,
+            level: None,
         });
         let second = first.branch_from(&mid, 1);
         let leaf = ns("t/leaf");
@@ -312,6 +318,9 @@ mod tests {
             size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
+            key_bounds: None,
+            arrival: None,
+            level: None,
         });
         let (own, _) = DeletionVector::encode(&HashSet::from([1])).unwrap();
         b.deletion_vectors.insert(seg("p-1"), own.clone());

@@ -188,6 +188,79 @@ pub(crate) fn input_estimate(
     payload.saturating_add(docs.saturating_mul(PER_DOC_BASE_BYTES))
 }
 
+/// Per input document of a clustered merge (G2 phase B), every input:
+/// its global sequence in the merged output (`Vec<u32>`, the multi-output
+/// RC3 remap) — 4 B — plus the open reader's resident doc index (ids +
+/// field lengths, 48 B/doc measured in heap mode by G1/OS2).
+pub(crate) const CLUSTERED_PER_INPUT_DOC_BYTES: u64 = 4 + 48;
+
+/// Per live document of an input a clustered merge reads through a sorted
+/// view (not sorted under the plan's epoch): 4 B arena offset + 4 B doc_seq
+/// + the key (at most 65 B: a Single string key's 64-byte prefix + tag;
+/// Z-order keys are 8–32 B) + its 4 B permutation slot.
+pub(crate) const SORTED_VIEW_PER_DOC_BYTES: u64 = 8 + 65 + 4;
+
+/// Peak bytes of a clustered merge (`PlanKind::Merge`, G2 phase B): one
+/// output writer is live at a time, so the writer part is the inputs'
+/// writer estimate scaled to one output (`target_bytes` of the inputs'
+/// on-disk bytes, never more than all of them), plus per input its reader
+/// and remap ([`CLUSTERED_PER_INPUT_DOC_BYTES`]) and, when it is read
+/// through a sorted view, its key arena ([`SORTED_VIEW_PER_DOC_BYTES`]).
+/// `fixed` (postings budget + upload parts) is added by the caller. This is
+/// `outputs_bound` of `kosha_write::clustered_merge`'s contract.
+pub(crate) fn outputs_bound(
+    manifest: &Manifest,
+    plan: &MergePlan,
+    live_estimates: &[u64],
+    sizes: &HashMap<SegmentId, u64>,
+) -> u64 {
+    let Some(layout) = plan.layout.as_ref() else {
+        return live_estimates.iter().fold(0, |a, b| a.saturating_add(*b));
+    };
+    let writer_all = live_estimates
+        .iter()
+        .fold(0u64, |a, b| a.saturating_add(*b));
+    let input_bytes = plan
+        .inputs
+        .iter()
+        .map(|e| {
+            sizes
+                .get(&e.segment_id)
+                .copied()
+                .or(e.size_bytes)
+                .unwrap_or(0)
+        })
+        .fold(0u64, u64::saturating_add);
+    // One output's share of the writer estimate; unknown sizes keep all.
+    let writer_one = if input_bytes == 0 || layout.target_bytes >= input_bytes {
+        writer_all
+    } else {
+        ((u128::from(writer_all) * u128::from(layout.target_bytes))
+            .div_ceil(u128::from(input_bytes))) as u64
+    };
+    let readers = plan
+        .inputs
+        .iter()
+        .map(|e| {
+            let docs = u64::from(e.doc_count);
+            let dead = manifest
+                .tombstones
+                .get(&e.segment_id)
+                .map_or(0, |d| d.len() as u64);
+            let sorted = e.level.as_ref().is_some_and(|t| t.epoch == layout.epoch);
+            let view = if sorted {
+                0
+            } else {
+                docs.saturating_sub(dead)
+                    .saturating_mul(SORTED_VIEW_PER_DOC_BYTES)
+            };
+            docs.saturating_mul(CLUSTERED_PER_INPUT_DOC_BYTES)
+                .saturating_add(view)
+        })
+        .fold(0u64, u64::saturating_add);
+    writer_one.saturating_add(readers)
+}
+
 /// Bytes every merge holds whatever its inputs: the postings build budget
 /// and the upload part buffers.
 pub(crate) fn group_fixed_bytes() -> u64 {
@@ -596,6 +669,47 @@ impl CompactionMemory {
         // truncating the plan.
         debug_assert_eq!(live.len(), plan.inputs.len(), "dead inputs in a live plan");
         let fixed = group_fixed_bytes();
+        // G2 phase B layout plans are all-or-nothing (`MergePlan::layout`):
+        // never trimmed. A trivial move reads nothing; a clustered merge is
+        // bounded by one output's writer (`outputs_bound`); an arrival merge
+        // is today's single-writer merge. Over the whole budget, the plan
+        // runs whole, alone.
+        if let Some(layout) = plan.layout.as_ref() {
+            use kosha_write::layout_compaction::PlanKind;
+            if layout.kind == PlanKind::Move {
+                return GroupAdmission::Admitted(None);
+            }
+            let estimate = fixed.saturating_add(outputs_bound(manifest, plan, &live, sizes));
+            let (outcome, exclusive) = if estimate <= budget {
+                (Outcome::Immediate, false)
+            } else {
+                eprintln!(
+                    "WARN: compaction: memory admission: a {:?} layout plan of {} inputs needs an \
+                     estimated {estimate} B, over the compaction memory budget of {budget} B; \
+                     running it whole (layout plans are never trimmed) with no other group",
+                    layout.kind,
+                    plan.inputs.len()
+                );
+                (Outcome::Alone, true)
+            };
+            return match self.reserve_with(
+                estimate,
+                exclusive,
+                Some(Some(budget)),
+                metrics,
+                draining,
+            ) {
+                Some((reservation, waited)) => {
+                    metrics.admitted(if waited && outcome == Outcome::Immediate {
+                        Outcome::Waited
+                    } else {
+                        outcome
+                    });
+                    GroupAdmission::Admitted(Some(reservation))
+                }
+                None => GroupAdmission::Draining,
+            };
+        }
         let mut estimate = fixed;
         let mut fit = 0;
         for bytes in &live {
@@ -882,6 +996,84 @@ mod tests {
         let m = AdmissionMetrics::default();
         let _a = reserve(&ledger, &m, u64::MAX / 2);
         let _b = reserve(&ledger, &m, u64::MAX / 2);
+    }
+
+    /// G2 x C3: a layout plan is never trimmed. A clustered merge is
+    /// admitted for one output's writer (`outputs_bound`), not every input
+    /// in one writer; over the whole budget it runs whole, alone; a trivial
+    /// move reserves nothing.
+    #[test]
+    fn layout_plans_are_bounded_by_one_output_and_never_trimmed() {
+        use kosha_write::layout_compaction::{PlanKind, PlanLayout};
+        const GB: u64 = 1 << 30;
+        let mut manifest = Manifest::empty(1);
+        let mut sizes = HashMap::new();
+        let inputs: Vec<ManifestEntry> = (0..4)
+            .map(|i| {
+                let id = SegmentId(format!("s{i}"));
+                sizes.insert(id.clone(), GB);
+                ManifestEntry::new(id, 1_000)
+            })
+            .collect();
+        manifest.segments = inputs.clone();
+        let plan_of = |kind| MergePlan {
+            inputs: inputs.clone(),
+            layout: Some(PlanLayout {
+                kind,
+                epoch: 1,
+                target_level: 1,
+                target_bytes: GB,
+            }),
+        };
+        let one = input_estimate(&inputs[0], None, Some(GB));
+        let fixed = group_fixed_bytes();
+        let m = AdmissionMetrics::default();
+
+        // Fits for one output (a plain plan of the same inputs would trim to 2).
+        let ledger = CompactionMemory::fixed(Some(fixed + 2 * one));
+        let mut plan = plan_of(PlanKind::Merge);
+        let expected = fixed + outputs_bound(&manifest, &plan, &[one; 4], &sizes);
+        assert!(expected < fixed + 2 * one, "{expected}");
+        assert_eq!(
+            expected,
+            fixed + one + 4 * 1_000 * (CLUSTERED_PER_INPUT_DOC_BYTES + SORTED_VIEW_PER_DOC_BYTES)
+        );
+        match ledger.admit_group(&manifest, &mut plan, &sizes, &m, &|| false) {
+            GroupAdmission::Admitted(Some(r)) => assert_eq!(r.bytes(), expected),
+            _ => panic!("not admitted"),
+        }
+        assert_eq!(plan.inputs.len(), 4, "a clustered plan was trimmed");
+        assert_eq!(m.admitted_count("immediate"), 1);
+
+        // Over the whole budget: whole, alone.
+        let ledger = CompactionMemory::fixed(Some(fixed + one / 2));
+        for kind in [PlanKind::Merge, PlanKind::Arrival] {
+            let mut plan = plan_of(kind);
+            match ledger.admit_group(&manifest, &mut plan, &sizes, &m, &|| false) {
+                GroupAdmission::Admitted(Some(_)) => {}
+                _ => panic!("not admitted"),
+            }
+            assert_eq!(plan.inputs.len(), 4, "{kind:?} plan was trimmed");
+        }
+        assert_eq!(m.admitted_count("alone"), 2);
+        assert_eq!(m.admitted_count("trimmed"), 0);
+
+        // A trivial move reads nothing.
+        let mut plan = plan_of(PlanKind::Move);
+        assert!(matches!(
+            ledger.admit_group(&manifest, &mut plan, &sizes, &m, &|| false),
+            GroupAdmission::Admitted(None)
+        ));
+        assert_eq!(plan.inputs.len(), 4);
+
+        // The same inputs as a plain merge are trimmed (unchanged C3).
+        let ledger = CompactionMemory::fixed(Some(fixed + 2 * one));
+        let mut plain = MergePlan::new(inputs.clone());
+        assert!(matches!(
+            ledger.admit_group(&manifest, &mut plain, &sizes, &m, &|| false),
+            GroupAdmission::Admitted(Some(_))
+        ));
+        assert_eq!(plain.inputs.len(), 2);
     }
 
     static RESIDENT: AtomicU64 = AtomicU64::new(0);

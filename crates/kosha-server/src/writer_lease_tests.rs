@@ -858,9 +858,7 @@ fn indexer_dead_segment_drop_survives_an_aborted_live_merge() {
         // While the live inputs are hydrated, the ingest compacts exactly
         // those inputs and publishes (the dead segment is not among them).
         on_hydrate: Mutex::new(Some(Box::new(|| {
-            let plan = kosha_write::compaction::MergePlan {
-                inputs: live_inputs,
-            };
+            let plan = kosha_write::compaction::MergePlan::new(live_inputs);
             assert!(ingest.indexer.compact_planned(&ns(), &plan).unwrap().merged);
             ingest.publish_namespace(&ns()).unwrap();
             share_deletion_bitmaps(&ingest.data_dir, &indexer.data_dir);
