@@ -1667,6 +1667,12 @@ impl Indexer {
         &self.compaction_policy
     }
 
+    /// Change the compaction policy in place (tests and embedders that
+    /// build the indexer before deciding its policy).
+    pub fn compaction_policy_mut(&mut self) -> &mut CompactionPolicy {
+        &mut self.compaction_policy
+    }
+
     /// See `Indexer::max_concurrent_flush_writers`. `n` is floored at 1.
     pub fn with_max_concurrent_flush_writers(mut self, n: usize) -> Self {
         self.max_concurrent_flush_writers = n.max(1);

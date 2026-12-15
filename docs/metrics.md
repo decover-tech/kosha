@@ -313,6 +313,9 @@ caches regardless and only read per scrape.
 | `kosha_layout_evaluations_total{outcome}` | counter | Learned-key evaluations by outcome (`apply`, `keep`, `no_evidence`, `no_margin`, `pending`, `dwell`, `debt`, `no_cost`, `no_payback`, `override`) |
 | `kosha_layout_compaction_jobs_total{kind}` | counter | Layout compaction groups by kind (`plain`, `move`, `merge`, `rewrite`) |
 | `kosha_layout_compaction_written_bytes_total{kind}` | counter | Bytes those groups wrote; over flushed bytes, the measured write amplification |
+| `kosha_layout_evidence_flushed_rows_total` | counter | Learner evidence rows this pod flushed to the control store (additive upserts) |
+| `kosha_layout_evidence_flush_failures_total` | counter | Evidence flushes that failed (deltas kept for the next flush) |
+| `kosha_layout_evidence_dropped_observations_total` | counter | Searches not recorded because the pod's pending map was full (more than 10,000 namespaces within one flush interval) |
 
 Per-field, per-namespace counts of the same (plus queries and documents matched / total)
 are kept in memory on each query pod (`kosha_query::filter_field_stats`, at most 10,000
