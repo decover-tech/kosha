@@ -32,11 +32,28 @@
 //!    what other, well-pruned filters would lose to the re-sort) x measured
 //!    ms per open x `payback_days` must reach namespace bytes x rewrite
 //!    write amplification x measured ms per rewritten byte. Unmeasured
-//!    costs mean no change (fail safe).
+//!    costs mean no change (fail safe). The *recurring* cost counts too
+//!    (phase C): a namespace without a key compacts by arrival (write
+//!    amplification [`ARRIVAL_WA`], measured); a key makes every ingested
+//!    byte pay the levelled WA. The extra bytes per day x ms per byte is
+//!    subtracted from the daily saving before the payback test, so a
+//!    write-heavy namespace never gets a net-harmful key.
+//!
+//! **Arrival-correlated access** (phase C): a search that sorts by a field
+//! (top-k by time, typically) is recorded under the pseudo-field
+//! `sort:<field>` with its opens and `k` as its matches. It never becomes a
+//! candidate (no wasted opens), but the regression estimate charges a key
+//! that would scatter it, exactly like a well-pruned filter.
+//!
+//! **Persistence** (phase C): query pods flush these buckets to the control
+//! store as daily deltas; the evaluating pod rebuilds them from there
+//! (`kosha_control::layout_evidence`). [`LearnerState`] (streak, applied
+//! score) is persisted as JSON next to them, so a restart or another
+//! indexer keeps the hysteresis.
 
 use std::collections::{BTreeMap, VecDeque};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{KeySource, LayoutConfig};
 
@@ -47,6 +64,16 @@ pub const MAX_PAIRS_PER_DAY: usize = 32;
 /// Fields of one search that pairs are counted among (a search filtering
 /// on more is rare; its first four by name still count).
 pub const MAX_PAIR_FIELDS_PER_SEARCH: usize = 4;
+/// Prefix of the pseudo-field a sorted search is recorded under.
+pub const SORT_PREFIX: &str = "sort:";
+/// Write amplification of arrival-neighbour merges (no key), MEASURED by
+/// the phase B selector simulation (`layout_compaction::wa_sim`: 2.00).
+pub const ARRIVAL_WA: f64 = 2.0;
+
+/// The field a (pseudo-)field name stands for: `sort:ts` -> `ts`.
+pub fn base_name(field: &str) -> &str {
+    field.strip_prefix(SORT_PREFIX).unwrap_or(field)
+}
 
 /// Time windows and thresholds. Defaults are design §6.2's; every window
 /// is in "days" of `day_ms`, so tests compress them.
@@ -81,25 +108,111 @@ impl Default for LearnerConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct FieldDay {
     pub queries: u64,
     pub opened: u64,
     pub wasted: u64,
-    /// Documents those searches matched (`total_hits`).
+    /// Documents those searches matched (`total_hits`; `k` for `sort:`).
     pub matched: u64,
+    /// Documents the namespace held at each of those searches (summed):
+    /// `matched / total` is the selectivity, for reporting.
+    #[serde(default)]
+    pub total: u64,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+impl FieldDay {
+    fn add(&mut self, o: &FieldDay) {
+        self.queries += o.queries;
+        self.opened += o.opened;
+        self.wasted += o.wasted;
+        self.matched += o.matched;
+        self.total += o.total;
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DayBucket {
     pub day: i64,
     pub filtered_queries: u64,
     pub fields: BTreeMap<String, FieldDay>,
     pub pairs: BTreeMap<String, u64>,
     pub dropped: u64,
+    /// Segments opened by the recorded searches and the wall ms their
+    /// opens took (`open_total_ms`, not scoring): the measured cost of
+    /// one open, per namespace.
+    #[serde(default)]
+    pub opened: u64,
+    #[serde(default)]
+    pub open_ms: f64,
+    /// Freshly flushed bytes that entered compaction this day (indexer
+    /// side): the ingest rate the recurring write amplification is priced
+    /// on.
+    #[serde(default)]
+    pub ingest_bytes: u64,
 }
 
-fn pair_key(a: &str, b: &str) -> String {
+impl DayBucket {
+    /// Add `c` to `field`, within [`MAX_FIELDS_PER_DAY`].
+    pub fn add_field(&mut self, field: &str, c: &FieldDay) {
+        let full = self.fields.len() >= MAX_FIELDS_PER_DAY;
+        match self.fields.get_mut(field) {
+            Some(e) => e.add(c),
+            None if full => self.dropped += 1,
+            None => {
+                self.fields.insert(field.to_string(), c.clone());
+            }
+        }
+    }
+
+    /// Add `n` co-occurrences to pair key `key`, within [`MAX_PAIRS_PER_DAY`].
+    pub fn add_pair(&mut self, key: &str, n: u64) {
+        let full = self.pairs.len() >= MAX_PAIRS_PER_DAY;
+        match self.pairs.get_mut(key) {
+            Some(c) => *c += n,
+            None if full => self.dropped += 1,
+            None => {
+                self.pairs.insert(key.to_string(), n);
+            }
+        }
+    }
+
+    /// Add every counter of `o` (same day) to this bucket.
+    pub fn merge(&mut self, o: &DayBucket) {
+        self.filtered_queries += o.filtered_queries;
+        self.dropped += o.dropped;
+        self.opened += o.opened;
+        self.open_ms += o.open_ms;
+        self.ingest_bytes += o.ingest_bytes;
+        for (f, c) in &o.fields {
+            self.add_field(f, c);
+        }
+        for (k, n) in &o.pairs {
+            self.add_pair(k, *n);
+        }
+    }
+}
+
+/// One search, as the learner records it.
+#[derive(Debug, Clone, Default)]
+pub struct SearchObservation<'a> {
+    /// Fields filtered on in prunable positions (base names).
+    pub fields: &'a [String],
+    /// Fields the search sorted by (base names), recorded as `sort:<f>`.
+    pub sort_fields: &'a [String],
+    pub opened: u64,
+    pub wasted: u64,
+    pub matched: u64,
+    /// Documents in the namespace (`docs_total`).
+    pub total: u64,
+    /// The page size `k` (what a sorted search needs found).
+    pub k: u64,
+    /// Wall ms of this search's segment opens.
+    pub open_ms: f64,
+}
+
+/// The pair key of fields `a` and `b` (order-free).
+pub fn pair_key(a: &str, b: &str) -> String {
     if a <= b {
         format!("{a}\u{1f}{b}")
     } else {
@@ -108,7 +221,7 @@ fn pair_key(a: &str, b: &str) -> String {
 }
 
 /// The day buckets of one namespace.
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct NamespaceEvidence {
     pub first_day: Option<i64>,
     pub days: VecDeque<DayBucket>,
@@ -127,59 +240,120 @@ impl NamespaceEvidence {
         wasted: u64,
         matched: u64,
     ) {
-        if fields.is_empty() {
-            return;
-        }
-        let day = now_ms.div_euclid(cfg.day_ms.max(1));
-        self.first_day.get_or_insert(day);
-        if self.days.back().is_none_or(|b| b.day != day) {
-            self.days.push_back(DayBucket {
-                day,
+        self.observe_search(
+            now_ms,
+            cfg,
+            &SearchObservation {
+                fields,
+                opened,
+                wasted,
+                matched,
                 ..Default::default()
-            });
-        }
+            },
+        );
+    }
+
+    /// The bucket of `now_ms`'s day, created (and the window trimmed) when
+    /// it is new.
+    fn bucket(&mut self, now_ms: i64, cfg: &LearnerConfig) -> Option<&mut DayBucket> {
+        let day = now_ms.div_euclid(cfg.day_ms.max(1));
+        self.bucket_of_day(day, cfg)
+    }
+
+    /// The bucket of `day`; `None` when `day` is already outside the kept
+    /// window (older than the newest bucket by `keep` days).
+    fn bucket_of_day(&mut self, day: i64, cfg: &LearnerConfig) -> Option<&mut DayBucket> {
         let keep = cfg.score_window_days.max(cfg.min_evidence_days).max(1) as i64;
-        while self.days.front().is_some_and(|b| b.day <= day - keep) {
+        let newest = self.days.back().map_or(day, |b| b.day.max(day));
+        if day <= newest - keep {
+            return None;
+        }
+        self.first_day = Some(self.first_day.map_or(day, |f| f.min(day)));
+        while self.days.front().is_some_and(|b| b.day <= newest - keep) {
             self.days.pop_front();
         }
-        let bucket = self.days.back_mut().expect("pushed");
-        bucket.filtered_queries += 1;
-        for f in fields {
-            let full = bucket.fields.len() >= MAX_FIELDS_PER_DAY;
-            match bucket.fields.get_mut(f) {
-                Some(c) => {
-                    c.queries += 1;
-                    c.opened += opened;
-                    c.wasted += wasted;
-                    c.matched += matched;
-                }
-                None if full => bucket.dropped += 1,
-                None => {
-                    bucket.fields.insert(
-                        f.clone(),
-                        FieldDay {
-                            queries: 1,
-                            opened,
-                            wasted,
-                            matched,
-                        },
-                    );
-                }
-            }
+        let at = self.days.partition_point(|b| b.day < day);
+        if self.days.get(at).is_none_or(|b| b.day != day) {
+            self.days.insert(
+                at,
+                DayBucket {
+                    day,
+                    ..Default::default()
+                },
+            );
         }
-        let n = fields.len().min(MAX_PAIR_FIELDS_PER_SEARCH);
+        Some(&mut self.days[at])
+    }
+
+    /// One search (filtered and/or sorted). A search with neither records
+    /// nothing.
+    pub fn observe_search(&mut self, now_ms: i64, cfg: &LearnerConfig, s: &SearchObservation) {
+        if s.fields.is_empty() && s.sort_fields.is_empty() {
+            return;
+        }
+        let Some(bucket) = self.bucket(now_ms, cfg) else {
+            return;
+        };
+        bucket.opened += s.opened;
+        bucket.open_ms += s.open_ms.max(0.0);
+        if !s.fields.is_empty() {
+            bucket.filtered_queries += 1;
+        }
+        for f in s.fields {
+            bucket.add_field(
+                f,
+                &FieldDay {
+                    queries: 1,
+                    opened: s.opened,
+                    wasted: s.wasted,
+                    matched: s.matched,
+                    total: s.total,
+                },
+            );
+        }
+        for f in s.sort_fields {
+            bucket.add_field(
+                &format!("{SORT_PREFIX}{f}"),
+                &FieldDay {
+                    queries: 1,
+                    opened: s.opened,
+                    wasted: 0,
+                    matched: s.k.min(s.matched),
+                    total: s.total,
+                },
+            );
+        }
+        let n = s.fields.len().min(MAX_PAIR_FIELDS_PER_SEARCH);
         for i in 0..n {
             for j in i + 1..n {
-                let k = pair_key(&fields[i], &fields[j]);
-                let full = bucket.pairs.len() >= MAX_PAIRS_PER_DAY;
-                match bucket.pairs.get_mut(&k) {
-                    Some(c) => *c += 1,
-                    None if full => bucket.dropped += 1,
-                    None => {
-                        bucket.pairs.insert(k, 1);
-                    }
-                }
+                bucket.add_pair(&pair_key(&s.fields[i], &s.fields[j]), 1);
             }
+        }
+    }
+
+    /// `bytes` freshly flushed bytes entered compaction now.
+    pub fn record_ingest(&mut self, now_ms: i64, cfg: &LearnerConfig, bytes: u64) {
+        if bytes > 0 {
+            if let Some(b) = self.bucket(now_ms, cfg) {
+                b.ingest_bytes += bytes;
+            }
+        }
+    }
+
+    /// Add a whole day bucket (from the store, or deltas being put back).
+    pub fn add_bucket(&mut self, cfg: &LearnerConfig, b: &DayBucket) {
+        if let Some(own) = self.bucket_of_day(b.day, cfg) {
+            own.merge(b);
+        }
+    }
+
+    /// Add every bucket of `other`.
+    pub fn merge(&mut self, cfg: &LearnerConfig, other: &NamespaceEvidence) {
+        for b in &other.days {
+            self.add_bucket(cfg, b);
+        }
+        if let Some(f) = other.first_day {
+            self.first_day = Some(self.first_day.map_or(f, |s| s.min(f)));
         }
     }
 
@@ -194,12 +368,11 @@ impl NamespaceEvidence {
         let mut t = WindowTotals::default();
         for b in self.window(now_ms, cfg) {
             t.filtered_queries += b.filtered_queries;
+            t.opened += b.opened;
+            t.open_ms += b.open_ms;
+            t.ingest_bytes += b.ingest_bytes;
             for (f, c) in &b.fields {
-                let e = t.fields.entry(f.clone()).or_default();
-                e.queries += c.queries;
-                e.opened += c.opened;
-                e.wasted += c.wasted;
-                e.matched += c.matched;
+                t.fields.entry(f.clone()).or_default().add(c);
             }
             for (k, n) in &b.pairs {
                 *t.pairs.entry(k.clone()).or_default() += n;
@@ -214,9 +387,19 @@ pub struct WindowTotals {
     pub filtered_queries: u64,
     pub fields: BTreeMap<String, FieldDay>,
     pub pairs: BTreeMap<String, u64>,
+    /// Opens of the recorded searches and their wall ms.
+    pub opened: u64,
+    pub open_ms: f64,
+    /// Freshly flushed bytes that entered compaction in the window.
+    pub ingest_bytes: u64,
 }
 
 impl WindowTotals {
+    /// Measured wall ms of one segment open in the window, if any opened.
+    pub fn ms_per_open(&self) -> Option<f64> {
+        (self.opened > 0 && self.open_ms > 0.0).then(|| self.open_ms / self.opened as f64)
+    }
+
     fn score(&self, key: &[String]) -> u64 {
         key.iter()
             .map(|f| self.fields.get(f).map_or(0, |c| c.wasted))
@@ -228,7 +411,9 @@ impl WindowTotals {
 /// Measured costs the payback rule prices a change with.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Costs {
-    /// Wall ms one opened segment costs a search (EWMA, query side).
+    /// Wall ms one opened segment costs a search: a fallback, used only
+    /// when the evidence window measured no open
+    /// ([`WindowTotals::ms_per_open`] wins).
     pub open_ms: Option<f64>,
     /// Compaction wall ms per byte written (EWMA, indexer side).
     pub rewrite_ms_per_byte: Option<f64>,
@@ -262,7 +447,7 @@ fn regression_opens(totals: &WindowTotals, key: &[String], segments: u64) -> f64
     totals
         .fields
         .iter()
-        .filter(|(f, _)| !key.contains(f))
+        .filter(|(f, _)| !key.iter().any(|k| k == base_name(f)))
         .map(|(_, c)| {
             if c.queries == 0 {
                 return 0.0;
@@ -274,7 +459,7 @@ fn regression_opens(totals: &WindowTotals, key: &[String], segments: u64) -> f64
         .sum()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
     /// A declared key or `disabled` is in place: never replaced.
@@ -296,7 +481,7 @@ pub enum Outcome {
 }
 
 /// One evaluation, for the explain endpoint and logs.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Evaluation {
     pub at_ms: i64,
     pub outcome: Outcome,
@@ -315,10 +500,20 @@ pub struct Evaluation {
     pub regression_opens_per_day: f64,
     pub predicted_saving_ms_per_day: Option<f64>,
     pub rewrite_cost_ms: Option<f64>,
+    /// Freshly flushed bytes per day entering compaction (window mean).
+    #[serde(default)]
+    pub ingest_bytes_per_day: f64,
+    /// Extra compaction ms per day the key costs for ever: ingest x
+    /// (levelled WA - [`ARRIVAL_WA`]) x ms per byte (0 when a key is
+    /// already in place: its WA is paid today).
+    #[serde(default)]
+    pub recurring_cost_ms_per_day: Option<f64>,
 }
 
-/// Per-namespace learner memory between evaluations.
-#[derive(Debug, Clone, Default, Serialize)]
+/// Per-namespace learner memory between evaluations (persisted as JSON by
+/// the server, so every field is `serde(default)`-tolerant).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LearnerState {
     pub last_eval_day: Option<i64>,
     pub challenger: Vec<String>,
@@ -358,6 +553,8 @@ pub fn evaluate(
         regression_opens_per_day: 0.0,
         predicted_saving_ms_per_day: None,
         rewrite_cost_ms: None,
+        ingest_bytes_per_day: 0.0,
+        recurring_cost_ms_per_day: None,
     };
     let done = |state: &mut LearnerState, eval: Evaluation| {
         state.last = Some(eval.clone());
@@ -444,15 +641,29 @@ pub fn evaluate(
         eval.outcome = Outcome::Debt;
         return done(state, eval);
     }
-    let (Some(open_ms), Some(ms_per_byte)) = (costs.open_ms, costs.rewrite_ms_per_byte) else {
+    eval.ingest_bytes_per_day = totals.ingest_bytes as f64 / window_days;
+    let (Some(open_ms), Some(ms_per_byte)) = (
+        totals.ms_per_open().or(costs.open_ms),
+        costs.rewrite_ms_per_byte,
+    ) else {
         eval.outcome = Outcome::NoCost;
         return done(state, eval);
     };
     let saving = eval.predicted_opens_saved_per_day * open_ms;
     let cost = costs.namespace_bytes as f64 * costs.rewrite_wa.max(1.0) * ms_per_byte;
+    // Recurring: with no key today every ingested byte pays ARRIVAL_WA;
+    // under the key it pays the levelled WA, for ever.
+    let extra_wa = if eval.incumbent.is_empty() {
+        (costs.rewrite_wa - ARRIVAL_WA).max(0.0)
+    } else {
+        0.0
+    };
+    let recurring = eval.ingest_bytes_per_day * extra_wa * ms_per_byte;
     eval.predicted_saving_ms_per_day = Some(saving);
     eval.rewrite_cost_ms = Some(cost);
-    if saving <= 0.0 || saving * (cfg.payback_days as f64) < cost {
+    eval.recurring_cost_ms_per_day = Some(recurring);
+    let net = saving - recurring;
+    if net <= 0.0 || net * (cfg.payback_days as f64) < cost {
         eval.outcome = Outcome::NoPayback;
         return done(state, eval);
     }
@@ -695,6 +906,163 @@ mod tests {
             assert!(b.fields.len() <= MAX_FIELDS_PER_DAY);
             assert!(b.pairs.len() <= MAX_PAIRS_PER_DAY);
         }
+    }
+
+    /// Phase C (review c): a key whose re-sort pays back once can still be
+    /// net-harmful when the namespace ingests a lot: every new byte then
+    /// pays the levelled WA instead of arrival's 2.0, for ever.
+    #[test]
+    fn a_write_heavy_namespace_does_not_get_a_net_harmful_key() {
+        let c = cfg();
+        let mut ev = NamespaceEvidence::default();
+        for d in 0..8 {
+            for q in 0..40 {
+                ev.observe(d * 1000 + q, &c, &s(&["a"]), 12, 10, 50);
+            }
+        }
+        let run = |ev: &NamespaceEvidence| {
+            let mut st = LearnerState {
+                challenger: s(&["a"]),
+                streak: 5,
+                ..Default::default()
+            };
+            evaluate(&mut st, ev, None, &costs(), 7 * 1000 + 999, &c)
+        };
+        let quiet = run(&ev);
+        assert_eq!(quiet.outcome, Outcome::Apply, "{quiet:?}");
+        assert_eq!(quiet.recurring_cost_ms_per_day, Some(0.0));
+        // 400 opens/day saved x 1 ms = 400 ms/day. 200 MB/day ingested x
+        // (5.0 - 2.0) x 1e-6 ms/B = 600 ms/day extra compaction: net < 0.
+        let mut heavy = ev.clone();
+        for d in 4..8 {
+            heavy.record_ingest(d * 1000 + 500, &c, 200_000_000);
+        }
+        let e = run(&heavy);
+        assert!(
+            (e.ingest_bytes_per_day - 200_000_000.0).abs() < 1.0,
+            "{e:?}"
+        );
+        assert!((e.recurring_cost_ms_per_day.unwrap() - 600.0).abs() < 0.01);
+        assert_eq!(e.outcome, Outcome::NoPayback, "{e:?}");
+    }
+
+    /// Phase C (review d): top-k searches sorted by `ts` that open one
+    /// segment today are scattered by a key on `a` (`k` = 30 over 20
+    /// segments opens ~15): the regression blocks the key; a key on `ts`
+    /// itself is not charged.
+    #[test]
+    fn a_key_that_would_scatter_sorted_top_k_searches_is_not_applied() {
+        let c = cfg();
+        let mut ev = NamespaceEvidence::default();
+        let ts = s(&["ts"]);
+        for d in 0..8 {
+            for q in 0..40 {
+                ev.observe(d * 1000 + q, &c, &s(&["a"]), 12, 10, 50);
+                for _ in 0..2 {
+                    ev.observe_search(
+                        d * 1000 + q,
+                        &c,
+                        &SearchObservation {
+                            sort_fields: &ts,
+                            opened: 1,
+                            matched: 10_000,
+                            k: 30,
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+        }
+        let t = ev.totals(7 * 1000 + 999, &c);
+        assert_eq!(
+            t.fields["sort:ts"].matched,
+            4 * 80 * 30,
+            "k, not total hits"
+        );
+        assert_eq!(
+            t.filtered_queries,
+            4 * 40,
+            "sorted-only searches are not filtered"
+        );
+        let mut st = LearnerState {
+            challenger: s(&["a"]),
+            streak: 5,
+            ..Default::default()
+        };
+        let e = evaluate(&mut st, &ev, None, &costs(), 7 * 1000 + 999, &c);
+        assert_eq!(e.candidate, s(&["a"]), "sort: never a candidate");
+        assert!(e.regression_opens_per_day > 0.0);
+        assert_eq!(e.outcome, Outcome::NoPayback, "{e:?}");
+        // `sort:ts` is not charged to a key on `ts` itself.
+        assert_eq!(regression_opens(&t, &s(&["a", "ts"]), 20), 0.0);
+    }
+
+    /// Opens are priced by the open wall time the window measured, not by
+    /// scoring time or the fallback.
+    #[test]
+    fn ms_per_open_comes_from_the_evidence() {
+        let c = cfg();
+        let mut ev = NamespaceEvidence::default();
+        let f = s(&["a"]);
+        ev.observe_search(
+            10,
+            &c,
+            &SearchObservation {
+                fields: &f,
+                opened: 4,
+                open_ms: 2.0,
+                ..Default::default()
+            },
+        );
+        assert_eq!(ev.totals(999, &c).ms_per_open(), Some(0.5));
+        assert_eq!(
+            NamespaceEvidence::default().totals(999, &c).ms_per_open(),
+            None
+        );
+    }
+
+    /// Deltas merged bucket by bucket equal the same searches observed in
+    /// one place (the flush / re-merge path), and old days are dropped.
+    #[test]
+    fn merging_deltas_equals_observing_in_one_place() {
+        let c = cfg();
+        let (mut one, mut a, mut b) =
+            <(NamespaceEvidence, NamespaceEvidence, NamespaceEvidence)>::default();
+        for d in 0..6 {
+            for q in 0..10i64 {
+                let f = if q % 3 == 0 {
+                    s(&["x", "y"])
+                } else {
+                    s(&["y"])
+                };
+                one.observe(d * 1000 + q, &c, &f, 3, 1, 7);
+                if q % 2 == 0 { &mut a } else { &mut b }.observe(d * 1000 + q, &c, &f, 3, 1, 7);
+            }
+        }
+        let mut merged = NamespaceEvidence::default();
+        merged.merge(&c, &a);
+        merged.merge(&c, &b);
+        assert_eq!(merged.days, one.days);
+        assert_eq!(merged.totals(5999, &c), one.totals(5999, &c));
+        // A day already outside the window is not resurrected.
+        let mut stale = NamespaceEvidence::default();
+        stale.observe(0, &c, &s(&["y"]), 1, 1, 1);
+        merged.merge(&c, &stale);
+        assert_eq!(merged.days, one.days);
+    }
+
+    #[test]
+    fn learner_state_round_trips_as_json() {
+        let c = cfg();
+        let (mut ev, mut st, mut layout) = Default::default();
+        drive(&mut ev, &mut st, &mut layout, 0, 5, &["a"], &c);
+        assert!(st.last.is_some());
+        let json = serde_json::to_string(&st).unwrap();
+        let back: LearnerState = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, st);
+        // Unknown/missing fields are tolerated (older or newer writers).
+        let partial: LearnerState = serde_json::from_str(r#"{"streak":1,"x":2}"#).unwrap();
+        assert_eq!(partial.streak, 1);
     }
 
     #[test]
