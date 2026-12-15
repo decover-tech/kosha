@@ -64,17 +64,20 @@ spec:
             periodSeconds: 5
             failureThreshold: 2
           env:
-            # Parsed-segment cache (RAM) sized for 64 GiB r6i.2xlarge nodes so
-            # 776-segment mega-matters (Haven Health) stay resident without
-            # LRU thrashing. Preserves SC (32) + C (4) <= W (40) <= limit (56).
+            # Parsed-segment cache (RAM) on 64 GiB r6i.2xlarge nodes. Preserves
+            # SC (28) + C (4) <= W (32) <= limit (56). W was 40: measured prod
+            # query pods held 51 GiB of live jemalloc allocations (limit 56)
+            # because ~11 GiB of query/hydration working memory is not counted
+            # by the live ledger, leaving ~5 GiB before an OOM kill. W=32 leaves
+            # ~24 GiB for that untracked memory + process baseline.
             - name: KOSHA_SEGMENT_CACHE_MAX_BYTES
-              value: "34359738368"
+              value: "30064771072"
             # Disk cache on the pod's EBS volume (100Gi, below).
             - name: KOSHA_CACHE_MAX_BYTES
               value: "68719476736"
             # Live-bytes admission watermark (RAM): queue/429 instead of OOM.
             - name: KOSHA_SEGMENT_LIVE_MAX_BYTES
-              value: "42949672960"
+              value: "34359738368"
             - name: KOSHA_VECTOR_POSTINGS_CACHE_MAX_BYTES
               value: "4294967296"
             # No KOSHA_WARMUP_NAMESPACES on purpose: Decover keeps every
