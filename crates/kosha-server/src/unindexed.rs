@@ -847,6 +847,13 @@ pub struct SearchView {
     /// A strong search served as eventual, and why — see
     /// [`kosha_core::SearchResult::consistency_fallback`].
     pub fallback: Option<String>,
+    /// How long a strong search waited for the writer's tail and this
+    /// node's manifest to agree on a version (`KOSHA_STRONG_PUBLICATION_WAIT_MS`):
+    /// from the first attempt that found them apart until the view was
+    /// settled or served as a fallback. Zero when the first attempt agreed,
+    /// and under `eventual`. Summed across the shards of a sharded
+    /// namespace, which are resolved one after another.
+    pub publication_wait: Duration,
 }
 
 impl SearchView {
@@ -1223,6 +1230,7 @@ impl AppState {
                 base: merged,
                 tails: Vec::new(),
                 fallback: None,
+                publication_wait: Duration::ZERO,
             }));
         }
         // Each shard's snapshot and tail, then one merged view over the
@@ -1232,10 +1240,12 @@ impl AppState {
         let mut searched: Vec<Option<Arc<Manifest>>> = Vec::with_capacity(shard_ids.len());
         let mut tails = Vec::new();
         let mut fallback = None;
+        let mut publication_wait = Duration::ZERO;
         let mut snapshots = Vec::new();
         for shard in &shard_ids {
             match self.namespace_view(shard, consistency, allow_inline, None)? {
                 Some(view) => {
+                    publication_wait += view.publication_wait;
                     snapshots.extend(view.snapshots);
                     bases.push(Some(view.base));
                     searched.push(Some(view.search));
@@ -1268,6 +1278,7 @@ impl AppState {
             search,
             tails,
             fallback,
+            publication_wait,
         }))
     }
 
@@ -1325,10 +1336,40 @@ impl AppState {
             base,
             tails: Vec::new(),
             fallback: None,
+            publication_wait: Duration::ZERO,
         };
         if consistency == Consistency::Eventual {
             return Ok(self.indexer.manifest_shared(namespace).map(plain));
         }
+        let view = self.strong_namespace_view(namespace, allow_inline, required, &plain);
+        if let Ok(Some(view)) = &view {
+            self.metrics
+                .record_publication_wait(view.publication_wait.as_secs_f64());
+        }
+        view
+    }
+
+    /// The `Strong` half of [`Self::namespace_view`]: retries until the
+    /// writer's tail and this node's manifest agree on a version, and
+    /// stamps the time that took on the view
+    /// ([`SearchView::publication_wait`]).
+    fn strong_namespace_view(
+        &self,
+        namespace: &NamespaceId,
+        allow_inline: bool,
+        required: Option<&ReadToken>,
+        plain: &dyn Fn(Arc<Manifest>) -> SearchView,
+    ) -> Result<Option<SearchView>, String> {
+        // Set by the first attempt that found the two versions apart.
+        let mut waiting_since: Option<std::time::Instant> = None;
+        let waited =
+            |since: Option<std::time::Instant>| since.map_or(Duration::ZERO, |t| t.elapsed());
+        let stamp = |view: Result<SearchView, String>, since: Option<std::time::Instant>| {
+            view.map(|mut view| {
+                view.publication_wait = waited(since);
+                Some(view)
+            })
+        };
         let mut last_mismatch = None;
         let deadline = std::time::Instant::now() + publication_wait();
         let mut attempt = 0u32;
@@ -1352,7 +1393,7 @@ impl AppState {
                     ));
                 }
                 if ReadSnapshot::from_manifest(namespace.clone(), &base).covers(token) {
-                    return Ok(Some(plain(base)));
+                    return stamp(Ok(plain(base)), waiting_since);
                 }
             }
             let cached = if allow_inline {
@@ -1394,6 +1435,7 @@ impl AppState {
                         .into_raw()
                 })?;
             if tail.stale || tail.manifest_version != base.version {
+                waiting_since.get_or_insert_with(std::time::Instant::now);
                 last_mismatch = Some((tail.manifest_version, base.version));
                 if self.ingest_host.is_some() {
                     // The writer is ahead (a flush or delete published) or
@@ -1415,6 +1457,7 @@ impl AppState {
             }
             snapshot.tail_fingerprint = Some(tail.fingerprint.clone());
             if required.is_some_and(|token| !snapshot.covers(token)) {
+                waiting_since.get_or_insert_with(std::time::Instant::now);
                 last_mismatch = Some((tail.manifest_version, base.version));
                 // Publication can advance without changing the cached tail's
                 // data. Refresh both sides before retrying its coverage proof.
@@ -1427,9 +1470,10 @@ impl AppState {
             if tail.not_modified {
                 match cached {
                     Some(cached) if cached.fingerprint == tail.fingerprint => {
-                        return self
-                            .view_with_tail(namespace, base, cached, snapshot)
-                            .map(Some);
+                        return stamp(
+                            self.view_with_tail(namespace, base, cached, snapshot),
+                            waiting_since,
+                        );
                     }
                     // Evicted meanwhile: ask again for the full tail.
                     _ => continue,
@@ -1439,13 +1483,14 @@ impl AppState {
                 self.drop_cached_tail(namespace);
                 let mut view = plain(base);
                 view.snapshots[0].coverage = snapshot;
-                return Ok(Some(view));
+                return stamp(Ok(view), waiting_since);
             }
             if allow_inline && tail.documents.len() <= inline_tail_scan_max_docs() {
                 let inline = self.install_inline_tail(namespace, tail);
-                return self
-                    .view_with_tail(namespace, base, inline, snapshot)
-                    .map(Some);
+                return stamp(
+                    self.view_with_tail(namespace, base, inline, snapshot),
+                    waiting_since,
+                );
             }
             let built = self.install_tail(namespace, &base, tail).map_err(|e| {
                 crate::server_error(
@@ -1456,11 +1501,25 @@ impl AppState {
                     &e,
                 )
             })?;
-            return self
-                .view_with_tail(namespace, base, built, snapshot)
-                .map(Some);
+            return stamp(
+                self.view_with_tail(namespace, base, built, snapshot),
+                waiting_since,
+            );
         }
         if required.is_some() {
+            // The slowest strong read of all: it waited out the whole limit
+            // and answers 503, so `namespace_view` (which records settled
+            // views) and the `search timing:` line (which needs a response)
+            // never see it. Record the wait here.
+            let waited = waited(waiting_since);
+            self.metrics.record_publication_wait(waited.as_secs_f64());
+            self.metrics.record_read_after_unavailable();
+            println!(
+                "strong read unavailable: ns={} publication_wait_ms={:.1} reason=read_after{}",
+                namespace.0,
+                waited.as_secs_f64() * 1e3,
+                crate::request_id()
+            );
             return Err(crate::ApiError::new(
                 crate::ErrorCode::Unavailable,
                 "read_after coverage is not available before the publication wait deadline",
@@ -1487,7 +1546,9 @@ impl AppState {
                     namespace.0
                 )
             });
+        self.metrics.record_consistency_fallback();
         let mut view = plain(base);
+        view.publication_wait = waited(waiting_since);
         view.fallback = Some(format!(
             "eventual: the writer of '{}' is at manifest version {writer} and this node \
              searches version {local} (a publication is in progress or failing); \
@@ -1517,6 +1578,7 @@ impl AppState {
             search,
             tails: vec![tail],
             fallback: None,
+            publication_wait: Duration::ZERO,
         })
     }
 

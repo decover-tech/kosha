@@ -735,6 +735,13 @@ pub(crate) struct Metrics {
     phase_queue: AtomicHistogram,
     phase_hydrate: AtomicHistogram,
     phase_score: AtomicHistogram,
+    /// `kosha_strong_publication_wait_seconds` (see
+    /// [`Metrics::record_publication_wait`]).
+    publication_wait: AtomicHistogram,
+    /// `kosha_strong_read_fallbacks_total`.
+    consistency_fallbacks: Counter,
+    /// `kosha_strong_read_unavailable_total`.
+    read_after_unavailable: Counter,
     queue_rejections: Counter,
     recall_samples: Counter,
     pinned_fallbacks: Counter,
@@ -812,11 +819,34 @@ impl Metrics {
         let (phase_queue, phase_hydrate, phase_score) =
             (phase("queue"), phase("hydrate"), phase("score"));
 
+        let publication_wait = AtomicHistogram::default();
+        registry.register(
+            "kosha_strong_publication_wait_seconds",
+            "Time each strong read (per namespace or shard view) waited for the writer's \
+             unindexed tail and this node's manifest to agree on a version; 0 when they agreed \
+             at once. Includes read_after reads that timed out with 503",
+            publication_wait.clone(),
+        );
+
         let counter = |registry: &mut Registry, name: &str, help: &str| {
             let c = Counter::default();
             registry.register(name, help, c.clone());
             c
         };
+        let consistency_fallbacks = counter(
+            &mut registry,
+            "kosha_strong_read_fallbacks",
+            "Strong namespace (or shard) views served from the published manifest without the \
+             writer's unindexed tail after KOSHA_STRONG_PUBLICATION_WAIT_MS \
+             (diagnostics.consistency_fallback); a sharded search counts once per shard that \
+             fell back",
+        );
+        let read_after_unavailable = counter(
+            &mut registry,
+            "kosha_strong_read_unavailable",
+            "read_after searches answered 503 read_snapshot_unavailable because the token was \
+             not covered within KOSHA_STRONG_PUBLICATION_WAIT_MS",
+        );
         let queue_rejections = counter(
             &mut registry,
             "kosha_search_queue_rejections",
@@ -990,6 +1020,9 @@ impl Metrics {
             phase_queue,
             phase_hydrate,
             phase_score,
+            publication_wait,
+            consistency_fallbacks,
+            read_after_unavailable,
             queue_rejections,
             recall_samples,
             pinned_fallbacks,
@@ -1103,6 +1136,24 @@ impl Metrics {
             self.knn_degraded_segments
                 .inc_by(u64::from(knn_degraded_segments));
         }
+    }
+
+    /// How long one strong namespace (or shard) view waited for the
+    /// writer and this node to agree on a manifest version, 0 included.
+    pub(crate) fn record_publication_wait(&self, secs: f64) {
+        self.publication_wait.observe_secs(secs);
+    }
+
+    /// One strong namespace (or shard) view served as eventual
+    /// (`consistency_fallback`).
+    pub(crate) fn record_consistency_fallback(&self) {
+        self.consistency_fallbacks.inc();
+    }
+
+    /// One `read_after` search refused with 503 `read_snapshot_unavailable`
+    /// after the publication wait.
+    pub(crate) fn record_read_after_unavailable(&self) {
+        self.read_after_unavailable.inc();
     }
 
     /// One kNN search answered 503 `knn_segments_unavailable`.
