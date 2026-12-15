@@ -399,7 +399,11 @@ impl CompactResult {
 pub struct MergePlan {
     pub inputs: Vec<ManifestEntry>,
     /// G2 phase B: how a clustered merge orders and places its outputs.
-    /// `None` = today's merge (one output, input order).
+    /// `None` = today's merge (one output, input order). A plan with a
+    /// layout is **all-or-nothing**: `compact_planned` merges every input or
+    /// none, and memory admission (C3) must not trim it; its memory bound
+    /// is one output's writer, not the sum of inputs (`outputs_bound`, see
+    /// `clustered_merge`).
     pub layout: Option<crate::layout_compaction::PlanLayout>,
 }
 

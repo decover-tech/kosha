@@ -22516,9 +22516,16 @@ fn compaction_pass_with(
         // A branch's inherited inputs live under their home namespace's
         // prefix (#208). An input with no live document is dropped without
         // being read, so it is not hydrated.
+        // A trivial move (G2 phase B) only relabels manifest entries: it
+        // reads no input, so nothing is hydrated.
+        let relabel = plan
+            .layout
+            .as_ref()
+            .is_some_and(|l| l.kind == kosha_write::layout_compaction::PlanKind::Move);
         let paths: Vec<PathBuf> = plan
             .inputs
             .iter()
+            .filter(|_| !relabel)
             .filter(|e| !kosha_write::is_fully_deleted(e, manifest.tombstones.get(&e.segment_id)))
             .map(|e| manifest.segment_dir(&state.data_dir, ns, &e.segment_id))
             .collect();

@@ -218,7 +218,7 @@ where
     if let Some(e) = heavy.first() {
         let bytes = segment_bytes(&e.segment_id);
         if bytes.is_some() {
-            return Some(MergePlan::new(vec![(*e).clone()]));
+            return Some(arrival_plan(vec![(*e).clone()]));
         }
     }
 
@@ -263,11 +263,23 @@ where
                 inputs.push((*e).clone());
             }
             if inputs.len() >= policy.min_mergeable_segments.max(2) {
-                return Some(MergePlan::new(inputs));
+                return Some(arrival_plan(inputs));
             }
         }
     }
     None
+}
+
+fn arrival_plan(inputs: Vec<ManifestEntry>) -> MergePlan {
+    MergePlan {
+        inputs,
+        layout: Some(PlanLayout {
+            kind: PlanKind::Arrival,
+            epoch: 0,
+            target_level: 0,
+            target_bytes: 0,
+        }),
+    }
 }
 
 /// `needs_compaction` under the arrival selector: exactly "a plan exists",
@@ -723,6 +735,10 @@ pub fn levelled_needs_compaction(manifest: &Manifest, policy: &CompactionPolicy)
 /// What a clustered plan does with its inputs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlanKind {
+    /// Arrival-neighbour merge: today's merge (input order, one output),
+    /// but planned all-or-nothing: dropping an input would join segments
+    /// that are not neighbours.
+    Arrival,
     /// Sorted k-way merge into key-contiguous outputs at `target_level`.
     Merge,
     /// Trivial move: relabel the inputs to `target_level`, no rewrite.
@@ -988,6 +1004,7 @@ pub(crate) mod wa_sim {
                 match plan
                     .layout
                     .as_ref()
+                    .filter(|l| l.kind != PlanKind::Arrival)
                     .map(|l| (l.kind, l.target_level, l.target_bytes))
                 {
                     Some((PlanKind::Move, level, _)) => {

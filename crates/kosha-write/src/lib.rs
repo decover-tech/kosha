@@ -5471,6 +5471,32 @@ impl Indexer {
         self.compact_with_selector(
             namespace,
             |manifest, seg_dir| {
+                // G2 phase B plans are all-or-nothing: every planned input
+                // must still be listed (and, unless the plan only relabels,
+                // on local disk). Merging a subset would break a level's
+                // non-overlap or join non-neighbours; nothing is merged and
+                // the caller retries.
+                if let Some(pl) = plan.layout.as_ref() {
+                    let relabel = pl.kind == layout_compaction::PlanKind::Move;
+                    let mut inputs = Vec::with_capacity(plan.inputs.len());
+                    for planned in &plan.inputs {
+                        let entry = manifest
+                            .segments
+                            .iter()
+                            .find(|e| e.segment_id == planned.segment_id)?;
+                        if !relabel
+                            && !is_fully_deleted(entry, manifest.tombstones.get(&entry.segment_id))
+                            && !seg_dir(&entry.segment_id).exists()
+                        {
+                            return None;
+                        }
+                        inputs.push(entry.clone());
+                    }
+                    return (!inputs.is_empty()).then_some(MergePlan {
+                        inputs,
+                        layout: plan.layout.clone(),
+                    });
+                }
                 let inputs: Vec<ManifestEntry> = plan
                     .inputs
                     .iter()
@@ -5636,7 +5662,11 @@ impl Indexer {
         fail::fail_point!("compaction.planned");
 
         // G2 phase B: a clustered plan (levels, trivial move, rewrite).
-        if let Some(pl) = plan.layout.clone() {
+        if let Some(pl) = plan
+            .layout
+            .clone()
+            .filter(|l| l.kind != layout_compaction::PlanKind::Arrival)
+        {
             return self.compact_clustered(
                 namespace,
                 &handle,
@@ -8005,6 +8035,27 @@ impl Indexer {
                 .cloned()
                 .collect();
             segments.extend(added);
+            // G2 phase B: a trivial move only deepens a segment's level
+            // (same epoch, same rows), and only the namespace's compactor
+            // moves segments, so for a segment both sides list the deeper
+            // level is the newer placement: keep this writer's unpublished
+            // move across a rebase onto a remote flush.
+            let local_levels: HashMap<&SegmentId, &kosha_core::layout::LevelTag> = state
+                .manifest
+                .segments
+                .iter()
+                .filter_map(|l| l.level.as_ref().map(|t| (&l.segment_id, t)))
+                .collect();
+            for entry in &mut segments {
+                let Some(local) = local_levels.get(&entry.segment_id) else {
+                    continue;
+                };
+                if let Some(remote_tag) = entry.level.as_mut() {
+                    if remote_tag.epoch == local.epoch && local.level > remote_tag.level {
+                        remote_tag.level = local.level;
+                    }
+                }
+            }
 
             let mut tombstones: HashMap<SegmentId, HashSet<u32>> = HashMap::new();
             let mut footer_crc32 = HashMap::new();
@@ -14472,6 +14523,233 @@ mod tests {
         assert!(segment_ids(&rebased).is_disjoint(&segment_ids(&base)));
         assert_eq!(rebased.segments.len(), 2);
         assert_eq!(live_versions(&compactor_dir, &ns, &rebased), expected);
+        let published = commit(&compactor, &ns);
+        assert_eq!(live_versions(&compactor_dir, &ns, &published), expected);
+        let _ = std::fs::remove_dir_all(ingest_dir);
+        let _ = std::fs::remove_dir_all(compactor_dir);
+    }
+
+    /// G2 phase B on the production path: the indexer plans a clustered
+    /// job from remote sizes (`plan_merge_group`), merges it with
+    /// `compact_planned` into several outputs, and loses the CAS to the
+    /// ingest writer, which meanwhile upserted documents inside the job's
+    /// inputs, deleted one, and flushed new rows. The rebase carries every
+    /// remote delete and upsert tombstone onto the output that holds the
+    /// document (multi-output RC3 remap); nothing is lost or resurrected.
+    /// Then, on the published state: a one-segment trivial move publishes
+    /// without reading any segment (inputs absent from local disk), and a
+    /// lone legacy segment is rewritten by a one-input plan.
+    #[test]
+    fn clustered_planned_merge_publishes_through_rebase_under_upserts_and_deletes() {
+        let ingest_dir = rebase_dir("cl-ingest");
+        let compactor_dir = rebase_dir("cl-compactor");
+        let ns = NamespaceId("ns".into());
+        let policy = |cap: u64| CompactionPolicy {
+            max_mergeable_docs: 0,
+            max_segments_per_merge: 32,
+            min_mergeable_segments: 2,
+            trigger_mergeable_segments: 4,
+            max_merged_segment_bytes: cap,
+            tombstone_ratio_bp: None,
+            layout: crate::layout_compaction::LayoutPolicy::on(),
+        };
+        let ingest = Indexer::new(ingest_dir.clone()).with_compaction_policy(policy(0));
+        ingest
+            .set_initial_schema(
+                &ns,
+                kosha_core::NamespaceSchema {
+                    layout: Some(kosha_core::LayoutConfig {
+                        key: vec!["id".into()],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let ids = |r: std::ops::Range<u32>, step: u32, off: u32| -> Vec<(String, u32)> {
+            r.map(|i| (format!("k{:03}", i * step + off), 1)).collect()
+        };
+        for f in 0..4 {
+            write_versioned(&ingest, &ns, &ids(0..25, 4, f));
+        }
+        let base = commit(&ingest, &ns);
+        assert!(base
+            .segments
+            .iter()
+            .all(|e| e.level.as_ref().is_some_and(|t| t.level == 0)));
+        let total: u64 = base.segments.iter().filter_map(|e| e.size_bytes).sum();
+
+        copy_dir(&ingest_dir.join(&ns.0), &compactor_dir.join(&ns.0));
+        let compactor =
+            Indexer::new(compactor_dir.clone()).with_compaction_policy(policy(total / 3));
+        compactor.restore_manifest(ns.clone(), base.clone());
+        let opts = CompactOptions::tiered(policy(total / 3));
+        let sizes = |m: &Manifest| -> HashMap<SegmentId, u64> {
+            m.segments
+                .iter()
+                .map(|e| (e.segment_id.clone(), e.size_bytes.unwrap()))
+                .collect()
+        };
+        let m = compactor.manifest(&ns).unwrap();
+        let sz = sizes(&m);
+        let plan = plan_merge_group(&m, &opts, |id| sz.get(id).copied()).unwrap();
+        assert_eq!(
+            plan.layout.as_ref().map(|l| (l.kind, l.target_level)),
+            Some((crate::layout_compaction::PlanKind::Merge, 1))
+        );
+        // An input that did not hydrate: nothing merges, never a subset.
+        let missing = m.segment_dir(&compactor_dir, &ns, &plan.inputs[1].segment_id);
+        let aside = missing.with_extension("aside");
+        std::fs::rename(&missing, &aside).unwrap();
+        let skipped = compactor.compact_planned(&ns, &plan).unwrap();
+        assert!(!skipped.merged, "merged a subset of a clustered plan");
+        std::fs::rename(&aside, &missing).unwrap();
+        let r = compactor.compact_planned(&ns, &plan).unwrap();
+        assert!(r.merged && r.outputs.len() >= 2, "{r:?}");
+
+        // Meanwhile the ingest upserts ids spread over every input and
+        // output, deletes one, and flushes new rows.
+        write_versioned(
+            &ingest,
+            &ns,
+            &(0..10)
+                .map(|i| (format!("k{:03}", i * 9), 2))
+                .collect::<Vec<_>>(),
+        );
+        delete_id(&ingest, &ns, "k050");
+        write_versioned(&ingest, &ns, &ids(0..5, 1, 500));
+        let remote = commit(&ingest, &ns);
+        let expected = live_versions(&ingest_dir, &ns, &remote);
+        assert_eq!(expected.len(), 104, "100 + 5 new - 1 deleted");
+
+        assert_eq!(
+            compactor.rebase_onto(&ns, remote.clone()).unwrap(),
+            RebaseOutcome::Rebased
+        );
+        hydrate_from(&ingest_dir, &compactor_dir, &ns, &remote);
+        let published = commit(&compactor, &ns);
+        assert_eq!(live_versions(&compactor_dir, &ns, &published), expected);
+        for o in &r.outputs {
+            assert!(published.segments.iter().any(|e| &e.segment_id == o));
+        }
+
+        // A one-segment trivial move: level 1 over a tiny capacity (T=2,
+        // S=1 byte) with nothing below. The inputs are not on local disk:
+        // a move reads nothing.
+        let tiny = CompactOptions::tiered(CompactionPolicy {
+            max_merged_segment_bytes: 1,
+            trigger_mergeable_segments: 100,
+            ..policy(1)
+        });
+        let m = compactor.manifest(&ns).unwrap();
+        let mut schema_t2 = m.schema.clone().unwrap();
+        schema_t2.layout.as_mut().unwrap().size_ratio = Some(2);
+        let m_t2 = Manifest {
+            schema: Some(schema_t2),
+            ..m.clone()
+        };
+        let sz = sizes(&m);
+        let mv = plan_merge_group(&m_t2, &tiny, |id| sz.get(id).copied()).unwrap();
+        assert_eq!(
+            mv.layout.as_ref().map(|l| l.kind),
+            Some(crate::layout_compaction::PlanKind::Move)
+        );
+        let one = MergePlan {
+            inputs: vec![mv.inputs[0].clone()],
+            layout: mv.layout.clone(),
+        };
+        let moved_dir = m.segment_dir(&compactor_dir, &ns, &one.inputs[0].segment_id);
+        let parked = moved_dir.with_extension("parked");
+        std::fs::rename(&moved_dir, &parked).unwrap();
+        let r = compactor.compact_planned(&ns, &one).unwrap();
+        assert!(r.merged && r.merged_inputs.is_empty() && r.outputs.is_empty());
+        let after = compactor.manifest(&ns).unwrap();
+        let tag = after
+            .segments
+            .iter()
+            .find(|e| e.segment_id == one.inputs[0].segment_id)
+            .and_then(|e| e.level.clone())
+            .unwrap();
+        assert_eq!(tag.level, one.layout.as_ref().unwrap().target_level);
+        std::fs::rename(&parked, &moved_dir).unwrap();
+        let published = commit(&compactor, &ns);
+        assert_eq!(live_versions(&compactor_dir, &ns, &published), expected);
+
+        // A lone legacy segment (no level) is rewritten by a one-input plan.
+        let lone_dir = rebase_dir("cl-lone");
+        let lone = Indexer::new(lone_dir.clone()).with_compaction_policy(policy(0));
+        write_versioned(&lone, &ns, &ids(0..20, 1, 0));
+        lone.apply_learned_layout(&ns, vec!["id".into()], None)
+            .unwrap();
+        let m = lone.manifest(&ns).unwrap();
+        assert!(m.segments.len() == 1 && m.segments[0].level.is_none());
+        let sz = sizes(&m);
+        let plan = plan_merge_group(&m, &CompactOptions::tiered(policy(0)), |id| {
+            sz.get(id).copied()
+        })
+        .unwrap();
+        assert_eq!(plan.inputs.len(), 1);
+        let r = lone.compact_planned(&ns, &plan).unwrap();
+        assert!(r.merged, "a lone legacy rewrite must publish");
+        let m = lone.manifest(&ns).unwrap();
+        assert!(m.segments.iter().all(|e| e.level.is_some()));
+
+        let _ = std::fs::remove_dir_all(lone_dir);
+        let _ = std::fs::remove_dir_all(ingest_dir);
+        let _ = std::fs::remove_dir_all(compactor_dir);
+    }
+
+    /// G2 phase B: the indexer applies a learned key and rewrites the
+    /// namespace under it while a user disables the layout on the ingest
+    /// writer. The rebase keeps the user's `disabled` (a system change
+    /// never overwrites a user one) and the indexer's outputs, sorted under
+    /// a layout that was not kept, lose their level tag (legacy again).
+    #[test]
+    fn rebase_keeps_a_user_layout_over_a_concurrent_learned_key() {
+        let ingest_dir = rebase_dir("lay-ingest");
+        let compactor_dir = rebase_dir("lay-compactor");
+        let ns = NamespaceId("ns".into());
+        let on = CompactionPolicy {
+            layout: crate::layout_compaction::LayoutPolicy::on(),
+            ..CompactionPolicy::default()
+        };
+        let ingest = Indexer::new(ingest_dir.clone());
+        write_versioned(&ingest, &ns, &[("a".into(), 1), ("b".into(), 1)]);
+        write_versioned(&ingest, &ns, &[("c".into(), 1)]);
+        let base = commit(&ingest, &ns);
+        copy_dir(&ingest_dir.join(&ns.0), &compactor_dir.join(&ns.0));
+        let compactor = Indexer::new(compactor_dir.clone()).with_compaction_policy(on.clone());
+        compactor.restore_manifest(ns.clone(), base.clone());
+        assert!(compactor
+            .apply_learned_layout(&ns, vec!["id".into()], None)
+            .unwrap());
+        let r = compactor
+            .compact_namespace_with_options(&ns, CompactOptions::tiered(on))
+            .unwrap();
+        assert!(r.merged);
+        assert!(compactor
+            .manifest(&ns)
+            .unwrap()
+            .segments
+            .iter()
+            .all(|e| e.level.is_some()));
+
+        let mut user = base.schema.clone().unwrap_or_default();
+        user.layout = Some(kosha_core::LayoutConfig {
+            disabled: true,
+            ..Default::default()
+        });
+        ingest.set_schema(&ns, user).unwrap();
+        let remote = commit(&ingest, &ns);
+        let expected = live_versions(&ingest_dir, &ns, &remote);
+        assert_eq!(
+            compactor.rebase_onto(&ns, remote.clone()).unwrap(),
+            RebaseOutcome::Rebased
+        );
+        let m = compactor.manifest(&ns).unwrap();
+        assert!(m.schema.as_ref().unwrap().layout.as_ref().unwrap().disabled);
+        assert!(m.segments.iter().all(|e| e.level.is_none()));
+        hydrate_from(&ingest_dir, &compactor_dir, &ns, &remote);
         let published = commit(&compactor, &ns);
         assert_eq!(live_versions(&compactor_dir, &ns, &published), expected);
         let _ = std::fs::remove_dir_all(ingest_dir);
