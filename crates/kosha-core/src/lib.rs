@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 pub mod datetime;
 pub mod histogram;
 pub mod layout;
+pub mod layout_learner;
 pub use histogram::{
     AggDateHistogram, AggHistogram, DateHistogramBounds, DurationValue, HistogramBounds,
 };

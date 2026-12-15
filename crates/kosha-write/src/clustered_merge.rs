@@ -417,6 +417,13 @@ impl crate::Indexer {
             )?;
         }
         fail::fail_point!("compaction.output_written");
+        // Crash seam for the rewrite: every output is on disk, nothing is
+        // published. An error here drops `cleanup`, as any failed job does.
+        fail::fail_point!("compaction.clustered.before_publish", |_| {
+            Err(KoshaError::Io(std::io::Error::other(
+                "failpoint compaction.clustered.before_publish",
+            )))
+        });
 
         // ── CAS publish under state lock ─────────────────────────────────
         let old_ids = plan.input_ids();

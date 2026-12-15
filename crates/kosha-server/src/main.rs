@@ -52,6 +52,7 @@ mod boot_restore_tests;
 mod branching;
 mod cache_reads;
 mod compaction_sched;
+mod layout_learner;
 mod local_crypto;
 mod opensearch_byquery;
 mod opensearch_docs;
@@ -11213,6 +11214,9 @@ fn main() {
     state.spawn_idle_flush_timer();
     state.spawn_flush_workers();
     state.spawn_compaction_scheduler();
+    if state.runs_compaction_scheduler() {
+        layout_learner::spawn(Arc::clone(&state));
+    }
     wal_indexer::spawn_wal_indexer(&state);
     if state.namespace_centroids_enabled
         && matches!(state.role, role::Role::Indexer | role::Role::Standalone)
@@ -18944,6 +18948,7 @@ fn record_filter_field_stats(
         outcome.segments_pruned,
     );
     kosha_query::filter_field_stats::record(&ns.0, query, outcome);
+    layout_learner::observe(state, ns, query, phases, total_hits);
 }
 
 /// Set `schema` on every shard of sharded root `ns` and publish the shards
@@ -19319,6 +19324,20 @@ fn parse_pinning(body: &serde_json::Value) -> Result<Option<kosha_core::Pinning>
     Ok((replicas > 0).then_some(kosha_core::Pinning {
         replicas: replicas as u32,
     }))
+}
+
+/// `GET /v1/namespaces/{ns}/layout` (G2/G3 phase B): current clustering
+/// key and provenance, level shape, learned-key evidence, the last
+/// evaluation with its predicted saving, measured costs.
+fn handle_get_layout_with_ns(namespace: &str, tenant: &str, state: &AppState) -> String {
+    let ns = NamespaceId(tenant_namespace(tenant, namespace));
+    if let Err(e) = state.ensure_query_manifest_fresh(&ns, Some(Duration::ZERO)) {
+        return search_error_response(&e);
+    }
+    match layout_learner::explain(state, &ns) {
+        Some(body) => json_ok(&body),
+        None => namespace_not_found(&ns.0),
+    }
 }
 
 fn handle_get_schema_with_ns(namespace: &str, tenant: &str, state: &AppState) -> String {
@@ -21963,6 +21982,38 @@ fn compact_mode_name(mode: kosha_write::CompactMode) -> &'static str {
 /// `KOSHA_COMPACT_MAX_SEGMENTS_PER_MERGE`) < request body. `0` for
 /// `max_segment_bytes` disables the byte cap (the legacy all-to-one full
 /// merge; opt back in explicitly if that's really wanted).
+/// G2 phase B layout knobs of `ns`'s next pass: scratch bytes (the
+/// indexer's `KOSHA_CACHE_MAX_BYTES` disk cache, where merges hydrate and
+/// write), the pod's compaction concurrency, and the rewrite budget left
+/// by the throttle. Nothing changes with the switch off.
+fn layout_policy_for(
+    state: &AppState,
+    ns: &NamespaceId,
+    policy: &mut kosha_write::CompactionPolicy,
+) {
+    if !policy.layout.enabled {
+        return;
+    }
+    policy.layout.scratch_bytes = std::env::var("KOSHA_CACHE_MAX_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse().ok());
+    policy.layout.concurrency = state.compaction.config().max_concurrent.max(1);
+    policy.layout.rewrite_budget = Some(layout_learner::rewrite_budget(
+        ns,
+        policy.max_merged_segment_bytes,
+    ));
+}
+
+fn sizes_now(
+    cached: &Option<HashMap<kosha_core::SegmentId, u64>>,
+) -> &HashMap<kosha_core::SegmentId, u64> {
+    static EMPTY: std::sync::OnceLock<HashMap<kosha_core::SegmentId, u64>> =
+        std::sync::OnceLock::new();
+    cached
+        .as_ref()
+        .unwrap_or_else(|| EMPTY.get_or_init(HashMap::new))
+}
+
 fn compact_options(
     state: &AppState,
     mode: kosha_write::CompactMode,
@@ -22367,9 +22418,12 @@ fn compaction_pass_with(
     state: &AppState,
     storage: &dyn CompactionStorage,
     ns: &NamespaceId,
-    opts: kosha_write::CompactOptions,
+    mut opts: kosha_write::CompactOptions,
     mut on_group: impl FnMut(&compaction_sched::PassOutcome),
 ) -> Result<compaction_sched::PassOutcome, PassError> {
+    // G2 phase B: scratch, concurrency and the rewrite throttle (inert with
+    // KOSHA_LAYOUT_COMPACTION off).
+    layout_policy_for(state, ns, &mut opts.policy);
     // An indexer plans on the latest committed manifest (#254); its
     // publish still rebases onto anything committed during the merge.
     if state.role == role::Role::Indexer {
@@ -22489,10 +22543,12 @@ fn compaction_pass_with(
             }
         }
 
+        let merge_started = Instant::now();
         let result = state
             .indexer
             .compact_planned(ns, &plan)
             .map_err(|e| format!("compaction error: {e}"))?;
+        let merge_elapsed = merge_started.elapsed();
         if !result.merged {
             // Hydration failed for all but one input, or a concurrent
             // manifest change removed an input. Re-planning would pick the
@@ -22531,6 +22587,14 @@ fn compaction_pass_with(
             })
             .collect();
         let output_bytes: u64 = output_sizes.iter().map(|(_, b)| *b).sum();
+        if opts.policy.layout.enabled {
+            layout_learner::record_compaction(output_bytes, merge_elapsed);
+            let manifest_now = state.indexer.manifest_cloned(ns).unwrap_or_default();
+            let legacy =
+                layout_learner::legacy_input_bytes(&manifest_now, &plan, sizes_now(&cached_sizes));
+            layout_learner::debit_rewrite(ns, legacy);
+            layout_learner::record_job(layout_learner::job_kind(&plan, legacy), output_bytes);
+        }
         if let Some(ref mut known) = cached_sizes {
             for id in &result.merged_inputs {
                 known.remove(id);
@@ -22720,13 +22784,15 @@ fn run_compaction_scheduler_tick(state: &Arc<AppState>, now: Instant) -> Vec<Nam
     if state.role == role::Role::Indexer {
         state.indexer_follow_all();
     }
-    let policy = state.indexer.compaction_policy().clone();
+    let base_policy = state.indexer.compaction_policy().clone();
     let candidates: Vec<compaction_sched::Candidate> = state
         .indexer
         .namespaces()
         .into_iter()
         .filter_map(|ns| {
             let manifest = state.indexer.manifest_cloned(&ns)?;
+            let mut policy = base_policy.clone();
+            layout_policy_for(state, &ns, &mut policy);
             Some(compaction_sched::Candidate {
                 needs_compaction: kosha_write::needs_compaction(&manifest, &policy)
                     || state.indexer.has_expired_versioned_tombstones(&manifest),

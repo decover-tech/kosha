@@ -532,3 +532,127 @@ fn clustered_z_order_quantiles_separate_shared_prefixes() {
     assert!(q.1 < q.3, "z-order lost amount pruning: {q:?}");
     let _ = std::fs::remove_dir_all(&off.dir);
 }
+
+// ─── Scale curve (in-process, the curves harness' shape) ──────────────────
+
+/// Segments opened per filtered search vs N, prod-shaped segments
+/// (~45K docs each, as `work/testbench/curves` `prod-shaped`), with the
+/// switch off (today) and on with a clustered key on the 100K-value
+/// uniform field `hi_u`. Measurement, release only:
+/// `KOSHA_CURVE_N=100000,300000,1000000 cargo test --release -p kosha-query --test layout_compaction scale_curve -- --ignored --nocapture`
+#[test]
+#[ignore = "measurement; run in release with --ignored --nocapture"]
+fn scale_curve_opens_per_filtered_search() {
+    columnar();
+    let points: Vec<u64> = std::env::var("KOSHA_CURVE_N")
+        .unwrap_or_else(|_| "100000,300000".into())
+        .split(',')
+        .filter_map(|v| v.trim().parse().ok())
+        .collect();
+    let ns = NamespaceId("curve".into());
+    let gen = |i: u64| {
+        let mut r = Lcg(i.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        Document {
+            id: DocumentId(format!("d{i:010}")),
+            fields: vec![
+                Field::text(
+                    "text_s",
+                    format!("w{} w{} w{}", r.below(3000), r.below(3000), r.below(300)),
+                ),
+                Field::keyword("lo_u", format!("L{}", r.below(8))),
+                Field::keyword("hi_u", format!("H{:06}", r.below(100_000))),
+                Field::keyword("corr_hi", format!("B{}", i / 1000)),
+                Field::integer("seq", i as i64),
+            ],
+        }
+    };
+    for on in [false, true] {
+        let dir = temp_dir(if on { "curve-on" } else { "curve-off" });
+        // Segment cap from the measured bytes of a 45K-doc flush.
+        let probe = Indexer::new(dir.join("probe")).with_wal(false);
+        let pns = NamespaceId("p".into());
+        probe
+            .index_documents(pns.clone(), (0..45_000).map(gen).collect())
+            .unwrap();
+        probe.flush_namespace(&pns).unwrap();
+        let cap = probe.manifest(&pns).unwrap().segments[0]
+            .size_bytes
+            .unwrap();
+        drop(probe);
+        let p = CompactionPolicy {
+            max_mergeable_docs: if on { 0 } else { 50_000 },
+            max_segments_per_merge: 32,
+            min_mergeable_segments: 2,
+            trigger_mergeable_segments: 8,
+            max_merged_segment_bytes: cap,
+            tombstone_ratio_bp: None,
+            layout: if on {
+                LayoutPolicy::on()
+            } else {
+                LayoutPolicy::off()
+            },
+        };
+        let idx = Indexer::new(dir.clone())
+            .with_wal(false)
+            .with_compaction_policy(p.clone());
+        if on {
+            idx.set_initial_schema(&ns, layout_schema(&["hi_u"]))
+                .unwrap();
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut acc = (0u64, 0u64);
+        let mut n = 0u64;
+        for &target in &points {
+            while n < target {
+                let end = (n + 5_000).min(target);
+                idx.index_documents(ns.clone(), (n..end).map(gen).collect())
+                    .unwrap();
+                idx.flush_namespace(&ns).unwrap();
+                account(&idx.manifest(&ns).unwrap(), &mut seen, &mut acc);
+                settle(&idx, &ns, &p);
+                account(&idx.manifest(&ns).unwrap(), &mut seen, &mut acc);
+                n = end;
+            }
+            let m = idx.manifest(&ns).unwrap();
+            let mut rng = Lcg(5);
+            let mut opens = BTreeMap::new();
+            for q in 0..20 {
+                for (name, f) in [
+                    (
+                        "hi_u",
+                        serde_json::json!({"term": {"hi_u": format!("H{:06}", rng.below(100_000))}}),
+                    ),
+                    (
+                        "lo_u",
+                        serde_json::json!({"term": {"lo_u": format!("L{}", rng.below(8))}}),
+                    ),
+                    (
+                        "corr_hi",
+                        serde_json::json!({"term": {"corr_hi": format!("B{}", rng.below(n / 1000))}}),
+                    ),
+                    (
+                        "seq_range",
+                        serde_json::json!({"range": {"seq": {"gte": (q * n / 20).to_string(), "lt": (q * n / 20 + 500).to_string()}}}),
+                    ),
+                ] {
+                    let q = serde_json::json!({"query_text": "", "max_results": 10,
+                        "sort": [{"_id": {"order": "asc"}}], "filter": f});
+                    *opens.entry(name).or_insert(0usize) += search(&dir, &ns, &m, q).1;
+                }
+            }
+            let opens: Vec<String> = opens
+                .iter()
+                .map(|(k, v)| format!("{k} {:.1}", *v as f64 / 20.0))
+                .collect();
+            println!(
+                "curve {} N={n}: segments {} levels {:?} WA {:.2}; opens/search: {}",
+                if on { "clustered(hi_u)" } else { "today" },
+                m.segments.len(),
+                level_report(&m),
+                (acc.0 + acc.1) as f64 / acc.0.max(1) as f64,
+                opens.join(", ")
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

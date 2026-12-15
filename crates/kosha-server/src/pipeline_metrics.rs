@@ -43,6 +43,9 @@ pub(crate) fn server_metrics(
     }
     #[cfg(feature = "postgres")]
     metrics.register_collector(Box::new(PostgresCollector));
+    if kosha_write::layout_compaction::layout_compaction_from_env() {
+        metrics.register_collector(Box::new(crate::layout_learner::LayoutCollector));
+    }
     metrics
 }
 
