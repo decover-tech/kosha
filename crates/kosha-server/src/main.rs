@@ -17919,6 +17919,7 @@ fn search_post_in(
                 phases.score_wall_ms,
                 result.knn_degraded_segments.unwrap_or(0),
             );
+            state.metrics.record_topk_segments(&phases);
             if state.pinned_pool {
                 state.pinning.qps.record(&ns.0);
             }
@@ -18847,6 +18848,7 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
                 phases.score_wall_ms,
                 result.knn_degraded_segments.unwrap_or(0),
             );
+            state.metrics.record_topk_segments(&phases);
             state.record_search_access(&ns, manifest, &query, &phases, &hydration);
             state.record_cache_reads(&ns, manifest, &query, &phases, cache_read_at);
             #[cfg(feature = "s3")]
@@ -24008,6 +24010,39 @@ fn log_search_timing(
     if !search_timing_logged(total_ms, wall_ms, slow_search_log_ms()) {
         return;
     }
+    println!(
+        "{}",
+        search_timing_line(
+            ns,
+            hydration,
+            view,
+            hydrate_ms,
+            queue_ms,
+            phases,
+            total_hits,
+            knn_degraded_segments,
+            wall_ms,
+            total_ms,
+        )
+    );
+}
+
+/// The `search timing:` line itself (see [`log_search_timing`]), without
+/// the trailing newline. New fields are only ever appended after
+/// `vector_whole_files`, so the existing prefix keeps its order.
+#[allow(clippy::too_many_arguments)]
+fn search_timing_line(
+    ns: &NamespaceId,
+    hydration: &HydrationOutcome,
+    view: ViewTiming,
+    hydrate_ms: f64,
+    queue_ms: f64,
+    phases: &kosha_query::SearchPhaseStats,
+    total_hits: usize,
+    knn_degraded_segments: Option<u32>,
+    wall_ms: f64,
+    total_ms: f64,
+) -> String {
     // Global bound-driven kNN rescoring (#381) logs its counters only when
     // it ran (`KOSHA_KNN_GLOBAL_RESCORE`), so the line is unchanged by
     // default.
@@ -24064,7 +24099,7 @@ fn log_search_timing(
     if view.shared {
         knn_rescore.push_str(" view=shared");
     }
-    println!(
+    format!(
         "search timing: ns={} total_ms={:.1} wall_ms={:.1} view_ms={:.1} \
          publication_wait_ms={:.1} hydrate_ms={:.1} hydrate_files={} \
          hydrate_mb={:.1} queue_ms={:.1} admit_ms={:.1} bm25_stats={} bm25_stats_ms={:.2} \
@@ -24074,7 +24109,8 @@ fn log_search_timing(
          page_ranged_kb={:.1} page_whole_files={} page_whole_mb={:.1} s3_rounds={} \
          s3_bytes={} postings_gets={} postings_ranged_kb={:.1} postings_whole_files={} \
          postings_whole_mb={:.1} vector_gets={} vector_ranged_kb={:.1} \
-         vector_whole_files={}{}{}{}",
+         vector_whole_files={} wand_segments_considered={} wand_segments_scored={} \
+         wand_segments_skipped={} wand_segments_no_terms={} wand_ceiling_opens={}{}{}{}",
         ns.0,
         total_ms,
         wall_ms,
@@ -24117,6 +24153,16 @@ fn log_search_timing(
         hydration.vectors.ranged_gets,
         hydration.vectors.ranged_bytes as f64 / 1024.0,
         hydration.vectors.whole_files,
+        // The namespace-wide top-k floor (#248): segments it was used
+        // over, scored, skipped whole on their ceiling, and opened without
+        // a query term to score; and the segment opens the ceiling pass
+        // made. All 0 when it did not run (the ceiling opens excepted after
+        // a poisoned floor's rerun).
+        phases.wand_segments_considered,
+        phases.wand_segments_scored,
+        phases.wand_segments_skipped,
+        phases.wand_segments_no_terms,
+        phases.wand_ceiling_opens,
         // #384: only with the experimental relative cutoff on, so the
         // default line is unchanged.
         phases
@@ -24127,7 +24173,7 @@ fn log_search_timing(
             )),
         knn_rescore,
         request_id(),
-    );
+    )
 }
 
 /// One line per provider call, next to `search timing:`. Greppable as
@@ -31390,6 +31436,53 @@ mod tests {
         assert!(search_timing_logged(0.3, 0.4, all));
     }
 
+    /// The top-k floor's segment counts (#248) ride at the end of the
+    /// fixed part of the `search timing:` line, after the fields it
+    /// already had, so a parser of the old line still reads it.
+    #[test]
+    fn search_timing_line_reports_topk_segment_counts() {
+        let phases = kosha_query::SearchPhaseStats {
+            wand_segments_considered: 41,
+            wand_segments_scored: 1,
+            wand_segments_skipped: 38,
+            wand_segments_no_terms: 2,
+            wand_ceiling_opens: 7,
+            ..Default::default()
+        };
+        let line = search_timing_line(
+            &NamespaceId("ns".into()),
+            &HydrationOutcome::default(),
+            ViewTiming::default(),
+            0.0,
+            0.0,
+            &phases,
+            3,
+            None,
+            1.0,
+            1.0,
+        );
+        assert!(
+            line.starts_with("search timing: ns=ns total_ms=1.0 "),
+            "{line}"
+        );
+        let tail = " vector_whole_files=0 wand_segments_considered=41 wand_segments_scored=1 \
+                    wand_segments_skipped=38 wand_segments_no_terms=2 wand_ceiling_opens=7";
+        assert!(line.contains(tail), "{line}");
+        let line = search_timing_line(
+            &NamespaceId("ns".into()),
+            &HydrationOutcome::default(),
+            ViewTiming::default(),
+            0.0,
+            0.0,
+            &kosha_query::SearchPhaseStats::default(),
+            3,
+            None,
+            1.0,
+            1.0,
+        );
+        assert!(line.contains(" wand_segments_skipped=0 "), "{line}");
+    }
+
     #[test]
     fn env_flag_default_on_semantics() {
         // Unset → on (the KOSHA_WARMUP_POSTING_BLOBS default).
@@ -32957,6 +33050,56 @@ mod tests {
         // Finding 38: each 503 is counted, not only logged.
         assert_eq!(knn_failed_searches(&state, "segment_error"), 2.0);
         assert_eq!(knn_failed_searches(&state, "corrupt_index"), 0.0);
+    }
+
+    /// A single-term search over many segments, one of which holds every
+    /// strong match: the rest are skipped whole on their score ceiling
+    /// (#248), and the skips reach `/metrics`.
+    #[test]
+    fn topk_segment_skips_are_counted_in_metrics() {
+        let state = test_state();
+        let ns = NamespaceId("topk-skips".into());
+        let batch = |name: &str, content: &dyn Fn(usize) -> String| -> Vec<Document> {
+            (0..20)
+                .map(|i| Document {
+                    id: DocumentId(format!("{name}-{i:02}")),
+                    fields: vec![Field::text("text", content(i))],
+                })
+                .collect()
+        };
+        let mut batches = vec![batch("strong", &|i| {
+            format!("{}pad", "alpha ".repeat(5 + i % 3))
+        })];
+        for g in 0..8 {
+            batches.push(batch(&format!("weak{g}"), &|i| {
+                format!("alpha{}", " pad".repeat(30 + i % 7))
+            }));
+        }
+        for docs in batches {
+            state.indexer.index_documents(ns.clone(), docs).unwrap();
+            state.indexer.flush_namespace(&ns).unwrap();
+        }
+        assert_eq!(state.indexer.manifest(&ns).unwrap().segments.len(), 9);
+        let counter = |name: &str| metric_value(&state, name, &[]);
+        assert_eq!(counter("kosha_search_segments_skipped_by_topk_total"), 0.0);
+        let resp = handle_search_post(
+            br#"{"namespace":"topk-skips","query_text":"alpha","max_results":5,"no_cache":true}"#,
+            &state,
+        );
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        let skipped = counter("kosha_search_segments_skipped_by_topk_total");
+        let scored = counter("kosha_search_segments_scored_by_topk_total");
+        assert_eq!(
+            counter("kosha_search_segments_considered_by_topk_total"),
+            9.0
+        );
+        assert!(skipped >= 1.0, "no segment skipped: {skipped}");
+        assert_eq!(skipped + scored, 9.0, "skipped {skipped} scored {scored}");
+        assert_eq!(
+            counter("kosha_search_segments_without_terms_by_topk_total"),
+            0.0
+        );
+        assert!(counter("kosha_search_topk_ceiling_opens_total") >= 1.0);
     }
 
     /// The staging shape of the same failure (run10): the scoring set is
