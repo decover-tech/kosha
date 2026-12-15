@@ -11686,7 +11686,10 @@ impl Searcher {
     ///    segments the plan puts on the exact path (#252) and segments the
     ///    filters prune are left to the scoring pass, and a segment nothing
     ///    passes in answers with no hits;
-    /// 2. the `k`-th largest lower bound across all of them is computed;
+    /// 2. the `k`-th largest lower bound across all of them is computed,
+    ///    per column metric (segments written under different metrics
+    ///    score on different scales, and the page merges them by each
+    ///    metric's hit score);
     /// 3. only quantized candidates whose upper bound reaches it are
     ///    rescored, from `doc_vectors.bin` locally or by ranged reads
     ///    through `vector_fetch`
@@ -11764,6 +11767,7 @@ impl Searcher {
             &kosha_core::SegmentId,
             Arc<TrackedSegment>,
             kosha_segment::KnnCandidates,
+            DistanceMetric,
         )> = manifest
             .segments
             .par_iter()
@@ -11820,6 +11824,9 @@ impl Searcher {
                 if !index.has_lazy_index() || index.dim().is_some_and(|d| d != knn.vector.len()) {
                     return None;
                 }
+                // The column's metric: candidates' bounds and exact scores
+                // are in it (no `knn.scoring` override reaches this pass).
+                let metric = index.distance_metric();
                 let dead = tombstones
                     .and_then(|t| t.get(&entry.segment_id))
                     .filter(|seqs| !seqs.is_empty());
@@ -11878,37 +11885,77 @@ impl Searcher {
                 open_stats
                     .knn_postings
                     .fetch_add(found.postings, Ordering::Relaxed);
-                Some((&entry.segment_id, reader, found))
+                Some((&entry.segment_id, reader, found, metric))
             })
             .collect();
 
-        // 2. The global k-th lower bound.
-        let all: Vec<kosha_segment::KnnCandidate> = probed
+        // 2. The `k`-th lower bound, per column metric. A namespace can
+        // hold segments written under different metrics (#815: cosine,
+        // `-d²`, dot); their raw scores are on different scales, and the
+        // page merges them by each metric's hit score (`score_segment`:
+        // `(cos + 1) * 10`, `1 / (1 + d²)`, the dot itself), which keeps
+        // order within a metric but not across. So a bound only prunes
+        // candidates of its own metric: `k` candidates of that metric
+        // provably beat anything below it, in raw and in hit score alike.
+        let mut metrics: Vec<DistanceMetric> = probed.iter().map(|p| p.3).collect();
+        metrics.sort_unstable_by_key(|m| *m as u8);
+        metrics.dedup();
+        let mut candidate_count = 0usize;
+        let thresholds: Vec<(DistanceMetric, Option<f64>)> = metrics
             .iter()
-            .flat_map(|(_, _, found)| found.candidates.iter().copied())
+            .map(|&metric| {
+                let all: Vec<kosha_segment::KnnCandidate> = probed
+                    .iter()
+                    .filter(|p| p.3 == metric)
+                    .flat_map(|(_, _, found, _)| found.candidates.iter().copied())
+                    .collect();
+                candidate_count += all.len();
+                (metric, kosha_segment::kth_lower_bound(&all, fetch_k))
+            })
             .collect();
-        let threshold = kosha_segment::kth_lower_bound(&all, fetch_k);
-        let reaches = |c: &kosha_segment::KnnCandidate| threshold.is_none_or(|t| c.upper() >= t);
+        let threshold_of = |metric: DistanceMetric| {
+            thresholds
+                .iter()
+                .find(|(m, _)| *m == metric)
+                .and_then(|(_, t)| *t)
+        };
+        let reaches = |metric: DistanceMetric, c: &kosha_segment::KnnCandidate| {
+            threshold_of(metric).is_none_or(|t| c.upper() >= t)
+        };
         // The cap (`with_knn_global_rescore_max`): when more quantized
         // candidates reach the threshold than it allows, keep the best by
         // estimate. Exact (f32) segments are not capped; their candidates
-        // cost no read.
-        let estimate_floor: Option<f64> = self.knn_global_rescore_max.and_then(|max| {
-            let mut estimates: Vec<f64> = probed
+        // cost no read. Estimates compare only within a metric, so each
+        // metric gets its own floor (a mixed namespace may read up to
+        // `max` per metric).
+        let estimate_floors: Vec<(DistanceMetric, Option<f64>)> = metrics
+            .iter()
+            .map(|&metric| {
+                let floor = self.knn_global_rescore_max.and_then(|max| {
+                    let mut estimates: Vec<f64> = probed
+                        .iter()
+                        .filter(|(_, _, found, m)| !found.exact && *m == metric)
+                        .flat_map(|(_, _, found, _)| found.candidates.iter())
+                        .filter(|c| reaches(metric, c))
+                        .map(|c| c.estimate)
+                        .collect();
+                    if estimates.len() <= max {
+                        return None;
+                    }
+                    let (_, floor, _) = estimates.select_nth_unstable_by(max - 1, |a, b| {
+                        b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                    Some(*floor)
+                });
+                (metric, floor)
+            })
+            .collect();
+        let floor_of = |metric: DistanceMetric| {
+            estimate_floors
                 .iter()
-                .filter(|(_, _, found)| !found.exact)
-                .flat_map(|(_, _, found)| found.candidates.iter())
-                .filter(|c| reaches(c))
-                .map(|c| c.estimate)
-                .collect();
-            if estimates.len() <= max {
-                return None;
-            }
-            let (_, floor, _) = estimates.select_nth_unstable_by(max - 1, |a, b| {
-                b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal)
-            });
-            Some(*floor)
-        });
+                .find(|(m, _)| *m == metric)
+                .and_then(|(_, f)| *f)
+        };
 
         // 3-4. Rescore the survivors, per segment, in parallel.
         struct Rescored {
@@ -11920,11 +11967,12 @@ impl Searcher {
         let rescored: Vec<(&kosha_core::SegmentId, Rescored)> =
             probed
                 .par_iter()
-                .map(|(segment_id, reader, found)| {
+                .map(|(segment_id, reader, found, metric)| {
+                    let estimate_floor = floor_of(*metric);
                     let survivors: Vec<&kosha_segment::KnnCandidate> = found
                         .candidates
                         .iter()
-                        .filter(|c| reaches(c))
+                        .filter(|c| reaches(*metric, c))
                         .filter(|c| found.exact || estimate_floor.is_none_or(|f| c.estimate >= f))
                         .collect();
                     let mut out = Rescored {
@@ -11975,7 +12023,7 @@ impl Searcher {
                 .collect();
 
         let mut outcome = GlobalKnnOutcome {
-            candidates: all.len(),
+            candidates: candidate_count,
             ..GlobalKnnOutcome::default()
         };
         for segment_id in nothing_passes
@@ -31849,6 +31897,273 @@ mod tests {
         assert_eq!(stats.knn_postings_probed, 0);
         assert_eq!(stats.knn_rescored, 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── #381 global rescoring over segments of different column metrics ──
+
+    /// The score a pure-kNN hit gets from a column of `metric` (#815; see
+    /// `score_segment`), from the f32 vectors: cosine `(cos + 1) * 10`,
+    /// Euclidean `1 / (1 + d²)`, dot product the raw inner product.
+    fn metric_hit_score(metric: DistanceMetric, q: &[f32], v: &[f32]) -> f64 {
+        let dot: f64 = q.iter().zip(v).map(|(x, y)| *x as f64 * *y as f64).sum();
+        match metric {
+            DistanceMetric::Cosine => {
+                let nq: f64 = q.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
+                let nv: f64 = v.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
+                (dot / (nq * nv) + 1.0) * 10.0
+            }
+            DistanceMetric::EuclideanSquared => {
+                let d2: f64 = q
+                    .iter()
+                    .zip(v)
+                    .map(|(x, y)| (*x as f64 - *y as f64).powi(2))
+                    .sum();
+                1.0 / (1.0 + d2)
+            }
+            DistanceMetric::DotProduct => dot,
+        }
+    }
+
+    /// A namespace whose 300-vector segments are written with the column
+    /// metric and quantization of each entry of `segs` (a namespace whose
+    /// metric setting changed over time): `(dir, ns, manifest, corpus)`
+    /// with `corpus` every `(doc_id, matter, metric, vector)`. Dot-product
+    /// segments' vectors are scaled by 2.5 so their raw scores interleave
+    /// with the cosine ones' `(cos + 1) * 10` on the merged page.
+    #[allow(clippy::type_complexity)]
+    fn mixed_metric_corpus(
+        name: &str,
+        segs: &[(kosha_core::VectorQuantization, DistanceMetric)],
+        matter: impl Fn(DistanceMetric, u64) -> Option<&'static str>,
+    ) -> (
+        std::path::PathBuf,
+        NamespaceId,
+        Manifest,
+        Vec<(String, Option<&'static str>, DistanceMetric, Vec<f32>)>,
+    ) {
+        let dir = std::env::temp_dir().join(format!(
+            "kosha-test-knn-mixed-metric-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ns = NamespaceId("test".into());
+        let mut entries = Vec::new();
+        let mut corpus = Vec::new();
+        for (seg_idx, &(quantization, metric)) in segs.iter().enumerate() {
+            let seg = format!("seg{seg_idx}-{}-{metric:?}", quantization.as_str());
+            let mut w = SegmentWriter::new(SegmentId(seg.clone()), dir.join(&ns.0).join(&seg))
+                .with_vector_quantization(kosha_segment::VectorQuantizationConfig::all(
+                    quantization,
+                ))
+                .with_distance_metric("emb", metric);
+            for i in 0..300u64 {
+                let id = format!("{seg}-{i}");
+                let mut v = global_rescore_vector(seg_idx as u64 * 1000 + i);
+                if metric == DistanceMetric::DotProduct {
+                    v.iter_mut().for_each(|x| *x *= 2.5);
+                }
+                let m = matter(metric, i);
+                let mut fields = vec![Field::vector("emb", v.clone())];
+                if let Some(m) = m {
+                    fields.push(Field::keyword("matter", m));
+                }
+                corpus.push((id.clone(), m, metric, v));
+                w.add_document(DocumentId(id), fields);
+            }
+            w.finalize(Bm25Params::default()).unwrap();
+            entries.push(ManifestEntry {
+                segment_id: SegmentId(seg),
+                doc_count: 300,
+                size_bytes: None,
+                time_bounds: None,
+                inverted_prefix_index: false,
+            });
+        }
+        let manifest = Manifest {
+            version: 1,
+            segments: entries,
+            ..Default::default()
+        };
+        (dir, ns, manifest, corpus)
+    }
+
+    /// `(id, score)` of the f32 brute-force top `k` of `corpus` (filtered
+    /// by `at` when given), each document scored in its column's metric.
+    fn mixed_metric_brute_force(
+        corpus: &[(String, Option<&'static str>, DistanceMetric, Vec<f32>)],
+        query: &[f32],
+        k: usize,
+        at: Option<FilterAt>,
+    ) -> Vec<(String, f64)> {
+        let mut scored: Vec<(String, f64)> = corpus
+            .iter()
+            .filter(|(_, m, _, _)| at.is_none_or(|at| at.passes(*m)))
+            .map(|(id, _, metric, v)| (id.clone(), metric_hit_score(*metric, query, v)))
+            .collect();
+        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+        scored.truncate(k);
+        scored
+    }
+
+    /// Run `q` with global rescoring on and off; assert the global page is
+    /// the f32 brute force `want` (ids and scores) and never recalls less
+    /// than the per-segment path. Returns the global run's stats.
+    fn assert_mixed_metric_page(
+        global: &Searcher,
+        default: &Searcher,
+        ns: &NamespaceId,
+        manifest: &Manifest,
+        q: &SearchQuery,
+        want: &[(String, f64)],
+        ctx: &str,
+    ) -> SearchPhaseStats {
+        let (r, stats) = global.search_with_stats(ns, manifest, q, None).unwrap();
+        assert_eq!(stats.knn_rescore_unavailable, 0, "{ctx}");
+        assert_eq!(r.knn_degraded_segments, Some(0), "{ctx}");
+        let got: Vec<&str> = r.results.iter().map(|h| h.doc_id.0.as_str()).collect();
+        let want_ids: Vec<&str> = want.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(got, want_ids, "{ctx}");
+        for (hit, (_, score)) in r.results.iter().zip(want) {
+            assert!(
+                (hit.score - score).abs() < 1e-3 * score.abs().max(1.0),
+                "{ctx}: {} scored {} want {score}",
+                hit.doc_id.0,
+                hit.score
+            );
+        }
+        let d = default.search(ns, manifest, q, None).unwrap();
+        let default_recall = d
+            .results
+            .iter()
+            .filter(|h| want_ids.contains(&h.doc_id.0.as_str()))
+            .count();
+        assert!(
+            got.len() >= default_recall,
+            "{ctx}: global {got:?} recalls less than per-segment {:?}",
+            d.results.iter().map(|h| &h.doc_id.0).collect::<Vec<_>>()
+        );
+        stats
+    }
+
+    #[test]
+    fn knn_global_rescore_with_mixed_column_metrics_matches_brute_force() {
+        // Segments of one namespace written under different column metrics
+        // (cosine, Euclidean, dot product; i8 and f32), queried with no
+        // `knn.scoring` override, so each segment scores in its own metric
+        // and the page merges by the per-metric hit score. With global
+        // rescoring on, the page must be the f32 brute force over every
+        // document scored in its column's metric — the per-segment path's
+        // answer — unfiltered and filtered.
+        use kosha_core::VectorQuantization::{F32, I8};
+        use DistanceMetric::{Cosine, DotProduct, EuclideanSquared};
+        let segs = [
+            (I8, Cosine),
+            (F32, Cosine),
+            (I8, EuclideanSquared),
+            (F32, EuclideanSquared),
+            (I8, DotProduct),
+            (F32, DotProduct),
+            (I8, Cosine),
+            (I8, DotProduct),
+        ];
+        // `eu` only in Euclidean segments, so that filter's page is all
+        // Euclidean hits (whose scores are below every other metric's).
+        let matter = |metric: DistanceMetric, i: u64| {
+            if i.is_multiple_of(10) {
+                None
+            } else if metric == EuclideanSquared && i.is_multiple_of(2) {
+                Some("eu")
+            } else {
+                Some("broad")
+            }
+        };
+        let (dir, ns, manifest, corpus) = mixed_metric_corpus("mixed", &segs, matter);
+        let global = Searcher::new(dir.clone())
+            .with_knn_global_rescore(true)
+            .with_knn_exact_policy(0, 0.01);
+        let default = Searcher::new(dir.clone())
+            .with_knn_global_rescore(false)
+            .with_knn_exact_policy(0, 0.01);
+        let cases = [
+            None,
+            Some(FilterAt::Top("broad")),
+            Some(FilterAt::Knn("broad")),
+            Some(FilterAt::Top("eu")),
+            Some(FilterAt::Knn("eu")),
+            Some(FilterAt::Both("broad", "eu")),
+        ];
+        let mut metrics_on_pages = HashSet::new();
+        for k in [10usize, 25] {
+            for at in cases {
+                for q_seed in 0..5u64 {
+                    let query = global_rescore_vector(920_000 + q_seed);
+                    let q = match at {
+                        None => global_rescore_query(query.clone(), k),
+                        Some(at) => filtered_rescore_query(query.clone(), k, 10_000, at),
+                    };
+                    let want = mixed_metric_brute_force(&corpus, &query, k, at);
+                    for (id, _) in &want {
+                        let (_, _, metric, _) = corpus.iter().find(|c| &c.0 == id).unwrap();
+                        metrics_on_pages.insert(format!("{metric:?}"));
+                    }
+                    let ctx = format!("k {k} {at:?} query {q_seed}");
+                    let stats = assert_mixed_metric_page(
+                        &global, &default, &ns, &manifest, &q, &want, &ctx,
+                    );
+                    assert!(stats.knn_global_rescore || want.is_empty(), "{ctx}");
+                }
+            }
+        }
+        // The pages really mixed metrics (else the test proves nothing).
+        assert_eq!(metrics_on_pages.len(), 3, "{metrics_on_pages:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn knn_global_rescore_on_natively_non_cosine_namespaces_stays_global_and_exact() {
+        // A namespace whose columns all share one non-cosine metric keeps
+        // the global pass (and its bounded exact-vector reads), exact
+        // against the f32 brute force, unfiltered and filtered.
+        use kosha_core::VectorQuantization::{F32, I8};
+        for metric in [DistanceMetric::EuclideanSquared, DistanceMetric::DotProduct] {
+            let segs = [(I8, metric), (I8, metric), (F32, metric), (I8, metric)];
+            let matter = |_: DistanceMetric, i: u64| (!i.is_multiple_of(10)).then_some("broad");
+            let (dir, ns, manifest, corpus) =
+                mixed_metric_corpus(&format!("native-{metric:?}"), &segs, matter);
+            let global = Searcher::new(dir.clone())
+                .with_knn_global_rescore(true)
+                .with_knn_exact_policy(0, 0.01);
+            let default = Searcher::new(dir.clone())
+                .with_knn_global_rescore(false)
+                .with_knn_exact_policy(0, 0.01);
+            for at in [
+                None,
+                Some(FilterAt::Top("broad")),
+                Some(FilterAt::Knn("broad")),
+            ] {
+                for q_seed in 0..5u64 {
+                    let query = global_rescore_vector(930_000 + q_seed);
+                    let q = match at {
+                        None => global_rescore_query(query.clone(), 10),
+                        Some(at) => filtered_rescore_query(query.clone(), 10, 10_000, at),
+                    };
+                    let want = mixed_metric_brute_force(&corpus, &query, 10, at);
+                    let ctx = format!("{metric:?} {at:?} query {q_seed}");
+                    let stats = assert_mixed_metric_page(
+                        &global, &default, &ns, &manifest, &q, &want, &ctx,
+                    );
+                    assert!(stats.knn_global_rescore, "{ctx}");
+                    // 3 i8 segments x k * KOSHA_VECTOR_RESCORE_FACTOR(4)
+                    // is what the per-segment path reads.
+                    assert!(
+                        stats.knn_rescored < 3 * 10 * 4,
+                        "{ctx}: {}",
+                        stats.knn_rescored
+                    );
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// Local micro-bench (not run by default): `KNN_BENCH_SEGMENTS` (100)
