@@ -297,11 +297,12 @@ its unpublished delta onto it and retries the CAS, up to 3 times with jittered
 backoff. The delta is the segments it added, the segments it compacted away and
 its new deletes; deletes on a segment both sides list are merged, and the
 published WAL checkpoint stays the rebasing writer's own. A writer with nothing
-unpublished just adopts the newer manifest. The rebase aborts, leaving local
-state and the WAL untouched, when merging would lose data: both writers
-compacted the same segment, the other writer deleted documents in a segment this
-writer compacted away, or the other writer compacted away a segment that carries
-this writer's unpublished deletes. An unresolved conflict returns HTTP 409.
+unpublished just adopts the newer manifest. Deletes the other writer added to a
+segment this writer compacted away are carried onto the merge output through the
+compaction's doc_seq map. The rebase aborts, leaving local state and the WAL
+untouched, when merging would lose data: both writers compacted the same
+segment, or the other writer compacted away a segment that carries this
+writer's unpublished deletes. An unresolved conflict returns HTTP 409.
 Restarting the writer with its existing data directory loads the published
 manifest and replays its pending writes from the WAL. Retrying an identical
 committed snapshot is safe after a lost commit response, and a rebase
