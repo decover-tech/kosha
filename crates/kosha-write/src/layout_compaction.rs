@@ -607,15 +607,65 @@ pub struct LevelShape {
     /// outputs stay local until the publish, about as many bytes again), or
     /// (T + 2) x S when scratch is unknown.
     pub job_max: u64,
+    /// K in 1/1000 ([`L0_OVERLAP_RATIO_MILLI`]): an L0 -> L1 merge runs once
+    /// its L0 bytes x K >= the L1 bytes it rewrites.
+    pub k_milli: u64,
 }
 
-/// Phase E: an L0 -> L1 merge runs only when its L0 inputs are at least
-/// 1/K of the L1 bytes it rewrites, so each L1 byte rewritten absorbs at
-/// least 1/K byte of new data (the L1 term of the write amplification is
-/// at most 1 + K). Below that ratio level 0 first merges with itself.
-/// K = 1 (RocksDB's L0 target ~ L1 base size): in the 1M tester sim K = 1
-/// settles in 215 s, K = 2 in 245 s, K = 4 in 479 s (phase B-D: 1,412 s).
-pub const L0_OVERLAP_RATIO: u64 = 1;
+/// Phase E: K, the most L1 bytes an L0 -> L1 merge may rewrite per L0 byte
+/// it absorbs, in 1/1000 (fractional K supported). Below that ratio level 0
+/// merges with itself first (main's tiered rule).
+///
+/// Derivation (ARITH, per flushed byte, key spread over every flush):
+/// - L0 tiers: data is merged with fan-in b (= `trigger`) from a flush F
+///   up to the batch that goes down, L1/K bytes: ~log_b(L1 / (K F)).
+/// - L0 -> L1: (upper + lower) / upper <= 1 + K.
+/// - L1 -> L2: level 1 is capped at job_max x K / (K + 1) (so that a full
+///   L1 leaves room for its batch), so a smaller K pushes more of the data
+///   past L1, each pushed byte costing ~T_eff + 1.
+///
+/// The first two alone give dWA/dK = -1/(K ln b) + 1 = 0 at K = 1/ln b
+/// (0.48 for b = 8); the third term rises as K falls, so the optimum sits
+/// above 1/ln b. MEASURED (`k_sweep`: tester shape at 0.5/1/1.5/2M docs,
+/// mean; prod limits 1,500 flushes), WA / settle after the last flush:
+///
+/// | K | tester WA | tester settle | prod WA |
+/// |---|---|---|---|
+/// | 0.48 (= 1/ln 8) | 4.58 | 482 s | 10.99 |
+/// | 0.70 | 3.89 | 376 s | 10.41 |
+/// | 1.00 | 4.13 | 394 s | 10.27 |
+/// | 1.40 | 4.13 | 402 s | 10.00 |
+/// | 2.00 | 4.53 | 469 s | 16.77 |
+/// | 4.00 | 6.35 | 801 s | 10.55 |
+///
+/// The optimum is flat over K ~ 0.7-1.4 and worse on both sides; K = 1 is
+/// its middle (chosen from this sweep of the model, not derived in closed
+/// form). Read side: level 0 holds up to L1 / K bytes of overlapping
+/// segments that every key filter opens.
+pub const L0_OVERLAP_RATIO_MILLI: u64 = 1000;
+
+#[cfg(test)]
+thread_local! {
+    /// Test only: K override for the sweep.
+    static K_OVERRIDE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+fn l0_overlap_ratio_milli() -> u64 {
+    #[cfg(test)]
+    if let Some(k) = K_OVERRIDE.with(|c| c.get()) {
+        return k;
+    }
+    L0_OVERLAP_RATIO_MILLI
+}
+
+/// Test only: run `f` with K = `k_milli` / 1000.
+#[cfg(test)]
+pub(crate) fn with_k<R>(k_milli: u64, f: impl FnOnce() -> R) -> R {
+    K_OVERRIDE.with(|c| c.set(Some(k_milli)));
+    let r = f();
+    K_OVERRIDE.with(|c| c.set(None));
+    r
+}
 
 #[cfg(test)]
 thread_local! {
@@ -675,6 +725,7 @@ impl LevelShape {
             t,
             s_target,
             job_max,
+            k_milli: l0_overlap_ratio_milli(),
         }
     }
 
@@ -688,8 +739,8 @@ impl LevelShape {
             c = c.saturating_mul(self.t as u64);
         }
         if level == 1 && !v1() {
-            let room = (self.job_max as u128 * L0_OVERLAP_RATIO as u128
-                / (L0_OVERLAP_RATIO as u128 + 1)) as u64;
+            let room = (self.job_max as u128 * self.k_milli as u128 / (self.k_milli as u128 + 1000))
+                as u64;
             c = c.min(room);
         }
         c
@@ -754,7 +805,7 @@ fn merge_plan(inputs: Vec<ManifestEntry>, epoch: u32, level: u8, s_target: u64) 
 ///    a. **L0 -> L1**: the oldest L0 segments (up to
 ///    `max_segments_per_merge`) plus every L1 segment overlapping their
 ///    union, dropping the newest L0 inputs until the job fits `job_max`
-///    — but only when those L0 bytes are at least 1/[`L0_OVERLAP_RATIO`]
+///    — but only when those L0 bytes are at least 1/K ([`L0_OVERLAP_RATIO_MILLI`])
 ///    of the L1 bytes rewritten (or nothing overlaps);
 ///    b. otherwise **L0 -> L0** (phase E): main's tiered rule over level 0
 ///    ([`l0_tier`]), outputs up to [`LevelShape::l0_merge_max`]; so a
@@ -854,8 +905,6 @@ where
     let empty = Vec::new();
     let l1 = levels.get(&1).unwrap_or(&empty);
     let l0_due = l0.len() >= policy.trigger_mergeable_segments.max(2);
-    // Phase E: L1 must be pushed down before an L0 batch fits beside it.
-    let mut push_l1: Option<u64> = None;
     if l0_due {
         let batch = (!blocked.contains(&0))
             .then(|| l0_to_l1_batch(&l0, l1, &shape, policy.max_segments_per_merge))
@@ -871,7 +920,8 @@ where
                 // data it absorbs (or nothing overlaps).
                 Some(b)
                     if b.lower_bytes == 0
-                        || b.upper_bytes.saturating_mul(L0_OVERLAP_RATIO) >= b.lower_bytes =>
+                        || b.upper_bytes as u128 * shape.k_milli as u128
+                            >= b.lower_bytes as u128 * 1000 =>
                 {
                     return Some(b.plan(spec.epoch, shape.s_target));
                 }
@@ -886,15 +936,18 @@ where
                         Some(b) if l1_bytes <= shape.capacity(1) => {
                             return Some(b.plan(spec.epoch, shape.s_target));
                         }
-                        // L1 is over capacity, or no L0 segment fits beside
-                        // its overlap: push L1 down (3), until the oldest L0
-                        // segment fits beside all of it.
-                        _ if !blocked.contains(&0) => {
-                            let oldest = l0.first().map_or(0, |p| p.bytes);
-                            push_l1 =
-                                Some(shape.capacity(1).min(shape.job_max.saturating_sub(oldest)));
+                        // L1 over capacity: step 3 pushes it down.
+                        Some(_) => {}
+                        // Not even the oldest L0 segment fits beside its L1
+                        // overlap (or is itself over job_max): make room
+                        // below it, or move it when nothing overlaps.
+                        None => {
+                            if let Some(p) =
+                                push_down(&levels, &blocked, 0, &l0[..1], &shape, spec.epoch)
+                            {
+                                return Some(p);
+                            }
                         }
-                        _ => {}
                     }
                 }
             }
@@ -913,10 +966,7 @@ where
             continue;
         }
         let total: u64 = segs.iter().map(|p| p.bytes).sum();
-        let cap = match push_l1 {
-            Some(target) if level == 1 => target,
-            _ => shape.capacity(level),
-        };
+        let cap = shape.capacity(level);
         if total <= cap {
             continue;
         }
@@ -947,23 +997,15 @@ where
                 }),
             });
         }
-        // Least overlap per own byte (RocksDB kMinOverlappingRatio).
-        let mut best: Option<(u128, Vec<ManifestEntry>)> = None;
-        for p in segs {
-            let lower = overlapping(next, &p.tag.lo, &p.tag.hi);
-            let lower_bytes: u64 = lower.iter().map(|q| q.bytes).sum();
-            if p.bytes.saturating_add(lower_bytes) > shape.job_max {
-                continue;
-            }
-            let ratio = (lower_bytes as u128) * 1_000_000 / (p.bytes.max(1) as u128);
-            if best.as_ref().is_none_or(|(r, _)| ratio < *r) {
-                let mut inputs = vec![p.entry.clone()];
-                inputs.extend(lower.iter().map(|q| q.entry.clone()));
-                best = Some((ratio, inputs));
-            }
-        }
-        if let Some((_, inputs)) = best {
+        if let Some(inputs) = least_overlap_fit(segs, next, shape.job_max) {
             return Some(merge_plan(inputs, spec.epoch, level + 1, shape.s_target));
+        }
+        // Phase E: no segment fits beside its overlap below (wide segments,
+        // or the level below at capacity but not over it): make room below.
+        if !v1() {
+            if let Some(p) = push_down(&levels, &blocked, level, segs, &shape, spec.epoch) {
+                return Some(p);
+            }
         }
     }
 
@@ -987,6 +1029,83 @@ where
         );
     }
     None
+}
+
+/// Of `upper` (one level), the segment with the least overlap in `next`
+/// per own byte (RocksDB kMinOverlappingRatio) whose job fits `job_max`:
+/// that segment and its overlap.
+fn least_overlap_fit(
+    upper: &[Placed<'_>],
+    next: &[Placed<'_>],
+    job_max: u64,
+) -> Option<Vec<ManifestEntry>> {
+    let mut best: Option<(u128, Vec<ManifestEntry>)> = None;
+    for p in upper {
+        let lower = overlapping(next, &p.tag.lo, &p.tag.hi);
+        let lower_bytes: u64 = lower.iter().map(|q| q.bytes).sum();
+        if p.bytes.saturating_add(lower_bytes) > job_max {
+            continue;
+        }
+        let ratio = (lower_bytes as u128) * 1_000_000 / (p.bytes.max(1) as u128);
+        if best.as_ref().is_none_or(|(r, _)| ratio < *r) {
+            let mut inputs = vec![p.entry.clone()];
+            inputs.extend(lower.iter().map(|q| q.entry.clone()));
+            best = Some((ratio, inputs));
+        }
+    }
+    best.map(|(_, inputs)| inputs)
+}
+
+/// Phase E: a plan that pushes one of `upper` (segments of `level`) one
+/// level down, or, when none can go, makes room for it below first. In
+/// order: a segment with no overlap in `level + 1` moves down (whatever its
+/// size: a move reads and writes nothing); else the least-overlap segment
+/// whose job fits `job_max` merges down; else the segment with the fewest
+/// overlapping bytes below has its overlap pushed down by the same rule one
+/// level deeper. The recursion ends at the deepest level, whose segments
+/// overlap nothing below and so always move. So a level that must shrink,
+/// or an L0 segment that must reach L1, always yields a plan (unless a
+/// non-local segment blocks the levels involved), and every plan moves
+/// bytes strictly deeper.
+fn push_down(
+    levels: &std::collections::BTreeMap<u8, Vec<Placed<'_>>>,
+    blocked: &std::collections::BTreeSet<u8>,
+    level: u8,
+    upper: &[Placed<'_>],
+    shape: &LevelShape,
+    epoch: u32,
+) -> Option<MergePlan> {
+    if upper.is_empty() || blocked.contains(&level) || blocked.contains(&(level + 1)) {
+        return None;
+    }
+    let empty = Vec::new();
+    let next = levels.get(&(level + 1)).unwrap_or(&empty);
+    if let Some(p) = upper
+        .iter()
+        .find(|p| overlapping(next, &p.tag.lo, &p.tag.hi).is_empty())
+    {
+        return Some(MergePlan {
+            inputs: vec![p.entry.clone()],
+            layout: Some(PlanLayout {
+                kind: PlanKind::Move,
+                epoch,
+                target_level: level + 1,
+                target_bytes: shape.s_target,
+            }),
+        });
+    }
+    if let Some(inputs) = least_overlap_fit(upper, next, shape.job_max) {
+        return Some(merge_plan(inputs, epoch, level + 1, shape.s_target));
+    }
+    let q = upper.iter().min_by_key(|p| {
+        let lower: u64 = overlapping(next, &p.tag.lo, &p.tag.hi)
+            .iter()
+            .map(|x| x.bytes)
+            .sum();
+        (lower, p.bytes)
+    })?;
+    let lower = overlapping(next, &q.tag.lo, &q.tag.hi);
+    push_down(levels, blocked, level + 1, &lower, shape, epoch)
 }
 
 /// The oldest L0 segments (up to `max_per_merge`) plus every L1 segment
@@ -1832,12 +1951,21 @@ pub(crate) mod wa_sim {
     /// spans the whole key range), the 1M-doc tester shape at 1/10 the
     /// docs per flush (same bytes). The phase B-D selector rewrote all of
     /// L1 for every 32 flushes; now level 0 merges with itself first.
+    ///
+    /// Not a proof, a regression guard on one stream. The model bound
+    /// (ARITH, per flushed byte): 1 (flush) + log_b(L1 / (K F)) (L0 tiers,
+    /// fan-in b = trigger) + (1 + K) (L0 -> L1) + sum over each deeper
+    /// level i of (T_eff(i) + 1), T_eff(i) = cap(i + 1) / cap(i) (one push
+    /// rewrites ~T_eff lower bytes per upper byte once level i + 1 is full).
+    /// Here L2 is nearly empty at the end, so the per-level terms barely
+    /// apply; at prod scale they do (prod sim: WA 12, see the handoff).
     #[test]
-    fn spread_key_write_amplification_is_bounded() {
-        let new = simulate(&SimCfg::tester_1m(Policy::Levelled(0), 10));
+    fn spread_key_write_amplification_regression_guard() {
+        let cfg = SimCfg::tester_1m(Policy::Levelled(0), 10);
+        let new = simulate(&cfg);
         let old = simulate(&SimCfg {
             v1: true,
-            ..SimCfg::tester_1m(Policy::Levelled(0), 10)
+            ..cfg.clone()
         });
         let today = simulate(&SimCfg::tester_1m(Policy::Today, 10));
         report("today (tiered)", &today);
@@ -1845,12 +1973,40 @@ pub(crate) mod wa_sim {
         report("levelled phase E", &new);
         let job_max = (4u64 << 30) / 2;
         assert!(new.max_job_bytes <= job_max);
-        // The bound: the flush (1) + L0 tiers under main's rule (main's
-        // tiered WA here is 2.06, so <= 1.1 rewrites) + L1 absorbs at least
-        // 1/K of what it rewrites (<= 1 + K = 2) + pushes to L2 (<= 1):
-        // WA <= 5.1 for K = 1. Measured 3.6; phase B-D 13.3.
-        let bound = 1.0 + 1.1 + (1 + L0_OVERLAP_RATIO) as f64 + 1.0;
-        assert!(new.wa <= bound, "WA {} > bound {bound}", new.wa);
+        // Model bound with the shape of this run.
+        let m = Manifest {
+            schema: Some(kosha_core::NamespaceSchema {
+                layout: Some(kosha_core::LayoutConfig {
+                    key: vec!["k".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut p = CompactionPolicy {
+            max_merged_segment_bytes: cfg.cap,
+            trigger_mergeable_segments: cfg.trigger,
+            ..CompactionPolicy::default()
+        };
+        p.layout.scratch_bytes = cfg.scratch;
+        p.layout.concurrency = cfg.concurrency;
+        let shape = LevelShape::of(&m, &p);
+        let k = shape.k_milli as f64 / 1000.0;
+        let flush = (cfg.flush_docs * cfg.doc_bytes) as f64;
+        let tiers =
+            (shape.capacity(1) as f64 / (k * flush)).ln().max(0.0) / (cfg.trigger as f64).ln();
+        let mut bound = 1.0 + tiers + 1.0 + k;
+        let deepest = new.levels.saturating_sub(1); // levels counts L0
+        for i in 1..deepest {
+            let t_eff = shape.capacity(i as u8 + 1) as f64 / shape.capacity(i as u8) as f64;
+            bound += t_eff + 1.0;
+        }
+        println!(
+            "model bound {bound:.2} (K {k:.2}, tiers {tiers:.2}, levels {deepest}); measured WA {:.2}",
+            new.wa
+        );
+        assert!(new.wa <= bound, "WA {} > model bound {bound}", new.wa);
         assert!(
             new.written_bytes * 3 < old.written_bytes,
             "phase E wrote {} vs v1 {}",
@@ -1858,6 +2014,150 @@ pub(crate) mod wa_sim {
             old.written_bytes
         );
         assert!(new.final_l0 < 8, "level 0 settles below the trigger");
+    }
+
+    /// Phase E never-stall property: random level states at prod limits
+    /// (20 GB scratch, 1/2/4 jobs -> job_max 10/5/2.5 GB, 5 GiB cap; levels
+    /// 1-3 of key-partitioned segments of 25 MB - 7 GB, some over job_max;
+    /// 0-30 L0 segments over the full range or part of it; flushes frozen
+    /// or mergeable). Planning and applying until no plan is left must
+    /// terminate, never run a merge over job_max (moves read nothing), and
+    /// end with level 0 under the trigger and every level within capacity:
+    /// whenever `needs_compaction` holds, a plan exists and the sequence
+    /// makes progress.
+    #[test]
+    fn random_level_states_at_prod_limits_always_settle() {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let bpd = 25_000_000u64;
+        let (mut cases, mut plans_max) = (0, 0);
+        for _case in 0..200 {
+            let conc = [1usize, 2, 4][(rng.next() % 3) as usize];
+            let frozen = rng.next().is_multiple_of(2);
+            let mut layout = LayoutPolicy::on();
+            layout.scratch_bytes = Some(20_000_000_000);
+            layout.concurrency = conc;
+            let policy = CompactionPolicy {
+                max_mergeable_docs: if frozen { 1 } else { 0 },
+                max_segments_per_merge: 128,
+                min_mergeable_segments: 2,
+                trigger_mergeable_segments: 8,
+                max_merged_segment_bytes: 5 << 30,
+                tombstone_ratio_bp: None,
+                layout,
+            };
+            let opts = CompactOptions::tiered(policy.clone());
+            let mut w = World {
+                m: Manifest::default(),
+                keys: HashMap::new(),
+                next_id: 0,
+                bpd,
+                stats: Stats::default(),
+            };
+            w.m.schema = Some(kosha_core::NamespaceSchema {
+                layout: Some(kosha_core::LayoutConfig {
+                    key: vec!["k".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            let shape = LevelShape::of(&w.m, &policy);
+            let seg_keys = |rng: &mut Rng, lo: u64, hi: u64| {
+                let bytes = 25_000_000 + rng.next() % 7_000_000_000;
+                let n = (bytes / bpd).max(1);
+                let mut ks: Vec<u64> = (0..n).map(|_| lo + rng.next() % (hi - lo)).collect();
+                ks.sort_unstable();
+                ks
+            };
+            for level in 1..=(rng.next() % 4) as u8 {
+                let n = rng.next() % 12;
+                let mut cuts: Vec<u64> = (0..n.saturating_sub(1)).map(|_| rng.next()).collect();
+                cuts.sort_unstable();
+                cuts.dedup();
+                let mut bounds = vec![0u64];
+                bounds.extend(cuts);
+                bounds.push(u64::MAX);
+                for pair in bounds.windows(2).take(n as usize) {
+                    if pair[1] > pair[0] + 1 {
+                        let ks = seg_keys(&mut rng, pair[0], pair[1]);
+                        w.new_seg(ks, Some(level), None);
+                    }
+                }
+            }
+            for _ in 0..rng.next() % 31 {
+                let (lo, hi) = if rng.next().is_multiple_of(2) {
+                    (0, u64::MAX)
+                } else {
+                    let a = rng.next() / 2;
+                    (a, a + rng.next() / 2 + 2)
+                };
+                let ks = seg_keys(&mut rng, lo, hi);
+                w.m.version += 1;
+                let v = w.m.version;
+                w.new_seg(ks, Some(0), Some([v, v]));
+            }
+            let mut plans = 0;
+            while let Some(plan) = w.plan(&opts) {
+                let read = w.apply(&plan);
+                assert!(
+                    read <= shape.job_max,
+                    "job of {read} over {}",
+                    shape.job_max
+                );
+                plans += 1;
+                assert!(plans < 20_000, "no end: {plans} plans");
+            }
+            assert!(!crate::compaction::needs_compaction(&w.m, &policy));
+            assert!(
+                w.l0() < 8,
+                "stalled with {} L0 (conc {conc}, frozen {frozen})",
+                w.l0()
+            );
+            let mut by_level: std::collections::BTreeMap<u8, u64> = Default::default();
+            for e in &w.m.segments {
+                let l = e.level.as_ref().unwrap().level;
+                *by_level.entry(l).or_default() += e.size_bytes.unwrap();
+            }
+            for (l, b) in by_level.into_iter().filter(|(l, _)| *l >= 1) {
+                assert!(
+                    b <= shape.capacity(l),
+                    "level {l} holds {b} > {}",
+                    shape.capacity(l)
+                );
+            }
+            cases += 1;
+            plans_max = plans_max.max(plans);
+        }
+        println!("{cases} random states settled; most plans {plans_max}");
+    }
+
+    /// K sweep on the 1M tester stream (full scale, release only):
+    /// `cargo test --release -p kosha-write --lib k_sweep -- --ignored --nocapture`
+    #[test]
+    #[ignore = "measurement; run in release with --ignored --nocapture"]
+    fn k_sweep() {
+        for k in [480, 700, 1000, 1400, 2000, 4000] {
+            let (mut wa, mut settle, mut n) = (0.0, 0.0, 0.0);
+            for flushes in [500, 1000, 1500, 2000] {
+                let o = with_k(k, || {
+                    simulate(&SimCfg {
+                        flushes,
+                        ..SimCfg::tester_1m(Policy::Levelled(0), 1)
+                    })
+                });
+                wa += o.wa;
+                settle += o.settle_s;
+                n += 1.0;
+            }
+            let prod = with_k(k, || simulate(&SimCfg::prod(Policy::Levelled(0), 1500)));
+            println!(
+                "K={:.2}: tester 0.5-2M mean WA {:.2} settle {:.0} s; prod 1,500 flushes WA {:.2} L0 max {}",
+                k as f64 / 1000.0,
+                wa / n,
+                settle / n,
+                prod.wa,
+                prod.max_l0
+            );
+        }
     }
 
     /// Phase E (b): prod limits (20 GB scratch, 2 jobs -> job_max 5.0 GB,
@@ -2109,6 +2409,112 @@ mod levelled_tests {
         assert_eq!(ids(&p), ["l1"]);
     }
 
+    /// Prod limits: 20 GB scratch, `conc` jobs, 5 GiB cap, trigger 8, 128
+    /// per merge; `frozen` = every segment at the doc ceiling.
+    fn prod(conc: usize, frozen: bool) -> CompactOptions {
+        let mut o = opts(5 << 30, None);
+        o.policy.trigger_mergeable_segments = 8;
+        o.policy.max_segments_per_merge = 128;
+        o.policy.layout.scratch_bytes = Some(20_000_000_000);
+        o.policy.layout.concurrency = conc;
+        if frozen {
+            o.policy.max_mergeable_docs = 1;
+        }
+        o
+    }
+
+    /// `bytes` with one doc per MB (doc counts stay in u32).
+    fn segb(id: &str, level: u8, lo: u8, hi: u8, bytes: u64) -> ManifestEntry {
+        let mut e = seg(id, Some((0, level, lo, hi)), 1);
+        e.doc_count = (bytes / 1_000_000).max(1) as u32;
+        e.size_bytes = Some(bytes);
+        e
+    }
+
+    /// Review shape A: the oldest L0 segment is over job_max (written under
+    /// a larger job_max, e.g. before concurrency 2 -> 4, or one huge
+    /// flush). Every L0 -> L1 batch starts with it, so none fit; with the
+    /// flushes frozen the previous phase E returned no plan. Now it moves
+    /// to L1 when nothing overlaps (no bytes read), else its L1 overlap is
+    /// pushed down first.
+    #[test]
+    fn oversized_oldest_l0_segment_moves_or_makes_room() {
+        let (gb, mb) = (1_000_000_000u64, 1_000_000u64);
+        let mut segs = vec![segb("big", 0, 0, 255, 6 * gb)];
+        for i in 0..20 {
+            segs.push(segb(&format!("f{i:02}"), 0, 0, 255, 50 * mb));
+        }
+        let m = clustered(segs.clone(), 0);
+        let m = Manifest {
+            schema: Some(kosha_core::NamespaceSchema {
+                layout: Some(kosha_core::LayoutConfig {
+                    key: vec!["k".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..m
+        };
+        for conc in [2, 4] {
+            let o = prod(conc, true);
+            let p = plan_of(&m, &o, None).expect("a plan");
+            let l = p.layout.as_ref().unwrap();
+            assert_eq!((l.kind, l.target_level), (PlanKind::Move, 1));
+            assert_eq!(ids(&p), ["big"]);
+            assert!(crate::compaction::needs_compaction(&m, &o.policy));
+        }
+        // With an L1 segment under it: that one goes down first.
+        let mut with_l1 = m.clone();
+        with_l1.segments.push(segb("l1", 1, 0, 255, gb));
+        let p = plan_of(&with_l1, &prod(2, true), None).expect("a plan");
+        let l = p.layout.as_ref().unwrap();
+        assert_eq!((l.kind, l.target_level), (PlanKind::Move, 2));
+        assert_eq!(ids(&p), ["l1"]);
+    }
+
+    /// Review shape C: L1 over capacity with 3 wide segments (each ~1/3 of
+    /// the range), L2 exactly at capacity (16 x 833 MB), frozen flushes. No
+    /// L1 segment fits beside its L2 overlap and L2 is not over capacity,
+    /// so the previous phase E returned no plan (`needs_compaction` false)
+    /// and levelling ended. Now room is made in L2 (a segment under the
+    /// chosen L1 segment moves to L3).
+    #[test]
+    fn wide_l1_over_a_full_l2_makes_room_below() {
+        let (gb, mb) = (1_000_000_000u64, 1_000_000u64);
+        let mut segs = vec![
+            segb("a", 1, 0, 84, 2_900 * mb),
+            segb("b", 1, 85, 169, 2_900 * mb),
+            segb("c", 1, 170, 255, 2_900 * mb),
+        ];
+        for i in 0..16u8 {
+            segs.push(segb(&format!("x{i:02}"), 2, i * 16, i * 16 + 15, 833 * mb));
+        }
+        for i in 0..8 {
+            segs.push(segb(&format!("f{i}"), 0, 0, 255, 50 * mb));
+        }
+        let m = Manifest {
+            schema: Some(kosha_core::NamespaceSchema {
+                layout: Some(kosha_core::LayoutConfig {
+                    key: vec!["k".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..clustered(segs, 0)
+        };
+        let o = prod(2, true);
+        let shape = LevelShape::of(&m, &o.policy);
+        assert_eq!(shape.capacity(2), 16 * 833_333_333);
+        assert!(with_v1_selector(|| plan_of(&m, &o, None)).is_none());
+        let p = plan_of(&m, &o, None).expect("a plan");
+        let l = p.layout.as_ref().unwrap();
+        assert_eq!((l.kind, l.target_level), (PlanKind::Move, 3));
+        assert_eq!(p.inputs.len(), 1);
+        assert!(p.inputs[0].segment_id.0.starts_with('x'));
+        assert!(crate::compaction::needs_compaction(&m, &o.policy));
+        let _ = gb;
+    }
+
     #[test]
     fn over_capacity_level_moves_without_rewrite_when_nothing_overlaps() {
         // T=2, S=10: level 1 holds 20 bytes; 40 is over.
@@ -2151,14 +2557,14 @@ mod levelled_tests {
         assert_eq!(ids(&p), ["b", "z"]);
         assert_eq!(p.layout.as_ref().unwrap().target_level, 2);
         // Job bound (15 / 2 = 7) below any upper+overlap: no merge (never
-        // partial, never over the bound). Phase E sizes the levels to the
-        // job (S = 7 / (T + 2) = 1), so level 2 is over capacity and moves
-        // down without a rewrite; that is the only plan.
+        // partial, never over the bound). Phase E: level 1 must shrink but
+        // nothing fits, so room is made below: b's overlap `z` moves to
+        // L3 without a rewrite (then b moves down).
         o.policy.layout.scratch_bytes = Some(15);
         let p = plan_of(&m, &o, None).unwrap();
         let l = p.layout.as_ref().unwrap();
         assert_eq!((l.kind, l.target_level), (PlanKind::Move, 3));
-        assert_eq!(ids(&p), ["x", "y", "z"]);
+        assert_eq!(ids(&p), ["z"]);
         assert!(with_v1_selector(|| plan_of(&m, &o, None)).is_none());
     }
 
