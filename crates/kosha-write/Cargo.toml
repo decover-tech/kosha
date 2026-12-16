@@ -44,6 +44,10 @@ name = "layout_rewrite_crash"
 required-features = ["failpoints"]
 
 [[test]]
+name = "layout_bulk_crash"
+required-features = ["failpoints"]
+
+[[test]]
 name = "split_mode_races"
 required-features = ["failpoints"]
 

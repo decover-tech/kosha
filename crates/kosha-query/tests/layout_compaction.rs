@@ -839,6 +839,7 @@ fn knn_after_merges(
                     epoch,
                     target_level: level,
                     target_bytes: total / outputs[step % outputs.len()] + 1,
+                    bulk: None,
                 }),
             };
             let r = idx.compact_planned(&ns, &plan).unwrap();

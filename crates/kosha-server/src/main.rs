@@ -2539,16 +2539,21 @@ impl AppState {
         );
         // `KOSHA_FLUSH_THRESHOLD`: docs buffered per namespace before an
         // auto-flush writes a new immutable segment (kosha-write's
-        // Indexer::index_documents). Default (1000) is tuned for steady-state
-        // production write volume, not bulk backfills — at that threshold a
-        // 10M-doc load produces ~10k segments before any compaction. Bulk
+        // Indexer::index_documents). Default 10,000 (G2/G3 phase F, user
+        // decision D7, was 1,000): every flush is a segment that searches
+        // open and compaction merges, and at 1,000 a 1M-doc load cut 1,000
+        // of them (10M: ~10k). Visibility is unchanged while the
+        // `KOSHA_FLUSH_MAX_AGE_MS` idle timer (1 s) fires first (at 10K
+        // docs/s, 10K docs is ~1 s), durability is the WAL's either way, and
+        // buffer memory stays capped by `KOSHA_FLUSH_BYTES` (64 MiB). Prod
+        // ingest sets 50,000 / 30 s (k8s/prod), so is unaffected. Bulk
         // loaders (and migrate.rs's offline --flush-docs, default 20000)
-        // should raise this so fewer, larger segments get created.
+        // may raise it further.
         let flush_threshold: usize = std::env::var("KOSHA_FLUSH_THRESHOLD")
             .ok()
             .and_then(|v| v.parse().ok())
             .filter(|n| *n > 0)
-            .unwrap_or(1000);
+            .unwrap_or(DEFAULT_FLUSH_THRESHOLD);
         // `KOSHA_FLUSH_BYTES` (#785): approximate buffered bytes per
         // namespace that also trigger that auto-flush, whatever the doc
         // count, so a bulk load of large vector documents cuts bounded
@@ -16162,6 +16167,10 @@ fn handle_flush(body: &[u8], state: &AppState) -> String {
     json_ok(&serde_json::json!({"status": "flushed"}))
 }
 
+/// Default for `KOSHA_FLUSH_THRESHOLD` (documents per namespace buffer);
+/// see where it is read for the derivation (phase F, D7).
+const DEFAULT_FLUSH_THRESHOLD: usize = 10_000;
+
 /// Default for `KOSHA_FLUSH_MAX_AGE_MS` — Elasticsearch's default
 /// `refresh_interval`, which is what the Python client's ES-shaped callers
 /// already expect from a bulk write without `refresh`.
@@ -22025,6 +22034,22 @@ fn layout_policy_for(
     ));
 }
 
+/// G2/G3 phase F (`KOSHA_LAYOUT_COMPACTION=bulk` only): record `manifest`'s
+/// version in the namespace's cold clock, refresh its gauges and count newly
+/// seen flush bytes, and set the policy's `cold_before_version` (every flush
+/// under it is older than `KOSHA_LAYOUT_BULK_COLD_MS`). Inert otherwise.
+fn bulk_observe(
+    ns: &NamespaceId,
+    manifest: &kosha_core::Manifest,
+    policy: &mut kosha_write::CompactionPolicy,
+) {
+    if !policy.layout.bulk_mode() || kosha_write::layout_compaction::layout_disabled(manifest) {
+        return;
+    }
+    policy.layout.bulk.cold_before_version =
+        kosha_write::layout_bulk::observe(&ns.0, manifest, &policy.layout.bulk, Instant::now());
+}
+
 fn sizes_now(
     cached: &Option<HashMap<kosha_core::SegmentId, u64>>,
 ) -> &HashMap<kosha_core::SegmentId, u64> {
@@ -22462,6 +22487,8 @@ fn compaction_pass_with(
     if kosha_write::layout_compaction::layout_disabled(&manifest_before) {
         opts.policy.layout.enabled = false;
     }
+    // G2/G3 phase F: date this manifest for the bulk cold trigger.
+    bulk_observe(ns, &manifest_before, &mut opts.policy);
     // G2/G3 phase C: reserve this pass's rewrite bytes from the
     // cluster-wide bucket before planning (settled when the pass ends, on
     // every path). No legacy segment, no round trip.
@@ -22641,6 +22668,43 @@ fn compaction_pass_with(
             })
             .collect();
         let output_bytes: u64 = output_sizes.iter().map(|(_, b)| *b).sum();
+        // G2/G3 phase F: one structured line per bulk-mode job, for the
+        // tester's WA / settle measurements.
+        if let Some((pl, job)) = plan
+            .layout
+            .as_ref()
+            .and_then(|l| l.bulk.as_ref().map(|b| (l, b)))
+        {
+            let sizes = sizes_now(&cached_sizes);
+            let bytes_in: u64 = plan
+                .inputs
+                .iter()
+                .map(|e| {
+                    sizes
+                        .get(&e.segment_id)
+                        .copied()
+                        .or(e.size_bytes)
+                        .unwrap_or(0)
+                })
+                .sum();
+            println!(
+                "layout-compaction: ns={} mode=bulk kind={} trigger={} inputs={} outputs={} \
+                 level={} bytes_in={} bytes_out={} duration_ms={} unsorted_bytes={} \
+                 range_unsorted_bytes={} generations={}",
+                ns.0,
+                job.kind.name(),
+                job.trigger.name(),
+                plan.inputs.len(),
+                result.outputs.len(),
+                pl.target_level,
+                bytes_in,
+                output_bytes,
+                merge_elapsed.as_millis(),
+                job.unsorted_bytes,
+                job.range_unsorted_bytes,
+                job.generations,
+            );
+        }
         if opts.policy.layout.enabled {
             layout_learner::record_compaction(output_bytes, merge_elapsed);
             let sizes = sizes_now(&cached_sizes);
@@ -22853,6 +22917,7 @@ fn run_compaction_scheduler_tick(state: &Arc<AppState>, now: Instant) -> Vec<Nam
             let manifest = state.indexer.manifest_cloned(&ns)?;
             let mut policy = base_policy.clone();
             layout_policy_for(state, &ns, &mut policy);
+            bulk_observe(&ns, &manifest, &mut policy);
             Some(compaction_sched::Candidate {
                 needs_compaction: kosha_write::needs_compaction(&manifest, &policy)
                     || state.indexer.has_expired_versioned_tombstones(&manifest),
@@ -26839,10 +26904,12 @@ mod tests {
             assert!(response.starts_with("HTTP/1.1 409"), "{line}: {response}");
             (json_body(&response), response.contains("\r\nretry-after:"))
         };
-        // A batch at the flush threshold (`KOSHA_FLUSH_THRESHOLD`, 1,000 by
-        // default) is flushed and published inside the write, after its
-        // WAL append.
-        let ids: Vec<String> = (0..1000).map(|i| format!("d{i}")).collect();
+        // A batch at the flush threshold (`KOSHA_FLUSH_THRESHOLD`,
+        // `DEFAULT_FLUSH_THRESHOLD` by default) is flushed and published
+        // inside the write, after its WAL append.
+        let ids: Vec<String> = (0..DEFAULT_FLUSH_THRESHOLD)
+            .map(|i| format!("d{i}"))
+            .collect();
         let docs: Vec<serde_json::Value> = ids
             .iter()
             .map(|id| {
@@ -37273,11 +37340,12 @@ mod tests {
     fn auto_flush_during_index_persists_manifest() {
         let _legacy = auth::override_legacy_policy(true, "");
         // Regression: index_documents auto-flushes when the buffer hits the
-        // flush threshold (1000) — that manifest update was never persisted.
+        // flush threshold (`DEFAULT_FLUSH_THRESHOLD`) — that manifest update
+        // was never persisted.
         let state = test_state();
         let ns = "test-ns-autoflush";
 
-        let docs: Vec<Document> = (0..1000)
+        let docs: Vec<Document> = (0..DEFAULT_FLUSH_THRESHOLD)
             .map(|i| Document {
                 id: DocumentId(format!("doc{i}")),
                 fields: vec![Field::text("title", format!("document number {i}"))],
@@ -37305,7 +37373,7 @@ mod tests {
             .expect("auto-flush must persist the manifest to the control store");
         // A single auto-flush round no longer means a single segment: with
         // parallel flush writers (see kosha-write's run_one_flush_pass), a
-        // 1000-doc buffer that crosses the default
+        // threshold-sized buffer that crosses the default
         // min_docs_per_flush_writer (250) threshold is split across
         // multiple concurrently-written segments instead of one. The
         // regression this test actually guards against -- that auto-flush
@@ -37313,7 +37381,7 @@ mod tests {
         // that every buffered document survived, not how many segments it
         // landed in.
         let total_docs: u32 = m.segments.iter().map(|e| e.doc_count).sum();
-        assert_eq!(total_docs, 1000);
+        assert_eq!(total_docs as usize, DEFAULT_FLUSH_THRESHOLD);
         assert!(!m.segments.is_empty());
     }
 

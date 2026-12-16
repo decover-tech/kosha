@@ -736,7 +736,14 @@ fn costs(state: &AppState, manifests: &[kosha_core::Manifest]) -> Costs {
         let bytes: u64 = m.segments.iter().filter_map(|e| e.size_bytes).sum();
         c.namespace_bytes += bytes;
         c.segments += m.segments.len() as u64;
-        wa = wa.max(levelled_rewrite_wa(bytes, shape.s_target, shape.t));
+        // Phase F: in bulk mode a re-key is one pass of the data (legacy
+        // segments sorted straight into a generation, design case 9).
+        let m_wa = if policy.layout.bulk_mode() {
+            1.0
+        } else {
+            levelled_rewrite_wa(bytes, shape.s_target, shape.t)
+        };
+        wa = wa.max(m_wa);
         if let Some(epoch) = current_epoch(m) {
             c.legacy_bytes += m
                 .segments
@@ -1186,6 +1193,21 @@ pub(crate) fn explain(state: &AppState, ns: &NamespaceId) -> Option<serde_json::
             (true, None) => "arrival",
         },
         "shape": {"size_ratio": shape.t, "segment_bytes": shape.s_target, "job_max_bytes": shape.job_max},
+        "selector": if policy.layout.bulk_mode() { "bulk" } else { "levelled" },
+        "bulk": policy.layout.bulk_mode().then(|| {
+            let b = kosha_write::layout_bulk::BulkShape::of(policy);
+            let g = kosha_write::layout_bulk::gauges_of(&manifest);
+            serde_json::json!({
+                "size_trigger_bytes": b.size_trigger,
+                "cold_ms": policy.layout.bulk.cold_ms,
+                "job_max_bytes": b.job_max,
+                "segment_bytes": b.s_cap,
+                "unsorted_bytes": g.unsorted_bytes,
+                "range_unsorted_bytes_max": g.max_range_unsorted_bytes,
+                "ranges": g.ranges,
+                "generations": g.generations,
+            })
+        }),
         "levels": levels,
         "evidence": totals,
         "evidence_store": state.layout.store().kind(),
@@ -1224,6 +1246,11 @@ pub(crate) fn record_job(kind: &'static str, written_bytes: u64) {
 
 /// The kind of a planned group for [`record_job`].
 pub(crate) fn job_kind(plan: &kosha_write::MergePlan, legacy_bytes: u64) -> &'static str {
+    // Phase F: a bulk-mode plan names itself (tier, bulk, runs-merge, move,
+    // purge, rewrite).
+    if let Some(job) = plan.layout.as_ref().and_then(|l| l.bulk.as_ref()) {
+        return job.kind.name();
+    }
     match plan.layout.as_ref().map(|l| l.kind) {
         None => "plain",
         Some(kosha_write::layout_compaction::PlanKind::Move) => "move",
@@ -1244,6 +1271,7 @@ impl prometheus_client::collector::Collector for LayoutCollector {
     ) -> Result<(), std::fmt::Error> {
         use prometheus_client::encoding::EncodeMetric;
         use prometheus_client::metrics::counter::ConstCounter;
+        use prometheus_client::metrics::gauge::ConstGauge;
         use prometheus_client::metrics::MetricType;
         let (applied, rewrite, mut evals, mut jobs, flushed, failures, dropped, dropped_rows) =
             with(|r| {
@@ -1313,7 +1341,7 @@ impl prometheus_client::collector::Collector for LayoutCollector {
         }
         let mut family = encoder.encode_descriptor(
             "kosha_layout_compaction_jobs",
-            "Layout compaction groups published, by kind (plain, move, merge, rewrite).",
+            "Layout compaction groups published, by kind (plain, move, merge, rewrite; bulk mode: tier, bulk, runs-merge, move, purge, rewrite).",
             None,
             MetricType::Counter,
         )?;
@@ -1328,6 +1356,78 @@ impl prometheus_client::collector::Collector for LayoutCollector {
         )?;
         for (kind, (_, b)) in &jobs {
             ConstCounter::new(*b).encode(family.encode_family(&[("kind", *kind)])?)?;
+        }
+        // Phase F (bulk mode): flushed bytes (the WA denominator), the
+        // pod's WA, and per-namespace unsorted bytes / ranges / levels.
+        let policy_bulk = kosha_write::layout_compaction::LayoutPolicy::default().bulk_mode();
+        if policy_bulk {
+            let flushed = kosha_write::layout_bulk::flushed_bytes_total();
+            let written: u64 = jobs.iter().map(|(_, (_, b))| *b).sum();
+            let c = ConstCounter::new(flushed);
+            c.encode(encoder.encode_descriptor(
+                "kosha_layout_bulk_flushed_bytes",
+                "Flush bytes this pod saw arrive in bulk-mode namespaces (each flush once): the write-amplification denominator.",
+                None,
+                c.metric_type(),
+            )?)?;
+            let wa = if flushed == 0 {
+                0.0
+            } else {
+                (flushed + written) as f64 / flushed as f64
+            };
+            let g = ConstGauge::new(wa);
+            g.encode(encoder.encode_descriptor(
+                "kosha_layout_bulk_write_amplification",
+                "(flushed + layout-compaction written bytes) / flushed bytes, since this pod started (0 before any flush).",
+                None,
+                g.metric_type(),
+            )?)?;
+            let snap = kosha_write::layout_bulk::gauges_snapshot();
+            for (name, help, get) in [
+                (
+                    "kosha_layout_bulk_unsorted_bytes",
+                    "Level-0 (unsorted) bytes of a bulk-mode namespace.",
+                    (|g: &kosha_write::layout_bulk::BulkGauges| g.unsorted_bytes)
+                        as fn(&kosha_write::layout_bulk::BulkGauges) -> u64,
+                ),
+                (
+                    "kosha_layout_bulk_range_unsorted_bytes_max",
+                    "Unsorted bytes of the namespace's largest key range (level-0 overlap component).",
+                    |g| g.max_range_unsorted_bytes,
+                ),
+                (
+                    "kosha_layout_bulk_ranges",
+                    "Key ranges (level-0 overlap components) waiting to be sorted.",
+                    |g| g.ranges,
+                ),
+                (
+                    "kosha_layout_bulk_generations",
+                    "Sorted generations (levels >= 1 holding a segment).",
+                    |g| g.generations,
+                ),
+            ] {
+                let mut family =
+                    encoder.encode_descriptor(name, help, None, MetricType::Gauge)?;
+                for (ns, g) in &snap {
+                    ConstGauge::new(get(g) as i64)
+                        .encode(family.encode_family(&[("namespace", ns.as_str())])?)?;
+                }
+            }
+            let mut family = encoder.encode_descriptor(
+                "kosha_layout_bulk_segments",
+                "Segments per level of a bulk-mode namespace (level 0 = unsorted runs).",
+                None,
+                MetricType::Gauge,
+            )?;
+            for (ns, g) in &snap {
+                for (level, n) in &g.segments_per_level {
+                    let level = level.to_string();
+                    ConstGauge::new(*n as i64).encode(family.encode_family(&[
+                        ("namespace", ns.as_str()),
+                        ("level", level.as_str()),
+                    ])?)?;
+                }
+            }
         }
         Ok(())
     }

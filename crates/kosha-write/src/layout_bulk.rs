@@ -1,0 +1,843 @@
+//! G2/G3 phase F: bulk sort-once (`KOSHA_LAYOUT_COMPACTION=bulk`).
+//!
+//! Design: `design-g2g3-bulk-sort-once.md`. Off unless the switch says
+//! `bulk`; the rollout scope (`KOSHA_LAYOUT_COMPACTION_NAMESPACES`) and a
+//! schema's `layout.disabled` apply exactly as for the levelled selector
+//! (a namespace they exclude plans like main). Only clustered namespaces
+//! (a learned or declared key, no `time_partition`) use this selector;
+//! arrival namespaces keep the arrival-neighbour selector.
+//!
+//! **Why.** Every clustered flush is already sorted by the key and tagged
+//! with its key range (`flush_sort_order`, `place_flushed`), so each
+//! level-0 segment is a sorted *run*. Sorting a key range is then one k-way
+//! merge of its runs (the existing clustered kernel, which reads every
+//! sorted input front to back once, O(k) records in flight). Levelling
+//! (phase E) instead rewrites the sorted data every time new data overlaps
+//! it (WA 12 at prod in the sim); this selector sorts each byte once, when
+//! its key range has stopped changing, and keeps a few sorted generations
+//! when it never does.
+//!
+//! **Plans, in priority order** (each a single all-or-nothing job):
+//! 1. *purge*: a tombstone-heavy segment rewritten alone at its level.
+//! 2. *small namespace* (D10): live bytes < 2 x the segment cap, where no
+//!    manifest pruning can save an open: level 0 merges under main's tiered
+//!    rule (outputs stay sorted level-0 runs), nothing else.
+//! 3. *bulk*: per **key range** = overlap component of level-0 runs
+//!    (closed under key-range overlap; pure manifest arithmetic): once its
+//!    unsorted bytes reach the size trigger θ (`KOSHA_LAYOUT_BULK_SIZE_BYTES`)
+//!    or no flush has landed in it for `KOSHA_LAYOUT_BULK_COLD_MS`, its runs
+//!    (oldest first, at most [`MAX_FAN_IN`] and the job bound) are merged
+//!    into one new **sorted generation**: a level >= 1 whose segments do not
+//!    overlap, cut at the segment cap. A single run is moved (relabelled,
+//!    nothing read). The level is the lowest one where nothing overlaps the
+//!    output range, so disjoint ranges (keys that follow arrival) share one
+//!    level and are never revisited.
+//! 4. *runs-merge*: more than [`RUNS_MERGE`] generations: the
+//!    [`RUNS_MERGE`] smallest merge into one (fewer when they do not fit the
+//!    job bound).
+//! 5. *tier*: [`TIER_FAN_IN`] or more level-0 runs that are still single
+//!    flushes: the oldest [`TIER_FAN_IN`] merge into one level-0 run (cheap
+//!    tiering that keeps the peak segment count near main's). Tier outputs
+//!    are not tiered again (they wait for the bulk): one tier pass per byte.
+//! 6. *rewrite*: legacy segments (unclustered or another epoch) are sorted
+//!    into a new generation, within the rewrite budget.
+//!
+//! **Never stall.** Level 0 always drains: a component past the size
+//! trigger yields a plan whatever the job bound (a merge of the oldest runs
+//! that fit, or a move of the oldest run, which reads nothing), and the size
+//! trigger is clamped to the job bound. Generations never block level 0;
+//! a runs-merge that does not fit the job bound waits (see the handoff:
+//! bounded generation-merge units need the streaming reader, phase P2).
+//!
+//! **Job bound (phase 1: inputs hydrated).** `scratch / (2 x concurrency)`
+//! input bytes per job (the outputs stay local until the publish, about as
+//! many bytes again), unbounded when the scratch size is unknown. A range
+//! past the bound is sorted in several jobs, one generation each, so prod
+//! (20 GB scratch, 2 jobs) sorts in 5 GB generations, which no runs-merge
+//! fits, until the streaming reader lifts the bound.
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use kosha_core::{Manifest, ManifestEntry, SegmentId};
+
+use crate::compaction::{
+    is_fully_deleted, over_tombstone_ratio_pub, tombstone_ratio, CompactOptions, CompactionPolicy,
+    MergePlan,
+};
+use crate::layout_compaction::{
+    arrival_order, l0_tier, sort_spec, union_range, Placed, PlanKind, PlanLayout,
+};
+
+/// Default `KOSHA_LAYOUT_BULK_SIZE_BYTES`: θ = 50 GB of unsorted bytes in
+/// one key range (user decision D2, 12-16). From the design's Haven-shard
+/// simulation: WA 3.84 at θ 50 GB vs 5.29 at 20 GB, a 50 GB job = 19 min
+/// at the measured 43 MB/s merge rate.
+pub const DEFAULT_SIZE_TRIGGER_BYTES: u64 = 50_000_000_000;
+/// Default `KOSHA_LAYOUT_BULK_COLD_MS`: a key range with no flush for 10 min
+/// is sorted (D3). The backend's own definition of a quiet batch
+/// (`COALESCE_WINDOW_MINUTES` = 10), not tuned.
+pub const DEFAULT_COLD_MS: u64 = 600_000;
+/// Level-0 tier fan-in b (D1): 32 flush runs merge into one, once. SIM:
+/// peak segments at 1M 163 vs main's 162, +1.0 WA (b = 8: peak 225).
+pub const TIER_FAN_IN: usize = 32;
+/// Runs-merge rule (D2: Tg = g_max = 4): more than 4 sorted generations
+/// merge 4 at a time.
+pub const RUNS_MERGE: usize = 4;
+/// Most inputs of one bulk / runs-merge job (S4: 128 = prod's
+/// `KOSHA_COMPACT_MAX_SEGMENTS_PER_MERGE`; a streamed reader's windows are
+/// 4 MiB each, 0.5 GB at 128). SIM, Haven shard with no tiering: fan-in 64
+/// -> WA 3.58, 128 -> 2.99.
+pub const MAX_FAN_IN: usize = 128;
+
+/// Phase F settings carried in [`crate::layout_compaction::LayoutPolicy`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BulkPolicy {
+    /// θ: unsorted bytes in one key range that start its bulk sort
+    /// (`KOSHA_LAYOUT_BULK_SIZE_BYTES`).
+    pub size_trigger_bytes: u64,
+    /// A key range with no flush for this long is sorted
+    /// (`KOSHA_LAYOUT_BULK_COLD_MS`).
+    pub cold_ms: u64,
+    /// Set per pass by the scheduler ([`observe`]): every flush whose
+    /// arrival version is below this landed at least `cold_ms` ago. `None`
+    /// = nothing is known to be cold (no cold trigger).
+    pub cold_before_version: Option<u64>,
+}
+
+impl Default for BulkPolicy {
+    fn default() -> Self {
+        let (size, cold) = *env_settings();
+        Self {
+            size_trigger_bytes: size,
+            cold_ms: cold,
+            cold_before_version: None,
+        }
+    }
+}
+
+fn env_settings() -> &'static (u64, u64) {
+    static S: OnceLock<(u64, u64)> = OnceLock::new();
+    S.get_or_init(|| {
+        let read = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.trim().replace('_', "").parse::<u64>().ok())
+                .filter(|v| *v > 0)
+        };
+        (
+            read("KOSHA_LAYOUT_BULK_SIZE_BYTES").unwrap_or(DEFAULT_SIZE_TRIGGER_BYTES),
+            read("KOSHA_LAYOUT_BULK_COLD_MS").unwrap_or(DEFAULT_COLD_MS),
+        )
+    })
+}
+
+/// What a bulk-mode job does (`kind=` of the compaction log line and the
+/// `kind` label of the layout job metrics).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BulkKind {
+    /// Level-0 runs merged into one level-0 run.
+    Tier,
+    /// A key range's runs merged into a new sorted generation.
+    Bulk,
+    /// Sorted generations merged into one.
+    RunsMerge,
+    /// A run relabelled into a generation (nothing read).
+    Move,
+    /// A tombstone-heavy segment rewritten alone.
+    Purge,
+    /// Legacy segments sorted into a generation.
+    Rewrite,
+}
+
+impl BulkKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Tier => "tier",
+            Self::Bulk => "bulk",
+            Self::RunsMerge => "runs-merge",
+            Self::Move => "move",
+            Self::Purge => "purge",
+            Self::Rewrite => "rewrite",
+        }
+    }
+}
+
+/// Why a bulk-mode job was planned (`trigger=` of the log line).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BulkTrigger {
+    /// The key range's unsorted bytes reached θ.
+    Size,
+    /// No flush in the key range for the cold period.
+    Cold,
+    /// [`TIER_FAN_IN`] single-flush runs in level 0.
+    TierCount,
+    /// More than [`RUNS_MERGE`] generations.
+    RunsCount,
+    /// Tombstone ratio (#464).
+    Tombstones,
+    /// Legacy segments to re-sort.
+    Legacy,
+    /// Namespace under 2 x the segment cap: main's tiered rule (D10).
+    SmallNamespace,
+    /// A due range found no free level: main's tiered rule on level 0.
+    NoLevel,
+}
+
+impl BulkTrigger {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Size => "size",
+            Self::Cold => "cold",
+            Self::TierCount => "tier_count",
+            Self::RunsCount => "runs_count",
+            Self::Tombstones => "tombstones",
+            Self::Legacy => "legacy",
+            Self::SmallNamespace => "small_namespace",
+            Self::NoLevel => "no_level",
+        }
+    }
+}
+
+/// Carried in [`PlanLayout::bulk`] of every bulk-mode plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BulkJob {
+    pub kind: BulkKind,
+    pub trigger: BulkTrigger,
+    /// Unsorted (level-0) bytes of the namespace when planned.
+    pub unsorted_bytes: u64,
+    /// Unsorted bytes of the planned key range (= `unsorted_bytes` for a
+    /// job that is not a bulk).
+    pub range_unsorted_bytes: u64,
+    /// Sorted generations when planned.
+    pub generations: usize,
+}
+
+/// The bounds of one bulk-mode job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BulkShape {
+    /// Input bytes of one merge: scratch / (2 x concurrency); unbounded
+    /// when the scratch size is unknown.
+    pub job_max: u64,
+    /// Output segment size: the segment cap (D5).
+    pub s_cap: u64,
+    /// θ. Not clamped to `job_max`: a range past θ is sorted in jobs of at
+    /// most `job_max` (several generations); clamping would start large
+    /// jobs during a load and hold the single compactor while flushes pile
+    /// up in level 0 (1M sim: peak 489 segments vs main's 164).
+    pub size_trigger: u64,
+}
+
+impl BulkShape {
+    pub fn of(policy: &CompactionPolicy) -> Self {
+        let cap = policy.max_merged_segment_bytes;
+        let s_cap = if cap == 0 { u64::MAX / 4 } else { cap };
+        let job_max = policy
+            .layout
+            .scratch_bytes
+            .map(|s| (s / (2 * policy.layout.concurrency.max(1) as u64)).max(1))
+            .unwrap_or(u64::MAX);
+        Self {
+            job_max,
+            s_cap,
+            size_trigger: policy.layout.bulk.size_trigger_bytes.max(1),
+        }
+    }
+}
+
+/// One level-0 run as the component sweep sees it.
+#[derive(Debug, Clone)]
+pub(crate) struct Run<'a> {
+    pub lo: &'a [u8],
+    pub hi: &'a [u8],
+    /// Newest arrival version of its rows (0 = unknown = old).
+    pub newest: u64,
+    /// Bytes known (manifest or listing).
+    pub bytes: u64,
+    /// Readable now (local candidate with a known size).
+    pub placed: Option<Placed<'a>>,
+}
+
+/// An overlap component of level-0 runs: one key range.
+#[derive(Debug, Clone)]
+pub(crate) struct Component<'a> {
+    pub runs: Vec<Run<'a>>,
+    pub bytes: u64,
+    pub newest: u64,
+}
+
+/// Level-0 runs grouped into overlap components (sorted by `lo`, a run
+/// joins the current component when it starts at or before the
+/// component's highest key so far).
+pub(crate) fn components(mut runs: Vec<Run<'_>>) -> Vec<Component<'_>> {
+    runs.sort_by(|a, b| a.lo.cmp(b.lo).then(a.hi.cmp(b.hi)));
+    let mut out: Vec<Component<'_>> = Vec::new();
+    let mut hi: &[u8] = &[];
+    for r in runs {
+        let joins = out.last().is_some() && r.lo <= hi;
+        if !joins {
+            out.push(Component {
+                runs: Vec::new(),
+                bytes: 0,
+                newest: 0,
+            });
+            hi = r.hi;
+        } else if r.hi > hi {
+            hi = r.hi;
+        }
+        let c = out.last_mut().unwrap();
+        c.bytes = c.bytes.saturating_add(r.bytes);
+        c.newest = c.newest.max(r.newest);
+        c.runs.push(r);
+    }
+    out
+}
+
+fn is_flush_run(e: &ManifestEntry) -> bool {
+    e.arrival.is_none_or(|a| a[0] == a[1])
+}
+
+fn arrival_key(e: &ManifestEntry) -> (u64, &str) {
+    (e.arrival.map_or(0, |a| a[0]), e.segment_id.0.as_str())
+}
+
+fn plan(
+    inputs: Vec<ManifestEntry>,
+    kind: PlanKind,
+    epoch: u32,
+    level: u8,
+    target_bytes: u64,
+    job: BulkJob,
+) -> MergePlan {
+    MergePlan {
+        inputs,
+        layout: Some(PlanLayout {
+            kind,
+            epoch,
+            target_level: level,
+            target_bytes,
+            bulk: Some(job),
+        }),
+    }
+}
+
+/// Key ranges `[lo, hi]` of every current-epoch segment, per level.
+type Occupied<'a> = BTreeMap<u8, Vec<(&'a [u8], &'a [u8])>>;
+
+/// The lowest level >= 1 where no segment overlaps `[lo, hi]`.
+fn first_fit(occupied: &Occupied<'_>, lo: &[u8], hi: &[u8]) -> Option<u8> {
+    (1..=u8::MAX).find(|l| {
+        occupied
+            .get(l)
+            .is_none_or(|v| v.iter().all(|(a, b)| !(*a <= hi && lo <= *b)))
+    })
+}
+
+/// The lowest level >= 1 that holds no segment at all.
+fn empty_level(occupied: &Occupied<'_>) -> Option<u8> {
+    (1..=u8::MAX).find(|l| occupied.get(l).is_none_or(Vec::is_empty))
+}
+
+#[derive(Default)]
+struct Gen<'a> {
+    segs: Vec<Placed<'a>>,
+    bytes: u64,
+    /// Every segment of the level is readable now (a runs-merge consumes
+    /// whole levels).
+    complete: bool,
+}
+
+/// Bulk sort-once selection for a clustered namespace (module docs).
+pub(crate) fn select_bulk<G>(
+    manifest: &Manifest,
+    opts: &CompactOptions,
+    candidates: &[ManifestEntry],
+    segment_bytes: &mut G,
+) -> Option<MergePlan>
+where
+    G: FnMut(&SegmentId) -> Option<u64>,
+{
+    let policy = &opts.policy;
+    let spec = sort_spec(manifest)?;
+    let epoch = spec.epoch;
+    let shape = BulkShape::of(policy);
+    let candidate_ids: HashSet<&SegmentId> = candidates.iter().map(|c| &c.segment_id).collect();
+
+    // Every current-epoch segment's range per level (readable or not): a
+    // generation never receives an output that overlaps one of its own.
+    let mut occupied: Occupied<'_> = BTreeMap::new();
+    let mut runs: Vec<Run<'_>> = Vec::new();
+    let mut gens: BTreeMap<u8, Gen<'_>> = BTreeMap::new();
+    let mut legacy: Vec<(&ManifestEntry, Option<u64>)> = Vec::new();
+    let mut total: u64 = 0;
+    for e in arrival_order(manifest) {
+        let tag = e.level.as_ref().filter(|t| t.epoch == epoch);
+        if let Some(t) = tag {
+            occupied
+                .entry(t.level)
+                .or_default()
+                .push((t.lo.as_slice(), t.hi.as_slice()));
+        }
+        if is_fully_deleted(e, manifest.tombstones.get(&e.segment_id)) {
+            continue;
+        }
+        let bytes = segment_bytes(&e.segment_id);
+        total = total.saturating_add(bytes.or(e.size_bytes).unwrap_or(0));
+        let usable = candidate_ids.contains(&e.segment_id) && bytes.is_some();
+        match tag {
+            Some(t) if t.level == 0 => runs.push(Run {
+                lo: &t.lo,
+                hi: &t.hi,
+                newest: e.arrival.map_or(0, |a| a[1]),
+                bytes: bytes.or(e.size_bytes).unwrap_or(0),
+                placed: usable.then(|| Placed {
+                    entry: e,
+                    tag: t,
+                    bytes: bytes.unwrap(),
+                }),
+            }),
+            Some(t) => {
+                let g = gens.entry(t.level).or_insert_with(|| Gen {
+                    complete: true,
+                    ..Default::default()
+                });
+                match bytes.filter(|_| usable) {
+                    Some(b) => {
+                        g.segs.push(Placed {
+                            entry: e,
+                            tag: t,
+                            bytes: b,
+                        });
+                        g.bytes = g.bytes.saturating_add(b);
+                    }
+                    None => g.complete = false,
+                }
+            }
+            None => {
+                if candidate_ids.contains(&e.segment_id) {
+                    legacy.push((e, bytes));
+                }
+            }
+        }
+    }
+    let l0: Vec<Placed<'_>> = runs.iter().filter_map(|r| r.placed.clone()).collect();
+    let unsorted: u64 = runs.iter().map(|r| r.bytes).sum();
+    let job = |kind, trigger, range_unsorted_bytes| BulkJob {
+        kind,
+        trigger,
+        unsorted_bytes: unsorted,
+        range_unsorted_bytes,
+        generations: gens.len(),
+    };
+
+    // 1. Purge: a tombstone-heavy segment rewritten alone at its level.
+    let mut heavy: Vec<&Placed<'_>> = l0
+        .iter()
+        .chain(gens.values().flat_map(|g| g.segs.iter()))
+        .filter(|p| over_tombstone_ratio_pub(manifest, policy, p.entry))
+        .collect();
+    heavy.sort_by(|a, b| {
+        tombstone_ratio(manifest, b.entry)
+            .total_cmp(&tombstone_ratio(manifest, a.entry))
+            .then_with(|| a.entry.segment_id.0.cmp(&b.entry.segment_id.0))
+    });
+    if let Some(p) = heavy.first() {
+        return Some(plan(
+            vec![p.entry.clone()],
+            PlanKind::Merge,
+            epoch,
+            p.tag.level,
+            shape.s_cap,
+            job(BulkKind::Purge, BulkTrigger::Tombstones, unsorted),
+        ));
+    }
+
+    // 2. Small namespace (D10): no manifest pruning can save an open below
+    // 2 x the segment cap, so the sort would cost bytes and buy nothing.
+    if total < shape.s_cap.saturating_mul(2) {
+        let bound = shape.job_max.min(shape.s_cap);
+        if let Some(mut p) = l0_tier(manifest, opts, &l0, bound, epoch) {
+            if let Some(l) = p.layout.as_mut() {
+                l.bulk = Some(job(BulkKind::Tier, BulkTrigger::SmallNamespace, unsorted));
+            }
+            return Some(p);
+        }
+        return legacy_rewrite(policy, &shape, &legacy, Some(0), epoch).map(|(inputs, level)| {
+            plan(
+                inputs,
+                PlanKind::Merge,
+                epoch,
+                level,
+                shape.s_cap,
+                job(BulkKind::Rewrite, BulkTrigger::Legacy, unsorted),
+            )
+        });
+    }
+
+    // 3. Bulk: one key range sorted once, when it is large or cold.
+    let cold_before = policy.layout.bulk.cold_before_version;
+    let mut due: Vec<(BulkTrigger, Component<'_>)> = components(runs)
+        .into_iter()
+        .filter_map(|c| {
+            if c.bytes >= shape.size_trigger {
+                Some((BulkTrigger::Size, c))
+            } else if cold_before.is_some_and(|v| c.newest < v) {
+                Some((BulkTrigger::Cold, c))
+            } else {
+                None
+            }
+        })
+        .collect();
+    // Size first (it bounds the unsorted bytes), then the longest cold.
+    due.sort_by_key(|(t, c)| (*t != BulkTrigger::Size, c.newest));
+    // A due range with no level left to take its generation (255 levels
+    // overlap it): level 0 must not grow without bound, see step 7.
+    let mut unplaced = false;
+    for (trigger, comp) in due {
+        let mut ready: Vec<&Placed<'_>> =
+            comp.runs.iter().filter_map(|r| r.placed.as_ref()).collect();
+        ready.sort_by(|a, b| arrival_key(a.entry).cmp(&arrival_key(b.entry)));
+        let mut inputs: Vec<&Placed<'_>> = Vec::new();
+        let mut bytes = 0u64;
+        for p in ready {
+            if inputs.len() >= MAX_FAN_IN || bytes.saturating_add(p.bytes) > shape.job_max {
+                break;
+            }
+            bytes += p.bytes;
+            inputs.push(p);
+        }
+        if inputs.is_empty() {
+            // The oldest run alone is over the job bound: a sorted run is
+            // already a sorted generation, so move it (reads nothing).
+            if let Some(p) = comp
+                .runs
+                .iter()
+                .filter_map(|r| r.placed.as_ref())
+                .min_by(|a, b| arrival_key(a.entry).cmp(&arrival_key(b.entry)))
+            {
+                inputs.push(p);
+            }
+        }
+        if inputs.is_empty() {
+            continue;
+        }
+        let owned: Vec<Placed<'_>> = inputs.iter().map(|p| (*p).clone()).collect();
+        let (lo, hi) = union_range(&owned);
+        let Some(level) = first_fit(&occupied, &lo, &hi) else {
+            unplaced = true;
+            continue;
+        };
+        let (kind, pk) = if inputs.len() == 1 {
+            (BulkKind::Move, PlanKind::Move)
+        } else {
+            (BulkKind::Bulk, PlanKind::Merge)
+        };
+        return Some(plan(
+            owned.into_iter().map(|p| p.entry.clone()).collect(),
+            pk,
+            epoch,
+            level,
+            shape.s_cap,
+            job(kind, trigger, comp.bytes),
+        ));
+    }
+
+    // 4. Runs-merge: more than RUNS_MERGE generations, the smallest merge
+    // (RUNS_MERGE of them, fewer when they do not fit the job).
+    if gens.len() > RUNS_MERGE {
+        let mut eligible: Vec<(u8, &Gen<'_>)> = gens
+            .iter()
+            .filter(|(_, g)| g.complete && !g.segs.is_empty())
+            .map(|(l, g)| (*l, g))
+            .collect();
+        eligible.sort_by_key(|(l, g)| (g.bytes, *l));
+        for k in (2..=RUNS_MERGE.min(eligible.len())).rev() {
+            let group = &eligible[..k];
+            let bytes: u64 = group.iter().map(|(_, g)| g.bytes).sum();
+            let segs: usize = group.iter().map(|(_, g)| g.segs.len()).sum();
+            if bytes > shape.job_max || segs > MAX_FAN_IN {
+                continue;
+            }
+            let level = group.iter().map(|(l, _)| *l).min().unwrap();
+            let inputs = group
+                .iter()
+                .flat_map(|(_, g)| g.segs.iter().map(|p| p.entry.clone()))
+                .collect();
+            return Some(plan(
+                inputs,
+                PlanKind::Merge,
+                epoch,
+                level,
+                shape.s_cap,
+                job(BulkKind::RunsMerge, BulkTrigger::RunsCount, unsorted),
+            ));
+        }
+    }
+
+    // 5. Tier: the oldest TIER_FAN_IN single-flush runs merge into one
+    // level-0 run (never a tier output again: one tier pass per byte).
+    let mut flushes: Vec<&Placed<'_>> = l0.iter().filter(|p| is_flush_run(p.entry)).collect();
+    if flushes.len() >= TIER_FAN_IN {
+        flushes.sort_by(|a, b| arrival_key(a.entry).cmp(&arrival_key(b.entry)));
+        let bound = shape.job_max.min(shape.s_cap);
+        let mut inputs = Vec::new();
+        let mut bytes = 0u64;
+        for p in flushes {
+            if inputs.len() >= TIER_FAN_IN || bytes.saturating_add(p.bytes) > bound {
+                break;
+            }
+            bytes += p.bytes;
+            inputs.push(p.entry.clone());
+        }
+        if inputs.len() >= 2 {
+            return Some(plan(
+                inputs,
+                PlanKind::Merge,
+                epoch,
+                0,
+                shape.s_cap,
+                job(BulkKind::Tier, BulkTrigger::TierCount, unsorted),
+            ));
+        }
+    }
+
+    // 6. Legacy rewrite into a new generation (throttled).
+    let level = empty_level(&occupied);
+    if let Some((inputs, level)) = legacy_rewrite(policy, &shape, &legacy, level, epoch) {
+        return Some(plan(
+            inputs,
+            PlanKind::Merge,
+            epoch,
+            level,
+            shape.s_cap,
+            job(BulkKind::Rewrite, BulkTrigger::Legacy, unsorted),
+        ));
+    }
+
+    // 7. Never stall: a due range found no level for its generation (every
+    // one of the 255 overlaps it, which needs > 255 generations that no
+    // runs-merge fits). Level 0 then merges under main's tiered rule, as
+    // main would, instead of growing by one run per flush.
+    if unplaced {
+        let bound = shape.job_max.min(shape.s_cap);
+        if let Some(mut p) = l0_tier(manifest, opts, &l0, bound, epoch) {
+            if let Some(l) = p.layout.as_mut() {
+                l.bulk = Some(job(BulkKind::Tier, BulkTrigger::NoLevel, unsorted));
+            }
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Legacy segments, oldest first, within the rewrite budget, the job bound
+/// and the fan-in cap, into `level` (`None`: no level free).
+fn legacy_rewrite(
+    policy: &CompactionPolicy,
+    shape: &BulkShape,
+    legacy: &[(&ManifestEntry, Option<u64>)],
+    level: Option<u8>,
+    _epoch: u32,
+) -> Option<(Vec<ManifestEntry>, u8)> {
+    let level = level?;
+    let budget = policy.layout.rewrite_budget.unwrap_or(u64::MAX);
+    if budget == 0 || legacy.is_empty() {
+        return None;
+    }
+    let mut total = 0u64;
+    let mut inputs = Vec::new();
+    for (e, bytes) in legacy {
+        let Some(bytes) = bytes else {
+            continue;
+        };
+        if inputs.len() >= MAX_FAN_IN || total.saturating_add(*bytes) > shape.job_max.min(budget) {
+            break;
+        }
+        total += bytes;
+        inputs.push((*e).clone());
+    }
+    (!inputs.is_empty()).then_some((inputs, level))
+}
+
+// ─── Observation: the cold clock, gauges and the flushed-bytes counter ───
+
+/// Manifest versions of one namespace with the instant this process first
+/// saw each, to tell which flushes are older than the cold period.
+///
+/// A flush's arrival version `a` is the manifest version it was written
+/// under; the manifest it publishes has version `a + 1`, so any manifest
+/// seen with version `v > a` already held it. With `(v, t)` recorded,
+/// every flush with `a < v` landed before `t`. Restart forgets the clock:
+/// the first observation then dates everything to the restart (late, never
+/// early).
+#[derive(Debug, Default, Clone)]
+pub struct ColdClock {
+    seen: VecDeque<(u64, Instant)>,
+}
+
+/// Most entries kept per namespace; dropping one (never the oldest) only
+/// delays the cold trigger for the versions it dated.
+const CLOCK_MAX_ENTRIES: usize = 256;
+
+impl ColdClock {
+    /// Record `version` seen at `now`; return the version below which every
+    /// flush is at least `cold` old.
+    pub fn observe(&mut self, version: u64, now: Instant, cold: Duration) -> Option<u64> {
+        match self.seen.back() {
+            Some((v, _)) if version < *v => {
+                // The namespace was recreated: start over.
+                self.seen.clear();
+                self.seen.push_back((version, now));
+            }
+            Some((v, _)) if version == *v => {}
+            _ => self.seen.push_back((version, now)),
+        }
+        while self.seen.len() >= 2 && now.saturating_duration_since(self.seen[1].1) >= cold {
+            self.seen.pop_front();
+        }
+        if self.seen.len() > CLOCK_MAX_ENTRIES {
+            self.seen.remove(1);
+        }
+        self.seen
+            .front()
+            .filter(|(_, t)| now.saturating_duration_since(*t) >= cold)
+            .map(|(v, _)| *v)
+    }
+
+    pub fn len(&self) -> usize {
+        self.seen.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.seen.is_empty()
+    }
+}
+
+/// Per-namespace gauges of the last observation (`/metrics`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BulkGauges {
+    /// Level-0 (unsorted) bytes.
+    pub unsorted_bytes: u64,
+    /// Unsorted bytes of the largest key range (overlap component).
+    pub max_range_unsorted_bytes: u64,
+    /// Key ranges (overlap components) of level 0.
+    pub ranges: u64,
+    /// Segments per level of the current epoch (level 0 = unsorted runs,
+    /// >= 1 = sorted generations).
+    pub segments_per_level: BTreeMap<u8, u64>,
+    /// Sorted generations (levels >= 1 holding a segment).
+    pub generations: u64,
+}
+
+struct NsState {
+    clock: ColdClock,
+    /// Highest flush arrival version counted into the flushed bytes.
+    flushed_upto: Option<u64>,
+    gauges: BulkGauges,
+    updated: Instant,
+}
+
+fn registry() -> &'static Mutex<HashMap<String, NsState>> {
+    static R: OnceLock<Mutex<HashMap<String, NsState>>> = OnceLock::new();
+    R.get_or_init(Default::default)
+}
+
+static FLUSHED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Gauges of a namespace not observed for this long are dropped (deleted
+/// or moved namespaces).
+const GAUGE_TTL: Duration = Duration::from_secs(3600);
+
+/// The gauges of `manifest` under `epoch`.
+pub fn gauges_of(manifest: &Manifest) -> BulkGauges {
+    let Some(spec) = sort_spec(manifest) else {
+        return BulkGauges::default();
+    };
+    let mut g = BulkGauges::default();
+    let mut runs = Vec::new();
+    for e in &manifest.segments {
+        let Some(t) = e.level.as_ref().filter(|t| t.epoch == spec.epoch) else {
+            continue;
+        };
+        *g.segments_per_level.entry(t.level).or_default() += 1;
+        if t.level == 0 {
+            let bytes = e.size_bytes.unwrap_or(0);
+            g.unsorted_bytes += bytes;
+            runs.push(Run {
+                lo: &t.lo,
+                hi: &t.hi,
+                newest: 0,
+                bytes,
+                placed: None,
+            });
+        }
+    }
+    let comps = components(runs);
+    g.ranges = comps.len() as u64;
+    g.max_range_unsorted_bytes = comps.iter().map(|c| c.bytes).max().unwrap_or(0);
+    g.generations = g.segments_per_level.keys().filter(|l| **l >= 1).count() as u64;
+    g
+}
+
+/// The scheduler's per-namespace observation in bulk mode (every tick and
+/// pass): dates the manifest version for the cold trigger, counts newly
+/// seen flush bytes (the WA denominator), refreshes the gauges, and
+/// returns the `cold_before_version` for the policy.
+///
+/// Memory: per observed namespace one clock (<= [`CLOCK_MAX_ENTRIES`] x
+/// 24 B, in practice cold / tick + 2 entries) and one gauge set (a few
+/// levels); dropped after [`GAUGE_TTL`] unobserved.
+pub fn observe(
+    namespace: &str,
+    manifest: &Manifest,
+    policy: &BulkPolicy,
+    now: Instant,
+) -> Option<u64> {
+    let gauges = gauges_of(manifest);
+    let mut reg = registry().lock().unwrap();
+    reg.retain(|_, s| now.saturating_duration_since(s.updated) < GAUGE_TTL);
+    let st = reg.entry(namespace.to_string()).or_insert_with(|| NsState {
+        clock: ColdClock::default(),
+        flushed_upto: None,
+        gauges: BulkGauges::default(),
+        updated: now,
+    });
+    let mut newest = st.flushed_upto;
+    let mut added = 0u64;
+    for e in &manifest.segments {
+        if let Some([a, b]) = e.arrival {
+            if a == b && st.flushed_upto.is_none_or(|u| a > u) {
+                added += e.size_bytes.unwrap_or(0);
+                newest = Some(newest.map_or(a, |n| n.max(a)));
+            }
+        }
+    }
+    st.flushed_upto = newest;
+    FLUSHED_BYTES.fetch_add(added, Ordering::Relaxed);
+    st.gauges = gauges;
+    st.updated = now;
+    st.clock
+        .observe(manifest.version, now, Duration::from_millis(policy.cold_ms))
+}
+
+/// Flush bytes this process has seen arrive in bulk-mode namespaces (each
+/// flush counted once, when first observed).
+pub fn flushed_bytes_total() -> u64 {
+    FLUSHED_BYTES.load(Ordering::Relaxed)
+}
+
+/// The last gauges of every observed namespace, by name.
+pub fn gauges_snapshot() -> Vec<(String, BulkGauges)> {
+    let reg = registry().lock().unwrap();
+    let mut v: Vec<(String, BulkGauges)> = reg
+        .iter()
+        .map(|(k, s)| (k.clone(), s.gauges.clone()))
+        .collect();
+    v.sort_by(|a, b| a.0.cmp(&b.0));
+    v
+}
+
+#[cfg(test)]
+mod tests;

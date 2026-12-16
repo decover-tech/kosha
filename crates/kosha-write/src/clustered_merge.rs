@@ -659,11 +659,14 @@ impl crate::Indexer {
         let segments_after = state.manifest.segments.len();
         drop(state);
         cleanup.0.clear();
-        let keep_local = if pl.target_level < deepest {
-            produced.clone()
-        } else {
-            Vec::new()
+        // Phase F (bulk mode): a generation is not the next job's input the
+        // way an upper level is; only a level-0 tier output waits for its
+        // bulk, so only that one stays local.
+        let keeps = match pl.bulk {
+            Some(_) => pl.target_level == 0,
+            None => pl.target_level < deepest,
         };
+        let keep_local = if keeps { produced.clone() } else { Vec::new() };
         Ok(CompactResult {
             merged: true,
             segments_before: snap.segments_before,

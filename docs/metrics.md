@@ -311,8 +311,15 @@ caches regardless and only read per scrape.
 | `kosha_layout_keys_applied_total` | counter | Learned clustering keys this pod applied (only with `KOSHA_LAYOUT_COMPACTION` on, as every `kosha_layout_*` family) |
 | `kosha_layout_rewrite_bytes_total` | counter | Legacy segment bytes rewritten into the current layout epoch |
 | `kosha_layout_evaluations_total{outcome}` | counter | Learned-key evaluations by outcome (`apply`, `keep`, `no_evidence`, `no_margin`, `pending`, `dwell`, `debt`, `no_cost`, `no_payback`, `override`) |
-| `kosha_layout_compaction_jobs_total{kind}` | counter | Layout compaction groups by kind (`plain`, `move`, `merge`, `rewrite`) |
+| `kosha_layout_compaction_jobs_total{kind}` | counter | Layout compaction groups by kind (`plain`, `move`, `merge`, `rewrite`; with `KOSHA_LAYOUT_COMPACTION=bulk`: `tier`, `bulk`, `runs-merge`, `move`, `purge`, `rewrite`) |
 | `kosha_layout_compaction_written_bytes_total{kind}` | counter | Bytes those groups wrote; over flushed bytes, the measured write amplification |
+| `kosha_layout_bulk_flushed_bytes_total` | counter | `KOSHA_LAYOUT_COMPACTION=bulk` only, on the pod running compaction: flush bytes seen arriving in bulk-mode namespaces, each flush counted once when first seen (the write-amplification denominator; flushes merged away before a scheduler tick saw them are missed) |
+| `kosha_layout_bulk_write_amplification` | gauge | (`kosha_layout_bulk_flushed_bytes_total` + every `kosha_layout_compaction_written_bytes_total`) / flushed bytes, since the pod started |
+| `kosha_layout_bulk_unsorted_bytes{namespace}` | gauge | Level-0 (unsorted) bytes of a bulk-mode namespace at the last scheduler tick |
+| `kosha_layout_bulk_range_unsorted_bytes_max{namespace}` | gauge | Unsorted bytes of its largest key range (level-0 overlap component): what the size trigger compares with `KOSHA_LAYOUT_BULK_SIZE_BYTES` |
+| `kosha_layout_bulk_ranges{namespace}` | gauge | Key ranges (level-0 overlap components) waiting to be sorted |
+| `kosha_layout_bulk_generations{namespace}` | gauge | Sorted generations (levels >= 1): segments a key point filter opens at rest |
+| `kosha_layout_bulk_segments{namespace,level}` | gauge | Segments per level (`0` = unsorted runs). Namespaces not seen for an hour are dropped |
 | `kosha_layout_evidence_flushed_rows_total` | counter | Learner evidence rows this pod flushed to the control store (additive upserts) |
 | `kosha_layout_evidence_flush_failures_total` | counter | Evidence flushes that failed (deltas kept for the next flush) |
 | `kosha_layout_evidence_dropped_observations_total` | counter | Searches not recorded because the pod's pending map was full (more than 10,000 namespaces within one flush interval) |

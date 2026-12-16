@@ -1,6 +1,7 @@
 mod clustered_merge;
 pub mod compaction;
 mod id_index;
+pub mod layout_bulk;
 pub mod layout_compaction;
 pub mod object_wal;
 pub mod wal;
@@ -12451,6 +12452,154 @@ mod tests {
     /// lands the delete deterministically instead of racing real threads
     /// against merge I/O timing that's too fast in a test fixture to hit
     /// reliably.
+    /// G2/G3 phase F: a bulk sort (cold key range, every level-0 run into
+    /// one new generation) while deletes land on its inputs: each delete
+    /// follows its document into the output it was copied to, and every
+    /// other document stays live exactly once. (An in-process upsert waits
+    /// for the job on the namespace's compact lock; upserts from the ingest
+    /// writer while the indexer runs the job are
+    /// `bulk_planned_job_publishes_through_rebase_under_upserts_and_deletes`.)
+    #[test]
+    fn bulk_sort_carries_mid_job_deletes() {
+        let dir =
+            std::env::temp_dir().join(format!("kosha-test-bulk-carry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ns = NamespaceId("bk".into());
+        let policy = CompactionPolicy {
+            max_mergeable_docs: 0,
+            max_segments_per_merge: 32,
+            min_mergeable_segments: 2,
+            trigger_mergeable_segments: 8,
+            max_merged_segment_bytes: 0,
+            tombstone_ratio_bp: None,
+            layout: crate::layout_compaction::LayoutPolicy::bulk_on(),
+        };
+        let idx = Indexer::new(dir.clone())
+            .with_wal(false)
+            .with_compaction_policy(policy.clone());
+        idx.set_initial_schema(
+            &ns,
+            kosha_core::NamespaceSchema {
+                layout: Some(kosha_core::LayoutConfig {
+                    key: vec!["k".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let docs = |flush: i64, version: &str| -> Vec<Document> {
+            (0..25i64)
+                .map(|i| Document {
+                    id: DocumentId(format!("d{flush}-{i}")),
+                    fields: vec![
+                        Field::text("title", "hello"),
+                        Field::integer("k", i * 6 + flush),
+                        Field::keyword("odd", if (i * 6 + flush) % 7 == 0 { "y" } else { "n" }),
+                        Field::keyword("v", version),
+                    ],
+                })
+                .collect()
+        };
+        // Six flushes, each spanning the whole key range: one key range.
+        for flush in 0..6i64 {
+            idx.index_documents(ns.clone(), docs(flush, "1")).unwrap();
+            idx.flush_namespace(&ns).unwrap();
+        }
+        let before = idx.manifest(&ns).unwrap();
+        assert!(before
+            .segments
+            .iter()
+            .all(|e| e.level.as_ref().is_some_and(|t| t.level == 0)));
+        // Cap a third of the data (not a small namespace; ~3 outputs);
+        // everything flushed before now is cold.
+        let total: u64 = before.segments.iter().filter_map(|e| e.size_bytes).sum();
+        let mut policy = CompactionPolicy {
+            max_merged_segment_bytes: total / 3,
+            ..policy
+        };
+        policy.layout.bulk.cold_before_version = Some(before.version + 1);
+        let plan = crate::compaction::plan_merge_group(
+            &before,
+            &CompactOptions::tiered(policy.clone()),
+            |id| {
+                before
+                    .segments
+                    .iter()
+                    .find(|e| &e.segment_id == id)
+                    .and_then(|e| e.size_bytes)
+            },
+        )
+        .unwrap();
+        let job = plan.layout.as_ref().unwrap().bulk.clone().unwrap();
+        assert_eq!(
+            (job.kind, job.trigger),
+            (
+                crate::layout_bulk::BulkKind::Bulk,
+                crate::layout_bulk::BulkTrigger::Cold
+            )
+        );
+        assert_eq!(plan.inputs.len(), 6);
+        let filter: FilterClause = serde_json::from_str(r#"{"term": {"odd": "y"}}"#).unwrap();
+        let deleted = std::cell::Cell::new(0usize);
+        let result = idx
+            .compact_namespace_with_options_impl(&ns, CompactOptions::tiered(policy), || {
+                deleted.set(idx.delete_by_query(&ns, &before, &filter).unwrap());
+            })
+            .unwrap();
+        assert_eq!(deleted.get(), 22, "k in 0..150 divisible by 7");
+        assert!(result.merged);
+        assert!(result.outputs.len() >= 2, "{:?}", result.outputs);
+        let after = idx.manifest(&ns).unwrap();
+        assert_eq!(after.segments.len(), result.outputs.len());
+        let tombstones = idx.ns_handle(&ns).state.lock().unwrap().tombstones.clone();
+        let mut live = Vec::new();
+        let mut dead = Vec::new();
+        let mut prev_hi: Option<Vec<u8>> = None;
+        let mut outs: Vec<&ManifestEntry> = after.segments.iter().collect();
+        outs.sort_by(|a, b| {
+            a.level
+                .as_ref()
+                .unwrap()
+                .lo
+                .cmp(&b.level.as_ref().unwrap().lo)
+        });
+        for e in outs {
+            let tag = e.level.as_ref().unwrap();
+            assert_eq!(tag.level, 1, "one new generation");
+            if let Some(h) = &prev_hi {
+                assert!(*h < tag.lo, "outputs of a generation do not overlap");
+            }
+            prev_hi = Some(tag.hi.clone());
+            let reader =
+                kosha_segment::SegmentReader::open(dir.join("bk").join(&e.segment_id.0)).unwrap();
+            for rec in reader.iter_doc_records_raw() {
+                let rec = rec.unwrap().record;
+                let k: i64 = rec
+                    .fields
+                    .iter()
+                    .find(|f| f.name == "k")
+                    .unwrap()
+                    .value
+                    .parse()
+                    .unwrap();
+                if tombstones
+                    .get(&e.segment_id)
+                    .is_some_and(|t| t.contains(&rec.doc_seq))
+                {
+                    dead.push(k);
+                } else {
+                    live.push(k);
+                }
+            }
+        }
+        dead.sort();
+        assert_eq!(dead, (0..150).filter(|k| k % 7 == 0).collect::<Vec<_>>());
+        live.sort();
+        assert_eq!(live, (0..150).filter(|k| k % 7 != 0).collect::<Vec<_>>());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// G2 phase B: a clustered merge cuts several outputs; a delete that
     /// lands mid-merge must follow each document into the output it was
     /// copied to (the global-sequence map partitioned by output), and every
@@ -14694,6 +14843,121 @@ mod tests {
         assert_eq!(live_versions(&compactor_dir, &ns, &rebased), expected);
         let published = commit(&compactor, &ns);
         assert_eq!(live_versions(&compactor_dir, &ns, &published), expected);
+        let _ = std::fs::remove_dir_all(ingest_dir);
+        let _ = std::fs::remove_dir_all(compactor_dir);
+    }
+
+    /// G2/G3 phase F on the production path: the indexer plans a bulk sort
+    /// of a cold key range from remote sizes, merges it with
+    /// `compact_planned` into several outputs of one new generation, and
+    /// loses the CAS to the ingest writer, which meanwhile upserted
+    /// documents inside the job's inputs, deleted one, and flushed new rows.
+    /// The rebase carries every remote delete and upsert tombstone onto the
+    /// output that holds the document; nothing is lost or resurrected.
+    #[test]
+    fn bulk_planned_job_publishes_through_rebase_under_upserts_and_deletes() {
+        let ingest_dir = rebase_dir("bk-ingest");
+        let compactor_dir = rebase_dir("bk-compactor");
+        let ns = NamespaceId("ns".into());
+        let policy = |cap: u64, cold: Option<u64>| {
+            let mut p = CompactionPolicy {
+                max_mergeable_docs: 0,
+                max_segments_per_merge: 32,
+                min_mergeable_segments: 2,
+                trigger_mergeable_segments: 8,
+                max_merged_segment_bytes: cap,
+                tombstone_ratio_bp: None,
+                layout: crate::layout_compaction::LayoutPolicy::bulk_on(),
+            };
+            p.layout.bulk.cold_before_version = cold;
+            p
+        };
+        let ingest = Indexer::new(ingest_dir.clone()).with_compaction_policy(policy(0, None));
+        ingest
+            .set_initial_schema(
+                &ns,
+                kosha_core::NamespaceSchema {
+                    layout: Some(kosha_core::LayoutConfig {
+                        key: vec!["id".into()],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let ids = |r: std::ops::Range<u32>, step: u32, off: u32| -> Vec<(String, u32)> {
+            r.map(|i| (format!("k{:03}", i * step + off), 1)).collect()
+        };
+        for f in 0..6 {
+            write_versioned(&ingest, &ns, &ids(0..20, 6, f));
+        }
+        let base = commit(&ingest, &ns);
+        assert!(base
+            .segments
+            .iter()
+            .all(|e| e.level.as_ref().is_some_and(|t| t.level == 0)));
+        let total: u64 = base.segments.iter().filter_map(|e| e.size_bytes).sum();
+
+        copy_dir(&ingest_dir.join(&ns.0), &compactor_dir.join(&ns.0));
+        let cold = policy(total / 3, Some(base.version + 1));
+        let compactor = Indexer::new(compactor_dir.clone()).with_compaction_policy(cold.clone());
+        compactor.restore_manifest(ns.clone(), base.clone());
+        let m = compactor.manifest(&ns).unwrap();
+        let sz: HashMap<SegmentId, u64> = m
+            .segments
+            .iter()
+            .map(|e| (e.segment_id.clone(), e.size_bytes.unwrap()))
+            .collect();
+        // Not cold yet: nothing (6 runs, under every trigger).
+        assert!(
+            plan_merge_group(&m, &CompactOptions::tiered(policy(total / 3, None)), |id| {
+                sz.get(id).copied()
+            })
+            .is_none()
+        );
+        let plan =
+            plan_merge_group(&m, &CompactOptions::tiered(cold), |id| sz.get(id).copied()).unwrap();
+        let l = plan.layout.as_ref().unwrap();
+        assert_eq!(
+            (l.kind, l.target_level),
+            (crate::layout_compaction::PlanKind::Merge, 1)
+        );
+        assert_eq!(
+            l.bulk.as_ref().map(|b| b.kind),
+            Some(crate::layout_bulk::BulkKind::Bulk)
+        );
+        assert_eq!(plan.inputs.len(), 6);
+        let r = compactor.compact_planned(&ns, &plan).unwrap();
+        assert!(r.merged && r.outputs.len() >= 2, "{r:?}");
+
+        write_versioned(
+            &ingest,
+            &ns,
+            &(0..12)
+                .map(|i| (format!("k{:03}", i * 10), 2))
+                .collect::<Vec<_>>(),
+        );
+        delete_id(&ingest, &ns, "k055");
+        write_versioned(&ingest, &ns, &ids(0..5, 1, 500));
+        let remote = commit(&ingest, &ns);
+        let expected = live_versions(&ingest_dir, &ns, &remote);
+        assert_eq!(expected.len(), 124, "120 + 5 new - 1 deleted");
+
+        assert_eq!(
+            compactor.rebase_onto(&ns, remote.clone()).unwrap(),
+            RebaseOutcome::Rebased
+        );
+        hydrate_from(&ingest_dir, &compactor_dir, &ns, &remote);
+        let published = commit(&compactor, &ns);
+        assert_eq!(live_versions(&compactor_dir, &ns, &published), expected);
+        for o in &r.outputs {
+            let e = published
+                .segments
+                .iter()
+                .find(|e| &e.segment_id == o)
+                .expect("output published");
+            assert_eq!(e.level.as_ref().unwrap().level, 1);
+        }
         let _ = std::fs::remove_dir_all(ingest_dir);
         let _ = std::fs::remove_dir_all(compactor_dir);
     }

@@ -16,7 +16,9 @@
 //!   segments adjacent in arrival order (`ManifestEntry::arrival`), so a
 //!   filter correlated with time keeps pruning after compaction (step 1);
 //! - **clustered** (a learned or declared key): levelled compaction of
-//!   sorted runs (step 2, [`crate::layout_compaction::select_levelled`]).
+//!   sorted runs (step 2, [`crate::layout_compaction::select_levelled`]),
+//!   or with `KOSHA_LAYOUT_COMPACTION=bulk` (phase F) bulk sort-once of each
+//!   key range ([`crate::layout_bulk`]).
 //!
 //! `time_partition` namespaces keep the TWCS selector unchanged.
 
@@ -34,21 +36,59 @@ use crate::compaction::{
 /// rewrite). `1`/`on`/`true` turns it on; anything else (and unset) is off.
 /// Off is the default for this build: the rollout is the user's decision.
 pub fn layout_compaction_from_env() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
+    layout_mode_from_env().is_some()
+}
+
+/// Which clustered selector the switch turns on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LayoutMode {
+    /// `KOSHA_LAYOUT_COMPACTION=1`/`on`/`true`/`yes`: levelled compaction
+    /// of sorted runs (phases B-E, [`select_levelled`]).
+    #[default]
+    Levelled,
+    /// `KOSHA_LAYOUT_COMPACTION=bulk` (phase F): flushes stay unsorted
+    /// level-0 runs, bounded by cheap tiered merges, and each key range is
+    /// sorted once, in bulk, when it goes cold or grows past a size
+    /// ([`crate::layout_bulk`]).
+    Bulk,
+}
+
+/// `KOSHA_LAYOUT_COMPACTION`, parsed once: `None` = off (unset or any
+/// other value), else the selector it turns on.
+fn layout_mode_from_env() -> Option<LayoutMode> {
+    static MODE: OnceLock<Option<LayoutMode>> = OnceLock::new();
+    *MODE.get_or_init(|| {
         let raw = std::env::var("KOSHA_LAYOUT_COMPACTION").unwrap_or_default();
-        let on = matches!(
-            raw.trim().to_ascii_lowercase().as_str(),
-            "1" | "on" | "true" | "yes"
-        );
-        if on {
-            eprintln!(
+        let mode = parse_layout_mode(&raw);
+        match mode {
+            Some(LayoutMode::Levelled) => eprintln!(
                 "INFO: KOSHA_LAYOUT_COMPACTION=on: arrival-neighbour merges, clustered levels \
                  and learned clustering keys are active (G2 phase B)"
-            );
+            ),
+            Some(LayoutMode::Bulk) => {
+                let b = crate::layout_bulk::BulkPolicy::default();
+                eprintln!(
+                    "INFO: KOSHA_LAYOUT_COMPACTION=bulk: arrival-neighbour merges, learned \
+                     clustering keys and bulk sort-once of clustered namespaces (G2/G3 phase F): \
+                     size trigger {} bytes (KOSHA_LAYOUT_BULK_SIZE_BYTES), cold after {} ms \
+                     without a write (KOSHA_LAYOUT_BULK_COLD_MS)",
+                    b.size_trigger_bytes, b.cold_ms
+                )
+            }
+            None => {}
         }
-        on
+        mode
     })
+}
+
+/// A `KOSHA_LAYOUT_COMPACTION` value: `bulk` -> [`LayoutMode::Bulk`],
+/// `1`/`on`/`true`/`yes` -> [`LayoutMode::Levelled`], anything else off.
+pub fn parse_layout_mode(raw: &str) -> Option<LayoutMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => Some(LayoutMode::Levelled),
+        "bulk" => Some(LayoutMode::Bulk),
+        _ => None,
+    }
 }
 
 /// `KOSHA_LAYOUT_COMPACTION_NAMESPACES`: the rollout scope of the switch.
@@ -216,6 +256,11 @@ pub struct LayoutPolicy {
     /// Quantile-normalise Z-order images (`KOSHA_LAYOUT_QUANTILES`, off by
     /// default). Off keeps raw 8-byte images.
     pub quantiles: bool,
+    /// The selector of a clustered namespace (`KOSHA_LAYOUT_COMPACTION`
+    /// value). Only read with `enabled`.
+    pub mode: LayoutMode,
+    /// Phase F bulk sort-once settings, used with [`LayoutMode::Bulk`].
+    pub bulk: crate::layout_bulk::BulkPolicy,
 }
 
 impl LayoutPolicy {
@@ -233,8 +278,24 @@ impl LayoutPolicy {
         Self {
             enabled: true,
             scope: LayoutScope::all(),
+            mode: LayoutMode::Levelled,
             ..Self::default()
         }
+    }
+
+    /// The switch on in bulk mode for every namespace, whatever the
+    /// environment says (tests, explicit opt-in).
+    pub fn bulk_on() -> Self {
+        Self {
+            mode: LayoutMode::Bulk,
+            ..Self::on()
+        }
+    }
+
+    /// Whether the bulk sort-once selector plans this policy's clustered
+    /// namespaces.
+    pub fn bulk_mode(&self) -> bool {
+        self.enabled && self.mode == LayoutMode::Bulk
     }
 
     /// Switch on and `namespace` inside the rollout scope. The learner
@@ -271,6 +332,8 @@ impl Default for LayoutPolicy {
             concurrency: 1,
             rewrite_budget: None,
             quantiles: quantiles_from_env(),
+            mode: layout_mode_from_env().unwrap_or_default(),
+            bulk: crate::layout_bulk::BulkPolicy::default(),
         }
     }
 }
@@ -461,6 +524,7 @@ fn arrival_plan(inputs: Vec<ManifestEntry>) -> MergePlan {
             epoch: 0,
             target_level: 0,
             target_bytes: 0,
+            bulk: None,
         }),
     }
 }
@@ -756,13 +820,13 @@ impl LevelShape {
 }
 
 #[derive(Debug, Clone)]
-struct Placed<'a> {
-    entry: &'a ManifestEntry,
-    tag: &'a kosha_core::layout::LevelTag,
-    bytes: u64,
+pub(crate) struct Placed<'a> {
+    pub(crate) entry: &'a ManifestEntry,
+    pub(crate) tag: &'a kosha_core::layout::LevelTag,
+    pub(crate) bytes: u64,
 }
 
-fn overlapping<'a>(level: &[Placed<'a>], lo: &[u8], hi: &[u8]) -> Vec<Placed<'a>> {
+pub(crate) fn overlapping<'a>(level: &[Placed<'a>], lo: &[u8], hi: &[u8]) -> Vec<Placed<'a>> {
     level
         .iter()
         .filter(|p| p.tag.overlaps_range(lo, hi))
@@ -770,7 +834,7 @@ fn overlapping<'a>(level: &[Placed<'a>], lo: &[u8], hi: &[u8]) -> Vec<Placed<'a>
         .collect()
 }
 
-fn union_range(parts: &[Placed<'_>]) -> (Vec<u8>, Vec<u8>) {
+pub(crate) fn union_range(parts: &[Placed<'_>]) -> (Vec<u8>, Vec<u8>) {
     let lo = parts
         .iter()
         .map(|p| p.tag.lo.clone())
@@ -784,7 +848,12 @@ fn union_range(parts: &[Placed<'_>]) -> (Vec<u8>, Vec<u8>) {
     (lo, hi)
 }
 
-fn merge_plan(inputs: Vec<ManifestEntry>, epoch: u32, level: u8, s_target: u64) -> MergePlan {
+pub(crate) fn merge_plan(
+    inputs: Vec<ManifestEntry>,
+    epoch: u32,
+    level: u8,
+    s_target: u64,
+) -> MergePlan {
     MergePlan {
         inputs,
         layout: Some(PlanLayout {
@@ -792,6 +861,7 @@ fn merge_plan(inputs: Vec<ManifestEntry>, epoch: u32, level: u8, s_target: u64) 
             epoch,
             target_level: level,
             target_bytes: s_target,
+            bulk: None,
         }),
     }
 }
@@ -840,6 +910,9 @@ where
     G: FnMut(&SegmentId) -> Option<u64>,
 {
     let policy = &opts.policy;
+    if policy.layout.mode == LayoutMode::Bulk {
+        return crate::layout_bulk::select_bulk(manifest, opts, candidates, segment_bytes);
+    }
     let spec = sort_spec(manifest)?;
     let shape = LevelShape::of(manifest, policy);
     let candidate_ids: std::collections::HashSet<&SegmentId> =
@@ -994,6 +1067,7 @@ where
                     epoch: spec.epoch,
                     target_level: level + 1,
                     target_bytes: shape.s_target,
+                    bulk: None,
                 }),
             });
         }
@@ -1091,6 +1165,7 @@ fn push_down(
                 epoch,
                 target_level: level + 1,
                 target_bytes: shape.s_target,
+                bulk: None,
             }),
         });
     }
@@ -1129,6 +1204,7 @@ impl L0Batch {
                     epoch,
                     target_level: 1,
                     target_bytes: s_target,
+                    bulk: None,
                 }),
             };
         }
@@ -1172,7 +1248,7 @@ fn l0_to_l1_batch(
 /// mergeable. The output is sorted and stays in level 0 with the union key
 /// range (one output: `max_bytes` bounds the inputs). Level 0 may overlap,
 /// so no other segment has to join.
-fn l0_tier(
+pub(crate) fn l0_tier(
     manifest: &Manifest,
     opts: &CompactOptions,
     l0: &[Placed<'_>],
@@ -1282,6 +1358,9 @@ pub struct PlanLayout {
     /// Rotate the output at a key boundary once it holds about this many
     /// bytes (estimated from the inputs' bytes per document).
     pub target_bytes: u64,
+    /// Phase F: what a bulk-mode plan is and why it was planned (log line,
+    /// metrics, output placement). `None` for every other selector.
+    pub bulk: Option<crate::layout_bulk::BulkJob>,
 }
 
 #[cfg(test)]
@@ -1491,6 +1570,11 @@ pub(crate) mod wa_sim {
         Today,
         Arrival,
         Levelled(u32),
+        /// Phase F bulk sort-once: cold period (s) and θ (bytes).
+        Bulk {
+            cold_s: f64,
+            theta: u64,
+        },
     }
 
     pub struct Outcome {
@@ -1516,6 +1600,9 @@ pub(crate) mod wa_sim {
         pub settle_s: f64,
         /// GB read per target level.
         pub by_level: Vec<(u8, f64)>,
+        /// Most segments right after a flush (every segment a search opens
+        /// while ingest runs).
+        pub peak_segments: usize,
     }
 
     /// One simulated namespace. Sizes in bytes; a flush holds
@@ -1761,22 +1848,49 @@ pub(crate) mod wa_sim {
             bpd: cfg.doc_bytes,
             stats: Stats::default(),
         };
+        let bulk = match policy {
+            Policy::Bulk { cold_s, theta } => Some((cold_s, theta)),
+            _ => None,
+        };
         if policy != Policy::Today {
-            p.layout = LayoutPolicy::on();
+            p.layout = if bulk.is_some() {
+                LayoutPolicy::bulk_on()
+            } else {
+                LayoutPolicy::on()
+            };
             p.layout.scratch_bytes = cfg.scratch;
             p.layout.concurrency = cfg.concurrency;
+            if let Some((_, theta)) = bulk {
+                p.layout.bulk.size_trigger_bytes = theta;
+            }
         }
-        if let Policy::Levelled(t) = policy {
+        let size_ratio = match policy {
+            Policy::Levelled(t) => Some((t > 0).then_some(t)),
+            Policy::Bulk { .. } => Some(None),
+            _ => None,
+        };
+        if let Some(size_ratio) = size_ratio {
             w.m.schema = Some(kosha_core::NamespaceSchema {
                 layout: Some(kosha_core::LayoutConfig {
                     key: vec!["k".into()],
-                    size_ratio: (t > 0).then_some(t),
+                    size_ratio,
                     ..Default::default()
                 }),
                 ..Default::default()
             });
         }
-        let opts = CompactOptions::tiered(p);
+        let mut opts = CompactOptions::tiered(p);
+        // Bulk: (arrival version, time) of every flush, for the cold
+        // trigger: versions below the returned one flushed >= cold_s ago.
+        let mut flush_log: Vec<(u64, f64)> = Vec::new();
+        let cold_before = |log: &[(u64, f64)], clock: f64| -> Option<u64> {
+            let (cold_s, _) = bulk?;
+            log.iter()
+                .take_while(|(_, t)| *t <= clock - cold_s)
+                .last()
+                .map(|(v, _)| v + 1)
+        };
+        let mut peak_segments = 0usize;
         let mut rng = Rng(0x2545_F491_4F6C_DD1D);
         let mut max_l0 = 0;
         let mut clock = 0.0f64;
@@ -1786,6 +1900,7 @@ pub(crate) mod wa_sim {
                 // One compactor: jobs start back to back until this flush.
                 let due = f as f64 * dt;
                 while clock <= due {
+                    opts.policy.layout.bulk.cold_before_version = cold_before(&flush_log, clock);
                     let Some(plan) = w.plan(&opts) else {
                         break;
                     };
@@ -1799,10 +1914,12 @@ pub(crate) mod wa_sim {
                 .collect();
             ks.sort_unstable();
             w.m.version += 1;
-            let level = matches!(policy, Policy::Levelled(_)).then_some(0);
+            let level = matches!(policy, Policy::Levelled(_) | Policy::Bulk { .. }).then_some(0);
             let v = w.m.version;
             w.new_seg(ks, level, Some([v, v]));
+            flush_log.push((v, f as f64 * cfg.timing.map_or(0.0, |t| t.0)));
             max_l0 = max_l0.max(w.l0());
+            peak_segments = peak_segments.max(w.m.segments.len());
             if cfg.timing.is_none() {
                 for _ in 0..1000 {
                     let Some(plan) = w.plan(&opts) else {
@@ -1813,9 +1930,18 @@ pub(crate) mod wa_sim {
                 max_l0 = max_l0.max(w.l0());
             }
         }
-        // Settle.
+        // Settle (bulk: the cold trigger fires cold_s after the last flush).
         for _ in 0..100_000 {
-            let Some(plan) = w.plan(&opts) else {
+            opts.policy.layout.bulk.cold_before_version = cold_before(&flush_log, clock);
+            let mut plan = w.plan(&opts);
+            if let (None, Some((cold_s, _))) = (&plan, bulk) {
+                if clock < last_flush + cold_s {
+                    clock = last_flush + cold_s;
+                    opts.policy.layout.bulk.cold_before_version = cold_before(&flush_log, clock);
+                    plan = w.plan(&opts);
+                }
+            }
+            let Some(plan) = plan else {
                 break;
             };
             let bytes = w.apply(&plan);
@@ -1866,6 +1992,7 @@ pub(crate) mod wa_sim {
                 .iter()
                 .map(|(l, b)| (*l, *b as f64 / 1e9))
                 .collect(),
+            peak_segments,
         }
     }
 
@@ -1875,7 +2002,7 @@ pub(crate) mod wa_sim {
             "{name}: jobs {} moves {} read {:.1} GB written {:.1} GB (ingested {:.1} GB) \
              WA {:.2} largest job {:.2} GB; segments {} levels {} L0 max {} end {}; \
              point opens {:.1}; merge time at 43 MB/s {:.0} s, settle after last flush {:.0} s; \
-             GB read by target level {:?}",
+             peak segments {}; GB read by target level {:?}",
             o.jobs,
             o.moves,
             gb(o.read_bytes),
@@ -1890,6 +2017,7 @@ pub(crate) mod wa_sim {
             o.opens,
             o.read_bytes as f64 / 43e6,
             o.settle_s,
+            o.peak_segments,
             o.by_level,
         );
     }
@@ -2181,6 +2309,100 @@ pub(crate) mod wa_sim {
         // four 30 s flushes) runs.
         assert!(new.max_l0 <= 16, "after every flush: {} L0", new.max_l0);
         assert!(new.max_job_bytes <= 5_000_000_000);
+    }
+
+    /// Phase F: bulk sort-once on the 1M tester stream (1/10 the docs per
+    /// flush, same bytes), cold after 30 s, θ above the data (so the cold
+    /// trigger sorts it), 4 GiB scratch / 1 job = 2 GiB job bound, against
+    /// main's tiered selector. Model (design §3.1): WA = 1 flush + 1 tier
+    /// pass (b = 32) + 1 bulk = 3.0; peak segments ~ main's; a key point
+    /// filter at rest opens one segment per generation (5.3 GB / 2 GiB ->
+    /// 3 generations, under the runs-merge rule of 4).
+    #[test]
+    fn bulk_sort_once_write_amplification_and_peak_guard() {
+        let policy = Policy::Bulk {
+            cold_s: 30.0,
+            theta: crate::layout_bulk::DEFAULT_SIZE_TRIGGER_BYTES,
+        };
+        let bulk = simulate(&SimCfg::tester_1m(policy, 10));
+        let today = simulate(&SimCfg::tester_1m(Policy::Today, 10));
+        report("today (tiered)", &today);
+        report("bulk sort-once", &bulk);
+        assert!(bulk.wa <= 3.1, "WA {}", bulk.wa);
+        assert_eq!(bulk.final_l0, 0, "cold level 0 drained");
+        assert!(bulk.max_job_bytes <= 2 << 30);
+        assert!(
+            bulk.peak_segments as f64 <= today.peak_segments as f64 * 1.25,
+            "peak {} vs main {}",
+            bulk.peak_segments,
+            today.peak_segments
+        );
+        assert!(
+            bulk.opens * 4.0 < today.opens,
+            "opens {} vs {}",
+            bulk.opens,
+            today.opens
+        );
+        assert!(bulk.levels <= 1 + crate::layout_bulk::RUNS_MERGE);
+    }
+
+    /// Phase F sim-vs-code check at full scale, through the real
+    /// `plan_merge_group` (compare with `bulk_sort_sim.py`). Release only:
+    /// `cargo test --release -p kosha-write --lib bulk_sim -- --ignored --nocapture`
+    #[test]
+    #[ignore = "measurement; run in release with --ignored --nocapture"]
+    fn bulk_sim_tester_1m_and_prod() {
+        let bulk = |cold_s: f64| Policy::Bulk {
+            cold_s,
+            theta: crate::layout_bulk::DEFAULT_SIZE_TRIGGER_BYTES,
+        };
+        for (name, cfg) in [
+            ("1M today (tiered)", SimCfg::tester_1m(Policy::Today, 1)),
+            (
+                "1M levelled phase E",
+                SimCfg::tester_1m(Policy::Levelled(0), 1),
+            ),
+            ("1M bulk, cold 30 s", SimCfg::tester_1m(bulk(30.0), 1)),
+            ("1M bulk, cold 600 s", SimCfg::tester_1m(bulk(600.0), 1)),
+            (
+                "1M bulk, cold 30 s, scratch unknown (no job bound)",
+                SimCfg {
+                    scratch: None,
+                    ..SimCfg::tester_1m(bulk(30.0), 1)
+                },
+            ),
+            (
+                "1M bulk, cold 30 s, 16 GiB scratch (job bound 8 GiB)",
+                SimCfg {
+                    scratch: Some(16 << 30),
+                    ..SimCfg::tester_1m(bulk(30.0), 1)
+                },
+            ),
+            (
+                "1M bulk, theta 1 GB (scaled size trigger), cold 600 s",
+                SimCfg::tester_1m(
+                    Policy::Bulk {
+                        cold_s: 600.0,
+                        theta: 1_000_000_000,
+                    },
+                    1,
+                ),
+            ),
+            ("prod 3500 flushes today", SimCfg::prod(Policy::Today, 3500)),
+            (
+                "prod 3500 flushes bulk (job bound 5 GB: 5 GB generations, no runs-merge fits)",
+                SimCfg::prod(bulk(600.0), 3500),
+            ),
+            (
+                "prod 3500 flushes bulk, scratch unknown (theta 50 GB, P2-like)",
+                SimCfg {
+                    scratch: None,
+                    ..SimCfg::prod(bulk(600.0), 3500)
+                },
+            ),
+        ] {
+            report(name, &simulate(&cfg));
+        }
     }
 
     /// Phase E before/after at full scale. Release only:
