@@ -10083,8 +10083,9 @@ pub struct DocMetaRef<'a> {
 /// Columnar segments (#244, `Footer::filter_columns` is `Some`) follow the
 /// same rule per file: `filters.toc` and each `filters-NNN.col` is cached
 /// only once a read found it present. A query node hydrates only the
-/// columns its queries touch, so [`Self::store_for`] adds columns to the
-/// cached compatibility [`FilterStore`] as they land.
+/// columns its queries touch, so columns are decoded and cached one at a
+/// time as they land; the row-shaped [`FilterStore`] is built per call
+/// and never kept (see [`Self::store_for`]).
 ///
 /// A filter file the footer says exists but that is not on local disk
 /// (never hydrated, or evicted from the disk cache) is an error, never "no
@@ -10107,10 +10108,10 @@ struct FilterState {
     legacy: Option<Arc<FilterStore>>,
     /// Columnar: parsed `filters.toc`, once seen present.
     toc: Option<Arc<filter_columns::FiltersToc>>,
-    /// Columnar: the compatibility store built from the columns loaded so
-    /// far, and their ids.
-    merged: Arc<FilterStore>,
-    merged_ids: std::collections::BTreeSet<u32>,
+    /// Columnar: how many times [`LazyFilters::store_for`] built a row
+    /// store. No query path should (OS5); see
+    /// [`SegmentReader::columnar_row_store_builds`].
+    columnar_row_store_builds: u64,
     /// `filter_column` cache, by column id (columnar) or `(name, kind)`
     /// position in the legacy store.
     columns: HashMap<(String, kosha_core::FilterColumnKind), Arc<filter_columns::FilterColumn>>,
@@ -10215,72 +10216,141 @@ impl LazyFilters {
         filter_columns::decode_column(&bytes, meta.kind, self.doc_count, &what)
     }
 
-    /// The compatibility [`FilterStore`] holding at least every column
-    /// named in `fields` (all columns for `None`); an error when one of
-    /// them is not local. Legacy segments ignore `fields`: `filters.bin`
-    /// holds every column.
+    /// The compatibility [`FilterStore`] holding every column named in
+    /// `fields` (all columns for `None`); an error when one of them is not
+    /// local. Legacy segments ignore `fields`: `filters.bin` holds every
+    /// column, parsed once and shared.
+    ///
+    /// A columnar segment builds the store per call and keeps nothing: row
+    /// form holds a `(u32, String)` per entry, ~35-50 B against about a
+    /// byte on disk, and the segment cache's ledger does not charge it
+    /// (OS5). A column already decoded for filter evaluation
+    /// ([`Self::column`]) is reused; any other is decoded for this call
+    /// only and dropped once appended, so building the store adds nothing
+    /// to the reader's cache. No query path reads this on a columnar
+    /// segment (`rank_by` reads the candidates' rows of the cached columns,
+    /// sorts and aggregations read the columns); admin rewrites and tests do.
     fn store_for(
         &self,
         fields: Option<&std::collections::BTreeSet<String>>,
     ) -> Result<Arc<FilterStore>, KoshaError> {
-        let mut state = self.state.lock().unwrap();
-        if !self.columnar {
-            return self.legacy(&mut state);
-        }
-        let toc = self.toc(&mut state)?;
-        let wanted: Vec<&kosha_core::FilterColumnMeta> = toc
+        let toc = {
+            let mut state = self.state.lock().unwrap();
+            if !self.columnar {
+                return self.legacy(&mut state);
+            }
+            let toc = self.toc(&mut state)?;
+            state.columnar_row_store_builds += 1;
+            toc
+        };
+        let mut store = FilterStore::default();
+        let mut pack_handle: Option<(fs::File, u64)> = None;
+        for meta in toc
             .columns
             .iter()
-            .filter(|c| !state.merged_ids.contains(&c.id))
             .filter(|c| fields.is_none_or(|f| f.contains(&c.name)))
-            .collect();
-        if wanted.is_empty() {
-            return Ok(Arc::clone(&state.merged));
+        {
+            self.column_uncached(meta, &mut pack_handle)?
+                .append_to(&meta.name, &mut store);
         }
-        let mut pack_handle: Option<(fs::File, u64)> = None;
-        let mut loaded = Vec::with_capacity(wanted.len());
-        for meta in wanted {
-            let col = if let Some(offset) = meta.pack_offset {
-                let what = format!(
-                    "{}/{} ({:?})",
-                    self.segment_dir.display(),
-                    kosha_core::FILTERS_PACK_FILE,
-                    meta.name
-                );
-                if pack_handle.is_none() {
-                    let path = self.segment_dir.join(kosha_core::FILTERS_PACK_FILE);
-                    let file = match fs::File::open(&path) {
-                        Ok(f) => f,
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                            return Err(self.not_local(kosha_core::FILTERS_PACK_FILE));
-                        }
-                        Err(e) => return Err(e.into()),
-                    };
-                    let len = file.metadata()?.len();
-                    if len == 0 {
-                        return Err(self.not_local(kosha_core::FILTERS_PACK_FILE));
-                    }
-                    pack_handle = Some((file, len));
+        Ok(Arc::new(store))
+    }
+
+    /// `meta`'s column for a one-off read: the decode cache's copy when
+    /// filter evaluation already holds it, otherwise decoded now and *not*
+    /// cached, so the caller's drop frees it. `pack_handle` keeps one open
+    /// `filters.pack` handle across the calls of one pass.
+    fn column_uncached(
+        &self,
+        meta: &kosha_core::FilterColumnMeta,
+        pack_handle: &mut Option<(fs::File, u64)>,
+    ) -> Result<Arc<filter_columns::FilterColumn>, KoshaError> {
+        let cached = self
+            .state
+            .lock()
+            .unwrap()
+            .columns
+            .get(&(meta.name.clone(), meta.kind))
+            .cloned();
+        if let Some(column) = cached {
+            return Ok(column);
+        }
+        let Some(offset) = meta.pack_offset else {
+            return Ok(Arc::new(self.read_column(meta)?));
+        };
+        let what = format!(
+            "{}/{} ({:?})",
+            self.segment_dir.display(),
+            kosha_core::FILTERS_PACK_FILE,
+            meta.name
+        );
+        if pack_handle.is_none() {
+            let path = self.segment_dir.join(kosha_core::FILTERS_PACK_FILE);
+            let file = match fs::File::open(&path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(self.not_local(kosha_core::FILTERS_PACK_FILE));
                 }
-                let (file, file_len) = pack_handle.as_mut().unwrap();
-                let bytes = filter_columns::read_range_from_file(
-                    file, *file_len, offset, meta.bytes, &what,
-                )?;
-                filter_columns::decode_column(&bytes, meta.kind, self.doc_count, &what)?
-            } else {
-                self.read_column(meta)?
+                Err(e) => return Err(e.into()),
             };
-            loaded.push((meta, col));
+            let len = file.metadata()?.len();
+            if len == 0 {
+                return Err(self.not_local(kosha_core::FILTERS_PACK_FILE));
+            }
+            *pack_handle = Some((file, len));
         }
-        // Copy-on-grow: readers holding the previous Arc keep it. Rare —
-        // only when a query touches a column this segment has not loaded.
-        let mut store = (*state.merged).clone();
-        for (meta, column) in loaded {
-            column.append_to(&meta.name, &mut store);
-            state.merged_ids.insert(meta.id);
+        let (file, file_len) = pack_handle.as_mut().unwrap();
+        let bytes =
+            filter_columns::read_range_from_file(file, *file_len, offset, meta.bytes, &what)?;
+        Ok(Arc::new(filter_columns::decode_column(
+            &bytes,
+            meta.kind,
+            self.doc_count,
+            &what,
+        )?))
+    }
+
+    /// Columnar only: every string column's filter bloom, read straight
+    /// from the columns one at a time. The bloom is a function of the set
+    /// of values ([`kosha_core::build_filter_bloom`]), which is the column's
+    /// dictionary terms that some entry uses, so no row is materialised:
+    /// the peak is one decoded column plus its distinct terms, where the
+    /// row store this replaces held every column's `(u32, String)` per
+    /// entry at once (~34 B/entry; ~100 MB for 10 columns x 284K docs).
+    /// Numeric columns are not read (they have no bloom). A string column
+    /// that is not local is an error, as with the row store: a rebuilt
+    /// bloom must not silently drop a field.
+    fn string_column_blooms(&self) -> Result<HashMap<String, kosha_core::BloomFilter>, KoshaError> {
+        let toc = {
+            let mut state = self.state.lock().unwrap();
+            self.toc(&mut state)?
+        };
+        let mut out = HashMap::new();
+        let mut pack_handle: Option<(fs::File, u64)> = None;
+        for meta in toc
+            .columns
+            .iter()
+            .filter(|c| c.kind == kosha_core::FilterColumnKind::String)
+        {
+            let column = self.column_uncached(meta, &mut pack_handle)?;
+            let filter_columns::FilterColumn::String(c) = &*column else {
+                continue;
+            };
+            // Only terms some entry uses: the row store held exactly those.
+            let mut used = vec![false; c.term_count()];
+            for &ord in c.ords() {
+                used[ord as usize] = true;
+            }
+            let terms = used
+                .iter()
+                .enumerate()
+                .filter(|(_, &u)| u)
+                .map(|(ord, _)| c.term(ord as u32));
+            if let Some(bloom) = kosha_core::build_filter_bloom(terms) {
+                out.insert(meta.name.clone(), bloom);
+            }
         }
-        state.merged = Arc::new(store);
-        Ok(Arc::clone(&state.merged))
+        Ok(out)
     }
 
     /// One column, decoded and cached. `Ok(None)` when the segment has no
@@ -11978,9 +12048,10 @@ pub struct SegmentReader {
     doc_store: LazyLoaded<DocStoreAccess>,
     inverted: LazyLoaded<InvertedAccess>,
     filters: LazyFilters,
-    /// The segment's vector columns (#204), empty unless opened with
-    /// `load_vectors`. Each is loaded on first use.
-    vector_slots: Vec<VectorFieldSlot>,
+    /// The segment's vector columns (#204): set at open with
+    /// `load_vectors`, or later by [`Self::enable_vectors`]; unset reads as
+    /// no columns. Each column is loaded on first use.
+    vector_slots: OnceLock<Vec<VectorFieldSlot>>,
     /// Decoded vector postings LRU: the process-wide
     /// [`shared_vector_cache`], keyed by `(vector_cache_owner, slot, range
     /// index)` — the vector twin of the text path's per-segment
@@ -12005,6 +12076,9 @@ pub struct SegmentReader {
     field_lengths: Mutex<HashMap<String, Arc<Vec<u32>>>>,
     /// Whether [`Self::doc_span`] has logged a sidecar read failure.
     doc_span_failure_logged: AtomicBool,
+    /// Bytes of `field_lengths` reported to `postings_account` (4 per
+    /// document per field kept), released when the reader drops (RC4).
+    field_lengths_bytes: AtomicU64,
     /// i8 columns rescore their best `k * vector_rescore_factor` probe
     /// candidates at full precision (#210); `0` disables. See
     /// [`vector_rescore_factor`].
@@ -12085,10 +12159,16 @@ impl SegmentReader {
 
 impl Drop for SegmentReader {
     fn drop(&mut self) {
+        let field_lengths = *self.field_lengths_bytes.get_mut();
+        if field_lengths > 0 {
+            if let Some(account) = &self.postings_account {
+                account.release_postings(field_lengths);
+            }
+        }
         // The shared cache outlives this reader: take its entries (and
         // their live bytes) out with it. O(entries), so skipped for the
         // (many) readers opened without vectors, which never insert.
-        if self.vector_slots.is_empty() {
+        if self.vector_slots().is_empty() {
             return;
         }
         let owner = self.vector_cache_owner;
@@ -12110,8 +12190,9 @@ impl SegmentReader {
     ///
     /// Vector files are the dominant cost of opening a segment, yet a pure
     /// lexical/BM25 query (no `query.knn`) never touches them. A segment
-    /// opened without `load_vectors` reports no vector columns at all; one
-    /// opened with it loads each column on the first kNN that targets it.
+    /// opened without `load_vectors` reports no vector columns at all (until
+    /// [`Self::enable_vectors`]); one opened with it loads each column on
+    /// the first kNN that targets it.
     pub fn open_with_options(segment_dir: PathBuf, load_vectors: bool) -> Result<Self, KoshaError> {
         Self::open_with_footer_options(segment_dir, load_vectors, None, None)
     }
@@ -12180,11 +12261,10 @@ impl SegmentReader {
             columnar: footer.filter_columns.is_some(),
             state: Mutex::new(FilterState::default()),
         };
-        let vector_slots = if load_vectors {
-            Self::vector_slots(&segment_dir, &footer)
-        } else {
-            Vec::new()
-        };
+        let vector_slots = OnceLock::new();
+        if load_vectors {
+            let _ = vector_slots.set(Self::vector_slots_of(&segment_dir, &footer));
+        }
         let doc_store = if load_doc_store {
             LazyLoaded::new(Self::open_doc_store_access(&segment_dir, &footer)?)
         } else {
@@ -12214,6 +12294,7 @@ impl SegmentReader {
             postings_account: postings_account.clone(),
             doc_vectors: Mutex::new(None),
             field_lengths: Mutex::new(HashMap::new()),
+            field_lengths_bytes: AtomicU64::new(0),
             vector_rescore_factor: vector_rescore_factor(),
             doc_span_failure_logged: AtomicBool::new(false),
             multi_vectors: Mutex::new(HashMap::new()),
@@ -12412,7 +12493,7 @@ impl SegmentReader {
 
     /// The vector columns `footer` declares, or the single unnamed legacy
     /// index of a segment written before columns existed. No I/O.
-    fn vector_slots(segment_dir: &Path, footer: &Footer) -> Vec<VectorFieldSlot> {
+    fn vector_slots_of(segment_dir: &Path, footer: &Footer) -> Vec<VectorFieldSlot> {
         let slot = |meta: Option<VectorFieldMeta>, slot: u32| VectorFieldSlot {
             idx_path: segment_dir.join(kosha_core::vector_idx_file(slot)),
             offsets_path: segment_dir.join(kosha_core::vector_offsets_file(slot)),
@@ -12426,6 +12507,34 @@ impl SegmentReader {
                 .collect(),
             None => vec![slot(None, 0)],
         }
+    }
+
+    /// The vector columns this reader serves: none until vectors are
+    /// enabled (at open with `load_vectors`, or by [`Self::enable_vectors`]).
+    fn vector_slots(&self) -> &[VectorFieldSlot] {
+        self.vector_slots.get().map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether this reader serves kNN: opened with `load_vectors`, or
+    /// enabled since by [`Self::enable_vectors`].
+    pub fn vectors_enabled(&self) -> bool {
+        self.vector_slots.get().is_some()
+    }
+
+    /// Let a reader opened without `load_vectors` serve kNN from now on, as
+    /// if it had been opened with it, so one cached reader serves both
+    /// lexical and vector searches. No I/O in this call (it builds paths
+    /// from the footer; a caller sizing the charge stats files): each
+    /// column loads on the first kNN that targets it. `true` for exactly one caller — the one
+    /// that enabled them — however many race, so that caller alone charges
+    /// the vector bytes; `false` when they were already enabled.
+    pub fn enable_vectors(&self) -> bool {
+        let mut enabled_here = false;
+        self.vector_slots.get_or_init(|| {
+            enabled_here = true;
+            Self::vector_slots_of(&self.segment_dir, &self.footer)
+        });
+        enabled_here
     }
 
     /// Whether this segment has late-interaction data for `field` (#205).
@@ -12611,7 +12720,7 @@ impl SegmentReader {
     /// unnamed index, unless its `doc_vectors.bin` binds it to a different
     /// field.
     fn vector_slot(&self, field: &str) -> Option<&VectorFieldSlot> {
-        let slot = self.vector_slots.iter().find(|s| match &s.meta {
+        let slot = self.vector_slots().iter().find(|s| match &s.meta {
             Some(meta) => meta.name == field,
             None => true,
         })?;
@@ -12656,7 +12765,7 @@ impl SegmentReader {
     /// Names of the vector columns this segment's footer declares (empty
     /// for a legacy segment, or one opened without `load_vectors`).
     pub fn vector_field_names(&self) -> Vec<&str> {
-        self.vector_slots
+        self.vector_slots()
             .iter()
             .filter_map(|s| s.meta.as_ref().map(|m| m.name.as_str()))
             .collect()
@@ -12696,7 +12805,7 @@ impl SegmentReader {
     /// below search. Single-column segments (and every legacy segment)
     /// have only that one.
     fn default_vector_field(&self) -> Option<Arc<VectorFieldIndex>> {
-        let slot = self.vector_slots.first()?;
+        let slot = self.vector_slots().first()?;
         match self.load_slot(slot) {
             Ok(loaded) => Some(loaded),
             Err(e) => {
@@ -15162,8 +15271,8 @@ impl SegmentReader {
     /// The compatibility store with at least the columns named in
     /// `fields` (#244) — see `SearchQuery::filter_column_fields`. On a
     /// columnar segment this reads only those columns, which is all a
-    /// query node hydrated for the query; a legacy segment returns all of
-    /// `filters.bin`. Columns loaded by earlier calls stay in the store.
+    /// query node hydrated for the query, and builds a store the reader
+    /// does not keep; a legacy segment returns all of `filters.bin`.
     pub fn filter_store_for(
         &self,
         fields: &std::collections::BTreeSet<String>,
@@ -15171,11 +15280,13 @@ impl SegmentReader {
         self.filters.store_for(Some(fields))
     }
 
-    /// How many columns of a columnar segment have been merged into the
-    /// row-shaped compatibility store ([`Self::filter_store_for`]); `0` for
-    /// a legacy segment. Diagnostics and tests.
-    pub fn merged_filter_store_columns(&self) -> usize {
-        self.filters.state.lock().unwrap().merged_ids.len()
+    /// How many times a row-shaped [`FilterStore`] was built from this
+    /// columnar segment's columns ([`Self::filter_store_for`] /
+    /// [`Self::try_filter_store`]); `0` for a legacy segment. No query path
+    /// builds one (OS5): each costs ~35-50 B per entry of every column it
+    /// names. Diagnostics and tests, so a new caller is visible.
+    pub fn columnar_row_store_builds(&self) -> u64 {
+        self.filters.state.lock().unwrap().columnar_row_store_builds
     }
 
     /// One filter column, decoded on first use and cached (#244). Works on
@@ -16196,10 +16307,7 @@ impl SegmentReader {
             // The footer's per-field index proves this segment has zero tokens
             // in `field` (hydration skips its norms key on the same check).
             let lengths = Arc::new(lengths);
-            self.field_lengths
-                .lock()
-                .unwrap()
-                .insert(field.to_string(), Arc::clone(&lengths));
+            self.keep_field_lengths(field, &lengths);
             return Ok(Some(lengths));
         }
         let norms_key = kosha_core::fields::field_norms_key(field);
@@ -16230,11 +16338,34 @@ impl SegmentReader {
             )));
         }
         let lengths = Arc::new(lengths);
-        self.field_lengths
+        self.keep_field_lengths(field, &lengths);
+        Ok(Some(lengths))
+    }
+
+    /// Keep `field`'s decoded lengths for later queries, reporting their
+    /// bytes to the live-bytes account (RC4): they stay resident for the
+    /// reader's life, one `u32` per document per field asked about. A
+    /// racing decode that lost the insert replaces nothing it counted.
+    fn keep_field_lengths(&self, field: &str, lengths: &Arc<Vec<u32>>) {
+        let replaced = self
+            .field_lengths
             .lock()
             .unwrap()
-            .insert(field.to_string(), Arc::clone(&lengths));
-        Ok(Some(lengths))
+            .insert(field.to_string(), Arc::clone(lengths));
+        let added = (lengths.len() * std::mem::size_of::<u32>()) as u64;
+        let removed = replaced.map_or(0, |old| (old.len() * std::mem::size_of::<u32>()) as u64);
+        let Some(account) = &self.postings_account else {
+            return;
+        };
+        if added > removed {
+            account.add_postings(added - removed);
+            self.field_lengths_bytes
+                .fetch_add(added - removed, Ordering::AcqRel);
+        } else if removed > added {
+            account.release_postings(removed - added);
+            self.field_lengths_bytes
+                .fetch_sub(removed - added, Ordering::AcqRel);
+        }
     }
 
     /// Read `footer.json` without opening the rest of the segment.
@@ -16564,8 +16695,11 @@ impl SegmentReader {
     /// Used to unlock segment pruning on segments written before blooms existed.
     pub fn rewrite_filter_blooms(segment_dir: &Path) -> Result<Footer, KoshaError> {
         let mut footer = Self::read_footer(segment_dir)?;
-        let store = Self::read_filters_any(segment_dir, &footer)?;
-        footer.filter_blooms = Some(build_filter_blooms(&store.string_fields));
+        footer.filter_blooms = Some(if footer.filter_columns.is_some() {
+            Self::lazy_filters(segment_dir, &footer).string_column_blooms()?
+        } else {
+            build_filter_blooms(&Self::read_filters_any(segment_dir, &footer)?.string_fields)
+        });
         let json = serde_json::to_string_pretty(&footer)?;
         atomic_write(&segment_dir.join("footer.json"), json.as_bytes())?;
         Ok(footer)
@@ -16926,20 +17060,27 @@ impl SegmentReader {
     }
 
     /// Eagerly read every filter column, in whichever format `footer`
-    /// says the segment uses — for the bloom-rewrite admin path, which
-    /// always needs the parsed form. Every filter file must be local; a
+    /// says the segment uses, as one row store. Its admin callers (bloom
+    /// rewrite, columnar conversion) call it on legacy segments only: a
+    /// columnar bloom rewrite reads the columns directly
+    /// ([`LazyFilters::string_column_blooms`]). Every filter file must be local; a
     /// missing one is an error here (a rebuilt bloom must not silently
     /// drop a field, or prune the segment from every filtered query).
     fn read_filters_any(segment_dir: &Path, footer: &Footer) -> Result<FilterStore, KoshaError> {
-        let filters = LazyFilters {
+        let filters = Self::lazy_filters(segment_dir, footer);
+        let store = filters.store_for(None)?;
+        drop(filters);
+        Ok(Arc::unwrap_or_clone(store))
+    }
+
+    /// A throwaway [`LazyFilters`] for an admin pass over `segment_dir`.
+    fn lazy_filters(segment_dir: &Path, footer: &Footer) -> LazyFilters {
+        LazyFilters {
             segment_dir: segment_dir.to_path_buf(),
             doc_count: footer.doc_count,
             columnar: footer.filter_columns.is_some(),
             state: Mutex::new(FilterState::default()),
-        };
-        let store = filters.store_for(None)?;
-        drop(filters);
-        Ok(Arc::unwrap_or_clone(store))
+        }
     }
 
     /// Parse filter columns from raw `filters.bin` bytes. Empty/short input
@@ -19926,6 +20067,94 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A columnar bloom rewrite reads the string columns directly instead of
+    /// a row store; the blooms must be exactly those the row-store path
+    /// (`build_filter_blooms` over every entry) and the writer produce, for
+    /// per-file (v2) and packed (v3) columns.
+    #[test]
+    fn rewrite_filter_blooms_on_columnar_matches_row_store_blooms() {
+        for version in [2u32, 3] {
+            let dir = std::env::temp_dir().join(format!(
+                "kosha-test-seg-rewrite-blooms-columnar-v{version}-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            let mut w = SegmentWriter::new(SegmentId("test".into()), dir.clone())
+                .with_filters_write_version(version);
+            for d in 0..300u32 {
+                let mut fields = vec![
+                    Field::text("content", "hello"),
+                    Field::keyword("matterId", format!("m{}", d % 7)),
+                    Field::integer("votes", d as i64),
+                    Field::float_val("score", d as f64 / 3.0),
+                ];
+                // List values: elements go into the bloom as well.
+                fields.push(Field::keyword(
+                    "tags",
+                    format!("[\"t{}\", \"t{}\", 5]", d % 4, d % 9),
+                ));
+                // Sparse, multi-valued, and one name in two kinds.
+                if d % 5 == 0 {
+                    fields.push(Field::keyword("custodian", format!("c{}", d % 3)));
+                    fields.push(Field::keyword("custodian", "shared"));
+                }
+                if d % 11 == 0 {
+                    fields.push(Field::keyword("votes", format!("v{d}")));
+                }
+                w.add_document(DocumentId(format!("d{d}")), fields);
+            }
+            w.finalize(Bm25Params::default()).unwrap();
+            let written = SegmentReader::read_footer(&dir).unwrap();
+            assert!(written.filter_columns.is_some());
+            let row_store_blooms = {
+                let reader = SegmentReader::open(dir.clone()).unwrap();
+                build_filter_blooms(&reader.try_filter_store().unwrap().string_fields)
+            };
+            let mut names: Vec<&str> = row_store_blooms.keys().map(String::as_str).collect();
+            names.sort_unstable();
+            // Text fields get a string column too.
+            assert_eq!(names, ["content", "custodian", "matterId", "tags", "votes"]);
+
+            let mut footer = written.clone();
+            footer.filter_blooms = None;
+            fs::write(
+                dir.join("footer.json"),
+                serde_json::to_string_pretty(&footer).unwrap(),
+            )
+            .unwrap();
+            let rewritten = SegmentReader::rewrite_filter_blooms(&dir).unwrap();
+            let blooms = rewritten.filter_blooms.clone().expect("blooms rebuilt");
+            assert_eq!(blooms, row_store_blooms, "v{version}");
+            assert_eq!(Some(&blooms), written.filter_blooms.as_ref(), "v{version}");
+            assert!(blooms["tags"].may_contain("t8") && blooms["tags"].may_contain("5"));
+            assert_eq!(
+                SegmentReader::read_footer(&dir).unwrap().filter_blooms,
+                Some(blooms.clone())
+            );
+
+            // A string column that is not local fails the rewrite rather
+            // than dropping the field's bloom. Numeric columns are not read.
+            if version == 2 {
+                let toc = filter_columns::FiltersToc::decode(
+                    &fs::read(dir.join(kosha_core::FILTERS_TOC_FILE)).unwrap(),
+                )
+                .unwrap();
+                let numeric = toc
+                    .find("score", kosha_core::FilterColumnKind::Float)
+                    .unwrap();
+                fs::remove_file(dir.join(numeric.file_name())).unwrap();
+                SegmentReader::rewrite_filter_blooms(&dir).unwrap();
+                let string = toc
+                    .find("matterId", kosha_core::FilterColumnKind::String)
+                    .unwrap();
+                fs::remove_file(dir.join(string.file_name())).unwrap();
+                let err = SegmentReader::rewrite_filter_blooms(&dir).unwrap_err();
+                assert!(matches!(err, KoshaError::NotFound(_)), "{err:?}");
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
     #[test]
     fn backfill_offset_tables_upgrades_legacy_segment() {
         let dir = std::env::temp_dir().join("kosha-test-seg-backfill-offsets");
@@ -22501,7 +22730,7 @@ mod filter_column_format_tests {
 
         // A later query touches `pages`, whose column lands afterwards: the
         // read while it is not local is an error (never "no values"), is
-        // not cached, and the store grows once it is local.
+        // not cached, and reads once it is local.
         assert!(matches!(
             r.filter_store_for(&fields(&["matterId", "pages"])),
             Err(KoshaError::NotFound(_))
@@ -22521,10 +22750,11 @@ mod filter_column_format_tests {
         fs::copy(v2.join(pages.file_name()), dir.join(pages.file_name())).unwrap();
         let grown = r.filter_store_for(&fields(&["pages"])).unwrap();
         assert_eq!(grown.integer_fields["pages"].len(), 20);
-        assert!(
-            grown.string_fields.contains_key("matterId"),
-            "earlier columns stay"
-        );
+        // The row store is built per call, never accumulated (OS5).
+        assert!(grown.string_fields.is_empty());
+        let both = r.filter_store_for(&fields(&["matterId", "pages"])).unwrap();
+        assert_eq!(both.string_fields["matterId"].len(), 24);
+        assert_eq!(both.integer_fields["pages"].len(), 20);
         assert!(r
             .filter_column("pages", FilterColumnKind::Integer)
             .unwrap()
