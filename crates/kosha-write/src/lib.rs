@@ -76,7 +76,8 @@ struct UnpublishedFlush {
 /// What a partial replacement patches, looked up under the state lock so
 /// the write never needs a copy of the namespace state.
 enum MergeBase {
-    /// The fields of the newest buffered copy.
+    /// The fields of the newest buffered copy, or of the flushed copy
+    /// once [`Indexer::read_flushed_bases`] has read it.
     Buffered(Vec<kosha_core::Field>),
     /// The segment directory and doc seq of the newest live flushed copy.
     Flushed(PathBuf, u32),
@@ -928,7 +929,74 @@ pub trait DocIdFetcher: Send + Sync {
         namespace: &NamespaceId,
         segment_dirs: &[PathBuf],
     ) -> Result<(), KoshaError>;
+
+    /// Keep the id files of every one of `segment_dirs` local until the
+    /// returned guard is dropped, those already local included, fetching
+    /// what is not ([`Self::fetch_doc_ids`] on the dirs whose ids are not
+    /// readable), so a disk cache over its bound cannot evict them between
+    /// the fetch (or the readability check) and the read. The default only
+    /// fetches.
+    fn hold_doc_ids(
+        &self,
+        namespace: &NamespaceId,
+        segment_dirs: &[PathBuf],
+    ) -> Result<SegmentHold, KoshaError> {
+        let remote: Vec<PathBuf> = segment_dirs
+            .iter()
+            .filter(|dir| !kosha_segment::doc_ids_readable(dir))
+            .cloned()
+            .collect();
+        if !remote.is_empty() {
+            self.fetch_doc_ids(namespace, &remote)?;
+        }
+        Ok(Box::new(()))
+    }
 }
+
+/// Makes one remote segment local and keeps it local while a write reads
+/// it: the segment-by-segment counterpart of making every segment local
+/// before the write, which a namespace larger than the node's disk cache
+/// could never finish (the cache evicted the first segments to fit the
+/// last, and the write failed on them). The server installs one
+/// ([`Indexer::set_segment_fetcher`]); without one, segments must already
+/// be local.
+pub trait SegmentFetcher: Send + Sync {
+    /// Make `segment_dir` readable (its vector indexes excepted: no write
+    /// path reads them) and keep it in place until the returned guard is
+    /// dropped. `Err(KoshaError::SegmentNotFound)` when it cannot be
+    /// fetched.
+    fn hold_segment(
+        &self,
+        namespace: &NamespaceId,
+        segment_dir: &Path,
+    ) -> Result<SegmentHold, KoshaError>;
+}
+
+/// Snapshots a delete by filter takes before it gives up (retryably) on
+/// compactions that keep removing the segments it scanned
+/// ([`Indexer::delete_by_query_measured`]).
+const DELETE_SCAN_ATTEMPTS: u32 = 3;
+
+/// Segments whose id files an id index build fetches and holds local at
+/// once ([`DocIdFetcher::hold_doc_ids`]): bounds what the build adds to the
+/// disk cache to this many segments' `doc_store.offsets`.
+const ID_READ_BATCH_SEGMENTS: usize = 32;
+
+/// One segment of a delete by filter's snapshot
+/// ([`Indexer::delete_by_query_measured`]), read after `state` is released.
+struct DeleteCandidate {
+    segment_id: SegmentId,
+    time_bounds: Option<[i64; 2]>,
+    dir: PathBuf,
+    footer: Option<Arc<kosha_core::Footer>>,
+    /// The segment's tombstones at the snapshot (unchanged until the
+    /// delete applies: see the locks it holds).
+    dead: Option<HashSet<u32>>,
+}
+
+/// What [`SegmentFetcher::hold_segment`] returns: the segment stays local
+/// until this is dropped.
+pub type SegmentHold = Box<dyn Send>;
 
 /// An `index_documents` write queued in the WAL whose documents are not
 /// applied yet (#785): its LSN in [`NamespaceState::inflight`], removed (and
@@ -1245,6 +1313,9 @@ pub struct Indexer {
     /// Fetches the id files of remote segments for id index builds; unset
     /// when every segment is local (tests, tools, local storage).
     doc_id_fetcher: OnceLock<Arc<dyn DocIdFetcher>>,
+    /// Holds remote segments local while a write reads them, one at a
+    /// time ([`SegmentFetcher`]); unset when every segment is local.
+    segment_fetcher: OnceLock<Arc<dyn SegmentFetcher>>,
     adaptive_flush: bool,
     adaptive_flush_max_docs: usize,
     deletes_loader: Mutex<Option<Arc<DeletesLoader>>>,
@@ -1451,6 +1522,7 @@ impl Indexer {
             buffered_upserts: false,
             observer: write_stats::ObserverSlot::default(),
             doc_id_fetcher: OnceLock::new(),
+            segment_fetcher: OnceLock::new(),
             adaptive_flush: adaptive_flush_from_env(),
             adaptive_flush_max_docs: adaptive_flush_max_docs_from_env(),
             deletes_loader: Mutex::new(None),
@@ -1972,63 +2044,139 @@ impl Indexer {
             // it first, through the fetcher, not under `state`.
             self.ensure_id_index(namespace, &handle)?;
         }
+        // `mutation` (with `writes`) keeps every tombstone of the namespace
+        // as it is until the delete applies: no flush, rebase, retention
+        // expiry or other delete runs meanwhile. `state` itself is held
+        // only to snapshot and to apply, not while the segments are read:
+        // reading a segment may fetch it from remote storage first
+        // ([`SegmentFetcher`]), and a delete across hundreds of remote
+        // segments held `state` for minutes, stalling the namespace's
+        // publication, stats and reads behind it.
+        //
+        // `compact` is not taken: a delete by filter must still land while
+        // a compaction merges (minutes on a large group), whose commit then
+        // carries the delete onto its output. A compaction that commits
+        // while this scan runs removes segments it read; the delete then
+        // snapshots and scans again (at most `DELETE_SCAN_ATTEMPTS` times).
         let _mutation = handle.mutation.lock().unwrap();
-        let mut state = handle.state.lock().unwrap();
-        // Include buffered documents in the deletion's snapshot.
-        Self::flush_namespace_in(
-            &mut state,
-            namespace,
-            &self.data_dir,
-            self.wal_enabled,
-            self.wal.stripe_for(namespace),
-            self.segment_format_defaults.as_ref(),
-        )?;
-        // First compute every match; read failure must not leave a partial
-        // deletion in memory that the caller was told failed.
-        let mut changes = Vec::new();
-        let mut deleted_ids = HashSet::new();
-        let mut stored_bytes = 0u64;
-        let mut segments_pruned = 0usize;
-        let time_field = state.manifest.effective_time_field().to_string();
-        for entry in &state.manifest.segments {
-            if let Some(bounds) = entry.time_bounds {
-                if !kosha_core::manifest_entry_may_match_range(filter, &time_field, bounds) {
-                    segments_pruned += 1;
+        let mut attempt = 0;
+        let (mut state, changes, deleted_ids, stored_bytes, segments_pruned) = loop {
+            attempt += 1;
+            let (time_field, candidates) = {
+                let mut state = handle.state.lock().unwrap();
+                // Include buffered documents in the deletion's snapshot.
+                Self::flush_namespace_in(
+                    &mut state,
+                    namespace,
+                    &self.data_dir,
+                    self.wal_enabled,
+                    self.wal.stripe_for(namespace),
+                    self.segment_format_defaults.as_ref(),
+                )?;
+                let candidates: Vec<DeleteCandidate> = state
+                    .manifest
+                    .segments
+                    .iter()
+                    .map(|entry| DeleteCandidate {
+                        segment_id: entry.segment_id.clone(),
+                        time_bounds: entry.time_bounds,
+                        dir: state.manifest.segment_dir(
+                            &self.data_dir,
+                            namespace,
+                            &entry.segment_id,
+                        ),
+                        footer: state.manifest.segment_footer_arc(&entry.segment_id),
+                        dead: state.tombstones.get(&entry.segment_id).cloned(),
+                    })
+                    .collect();
+                (
+                    state.manifest.effective_time_field().to_string(),
+                    candidates,
+                )
+            };
+            // First compute every match; read failure must not leave a partial
+            // deletion in memory that the caller was told failed.
+            let scanned_ids: Vec<SegmentId> =
+                candidates.iter().map(|c| c.segment_id.clone()).collect();
+            let scanned = (|| -> Result<_, KoshaError> {
+                let mut changes = Vec::new();
+                let mut deleted_ids = HashSet::new();
+                let mut stored_bytes = 0u64;
+                let mut segments_pruned = 0usize;
+                for candidate in candidates {
+                    if let Some(bounds) = candidate.time_bounds {
+                        if !kosha_core::manifest_entry_may_match_range(filter, &time_field, bounds)
+                        {
+                            segments_pruned += 1;
+                            continue;
+                        }
+                    }
+                    let seg_dir = candidate.dir;
+                    // A segment whose column stats rule the filter out is never
+                    // opened. A missing or unreadable footer keeps the segment.
+                    let footer = candidate.footer.or_else(|| {
+                        kosha_segment::SegmentReader::read_footer(&seg_dir)
+                            .ok()
+                            .map(Arc::new)
+                    });
+                    if footer
+                        .is_some_and(|footer| !kosha_core::footer_stats_may_match(filter, &footer))
+                    {
+                        segments_pruned += 1;
+                        continue;
+                    }
+                    // One segment local at a time, released before the next: the
+                    // segments a delete reads need not fit the disk cache together.
+                    let _held = self.hold_segment(namespace, &seg_dir)?;
+                    let reader = kosha_segment::SegmentReader::open(seg_dir)?;
+                    // The search path's evaluator (columnar or `filters.bin`), so a
+                    // delete matches exactly the documents a search would.
+                    let mut matching_set = reader.evaluate_filter(filter)?;
+                    if let Some(dead) = &candidate.dead {
+                        matching_set.remove_all(dead);
+                    }
+                    let matching: Vec<u32> = matching_set.iter().collect();
+                    for seq in &matching {
+                        let meta = reader.doc_meta(*seq).ok_or_else(|| {
+                            KoshaError::NotFound("delete doc metadata missing".into())
+                        })?;
+                        deleted_ids.insert(DocumentId(meta.doc_id.to_owned()));
+                        // `None` for a legacy segment without `doc_store.offsets`.
+                        if let Some((_, length)) = reader.try_doc_span(*seq)? {
+                            stored_bytes = stored_bytes.saturating_add(u64::from(length));
+                        }
+                    }
+                    changes.push((candidate.segment_id, matching));
+                }
+                Ok((changes, deleted_ids, stored_bytes, segments_pruned))
+            })();
+            let state = handle.state.lock().unwrap();
+            let gone = |segment: &SegmentId| {
+                !state
+                    .manifest
+                    .segments
+                    .iter()
+                    .any(|e| &e.segment_id == segment)
+            };
+            let (changes, deleted_ids, stored_bytes, segments_pruned) = match scanned {
+                Ok(scanned) => scanned,
+                // A segment that could not be read because a compaction
+                // committed and retired it meanwhile: scan again.
+                Err(_) if attempt < DELETE_SCAN_ATTEMPTS && scanned_ids.iter().any(gone) => {
                     continue;
                 }
-            }
-            let seg_dir = state
-                .manifest
-                .segment_dir(&self.data_dir, namespace, &entry.segment_id);
-            // A segment whose column stats rule the filter out is never
-            // opened. A missing or unreadable footer keeps the segment.
-            let footer = state.manifest.footer_or_read(&entry.segment_id, || {
-                kosha_segment::SegmentReader::read_footer(&seg_dir).ok()
-            });
-            if footer.is_some_and(|footer| !kosha_core::footer_stats_may_match(filter, &footer)) {
-                segments_pruned += 1;
-                continue;
-            }
-            let reader = kosha_segment::SegmentReader::open(seg_dir)?;
-            // The search path's evaluator (columnar or `filters.bin`), so a
-            // delete matches exactly the documents a search would.
-            let mut matching_set = reader.evaluate_filter(filter)?;
-            if let Some(dead) = state.tombstones.get(&entry.segment_id) {
-                matching_set.remove_all(dead);
-            }
-            let matching: Vec<u32> = matching_set.iter().collect();
-            for seq in &matching {
-                let meta = reader
-                    .doc_meta(*seq)
-                    .ok_or_else(|| KoshaError::NotFound("delete doc metadata missing".into()))?;
-                deleted_ids.insert(DocumentId(meta.doc_id.to_owned()));
-                // `None` for a legacy segment without `doc_store.offsets`.
-                if let Some((_, length)) = reader.try_doc_span(*seq)? {
-                    stored_bytes = stored_bytes.saturating_add(u64::from(length));
+                Err(error) => return Err(error),
+            };
+            // Refuse (retryably) rather than tombstone a segment that is
+            // gone: a compaction committed meanwhile.
+            if let Some((gone, _)) = changes.iter().find(|(segment, _)| gone(segment)) {
+                if attempt < DELETE_SCAN_ATTEMPTS {
+                    continue;
                 }
+                return Err(KoshaError::SegmentNotFound(gone.clone()));
             }
-            changes.push((entry.segment_id.clone(), matching));
-        }
+            break (state, changes, deleted_ids, stored_bytes, segments_pruned);
+        };
         let total = changes.iter().map(|(_, ids)| ids.len()).sum();
         // Crash-point seam (#257): the matches are known, nothing of the
         // delete is durable or applied yet.
@@ -2597,6 +2745,7 @@ impl Indexer {
         // Condition field lookups read filter columns / doc_store only and
         // never touch inverted postings.
         for (_seg_id, (path, targets)) in by_segment {
+            let _held = self.hold_segment(namespace, &path)?;
             let reader = kosha_segment::SegmentReader::open_with_arc_footer_lazy(
                 path, false, None, None, false, true,
             )?;
@@ -2896,17 +3045,19 @@ impl Indexer {
         missing: &[(SegmentId, PathBuf)],
         tombstones: &HashMap<SegmentId, HashSet<u32>>,
     ) -> Result<(), KoshaError> {
-        if let Some(fetcher) = self.doc_id_fetcher.get() {
-            let remote: Vec<PathBuf> = missing
-                .iter()
-                .filter(|(_, dir)| !kosha_segment::doc_ids_readable(dir))
-                .map(|(_, dir)| dir.clone())
-                .collect();
-            if !remote.is_empty() {
-                fetcher.fetch_doc_ids(namespace, &remote)?;
-            }
+        let Some(fetcher) = self.doc_id_fetcher.get() else {
+            return Self::index_segments(index, missing, tombstones);
+        };
+        // A batch at a time, each batch's id files held local from its
+        // fetch to its read and released before the next: fetched all at
+        // once and unpinned, a disk cache over its bound evicted some
+        // before they were read and the write failed (`SegmentNotFound`).
+        for batch in missing.chunks(ID_READ_BATCH_SEGMENTS) {
+            let dirs: Vec<PathBuf> = batch.iter().map(|(_, dir)| dir.clone()).collect();
+            let _held = fetcher.hold_doc_ids(namespace, &dirs)?;
+            Self::index_segments(index, batch, tombstones)?;
         }
-        Self::index_segments(index, missing, tombstones)
+        Ok(())
     }
 
     /// Number of distinct ids currently held in `namespace`'s in-memory
@@ -3312,9 +3463,11 @@ impl Indexer {
                     .filter(|dir| !dir.join("footer.json").is_file())
                     .collect()
             };
-            if !footerless.is_empty() {
-                fetcher.fetch_doc_ids(namespace, &footerless)?;
-            }
+            let _held = if footerless.is_empty() {
+                None
+            } else {
+                Some(fetcher.hold_doc_ids(namespace, &footerless)?)
+            };
             let mut guard = handle.vector_dims.lock().unwrap();
             if guard.is_none() {
                 let (dims, unread) = self.known_vector_dims(namespace, &handle);
@@ -3374,6 +3527,33 @@ impl Indexer {
     /// call is ignored.
     pub fn set_doc_id_fetcher(&self, fetcher: Arc<dyn DocIdFetcher>) {
         let _ = self.doc_id_fetcher.set(fetcher);
+    }
+
+    /// Hold remote segments local through `fetcher` while a write reads
+    /// them ([`SegmentFetcher`]). Set at most once; a second call is
+    /// ignored.
+    pub fn set_segment_fetcher(&self, fetcher: Arc<dyn SegmentFetcher>) {
+        let _ = self.segment_fetcher.set(fetcher);
+    }
+
+    /// Whether writes fetch the segments they read one at a time
+    /// ([`Self::set_segment_fetcher`]), so a caller need not make them all
+    /// local first.
+    pub fn fetches_segments(&self) -> bool {
+        self.segment_fetcher.get().is_some()
+    }
+
+    /// Make `segment_dir` local and keep it so while the returned guard
+    /// lives; `None` (nothing to hold) without a [`SegmentFetcher`].
+    fn hold_segment(
+        &self,
+        namespace: &NamespaceId,
+        segment_dir: &Path,
+    ) -> Result<Option<SegmentHold>, KoshaError> {
+        self.segment_fetcher
+            .get()
+            .map(|fetcher| fetcher.hold_segment(namespace, segment_dir))
+            .transpose()
     }
 
     /// Whether an id index build fetches the id files of segments that are
@@ -3847,6 +4027,7 @@ impl Indexer {
         // Same seam as the merge upsert's: old locations and merge bases are
         // read, no segment opened yet.
         fail::fail_point!("upsert.before_io");
+        self.read_flushed_bases(&namespace, bases.values_mut())?;
 
         let mut in_batch: HashMap<DocumentId, Vec<kosha_core::Field>> = HashMap::new();
         let mut applied_order: Vec<DocumentId> = Vec::new();
@@ -4016,6 +4197,8 @@ impl Indexer {
                 })
                 .collect()
         };
+        let mut bases = bases;
+        self.read_flushed_bases(namespace, bases.iter_mut().flatten())?;
         items
             .into_iter()
             .zip(bases)
@@ -4095,7 +4278,41 @@ impl Indexer {
         }
     }
 
-    /// The fields of a flushed copy, read from its segment.
+    /// Read every [`MergeBase::Flushed`] of `bases` into
+    /// [`MergeBase::Buffered`]: each segment once, held local
+    /// ([`SegmentFetcher`]) from before its fetch until its last read, and
+    /// released before the next. Holding a segment per document instead
+    /// released it after every document, and at a full disk cache each
+    /// release could evict the segment the next document needed.
+    fn read_flushed_bases<'a>(
+        &self,
+        namespace: &NamespaceId,
+        bases: impl IntoIterator<Item = &'a mut MergeBase>,
+    ) -> Result<(), KoshaError> {
+        let mut by_segment: HashMap<PathBuf, Vec<&'a mut MergeBase>> = HashMap::new();
+        for base in bases {
+            if let MergeBase::Flushed(path, _) = base {
+                by_segment.entry(path.clone()).or_default().push(base);
+            }
+        }
+        for (path, bases) in by_segment {
+            let _held = self.hold_segment(namespace, &path)?;
+            let reader = kosha_segment::SegmentReader::open_with_options(path, false)?;
+            for base in bases {
+                if let MergeBase::Flushed(_, seq) = *base {
+                    let fields = reader
+                        .doc_record_full(seq)?
+                        .ok_or_else(|| KoshaError::NotFound("replacement document missing".into()))?
+                        .fields;
+                    *base = MergeBase::Buffered(fields);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The fields of a flushed copy, read from its segment (a base
+    /// [`Self::read_flushed_bases`] has not read).
     fn flushed_fields(path: PathBuf, seq: u32) -> Result<Vec<kosha_core::Field>, KoshaError> {
         let reader = kosha_segment::SegmentReader::open_with_options(path, false)?;
         Ok(reader
@@ -4234,9 +4451,10 @@ impl Indexer {
                 break (writes, compact, mutation, (params, locations, bases));
             }
         };
-        let (params, locations, bases) = lookups;
+        let (params, locations, mut bases) = lookups;
         before_io();
         fail::fail_point!("upsert.before_io");
+        self.read_flushed_bases(&namespace, bases.iter_mut())?;
         let mut replacements = Vec::with_capacity(count);
         let mut bases = bases.into_iter();
         for mut doc in documents {

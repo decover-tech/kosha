@@ -140,10 +140,18 @@ pub(crate) fn upload_manifest_now(
     }
 }
 
+/// Make the id files of `dirs` local and keep them so until the returned
+/// guard drops: the directories are pinned in the disk cache before the
+/// fetch, so the evictor cannot take them (the files already local first)
+/// between the fetch and the caller's read.
 #[cfg(feature = "s3")]
-fn hydrate_doc_ids(state: &AppState, dirs: &[std::path::PathBuf]) -> Result<(), KoshaError> {
+fn hydrate_doc_ids<'a>(
+    state: &'a AppState,
+    dirs: &[std::path::PathBuf],
+) -> Result<crate::WritePins<'a>, KoshaError> {
+    let held = crate::WritePins::hold(&state.cache, &state.data_dir, dirs);
     if dirs.is_empty() {
-        return Ok(());
+        return Ok(held);
     }
     let outcome = state.ensure_doc_ids_local(dirs);
     if !outcome.missing.is_empty() {
@@ -155,8 +163,14 @@ fn hydrate_doc_ids(state: &AppState, dirs: &[std::path::PathBuf]) -> Result<(), 
             false,
         ));
     }
-    Ok(())
+    Ok(held)
 }
+
+/// Segments whose id files [`precompute_masks_for_manifest`] holds local at
+/// once: the id files of a whole namespace need not fit the disk cache
+/// together (the same batch as `kosha_write`'s id index build).
+#[cfg(feature = "s3")]
+const MASK_BATCH_SEGMENTS: usize = 32;
 
 /// Precompute route masks for all segments of `manifest` off-line.
 fn precompute_masks_for_manifest(
@@ -166,26 +180,33 @@ fn precompute_masks_for_manifest(
     targets: &[u32],
     new_shards: u32,
 ) -> Result<HashMap<SegmentId, HashMap<u32, RoaringBitmap>>, KoshaError> {
-    #[cfg(feature = "s3")]
-    {
-        let dirs: Vec<std::path::PathBuf> = manifest
-            .segments
-            .iter()
-            .map(|e| manifest.segment_dir(&state.data_dir, ns, &e.segment_id))
-            .collect();
-        hydrate_doc_ids(state, &dirs)?;
-    }
     let mut out = HashMap::with_capacity(manifest.segments.len());
-    for entry in &manifest.segments {
-        let seg_dir = manifest.segment_dir(&state.data_dir, ns, &entry.segment_id);
-        let masks = kosha_write::route_masks_for_segment_dir(
-            &seg_dir,
-            entry.doc_count,
-            manifest.tombstones.get(&entry.segment_id),
-            targets,
-            new_shards,
-        )?;
-        out.insert(entry.segment_id.clone(), masks);
+    #[cfg(feature = "s3")]
+    let batch = MASK_BATCH_SEGMENTS;
+    #[cfg(not(feature = "s3"))]
+    let batch = manifest.segments.len().max(1);
+    for chunk in manifest.segments.chunks(batch) {
+        // Each batch's id files are held local from before their fetch
+        // until its last read below, then released before the next batch.
+        #[cfg(feature = "s3")]
+        let _held = {
+            let dirs: Vec<std::path::PathBuf> = chunk
+                .iter()
+                .map(|e| manifest.segment_dir(&state.data_dir, ns, &e.segment_id))
+                .collect();
+            hydrate_doc_ids(state, &dirs)?
+        };
+        for entry in chunk {
+            let seg_dir = manifest.segment_dir(&state.data_dir, ns, &entry.segment_id);
+            let masks = kosha_write::route_masks_for_segment_dir(
+                &seg_dir,
+                entry.doc_count,
+                manifest.tombstones.get(&entry.segment_id),
+                targets,
+                new_shards,
+            )?;
+            out.insert(entry.segment_id.clone(), masks);
+        }
     }
     Ok(out)
 }
@@ -303,13 +324,10 @@ pub(crate) fn split_nonempty_namespace(
                     }
                     segment_masks.insert(entry.segment_id.clone(), updated);
                 } else {
-                    #[cfg(feature = "s3")]
-                    {
-                        let seg_dir =
-                            final_root.segment_dir(&state.data_dir, root, &entry.segment_id);
-                        hydrate_doc_ids(state, &[seg_dir])?;
-                    }
                     let seg_dir = final_root.segment_dir(&state.data_dir, root, &entry.segment_id);
+                    // Held through the read below.
+                    #[cfg(feature = "s3")]
+                    let _held = hydrate_doc_ids(state, std::slice::from_ref(&seg_dir))?;
                     let masks = kosha_write::route_masks_for_segment_dir(
                         &seg_dir,
                         entry.doc_count,
@@ -765,8 +783,9 @@ pub(crate) fn grow_sharded_namespace(
                     } else {
                         let seg_dir =
                             old_manifest.segment_dir(&state.data_dir, old_ns, &entry.segment_id);
+                        // Held through the read below.
                         #[cfg(feature = "s3")]
-                        hydrate_doc_ids(state, std::slice::from_ref(&seg_dir))?;
+                        let _held = hydrate_doc_ids(state, std::slice::from_ref(&seg_dir))?;
                         kosha_write::route_masks_for_segment_dir(
                             &seg_dir,
                             entry.doc_count,
