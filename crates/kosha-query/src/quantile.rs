@@ -44,6 +44,44 @@ impl QuantileState {
         }
     }
 
+    /// [`Self::add`] `n` times.
+    pub(crate) fn add_n(&mut self, value: f64, n: u64) {
+        if !value.is_finite() || n == 0 {
+            return;
+        }
+        match &mut self.sketch {
+            Some(sketch) => sketch.add(value, n),
+            None if self.exact.len() as u64 + n <= EXACT_LIMIT as u64 => {
+                self.exact.extend(std::iter::repeat_n(value, n as usize));
+            }
+            None => {
+                let mut sketch = DdSketch::default();
+                self.exact.drain(..).for_each(|v| sketch.add(v, 1));
+                self.exact.shrink_to_fit();
+                sketch.add(value, n);
+                self.sketch = Some(sketch);
+            }
+        }
+    }
+
+    /// [`Self::merge`] of `n` copies of `other`. The result depends only
+    /// on the multiset of values, as for every other state.
+    pub(crate) fn merge_scaled(&mut self, other: &Self, n: u64) {
+        match n {
+            0 => {}
+            1 => self.merge(other),
+            _ => match &other.sketch {
+                None => other.exact.iter().for_each(|v| self.add_n(*v, n)),
+                Some(theirs) => {
+                    self.merge(&QuantileState {
+                        exact: Vec::new(),
+                        sketch: Some(theirs.scaled(n)),
+                    });
+                }
+            },
+        }
+    }
+
     pub(crate) fn merge(&mut self, other: &Self) {
         match (&mut self.sketch, &other.sketch) {
             (Some(mine), Some(theirs)) => mine.merge(theirs),
@@ -170,6 +208,18 @@ impl DdSketch {
         self.count += n;
         self.min = self.min.min(value);
         self.max = self.max.max(value);
+    }
+
+    /// This sketch with every count multiplied by `n`.
+    fn scaled(&self, n: u64) -> Self {
+        Self {
+            positive: self.positive.iter().map(|(i, c)| (*i, c * n)).collect(),
+            negative: self.negative.iter().map(|(i, c)| (*i, c * n)).collect(),
+            zero: self.zero * n,
+            count: self.count * n,
+            min: self.min,
+            max: self.max,
+        }
     }
 
     fn merge(&mut self, other: &Self) {

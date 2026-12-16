@@ -28062,7 +28062,7 @@ mod tests {
             serde_json::json!({"buckets": [
                 {"key": "read", "doc_count": 4, "p": {"values": {"50.0": 25.0}}},
                 {"key": "write", "doc_count": 2, "p": {"values": {"50.0": 200.0}}},
-            ]}),
+            ], "doc_count_error_upper_bound": 0, "sum_other_doc_count": 0}),
             "{v}"
         );
 
