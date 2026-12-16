@@ -563,6 +563,13 @@ pub fn approx_document_bytes(doc: &Document) -> u64 {
 /// buffer's memory.
 pub const DEFAULT_FLUSH_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Default documents per namespace buffer that trigger a flush (the
+/// server's `KOSHA_FLUSH_THRESHOLD` default is this value). 10,000 (G2/G3
+/// phase F, user decision D7, was 1,000): fewer, larger flush segments;
+/// visibility stays bounded by the idle-flush age timer, memory by
+/// [`DEFAULT_FLUSH_BYTES`].
+pub const DEFAULT_FLUSH_THRESHOLD: usize = 10_000;
+
 /// What [`Indexer::rebase_onto`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RebaseOutcome {
@@ -1424,7 +1431,7 @@ impl Indexer {
     ) -> Self {
         let idx = Self {
             data_dir,
-            flush_threshold: 1000,
+            flush_threshold: DEFAULT_FLUSH_THRESHOLD,
             flush_bytes: DEFAULT_FLUSH_BYTES,
             bm25_params: Bm25Params::default(),
             wal,
@@ -1434,7 +1441,7 @@ impl Indexer {
             max_concurrent_flush_writers: 4,
             // Matches `flush_threshold`'s default: a threshold flush is one
             // segment; only a >= 2x backlog splits (#241).
-            min_docs_per_flush_writer: 1000,
+            min_docs_per_flush_writer: DEFAULT_FLUSH_THRESHOLD,
             segment_builds: None,
             local_retired: Mutex::new(Vec::new()),
             instance: uuid::Uuid::new_v4().simple().to_string(),

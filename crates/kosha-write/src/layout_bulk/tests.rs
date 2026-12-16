@@ -236,11 +236,85 @@ fn fan_in_cap_bounds_a_bulk() {
         })
         .collect();
     let m = clustered(segs);
-    let p = plan_of(&m, &opts(100, u64::MAX, Some(u64::MAX), None)).unwrap();
+    // `max_segments_per_merge` governs below MAX_FAN_IN: 32 (the default).
+    let o = opts(100, u64::MAX, Some(u64::MAX), None);
+    assert_eq!(o.policy.max_segments_per_merge, 32);
+    let p = plan_of(&m, &o).unwrap();
+    assert_eq!(p.inputs.len(), 32);
+    assert!(p.inputs.iter().all(|e| e.segment_id.0.as_str() < "r032"));
+    // 128 (prod): the oldest 128.
+    let mut o = opts(100, u64::MAX, Some(u64::MAX), None);
+    o.policy.max_segments_per_merge = 128;
+    let p = plan_of(&m, &o).unwrap();
     assert_eq!(p.inputs.len(), MAX_FAN_IN);
-    // The oldest first.
     assert_eq!(p.inputs[0].segment_id.0, "r000");
     assert!(p.inputs.iter().all(|e| e.segment_id.0.as_str() < "r128"));
+    // Above MAX_FAN_IN the ceiling holds.
+    o.policy.max_segments_per_merge = 1000;
+    assert_eq!(plan_of(&m, &o).unwrap().inputs.len(), MAX_FAN_IN);
+    // The tier fan-in follows a lower knob too.
+    o.policy.max_segments_per_merge = 8;
+    assert_eq!(BulkShape::of(&o.policy).tier_fan_in, 8);
+}
+
+/// Two key ranges that share exactly one key are one range (inclusive
+/// bounds): sorting them apart would put both outputs in one generation
+/// overlapping on that key.
+#[test]
+fn ranges_sharing_one_boundary_key_are_one_range() {
+    let m = clustered(vec![
+        flush("a1", 3, 0, 10, 40),
+        flush("a2", 4, 0, 10, 40),
+        flush("b1", 5, 10, 20, 40),
+        seg("g", Some((1, 100, 255)), 300, None),
+    ]);
+    let p = plan_of(&m, &opts(100, u64::MAX, Some(10), None)).unwrap();
+    assert_eq!(ids(&p), ["a1", "a2", "b1"]);
+    assert_eq!(
+        p.layout
+            .as_ref()
+            .unwrap()
+            .bulk
+            .as_ref()
+            .unwrap()
+            .range_unsorted_bytes,
+        120
+    );
+    let g = gauges_of(&m);
+    assert_eq!(g.ranges, 1);
+    // One key apart (10 vs 11): two ranges.
+    let m = clustered(vec![
+        flush("a1", 3, 0, 10, 40),
+        flush("b1", 5, 11, 20, 40),
+        seg("g", Some((1, 100, 255)), 300, None),
+    ]);
+    assert_eq!(gauges_of(&m).ranges, 2);
+}
+
+/// Reviewer probe (S2): a new version every second, cold 600 s. The clock
+/// must keep advancing at any observation rate: at 3,000 s the boundary is
+/// ~2,400, never later than the thinning error and never early.
+#[test]
+fn cold_clock_advances_at_any_observation_rate() {
+    let t0 = Instant::now();
+    let cold = Duration::from_secs(600);
+    for step_ms in [1000u64, 100, 10] {
+        let mut c = ColdClock::default();
+        let mut last = None;
+        let n = 3_000_000 / step_ms;
+        for i in 0..=n {
+            // version = elapsed ms, so "seen at least 600 s ago" = <= now - 600,000.
+            last = c.observe(i * step_ms, t0 + Duration::from_millis(i * step_ms), cold);
+            assert!(c.len() <= CLOCK_MAX_ENTRIES + 1);
+        }
+        let v = last.expect("cold after 3,000 s");
+        assert!(v <= 2_400_000, "early: {v} (step {step_ms} ms)");
+        // Spacing after thinning <= 2 x cold / CLOCK_MAX_ENTRIES (~4.7 s).
+        assert!(
+            v >= 2_400_000 - 10_000,
+            "frozen/late: {v} (step {step_ms} ms)"
+        );
+    }
 }
 
 #[test]
@@ -637,7 +711,7 @@ fn random_bulk_states_at_prod_limits_always_settle() {
                     "{kind:?} read {read} > {}",
                     shape.job_max
                 );
-                assert!(plan.inputs.len() <= MAX_FAN_IN);
+                assert!(plan.inputs.len() <= shape.fan_in);
             }
             w.assert_levels_disjoint();
             plans += 1;
@@ -664,7 +738,7 @@ fn random_bulk_states_at_prod_limits_always_settle() {
                     .iter()
                     .filter(|e| e.level.as_ref().unwrap().level == 0 && is_flush_run(e))
                     .count();
-            assert!(flushes < TIER_FAN_IN, "{flushes} flush runs left");
+            assert!(flushes < shape.tier_fan_in, "{flushes} flush runs left");
         }
         // Generations: at most RUNS_MERGE, or the two smallest do not fit
         // one job (phase 1 limit: bounded runs-merge units need P2).

@@ -16167,9 +16167,9 @@ fn handle_flush(body: &[u8], state: &AppState) -> String {
     json_ok(&serde_json::json!({"status": "flushed"}))
 }
 
-/// Default for `KOSHA_FLUSH_THRESHOLD` (documents per namespace buffer);
-/// see where it is read for the derivation (phase F, D7).
-const DEFAULT_FLUSH_THRESHOLD: usize = 10_000;
+/// Default for `KOSHA_FLUSH_THRESHOLD` (documents per namespace buffer):
+/// the library's, so server and embedded `Indexer` agree (phase F, D7).
+const DEFAULT_FLUSH_THRESHOLD: usize = kosha_write::DEFAULT_FLUSH_THRESHOLD;
 
 /// Default for `KOSHA_FLUSH_MAX_AGE_MS` — Elasticsearch's default
 /// `refresh_interval`, which is what the Python client's ES-shaped callers

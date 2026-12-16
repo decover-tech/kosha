@@ -26,7 +26,8 @@
 //!    (closed under key-range overlap; pure manifest arithmetic): once its
 //!    unsorted bytes reach the size trigger θ (`KOSHA_LAYOUT_BULK_SIZE_BYTES`)
 //!    or no flush has landed in it for `KOSHA_LAYOUT_BULK_COLD_MS`, its runs
-//!    (oldest first, at most [`MAX_FAN_IN`] and the job bound) are merged
+//!    (oldest first, at most the fan-in cap [`BulkShape::fan_in`] and the
+//!    job bound) are merged
 //!    into one new **sorted generation**: a level >= 1 whose segments do not
 //!    overlap, cut at the segment cap. A single run is moved (relabelled,
 //!    nothing read). The level is the lowest one where nothing overlaps the
@@ -35,8 +36,8 @@
 //! 4. *runs-merge*: more than [`RUNS_MERGE`] generations: the
 //!    [`RUNS_MERGE`] smallest merge into one (fewer when they do not fit the
 //!    job bound).
-//! 5. *tier*: [`TIER_FAN_IN`] or more level-0 runs that are still single
-//!    flushes: the oldest [`TIER_FAN_IN`] merge into one level-0 run (cheap
+//! 5. *tier*: [`BulkShape::tier_fan_in`] (32) or more level-0 runs that are
+//!    still single flushes: the oldest that many merge into one level-0 run (cheap
 //!    tiering that keeps the peak segment count near main's). Tier outputs
 //!    are not tiered again (they wait for the bulk): one tier pass per byte.
 //! 6. *rewrite*: legacy segments (unclustered or another epoch) are sorted
@@ -44,8 +45,10 @@
 //!
 //! **Never stall.** Level 0 always drains: a component past the size
 //! trigger yields a plan whatever the job bound (a merge of the oldest runs
-//! that fit, or a move of the oldest run, which reads nothing), and the size
-//! trigger is clamped to the job bound. Generations never block level 0;
+//! that fit, or a move of the oldest run, which reads nothing). The size
+//! trigger is deliberately not clamped to the job bound (see
+//! [`BulkShape::size_trigger`]): a range past the bound is sorted in several
+//! jobs, one generation each. Generations never block level 0;
 //! a runs-merge that does not fit the job bound waits (see the handoff:
 //! bounded generation-merge units need the streaming reader, phase P2).
 //!
@@ -86,10 +89,13 @@ pub const TIER_FAN_IN: usize = 32;
 /// Runs-merge rule (D2: Tg = g_max = 4): more than 4 sorted generations
 /// merge 4 at a time.
 pub const RUNS_MERGE: usize = 4;
-/// Most inputs of one bulk / runs-merge job (S4: 128 = prod's
-/// `KOSHA_COMPACT_MAX_SEGMENTS_PER_MERGE`; a streamed reader's windows are
-/// 4 MiB each, 0.5 GB at 128). SIM, Haven shard with no tiering: fan-in 64
-/// -> WA 3.58, 128 -> 2.99.
+/// Ceiling on the inputs of one bulk / runs-merge / rewrite job (S4: a
+/// streamed reader's windows are 4 MiB each, 0.5 GB at 128; SIM, Haven
+/// shard with no tiering: fan-in 64 -> WA 3.58, 128 -> 2.99). The
+/// configured `KOSHA_COMPACT_MAX_SEGMENTS_PER_MERGE`
+/// (`max_segments_per_merge`, default 32, prod 128) governs below it: the
+/// cap is `min(MAX_FAN_IN, max_segments_per_merge)` ([`BulkShape::fan_in`]),
+/// so prod gets 128 and every environment that leaves the knob unset 32.
 pub const MAX_FAN_IN: usize = 128;
 
 /// Phase F settings carried in [`crate::layout_compaction::LayoutPolicy`].
@@ -223,6 +229,12 @@ pub struct BulkShape {
     pub job_max: u64,
     /// Output segment size: the segment cap (D5).
     pub s_cap: u64,
+    /// Most inputs of a bulk, runs-merge or rewrite job:
+    /// `min(MAX_FAN_IN, max_segments_per_merge)`, at least 2.
+    pub fan_in: usize,
+    /// Single-flush runs a tier merges (and the count that triggers it):
+    /// `min(TIER_FAN_IN, fan_in)`.
+    pub tier_fan_in: usize,
     /// θ. Not clamped to `job_max`: a range past θ is sorted in jobs of at
     /// most `job_max` (several generations); clamping would start large
     /// jobs during a load and hold the single compactor while flushes pile
@@ -239,9 +251,12 @@ impl BulkShape {
             .scratch_bytes
             .map(|s| (s / (2 * policy.layout.concurrency.max(1) as u64)).max(1))
             .unwrap_or(u64::MAX);
+        let fan_in = policy.max_segments_per_merge.clamp(2, MAX_FAN_IN);
         Self {
             job_max,
             s_cap,
+            fan_in,
+            tier_fan_in: TIER_FAN_IN.min(fan_in),
             size_trigger: policy.layout.bulk.size_trigger_bytes.max(1),
         }
     }
@@ -502,7 +517,7 @@ where
         let mut inputs: Vec<&Placed<'_>> = Vec::new();
         let mut bytes = 0u64;
         for p in ready {
-            if inputs.len() >= MAX_FAN_IN || bytes.saturating_add(p.bytes) > shape.job_max {
+            if inputs.len() >= shape.fan_in || bytes.saturating_add(p.bytes) > shape.job_max {
                 break;
             }
             bytes += p.bytes;
@@ -557,7 +572,7 @@ where
             let group = &eligible[..k];
             let bytes: u64 = group.iter().map(|(_, g)| g.bytes).sum();
             let segs: usize = group.iter().map(|(_, g)| g.segs.len()).sum();
-            if bytes > shape.job_max || segs > MAX_FAN_IN {
+            if bytes > shape.job_max || segs > shape.fan_in {
                 continue;
             }
             let level = group.iter().map(|(l, _)| *l).min().unwrap();
@@ -579,13 +594,13 @@ where
     // 5. Tier: the oldest TIER_FAN_IN single-flush runs merge into one
     // level-0 run (never a tier output again: one tier pass per byte).
     let mut flushes: Vec<&Placed<'_>> = l0.iter().filter(|p| is_flush_run(p.entry)).collect();
-    if flushes.len() >= TIER_FAN_IN {
+    if flushes.len() >= shape.tier_fan_in {
         flushes.sort_by(|a, b| arrival_key(a.entry).cmp(&arrival_key(b.entry)));
         let bound = shape.job_max.min(shape.s_cap);
         let mut inputs = Vec::new();
         let mut bytes = 0u64;
         for p in flushes {
-            if inputs.len() >= TIER_FAN_IN || bytes.saturating_add(p.bytes) > bound {
+            if inputs.len() >= shape.tier_fan_in || bytes.saturating_add(p.bytes) > bound {
                 break;
             }
             bytes += p.bytes;
@@ -652,7 +667,8 @@ fn legacy_rewrite(
         let Some(bytes) = bytes else {
             continue;
         };
-        if inputs.len() >= MAX_FAN_IN || total.saturating_add(*bytes) > shape.job_max.min(budget) {
+        if inputs.len() >= shape.fan_in || total.saturating_add(*bytes) > shape.job_max.min(budget)
+        {
             break;
         }
         total += bytes;
@@ -677,8 +693,10 @@ pub struct ColdClock {
     seen: VecDeque<(u64, Instant)>,
 }
 
-/// Most entries kept per namespace; dropping one (never the oldest) only
-/// delays the cold trigger for the versions it dated.
+/// Most entries kept per namespace; beyond it the closest-spaced entry is
+/// dropped. Spread over a cold window that dates a version at most ~2 x
+/// cold / 256 late (4.7 s at 10 min), below the default 30 s scheduler
+/// interval that already bounds it.
 const CLOCK_MAX_ENTRIES: usize = 256;
 
 impl ColdClock {
@@ -698,7 +716,19 @@ impl ColdClock {
             self.seen.pop_front();
         }
         if self.seen.len() > CLOCK_MAX_ENTRIES {
-            self.seen.remove(1);
+            // Thin by time: drop the interior entry whose neighbours are
+            // closest together, so the kept entries stay spread over the
+            // window and the front keeps advancing at any observation rate.
+            // The dropped entry's versions are then dated by its successor
+            // (late, never early). One entry in, at most one out: O(n).
+            let gap = |i: usize| {
+                self.seen[i + 1]
+                    .1
+                    .saturating_duration_since(self.seen[i - 1].1)
+            };
+            if let Some(i) = (1..self.seen.len() - 1).min_by_key(|&i| gap(i)) {
+                self.seen.remove(i);
+            }
         }
         self.seen
             .front()
