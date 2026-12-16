@@ -6,6 +6,9 @@ use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
 
+mod agg_hits;
+#[cfg(test)]
+mod agg_hits_tests;
 mod hll;
 #[cfg(test)]
 mod id_order_tests;
@@ -7036,6 +7039,7 @@ fn filter_clause_reads_doc_offsets(clause: &FilterClause) -> bool {
 
 fn agg_reads_inverted(agg: &Aggregation) -> bool {
     let own = match agg {
+        Aggregation::Filter { filter, .. } => filter_clause_reads_inverted(filter),
         Aggregation::Filters { filters, .. } => match &filters.filters {
             kosha_core::AggFiltersSpec::Keyed(map) => {
                 map.values().any(filter_clause_reads_inverted)
@@ -7053,6 +7057,9 @@ fn agg_reads_inverted(agg: &Aggregation) -> bool {
 
 fn agg_reads_doc_offsets(agg: &Aggregation) -> bool {
     let own = match agg {
+        Aggregation::Filter { filter, .. } => filter_clause_reads_doc_offsets(filter),
+        // A hit names its document (`doc_meta`), also inside `nested`.
+        Aggregation::TopHits { .. } => true,
         Aggregation::Filters { filters, .. } => match &filters.filters {
             kosha_core::AggFiltersSpec::Keyed(map) => {
                 map.values().any(filter_clause_reads_doc_offsets)
@@ -14232,15 +14239,17 @@ impl Searcher {
                         .expect("aggregations require filter store"),
                 )
             };
+            let ctx = AggCtx {
+                segment: Some(&reader),
+                // A filter-only search scores nothing (`top_hits` by score
+                // keeps index order then).
+                scores: filter_only_count.is_none().then_some(&seg_hits),
+                nested: None,
+            };
             query
                 .aggs
                 .iter()
-                .map(|(name, agg)| {
-                    Ok((
-                        name.clone(),
-                        aggregate_matches(src, &wanted, agg, Some(&reader))?,
-                    ))
-                })
+                .map(|(name, agg)| Ok((name.clone(), aggregate_matches(src, &wanted, agg, &ctx)?)))
                 .collect::<Result<_, KoshaError>>()?
         };
         let total_hits = filter_only_count.unwrap_or(seg_hits.len());
@@ -15728,6 +15737,9 @@ impl Searcher {
             permit
         });
         let admit_wall_ms = admit_wall.as_secs_f64() * 1e3;
+        // The merged aggregation partials come back raw: `top_hits` still
+        // has to fetch its documents before they are finished.
+        let mut raw_aggs: HashMap<String, AggregationState> = HashMap::new();
         let (page, mut result, mut stats) = self.rank_inner(
             namespace,
             manifest,
@@ -15738,7 +15750,7 @@ impl Searcher {
             permit.as_ref(),
             pruned,
             count_only_segments,
-            out_aggs,
+            Some(&mut raw_aggs),
             synonyms,
         )?;
         stats.admit_wall_ms = admit_wall_ms;
@@ -15751,8 +15763,112 @@ impl Searcher {
             doc_store_hydrator,
             &mut stats,
         )?;
+        if !query.aggs.is_empty() {
+            let mut plan = agg_hits::plan_fetches(&query.aggs, &mut raw_aggs);
+            match out_aggs {
+                // A caller merging several searches' partials gets every
+                // hit ready: it cannot fetch.
+                Some(slot) => {
+                    let all: Vec<usize> = (0..plan.pending.len()).collect();
+                    let fetched = Self::fetch_top_hits(
+                        &mut plan,
+                        &all,
+                        manifest,
+                        query,
+                        synonyms,
+                        doc_store_hydrator,
+                        &mut stats,
+                    )?;
+                    agg_hits::fill(&query.aggs, &mut raw_aggs, &fetched);
+                    *slot = raw_aggs;
+                }
+                None => {
+                    let mut values = finish_aggregation_values(query, raw_aggs)?;
+                    if !plan.is_empty() {
+                        // Only the hits the finished buckets still hold.
+                        let mut wanted = Vec::new();
+                        for value in values.values() {
+                            agg_hits::referenced(value, &mut wanted);
+                        }
+                        wanted.sort_unstable();
+                        wanted.dedup();
+                        let fetched = Self::fetch_top_hits(
+                            &mut plan,
+                            &wanted,
+                            manifest,
+                            query,
+                            synonyms,
+                            doc_store_hydrator,
+                            &mut stats,
+                        )?;
+                        for value in values.values_mut() {
+                            agg_hits::patch(value, &fetched);
+                        }
+                    }
+                    result.aggregations = Some(aggregation_results(values));
+                }
+            }
+        }
         stats.materialize_wall_ms += started.elapsed().as_secs_f64() * 1e3;
         Ok((result, stats))
+    }
+
+    /// The `_source` of the `top_hits` documents `plan.pending[i]` for each
+    /// `i` of `indices`, read like a result page (one batch per segment,
+    /// ranged spans on a cold segment) and filtered by each hit's `_source`.
+    fn fetch_top_hits(
+        plan: &mut agg_hits::FetchPlan,
+        indices: &[usize],
+        manifest: &Manifest,
+        query: &SearchQuery,
+        synonyms: &ResolvedSynonyms,
+        doc_store_hydrator: DocStoreHydrator<'_>,
+        stats: &mut SearchPhaseStats,
+    ) -> Result<HashMap<usize, serde_json::Map<String, serde_json::Value>>, KoshaError> {
+        if indices.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let candidates: Vec<HitCandidate> = indices
+            .iter()
+            .map(|&i| {
+                let hit = &plan.pending[i];
+                HitCandidate {
+                    reader: Arc::clone(&hit.segment),
+                    doc_seq: hit.seq,
+                    doc_id: DocumentId(hit.id.clone()),
+                    score: hit.score.unwrap_or(0.0),
+                    distance: None,
+                    sort_values: Vec::new(),
+                    rank_details: None,
+                }
+            })
+            .collect();
+        // The stored fields the hits' `_source` may keep, nothing else; no
+        // highlight, no sort values.
+        let fetch_query = SearchQuery {
+            highlight: None,
+            sort: Vec::new(),
+            source_includes: plan.fields_for(indices),
+            source_excludes: None,
+            ..query.clone()
+        };
+        let docs = Self::materialize_page(
+            &candidates,
+            manifest,
+            &fetch_query,
+            synonyms,
+            doc_store_hydrator,
+            stats,
+        )?;
+        let mut out = HashMap::with_capacity(indices.len());
+        for (&i, doc) in indices.iter().zip(docs) {
+            let filter = &plan.pending[i].filter;
+            let source = filter
+                .apply(agg_hits::source_of(&doc.fields))
+                .unwrap_or_default();
+            out.insert(i, source);
+        }
+        Ok(out)
     }
 
     fn admit_search(
@@ -18383,10 +18499,15 @@ fn merge_vector_aggregations<'a>(
             store = reader.filter_store_for(&query.filter_column_fields())?;
             AggSource::Rows(&store)
         };
+        let ctx = AggCtx {
+            segment: Some(reader),
+            scores: None,
+            nested: None,
+        };
         for (name, agg) in &query.aggs {
             aggs.entry(name.clone())
                 .or_default()
-                .merge(aggregate_matches(src, &wanted, agg, Some(reader))?);
+                .merge(aggregate_matches(src, &wanted, agg, &ctx)?);
         }
     }
     Ok(())
@@ -20152,10 +20273,20 @@ pub struct AggregationState {
     histogram_params: Option<HistogramParams>,
     /// `nested`: the elements counted and their sub-aggregations (#717).
     nested: Option<Box<NestedPartial>>,
+    /// `reverse_nested`: the root documents counted and their aggregations.
+    reverse: Option<Box<ReversePartial>>,
+    /// `top_hits`: the bucket's best hits so far.
+    top_hits: Option<Box<agg_hits::TopHitsPartial>>,
 }
 
 #[derive(Default)]
 struct NestedPartial {
+    doc_count: usize,
+    subs: HashMap<String, AggregationState>,
+}
+
+#[derive(Default)]
+struct ReversePartial {
     doc_count: usize,
     subs: HashMap<String, AggregationState>,
 }
@@ -20235,6 +20366,18 @@ impl AggregationState {
             for (name, state) in theirs.subs {
                 mine.subs.entry(name).or_default().merge(state);
             }
+        }
+        if let Some(theirs) = other.reverse {
+            let mine = self.reverse.get_or_insert_with(Default::default);
+            mine.doc_count += theirs.doc_count;
+            for (name, state) in theirs.subs {
+                mine.subs.entry(name).or_default().merge(state);
+            }
+        }
+        match (&mut self.top_hits, other.top_hits) {
+            (Some(mine), Some(theirs)) => mine.merge(*theirs),
+            (mine @ None, theirs) => *mine = theirs,
+            (Some(_), None) => {}
         }
     }
 }
@@ -20443,8 +20586,6 @@ struct MetricPartial {
     quantiles: Option<Box<quantile::QuantileState>>,
     /// Exact/HLL++ distinct counter for `cardinality` sub-aggregations (#706).
     cardinality: Option<hll::CardinalityState>,
-    /// The distinct root docs kept for `reverse_nested`.
-    distinct: Option<std::collections::BTreeSet<String>>,
 }
 
 impl Default for MetricPartial {
@@ -20458,7 +20599,6 @@ impl Default for MetricPartial {
             dates: 0,
             quantiles: None,
             cardinality: None,
-            distinct: None,
         }
     }
 }
@@ -20514,10 +20654,60 @@ impl MetricPartial {
                 None => self.cardinality = Some(theirs.clone()),
             }
         }
-        if let Some(theirs) = &other.distinct {
-            self.distinct
-                .get_or_insert_with(Default::default)
-                .extend(theirs.iter().cloned());
+    }
+
+    /// [`Self::observe`] for `n` equal observations: an element row inside
+    /// `nested` standing for `n` identical elements.
+    fn observe_n(&mut self, kind: MetricKind, sample: MetricSample, n: u64) {
+        match n {
+            0 => {}
+            1 => self.observe(kind, sample),
+            _ => {
+                if let (MetricKind::Percentiles, MetricSample::Number(v, _)) = (kind, sample) {
+                    self.quantiles
+                        .get_or_insert_with(Default::default)
+                        .add_n(v, n);
+                }
+                match sample {
+                    MetricSample::Number(v, is_date) => {
+                        self.count += n;
+                        self.sum += v * n as f64;
+                        self.sum_of_squares += v * v * n as f64;
+                        self.min = self.min.min(v);
+                        self.max = self.max.max(v);
+                        self.dates += n * u64::from(is_date);
+                    }
+                    MetricSample::Values(k) => self.count += k * n,
+                }
+            }
+        }
+    }
+
+    /// [`Self::merge`] of `n` copies of `other`. A distinct count is the
+    /// same however often its values repeat.
+    fn merge_n(&mut self, other: &Self, n: u64) {
+        match n {
+            0 => {}
+            1 => self.merge(other),
+            _ => {
+                self.count += other.count * n;
+                self.sum += other.sum * n as f64;
+                self.sum_of_squares += other.sum_of_squares * n as f64;
+                self.min = self.min.min(other.min);
+                self.max = self.max.max(other.max);
+                self.dates += other.dates * n;
+                if let Some(theirs) = &other.quantiles {
+                    self.quantiles
+                        .get_or_insert_with(Default::default)
+                        .merge_scaled(theirs, n);
+                }
+                if let Some(theirs) = &other.cardinality {
+                    match &mut self.cardinality {
+                        Some(mine) => mine.merge(theirs),
+                        None => self.cardinality = Some(theirs.clone()),
+                    }
+                }
+            }
         }
     }
 
@@ -20659,13 +20849,7 @@ impl MetricPartial {
                 Some(self.render_extended_stats(extended_stats.sigma.unwrap_or(2.0)))
             }
             Aggregation::Cardinality { .. } => Some(serde_json::json!({
-                "value": self
-                    .cardinality
-                    .as_ref()
-                    .map_or_else(|| self.distinct.as_ref().map_or(0, |d| d.len()), |c| c.count())
-            })),
-            Aggregation::ReverseNested { .. } => Some(serde_json::json!({
-                "doc_count": self.distinct.as_ref().map_or(0, |d| d.len())
+                "value": self.cardinality.as_ref().map_or(0, |c| c.count())
             })),
             other => other.metric().map(|(kind, _)| self.render(kind)),
         }
@@ -20745,6 +20929,8 @@ fn aggregation_sources(agg: &Aggregation) -> Vec<(String, String)> {
         | Aggregation::Histogram { .. }
         | Aggregation::DateHistogram { .. }
         | Aggregation::Filters { .. }
+        | Aggregation::Filter { .. }
+        | Aggregation::TopHits { .. }
         | Aggregation::Nested { .. }
         | Aggregation::ReverseNested { .. } => Vec::new(),
     }
@@ -21020,25 +21206,73 @@ fn source_values(
     })
 }
 
-/// One segment's partial of `agg` over its matching documents `wanted`
-/// (sorted, distinct doc_seqs).
-///
-/// `roots` names the segment's documents, for `reverse_nested` (#717);
-/// `None` when `src` holds the elements of a `nested` aggregation, whose
-/// roots are in [`NESTED_ROOT`].
+/// Where an aggregation's rows come from, besides their column values.
+#[derive(Clone, Copy, Default)]
+struct AggCtx<'a> {
+    /// The segment whose documents the rows are, at the root level: their
+    /// ids (`top_hits`), filters evaluated on its columns, and the fetch of
+    /// `top_hits` sources after the merge.
+    segment: Option<&'a Arc<TrackedSegment>>,
+    /// The scores of root-level rows, when the query scores documents.
+    scores: Option<&'a DocScores>,
+    /// Inside `nested`: the element rows' multiplicities and roots.
+    nested: Option<&'a NestedLink<'a>>,
+}
+
+impl AggCtx<'_> {
+    /// How many documents (elements) row `seq` stands for: one at the root
+    /// level; inside `nested`, identical elements of documents that share
+    /// a container value are one row (see [`aggregate_nested`]).
+    fn weight(&self, seq: u32) -> usize {
+        match self.nested {
+            Some(link) => link.weight[seq as usize] as usize,
+            None => 1,
+        }
+    }
+}
+
+/// The element rows of a `nested` aggregation (#717) and the root
+/// documents they came from.
+struct NestedLink<'a> {
+    path: &'a str,
+    /// The root level: `reverse_nested` runs its aggregations there.
+    root_src: AggSource<'a>,
+    root_ctx: AggCtx<'a>,
+    /// Per element row: how many elements it stands for.
+    weight: Vec<u64>,
+    /// Per element row: its group, one per distinct container value.
+    group: Vec<u32>,
+    /// Per element row: its position among its container's elements at
+    /// `path` (`_nested.offset`).
+    offset: Vec<u32>,
+    /// Per element row: the element itself, its `top_hits` `_source`.
+    source: Vec<serde_json::Value>,
+    /// Per group: the root documents holding the container value,
+    /// ascending and distinct.
+    roots: Vec<Vec<u32>>,
+}
+
+/// One segment's partial of `agg` over its matching rows `wanted` (sorted,
+/// distinct seqs): the segment's documents, or inside `nested` the element
+/// rows `ctx.nested` describes.
 fn aggregate_matches(
     src: AggSource<'_>,
     wanted: &[u32],
     agg: &Aggregation,
-    roots: Option<&SegmentReader>,
+    ctx: &AggCtx<'_>,
 ) -> Result<AggregationState, KoshaError> {
     let mut state = AggregationState::default();
+    let weight = |wi: usize| ctx.weight(wanted[wi]);
     match agg {
         Aggregation::Nested { nested, aggs } => {
-            return aggregate_nested(src, wanted, &nested.path, aggs.as_ref(), roots)
+            return aggregate_nested(src, wanted, &nested.path, aggs.as_ref(), ctx)
         }
-        // Only under `nested`: see `aggregate_nested`.
-        Aggregation::ReverseNested { .. } => return Ok(state),
+        Aggregation::ReverseNested { aggs, .. } => {
+            return aggregate_reverse_nested(wanted, aggs.as_ref(), ctx)
+        }
+        Aggregation::TopHits { top_hits } => {
+            return agg_hits::aggregate_top_hits(src, wanted, top_hits, ctx)
+        }
         Aggregation::Cardinality { cardinality } => {
             let values = source_values(src, &cardinality.field, wanted)?;
             let mut card = hll::CardinalityState::with_threshold(cardinality.precision_threshold);
@@ -21054,22 +21288,48 @@ fn aggregate_matches(
             return Ok(state);
         }
         Aggregation::Filters { filters, .. } => {
-            return aggregate_filters(src, wanted, agg, filters, roots);
+            let entries: Vec<(String, &FilterClause)> = match &filters.filters {
+                kosha_core::AggFiltersSpec::Keyed(map) => {
+                    map.iter().map(|(k, c)| (k.clone(), c)).collect()
+                }
+                kosha_core::AggFiltersSpec::Anonymous(list) => list
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| (i.to_string(), c))
+                    .collect(),
+            };
+            let other = filters.other_bucket.then(|| {
+                filters
+                    .other_bucket_key
+                    .clone()
+                    .unwrap_or_else(|| "_other_".to_string())
+            });
+            return aggregate_filter_buckets(src, wanted, agg, entries, other, ctx);
+        }
+        Aggregation::Filter { filter, .. } => {
+            return aggregate_filter_buckets(
+                src,
+                wanted,
+                agg,
+                vec![(FILTER_BUCKET.to_string(), filter)],
+                None,
+                ctx,
+            );
         }
         _ => {}
     }
     if let Some((kind, field)) = agg.metric() {
-        visit_metric_values(src, field, kind, wanted, |_, sample| {
-            state.metric.observe(kind, sample)
+        visit_metric_values(src, field, kind, wanted, |wi, sample| {
+            state.metric.observe_n(kind, sample, weight(wi) as u64)
         })?;
         return Ok(state);
     }
     match (HistogramParams::of(agg), agg) {
         (Some(Ok((params, _))), Aggregation::Histogram { histogram, .. }) => {
-            return aggregate_histogram(src, wanted, agg, params, &histogram.field, roots)
+            return aggregate_histogram(src, wanted, agg, params, &histogram.field, ctx)
         }
         (Some(Ok((params, _))), Aggregation::DateHistogram { date_histogram, .. }) => {
-            return aggregate_histogram(src, wanted, agg, params, &date_histogram.field, roots)
+            return aggregate_histogram(src, wanted, agg, params, &date_histogram.field, ctx)
         }
         // Invalid parameters: reported by `finish_histogram`.
         (Some(_), _) => return Ok(state),
@@ -21090,7 +21350,7 @@ fn aggregate_matches(
         .sub_aggregations()
         .into_iter()
         .flatten()
-        .filter(|(_, sub)| sub.is_bucket())
+        .filter(|(_, sub)| sub.needs_bucket_docs())
         .collect();
     let missing_key = match agg {
         Aggregation::Terms { terms, .. } => terms.missing.as_deref(),
@@ -21105,8 +21365,8 @@ fn aggregate_matches(
         // One source (`terms`, a one-source `composite`) with no sub-aggs or missing key:
         // count per key id, and make each key's text once.
         let mut counts = vec![0usize; only.names.len()];
-        for (_, id) in &only.pairs {
-            counts[*id as usize] += 1;
+        for &(wi, id) in &only.pairs {
+            counts[id as usize] += weight(wi as usize);
         }
         for (id, count) in counts.into_iter().enumerate() {
             if count > 0 {
@@ -21116,24 +21376,26 @@ fn aggregate_matches(
         }
         return Ok(state);
     }
-    // Ordinal-keyed fast path (#987) for `terms` / `composite` with metric
-    // sub-aggregations (no nested bucket sub-aggs and no `missing` key):
-    // accumulates counts and metric partials by integer key ordinals and
-    // materializes `Vec<String>` keys once per unique bucket instead of once
-    // per matching document.
-    if bucket_subs.is_empty() && missing_key.is_none() {
+    // Ordinal-keyed fast path (#987) for `terms` / `composite` with
+    // sub-aggregations and no `missing` key: accumulates counts, metric
+    // partials and (one source) each bucket's documents by integer key
+    // ordinals, and materializes `Vec<String>` keys once per unique bucket
+    // instead of once per matching document.
+    let one_source = values.len() == 1;
+    if missing_key.is_none() && (bucket_subs.is_empty() || one_source) {
         let sub_count = subs.len();
         let make_partials =
             || -> Vec<MetricPartial> { (0..sub_count).map(|_| MetricPartial::default()).collect() };
         let fold_subs = |wi: usize, target: &mut Vec<MetricPartial>| {
             for (si, (_, per_doc)) in subs.iter().enumerate() {
-                per_doc.merge_into(wi, &mut target[si]);
+                per_doc.merge_into_n(wi, &mut target[si], weight(wi) as u64);
             }
         };
         let insert_bucket = |state: &mut AggregationState,
                              key: Vec<String>,
                              count: usize,
-                             partials: Vec<MetricPartial>| {
+                             partials: Vec<MetricPartial>|
+         -> Vec<String> {
             if !subs.is_empty() {
                 let mut map = HashMap::with_capacity(subs.len());
                 for ((name, _), partial) in subs.iter().zip(partials) {
@@ -21141,7 +21403,8 @@ fn aggregate_matches(
                 }
                 state.sub.insert(key.clone(), map);
             }
-            state.buckets.insert(key, count);
+            state.buckets.insert(key.clone(), count);
+            key
         };
 
         match values.as_mut_slice() {
@@ -21150,15 +21413,81 @@ fn aggregate_matches(
                 let mut counts = vec![0usize; n];
                 let mut partials: Vec<Vec<MetricPartial>> =
                     (0..n).map(|_| make_partials()).collect();
+                // Cardinality sub-aggregations: each bucket's distinct value
+                // ids, deduplicated once per bucket rather than one
+                // counter per document (see `PerDocPartials::Distinct`).
+                let distinct_subs: Vec<usize> = subs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (_, p))| matches!(p, PerDocPartials::Distinct { .. }))
+                    .map(|(si, _)| si)
+                    .collect();
+                let mut distinct_ids: Vec<Vec<Vec<u32>>> = if distinct_subs.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![vec![Vec::new(); distinct_subs.len()]; n]
+                };
+                let mut bucket_docs: Vec<Vec<u32>> = if bucket_subs.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![Vec::new(); n]
+                };
                 for &(wi, id) in &only.pairs {
                     let idx = id as usize;
-                    counts[idx] += 1;
-                    fold_subs(wi as usize, &mut partials[idx]);
+                    let wi = wi as usize;
+                    counts[idx] += weight(wi);
+                    for (si, (_, per_doc)) in subs.iter().enumerate() {
+                        match per_doc {
+                            PerDocPartials::Distinct { .. } => {}
+                            _ => {
+                                per_doc.merge_into_n(wi, &mut partials[idx][si], weight(wi) as u64)
+                            }
+                        }
+                    }
+                    for (slot, &si) in distinct_subs.iter().enumerate() {
+                        if let PerDocPartials::Distinct { by_doc, .. } = &subs[si].1 {
+                            distinct_ids[idx][slot].extend_from_slice(by_doc.ids(wi));
+                        }
+                    }
+                    if !bucket_docs.is_empty() {
+                        bucket_docs[idx].push(wanted[wi]);
+                    }
                 }
-                for (id, (count, bucket_partials)) in counts.into_iter().zip(partials).enumerate() {
-                    if count > 0 {
-                        let key = vec![std::mem::take(&mut only.names[id])];
-                        insert_bucket(&mut state, key, count, bucket_partials);
+                for id in 0..n {
+                    if counts[id] == 0 {
+                        continue;
+                    }
+                    let mut bucket_partials = std::mem::take(&mut partials[id]);
+                    for (slot, &si) in distinct_subs.iter().enumerate() {
+                        if let PerDocPartials::Distinct {
+                            names, threshold, ..
+                        } = &subs[si].1
+                        {
+                            let ids = &mut distinct_ids[id][slot];
+                            ids.sort_unstable();
+                            ids.dedup();
+                            let card = bucket_partials[si].cardinality.get_or_insert_with(|| {
+                                hll::CardinalityState::with_threshold(*threshold)
+                            });
+                            for &vid in ids.iter() {
+                                card.insert(names[vid as usize].clone());
+                            }
+                        }
+                    }
+                    let key = vec![std::mem::take(&mut only.names[id])];
+                    let key = insert_bucket(&mut state, key, counts[id], bucket_partials);
+                    if !bucket_docs.is_empty() {
+                        // `pairs` come in candidate order, distinct per
+                        // (candidate, key): already ascending and distinct.
+                        let docs = std::mem::take(&mut bucket_docs[id]);
+                        let entry = state.sub_aggs.entry(key).or_default();
+                        for (sub_name, sub_agg) in &bucket_subs {
+                            let sub_state = aggregate_matches(src, &docs, sub_agg, ctx)?;
+                            entry
+                                .entry((*sub_name).clone())
+                                .or_default()
+                                .merge(sub_state);
+                        }
                     }
                 }
                 return Ok(state);
@@ -21182,7 +21511,7 @@ fn aggregate_matches(
                             let row = (id0 as usize) * n1;
                             for &(_, id1) in ids1 {
                                 let cell = row + id1 as usize;
-                                counts[cell] += 1;
+                                counts[cell] += weight(wi);
                                 fold_subs(wi, &mut partials[cell]);
                             }
                         }
@@ -21211,7 +21540,7 @@ fn aggregate_matches(
                                 let entry = map
                                     .entry(hi | (id1 as u64))
                                     .or_insert_with(|| (0, make_partials()));
-                                entry.0 += 1;
+                                entry.0 += weight(wi);
                                 fold_subs(wi, &mut entry.1);
                             }
                         }
@@ -21244,7 +21573,7 @@ fn aggregate_matches(
                                 .entry(combo.clone())
                                 .or_insert_with(|| (0, make_partials())),
                         };
-                        entry.0 += 1;
+                        entry.0 += weight(wi);
                         fold_subs(wi, &mut entry.1);
                         continue;
                     }
@@ -21264,7 +21593,7 @@ fn aggregate_matches(
                     }
                     for key_ids in combos {
                         let entry = map.entry(key_ids).or_insert_with(|| (0, make_partials()));
-                        entry.0 += 1;
+                        entry.0 += weight(wi);
                         fold_subs(wi, &mut entry.1);
                     }
                 }
@@ -21313,13 +21642,13 @@ fn aggregate_matches(
                 let bucket = state.sub.entry(key.clone()).or_default();
                 for (name, per_doc) in &subs {
                     let partial = bucket.entry((*name).clone()).or_default();
-                    per_doc.merge_into(wi, partial);
+                    per_doc.merge_into_n(wi, partial, weight(wi) as u64);
                 }
             }
             if !bucket_subs.is_empty() {
                 bucket_docs.entry(key.clone()).or_default().push(wanted[wi]);
             }
-            *state.buckets.entry(key).or_default() += 1;
+            *state.buckets.entry(key).or_default() += weight(wi);
         }
     }
     if !bucket_subs.is_empty() {
@@ -21328,7 +21657,7 @@ fn aggregate_matches(
             docs.dedup();
             let entry = state.sub_aggs.entry(key).or_default();
             for (sub_name, sub_agg) in &bucket_subs {
-                let sub_state = aggregate_matches(src, &docs, sub_agg, roots)?;
+                let sub_state = aggregate_matches(src, &docs, sub_agg, ctx)?;
                 entry
                     .entry((*sub_name).clone())
                     .or_default()
@@ -21339,23 +21668,22 @@ fn aggregate_matches(
     Ok(state)
 }
 
-/// Evaluate a `filters` bucket aggregation (#706) over `wanted`.
-fn aggregate_filters(
+/// The bucket key a `filter` aggregation's one bucket is kept under.
+const FILTER_BUCKET: &str = "";
+
+/// `filters` (#706) and `filter` over `wanted`: one bucket per entry (and
+/// optionally `other` for rows no entry matched), each with the
+/// aggregation's sub-aggregations.
+fn aggregate_filter_buckets(
     src: AggSource<'_>,
     wanted: &[u32],
     agg: &Aggregation,
-    spec: &kosha_core::AggFilters,
-    roots: Option<&SegmentReader>,
+    entries: Vec<(String, &FilterClause)>,
+    other: Option<String>,
+    ctx: &AggCtx<'_>,
 ) -> Result<AggregationState, KoshaError> {
     let mut state = AggregationState::default();
-    let entries: Vec<(String, &FilterClause)> = match &spec.filters {
-        kosha_core::AggFiltersSpec::Keyed(map) => map.iter().map(|(k, c)| (k.clone(), c)).collect(),
-        kosha_core::AggFiltersSpec::Anonymous(list) => list
-            .iter()
-            .enumerate()
-            .map(|(i, c)| (i.to_string(), c))
-            .collect(),
-    };
+    let weight = |wi: usize| ctx.weight(wanted[wi]);
     let doc_count = match src {
         AggSource::Columns(reader) => reader.doc_count(),
         AggSource::Rows(_) => wanted.last().map_or(0, |&d| d.saturating_add(1)),
@@ -21365,164 +21693,169 @@ fn aggregate_filters(
         .sub_aggregations()
         .into_iter()
         .flatten()
-        .filter(|(_, sub)| sub.is_bucket())
+        .filter(|(_, sub)| sub.needs_bucket_docs())
         .collect();
     let mut matched_any = vec![false; wanted.len()];
+    let fill = |state: &mut AggregationState,
+                key: Vec<String>,
+                pick: &dyn Fn(usize) -> bool|
+     -> Result<(), KoshaError> {
+        let mut docs = Vec::new();
+        let mut count = 0usize;
+        for (wi, &doc_seq) in wanted.iter().enumerate() {
+            if !pick(wi) {
+                continue;
+            }
+            count += weight(wi);
+            if !subs.is_empty() {
+                let bucket = state.sub.entry(key.clone()).or_default();
+                for (name, per_doc) in &subs {
+                    let partial = bucket.entry((*name).clone()).or_default();
+                    per_doc.merge_into_n(wi, partial, weight(wi) as u64);
+                }
+            }
+            if !bucket_subs.is_empty() {
+                docs.push(doc_seq);
+            }
+        }
+        *state.buckets.entry(key.clone()).or_default() += count;
+        if !bucket_subs.is_empty() && !docs.is_empty() {
+            let entry = state.sub_aggs.entry(key).or_default();
+            for (sub_name, sub_agg) in &bucket_subs {
+                let sub_state = aggregate_matches(src, &docs, sub_agg, ctx)?;
+                entry
+                    .entry((*sub_name).clone())
+                    .or_default()
+                    .merge(sub_state);
+            }
+        }
+        Ok(())
+    };
     for (bucket_key, clause) in entries {
-        let doc_set = if let Some(reader) = roots {
-            reader.evaluate_filter(clause)?
-        } else {
-            match src {
+        // Root-level rows are the segment's documents: evaluate on it (a
+        // segment without filter columns still answers its filters).
+        let doc_set = match (ctx.nested, ctx.segment) {
+            (None, Some(reader)) => reader.evaluate_filter(clause)?,
+            _ => match src {
                 AggSource::Columns(reader) => reader.evaluate_filter(clause)?,
                 AggSource::Rows(store) => {
                     kosha_core::check_filter(clause, store).map_err(KoshaError::InvalidQuery)?;
                     kosha_core::evaluate_filter(clause, store, doc_count)
                 }
-            }
+            },
         };
-        let mut matched_docs = Vec::new();
-        let mut count = 0usize;
-        let key_vec = vec![bucket_key];
-        for (wi, &doc_seq) in wanted.iter().enumerate() {
-            if doc_set.contains(doc_seq) {
-                matched_any[wi] = true;
-                count += 1;
-                if !subs.is_empty() {
-                    let bucket = state.sub.entry(key_vec.clone()).or_default();
-                    for (name, per_doc) in &subs {
-                        let partial = bucket.entry((*name).clone()).or_default();
-                        per_doc.merge_into(wi, partial);
-                    }
-                }
-                if !bucket_subs.is_empty() {
-                    matched_docs.push(doc_seq);
-                }
-            }
+        let hits: Vec<bool> = wanted.iter().map(|&d| doc_set.contains(d)).collect();
+        for (wi, hit) in hits.iter().enumerate() {
+            matched_any[wi] |= *hit;
         }
-        *state.buckets.entry(key_vec.clone()).or_default() += count;
-        if !bucket_subs.is_empty() && !matched_docs.is_empty() {
-            let entry = state.sub_aggs.entry(key_vec).or_default();
-            for (sub_name, sub_agg) in &bucket_subs {
-                let sub_state = aggregate_matches(src, &matched_docs, sub_agg, roots)?;
-                entry
-                    .entry((*sub_name).clone())
-                    .or_default()
-                    .merge(sub_state);
-            }
-        }
+        fill(&mut state, vec![bucket_key], &|wi| hits[wi])?;
     }
-    if spec.other_bucket {
-        let other_key = vec![spec
-            .other_bucket_key
-            .clone()
-            .unwrap_or_else(|| "_other_".to_string())];
-        let mut other_docs = Vec::new();
-        let mut count = 0usize;
-        for (wi, &doc_seq) in wanted.iter().enumerate() {
-            if !matched_any[wi] {
-                count += 1;
-                if !subs.is_empty() {
-                    let bucket = state.sub.entry(other_key.clone()).or_default();
-                    for (name, per_doc) in &subs {
-                        let partial = bucket.entry((*name).clone()).or_default();
-                        per_doc.merge_into(wi, partial);
-                    }
-                }
-                if !bucket_subs.is_empty() {
-                    other_docs.push(doc_seq);
-                }
-            }
-        }
-        *state.buckets.entry(other_key.clone()).or_default() += count;
-        if !bucket_subs.is_empty() && !other_docs.is_empty() {
-            let entry = state.sub_aggs.entry(other_key).or_default();
-            for (sub_name, sub_agg) in &bucket_subs {
-                let sub_state = aggregate_matches(src, &other_docs, sub_agg, roots)?;
-                entry
-                    .entry((*sub_name).clone())
-                    .or_default()
-                    .merge(sub_state);
-            }
-        }
+    if let Some(other_key) = other {
+        let unmatched = matched_any;
+        fill(&mut state, vec![other_key], &|wi| !unmatched[wi])?;
     }
     Ok(state)
 }
 
-/// The element field holding the id of the root document an element of a
-/// `nested` aggregation came from. No document field can have this name.
-const NESTED_ROOT: &str = "\u{0}nested_root";
-
-/// The `(doc_seq, JSON text)` values of string column `container` for the
-/// candidates `wanted`.
-fn container_entries(
+/// The rows of `wanted` holding a value in string column `container`,
+/// grouped by that value: `(value text, rows)` per distinct value, rows
+/// ascending. Inside `nested` the rows are element rows; at the root level
+/// documents.
+fn container_groups(
     src: AggSource<'_>,
     container: &str,
     wanted: &[u32],
-) -> Result<Vec<(u32, String)>, KoshaError> {
+) -> Result<Vec<(String, Vec<u32>)>, KoshaError> {
     use kosha_segment::filter_columns::FilterColumn;
-    let wanted_doc = |d: &u32| wanted.binary_search(d).is_ok();
-    Ok(match src {
-        AggSource::Rows(store) => store
-            .string_fields
-            .get(container)
-            .map(|rows| {
-                rows.iter()
-                    .filter(|(d, _)| wanted_doc(d))
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default(),
-        AggSource::Columns(reader) => {
-            match reader.filter_column(container, kosha_core::FilterColumnKind::String)? {
-                Some(column) => match &*column {
-                    FilterColumn::String(c) => c
-                        .entries()
-                        .filter(|(d, _)| wanted_doc(d))
-                        .map(|(d, v)| (d, v.to_string()))
-                        .collect(),
-                    _ => Vec::new(),
-                },
-                None => Vec::new(),
+    let mut groups: Vec<(String, Vec<u32>)> = Vec::new();
+    match src {
+        AggSource::Rows(store) => {
+            let mut index: HashMap<&str, usize> = HashMap::new();
+            if let Some(rows) = store.string_fields.get(container) {
+                for (doc, value) in rows {
+                    if wanted.binary_search(doc).is_err() {
+                        continue;
+                    }
+                    let g = *index.entry(value.as_str()).or_insert_with(|| {
+                        groups.push((value.clone(), Vec::new()));
+                        groups.len() - 1
+                    });
+                    groups[g].1.push(*doc);
+                }
             }
         }
-    })
-}
-
-/// The root document `seq` of `src` belongs to: its id, or for an element
-/// of an enclosing `nested` aggregation, that element's root.
-fn nested_root(src: AggSource<'_>, roots: Option<&SegmentReader>, seq: u32) -> String {
-    if let Some(reader) = roots {
-        if let Some(meta) = reader.doc_meta(seq) {
-            return meta.doc_id.to_string();
-        }
-    } else if let AggSource::Rows(store) = src {
-        if let Some((_, root)) = store
-            .string_fields
-            .get(NESTED_ROOT)
-            .and_then(|rows| rows.get(seq as usize))
-        {
-            return root.clone();
+        AggSource::Columns(reader) => {
+            if let Some(column) =
+                reader.filter_column(container, kosha_core::FilterColumnKind::String)?
+            {
+                if let FilterColumn::String(c) = &*column {
+                    // By dictionary ordinal: each distinct value's text is
+                    // copied (and later parsed) once, however many
+                    // documents repeat it.
+                    let ords = c.ords();
+                    let mut index: HashMap<u32, usize> = HashMap::new();
+                    for_each_wanted_entry(c.docs(), wanted, |wi, i| {
+                        let ord = ords.get(i);
+                        let g = *index.entry(ord).or_insert_with(|| {
+                            groups.push((c.term(ord).to_string(), Vec::new()));
+                            groups.len() - 1
+                        });
+                        groups[g].1.push(wanted[wi]);
+                    });
+                }
+            }
         }
     }
-    seq.to_string()
+    for (_, rows) in &mut groups {
+        rows.sort_unstable();
+        rows.dedup();
+    }
+    Ok(groups)
 }
 
 /// One segment's partial of a `nested` aggregation (#717): every element
-/// of the objects at `path` in the matched documents becomes one row of an
-/// element store, tagged with its root document, and `aggs` run over all
-/// of them. `reverse_nested` counts distinct roots.
+/// of the objects at `path` in the matched rows is one element row, and
+/// `aggs` run over them.
+///
+/// Rows sharing a container value (a file's assignments repeated on each
+/// of its chunks) share its elements: each distinct value is parsed once
+/// and its elements become rows weighted by how many matched rows hold it,
+/// so counts are exact and the work scales with distinct values rather
+/// than with matched rows. Each group remembers its root documents for
+/// `reverse_nested` and `top_hits`.
 fn aggregate_nested(
     src: AggSource<'_>,
     wanted: &[u32],
     path: &str,
     aggs: Option<&HashMap<String, Aggregation>>,
-    roots: Option<&SegmentReader>,
+    ctx: &AggCtx<'_>,
 ) -> Result<AggregationState, KoshaError> {
     let mut elements = FilterStore::default();
-    let mut root_rows: Vec<(u32, String)> = Vec::new();
+    let (root_src, root_ctx) = match ctx.nested {
+        Some(link) => (link.root_src, link.root_ctx),
+        None => (src, *ctx),
+    };
+    let mut link = NestedLink {
+        path,
+        root_src,
+        root_ctx,
+        weight: Vec::new(),
+        group: Vec::new(),
+        offset: Vec::new(),
+        source: Vec::new(),
+        roots: Vec::new(),
+    };
     for (container, rest) in kosha_core::nested::container_splits(path) {
-        for (doc, value) in container_entries(src, container, wanted)? {
+        // Rows holding a value at `path` itself that is not an object: an
+        // answer without them would be silently short (OpenSearch refuses
+        // such a document under a nested mapping), so the request fails.
+        let mut not_objects = 0usize;
+        for (value, rows) in container_groups(src, container, wanted)? {
             let Some(parsed) = kosha_core::nested::parse_container(&value) else {
+                let trimmed = value.trim();
+                if rest.is_empty() && !matches!(trimmed, "" | "[]" | "null") {
+                    not_objects += rows.len();
+                }
                 continue;
             };
             let mut found = Vec::new();
@@ -21530,34 +21863,96 @@ fn aggregate_nested(
             if found.is_empty() {
                 continue;
             }
-            let root = nested_root(src, roots, doc);
-            for element in found {
-                let seq = root_rows.len() as u32;
+            // The group's multiplicity is its rows' total weight; its roots
+            // are theirs (themselves at the root level).
+            let weight: u64 = rows.iter().map(|&r| ctx.weight(r) as u64).sum();
+            let mut roots: Vec<u32> = match ctx.nested {
+                Some(parent) => rows
+                    .iter()
+                    .flat_map(|&r| {
+                        parent.roots[parent.group[r as usize] as usize]
+                            .iter()
+                            .copied()
+                    })
+                    .collect(),
+                None => rows,
+            };
+            roots.sort_unstable();
+            roots.dedup();
+            let group = link.roots.len() as u32;
+            link.roots.push(roots);
+            for (offset, element) in found.into_iter().enumerate() {
+                let seq = link.weight.len() as u32;
                 kosha_core::nested::append_element(&mut elements, seq, path, element);
-                root_rows.push((seq, root.clone()));
+                link.weight.push(weight);
+                link.group.push(group);
+                link.offset.push(offset as u32);
+                link.source.push(element.clone());
             }
         }
+        if not_objects > 0 {
+            return Err(KoshaError::InvalidQuery(format!(
+                "nested aggregation on `{path}`: {not_objects} matching document(s) \
+                 hold a value at `{path}` that is not an object or a list of \
+                 objects (written before the field held nested objects?); \
+                 rewrite them before aggregating it as nested"
+            )));
+        }
     }
-    let doc_count = root_rows.len();
-    let all: Vec<u32> = (0..doc_count as u32).collect();
-    elements
-        .string_fields
-        .insert(NESTED_ROOT.to_string(), root_rows);
+    let doc_count: u64 = link.weight.iter().sum();
+    let all: Vec<u32> = (0..link.weight.len() as u32).collect();
+    let element_ctx = AggCtx {
+        segment: None,
+        scores: None,
+        nested: Some(&link),
+    };
     let mut subs = HashMap::new();
     for (name, sub) in aggs.into_iter().flatten() {
-        let state = if let Aggregation::ReverseNested { .. } = sub {
-            let mut state = AggregationState::default();
-            for (_, root) in &elements.string_fields[NESTED_ROOT] {
-                state.buckets.insert(vec![root.clone()], 1);
-            }
-            state
-        } else {
-            aggregate_matches(AggSource::Rows(&elements), &all, sub, None)?
-        };
+        let state = aggregate_matches(AggSource::Rows(&elements), &all, sub, &element_ctx)?;
         subs.insert(name.clone(), state);
     }
     Ok(AggregationState {
-        nested: Some(Box::new(NestedPartial { doc_count, subs })),
+        nested: Some(Box::new(NestedPartial {
+            doc_count: doc_count as usize,
+            subs,
+        })),
+        ..Default::default()
+    })
+}
+
+/// One segment's partial of `reverse_nested` over element rows `wanted`:
+/// their root documents, counted, with `aggs` run over them. A document
+/// lives in one segment, so per-segment counts add up across segments.
+fn aggregate_reverse_nested(
+    wanted: &[u32],
+    aggs: Option<&HashMap<String, Aggregation>>,
+    ctx: &AggCtx<'_>,
+) -> Result<AggregationState, KoshaError> {
+    // Validation keeps `reverse_nested` inside `nested`.
+    let Some(link) = ctx.nested else {
+        return Ok(AggregationState::default());
+    };
+    let mut groups: Vec<u32> = wanted.iter().map(|&e| link.group[e as usize]).collect();
+    groups.sort_unstable();
+    groups.dedup();
+    let mut roots: Vec<u32> = groups
+        .iter()
+        .flat_map(|&g| link.roots[g as usize].iter().copied())
+        .collect();
+    roots.sort_unstable();
+    roots.dedup();
+    let mut subs = HashMap::new();
+    for (name, sub) in aggs.into_iter().flatten() {
+        subs.insert(
+            name.clone(),
+            aggregate_matches(link.root_src, &roots, sub, &link.root_ctx)?,
+        );
+    }
+    Ok(AggregationState {
+        reverse: Some(Box::new(ReversePartial {
+            doc_count: roots.len(),
+            subs,
+        })),
         ..Default::default()
     })
 }
@@ -21567,23 +21962,77 @@ fn aggregate_nested(
 /// (`sum`/`avg`/`min`/`max`/`stats`/`extended_stats`), avoiding 200+ byte
 /// `HashMap<usize, MetricPartial>` entries per matching document.
 enum PerDocPartials {
-    DenseNumeric { kind: MetricKind, values: Vec<f64> },
+    DenseNumeric {
+        kind: MetricKind,
+        values: Vec<f64>,
+    },
     Map(HashMap<usize, MetricPartial>),
+    /// `cardinality`: each candidate's value ids, folded into a bucket's
+    /// distinct counter without a counter per document.
+    Distinct {
+        names: Vec<String>,
+        by_doc: DocIds,
+        threshold: usize,
+    },
+}
+
+/// Per candidate (by index), the ids of its values.
+struct DocIds {
+    starts: Vec<u32>,
+    ids: Vec<u32>,
+}
+
+impl DocIds {
+    /// From `(candidate index, id)` pairs sorted by index.
+    fn from_pairs(pairs: &[(u32, u32)], candidates: usize) -> Self {
+        let mut starts = vec![0u32; candidates + 1];
+        for &(wi, _) in pairs {
+            starts[wi as usize + 1] += 1;
+        }
+        for i in 1..starts.len() {
+            starts[i] += starts[i - 1];
+        }
+        Self {
+            starts,
+            ids: pairs.iter().map(|&(_, id)| id).collect(),
+        }
+    }
+
+    fn ids(&self, wi: usize) -> &[u32] {
+        &self.ids[self.starts[wi] as usize..self.starts[wi + 1] as usize]
+    }
 }
 
 impl PerDocPartials {
-    fn merge_into(&self, wi: usize, target: &mut MetricPartial) {
+    /// Fold candidate `wi`'s partial into `target` as `n` documents.
+    fn merge_into_n(&self, wi: usize, target: &mut MetricPartial, n: u64) {
         match self {
             Self::DenseNumeric { kind, values } => {
                 if let Some(&v) = values.get(wi) {
                     if !v.is_nan() {
-                        target.observe(*kind, MetricSample::Number(v, false));
+                        target.observe_n(*kind, MetricSample::Number(v, false), n);
                     }
                 }
             }
             Self::Map(map) => {
                 if let Some(doc_partial) = map.get(&wi) {
-                    target.merge(doc_partial);
+                    target.merge_n(doc_partial, n);
+                }
+            }
+            Self::Distinct {
+                names,
+                by_doc,
+                threshold,
+            } => {
+                let ids = by_doc.ids(wi);
+                if n == 0 || ids.is_empty() {
+                    return;
+                }
+                let card = target
+                    .cardinality
+                    .get_or_insert_with(|| hll::CardinalityState::with_threshold(*threshold));
+                for &id in ids {
+                    card.insert(names[id as usize].clone());
                 }
             }
         }
@@ -21603,34 +22052,20 @@ fn metric_sub_partials<'a>(
 ) -> Result<SubPartials<'a>, KoshaError> {
     let mut subs = Vec::new();
     for (name, sub) in agg.sub_aggregations().into_iter().flatten() {
-        if let Aggregation::Cardinality { cardinality } = sub {
-            let values = source_values(src, &cardinality.field, wanted)?;
-            let mut per_doc: HashMap<usize, MetricPartial> = HashMap::new();
-            for (wi, id) in &values.pairs {
-                per_doc
-                    .entry(*wi as usize)
-                    .or_default()
-                    .cardinality
-                    .get_or_insert_with(|| {
-                        hll::CardinalityState::with_threshold(cardinality.precision_threshold)
-                    })
-                    .insert(values.names[*id as usize].clone());
-            }
-            subs.push((name, PerDocPartials::Map(per_doc)));
+        // Those run over each bucket's documents instead (`needs_bucket_docs`).
+        if sub.needs_bucket_docs() {
             continue;
         }
-        if matches!(sub, Aggregation::ReverseNested { .. }) {
-            let values = source_values(src, NESTED_ROOT, wanted)?;
-            let mut per_doc: HashMap<usize, MetricPartial> = HashMap::new();
-            for (wi, id) in &values.pairs {
-                per_doc
-                    .entry(*wi as usize)
-                    .or_default()
-                    .distinct
-                    .get_or_insert_with(Default::default)
-                    .insert(values.names[*id as usize].clone());
-            }
-            subs.push((name, PerDocPartials::Map(per_doc)));
+        if let Aggregation::Cardinality { cardinality } = sub {
+            let values = source_values(src, &cardinality.field, wanted)?;
+            subs.push((
+                name,
+                PerDocPartials::Distinct {
+                    by_doc: DocIds::from_pairs(&values.pairs, wanted.len()),
+                    names: values.names,
+                    threshold: cardinality.precision_threshold,
+                },
+            ));
             continue;
         }
         let Some((kind, field)) = sub.metric() else {
@@ -21699,7 +22134,7 @@ fn aggregate_histogram(
     agg: &Aggregation,
     params: HistogramParams,
     field: &str,
-    roots: Option<&SegmentReader>,
+    ctx: &AggCtx<'_>,
 ) -> Result<AggregationState, KoshaError> {
     // `(index into wanted, bucket index)` per value.
     let mut hits: Vec<(u32, i64)> = Vec::new();
@@ -21726,21 +22161,22 @@ fn aggregate_histogram(
         .sub_aggregations()
         .into_iter()
         .flatten()
-        .filter(|(_, sub)| sub.is_bucket())
+        .filter(|(_, sub)| sub.needs_bucket_docs())
         .collect();
     let mut state = AggregationState {
         histogram_params: Some(params),
         ..Default::default()
     };
+    let weight = |wi: u32| ctx.weight(wanted[wi as usize]);
     let mut bucket_docs: std::collections::BTreeMap<i64, Vec<u32>> =
         std::collections::BTreeMap::new();
     for (wi, index) in hits {
-        *state.histogram.entry(index).or_default() += 1;
+        *state.histogram.entry(index).or_default() += weight(wi);
         if !subs.is_empty() {
             let bucket = state.histogram_sub.entry(index).or_default();
             for (name, partials) in &subs {
                 let partial = bucket.entry((*name).clone()).or_default();
-                partials.merge_into(wi as usize, partial);
+                partials.merge_into_n(wi as usize, partial, weight(wi) as u64);
             }
         }
         if !bucket_subs.is_empty() {
@@ -21756,7 +22192,7 @@ fn aggregate_histogram(
             docs.dedup();
             let entry = state.histogram_sub_aggs.entry(index).or_default();
             for (sub_name, sub_agg) in &bucket_subs {
-                let sub_state = aggregate_matches(src, &docs, sub_agg, roots)?;
+                let sub_state = aggregate_matches(src, &docs, sub_agg, ctx)?;
                 entry
                     .entry((*sub_name).clone())
                     .or_default()
@@ -22136,7 +22572,7 @@ fn render_sub_aggregations_full(
 ) -> Result<std::collections::BTreeMap<String, serde_json::Value>, KoshaError> {
     let mut out = std::collections::BTreeMap::new();
     for (name, sub) in agg.sub_aggregations().into_iter().flatten() {
-        if sub.is_bucket() {
+        if sub.needs_bucket_docs() {
             let sub_state = bucket_states
                 .and_then(|m| m.get(name))
                 .map(|s| {
@@ -22254,8 +22690,15 @@ fn finish_aggregation_ref(
                 })
                 .collect::<Result<Vec<_>, KoshaError>>()?;
             sort_terms_buckets(&mut buckets, terms.order.as_ref());
+            // Exact: every segment keeps every key (no `shard_size` cut), so
+            // the counts left out are known, as on a one-shard OpenSearch
+            // index.
+            let other: usize = buckets.iter().skip(terms.size).map(|b| b.doc_count).sum();
             buckets.truncate(terms.size);
-            serde_json::to_value(AggBucketResult { buckets }).unwrap()
+            let mut value = serde_json::to_value(AggBucketResult { buckets }).unwrap();
+            value["doc_count_error_upper_bound"] = serde_json::json!(0);
+            value["sum_other_doc_count"] = serde_json::json!(other);
+            value
         }
         Aggregation::Cardinality { .. } => serde_json::json!({
             "value": state.cardinality.as_ref().map_or(0, |c| c.count())
@@ -22306,24 +22749,51 @@ fn finish_aggregation_ref(
             let after_key = buckets.last().map(|b| b.key.clone());
             serde_json::to_value(AggCompositeResult { buckets, after_key }).unwrap()
         }
-        Aggregation::Nested { aggs, .. } => {
+        Aggregation::Nested { aggs, .. } => render_single_bucket(
+            state.nested.as_ref().map_or(0, |n| n.doc_count),
+            aggs.as_ref(),
+            state.nested.as_ref().map(|n| &n.subs),
+        )?,
+        Aggregation::ReverseNested { aggs, .. } => render_single_bucket(
+            state.reverse.as_ref().map_or(0, |r| r.doc_count),
+            aggs.as_ref(),
+            state.reverse.as_ref().map(|r| &r.subs),
+        )?,
+        Aggregation::Filter { .. } => {
+            let key = vec![FILTER_BUCKET.to_string()];
             let mut out = serde_json::Map::new();
-            let doc_count = state.nested.as_ref().map_or(0, |n| n.doc_count);
-            out.insert("doc_count".into(), serde_json::json!(doc_count));
-            for (sub_name, sub) in aggs.iter().flatten() {
-                let rendered = match state.nested.as_ref().and_then(|n| n.subs.get(sub_name)) {
-                    Some(sub_state) => finish_aggregation_ref(sub_name, sub, sub_state)?,
-                    None => finish_aggregation(sub_name, sub, AggregationState::default())?,
-                };
-                out.insert(sub_name.clone(), rendered);
-            }
+            out.insert(
+                "doc_count".into(),
+                serde_json::json!(state.buckets.get(&key).copied().unwrap_or(0)),
+            );
+            out.extend(render_sub_aggregations_full(
+                agg,
+                state.sub.get(&key),
+                state.sub_aggs.get(&key),
+            )?);
             serde_json::Value::Object(out)
         }
-        Aggregation::ReverseNested { .. } => {
-            serde_json::json!({"doc_count": state.buckets.len()})
-        }
+        Aggregation::TopHits { top_hits } => agg_hits::render(top_hits, state.top_hits.as_deref()),
     };
     Ok(value)
+}
+
+/// `{"doc_count", <each sub-aggregation>}`: `nested` and `reverse_nested`.
+fn render_single_bucket(
+    doc_count: usize,
+    aggs: Option<&HashMap<String, Aggregation>>,
+    subs: Option<&HashMap<String, AggregationState>>,
+) -> Result<serde_json::Value, KoshaError> {
+    let mut out = serde_json::Map::new();
+    out.insert("doc_count".into(), serde_json::json!(doc_count));
+    for (sub_name, sub) in aggs.into_iter().flatten() {
+        let rendered = match subs.and_then(|s| s.get(sub_name)) {
+            Some(sub_state) => finish_aggregation_ref(sub_name, sub, sub_state)?,
+            None => finish_aggregation(sub_name, sub, AggregationState::default())?,
+        };
+        out.insert(sub_name.clone(), rendered);
+    }
+    Ok(serde_json::Value::Object(out))
 }
 
 fn finish_filters(
@@ -22418,16 +22888,31 @@ fn finish_aggregation(
 
 pub fn finish_aggregations(
     query: &SearchQuery,
-    mut states: HashMap<String, AggregationState>,
+    states: HashMap<String, AggregationState>,
 ) -> Result<Option<AggregationResults>, KoshaError> {
     if query.aggs.is_empty() {
         return Ok(None);
     }
+    Ok(Some(aggregation_results(finish_aggregation_values(
+        query, states,
+    )?)))
+}
+
+/// Each aggregation's response, by name.
+fn finish_aggregation_values(
+    query: &SearchQuery,
+    mut states: HashMap<String, AggregationState>,
+) -> Result<serde_json::Map<String, serde_json::Value>, KoshaError> {
     let mut output = serde_json::Map::new();
     for (name, agg) in &query.aggs {
         let state = states.remove(name).unwrap_or_default();
         output.insert(name.clone(), finish_aggregation(name, agg, state)?);
     }
+    Ok(output)
+}
+
+/// The responses of [`finish_aggregation_values`] as the result type.
+fn aggregation_results(output: serde_json::Map<String, serde_json::Value>) -> AggregationResults {
     // Preserve the historical named fields while retaining every arbitrary
     // aggregation name in the flattened `extra` map.
     let mut result = AggregationResults {
@@ -22467,7 +22952,7 @@ pub fn finish_aggregations(
             }
         }
     }
-    Ok(Some(result))
+    result
 }
 
 /// How a query's terms may prune segments by their footer term bloom, or
@@ -42853,7 +43338,8 @@ mod metric_aggregation_tests {
         .unwrap();
         agg.validate("t").unwrap();
         let sub = &agg.sub_aggregations().unwrap()["c"];
-        let state = aggregate_matches(AggSource::Rows(&store), &wanted, &agg, None).unwrap();
+        let state =
+            aggregate_matches(AggSource::Rows(&store), &wanted, &agg, &AggCtx::default()).unwrap();
         let value = |key: &str| {
             state.sub[&vec![key.to_string()]]["c"]
                 .render_for(sub)
@@ -42881,7 +43367,8 @@ mod metric_aggregation_tests {
             serde_json::json!({"percentiles": {"field": "n", "percents": [0, 50, 100]}}),
         )
         .unwrap();
-        let state = aggregate_matches(AggSource::Rows(&store), &wanted, &agg, None).unwrap();
+        let state =
+            aggregate_matches(AggSource::Rows(&store), &wanted, &agg, &AggCtx::default()).unwrap();
         let out = state.metric.render_for(&agg).unwrap();
         assert_eq!(
             out,

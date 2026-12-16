@@ -393,6 +393,22 @@ fn aggregation_paths<'a>(agg: &'a Aggregation, out: &mut Vec<&'a str>) {
         }
         Aggregation::Histogram { histogram, .. } => out.push(&histogram.field),
         Aggregation::DateHistogram { date_histogram, .. } => out.push(&date_histogram.field),
+        Aggregation::Filter { filter, .. } => filter_paths(filter, out),
+        Aggregation::Filters { filters, .. } => match &filters.filters {
+            crate::AggFiltersSpec::Keyed(map) => map.values().for_each(|c| filter_paths(c, out)),
+            crate::AggFiltersSpec::Anonymous(list) => {
+                list.iter().for_each(|c| filter_paths(c, out))
+            }
+        },
+        // `_source` patterns name no field the request depends on; a sort
+        // with `unmapped_type` accepts a field the schema lacks.
+        Aggregation::TopHits { top_hits } => out.extend(
+            top_hits
+                .sort
+                .iter()
+                .filter(|s| s.unmapped_type.is_none() && s.field != "_doc")
+                .map(|s| s.field.as_str()),
+        ),
         _ => {
             if let Some((_, field)) = agg.metric() {
                 out.push(field);
