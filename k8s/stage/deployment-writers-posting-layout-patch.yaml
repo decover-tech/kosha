@@ -21,3 +21,12 @@
   value:
     name: KOSHA_POSTING_SHARD_LAYOUT
     value: sized
+# Columnar filter index (#244), as prod sets it (k8s/prod/deployment-ingest-patch.yaml,
+# deployment-indexer-patch.yaml). Without it staging writes the legacy filters.bin,
+# so id-column seeks/lookups and layout key bounds never run on staging.
+# Test-branch setting (perf/latency-instrumentation), approved by the user 12-16.
+- op: add
+  path: /spec/template/spec/containers/0/env/-
+  value:
+    name: KOSHA_FILTERS_WRITE_VERSION
+    value: "2"
