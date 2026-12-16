@@ -12331,11 +12331,10 @@ impl SegmentReader {
                      malformed; rebuilding it in memory from doc_store.bin",
                     segment_dir.display()
                 );
-                let rebuilt = rebuild_offsets(
-                    &fs::read(&store_path)?,
-                    footer.doc_count,
-                    compression.dict_bytes,
-                )?;
+                // Streamed (bounded memory), never read whole: this is
+                // `doc_store.bin`, 1.4 GiB on prod segments.
+                let rebuilt =
+                    rebuild_offsets(&store_path, footer.doc_count, compression.dict_bytes)?;
                 index_and_dict(parse_doc_index_bytes(
                     &rebuilt,
                     &store_path,
@@ -16726,32 +16725,43 @@ impl SegmentReader {
                         compression.codec
                     )));
                 }
-                let store = fs::read(segment_dir.join(DOC_STORE_FILE))?;
-                let offsets = rebuild_offsets(&store, footer.doc_count, compression.dict_bytes)?;
+                let offsets = rebuild_offsets(
+                    &segment_dir.join(DOC_STORE_FILE),
+                    footer.doc_count,
+                    compression.dict_bytes,
+                )?;
                 atomic_write(&segment_dir.join("doc_store.offsets"), &offsets)?;
                 return Ok(footer);
             }
         }
-        let data = fs::read(segment_dir.join("doc_store.bin"))?;
-        let mut cursor = &data[..];
-        let doc_count = if cursor.len() < 4 {
+        // Streamed through a bounded window, never read whole: the file is
+        // the segment's entire text.
+        let mut file = fs::File::open(segment_dir.join(DOC_STORE_FILE))?;
+        let file_len = file.metadata()?.len();
+        let doc_count = if file_len < 4 {
             0
         } else {
-            read_u32_le(&mut cursor)
+            let mut head = [0u8; 4];
+            file.read_exact(&mut head)?;
+            u32::from_le_bytes(head)
         };
+        let mut window = doc_store_zstd::RecordWindow::new(file, 4.min(file_len), file_len)?;
 
         let mut offsets_buf = Vec::new();
         offsets_buf.extend_from_slice(&doc_count.to_le_bytes());
+        let mut record_start = 4u64;
         for doc_seq in 0..doc_count {
-            let record_start = (data.len() - cursor.len()) as u64;
+            let record = window.record_at(record_start, doc_record_extent)?;
+            let record_len = record.len() as u64;
+            let mut cursor = record;
             let rec = parse_one_doc_record(&mut cursor, doc_seq)?;
-            let record_len = (data.len() - cursor.len()) as u64 - record_start;
             let id_bytes = rec.doc_id.0.as_bytes();
             offsets_buf.extend_from_slice(&(id_bytes.len() as u32).to_le_bytes());
             offsets_buf.extend_from_slice(id_bytes);
             offsets_buf.extend_from_slice(&rec.field_length.to_le_bytes());
             offsets_buf.extend_from_slice(&record_start.to_le_bytes());
             offsets_buf.extend_from_slice(&(record_len as u32).to_le_bytes());
+            record_start += record_len;
         }
         atomic_write(&segment_dir.join("doc_store.offsets"), &offsets_buf)?;
 
@@ -17088,6 +17098,53 @@ fn refuse_compressed_full_parse(segment_dir: &Path) -> Result<(), KoshaError> {
         }
         _ => Ok(()),
     }
+}
+
+/// The [`doc_store_zstd::Extent`] of the raw doc record `rest` starts with,
+/// from its length prefixes alone (nothing is copied or decoded), for a
+/// [`doc_store_zstd::RecordWindow`]: it accepts exactly the framing
+/// [`parse_one_doc_record`] does. A record cut off by the window asks for
+/// the bytes up to its next length prefix, or its end, as its prefixes
+/// claim them (saturating, so an absurd claim is simply more bytes than
+/// the window has left).
+pub(crate) fn doc_record_extent(rest: &[u8]) -> doc_store_zstd::Extent {
+    use doc_store_zstd::Extent;
+    let u32_at = |at: usize| -> u64 {
+        u64::from(u32::from_le_bytes([
+            rest[at],
+            rest[at + 1],
+            rest[at + 2],
+            rest[at + 3],
+        ]))
+    };
+    // Bytes up to `at` must be held to read on; `at` comes from claimed
+    // lengths, so it is checked against usize before it is used.
+    macro_rules! need {
+        ($at:expr) => {{
+            let Some(at) = usize::try_from($at).ok() else {
+                return Extent::Malformed(format!("raw record claims {} bytes", $at));
+            };
+            if rest.len() < at {
+                return Extent::NeedMore(at);
+            }
+            at as u64
+        }};
+    }
+    need!(4u64);
+    let id_end = 4 + u32_at(0);
+    // field_length, field_count.
+    let counts = need!(id_end + 8) as usize;
+    let field_count = u32_at(counts - 4);
+    let mut at = counts as u64;
+    for _ in 0..field_count {
+        let name_at = need!(at.saturating_add(4)) as usize;
+        let name_end = name_at as u64 + u32_at(name_at - 4);
+        // field type (1 byte), value length (8 bytes).
+        let val_at = need!(name_end + 9) as usize;
+        let val_len = u64::from_le_bytes(rest[val_at - 8..val_at].try_into().unwrap_or_default());
+        at = (val_at as u64).saturating_add(val_len);
+    }
+    Extent::Len(need!(at) as usize)
 }
 
 fn parse_one_doc_record(cursor: &mut &[u8], doc_seq: u32) -> Result<DocRecord, KoshaError> {
