@@ -977,6 +977,10 @@ impl AppState {
                     return Err(Stop::Lost);
                 }
                 let dir = manifest.segment_dir(&self.data_dir, ns, &entry.segment_id);
+                // Pinned before the fetch, released after the read below:
+                // unpinned between the two, the evictor could take it.
+                let _held =
+                    crate::WritePins::hold(&self.cache, &self.data_dir, std::slice::from_ref(&dir));
                 #[cfg(feature = "s3")]
                 {
                     let outcome = self

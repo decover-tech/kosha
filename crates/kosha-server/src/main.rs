@@ -168,6 +168,8 @@ mod billing_stripe_tests;
 mod billing_tests;
 #[cfg(all(test, feature = "failpoints"))]
 mod crash_points_tests;
+#[cfg(all(test, feature = "s3"))]
+mod ingest_hydrate_tests;
 mod pipeline_metrics;
 #[cfg(any(feature = "s3", all(test, feature = "failpoints")))]
 #[cfg_attr(not(feature = "s3"), allow(dead_code))]
@@ -430,6 +432,11 @@ struct AppState {
     /// `SegmentFetch` instead of redundantly downloading the same files.
     #[cfg(feature = "s3")]
     in_flight_segments: Mutex<HashMap<PathBuf, Arc<SegmentFetch>>>,
+    /// Bytes (manifest `size_bytes`) of the up-front batches writes have
+    /// pinned in the disk cache and not released yet, across namespaces
+    /// ([`AppState::reserve_prefetch`]): at most half the cache's bound.
+    #[cfg(feature = "s3")]
+    prefetch_pinned_bytes: std::sync::atomic::AtomicU64,
     /// Server-wide ceiling on concurrent hydration *operations* (as
     /// distinct from `hydrate_concurrency`, which bounds the S3 GET
     /// fan-out *within* a single hydration operation). Without this,
@@ -3511,6 +3518,8 @@ impl AppState {
             upload_gate: upload_gate::UploadGate::default(),
             #[cfg(feature = "s3")]
             in_flight_segments: Mutex::new(HashMap::new()),
+            #[cfg(feature = "s3")]
+            prefetch_pinned_bytes: std::sync::atomic::AtomicU64::new(0),
             // Each hydration operation can itself fan out up to
             // `hydrate_concurrency` (default 16) concurrent S3 GETs, so a
             // small operation-level ceiling still allows meaningful GET
@@ -4503,15 +4512,21 @@ impl AppState {
                 );
             }
             // Nothing evictable (all pinned, or not yet durable): wait for
-            // searches to finish or uploads to land instead of spinning.
-            // Not on the pressure signal: every write over the bound sends
-            // one, and each would start another walk that finds nothing.
+            // a pin to be released (a search finishing, a write releasing a
+            // segment) or uploads to land instead of spinning. Not on the
+            // pressure signal: every write over the bound sends one, and
+            // each would start another walk that finds nothing.
             let progressed = pass.files > 0 || pass.freed_bytes > 0 || pass.forgotten > 0;
-            std::thread::sleep(if pass.stuck || !progressed {
-                CACHE_EVICTOR_IDLE
+            if pass.stuck || !progressed {
+                // At most one walk per `CACHE_EVICTOR_PAUSE` however often
+                // pins are released; at the latest after `CACHE_EVICTOR_IDLE`
+                // (uploads landing make bytes durable without an unpin).
+                std::thread::sleep(CACHE_EVICTOR_PAUSE);
+                self.cache
+                    .wait_for_unpin(CACHE_EVICTOR_IDLE.saturating_sub(CACHE_EVICTOR_PAUSE));
             } else {
-                CACHE_EVICTOR_PAUSE
-            });
+                std::thread::sleep(CACHE_EVICTOR_PAUSE);
+            }
         }
     }
 
@@ -5562,8 +5577,10 @@ impl AppState {
         ns: &NamespaceId,
         remote: kosha_core::Manifest,
     ) -> Result<kosha_write::RebaseOutcome, KoshaError> {
+        // Pinned before the fetch, released after `rebase_onto` read them
+        // (only id files are fetched: bounded by the merge).
         #[cfg(feature = "s3")]
-        {
+        let _held = {
             self.note_committed_objects(ns, &remote);
             // A remote compaction that removed a segment carrying this
             // writer's unpublished deletes: the rebase re-applies them by
@@ -5572,6 +5589,7 @@ impl AppState {
             // fetched: a writer that took the namespace over from id files
             // (#832) never had the removed segments' other files.
             let paths = self.indexer.rebase_reads(ns, &remote);
+            let held = WritePins::hold(&self.cache, &self.data_dir, &paths);
             if !paths.is_empty() {
                 // A segment still missing makes the rebase abort with a
                 // retryable conflict, as before.
@@ -5586,7 +5604,8 @@ impl AppState {
                     );
                 }
             }
-        }
+            held
+        };
         self.indexer.rebase_onto(ns, remote)
     }
 
@@ -6937,6 +6956,119 @@ impl AppState {
         outcome
     }
 
+    /// Make `seg_path` local in full (vector indexes excepted) and keep it
+    /// so until the returned pin drops: its directory is pinned in the disk
+    /// cache *before* the fetch, so neither the files already local nor the
+    /// ones fetched can be evicted while the caller reads them. A write
+    /// that reads its segments through this holds one segment at a time,
+    /// so the disk cache bounds it however many segments it reads.
+    /// `Err` (`StorageUnavailable`, nothing applied) when a core file could
+    /// not be fetched.
+    #[cfg(feature = "s3")]
+    fn hold_segment_local(self: &Arc<Self>, seg_path: &Path) -> Result<SegmentPin, KoshaError> {
+        let key = seg_path
+            .strip_prefix(&self.data_dir)
+            .map(|rel| rel.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| seg_path.to_string_lossy().into_owned());
+        self.cache.pin(&key);
+        // Already-local files count as used now (see `WritePins::hold`).
+        self.cache.touch_tree(&key);
+        let pin = SegmentPin {
+            state: Arc::clone(self),
+            key,
+        };
+        // Room for this segment first, without waiting: every caller holds
+        // the namespace's write locks (replace, delete, conditional lookup),
+        // and a wait here, repeated per segment, held them that much longer
+        // (100 ms per segment when the cache was over its bound only from
+        // bytes not yet uploaded, which no pass can free: 20 s for a patch
+        // whose bases span 200 segments). One pass on this thread, skipped
+        // while the background evictor runs one; that pass frees the room,
+        // and each released hold runs another (`SegmentPin`'s drop), so the
+        // overshoot is the segments currently held, not a backlog.
+        evict_if_over_budget(&self.cache);
+        let outcome = self.ensure_segments_local(&[seg_path.to_path_buf()], false);
+        if outcome.missing.is_empty() {
+            Ok(pin)
+        } else {
+            Err(KoshaError::StorageUnavailable {
+                message: hydration_failed_message(&outcome.missing),
+                maybe_applied: false,
+            })
+        }
+    }
+
+    /// Reserve room for a write to make every one of `entries` local up
+    /// front, in one fanned-out batch, pinned until the write's last read
+    /// of them; `None` when it does not fit. The batches of every write in
+    /// flight, across namespaces, share one budget of half the disk
+    /// cache's bound (always fits without a bound): a batch over it pushed
+    /// the cache past its bound and, once released, the cache evicted
+    /// parts of it before the write read them; and batches that each fit
+    /// alone added up without limit (`handle_flush` holds one per
+    /// namespace it recovers). Unknown segment sizes count as not fitting
+    /// under a bound. Without the batch, the writer holds each segment
+    /// local only while it reads it ([`Self::hold_segment_local`]).
+    #[cfg(feature = "s3")]
+    fn reserve_prefetch<'a>(
+        &self,
+        entries: impl IntoIterator<Item = &'a kosha_core::ManifestEntry>,
+    ) -> Option<PrefetchReservation<'_>> {
+        use std::sync::atomic::Ordering;
+        let Some(max) = self.cache.max_bytes() else {
+            return Some(PrefetchReservation {
+                pinned: &self.prefetch_pinned_bytes,
+                bytes: 0,
+            });
+        };
+        let budget = max / 2;
+        let mut total = 0u64;
+        for entry in entries {
+            total = total.saturating_add(entry.size_bytes?);
+            if total > budget {
+                return None;
+            }
+        }
+        let mut pinned = self.prefetch_pinned_bytes.load(Ordering::Acquire);
+        loop {
+            let after = pinned.checked_add(total).filter(|&after| after <= budget)?;
+            match self.prefetch_pinned_bytes.compare_exchange_weak(
+                pinned,
+                after,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => pinned = actual,
+            }
+        }
+        Some(PrefetchReservation {
+            pinned: &self.prefetch_pinned_bytes,
+            bytes: total,
+        })
+    }
+
+    /// [`Self::ensure_segments_local`] for a write that reads every segment
+    /// of `manifest` (`paths`, in its order) after this returns. When they
+    /// fit the disk cache together ([`Self::reserve_prefetch`]) their
+    /// directories are pinned before the fetch and stay pinned until the
+    /// returned guard drops, after the caller's last read: unpinned, the
+    /// evictor took them (the files already local first) before they were
+    /// read. When they do not fit, nothing is pinned, as before: pinning a
+    /// namespace larger than the cache would grow the disk to its size.
+    #[cfg(feature = "s3")]
+    fn ensure_manifest_segments_held(
+        &self,
+        manifest: &kosha_core::Manifest,
+        paths: &[PathBuf],
+        needs_vectors: bool,
+    ) -> (HydrationOutcome, Option<WritePins<'_>>) {
+        let held = self
+            .reserve_prefetch(&manifest.segments)
+            .map(|reserved| WritePins::hold(&self.cache, &self.data_dir, paths).reserved(reserved));
+        (self.ensure_segments_local(paths, needs_vectors), held)
+    }
+
     /// Make the document ids of `seg_paths` readable locally for a writer's
     /// id index ([`kosha_write::DocIdFetcher`]): just each segment's
     /// [`kosha_segment::DOC_ID_FILES`] (`footer.json` and
@@ -7032,7 +7164,10 @@ impl AppState {
 
     fn install_doc_id_fetcher_weak(indexer: &Indexer, state: Weak<AppState>) {
         #[cfg(feature = "s3")]
-        indexer.set_doc_id_fetcher(Arc::new(WriteDocIdFetcher(state)));
+        {
+            indexer.set_segment_fetcher(Arc::new(WriteSegmentFetcher(state.clone())));
+            indexer.set_doc_id_fetcher(Arc::new(WriteDocIdFetcher(state)));
+        }
         #[cfg(not(feature = "s3"))]
         let _ = (indexer, state);
     }
@@ -10961,6 +11096,119 @@ impl kosha_write::DocIdFetcher for WriteDocIdFetcher {
             state.ensure_doc_ids_local(segment_dirs);
         }
         Ok(())
+    }
+
+    fn hold_doc_ids(
+        &self,
+        namespace: &NamespaceId,
+        segment_dirs: &[PathBuf],
+    ) -> Result<kosha_write::SegmentHold, KoshaError> {
+        let Some(state) = self.0.upgrade() else {
+            return Ok(Box::new(()));
+        };
+        // Every segment directory of the batch is pinned before anything
+        // is checked or fetched: the id files already local, the ones
+        // fetched, and a legacy segment fetched whole (no usable
+        // `doc_store.offsets`) all stay until the read is done. Pinning
+        // adds no bytes; it only defers evicting what is there.
+        let keys: Vec<String> = segment_dirs
+            .iter()
+            .filter_map(|dir| dir.strip_prefix(&state.data_dir).ok())
+            .map(|rel| rel.to_string_lossy().into_owned())
+            .collect();
+        state.cache.pin_all(&keys);
+        for key in &keys {
+            state.cache.touch_tree(key);
+        }
+        let pins = CachePins {
+            state: Arc::clone(&state),
+            keys,
+        };
+        let remote: Vec<PathBuf> = segment_dirs
+            .iter()
+            .filter(|dir| !kosha_segment::doc_ids_readable(dir))
+            .cloned()
+            .collect();
+        if !remote.is_empty() {
+            self.fetch_doc_ids(namespace, &remote)?;
+        }
+        Ok(Box::new(pins))
+    }
+}
+
+/// Disk-cache keys pinned for [`WriteDocIdFetcher::hold_doc_ids`];
+/// unpinned on drop.
+#[cfg(feature = "s3")]
+struct CachePins {
+    state: Arc<AppState>,
+    keys: Vec<String>,
+}
+
+#[cfg(feature = "s3")]
+impl Drop for CachePins {
+    /// As [`SegmentPin`]'s drop: unpin, then bring the cache back within
+    /// its bound on this thread.
+    fn drop(&mut self) {
+        let cache = &self.state.cache;
+        cache.unpin_all(&self.keys);
+        evict_if_over_budget(cache);
+    }
+}
+
+/// The writer's [`kosha_write::SegmentFetcher`]: a write that reads flushed
+/// segments (delete by filter, replace, conditional field lookups) holds
+/// each one local only while it reads it ([`AppState::hold_segment_local`]),
+/// instead of the caller making every segment local first, which a
+/// namespace larger than the disk cache never finished.
+#[cfg(feature = "s3")]
+struct WriteSegmentFetcher(Weak<AppState>);
+
+#[cfg(feature = "s3")]
+impl kosha_write::SegmentFetcher for WriteSegmentFetcher {
+    fn hold_segment(
+        &self,
+        _namespace: &NamespaceId,
+        segment_dir: &Path,
+    ) -> Result<kosha_write::SegmentHold, KoshaError> {
+        let Some(state) = self.0.upgrade() else {
+            return Ok(Box::new(()));
+        };
+        state
+            .hold_segment_local(segment_dir)
+            .map(|pin| Box::new(pin) as kosha_write::SegmentHold)
+    }
+}
+
+/// One eviction pass on the caller's thread when the disk cache is over its
+/// bound, skipped (never waited for) while another pass runs, which does
+/// the work: the callers may hold a namespace's write locks.
+#[cfg(feature = "s3")]
+fn evict_if_over_budget(cache: &Cache) {
+    if cache.over_budget_bytes() > 0 {
+        cache.try_evict_over_budget(CACHE_EVICTOR_PASS_FILES);
+    }
+}
+
+/// A segment directory pinned in the disk cache
+/// ([`AppState::hold_segment_local`]); unpinned on drop.
+#[cfg(feature = "s3")]
+struct SegmentPin {
+    state: Arc<AppState>,
+    key: String,
+}
+
+#[cfg(feature = "s3")]
+impl Drop for SegmentPin {
+    /// Unpin, and bring the cache back within its bound before the write
+    /// holds its next segment. The background evictor cannot be relied on
+    /// for that: while the over-budget bytes were pinned its pass found
+    /// nothing to evict and it sleeps `CACHE_EVICTOR_IDLE` (not woken by
+    /// writes), long enough for a write to hold and fetch many more
+    /// segments, and the cache grew by one segment per hold until it woke.
+    fn drop(&mut self) {
+        let cache = &self.state.cache;
+        cache.unpin(&self.key);
+        evict_if_over_budget(cache);
     }
 }
 
@@ -15487,6 +15735,9 @@ fn index_into_with(
     // never finished, so no write to it completed. Full hydration stays
     // the fallback for what still needs it (a WAL recovery that has to
     // tombstone flushed copies, a footer that stayed unreadable).
+    // Held until the write below has read the segments.
+    #[cfg(feature = "s3")]
+    let mut _held = None;
     #[cfg(feature = "s3")]
     if !mode.append_only && !state.indexer.append_ready(&ns) && !prepare_append(state, &ns)? {
         let manifest = {
@@ -15504,7 +15755,8 @@ fn index_into_with(
             // per-call signal here for whether vectors matter, so always
             // fetch them.
             let hydrating = Instant::now();
-            let outcome = state.ensure_segments_local(&paths, true);
+            let (outcome, held) = state.ensure_manifest_segments_held(&manifest, &paths, true);
+            _held = held;
             write_metrics.server_stage(ingest_stats::ServerStage::Hydrate, hydrating.elapsed());
             if let Some(error) = hydration_error_response(&outcome) {
                 return Err(error.into());
@@ -15837,7 +16089,9 @@ pub(crate) fn apply_condition_in(
                 }
             } else {
                 let existing_ids: Vec<kosha_core::DocumentId> = existing.into_iter().collect();
-                hydrate_segments_for_condition_lookup(state, target, &existing_ids)?;
+                // Held to the end of this block: through both field lookups
+                // below, the last reads of the segments it made local.
+                let _held = hydrate_segments_for_condition_lookup(state, target, &existing_ids)?;
                 let found = state
                     .indexer
                     .latest_fields_for(target, &existing_ids, condition.field.as_deref())
@@ -16124,15 +16378,24 @@ fn lookup_existing_ids(
 /// conditional field lookup (`latest_fields_for`). Skips vector index files
 /// (`vector*.idx` / `vector*.offsets`) while keeping doc-store and filter
 /// columns local; retries once if a concurrent compaction retired a segment.
-fn hydrate_segments_for_condition_lookup(
-    state: &AppState,
+///
+/// The segments' directories are pinned in the disk cache before the fetch
+/// and stay pinned until the returned guard drops, which the caller does
+/// after its last lookup: pinned only for the fetch, as before, the evictor
+/// took them (the files already local first, as the least recently used)
+/// between the fetch and the completeness check or the read, and the write
+/// failed 503 `hydration_failed` with a working set far below the cache.
+/// `None` when nothing was made local up front: the writer then holds each
+/// segment local while it reads it ([`kosha_write::SegmentFetcher`]).
+fn hydrate_segments_for_condition_lookup<'a>(
+    state: &'a AppState,
     namespace: &NamespaceId,
     ids: &[kosha_core::DocumentId],
-) -> Result<(), String> {
+) -> Result<Option<WritePins<'a>>, String> {
     #[cfg(feature = "s3")]
     {
         if ids.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let version = state.indexer.published_version(namespace);
         let first = hydrate_matched_segments_once(state, namespace, ids);
@@ -16149,16 +16412,23 @@ fn hydrate_segments_for_condition_lookup(
     #[cfg(not(feature = "s3"))]
     {
         let _ = (state, namespace, ids);
-        Ok(())
+        Ok(None)
     }
 }
 
+/// One attempt of [`hydrate_segments_for_condition_lookup`]. The error
+/// says whether a missing segment can be retried on a newer manifest.
+///
+/// The up-front batch runs only when the segments fit the disk cache
+/// together ([`AppState::reserve_prefetch`]); otherwise, and for whatever the
+/// batch misses, the writer fetches and holds each segment as it reads it,
+/// so a miss here is fatal only without that fetcher.
 #[cfg(feature = "s3")]
-fn hydrate_matched_segments_once(
-    state: &AppState,
+fn hydrate_matched_segments_once<'a>(
+    state: &'a AppState,
     namespace: &NamespaceId,
     ids: &[kosha_core::DocumentId],
-) -> Result<(), (bool, String)> {
+) -> Result<Option<WritePins<'a>>, (bool, String)> {
     let paths = state
         .indexer
         .segment_paths_for_ids(namespace, ids)
@@ -16169,13 +16439,116 @@ fn hydrate_matched_segments_once(
             )
         })?;
     if paths.is_empty() {
-        return Ok(());
+        return Ok(None);
+    }
+    let streams = state.indexer.fetches_segments();
+    let mut reservation = None;
+    if streams {
+        let Some(manifest) = state.indexer.manifest_shared(namespace) else {
+            return Ok(None);
+        };
+        let wanted: std::collections::HashSet<&Path> = paths.iter().map(PathBuf::as_path).collect();
+        let entries = manifest.segments.iter().filter(|entry| {
+            wanted.contains(
+                manifest
+                    .segment_dir(&state.data_dir, namespace, &entry.segment_id)
+                    .as_path(),
+            )
+        });
+        let Some(reserved) = state.reserve_prefetch(entries) else {
+            return Ok(None);
+        };
+        reservation = Some(reserved);
+    }
+    // Pinned before the fetch: the files already local and the ones fetched
+    // alike stay until the caller's last read.
+    let mut pins = WritePins::hold(&state.cache, &state.data_dir, &paths);
+    if let Some(reserved) = reservation {
+        pins = pins.reserved(reserved);
     }
     let outcome = state.ensure_segments_local(&paths, false);
-    if let Some(error) = hydration_error_response(&outcome) {
-        return Err((!outcome.shed && !outcome.missing.is_empty(), error));
+    if !streams {
+        if let Some(error) = hydration_error_response(&outcome) {
+            return Err((!outcome.shed && !outcome.missing.is_empty(), error));
+        }
     }
-    Ok(())
+    Ok(Some(pins))
+}
+
+/// Segment directories (or files) a write pinned in the disk cache before
+/// fetching them, unpinned when dropped after its last read of them. Unlike
+/// a search's [`SegmentPins`], dropping it also brings the cache back
+/// within its bound on this thread, as [`SegmentPin`] does: the background
+/// evictor may be idle after a pass that found these bytes pinned.
+///
+/// Ordering with memory admission: no write path takes live-memory ledger
+/// admission (`kosha_query::MemoryLedger`) today. One that does must take
+/// that admission first and these disk pins after it, and drop them before
+/// any memory wait (RC4's order): disk pins never wait on the ledger and the
+/// ledger never waits on eviction, so holding pins across a memory wait
+/// adds no cycle, but it holds disk the evictor cannot reclaim for as long
+/// as the wait lasts.
+struct WritePins<'a> {
+    cache: &'a Cache,
+    keys: Vec<String>,
+    /// The batch budget these pins count against, released after them.
+    #[cfg(feature = "s3")]
+    reserved: Option<PrefetchReservation<'a>>,
+}
+
+/// Bytes of [`AppState::prefetch_pinned_bytes`] one up-front batch holds;
+/// given back on drop.
+#[cfg(feature = "s3")]
+struct PrefetchReservation<'a> {
+    pinned: &'a std::sync::atomic::AtomicU64,
+    bytes: u64,
+}
+
+#[cfg(feature = "s3")]
+impl Drop for PrefetchReservation<'_> {
+    fn drop(&mut self) {
+        self.pinned
+            .fetch_sub(self.bytes, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+impl<'a> WritePins<'a> {
+    /// Pin each of `paths` (relative to `data_dir`) until the guard drops.
+    fn hold(cache: &'a Cache, data_dir: &Path, paths: &[PathBuf]) -> Self {
+        let keys: Vec<String> = paths
+            .iter()
+            .filter_map(|path| path.strip_prefix(data_dir).ok())
+            .map(|rel| rel.to_string_lossy().into_owned())
+            .collect();
+        cache.pin_all(&keys);
+        // The files already local count as used now, as a fetch counts the
+        // files it lands: after the release, LRU eviction takes files older
+        // than the ones this write just read.
+        for key in &keys {
+            cache.touch_tree(key);
+        }
+        Self {
+            cache,
+            keys,
+            #[cfg(feature = "s3")]
+            reserved: None,
+        }
+    }
+
+    /// Count these pins against `reserved` until they are released.
+    #[cfg(feature = "s3")]
+    fn reserved(mut self, reserved: PrefetchReservation<'a>) -> Self {
+        self.reserved = Some(reserved);
+        self
+    }
+}
+
+impl Drop for WritePins<'_> {
+    fn drop(&mut self) {
+        self.cache.unpin_all(&self.keys);
+        #[cfg(feature = "s3")]
+        evict_if_over_budget(self.cache);
+    }
 }
 
 // ─── POST /replace ──────────────────────────────────────────────────────────
@@ -16724,13 +17097,26 @@ fn replace_into(
 fn hydrate_replacement_segments(state: &AppState, ns: &NamespaceId) -> Result<(), String> {
     #[cfg(feature = "s3")]
     if let Some(manifest) = state.indexer.manifest_shared(ns) {
-        let paths: Vec<_> = manifest
-            .segments
-            .iter()
-            .map(|entry| manifest.segment_dir(&state.data_dir, ns, &entry.segment_id))
-            .collect();
-        if let Some(error) = hydration_error_response(&state.ensure_segments_local(&paths, true)) {
-            return Err(error);
+        // As in `delete_in`: the writer holds each segment it reads local
+        // while it reads it, so the whole manifest is made local first only
+        // when it fits the disk cache, and what that misses is not fatal.
+        let streams = state.indexer.fetches_segments();
+        // Reserved only while the batch lands: nothing is pinned after it.
+        let reserved = streams
+            .then(|| state.reserve_prefetch(&manifest.segments))
+            .flatten();
+        if !streams || reserved.is_some() {
+            let paths: Vec<_> = manifest
+                .segments
+                .iter()
+                .map(|entry| manifest.segment_dir(&state.data_dir, ns, &entry.segment_id))
+                .collect();
+            let outcome = state.ensure_segments_local(&paths, true);
+            if !streams {
+                if let Some(error) = hydration_error_response(&outcome) {
+                    return Err(error);
+                }
+            }
         }
     }
     #[cfg(not(feature = "s3"))]
@@ -16816,6 +17202,9 @@ fn flush_local_only_single(state: &AppState, namespace: &NamespaceId) -> Result<
     // A WAL recovery resolves through the id index alone, built from the
     // segments' id files (`prepare_append`); every segment is made local
     // only when that cannot be done.
+    // Held until the flush below has read the segments.
+    #[cfg(feature = "s3")]
+    let mut _held = None;
     #[cfg(feature = "s3")]
     if state.indexer.needs_recovery_hydration(namespace)
         && !state
@@ -16829,7 +17218,8 @@ fn flush_local_only_single(state: &AppState, namespace: &NamespaceId) -> Result<
                 .iter()
                 .map(|e| manifest.segment_dir(&state.data_dir, namespace, &e.segment_id))
                 .collect();
-            let outcome = state.ensure_segments_local(&paths, true);
+            let (outcome, held) = state.ensure_manifest_segments_held(&manifest, &paths, true);
+            _held = held;
             if let Some(error) = hydration_error_response(&outcome) {
                 return Err(error);
             }
@@ -16871,6 +17261,9 @@ fn handle_flush(body: &[u8], state: &AppState) -> String {
         };
     }
 
+    // Held until `flush_all` below has read the segments.
+    #[cfg(feature = "s3")]
+    let mut _held = Vec::new();
     #[cfg(feature = "s3")]
     for namespace in state.indexer.namespaces() {
         if state.indexer.needs_recovery_hydration(&namespace) {
@@ -16886,7 +17279,8 @@ fn handle_flush(body: &[u8], state: &AppState) -> String {
                     .iter()
                     .map(|e| manifest.segment_dir(&state.data_dir, &namespace, &e.segment_id))
                     .collect();
-                let outcome = state.ensure_segments_local(&paths, true);
+                let (outcome, held) = state.ensure_manifest_segments_held(&manifest, &paths, true);
+                _held.extend(held);
                 if let Some(error) = hydration_error_response(&outcome) {
                     return error;
                 }
@@ -17590,7 +17984,7 @@ fn delete_in(
     #[cfg(feature = "s3")]
     if let Some(manifest) = state.indexer.manifest_cloned(ns) {
         let time_field = manifest.effective_time_field();
-        let paths: Vec<PathBuf> = manifest
+        let candidates: Vec<&kosha_core::ManifestEntry> = manifest
             .segments
             .iter()
             .filter(|e| {
@@ -17602,12 +17996,26 @@ fn delete_in(
                     .is_none_or(|f| kosha_core::footer_stats_may_match(filter, f));
                 bounds_ok && footer_ok
             })
-            .map(|e| manifest.segment_dir(&state.data_dir, ns, &e.segment_id))
             .collect();
-        if !paths.is_empty() {
+        // The writer holds each segment local while it evaluates the filter
+        // on it (`SegmentFetcher`). Making them all local first is only a
+        // faster start, taken when they fit the disk cache together, and a
+        // part of it evicted before the delete reads it is fetched again
+        // there rather than failing the delete.
+        let streams = state.indexer.fetches_segments();
+        let reserved = (streams && !candidates.is_empty())
+            .then(|| state.reserve_prefetch(candidates.iter().copied()))
+            .flatten();
+        if !candidates.is_empty() && (!streams || reserved.is_some()) {
+            let paths: Vec<PathBuf> = candidates
+                .iter()
+                .map(|e| manifest.segment_dir(&state.data_dir, ns, &e.segment_id))
+                .collect();
             let outcome = state.ensure_segments_local(&paths, false);
-            if let Some(error) = hydration_error_response(&outcome) {
-                return Err(error);
+            if !streams {
+                if let Some(error) = hydration_error_response(&outcome) {
+                    return Err(error);
+                }
             }
         }
     }
@@ -17623,6 +18031,13 @@ fn delete_in(
             // A filter the data cannot answer (e.g. `prefix` on a numeric
             // field) is the client's mistake, not a server fault.
             KoshaError::InvalidQuery(_) => api_error(ErrorCode::InvalidArgument, &e.to_string()),
+            // A segment the delete reads could not be fetched, the client
+            // went away, or a segment was retired meanwhile: retryable,
+            // nothing applied.
+            KoshaError::StorageUnavailable { .. } | KoshaError::SegmentNotFound(_) => {
+                write_failure(state, ns, "delete error", &e, WriteStage::Append)
+                    .render(WriteMode::PLAIN)
+            }
             e => server_error("delete error", &e),
         })?;
     if let Some(meter) = state.usage.as_ref() {
@@ -21197,9 +21612,10 @@ fn handle_rebuild_filter_blooms(body: &[u8], tenant: &str, state: &AppState) -> 
         .iter()
         .map(|entry| manifest.segment_dir(&state.data_dir, &ns, &entry.segment_id))
         .collect();
-    #[cfg(feature = "s3")]
     // Admin routes rewrite or merge segments — must preserve vectors.
-    state.ensure_segments_local(&seg_paths, true);
+    // Held until the rebuild below has read the segments.
+    #[cfg(feature = "s3")]
+    let (_, _held) = state.ensure_manifest_segments_held(&manifest, &seg_paths, true);
 
     let mut new_footers = Vec::new();
     let mut rebuilt = 0usize;
@@ -21360,6 +21776,14 @@ fn handle_backfill_offset_tables(body: &[u8], tenant: &str, state: &AppState) ->
         let mut failed = 0usize;
         for (i, entry) in manifest.segments.iter().enumerate() {
             let seg_path = manifest.segment_dir(&state.data_dir, &ns, &entry.segment_id);
+            // Pinned before the fetches below, released at the end of this
+            // segment's iteration: unpinned between fetch and rewrite, the
+            // evictor could take the files the rewrite reads.
+            let _held = WritePins::hold(
+                &state.cache,
+                &state.data_dir,
+                std::slice::from_ref(&seg_path),
+            );
             // A branch never writes into its parent's prefix (#208).
             if manifest.is_inherited_segment(&ns, &entry.segment_id) {
                 skipped += 1;
@@ -21584,6 +22008,10 @@ fn handle_backfill_inverted_prefix(
                         }
                         let seg_path =
                             manifest.segment_dir(&state.data_dir, shard_ns, &entry.segment_id);
+                        // Pinned before the fetches below, released at the end of this
+                        // segment's iteration: unpinned between fetch and rewrite, the
+                        // evictor could take the files the rewrite reads.
+                        let _held = WritePins::hold(&state.cache, &state.data_dir, std::slice::from_ref(&seg_path));
 
                         #[cfg(feature = "s3")]
                         let already_in_s3 = state
@@ -21867,6 +22295,10 @@ fn handle_backfill_filter_columns(
                         }
                         let seg_path =
                             manifest.segment_dir(&state.data_dir, shard_ns, &entry.segment_id);
+                        // Pinned before the fetches below, released at the end of this
+                        // segment's iteration: unpinned between fetch and rewrite, the
+                        // evictor could take the files the rewrite reads.
+                        let _held = WritePins::hold(&state.cache, &state.data_dir, std::slice::from_ref(&seg_path));
 
                         #[cfg(feature = "s3")]
                         let already_in_s3 = state
@@ -22178,6 +22610,10 @@ fn handle_backfill_prune_placeholder_vectors(
                         }
                         let seg_path =
                             manifest.segment_dir(&state.data_dir, shard_ns, &entry.segment_id);
+                        // Pinned before the fetches below, released at the end of this
+                        // segment's iteration: unpinned between fetch and rewrite, the
+                        // evictor could take the files the rewrite reads.
+                        let _held = WritePins::hold(&state.cache, &state.data_dir, std::slice::from_ref(&seg_path));
                         #[cfg(feature = "s3")]
                         let rel = manifest.segment_rel_dir(shard_ns, &entry.segment_id);
 
@@ -23548,6 +23984,13 @@ fn compaction_pass_with(
         // `ensure_segments_local`). Compaction rewrites segments, so it
         // must preserve vectors.
         let local_before = group_bytes(&paths);
+        // The inputs stay pinned in the disk cache from before their fetch
+        // until the merge below has read them: unpinned once the fetch
+        // returned, as before, an evictor pass could take them first. The
+        // group is bounded by the plan (`KOSHA_COMPACT_MAX_SEGMENT_BYTES`).
+        // Released right after the merge: `evict_superseded_inputs` skips
+        // pinned directories.
+        let held = WritePins::hold(&state.cache, &state.data_dir, &paths);
         if !paths.is_empty() {
             storage.hydrate(&paths);
         }
@@ -23568,7 +24011,10 @@ fn compaction_pass_with(
         // Phase G: a streamed job that fails has uploaded orphans; the
         // namespace backs off to hydrated jobs (review S3).
         let streamed_plan = merge_streams::plan_streams(&plan);
-        let result = match state.indexer.compact_planned(ns, &plan) {
+        let compacted = state.indexer.compact_planned(ns, &plan);
+        // Inputs are pinned only for the merge (write-path hydration pins).
+        drop(held);
+        let result = match compacted {
             Ok(result) => {
                 if streamed_plan && result.merged {
                     merge_streams::job_succeeded(state, ns);
