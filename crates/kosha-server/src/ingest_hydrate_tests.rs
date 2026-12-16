@@ -359,6 +359,14 @@ fn writes_reading_a_namespace_larger_than_the_cache_stay_within_it() {
 /// (publication, stats, reads of the unindexed tail) and `/stats` answer
 /// at once throughout. It held `state` for the whole scan, so on a large
 /// namespace everything else on it waited minutes.
+///
+/// Asserted as a count, not a latency: while the delete fetches its
+/// `SEGMENTS` slow segments (>= `SEGMENTS` x `SLOW`), a probe of the manifest
+/// and `/stats` repeats every 20 ms. Not blocked, it completes dozens of
+/// times even on a loaded host; blocked behind the scan, as before, it
+/// completes once or twice (each waits out the rest of the scan). A
+/// 250 ms wall-clock bound on the slowest probe missed once under host
+/// load (342 ms) while proving nothing more.
 #[test]
 fn a_streaming_delete_leaves_the_namespace_readable() {
     const SLOW: Duration = Duration::from_millis(300);
@@ -370,7 +378,7 @@ fn a_streaming_delete_leaves_the_namespace_readable() {
         s3.slow.lock().unwrap().push((slow, SLOW));
     }
     let done = AtomicBool::new(false);
-    let ((status, body), took, slowest) = std::thread::scope(|scope| {
+    let ((status, body), took, slowest, probes) = std::thread::scope(|scope| {
         let delete = scope.spawn(|| {
             let started = Instant::now();
             let answer = delete_even(&state);
@@ -378,8 +386,10 @@ fn a_streaming_delete_leaves_the_namespace_readable() {
             (answer, started.elapsed())
         });
         let mut slowest = Duration::ZERO;
+        let mut probes = 0u32;
         std::thread::sleep(SLOW / 2);
         while !done.load(Ordering::SeqCst) {
+            probes += 1;
             let started = Instant::now();
             assert!(state.indexer.manifest_cloned(&ns()).is_some());
             assert!(state.indexer.manifest_shared(&ns()).is_some());
@@ -388,7 +398,7 @@ fn a_streaming_delete_leaves_the_namespace_readable() {
             std::thread::sleep(Duration::from_millis(20));
         }
         let (answer, took) = delete.join().unwrap();
-        (answer, took, slowest)
+        (answer, took, slowest, probes)
     });
     assert_eq!(status, 200, "{body}");
     assert!(
@@ -396,8 +406,9 @@ fn a_streaming_delete_leaves_the_namespace_readable() {
         "test setup: the delete fetched every segment ({took:?})"
     );
     assert!(
-        slowest < Duration::from_millis(250),
-        "the namespace's manifest / stats waited {slowest:?} behind a delete of {took:?}"
+        probes >= SEGMENTS as u32,
+        "the namespace's manifest / stats answered only {probes} time(s) during a delete \
+         of {took:?} (slowest {slowest:?}): they waited behind it"
     );
 }
 
