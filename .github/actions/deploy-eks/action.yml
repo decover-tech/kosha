@@ -354,3 +354,25 @@ runs:
           echo "waiting up to ${wait}s for deployment/$d"
           kubectl -n "$NAMESPACE" rollout status "deployment/$d" --timeout="${wait}s"
         done
+
+    # Every pod in the namespace shares the node ECR pull credentials, including
+    # ones this action does not deploy (kosha-dashboard's `migrate` container hit
+    # ErrImagePull on staging, DEC-3251, with no pull error in any log). Print
+    # each pod's image-pull failures and the kubelet's pull events so the exact
+    # registry error (not found / unauthorized / timeout) and image reference
+    # show up in the deploy log. Diagnostic only: never fails the job.
+    - name: Report image pull failures
+      if: always() && steps.hold.outputs.held != 'true'
+      shell: bash
+      env:
+        NAMESPACE: ${{ steps.cfg.outputs.namespace }}
+      run: |
+        [[ -n "$NAMESPACE" ]] || exit 0
+        kubectl -n "$NAMESPACE" get pods -o json 2>/dev/null | jq -r '
+          .items[] | . as $p
+          | ((.status.initContainerStatuses // []) + (.status.containerStatuses // []))[]
+          | select(.state.waiting.reason | IN("ErrImagePull","ImagePullBackOff","InvalidImageName"))
+          | "::warning title=image pull failure::pod=\($p.metadata.name) container=\(.name) image=\(.image) node=\($p.spec.nodeName // "unscheduled") reason=\(.state.waiting.reason): \(.state.waiting.message // "no message")"' || true
+        kubectl -n "$NAMESPACE" get events --field-selector reason=Failed \
+          -o custom-columns=TIME:.lastTimestamp,POD:.involvedObject.name,MSG:.message 2>/dev/null \
+          | grep -i "pull\|image" || true
