@@ -379,6 +379,10 @@ pub struct CompactResult {
     /// How a clustered merge built its outputs' vector indexes (phase E);
     /// `None` for every other merge.
     pub vector_seeding: Option<VectorSeeding>,
+    /// How each vector column of the output was built
+    /// ([`kosha_segment::VectorIndexBuild::path`]: `centroids`, `lire`,
+    /// `rebuild` or `scratch`), one entry per column.
+    pub vector_build_paths: Vec<&'static str>,
 }
 
 /// Vector index builds of one clustered merge's outputs, one count per
@@ -408,6 +412,7 @@ impl CompactResult {
             outputs: Vec::new(),
             keep_local: Vec::new(),
             vector_seeding: None,
+            vector_build_paths: Vec::new(),
         }
     }
 }

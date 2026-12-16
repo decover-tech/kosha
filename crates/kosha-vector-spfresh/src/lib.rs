@@ -1047,7 +1047,7 @@ mod tests {
         );
     }
 
-    /// Phase E: from the true cluster centres every vector lands in its own
+    /// From the true cluster centres every vector lands in its own
     /// cluster's posting (exact nearest), sizes end inside the bounds, every
     /// id once; without start centroids it builds as `build_owned`.
     #[test]

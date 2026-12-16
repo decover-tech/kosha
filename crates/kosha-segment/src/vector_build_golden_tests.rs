@@ -131,6 +131,7 @@ fn encode(
         trigger,
         None,
         true,
+        true,
         &mut idx,
     )
     .unwrap();
@@ -172,9 +173,10 @@ fn encode_vector_column_writes_the_golden_bytes() {
                 let mut hash = FNV_BASIS;
                 fnv(&mut hash, &idx);
                 fnv(&mut hash, &offsets);
-                // Phase E's additive signals (`start_centroids`, 0 on these
-                // paths; `cohesion`, a log-only proxy) are left out so the
-                // golden pins the pre-phase-E bytes and signals.
+                // The additive log-only signals (`start_centroids`, 0 on
+                // these paths; `cohesion`; `build_ms`, 0 here: set by the
+                // writer) are left out so the golden pins the bytes and
+                // signals of the parent commit.
                 assert_eq!(build.start_centroids, 0);
                 let debug = format!(
                     "{:?}",
@@ -183,7 +185,7 @@ fn encode_vector_column_writes_the_golden_bytes() {
                         ..build
                     }
                 )
-                .replace(", start_centroids: 0, cohesion: 0.0", "");
+                .replace(", start_centroids: 0, cohesion: 0.0, build_ms: 0", "");
                 fnv(&mut hash, debug.as_bytes());
                 got.push(format!(
                     "{write_version} {quantization:?} {path} {hash:016x}"

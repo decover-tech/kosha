@@ -116,7 +116,14 @@ impl Records {
     ) {
         let s = match self {
             Records::Local(r) => {
-                return crate::collect_output_centroids(r, global, start, end, acc)
+                return crate::collect_output_centroids(
+                    r,
+                    global,
+                    start,
+                    end,
+                    (end - start) as usize,
+                    acc,
+                )
             }
             Records::Streamed(s) => s,
         };
@@ -139,7 +146,15 @@ impl Records {
                     })
             });
             if let Some(layout) = layout {
-                crate::add_layout_centroids(&meta.name, layout, global, start, end, acc);
+                crate::add_layout_centroids(
+                    &meta.name,
+                    layout,
+                    global,
+                    start,
+                    end,
+                    (end - start) as usize,
+                    acc,
+                );
             }
         }
     }
@@ -549,7 +564,7 @@ impl crate::Indexer {
                         .offer_centroids(&inputs[i].remap, start, end, &mut acc);
                 }
                 for (field, c) in acc {
-                    let (start_centroids, covered) = c.finish();
+                    let (start_centroids, covered) = c.finish((end - start) as usize);
                     offered += start_centroids.len();
                     writer.seed_vector_centroids(&field, start_centroids, covered);
                 }
@@ -872,6 +887,8 @@ impl crate::Indexer {
             outputs: produced,
             keep_local,
             vector_seeding: seed_vectors.then_some(seeding),
+            // Clustered outputs report their builds through `vector_seeding`.
+            vector_build_paths: Vec::new(),
         })
     }
 
@@ -919,6 +936,7 @@ impl crate::Indexer {
             outputs: Vec::new(),
             keep_local: Vec::new(),
             vector_seeding: None,
+            vector_build_paths: Vec::new(),
         }
     }
 }

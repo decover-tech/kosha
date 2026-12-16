@@ -682,14 +682,16 @@ impl SegmentWriter {
     }
 
     /// Build `field`'s index from start centroids instead of from its
-    /// inputs' posting memberships (G2 clustered merges, phase E): every
+    /// inputs' posting memberships (`KOSHA_VECTOR_COMPACTION=centroids`):
+    /// every
     /// vector goes to its exact nearest of `start`, then the build's own
     /// refinement rounds and a rebalance
     /// ([`kosha_vector_spfresh::ClusterIndex::build_from_centroids`]).
     /// `covered` is how many of the column's vectors the inputs that gave
     /// `start` hold; under half of the column, or no start centroid, the
-    /// column is clustered from scratch as usual. Takes precedence over
-    /// [`Self::seed_vector_postings`] for the field.
+    /// column is built as without this call (membership seeds from
+    /// [`Self::seed_vector_postings`] if any, else from scratch). Otherwise
+    /// it takes precedence over those seeds.
     pub fn seed_vector_centroids(&mut self, field: &str, start: Vec<Vec<f32>>, covered: usize) {
         self.vector_centroid_seeds
             .insert(field.to_string(), CentroidSeed { start, covered });
@@ -1962,7 +1964,9 @@ impl SegmentWriter {
             };
             let metric = self.distance_metric_for(&column.name);
             let seeds = self.vector_seeds.get(&column.name);
-            let centroid_seed = self.vector_centroid_seeds.get(&column.name);
+            // Moved, not cloned: the start set is only read by this build.
+            let centroid_seed = self.vector_centroid_seeds.remove(&column.name);
+            let has_centroid_seed = centroid_seed.is_some();
             let mut meta = VectorFieldMeta {
                 name: column.name.clone(),
                 dim: column.dim as u32,
@@ -1979,6 +1983,7 @@ impl SegmentWriter {
                 radius_reference: None,
                 distance_metric: metric,
             };
+            let build_started = std::time::Instant::now();
             let (offsets_bytes, build) = self.write_streamed(&meta.idx_file(), |out| {
                 Self::encode_vector_column(
                     column.vectors,
@@ -1990,13 +1995,16 @@ impl SegmentWriter {
                     self.vector_rebuild_trigger,
                     self.vector_reassign_radius,
                     self.profile_vector_compaction,
+                    // Compaction outputs only (logged on the compaction
+                    // line); a flush skips the extra pass.
+                    self.record_radius_reference || seeds.is_some() || has_centroid_seed,
                     out,
                 )
             })?;
             // Compaction outputs only: a flush segment's footer stays as it
             // was before #464.
             meta.radius_reference =
-                (self.record_radius_reference || seeds.is_some() || centroid_seed.is_some())
+                (self.record_radius_reference || seeds.is_some() || has_centroid_seed)
                     .then_some(build.radius_reference)
                     .flatten();
             self.vector_index_builds
@@ -2004,6 +2012,7 @@ impl SegmentWriter {
                 .unwrap()
                 .push(VectorIndexBuild {
                     field: column.name,
+                    build_ms: build_started.elapsed().as_millis() as u64,
                     ..build
                 });
             self.backend.write(&meta.offsets_file(), &offsets_bytes)?;
@@ -2027,13 +2036,14 @@ impl SegmentWriter {
     fn encode_vector_column(
         mut column: Vec<(u32, Vec<f32>)>,
         seeds: Option<&Vec<SeedGroup>>,
-        centroid_seed: Option<&CentroidSeed>,
+        centroid_seed: Option<CentroidSeed>,
         quantization: VectorQuantization,
         write_version: u32,
         metric: DistanceMetric,
         trigger: VectorRebuildTrigger,
         reassign_radius: Option<usize>,
         profile_compaction: bool,
+        measure_cohesion: bool,
         idx_out: &mut impl Write,
     ) -> Result<(Vec<u8>, VectorIndexBuild), KoshaError> {
         let dim = column[0].1.len();
@@ -2053,11 +2063,12 @@ impl SegmentWriter {
         }
         let mut config = vector_cluster_config_with(dim, reassign_radius);
         config.metric = spfresh_metric(metric);
-        // Phase E: start centroids (clustered merges) replace membership
-        // seeding; under half of the column covered -> from scratch.
+        // Start centroids replace membership seeding when they cover at
+        // least half the column; otherwise the membership seeds (if any)
+        // or a from-scratch build, as without them.
         let centroid_seed = centroid_seed
             .filter(|c| !c.start.is_empty() && c.covered * 2 >= len)
-            .map(|c| c.start.clone());
+            .map(|c| c.start);
         let centroid_built = match centroid_seed {
             Some(start) => {
                 let n_start = start.len();
@@ -2131,7 +2142,9 @@ impl SegmentWriter {
             }
         };
         build.postings = postings.len();
-        build.cohesion = posting_cohesion(&postings);
+        if measure_cohesion {
+            build.cohesion = posting_cohesion(&postings);
+        }
         build.imbalance_factor = kosha_vector_spfresh::posting_imbalance_factor(
             postings.iter().map(|p| p.entries.len()),
         );
@@ -2352,9 +2365,6 @@ pub struct VectorSeedPosting {
     pub dropped: usize,
 }
 
-/// One compaction input's seeds for a column, with the radius reference
-/// its column carried (see
-/// [`SegmentWriter::seed_vector_postings_with_reference`]).
 /// Start centroids for one column ([`SegmentWriter::seed_vector_centroids`]).
 #[derive(Debug, Clone, Default)]
 struct CentroidSeed {
@@ -2362,6 +2372,9 @@ struct CentroidSeed {
     covered: usize,
 }
 
+/// One compaction input's seeds for a column, with the radius reference
+/// its column carried (see
+/// [`SegmentWriter::seed_vector_postings_with_reference`]).
 #[derive(Debug, Clone, PartialEq)]
 struct SeedGroup {
     postings: Vec<VectorSeedPosting>,
@@ -2432,13 +2445,17 @@ pub struct VectorIndexBuild {
     /// from scratch; the signals above are the discarded build's (radii
     /// excepted).
     pub rebuild: Option<VectorRebuildReason>,
-    /// Built from start centroids (G2 clustered merge, phase E): how many
-    /// were given. 0 = not that path.
+    /// Built from start centroids (`KOSHA_VECTOR_COMPACTION=centroids`):
+    /// how many were given. 0 = not that path.
     pub start_centroids: usize,
     /// Partition-purity proxy: mean cosine similarity of every vector to
     /// its posting's centroid (higher = tighter postings). Cheap (one dot
     /// per vector); ranks builds of the same data, not across corpora.
+    /// Measured on compaction outputs only (0 on a flush).
     pub cohesion: f32,
+    /// Wall time of the column's index build and encode, single thread
+    /// (milliseconds).
+    pub build_ms: u64,
 }
 
 impl VectorIndexBuild {
@@ -2746,13 +2763,17 @@ pub const LIRE_ADOPT_MIN_VECTORS: usize = 1024;
 /// How compaction builds a merged segment's vector indexes (#253):
 /// `KOSHA_VECTOR_COMPACTION=lire` (the default) seeds each column from its
 /// inputs' postings and repairs them with LIRE; `rebuild` clusters every
-/// vector from scratch, as before. Either way the output is the same
-/// on-disk format every reader already reads.
+/// vector from scratch, as before; `centroids` (opt-in) starts from the
+/// inputs' centroids and assigns every vector to its exact nearest one
+/// ([`SegmentWriter::seed_vector_centroids`]), falling back to `lire` when
+/// the inputs large enough to offer centroids hold under half the column.
+/// Every mode writes the same on-disk format every reader already reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VectorCompactionMode {
     #[default]
     Lire,
     Rebuild,
+    Centroids,
 }
 
 impl VectorCompactionMode {
@@ -2766,8 +2787,11 @@ impl VectorCompactionMode {
         match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
             None | Some("") | Some("lire") => Self::Lire,
             Some("rebuild") => Self::Rebuild,
+            Some("centroids") => Self::Centroids,
             Some(other) => {
-                eprintln!("WARN: KOSHA_VECTOR_COMPACTION={other} not lire|rebuild — using lire");
+                eprintln!(
+                    "WARN: KOSHA_VECTOR_COMPACTION={other} not lire|rebuild|centroids — using lire"
+                );
                 Self::Lire
             }
         }
@@ -4796,6 +4820,7 @@ mod vector_index_v2_tests {
                 VectorRebuildTrigger::default(),
                 None,
                 false,
+                false,
                 &mut std::io::sink(),
             )
             .unwrap();
@@ -4809,6 +4834,7 @@ mod vector_index_v2_tests {
                 DistanceMetric::Cosine,
                 VectorRebuildTrigger::default(),
                 None,
+                false,
                 false,
                 &mut idx,
             )
@@ -7109,13 +7135,13 @@ fn cosine_against_unit_query(unit_q: &[f32], v: &[f32]) -> f64 {
     (d / nv).clamp(-1.0, 1.0) as f64
 }
 
-/// The clustering config every vector column's index is built with.
 /// Target posting size of a vector column's clustered index (members per
 /// posting the build aims for).
 pub fn vector_target_posting_size(dim: usize) -> usize {
     vector_cluster_config_with(dim.max(1), None).target_posting_size
 }
 
+/// The clustering config every vector column's index is built with.
 fn vector_cluster_config_with(
     dim: usize,
     reassign_radius: Option<usize>,

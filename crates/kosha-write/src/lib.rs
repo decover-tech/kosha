@@ -6002,6 +6002,7 @@ impl Indexer {
             outputs: live.outputs,
             keep_local: live.keep_local,
             vector_seeding: live.vector_seeding,
+            vector_build_paths: live.vector_build_paths,
         })
     }
 
@@ -6308,9 +6309,27 @@ impl Indexer {
         }
         let mut any_docs = false;
         let old_segment_ids = plan.input_ids();
-        let seed_vectors = vector_index
-            .unwrap_or_else(kosha_segment::VectorCompactionMode::from_env)
-            == kosha_segment::VectorCompactionMode::Lire;
+        let vector_mode =
+            vector_index.unwrap_or_else(kosha_segment::VectorCompactionMode::from_env);
+        // `lire` and `centroids` both hand the inputs' postings to the
+        // writer: `centroids` falls back to them when the inputs large
+        // enough to offer centroids hold under half the column.
+        let seed_vectors = vector_mode != kosha_segment::VectorCompactionMode::Rebuild;
+        let seed_centroids = vector_mode == kosha_segment::VectorCompactionMode::Centroids;
+        // `centroids`: start centroids gathered per input right after it is
+        // copied (its remap is final then), bounded per column by 2 x nlist
+        // x dim floats; nlist from the planned live docs, re-cut to the
+        // actual output size before the build.
+        let mut centroid_acc: HashMap<String, OutputCentroids> = HashMap::new();
+        let planned_live_docs: usize = plan
+            .inputs
+            .iter()
+            .filter(|e| !dead_inputs.contains(&e.segment_id))
+            .map(|e| {
+                let dead = tombstones.get(&e.segment_id).map_or(0, |t| t.len());
+                (e.doc_count as usize).saturating_sub(dead)
+            })
+            .sum();
         let vector_profile = if seed_vectors
             && std::env::var("KOSHA_VECTOR_COMPACTION_PROFILE").as_deref() == Ok("1")
         {
@@ -6431,6 +6450,16 @@ impl Indexer {
             if seed_vectors {
                 for (input, reader) in &readers {
                     seed_merged_vector_index(reader, &input_maps[*input], &mut writer);
+                    if seed_centroids {
+                        collect_output_centroids(
+                            reader,
+                            &input_maps[*input],
+                            0,
+                            u32::MAX,
+                            planned_live_docs,
+                            &mut centroid_acc,
+                        );
+                    }
                 }
             }
         } else if sort_by_time {
@@ -6509,6 +6538,16 @@ impl Indexer {
             if seed_vectors {
                 for (input, _, reader) in &live_inputs {
                     seed_merged_vector_index(reader, &input_maps[*input], &mut writer);
+                    if seed_centroids {
+                        collect_output_centroids(
+                            reader,
+                            &input_maps[*input],
+                            0,
+                            u32::MAX,
+                            planned_live_docs,
+                            &mut centroid_acc,
+                        );
+                    }
                 }
             }
         } else {
@@ -6546,6 +6585,16 @@ impl Indexer {
                 }
                 if seed_vectors {
                     seed_merged_vector_index(&reader, &input_maps[input], &mut writer);
+                    if seed_centroids {
+                        collect_output_centroids(
+                            &reader,
+                            &input_maps[input],
+                            0,
+                            u32::MAX,
+                            planned_live_docs,
+                            &mut centroid_acc,
+                        );
+                    }
                 }
             }
         }
@@ -6553,18 +6602,33 @@ impl Indexer {
         // No input held a live document: there is no output segment, and
         // the publish below only drops the inputs from the manifest. The
         // writer's `Drop` removes its empty output directory.
+        let mut vector_build_paths = Vec::new();
         let footer = if any_docs {
+            let mut centroids_offered: HashMap<String, usize> = HashMap::new();
+            for (field, c) in centroid_acc.drain() {
+                let (start, covered) = c.finish(next_new_seq as usize);
+                centroids_offered.insert(field.clone(), start.len());
+                writer.seed_vector_centroids(&field, start, covered);
+            }
             let vector_builds = writer.vector_index_builds();
             let footer = writer.finalize(bm25_params)?;
-            // Staleness signals of every seeded column (#464), one line
-            // each: what a KOSHA_VECTOR_REBUILD_* threshold is tuned from.
+            // One line per vector column: the staleness signals of a seeded
+            // column (#464, what a KOSHA_VECTOR_REBUILD_* threshold is tuned
+            // from), the build path and the partition-purity proxy.
             for build in vector_builds.lock().unwrap().iter() {
-                if build.lire || build.rebuild.is_some() {
-                    eprintln!(
-                        "INFO: compaction {}/{} vector field '{}': {build}",
-                        namespace.0, seg_id.0, build.field
-                    );
-                }
+                vector_build_paths.push(build.path());
+                eprintln!(
+                    "INFO: compaction {}/{} vector field '{}': {build} build_path={} \
+                     start_centroids={} centroids_offered={} cohesion={:.4} build_ms={}",
+                    namespace.0,
+                    seg_id.0,
+                    build.field,
+                    build.path(),
+                    build.start_centroids,
+                    centroids_offered.get(&build.field).copied().unwrap_or(0),
+                    build.cohesion,
+                    build.build_ms,
+                );
             }
             Some(footer)
         } else {
@@ -6720,6 +6784,7 @@ impl Indexer {
             output: output_segment_id,
             keep_local: Vec::new(),
             vector_seeding: None,
+            vector_build_paths,
         })
     }
 
@@ -9554,25 +9619,28 @@ fn seed_merged_vector_index(
     }
 }
 
-/// A clustered merge input contributes start centroids to an output only
-/// when its vector column holds at least this many vectors (8 x
+/// A compaction input contributes start centroids
+/// (`KOSHA_VECTOR_COMPACTION=centroids`) only when its vector column holds
+/// at least this many vectors (8 x
 /// [`kosha_segment::LIRE_ADOPT_MIN_VECTORS`], >= ~64 postings). A
 /// flush-sized input's postings each mix many of the data's clusters, so
 /// its centroids are poor starts (harness, 100K, 256 clusters: L0 -> L1
 /// from 1-1.5K-vector flushes seeded by their centroids 0.53 recall@5%,
-/// from scratch 0.68); an output mostly fed by such inputs is clustered
-/// from scratch.
+/// from scratch 0.68; diag-layout-knn-recall / G2 phase E 64fb67ba). An
+/// output mostly fed by such inputs keeps the `lire` build.
 pub(crate) const CENTROID_SEED_MIN_SOURCE_VECTORS: u64 =
     8 * kosha_segment::LIRE_ADOPT_MIN_VECTORS as u64;
 
-/// Start centroids for one vector column of one clustered merge output,
-/// gathered over its contributors ([`collect_output_centroids`]).
+/// Start centroids for one vector column of one merge output, gathered
+/// over its inputs ([`collect_output_centroids`]).
 #[derive(Debug, Default)]
 pub(crate) struct OutputCentroids {
     /// (members of the posting in this output, its centroid), pruned to
     /// the `nlist` heaviest.
     candidates: Vec<(usize, Vec<f32>)>,
     nlist: usize,
+    /// The column's target posting size (members per posting).
+    target: usize,
     /// Vectors of this output held by the contributing (large enough)
     /// inputs' postings.
     covered: usize,
@@ -9585,8 +9653,10 @@ impl OutputCentroids {
         self.candidates.truncate(self.nlist);
     }
 
-    /// The start centroids (heaviest first) and the covered count.
-    pub(crate) fn finish(mut self) -> (Vec<Vec<f32>>, usize) {
+    /// The start centroids (heaviest first, `ceil(output_docs / target
+    /// posting size)` of them at most) and the covered count.
+    pub(crate) fn finish(mut self, output_docs: usize) -> (Vec<Vec<f32>>, usize) {
+        self.nlist = output_docs.div_ceil(self.target).max(1);
         self.prune();
         (
             self.candidates.into_iter().map(|(_, c)| c).collect(),
@@ -9595,27 +9665,24 @@ impl OutputCentroids {
     }
 }
 
-/// Phase E: start centroids for one output of a clustered merge (G2,
-/// several outputs cut by key), from one contributing input.
-/// `global[old_doc_seq]` is the doc's position in the merge's global
-/// sequence (`u32::MAX` = not copied, or not reached yet); the output
-/// holds `start..end`.
+/// Start centroids for one merge output from one input
+/// (`KOSHA_VECTOR_COMPACTION=centroids`). `global[old_doc_seq]` is the
+/// doc's position in the merge's output sequence (`u32::MAX` = not
+/// copied); the output holds `start..end`, about `output_docs` documents.
 ///
 /// Each of the input's postings with members in this output offers its
 /// centroid, weighted by those members; per column only the `nlist =
-/// ceil(output docs / target_posting_size)` heaviest are kept (bounded:
+/// ceil(output_docs / target_posting_size)` heaviest are kept (bounded:
 /// at most 2 x nlist x dim floats held while gathering). The writer then
 /// assigns every output vector to its exact nearest start centroid and
 /// refines ([`kosha_segment::SegmentWriter::seed_vector_centroids`]).
-/// Unlike seeding by membership, nothing depends on how a posting's
-/// members split across outputs, so a key unrelated to the vectors costs
-/// no partition quality (diag-layout-knn-recall §4/§7). Inputs under
-/// [`CENTROID_SEED_MIN_SOURCE_VECTORS`] offer nothing.
+/// Inputs under [`CENTROID_SEED_MIN_SOURCE_VECTORS`] offer nothing.
 pub(crate) fn collect_output_centroids(
     reader: &kosha_segment::SegmentReader,
     global: &[u32],
     start: u32,
     end: u32,
+    output_docs: usize,
     acc: &mut HashMap<String, OutputCentroids>,
 ) {
     let Some(fields) = reader.footer().vector_fields.clone() else {
@@ -9638,7 +9705,7 @@ pub(crate) fn collect_output_centroids(
                 continue;
             }
         };
-        add_layout_centroids(&meta.name, &layout, global, start, end, acc);
+        add_layout_centroids(&meta.name, &layout, global, start, end, output_docs, acc);
     }
 }
 
@@ -9656,13 +9723,18 @@ pub(crate) fn add_layout_centroids(
     global: &[u32],
     start: u32,
     end: u32,
+    // About how many documents the output holds: `end - start` for a
+    // clustered output cut by key; the planned live docs for a plain merge
+    // (re-cut to the actual size in [`OutputCentroids::finish`]).
+    output_docs: usize,
     acc: &mut HashMap<String, OutputCentroids>,
 ) {
     let target = kosha_segment::vector_target_posting_size(layout.dim).max(1);
     let slot = acc
         .entry(field.to_string())
         .or_insert_with(|| OutputCentroids {
-            nlist: ((end - start) as usize).div_ceil(target).max(1),
+            nlist: output_docs.div_ceil(target).max(1),
+            target,
             ..OutputCentroids::default()
         });
     for p in &layout.postings {
@@ -9769,6 +9841,31 @@ pub fn apply_filter_delete(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `centroids` mode: the gathered start centroids are the heaviest
+    /// (most members in the output), cut to `ceil(output docs / target
+    /// posting size)` at the end; `covered` counts every member offered.
+    #[test]
+    fn output_centroids_keep_the_heaviest_nlist() {
+        let mut c = OutputCentroids {
+            nlist: 2,
+            target: 64,
+            ..OutputCentroids::default()
+        };
+        for (w, x) in [(5usize, 1.0f32), (50, 2.0), (7, 3.0), (40, 4.0), (1, 5.0)] {
+            c.covered += w;
+            c.candidates.push((w, vec![x]));
+            if c.candidates.len() >= 2 * c.nlist {
+                c.prune();
+            }
+        }
+        // Pruned at 2 x nlist while gathering: (50, 40) survive the first
+        // cut, then (1) joins. 100 output docs / 64 -> 2 kept, heaviest
+        // first.
+        let (start, covered) = c.finish(100);
+        assert_eq!(start, vec![vec![2.0], vec![4.0]]);
+        assert_eq!(covered, 103);
+    }
     use kosha_core::{DocumentId, Field, FilterClause};
 
     fn live_records(
@@ -11586,7 +11683,13 @@ mod tests {
                 .map(|p| (p.centroid, p.doc_seqs))
                 .collect()
         }
-        for mode in [VectorCompactionMode::Lire, VectorCompactionMode::Rebuild] {
+        // `centroids` with a 2,000-vector input (< CENTROID_SEED_MIN_SOURCE_VECTORS)
+        // offers no centroid and keeps the `lire` build.
+        for mode in [
+            VectorCompactionMode::Lire,
+            VectorCompactionMode::Rebuild,
+            VectorCompactionMode::Centroids,
+        ] {
             let dir = std::env::temp_dir().join(format!(
                 "kosha-lire-compact-{mode:?}-{}",
                 std::process::id()
@@ -11641,8 +11744,13 @@ mod tests {
                 .iter()
                 .filter(|(c, _)| merged.iter().any(|(m, _)| same(m, c)))
                 .count();
+            let expected_path = match mode {
+                VectorCompactionMode::Rebuild => "scratch",
+                _ => "lire",
+            };
+            assert_eq!(result.vector_build_paths, vec![expected_path], "{mode:?}");
             match mode {
-                VectorCompactionMode::Lire => assert!(
+                VectorCompactionMode::Lire | VectorCompactionMode::Centroids => assert!(
                     reused * 2 >= input.len(),
                     "lire reused only {reused} of {} input postings",
                     input.len()
