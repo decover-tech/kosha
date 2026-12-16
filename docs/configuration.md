@@ -982,6 +982,18 @@ that, so a rolling upgrade with mixed peers works.
 | `KOSHA_METRICS_TENANT_LABELS` | `on` (or `true`, `1`) adds a `tenant` label to `kosha_tenant_rejections_total` and the `kosha_cache_*` families (#342). One series per tenant and reason (or cache), and it publishes tenant ids to whoever can scrape. See `metrics.md` | off | flag |
 | `KOSHA_SLOW_SEARCH_LOG_MS` | A search prints its `search timing:` log line (per-phase ms, S3 fetches, kNN counters) only when the larger of its `total_ms` (sum of the phases: `view_ms`, the search's own view resolution including a strong read's `publication_wait_ms`, then the scored phases) and `wall_ms` (the handler's wall time up to the built response) is at least this. Result-cache hits never print it. An msearch's queries share one view, so their lines log `view_ms=0.0 publication_wait_ms=0.0 view=shared` and the batch prints one `msearch view:` line (`view_ms`, `publication_wait_ms`) under the same threshold. `0` prints it for every search, as before; set it when a bench or eval reads those lines. Read once in `main.rs` (`slow_search_log_ms`); an unparseable value logs one `WARN:` at startup and falls back to the default | `1000` | ms |
 
+### Test-branch instrumentation (`perf/latency-instrumentation` only)
+
+Observability only: none of these changes what the server does. See the test-branch sections of
+[`metrics.md`](metrics.md).
+
+| Variable | Purpose | Default | Units |
+| --- | --- | --- | --- |
+| `KOSHA_INSTR_OPEN_STATE_LOG_SECS` | Interval of the `instr: event=segment_open_state` log line (ledger, RSS, top 5 namespaces by resident segment-cache bytes); `0` turns it off | `60` | s |
+| `KOSHA_INSTR_PEAK_SAMPLE_MS` | Interval of the memory peak sampler behind `kosha_instr_memory_peak_bytes` / `kosha_instr_memory_high_water_bytes`; `0` turns the sampler off (the gauges then hold only the value read at each scrape) | `250` | ms |
+| `KOSHA_INSTR_NAMESPACE_PREFIX` | Namespaces whose internal `tenant/namespace` id starts with this get namespace-labelled layout gauges (`kosha_instr_namespace_*`). Unset or empty: no namespace-labelled series | unset | string |
+| `KOSHA_INSTR_NAMESPACE_MAX` | At most this many namespaces (largest by segment count) under the prefix get those series | `20` | count |
+
 ## Roles
 
 `KOSHA_ROLE` decides what a pod does (#254, `crates/kosha-server/src/role.rs`). An explicit role

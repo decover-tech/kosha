@@ -4768,7 +4768,9 @@ impl Indexer {
     ) -> Result<(), KoshaError> {
         let started = Instant::now();
         let mut planned = (0usize, 0usize);
+        let in_progress = instr::FlushInProgress::start();
         let result = self.flush_pass_inner(namespace, handle, wal_through, &mut planned);
+        drop(in_progress);
         if let (Ok(()), Some(observer)) = (&result, self.observer.get()) {
             let (segments, documents) = planned;
             if segments > 0 {
@@ -5131,6 +5133,9 @@ impl Indexer {
         let result = writer
             .finalize(bm25_params)
             .map(|footer| (footer, segment_dir_bytes(&seg_dir)));
+        if let Ok((_, Some(bytes))) = &result {
+            instr::record_flushed_segment(*bytes);
+        }
         (seg_id, docs, result)
     }
 

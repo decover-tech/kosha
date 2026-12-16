@@ -104,6 +104,7 @@ mod hydration_budget;
 mod id_index_fetch_tests;
 mod ingest_stats;
 mod instr_metrics;
+mod instr_obs;
 mod internal_tls;
 mod ip_allowlist;
 mod jwt_auth;
@@ -6194,6 +6195,7 @@ impl AppState {
         upload: impl Fn(&kosha_core::Manifest) -> Result<(), KoshaError>,
     ) -> Result<(), KoshaError> {
         let mut rebases = 0;
+        let _instr_publishing = instr_obs::InProgress::start(instr_obs::Work::Publish);
         loop {
             let snapshot_at = Instant::now();
             let Some((expected_version, manifest)) = self.indexer.prepare_publication(ns)? else {
@@ -6264,6 +6266,7 @@ impl AppState {
                     // acknowledged locally (WAL not reclaimed).
                     fail::fail_point!("publish.after_cas_before_ack");
                     self.indexer.acknowledge_manifest(ns, &manifest)?;
+                    instr_obs::note_published(&ns.0, snapshot_at);
                     self.publication_lag
                         .published(ns, snapshot_at, self.publication_behind(ns));
                     self.maintain_namespace_centroids(ns, &manifest);
@@ -6318,6 +6321,7 @@ impl AppState {
                         )
                     })? == kosha_write::RebaseOutcome::Adopted
                     {
+                        instr_obs::note_published(&ns.0, snapshot_at);
                         self.publication_lag.published(
                             ns,
                             snapshot_at,
@@ -7105,6 +7109,7 @@ impl AppState {
             }
             let paths: Vec<String> = chunk.into_iter().map(|(path, _size)| path).collect();
             let t_chunk = Instant::now();
+            let _purpose = instr_obs::s3_purpose_if_unset(instr_obs::S3Purpose::Hydrate);
             let results = s3.read_many(&paths, concurrency, Some(&self.hydration_budget), request);
             // Aggregate per-file timing into the cold-read "next lever"
             // instrument (plan Tier 1 O13): rank-orders GET vs write vs
@@ -7237,6 +7242,7 @@ impl AppState {
         }
         let sidecars = doc_store_sidecars_missing(seg_paths, with_offsets);
         if !sidecars.is_empty() {
+            let _purpose = instr_obs::s3_purpose(instr_obs::S3Purpose::Sidecar);
             let (f, b) = self.ensure_files_local(&sidecars, "doc_store.offsets", request);
             files += f;
             bytes += b;
@@ -7265,6 +7271,7 @@ impl AppState {
         if wanted.is_empty() {
             return (0, 0);
         }
+        let _purpose = instr_obs::s3_purpose(instr_obs::S3Purpose::Sidecar);
         let (files, bytes) = self.ensure_files_local(&wanted, "doc_store.offsets", request);
         instr_metrics::record_sidecar_refetch(wanted.len(), bytes);
         eprintln!(
@@ -8115,6 +8122,7 @@ impl AppState {
         let (mut files, mut bytes) = (0usize, 0u64);
         if !fetch.is_empty() {
             let keys: Vec<String> = fetch.iter().map(|(_, key)| key.clone()).collect();
+            let _purpose = instr_obs::s3_purpose(instr_obs::S3Purpose::TermMaxima);
             for (key, result) in s3.read_many(
                 &keys,
                 self.scoring_hydrate_concurrency,
@@ -9975,6 +9983,12 @@ impl AppState {
                 )
             };
             request.hold_spans(p.held);
+            instr_obs::record_s3(
+                false,
+                instr_obs::S3Purpose::PostingsSpan,
+                p.dict_gets + p.posting_gets,
+                p.dict_bytes + p.posting_bytes,
+            );
             outcome.rounds += p.dict_rounds + p.posting_rounds;
             outcome.bytes_fetched += p.dict_bytes + p.posting_bytes;
             outcome.missing.extend(p.dict_missing);
@@ -11832,6 +11846,7 @@ fn main() {
     state.spawn_ingest_placement_loop();
     state.spawn_pinned_pool_loop();
     instr_metrics::spawn_open_state_reporter(&state);
+    instr_obs::spawn_peak_sampler(&state);
     state.spawn_manifest_refresher();
     #[cfg(feature = "s3")]
     state.spawn_background_durability_sweep();
@@ -12677,6 +12692,7 @@ fn handle_metrics(state: &AppState, headers: &HashMap<String, String>) -> String
     #[cfg(not(feature = "s3"))]
     let segment_checksum_failures = 0u64;
     instr_metrics::set_ledger(state.searcher.ledger_figures());
+    instr_obs::on_scrape(state);
     let body = state.metrics.render(&metrics::Scrape {
         search_queue_depth: state.search_semaphore.waiters() as u64,
         nvme_cache_bytes: state.cache.total_size(),
@@ -13278,8 +13294,14 @@ fn admit_search_memory(
 fn observe_search(state: &AppState, run: impl FnOnce(&SearchObservation) -> String) -> String {
     let started = Instant::now();
     let observation = SearchObservation::default();
+    instr_obs::take_current_search();
     let response = run(&observation);
     let outcome = metrics::SearchOutcome::classify(&response, observation.shed.get());
+    if let (Some((kind, strong)), metrics::SearchOutcome::Ok) =
+        (instr_obs::take_current_search(), outcome)
+    {
+        instr_obs::record_search_latency(kind, strong, started.elapsed().as_secs_f64());
+    }
     // Usage (#348): only a search that answered is metered.
     if let (Some(meter), Some(ns), metrics::SearchOutcome::Ok) = (
         state.usage.as_ref(),
@@ -15660,6 +15682,7 @@ fn index_into_with(
     }
 
     write_metrics.server_stage(ingest_stats::ServerStage::Total, started.elapsed());
+    instr_obs::note_ack(&ns.0, false);
     Ok(count)
 }
 
@@ -17898,6 +17921,10 @@ fn search_post_in(
     if let Err(e) = query.validate() {
         return search_error_response(&e);
     }
+    instr_obs::set_current_search(
+        instr_obs::classify(&query),
+        consistency == unindexed::Consistency::Strong,
+    );
     // Enforce document- and field-level security (#991) BEFORE result-cache
     // keying so restricted and unrestricted principals never share cache rows.
     if let Some(principal) = authz::current_principal() {
@@ -18500,6 +18527,7 @@ fn search_post_in(
                 result.knn_degraded_segments.unwrap_or(0),
             );
             state.metrics.record_topk_segments(&phases);
+            instr_obs::record_search_segments(&phases);
             record_filter_field_stats(
                 state,
                 &ns,
@@ -19250,6 +19278,10 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
         Ok(v) => v,
         Err(e) => return api_error(ErrorCode::InvalidArgument, &e),
     };
+    instr_obs::set_current_search(
+        instr_obs::classify(&query),
+        consistency == unindexed::Consistency::Strong,
+    );
     // Shared, not copied: see `Indexer::manifest_shared`. A sharded
     // namespace (#207) is searched through one merged view of its shards.
     // Under strong consistency `view.search` is the manifest plus the
@@ -19470,6 +19502,7 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
                 result.knn_degraded_segments.unwrap_or(0),
             );
             state.metrics.record_topk_segments(&phases);
+            instr_obs::record_search_segments(&phases);
             record_filter_field_stats(state, &ns, manifest, &query, &phases, result.total_hits);
             state.record_search_access(&ns, manifest, &query, &phases, &hydration);
             state.record_cache_reads(&ns, manifest, &query, &phases, cache_read_at);
@@ -23138,6 +23171,7 @@ fn run_compaction_job(
     let outcome = compaction_pass(state, ns, opts, job_id);
     let version = state.indexer.manifest_version(ns).unwrap_or(0);
     let elapsed_ms = started.elapsed().as_millis();
+    instr_obs::record_compaction_job(started.elapsed(), outcome.is_ok());
     match &outcome {
         Ok(o) => println!(
             "compaction: job={job_id} ns={} mode={mode} merged={} segments {}→{} \
@@ -23451,6 +23485,7 @@ fn compaction_pass(
     opts: kosha_write::CompactOptions,
     job_id: &str,
 ) -> Result<compaction_sched::PassOutcome, PassError> {
+    instr_obs::set_compaction_job(job_id);
     compaction_pass_with(state, state, ns, opts, |progress| {
         state.compaction.progress(job_id, progress);
     })
@@ -23581,6 +23616,7 @@ fn compaction_pass_with(
         // group beside it (`compaction_memory`).
         let mut plan = plan;
         let planned_inputs = plan.inputs.len();
+        let admit_started = Instant::now();
         let _memory = match state.compaction_memory.admit_group(
             &manifest,
             &mut plan,
@@ -23626,15 +23662,63 @@ fn compaction_pass_with(
             .map(|e| manifest.segment_dir(&state.data_dir, ns, &e.segment_id))
             .collect();
         drop(manifest);
+        // instr: one `compaction_job` line + counters per group.
+        let admission_wait_ms = admit_started.elapsed().as_secs_f64() * 1e3;
+        let instr_job = instr_obs::compaction_job();
+        let instr_legacy = layout_learner::legacy_input_bytes(&plan, sizes);
+        let instr_kind = layout_learner::job_kind(&plan, instr_legacy);
+        let instr_input_bytes: u64 = plan
+            .inputs
+            .iter()
+            .filter_map(|e| sizes.get(&e.segment_id))
+            .sum();
+        let instr_group = |outcome: &'static str,
+                           outputs: usize,
+                           output_bytes: u64,
+                           hydrate_ms: f64,
+                           merge_ms: f64,
+                           publish_ms: f64| {
+            instr_obs::record_compaction_group(&instr_obs::CompactionGroup {
+                namespace: &ns.0,
+                job: &instr_job,
+                kind: instr_kind,
+                level: plan.layout.as_ref().map(|l| l.target_level),
+                layout_mode: match plan.layout.as_ref().map(|l| l.kind) {
+                    None => "plain",
+                    Some(kosha_write::layout_compaction::PlanKind::Arrival) => "arrival",
+                    Some(kosha_write::layout_compaction::PlanKind::Merge) => "levelled",
+                    Some(kosha_write::layout_compaction::PlanKind::Move) => "move",
+                },
+                planned_inputs,
+                inputs: plan.inputs.len(),
+                input_bytes: instr_input_bytes,
+                outputs,
+                output_bytes,
+                legacy_bytes: instr_legacy,
+                memory_reserved: _memory.as_ref().map_or(0, |r| r.bytes()),
+                memory_budget: _memory.as_ref().map_or(0, |r| r.budget()),
+                admission_wait_ms,
+                hydrate_ms,
+                merge_ms,
+                publish_ms,
+                outcome,
+            })
+        };
+        let _instr_merging = instr_obs::InProgress::start(instr_obs::Work::Merge);
+        let _instr_rewriting =
+            (instr_legacy > 0).then(|| instr_obs::InProgress::start(instr_obs::Work::Rewrite));
 
         // Hydrate only this group, in one fanned-out batch (see
         // `ensure_segments_local`). Compaction rewrites segments, so it
         // must preserve vectors.
+        let hydrate_started = Instant::now();
         let local_before = group_bytes(&paths);
         if !paths.is_empty() {
+            let _purpose = instr_obs::s3_purpose(instr_obs::S3Purpose::CompactionInput);
             storage.hydrate(&paths);
         }
         let local_inputs = group_bytes(&paths);
+        let hydrate_ms = hydrate_started.elapsed().as_secs_f64() * 1e3;
         outcome.bytes_hydrated += local_inputs.saturating_sub(local_before);
         for path in &paths {
             if !path.exists() {
@@ -23648,12 +23732,27 @@ fn compaction_pass_with(
         }
 
         let merge_started = Instant::now();
-        let result = state
-            .indexer
-            .compact_planned(ns, &plan)
-            .map_err(|e| format!("compaction error: {e}"))?;
+        let result = state.indexer.compact_planned(ns, &plan).map_err(|e| {
+            instr_group(
+                "merge_error",
+                0,
+                0,
+                hydrate_ms,
+                merge_started.elapsed().as_secs_f64() * 1e3,
+                0.0,
+            );
+            format!("compaction error: {e}")
+        })?;
         let merge_elapsed = merge_started.elapsed();
         if !result.merged {
+            instr_group(
+                "not_merged",
+                0,
+                0,
+                hydrate_ms,
+                merge_elapsed.as_secs_f64() * 1e3,
+                0.0,
+            );
             // Hydration failed for all but one input, or a concurrent
             // manifest change removed an input. Re-planning would pick the
             // same group again. Neither means there is nothing to merge, so
@@ -23672,12 +23771,27 @@ fn compaction_pass_with(
         // writer lease), while coordinating with peer indexers via its
         // per-namespace compaction lease (#254).
         fail::fail_point!("compaction.before_publish");
-        let publish = if state.role == role::Role::Indexer {
-            state.publish_namespace_unfenced(ns)
-        } else {
-            state.publish_namespace(ns)
+        let publish_started = Instant::now();
+        let publish = {
+            let _purpose = instr_obs::s3_purpose(instr_obs::S3Purpose::CompactionOutput);
+            if state.role == role::Role::Indexer {
+                state.publish_namespace_unfenced(ns)
+            } else {
+                state.publish_namespace(ns)
+            }
         };
-        publish.map_err(|e| format!("publication failed: {e}"))?;
+        let publish_ms = publish_started.elapsed().as_secs_f64() * 1e3;
+        publish.map_err(|e| {
+            instr_group(
+                "publish_error",
+                result.outputs.len(),
+                0,
+                hydrate_ms,
+                merge_elapsed.as_secs_f64() * 1e3,
+                publish_ms,
+            );
+            format!("publication failed: {e}")
+        })?;
 
         // A clustered merge (G2 phase B) may write several outputs.
         let output_sizes: Vec<(kosha_core::SegmentId, u64)> = result
@@ -23691,6 +23805,14 @@ fn compaction_pass_with(
             })
             .collect();
         let output_bytes: u64 = output_sizes.iter().map(|(_, b)| *b).sum();
+        instr_group(
+            "ok",
+            result.outputs.len(),
+            output_bytes,
+            hydrate_ms,
+            merge_elapsed.as_secs_f64() * 1e3,
+            publish_ms,
+        );
         if opts.policy.layout.enabled {
             layout_learner::record_compaction(output_bytes, merge_elapsed);
             let sizes = sizes_now(&cached_sizes);
@@ -24972,6 +25094,8 @@ fn search_timing_line(
     if view.shared {
         knn_rescore.push_str(" view=shared");
     }
+    // instr: kind, consistency, segment outcomes and work in progress.
+    knn_rescore.push_str(&instr_obs::timing_suffix(phases));
     format!(
         "search timing: ns={} total_ms={:.1} wall_ms={:.1} view_ms={:.1} \
          publication_wait_ms={:.1} hydrate_ms={:.1} hydrate_files={} \

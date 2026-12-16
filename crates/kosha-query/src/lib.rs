@@ -997,6 +997,7 @@ impl TrackedSegment {
     /// segment's columns (see [`kosha_core::check_filter`]).
     fn filter_set(&self, key: &str, clause: &FilterClause) -> Result<Arc<DocSet>, KoshaError> {
         if let Some(set) = self.filter_sets.lock().unwrap().get(key) {
+            instr::record_filter_set_hit();
             return Ok(Arc::clone(set));
         }
         // Evaluated outside the lock: two requests racing on a new filter
@@ -1004,12 +1005,33 @@ impl TrackedSegment {
         // making every other request for this segment wait behind a scan.
         // Columnar segments answer from term bitmaps and zone maps; legacy
         // `filters.bin` segments scan rows (`SegmentReader::evaluate_filter`).
-        let set = Arc::new(self.reader.evaluate_filter(clause)?);
+        let set = match self.reader.evaluate_filter(clause) {
+            Ok(set) => Arc::new(set),
+            Err(e) => {
+                instr::record_filter_set_miss_uncached();
+                return Err(e);
+            }
+        };
         let mut cache = self.filter_sets.lock().unwrap();
+        let mut cleared = (0u64, 0u64);
         if cache.len() >= MAX_FILTER_SETS_PER_SEGMENT {
+            cleared = (
+                cache.len() as u64,
+                cache
+                    .iter()
+                    .map(|(k, s)| instr::filter_set_bytes(k, s.universe()))
+                    .sum(),
+            );
             cache.clear();
         }
-        cache.insert(key.to_string(), Arc::clone(&set));
+        let bytes = instr::filter_set_bytes(key, set.universe());
+        let replaced = cache.insert(key.to_string(), Arc::clone(&set));
+        instr::record_filter_set_insert(bytes, cleared);
+        if replaced.is_some() {
+            // A racing request inserted the same key first: one set replaced
+            // the other, so the resident figure counts it once.
+            instr::record_filter_sets_dropped(1, bytes);
+        }
         Ok(set)
     }
 }
@@ -1108,6 +1130,13 @@ impl Drop for TrackedSegment {
     fn drop(&mut self) {
         self.ledger
             .release_live(&self.tenant, *self.bytes.get_mut());
+        if let Ok(sets) = self.filter_sets.get_mut() {
+            let bytes = sets
+                .iter()
+                .map(|(k, s)| instr::filter_set_bytes(k, s.universe()))
+                .sum();
+            instr::record_filter_sets_dropped(sets.len() as u64, bytes);
+        }
     }
 }
 
@@ -4381,6 +4410,7 @@ impl TermMaximaCache {
     fn insert(&self, key: (String, String), value: Arc<TrackedMaxima>) {
         let size = term_maxima_entry_bytes(&key, &value);
         if size > self.max_bytes {
+            instr::record_term_maxima(instr::TermMaximaEvent::TooLarge, 0);
             return;
         }
         let mut inner = self.inner.lock().unwrap();
@@ -4393,8 +4423,10 @@ impl TermMaximaCache {
             };
             if let Some((_, _, old)) = inner.map.remove(&lru) {
                 inner.bytes -= old;
+                instr::record_term_maxima(instr::TermMaximaEvent::Evict, old as u64);
             }
         }
+        instr::record_term_maxima(instr::TermMaximaEvent::Insert, size as u64);
         inner.tick += 1;
         let tick = inner.tick;
         inner.bytes += size;
@@ -9798,6 +9830,15 @@ pub struct SearchPhaseStats {
     /// `time_bounds` / clustering-key bounds (`ManifestEntry::key_bounds`,
     /// G3) ruled the filter out before the footer was read.
     pub segments_pruned_by_range: usize,
+    /// instr: of `segments_pruned_by_range`, those the manifest entry's
+    /// `time_bounds` ruled out (#702) before the footer was read.
+    pub segments_pruned_by_time: usize,
+    /// instr: of `segments_pruned_by_range`, the rest: clustering-key bounds
+    /// (G3) at the manifest, or footer column stats.
+    pub segments_pruned_by_key: usize,
+    /// instr: segments ruled out before opening by the footer's filter or
+    /// term blooms (not counted in `segments_pruned_by_range`).
+    pub segments_pruned_by_bloom: usize,
     /// Segments that answered an `_id`-ordered filter-only page by seeking
     /// their id-valued column to the cursor (see [`IdOrderPlan`]) instead
     /// of collecting every match.
@@ -9946,6 +9987,12 @@ struct OpenStatsCollector {
     wand_ceiling_summaries: AtomicUsize,
     /// See [`SearchPhaseStats::segments_pruned_by_range`].
     segments_pruned_by_range: AtomicUsize,
+    /// See [`SearchPhaseStats::segments_pruned_by_time`].
+    segments_pruned_by_time: AtomicUsize,
+    /// See [`SearchPhaseStats::segments_pruned_by_key`].
+    segments_pruned_by_key: AtomicUsize,
+    /// See [`SearchPhaseStats::segments_pruned_by_bloom`].
+    segments_pruned_by_bloom: AtomicUsize,
     /// See [`SearchPhaseStats::id_order_segments`].
     id_order_segments: AtomicUsize,
     /// See [`SearchPhaseStats::id_order_docs_visited`].
@@ -10179,6 +10226,22 @@ impl Searcher {
         self.segment_cache.total_bytes.load(Ordering::Relaxed)
     }
 
+    /// instr: entries in the parsed-segment cache now (takes its lock).
+    pub fn segment_cache_len(&self) -> usize {
+        self.segment_cache.entries.lock().unwrap().len()
+    }
+
+    /// instr: term-maxima sidecar cache counters plus its bytes and entries
+    /// now (takes its lock).
+    pub fn term_maxima_cache_stats(&self) -> instr::TermMaximaCacheStats {
+        let mut s = instr::term_maxima_counters();
+        let inner = self.term_maxima.inner.lock().unwrap();
+        s.bytes = inner.bytes as u64;
+        s.entries = inner.map.len() as u64;
+        s.max_bytes = self.term_maxima.max_bytes as u64;
+        s
+    }
+
     /// instr: the memory ledger's figures now.
     pub fn ledger_figures(&self) -> instr::LedgerFigures {
         let st = self.ledger.state.lock().unwrap();
@@ -10396,9 +10459,17 @@ impl Searcher {
     ) -> Option<Arc<TrackedMaxima>> {
         let key = (namespace.0.clone(), entry.segment_id.0.clone());
         if let Some(hit) = self.term_maxima.get(&key) {
+            instr::record_term_maxima(instr::TermMaximaEvent::Hit, 0);
             return Some(hit);
         }
-        let summary = kosha_segment::term_maxima::TermMaxima::read(dir).ok()??;
+        let Some(summary) = kosha_segment::term_maxima::TermMaxima::read(dir)
+            .ok()
+            .flatten()
+        else {
+            instr::record_term_maxima(instr::TermMaximaEvent::Absent, 0);
+            return None;
+        };
+        instr::record_term_maxima(instr::TermMaximaEvent::Miss, 0);
         // A merged sharded view (#207) lists a shard's segment under an id
         // carrying the shard's path; the sidecar keeps the local id.
         let own_id = kosha_core::sharding::split_merged_segment_id(&entry.segment_id)
@@ -13397,6 +13468,16 @@ impl Searcher {
             open_stats
                 .segments_pruned_by_range
                 .fetch_add(1, Ordering::Relaxed);
+            // instr: time bounds or (otherwise) clustering-key bounds.
+            if query.manifest_entry_pruned_by_time_bounds(manifest.effective_time_field(), entry) {
+                open_stats
+                    .segments_pruned_by_time
+                    .fetch_add(1, Ordering::Relaxed);
+            } else {
+                open_stats
+                    .segments_pruned_by_key
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             return Ok(None);
         }
 
@@ -13413,11 +13494,21 @@ impl Searcher {
                         open_stats
                             .segments_pruned_by_range
                             .fetch_add(1, Ordering::Relaxed);
+                        open_stats
+                            .segments_pruned_by_key
+                            .fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        open_stats
+                            .segments_pruned_by_bloom
+                            .fetch_add(1, Ordering::Relaxed);
                     }
                     return Ok(None);
                 }
                 if let Some(mode) = term_prune {
                     if !segment_may_match_query_terms(analysis, mode, footer) {
+                        open_stats
+                            .segments_pruned_by_bloom
+                            .fetch_add(1, Ordering::Relaxed);
                         return Ok(None);
                     }
                 }
@@ -18610,6 +18701,13 @@ impl Searcher {
                 open_stats
                     .segments_pruned_by_range
                     .store(0, Ordering::Relaxed);
+                for c in [
+                    &open_stats.segments_pruned_by_time,
+                    &open_stats.segments_pruned_by_key,
+                    &open_stats.segments_pruned_by_bloom,
+                ] {
+                    c.store(0, Ordering::Relaxed);
+                }
                 open_stats.and_join_early_exits.store(0, Ordering::Relaxed);
                 open_stats
                     .and_join_members_past_cap
@@ -18669,6 +18767,12 @@ impl Searcher {
                 .load(Ordering::Relaxed);
         phase_stats.segments_pruned_by_range =
             open_stats.segments_pruned_by_range.load(Ordering::Relaxed);
+        phase_stats.segments_pruned_by_time =
+            open_stats.segments_pruned_by_time.load(Ordering::Relaxed);
+        phase_stats.segments_pruned_by_key =
+            open_stats.segments_pruned_by_key.load(Ordering::Relaxed);
+        phase_stats.segments_pruned_by_bloom =
+            open_stats.segments_pruned_by_bloom.load(Ordering::Relaxed);
         phase_stats.id_order_segments = open_stats.id_order_segments.load(Ordering::Relaxed);
         phase_stats.id_order_docs_visited =
             open_stats.id_order_docs_visited.load(Ordering::Relaxed);
