@@ -8692,8 +8692,91 @@ fn knn_filter_budget_max_scale() -> f64 {
     })
 }
 
+/// Indexed vectors of `field` in `reader`, never more than `docs` (its
+/// `doc_count`); `docs` when the footer does not record the count.
+fn knn_column_vectors(reader: &SegmentReader, field: &str, docs: u32) -> u64 {
+    reader
+        .vector_field_count(field)
+        .map_or(docs, |count| count.min(docs)) as u64
+}
+
+/// Live share of a column's `vectors` in a segment of `docs` documents
+/// with `deleted` tombstones: a fully deleted, uncompacted segment holds
+/// nothing a probe could return, so it must not dilute the selectivity.
+fn live_vectors(vectors: u64, docs: u32, deleted: usize) -> u64 {
+    if docs == 0 {
+        return vectors;
+    }
+    let live = u64::from(docs).saturating_sub(deleted as u64);
+    vectors * live / u64::from(docs)
+}
+
+/// Default of `KOSHA_KNN_PRUNED_SELECTIVITY_MAX_WIDEN`: 1, so the
+/// selectivity is measured over the probed segments only, as before.
+pub const DEFAULT_KNN_PRUNED_SELECTIVITY_MAX_WIDEN: f64 = 1.0;
+
+/// `KOSHA_KNN_PRUNED_SELECTIVITY_MAX_WIDEN`: see
+/// [`filtered_knn_selectivity`]. Values below 1 or unparseable: default.
+fn knn_pruned_selectivity_max_widen_from_env() -> f64 {
+    std::env::var("KOSHA_KNN_PRUNED_SELECTIVITY_MAX_WIDEN")
+        .ok()
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|f| f.is_finite() && *f >= 1.0)
+        .unwrap_or(DEFAULT_KNN_PRUNED_SELECTIVITY_MAX_WIDEN)
+}
+
+/// The selectivity [`filtered_knn_budget`] widens a filtered kNN's budget
+/// by (#252).
+///
+/// `probed`: `(passing, vectors)` of each probed segment. `unprobed`:
+/// the same, summed over the segments with a probeable column the plan
+/// does not probe — footer-pruned, nothing passes, or exact by the 1%
+/// rule. Main measured `s_probed` over `probed` alone.
+///
+/// Why the unprobed segments matter. The budget is `fraction x probed
+/// postings x min(1/s, max_scale)`. With `M` passing vectors over the
+/// probed postings `Cp`, each holds `M / Cp` of them, so the passing
+/// candidates examined are `fraction x M x min(1/s, max_scale)`: `Cp`
+/// cancels. Measured over the probed segments only, `s` rises with every
+/// segment dropped, so a filter whose matches sit in a few segments
+/// (range pruning on a layout key, an upload batch, a date range on
+/// chronological ingest) examines up to `max_scale` times fewer passing
+/// candidates than the unpruned plan (`s_unpruned` over both sets).
+///
+/// That model assumes centroid ranking has no locality. On clustered
+/// vectors the concentrated plan already matches the same documents
+/// searched as their own namespace, and closing the gap fully lifts
+/// recall above that at up to `max_scale` x the postings (review of
+/// this fix, MEASURED: 0.842 @ 5 postings → 0.983 @ 20; 2x: 0.923 @ 10).
+/// So the extra widening is bounded by `max_widen`:
+/// `s = min(s_probed, max(s_unpruned, s_probed / max_widen))`.
+/// `max_widen = 1` (`KOSHA_KNN_PRUNED_SELECTIVITY_MAX_WIDEN` default) is
+/// exactly `s_probed`; the budget is never below that, and never more
+/// than `max_widen` times it.
+///
+/// 1 when the probed segments hold no vectors.
+fn filtered_knn_selectivity(
+    probed: impl Iterator<Item = (u64, u64)>,
+    unprobed: (u64, u64),
+    max_widen: f64,
+) -> f64 {
+    let (passing, vectors) = probed.fold((0u64, 0u64), |(p, d), (passing, vectors)| {
+        (p + passing.min(vectors), d + vectors)
+    });
+    if vectors == 0 {
+        return 1.0;
+    }
+    let s_probed = (passing as f64 / vectors as f64).min(1.0);
+    if max_widen <= 1.0 {
+        return s_probed;
+    }
+    let s_unpruned =
+        (passing + unprobed.0.min(unprobed.1)) as f64 / vectors.saturating_add(unprobed.1) as f64;
+    s_probed.min(s_unpruned.max(s_probed / max_widen))
+}
+
 /// [`effective_knn_budget`] widened for a filter that passes `selectivity`
-/// of the documents in the segments that will be probed (#252). `None`
+/// of the documents [`filtered_knn_selectivity`] counts (#252). `None`
 /// (no filter) or a selectivity of 1 leaves the budget as it is.
 fn filtered_knn_budget(budget: usize, selectivity: Option<f64>) -> usize {
     match selectivity {
@@ -9927,6 +10010,9 @@ pub struct Searcher {
     /// [`Searcher::with_knn_exact_cost_model`]. Default from
     /// `KOSHA_KNN_EXACT_COST_MODEL`, off.
     knn_exact_cost_model: bool,
+    /// See [`Searcher::with_knn_pruned_selectivity_max_widen`]. Default
+    /// from `KOSHA_KNN_PRUNED_SELECTIVITY_MAX_WIDEN`, 1.
+    knn_pruned_selectivity_max_widen: f64,
     /// Global bound-driven rescoring (#381): see
     /// [`Searcher::with_knn_global_rescore`]. Default from
     /// `KOSHA_KNN_GLOBAL_RESCORE`, off.
@@ -10255,6 +10341,7 @@ impl Searcher {
             knn_exact_fraction: knn_exact_fraction_from_env(),
             knn_exact_max_bytes: knn_exact_max_bytes_from_env(),
             knn_exact_cost_model: knn_exact_cost_model_from_env(),
+            knn_pruned_selectivity_max_widen: knn_pruned_selectivity_max_widen_from_env(),
             knn_global_rescore: knn_global_rescore_from_env(),
             knn_global_rescore_max: knn_global_rescore_max_from_env(),
             rrf_shortlist_hydration_limit: ShortlistHydrationLimit::UNLIMITED,
@@ -10592,6 +10679,20 @@ impl Searcher {
     /// `KOSHA_KNN_EXACT_COST_MODEL`, off.
     pub fn with_knn_exact_cost_model(mut self, enabled: bool) -> Self {
         self.knn_exact_cost_model = enabled;
+        self
+    }
+
+    /// Most a filtered kNN's selectivity may be widened for the segments
+    /// it does not probe (pruned, nothing passes, exact): see
+    /// [`filtered_knn_selectivity`]. `1` (the default, from
+    /// `KOSHA_KNN_PRUNED_SELECTIVITY_MAX_WIDEN`) measures it over the
+    /// probed segments only; values below 1 count as 1.
+    pub fn with_knn_pruned_selectivity_max_widen(mut self, max_widen: f64) -> Self {
+        self.knn_pruned_selectivity_max_widen = if max_widen.is_finite() {
+            max_widen.max(1.0)
+        } else {
+            DEFAULT_KNN_PRUNED_SELECTIVITY_MAX_WIDEN
+        };
         self
     }
 
@@ -11782,6 +11883,12 @@ impl Searcher {
             probeable: bool,
             /// `(passing documents, doc_count)`, for a filtered query.
             passing: Option<(usize, u32)>,
+            /// `(passing, live vectors)` of `knn.field` in a segment whose
+            /// column the query could probe: what this segment adds to the
+            /// unpruned selectivity (#252) when the plan does not probe it
+            /// (footer-pruned, or planned exact). `(0, 0)` for a column it
+            /// could never probe. See [`filtered_knn_selectivity`].
+            unpruned_counts: (u64, u64),
         }
 
         // Every segment's centroid count for `knn.field`, gathered in
@@ -11825,6 +11932,24 @@ impl Searcher {
                             let status =
                                 kosha_segment::footer_vector_field_status(footer, &knn.field)
                                     .unwrap_or(VectorFieldStatus::Legacy { dim: None });
+                            // What its column would have added to the
+                            // selectivity's denominator unpruned: a lazy
+                            // (`offsets`) column the query vector fits.
+                            let vectors = footer
+                                .vector_fields
+                                .iter()
+                                .flatten()
+                                .find(|meta| {
+                                    meta.name == knn.field
+                                        && meta.offsets
+                                        && meta.dim as usize == knn.vector.len()
+                                })
+                                .map_or(0, |meta| u64::from(meta.count.min(footer.doc_count)));
+                            let deleted = tombstones
+                                .and_then(|t| t.get(&entry.segment_id))
+                                .map_or(0, HashSet::len);
+                            let unpruned_counts =
+                                (0, live_vectors(vectors, footer.doc_count, deleted));
                             return Some(SegmentInfo {
                                 segment_id: &entry.segment_id,
                                 status,
@@ -11832,6 +11957,7 @@ impl Searcher {
                                 reader: None,
                                 probeable: false,
                                 passing: Some((0, footer.doc_count)),
+                                unpruned_counts,
                             });
                         }
                     }
@@ -11896,6 +12022,16 @@ impl Searcher {
                 } else {
                     None
                 };
+                let unpruned_counts = match passing {
+                    Some((passing, doc_count)) if centroids.is_some() => {
+                        let vectors = knn_column_vectors(&reader, &knn.field, doc_count);
+                        let deleted = tombstones
+                            .and_then(|t| t.get(&entry.segment_id))
+                            .map_or(0, HashSet::len);
+                        (passing as u64, live_vectors(vectors, doc_count, deleted))
+                    }
+                    _ => (0, 0),
+                };
                 Some(SegmentInfo {
                     segment_id: &entry.segment_id,
                     status,
@@ -11903,6 +12039,7 @@ impl Searcher {
                     reader: Some(reader),
                     probeable,
                     passing,
+                    unpruned_counts,
                 })
             })
             .collect();
@@ -12063,30 +12200,37 @@ impl Searcher {
         }
         let all_cosine = first_metric.is_none_or(|m| m == DistanceMetric::Cosine);
         let selectivity = restricted.then(|| {
-            let (passing, denom) = probed
+            let probed_counts = probed.iter().filter_map(|info| {
+                let (passing, docs) = info.passing?;
+                // Sparse vector columns (e.g. only 0.02%–5% of docs carry a
+                // vector): measure filter selectivity against indexed
+                // vectors rather than total `doc_count`, so a filter that
+                // selects all vector-bearing docs (`__hasVector=true`) is
+                // not falsely widened 8x.
+                let vec_docs = info
+                    .reader
+                    .as_ref()
+                    .map_or(docs as u64, |r| knn_column_vectors(r, &knn.field, docs));
+                Some((passing as u64, vec_docs))
+            });
+            // Segments the plan does not probe (footer-pruned, or exact:
+            // nothing passes, or the 1% rule) would count unpruned: see
+            // `filtered_knn_selectivity`. A segment still in `probed`
+            // already counts above.
+            let unprobed = per_segment
                 .iter()
-                .filter_map(|info| {
-                    let (passing, docs) = info.passing?;
-                    // Sparse vector columns (e.g. only 0.02%–5% of docs carry a
-                    // vector): measure filter selectivity against indexed
-                    // vectors rather than total `doc_count`, so a filter that
-                    // selects all vector-bearing docs (`__hasVector=true`) is
-                    // not falsely widened 8x.
-                    let vec_docs: usize = info
-                        .reader
-                        .as_ref()
-                        .and_then(|r| r.vector_field_count(&knn.field))
-                        .map_or(docs as usize, |c| (c as usize).min(docs as usize));
-                    Some((passing.min(vec_docs), vec_docs))
+                .filter(|info| {
+                    info.centroids.is_none() || plan.exact_segments.contains(info.segment_id)
                 })
-                .fold((0u64, 0u64), |(p, d), (passing, docs)| {
-                    (p + passing as u64, d + docs as u64)
+                .fold((0u64, 0u64), |(p, v), info| {
+                    let (passing, vectors) = info.unpruned_counts;
+                    (p + passing.min(vectors), v + vectors)
                 });
-            if denom == 0 {
-                1.0
-            } else {
-                (passing as f64 / denom as f64).min(1.0)
-            }
+            filtered_knn_selectivity(
+                probed_counts,
+                unprobed,
+                self.knn_pruned_selectivity_max_widen,
+            )
         });
         let alpha = kosha_segment::knn_probe_radius_alpha();
         // Codes-scan depth for RaBitQ columns, only while the flag is set.
@@ -48720,6 +48864,168 @@ mod filtered_knn_tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// `segments` x `per_segment` clustered vectors (64 centres, uniform
+    /// noise of half-width `sigma` per coordinate, cluster drawn per
+    /// document, as the curves bench's gen.py) with two filters passing the same number of
+    /// documents: `conc = "y"` for every document of the first
+    /// `segments / 4` segments (an upload batch ingested together),
+    /// `spread = "y"` for every 4th document everywhere. The `conc`
+    /// segments are also written, unchanged, as namespace `own` (the same
+    /// documents as their own namespace). Returns the corpus, the `own`
+    /// manifest and `queries` uniform random query vectors.
+    fn concentrated_corpus(
+        dir: &Path,
+        segments: usize,
+        per_segment: usize,
+        sigma: f32,
+        queries: usize,
+    ) -> (Corpus, Manifest, Vec<Vec<f32>>) {
+        let ns = NamespaceId("ns".into());
+        let mut rng = Lcg(0x0c0c_252b);
+        let centres: Vec<Vec<f32>> = (0..64).map(|_| rng.vector()).collect();
+        let draw = |rng: &mut Lcg| {
+            let centre = &centres[(rng.next() % centres.len() as u64) as usize];
+            centre
+                .iter()
+                .map(|c| c + sigma * rng.coord())
+                .collect::<Vec<f32>>()
+        };
+        let mut docs = Vec::new();
+        let mut entries = Vec::new();
+        for seg in 0..segments {
+            let id = format!("seg{seg}");
+            let conc = seg < segments / 4;
+            let targets: &[&str] = if conc { &["ns", "own"] } else { &["ns"] };
+            let mut writers: Vec<SegmentWriter> = targets
+                .iter()
+                .map(|t| {
+                    SegmentWriter::new(SegmentId(id.clone()), dir.join(t).join(&id))
+                        .with_vector_store_mode(VectorStoreMode::Sidecar)
+                })
+                .collect();
+            for local in 0..per_segment {
+                let i = seg * per_segment + local;
+                let vector = draw(&mut rng);
+                let doc_id = format!("d{i}");
+                let yes = |b: bool| if b { "y" } else { "n" };
+                for w in &mut writers {
+                    w.add_document(
+                        DocumentId(doc_id.clone()),
+                        vec![
+                            Field::vector("emb", vector.clone()),
+                            Field::keyword("conc", yes(conc)),
+                            Field::keyword("spread", yes(i.is_multiple_of(4))),
+                        ],
+                    );
+                }
+                docs.push((doc_id, i, vector));
+            }
+            for w in writers {
+                w.finalize(Bm25Params::default()).unwrap();
+            }
+            entries.push(ManifestEntry {
+                segment_id: SegmentId(id),
+                doc_count: per_segment as u32,
+                size_bytes: None,
+                time_bounds: None,
+                inverted_prefix_index: false,
+            });
+        }
+        let manifest = |entries: Vec<ManifestEntry>| Manifest {
+            version: 1,
+            segments: entries,
+            ..Default::default()
+        };
+        let own = manifest(entries[..segments / 4].to_vec());
+        let queries = (0..queries).map(|_| rng.vector()).collect();
+        let corpus = Corpus {
+            ns,
+            manifest: manifest(entries),
+            docs,
+        };
+        (corpus, own, queries)
+    }
+
+    /// #252 under pruning, on clustered vectors: a filter whose matches
+    /// sit in a quarter of the segments (the rest footer-pruned, or
+    /// planned exact because nothing passes).
+    /// - `max_widen` 1 (the default) is main: the plan equals the same
+    ///   documents searched as their own namespace, postings and hits.
+    /// - 2 and 8 widen the budget by the segments ruled out: recall
+    ///   rises, and postings stay within `max_widen` x the own-namespace
+    ///   plan's.
+    ///
+    /// `num_candidates = 1` lets the 5% fraction set the budget, as it
+    /// does on any namespace above 2,000 postings.
+    #[test]
+    fn concentrated_filter_widening_is_bounded_by_max_widen() {
+        let dir = temp_dir("concentrated");
+        let (segments, per_segment, k) = (8, 4_000, 10);
+        let (corpus, own, queries) = concentrated_corpus(&dir, segments, per_segment, 0.15, 60);
+        let conc = |i: usize| i < (segments / 4) * per_segment;
+        let spread = |i: usize| i.is_multiple_of(4);
+        let own_ns = NamespaceId("own".into());
+        let run = |searcher: &Searcher,
+                   ns: &NamespaceId,
+                   manifest: &Manifest,
+                   field: Option<&str>,
+                   passes: &dyn Fn(usize) -> bool| {
+            let (mut total, mut postings, mut hits) = (0.0, 0usize, Vec::new());
+            for query in &queries {
+                let mut q = knn_query(query.clone(), k, field.map(term));
+                q.knn.as_mut().unwrap().num_candidates = 1;
+                let (r, stats) = searcher.search_with_stats(ns, manifest, &q, None).unwrap();
+                assert_eq!(r.results.len(), k);
+                let truth = brute_force(&corpus, query, k, passes);
+                total += recall(&ids(&r), &truth);
+                postings += stats.knn_postings_probed;
+                hits.push(ids(&r));
+            }
+            let n = queries.len() as f64;
+            (total / n, postings as f64 / n, hits)
+        };
+        for (label, threshold) in [("exact-1000", 1_000), ("exact-off", 0)] {
+            let base = Searcher::new(dir.clone())
+                .with_knn_exact_policy(threshold, DEFAULT_KNN_EXACT_FRACTION);
+            let (own_recall, own_postings, own_hits) = run(&base, &own_ns, &own, None, &conc);
+            let (spread_recall, spread_postings, _) =
+                run(&base, &corpus.ns, &corpus.manifest, Some("spread"), &spread);
+            eprintln!(
+                "{label} own-ns: recall@10 {own_recall:.3} @ {own_postings:.1} postings; \
+                 spread {spread_recall:.3} @ {spread_postings:.1}"
+            );
+            let mut previous = None;
+            for max_widen in [1.0, 2.0, 8.0] {
+                let searcher = Searcher::new(dir.clone())
+                    .with_knn_exact_policy(threshold, DEFAULT_KNN_EXACT_FRACTION)
+                    .with_knn_pruned_selectivity_max_widen(max_widen);
+                let (rec, postings, hits) =
+                    run(&searcher, &corpus.ns, &corpus.manifest, Some("conc"), &conc);
+                eprintln!(
+                    "{label} conc max_widen {max_widen}: recall@10 {rec:.3} @ {postings:.1} postings"
+                );
+                if max_widen == 1.0 {
+                    assert_eq!(hits, own_hits, "{label}: default == own namespace");
+                    assert_eq!(postings, own_postings, "{label}");
+                } else {
+                    let (prev_recall, prev_postings) = previous.unwrap();
+                    assert!(
+                        rec >= prev_recall,
+                        "{label} {max_widen}: {rec} < {prev_recall}"
+                    );
+                    assert!(rec > own_recall, "{label} {max_widen}: no recall gain");
+                    assert!(postings >= prev_postings);
+                    assert!(
+                        postings <= own_postings * max_widen + 1.0,
+                        "{label} {max_widen}: {postings} postings vs own {own_postings}"
+                    );
+                }
+                previous = Some((rec, postings));
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// One segment where the filter passes everything is probed; one where
     /// it passes 10 of 2,000 (0.5%) is scanned exactly: `mixed`.
     #[test]
@@ -49186,6 +49492,166 @@ mod filtered_knn_tests {
         assert_eq!(filtered_f32_knn_budget(100, 1_000, Some(0.5)), 200);
         // an explicit request above the cap is honored
         assert_eq!(filtered_f32_knn_budget(30_000, 168_558, Some(0.1)), 30_000);
+    }
+
+    /// One segment of the budget model below: `(passing, vectors,
+    /// postings)`.
+    type ModelSegment = (u64, u64, usize);
+
+    /// The filtered global budget the planner computes over `probed`, with
+    /// `ruled_out` vectors (nothing passes) in segments it dropped and the
+    /// extra widening bounded by `max_widen`, and the passing candidates
+    /// that budget examines on average: each probed posting holds
+    /// `passing / postings` of them.
+    fn model_budget(
+        requested: usize,
+        probed: &[ModelSegment],
+        ruled_out: u64,
+        max_widen: f64,
+    ) -> (usize, f64) {
+        let postings: usize = probed.iter().map(|s| s.2).sum();
+        let passing: u64 = probed.iter().map(|s| s.0).sum();
+        let selectivity =
+            filtered_knn_selectivity(probed.iter().map(|s| (s.0, s.1)), (0, ruled_out), max_widen);
+        let budget =
+            filtered_knn_budget(effective_knn_budget(requested, postings), Some(selectivity))
+                .min(postings);
+        let examined = budget as f64 * passing as f64 / postings as f64;
+        (budget, examined)
+    }
+
+    /// 20 segments of 2,000 postings x 85 vectors; the filter passes
+    /// `per_segment` documents in each of the first `matching` segments.
+    fn model_namespace(matching: usize, per_segment: u64) -> Vec<ModelSegment> {
+        (0..20)
+            .map(|i| {
+                let passing = if i < matching { per_segment } else { 0 };
+                (passing, 170_000, 2_000)
+            })
+            .collect()
+    }
+
+    /// The #252 rule under pruning: with the widening unbounded
+    /// (`max_widen` = the scale cap) dropping the segments a filter rules
+    /// out does not change how many passing candidates the budget
+    /// examines; at the default 1 it is main's rule exactly; in between,
+    /// at most `max_widen` x main.
+    #[test]
+    fn pruning_keeps_the_passing_candidates_an_unpruned_plan_examines() {
+        // 3 of 20 segments hold every match, 30% of each: 153,000 of
+        // 3.4M vectors (4.5%), so the unpruned scale is the 8x cap.
+        let all = model_namespace(3, 51_000);
+        let (unpruned_budget, unpruned) = model_budget(100, &all, 0, 1.0);
+        assert_eq!(unpruned_budget, 16_000, "5% of 40,000 x 8");
+
+        let probed = &all[..3];
+        let ruled_out: u64 = all[3..].iter().map(|s| s.1).sum();
+        let (budget, pruned) = model_budget(100, probed, ruled_out, 8.0);
+        assert_eq!(budget, 2_400, "5% of 6,000 x 8");
+        assert!(
+            (pruned - unpruned).abs() / unpruned < 1e-9,
+            "pruned plan examines {pruned} passing candidates, unpruned {unpruned}"
+        );
+        assert!(budget < unpruned_budget, "fewer postings for the same");
+
+        // Default 1: main's rule, selectivity over the probed segments
+        // only (scale 1/0.3 = 3.33): 2.4x fewer passing candidates.
+        let (main_budget, main) = model_budget(100, probed, ruled_out, 1.0);
+        assert_eq!(main_budget, 1_000);
+        assert_eq!(model_budget(100, probed, 0, 8.0).0, main_budget);
+        assert!(main < unpruned / 2.0, "main {main} vs unpruned {unpruned}");
+        // 2: twice main's, still short of the unpruned plan.
+        let (two, _) = model_budget(100, probed, ruled_out, 2.0);
+        assert_eq!(two, 2_000);
+    }
+
+    /// A filter concentrated in one segment that it passes entirely
+    /// (an upload batch): main probes 5% of that segment, as if
+    /// unfiltered; `max_widen` multiplies that, up to the scale cap.
+    #[test]
+    fn a_concentrated_filter_widens_by_at_most_max_widen() {
+        let concentrated = model_namespace(1, 170_000);
+        let ruled_out: u64 = concentrated[1..].iter().map(|s| s.1).sum();
+        let probed = &concentrated[..1];
+        assert_eq!(model_budget(100, probed, ruled_out, 1.0).0, 100, "main");
+        assert_eq!(model_budget(100, probed, ruled_out, 2.0).0, 200);
+        assert_eq!(model_budget(100, probed, ruled_out, 8.0).0, 800);
+        assert_eq!(
+            model_budget(100, probed, ruled_out, 100.0).0,
+            800,
+            "scale cap"
+        );
+        // At 8 it examines what the same matches spread over all 20 do.
+        let (_, examined) = model_budget(100, probed, ruled_out, 8.0);
+        let (spread_budget, spread) = model_budget(100, &model_namespace(20, 8_500), 0, 1.0);
+        assert_eq!(spread_budget, 16_000);
+        assert!((examined - spread).abs() / spread < 1e-9);
+    }
+
+    /// The bounds: never below main's budget, never above `max_widen` x
+    /// it, the scale cap, the unpruned plan or the probed postings; with
+    /// nothing unprobed (or `max_widen` 1), exactly main's selectivity.
+    #[test]
+    fn filtered_budget_stays_inside_its_caps() {
+        for max_widen in [1.0, 2.0, 4.0, 8.0, 50.0] {
+            for matching in 1..=20 {
+                for per_segment in [10, 1_000, 51_000, 170_000] {
+                    let all = model_namespace(matching, per_segment);
+                    let probed = &all[..matching];
+                    let ruled_out: u64 = all[matching..].iter().map(|s| s.1).sum();
+                    let postings: usize = probed.iter().map(|s| s.2).sum();
+                    let (budget, _) = model_budget(100, probed, ruled_out, max_widen);
+                    let (main, _) = model_budget(100, probed, ruled_out, 1.0);
+                    let (unpruned, _) = model_budget(100, &all, 0, 1.0);
+                    let base = effective_knn_budget(100, postings);
+                    let at = format!("{max_widen}/{matching}/{per_segment}");
+                    assert!(budget >= main, "{at}");
+                    assert!(
+                        budget as f64 <= (main as f64 * max_widen).ceil() + 1.0,
+                        "{at}"
+                    );
+                    assert!(budget <= base * 8, "{at}");
+                    assert!(budget <= unpruned, "{at}");
+                    assert!(budget <= postings, "{at}");
+                }
+            }
+        }
+        let probed = [(30u64, 1_000u64), (5, 500)];
+        for unprobed in [(0, 0), (0, 10_000), (7, 1_000)] {
+            assert_eq!(
+                filtered_knn_selectivity(probed.into_iter(), unprobed, 1.0),
+                35.0 / 1_500.0
+            );
+        }
+        // Exact-by-1% segments count on both sides: 35+7 of 2,500.
+        assert_eq!(
+            filtered_knn_selectivity(probed.into_iter(), (7, 1_000), 8.0),
+            42.0 / 2_500.0
+        );
+        // Never less widening than main, even when the unprobed segments
+        // are denser than the probed ones.
+        assert_eq!(
+            filtered_knn_selectivity(probed.into_iter(), (900, 1_000), 8.0),
+            35.0 / 1_500.0
+        );
+        // Passing clamped to vectors; no probed vectors means 1.
+        assert_eq!(
+            filtered_knn_selectivity([(9, 4)].into_iter(), (0, 4), 8.0),
+            0.5
+        );
+        assert_eq!(
+            filtered_knn_selectivity(std::iter::empty(), (0, 9), 8.0),
+            1.0
+        );
+    }
+
+    /// A fully deleted, uncompacted segment holds no live vector.
+    #[test]
+    fn deleted_vectors_do_not_dilute_the_selectivity() {
+        assert_eq!(live_vectors(1_000, 1_000, 1_000), 0);
+        assert_eq!(live_vectors(500, 1_000, 250), 375);
+        assert_eq!(live_vectors(500, 1_000, 0), 500);
+        assert_eq!(live_vectors(500, 0, 0), 500);
     }
 }
 
