@@ -2018,7 +2018,7 @@ impl Indexer {
             self.wal_enabled,
             self.wal.stripe_for(namespace),
             self.segment_format_defaults.as_ref(),
-            self.compaction_policy.layout.enabled,
+            &self.compaction_policy.layout,
         )?;
         // First compute every match; read failure must not leave a partial
         // deletion in memory that the caller was told failed.
@@ -3876,7 +3876,9 @@ impl Indexer {
                 // G2 phase B: the flush sort key, not a manifest copy.
                 let flush_spec = layout_compaction::flush_sort_spec(
                     &state.manifest,
-                    self.compaction_policy.layout.enabled,
+                    self.compaction_policy
+                        .layout
+                        .active(&namespace.0, &state.manifest),
                 );
                 drop(buffered);
                 drop(state);
@@ -4003,7 +4005,9 @@ impl Indexer {
         let entry = layout_compaction::place_flushed(
             entry,
             &state.manifest,
-            self.compaction_policy.layout.enabled,
+            self.compaction_policy
+                .layout
+                .active(&namespace.0, &state.manifest),
             &replacements,
         );
         state.manifest.segments.push(entry);
@@ -4288,7 +4292,9 @@ impl Indexer {
                 // G2 phase B: the flush sort key, not a manifest copy.
                 let flush_spec = layout_compaction::flush_sort_spec(
                     &state.manifest,
-                    self.compaction_policy.layout.enabled,
+                    self.compaction_policy
+                        .layout
+                        .active(&namespace.0, &state.manifest),
                 );
                 drop(buffered);
                 drop(state);
@@ -4371,7 +4377,9 @@ impl Indexer {
         let entry = layout_compaction::place_flushed(
             entry,
             &state.manifest,
-            self.compaction_policy.layout.enabled,
+            self.compaction_policy
+                .layout
+                .active(&namespace.0, &state.manifest),
             &replacements,
         );
         state.manifest.segments.push(entry);
@@ -4853,11 +4861,15 @@ impl Indexer {
             }
             // Each chunk's WAL sequences stay here: a failed round puts
             // its documents back into the buffer with them.
+            let layout_on = self
+                .compaction_policy
+                .layout
+                .active(&namespace.0, &state.manifest);
             let (raw_chunks, taken_docs, taken_bytes) = Self::take_flush_chunks_in(
                 &mut state,
                 self.max_concurrent_flush_writers,
                 self.min_docs_per_flush_writer,
-                self.compaction_policy.layout.enabled,
+                layout_on,
             );
             let (chunks, chunk_seqs): (Vec<_>, Vec<_>) = raw_chunks
                 .into_iter()
@@ -5080,7 +5092,9 @@ impl Indexer {
                 let entry = layout_compaction::place_flushed(
                     entry,
                     &state.manifest,
-                    self.compaction_policy.layout.enabled,
+                    self.compaction_policy
+                        .layout
+                        .active(&namespace.0, &state.manifest),
                     &docs,
                 );
                 state.manifest.segments.push(entry);
@@ -5328,11 +5342,13 @@ impl Indexer {
         wal_enabled: bool,
         wal: &crate::wal::WalWriter,
         segment_format: Option<&SegmentFormatDefaults>,
-        layout_enabled: bool,
+        layout: &layout_compaction::LayoutPolicy,
     ) -> Result<(), KoshaError> {
         if state.buffer.as_ref().is_none_or(|b| b.documents.is_empty()) {
             return Ok(());
         }
+        // Switch, rollout scope and `layout.disabled` (phase D).
+        let layout_enabled = layout.active(&namespace.0, &state.manifest);
         // The same resolution a flush pass makes, in the same critical
         // section as the commit below: without it the buffered copy and the
         // flushed one it replaces both stay live.
@@ -5595,6 +5611,10 @@ impl Indexer {
         opts: CompactOptions,
         after_plan: impl FnOnce(),
     ) -> Result<CompactResult, KoshaError> {
+        // Phase D: out of the layout rollout scope, plan as with the switch
+        // off (the selectors check `layout.disabled` themselves).
+        let mut opts = opts;
+        opts.policy.layout.scope_to(&namespace.0);
         let vector_index = opts.vector_index;
         let select = |manifest: &Manifest, seg_dir: &dyn Fn(&SegmentId) -> PathBuf| {
             select_merge_inputs(
@@ -6308,7 +6328,11 @@ impl Indexer {
                 let mut entry = ManifestEntry::from_footer(&footer, &time_field)
                     .with_key_bounds(&footer, &state.manifest.layout_key_columns())
                     .with_size_bytes(output_size_bytes);
-                if self.compaction_policy.layout.enabled {
+                if self
+                    .compaction_policy
+                    .layout
+                    .active(&namespace.0, &state.manifest)
+                {
                     entry.arrival = layout_compaction::merged_arrival(&plan.inputs);
                 }
                 entry.row_ids = output_row_ids;
@@ -6379,7 +6403,7 @@ impl Indexer {
     pub fn needs_compaction(&self, namespace: &NamespaceId) -> bool {
         match self.manifest_cloned(namespace) {
             Some(m) => {
-                needs_compaction(&m, &self.compaction_policy)
+                needs_compaction(&m, &self.compaction_policy.scoped(&namespace.0))
                     || self.has_expired_versioned_tombstones(&m)
             }
             None => false,
@@ -6641,6 +6665,12 @@ impl Indexer {
         key: Vec<String>,
         evidence: Option<String>,
     ) -> Result<bool, KoshaError> {
+        // Phase D: never outside the layout rollout scope
+        // (`KOSHA_LAYOUT_COMPACTION_NAMESPACES`), whoever asks. `disabled`
+        // is an override `with_learned_layout` already refuses to replace.
+        if !self.compaction_policy.layout.scope.matches(&namespace.0) {
+            return Ok(false);
+        }
         let applied_at_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as i64);
@@ -7121,7 +7151,7 @@ impl Indexer {
                 self.wal_enabled,
                 self.wal.stripe_for(ns),
                 self.segment_format_defaults.as_ref(),
-                self.compaction_policy.layout.enabled,
+                &self.compaction_policy.layout,
             )?;
             if state.known {
                 let mut m = state.manifest.clone();

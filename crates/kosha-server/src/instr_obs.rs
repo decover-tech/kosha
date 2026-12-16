@@ -308,9 +308,11 @@ fn layout_rows(state: &crate::AppState) -> (Vec<LayoutRow>, LayoutTotals) {
             continue;
         };
         let mut row = layout_of(&ns.0, &manifest);
-        if kosha_write::needs_compaction(&manifest, policy) {
+        // Phase D: the namespace's own scope (out of scope = main's selector).
+        let policy = policy.scoped(&ns.0);
+        if kosha_write::needs_compaction(&manifest, &policy) {
             row.backlog =
-                kosha_write::compaction::mergeable_segment_count(&manifest, policy) as u64;
+                kosha_write::compaction::mergeable_segment_count(&manifest, &policy) as u64;
         }
         let l0 = row.per_level.get(1).copied().unwrap_or(0);
         totals.namespaces += 1;

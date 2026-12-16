@@ -2,7 +2,10 @@
 //! keys applied automatically, the throttle of the background rewrite, and
 //! the explain endpoint `GET /v1/namespaces/{ns}/layout`.
 //!
-//! Everything here is inert unless `KOSHA_LAYOUT_COMPACTION` is on.
+//! Everything here is inert unless `KOSHA_LAYOUT_COMPACTION` is on, and,
+//! per namespace (phase D), unless the namespace is inside
+//! `KOSHA_LAYOUT_COMPACTION_NAMESPACES` and not `layout.disabled`: no
+//! evidence, no evaluation, no apply, no shard push for any other.
 //!
 //! - **Evidence** ([`observe`], fed from every filtered or sorted search):
 //!   per-namespace day buckets of *deltas*
@@ -256,6 +259,11 @@ fn enabled(state: &AppState) -> bool {
     state.indexer.compaction_policy().layout.enabled
 }
 
+/// Switch on and `ns` inside `KOSHA_LAYOUT_COMPACTION_NAMESPACES` (phase D).
+fn in_scope(state: &AppState, ns: &NamespaceId) -> bool {
+    state.indexer.compaction_policy().layout.in_scope(&ns.0)
+}
+
 fn now_ms() -> i64 {
     #[cfg(test)]
     if let Some(t) = TEST_CLOCK.with(|c| c.get()) {
@@ -297,7 +305,14 @@ pub(crate) fn observe(
     phases: &kosha_query::SearchPhaseStats,
     total_hits: usize,
 ) {
-    if !enabled(state) {
+    // Phase D: no evidence for a namespace outside the rollout scope or
+    // with `layout.disabled` (nothing could ever be applied to it).
+    if !state
+        .indexer
+        .compaction_policy()
+        .layout
+        .active(&ns.0, manifest)
+    {
         return;
     }
     let fields = kosha_query::filter_field_stats::prunable_filter_fields(query);
@@ -793,7 +808,7 @@ fn may_write(state: &AppState, ns: &NamespaceId) -> bool {
 /// when skipped (switch off, unknown, a shard, another pod's turn, not due,
 /// or the store unreachable).
 pub(crate) fn evaluate_namespace(state: &AppState, ns: &NamespaceId) -> Option<Evaluation> {
-    if !enabled(state) || kosha_core::sharding::shard_index_of(ns).is_some() {
+    if !in_scope(state, ns) || kosha_core::sharding::shard_index_of(ns).is_some() {
         return None;
     }
     let cfg = config();
@@ -810,6 +825,11 @@ pub(crate) fn evaluate_namespace(state: &AppState, ns: &NamespaceId) -> Option<E
         return None;
     }
     let root = state.indexer.manifest_cloned(ns)?;
+    // Phase D: a disabled namespace is never evaluated (no learner state
+    // is written for it either).
+    if kosha_write::layout_compaction::layout_disabled(&root) {
+        return None;
+    }
     if root.shards.is_none() && !may_write(state, ns) {
         return None;
     }
@@ -933,6 +953,9 @@ fn apply(state: &AppState, ns: &NamespaceId, eval: &Evaluation) -> bool {
 /// key, or with a declared key / `disabled` of its own, is left alone.
 /// Returns the shards changed.
 pub(crate) fn sync_root(state: &AppState, root: &NamespaceId) -> usize {
+    if !in_scope(state, root) {
+        return 0;
+    }
     let Some(manifest) = state.indexer.manifest_cloned(root) else {
         return 0;
     };
@@ -1155,8 +1178,9 @@ pub(crate) fn explain(state: &AppState, ns: &NamespaceId) -> Option<serde_json::
     Some(serde_json::json!({
         "namespace": ns.0,
         "enabled": policy.layout.enabled,
+        "in_scope": policy.layout.in_scope(&ns.0),
         "layout": layout,
-        "mode": match (policy.layout.enabled, kosha_write::layout_compaction::sort_spec(&manifest)) {
+        "mode": match (policy.layout.active(&ns.0, &manifest), kosha_write::layout_compaction::sort_spec(&manifest)) {
             (false, _) => "off",
             (true, Some(_)) => "clustered",
             (true, None) => "arrival",
