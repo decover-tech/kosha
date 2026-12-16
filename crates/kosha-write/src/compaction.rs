@@ -427,7 +427,7 @@ impl MergePlan {
     }
 }
 
-fn mergeable_by_docs(entry: &ManifestEntry, policy: &CompactionPolicy) -> bool {
+pub(crate) fn mergeable_by_docs(entry: &ManifestEntry, policy: &CompactionPolicy) -> bool {
     policy.max_mergeable_docs == 0 || entry.doc_count < policy.max_mergeable_docs
 }
 
@@ -685,7 +685,7 @@ where
     None
 }
 
-fn select_unbucketed_inputs<G>(
+pub(crate) fn select_unbucketed_inputs<G>(
     manifest: &Manifest,
     opts: &CompactOptions,
     mut candidates: Vec<ManifestEntry>,

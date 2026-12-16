@@ -529,8 +529,12 @@ fn clustered_z_order_quantiles_separate_shared_prefixes() {
         let _ = std::fs::remove_dir_all(&on.dir);
     }
     let (raw, q) = (rows[0], rows[1]);
+    // Phase E: level 0 now merges with itself until it outweighs the L1 it
+    // would rewrite, so up to trigger - 1 (here 3) L0 segments, each opened
+    // by every query, may be left when ingest stops (60 of the 150 opens
+    // here; phase B-D measured raw 300 / quantiles 126, now 273 / 150).
     assert!(
-        q.0 * 2 < raw.0,
+        q.0 * 3 < raw.0 * 2,
         "quantiles did not help cust: {q:?} vs {raw:?}"
     );
     assert!(q.1 < q.3, "z-order lost amount pruning: {q:?}");
