@@ -8,6 +8,7 @@ pub mod multivec;
 pub mod reorder;
 pub mod span_cache;
 mod span_filter;
+pub mod stream_input;
 mod token_filter;
 pub use inverted_prefix::{
     blocked_inverted_prefix_bytes, inverted_prefix_block_spans, is_blocked_inverted_local,

@@ -1977,6 +1977,20 @@ impl S3Storage {
             }))
     }
 
+    /// The whole object at logical `path`, into memory only (nothing is
+    /// written to the disk cache): the small files a streamed merge input
+    /// reads whole (G2/G3 phase G: `footer.json`, `doc_store.offsets`,
+    /// `vector.offsets`). A whole file already on local disk is read there.
+    pub fn read_object(&self, path: &str) -> Result<Vec<u8>, KoshaError> {
+        let local = self.local.root.join(path);
+        if local.is_file() {
+            return Ok(std::fs::read(local)?);
+        }
+        let store = self.store();
+        let key = join_s3_key(&self.prefix, path);
+        self.rt.block_on(Self::read_remote_bytes(&store, &key))
+    }
+
     /// Download a file from object storage to local cache.
     fn download_from_s3(&self, s3_key: &str, local_path: &Path) -> Result<Vec<u8>, KoshaError> {
         let store = self.store();

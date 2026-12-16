@@ -56,6 +56,9 @@ mod layout_learner;
 #[cfg(test)]
 mod layout_learner_tests;
 mod local_crypto;
+mod merge_streams;
+#[cfg(all(test, feature = "s3"))]
+mod merge_streams_tests;
 mod opensearch_byquery;
 mod opensearch_docs;
 mod opensearch_indices;
@@ -3651,6 +3654,11 @@ impl AppState {
     fn wire_self_ref(&mut self, weak: &Weak<AppState>) {
         self.self_ref = weak.clone();
         Self::install_doc_id_fetcher_weak(&self.indexer, weak.clone());
+        #[cfg(feature = "s3")]
+        let has_s3 = self.s3_storage.is_some();
+        #[cfg(not(feature = "s3"))]
+        let has_s3 = false;
+        merge_streams::install(&self.indexer, self.role, has_s3, weak.clone());
         let weak_deletes = weak.clone();
         self.indexer.set_deletes_loader(Arc::new(
             move |ns: &NamespaceId, manifest: &mut kosha_core::Manifest| match weak_deletes
@@ -22489,6 +22497,8 @@ fn compaction_pass_with(
     }
     // G2/G3 phase F: date this manifest for the bulk cold trigger.
     bulk_observe(ns, &manifest_before, &mut opts.policy);
+    // Phase G: streamed bulk jobs are bounded by time, not scratch.
+    merge_streams::bulk_policy(state, &mut opts.policy);
     // G2/G3 phase C: reserve this pass's rewrite bytes from the
     // cluster-wide bucket before planning (settled when the pass ends, on
     // every path). No legacy segment, no round trip.
@@ -22595,11 +22605,14 @@ fn compaction_pass_with(
             .layout
             .as_ref()
             .is_some_and(|l| l.kind == kosha_write::layout_compaction::PlanKind::Move);
+        // Phase G: an input a bulk job streams is read by range, not
+        // hydrated.
         let paths: Vec<PathBuf> = plan
             .inputs
             .iter()
             .filter(|_| !relabel)
             .filter(|e| !kosha_write::is_fully_deleted(e, manifest.tombstones.get(&e.segment_id)))
+            .filter(|e| !merge_streams::streamed(state, &opts.policy, &manifest, &plan, e))
             .map(|e| manifest.segment_dir(&state.data_dir, ns, &e.segment_id))
             .collect();
         drop(manifest);
@@ -22656,15 +22669,24 @@ fn compaction_pass_with(
         };
         publish.map_err(|e| format!("publication failed: {e}"))?;
 
-        // A clustered merge (G2 phase B) may write several outputs.
+        // A clustered merge (G2 phase B) may write several outputs. One
+        // uploaded before the publish (phase G) is no longer local: its
+        // size is the manifest's.
+        let mut published: Option<Option<kosha_core::Manifest>> = None;
         let output_sizes: Vec<(kosha_core::SegmentId, u64)> = result
             .outputs
             .iter()
             .map(|id| {
-                (
-                    id.clone(),
-                    local_dir_bytes(&ns_dir.join(&id.0)).unwrap_or(0),
-                )
+                let bytes = local_dir_bytes(&ns_dir.join(&id.0)).or_else(|| {
+                    published
+                        .get_or_insert_with(|| state.indexer.manifest_cloned(ns))
+                        .as_ref()?
+                        .segments
+                        .iter()
+                        .find(|e| &e.segment_id == id)?
+                        .size_bytes
+                });
+                (id.clone(), bytes.unwrap_or(0))
             })
             .collect();
         let output_bytes: u64 = output_sizes.iter().map(|(_, b)| *b).sum();
@@ -22918,6 +22940,9 @@ fn run_compaction_scheduler_tick(state: &Arc<AppState>, now: Instant) -> Vec<Nam
             let mut policy = base_policy.clone();
             layout_policy_for(state, &ns, &mut policy);
             bulk_observe(&ns, &manifest, &mut policy);
+            // Phase G: the pass's job bound, or a runs-merge that fits only
+            // when streamed would never be scheduled.
+            merge_streams::bulk_policy(state, &mut policy);
             Some(compaction_sched::Candidate {
                 needs_compaction: kosha_write::needs_compaction(&manifest, &policy)
                     || state.indexer.has_expired_versioned_tombstones(&manifest),

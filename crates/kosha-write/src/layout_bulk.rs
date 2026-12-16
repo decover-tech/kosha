@@ -58,6 +58,15 @@
 //! past the bound is sorted in several jobs, one generation each, so prod
 //! (20 GB scratch, 2 jobs) sorts in 5 GB generations, which no runs-merge
 //! fits, until the streaming reader lifts the bound.
+//!
+//! **Job bound (phase G: inputs streamed,** `BulkPolicy::streamed_job_bytes`
+//! set by the server when it streams). Sorted inputs are read by range and
+//! each output leaves the disk once uploaded, so a job holds one output plus
+//! its windows: the bound becomes time (the publish deadline at the measured
+//! merge rate, [`crate::stream_merge::streamed_job_bytes`]) and the fan-in
+//! cap. It applies only when a job's local need, `S + MAX_FAN_IN x 4 x W`,
+//! fits its share of scratch; inputs that are read hydrated (legacy rewrite,
+//! a Z-order key's quantile-sampling job) keep the phase-1 bound.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -111,6 +120,10 @@ pub struct BulkPolicy {
     /// arrival version is below this landed at least `cold_ms` ago. `None`
     /// = nothing is known to be cold (no cold trigger).
     pub cold_before_version: Option<u64>,
+    /// Phase G: set when the job streams its sorted inputs and uploads its
+    /// outputs before the publish ([`crate::stream_merge`]): the most input
+    /// bytes one such job may take. `None`: inputs are hydrated.
+    pub streamed_job_bytes: Option<u64>,
 }
 
 impl Default for BulkPolicy {
@@ -120,6 +133,7 @@ impl Default for BulkPolicy {
             size_trigger_bytes: size,
             cold_ms: cold,
             cold_before_version: None,
+            streamed_job_bytes: None,
         }
     }
 }
@@ -224,9 +238,13 @@ pub struct BulkJob {
 /// The bounds of one bulk-mode job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BulkShape {
-    /// Input bytes of one merge: scratch / (2 x concurrency); unbounded
-    /// when the scratch size is unknown.
+    /// Input bytes of one merge of sorted inputs: scratch / (2 x
+    /// concurrency), unbounded when the scratch size is unknown; with
+    /// streaming (phase G), `BulkPolicy::streamed_job_bytes`.
     pub job_max: u64,
+    /// Input bytes of one merge whose inputs are read hydrated (legacy
+    /// rewrite, re-sorting for quantiles): the phase-1 bound.
+    pub hydrated_max: u64,
     /// Output segment size: the segment cap (D5).
     pub s_cap: u64,
     /// Most inputs of a bulk, runs-merge or rewrite job:
@@ -246,14 +264,34 @@ impl BulkShape {
     pub fn of(policy: &CompactionPolicy) -> Self {
         let cap = policy.max_merged_segment_bytes;
         let s_cap = if cap == 0 { u64::MAX / 4 } else { cap };
-        let job_max = policy
+        let jobs = policy.layout.concurrency.max(1) as u64;
+        let hydrated_max = policy
             .layout
             .scratch_bytes
-            .map(|s| (s / (2 * policy.layout.concurrency.max(1) as u64)).max(1))
+            .map(|s| (s / (2 * jobs)).max(1))
             .unwrap_or(u64::MAX);
         let fan_in = policy.max_segments_per_merge.clamp(2, MAX_FAN_IN);
+        // Phase G: a streamed job holds one output locally (and its read
+        // windows in memory, counted here too: conservative).
+        let streamed_need = s_cap.saturating_add(crate::stream_merge::stream_job_memory_bytes(
+            fan_in,
+            0,
+            crate::stream_merge::STREAM_WINDOW_BYTES,
+        ));
+        let job_max = match policy.layout.bulk.streamed_job_bytes {
+            Some(t)
+                if policy
+                    .layout
+                    .scratch_bytes
+                    .is_none_or(|s| s / jobs >= streamed_need) =>
+            {
+                t
+            }
+            _ => hydrated_max,
+        };
         Self {
             job_max,
+            hydrated_max,
             s_cap,
             fan_in,
             tier_fan_in: TIER_FAN_IN.min(fan_in),
@@ -377,7 +415,12 @@ where
     let policy = &opts.policy;
     let spec = sort_spec(manifest)?;
     let epoch = spec.epoch;
-    let shape = BulkShape::of(policy);
+    let mut shape = BulkShape::of(policy);
+    if policy.layout.quantiles && spec.wants_quantiles() {
+        // The first job of a Z-order key re-sorts its inputs from their
+        // local copies (quantile sampling): nothing streams.
+        shape.job_max = shape.hydrated_max;
+    }
     let candidate_ids: HashSet<&SegmentId> = candidates.iter().map(|c| &c.segment_id).collect();
 
     // Every current-epoch segment's range per level (readable or not): a
@@ -667,7 +710,9 @@ fn legacy_rewrite(
         let Some(bytes) = bytes else {
             continue;
         };
-        if inputs.len() >= shape.fan_in || total.saturating_add(*bytes) > shape.job_max.min(budget)
+        // Legacy inputs are unsorted: read hydrated, never streamed.
+        if inputs.len() >= shape.fan_in
+            || total.saturating_add(*bytes) > shape.hydrated_max.min(budget)
         {
             break;
         }

@@ -1195,12 +1195,16 @@ pub(crate) fn explain(state: &AppState, ns: &NamespaceId) -> Option<serde_json::
         "shape": {"size_ratio": shape.t, "segment_bytes": shape.s_target, "job_max_bytes": shape.job_max},
         "selector": if policy.layout.bulk_mode() { "bulk" } else { "levelled" },
         "bulk": policy.layout.bulk_mode().then(|| {
-            let b = kosha_write::layout_bulk::BulkShape::of(policy);
+            // Phase G: the streamed job bound when this pod streams.
+            let mut streamed = policy.clone();
+            crate::merge_streams::bulk_policy(state, &mut streamed);
+            let b = kosha_write::layout_bulk::BulkShape::of(&streamed);
             let g = kosha_write::layout_bulk::gauges_of(&manifest);
             serde_json::json!({
                 "size_trigger_bytes": b.size_trigger,
                 "cold_ms": policy.layout.bulk.cold_ms,
                 "job_max_bytes": b.job_max,
+                "streamed_inputs": streamed.layout.bulk.streamed_job_bytes.is_some(),
                 "segment_bytes": b.s_cap,
                 "unsorted_bytes": g.unsorted_bytes,
                 "range_unsorted_bytes_max": g.max_range_unsorted_bytes,

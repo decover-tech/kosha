@@ -1629,6 +1629,9 @@ pub(crate) mod wa_sim {
         /// inputs are planned at its start). `None`: compaction settles
         /// after every flush.
         pub timing: Option<(f64, f64)>,
+        /// Phase G: `BulkPolicy::streamed_job_bytes` (inputs streamed,
+        /// outputs uploaded before the publish). `None`: hydrated (P1).
+        pub streamed: Option<u64>,
     }
 
     impl SimCfg {
@@ -1648,6 +1651,7 @@ pub(crate) mod wa_sim {
                 correlated,
                 v1: false,
                 timing: None,
+                streamed: None,
             }
         }
 
@@ -1671,6 +1675,7 @@ pub(crate) mod wa_sim {
                 v1: false,
                 // MEASURED (diag): ~9.1 flushes/s, ~43 MB/s per job.
                 timing: Some((1.0 / 9.1, 43e6)),
+                streamed: None,
             }
         }
 
@@ -1693,6 +1698,18 @@ pub(crate) mod wa_sim {
                 v1: false,
                 // 30 s flushes; prod merge rate unmeasured: the laptop's.
                 timing: Some((30.0, 43e6)),
+                streamed: None,
+            }
+        }
+
+        /// [`Self::prod`] with the phase G streamed job bound of the
+        /// default 24 h orphan grace (1.86 TB).
+        pub fn prod_streamed(policy: Policy, flushes: u64) -> Self {
+            Self {
+                streamed: Some(crate::stream_merge::streamed_job_bytes(
+                    std::time::Duration::from_secs(24 * 3600),
+                )),
+                ..Self::prod(policy, flushes)
             }
         }
     }
@@ -1862,6 +1879,7 @@ pub(crate) mod wa_sim {
             p.layout.concurrency = cfg.concurrency;
             if let Some((_, theta)) = bulk {
                 p.layout.bulk.size_trigger_bytes = theta;
+                p.layout.bulk.streamed_job_bytes = cfg.streamed;
             }
         }
         let size_ratio = match policy {
@@ -2403,6 +2421,88 @@ pub(crate) mod wa_sim {
         ] {
             report(name, &simulate(&cfg));
         }
+    }
+
+    /// Phase G at prod limits, through the real `plan_merge_group`: the
+    /// 175 GB prod stream and a Haven shard (472 GB = 9,440 x 50 MB
+    /// flushes), main vs bulk with hydrated inputs (P1, 5 GB job bound) vs
+    /// bulk with streamed inputs. Release only:
+    /// `cargo test --release -p kosha-write --lib bulk_streamed_sim -- --ignored --nocapture`
+    #[test]
+    #[ignore = "measurement; run in release with --ignored --nocapture"]
+    fn bulk_streamed_sim_prod_and_haven() {
+        let bulk = Policy::Bulk {
+            cold_s: 600.0,
+            theta: crate::layout_bulk::DEFAULT_SIZE_TRIGGER_BYTES,
+        };
+        for flushes in [3500, 9440] {
+            let gb = flushes * 50 / 1000;
+            for (name, cfg) in [
+                ("main (tiered)", SimCfg::prod(Policy::Today, flushes)),
+                (
+                    "bulk P1 hydrated (5 GB job bound)",
+                    SimCfg::prod(bulk, flushes),
+                ),
+                ("bulk P2 streamed", SimCfg::prod_streamed(bulk, flushes)),
+            ] {
+                report(&format!("{gb} GB {name}"), &simulate(&cfg));
+            }
+        }
+        // The trade-off a runs-merge's size makes: one job holds the
+        // namespace's compactor for bytes / 43 MB/s while flushes queue in
+        // level 0. Not a default: the user's decision (handoff).
+        for cap_gb in [100u64, 50] {
+            report(
+                &format!("472 GB bulk P2 streamed, job bound {cap_gb} GB"),
+                &simulate(&SimCfg {
+                    streamed: Some(cap_gb * 1_000_000_000),
+                    ..SimCfg::prod(bulk, 9440)
+                }),
+            );
+        }
+        report(
+            "1M bulk streamed, cold 30 s, 4 GiB scratch",
+            &simulate(&SimCfg {
+                streamed: SimCfg::prod_streamed(bulk, 1).streamed,
+                ..SimCfg::tester_1m(
+                    Policy::Bulk {
+                        cold_s: 30.0,
+                        theta: crate::layout_bulk::DEFAULT_SIZE_TRIGGER_BYTES,
+                    },
+                    1,
+                )
+            }),
+        );
+    }
+
+    /// Phase G regression guard at prod limits (same bytes as the 175 GB
+    /// prod stream, 10x fewer, larger rows so it runs in the normal suite):
+    /// with hydrated inputs the 5 GB job bound leaves one generation per
+    /// 5 GB (no runs-merge fits); with streamed inputs runs-merges fit and
+    /// a point lookup opens at most `RUNS_MERGE + 1` segments at rest.
+    #[test]
+    fn streamed_inputs_let_runs_merge_fit_at_prod_limits() {
+        let bulk = Policy::Bulk {
+            cold_s: 600.0,
+            theta: crate::layout_bulk::DEFAULT_SIZE_TRIGGER_BYTES,
+        };
+        let scaled = |cfg: SimCfg| SimCfg {
+            flush_docs: 20,
+            doc_bytes: 2_500_000,
+            ..cfg
+        };
+        let p1 = simulate(&scaled(SimCfg::prod(bulk, 3500)));
+        let p2 = simulate(&scaled(SimCfg::prod_streamed(bulk, 3500)));
+        report("prod-shaped P1", &p1);
+        report("prod-shaped P2 streamed", &p2);
+        let gens_bound = crate::layout_bulk::RUNS_MERGE + 1;
+        assert!(p1.levels > 2 * gens_bound, "P1 generations {}", p1.levels);
+        assert!(p2.levels <= gens_bound, "P2 generations {}", p2.levels);
+        assert!(p2.opens <= gens_bound as f64, "P2 opens {}", p2.opens);
+        assert_eq!(p2.final_l0, 0);
+        assert!(p2.max_job_bytes <= SimCfg::prod_streamed(bulk, 1).streamed.unwrap());
+        // Sorting each byte about once: bounded WA, not main's.
+        assert!(p2.wa < 5.0, "P2 WA {}", p2.wa);
     }
 
     /// Phase E before/after at full scale. Release only:

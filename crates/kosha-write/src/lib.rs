@@ -4,6 +4,7 @@ mod id_index;
 pub mod layout_bulk;
 pub mod layout_compaction;
 pub mod object_wal;
+pub mod stream_merge;
 pub mod wal;
 pub mod write_stats;
 
@@ -1235,6 +1236,10 @@ pub struct Indexer {
     adaptive_flush_max_docs: usize,
     deletes_loader: Mutex<Option<Arc<DeletesLoader>>>,
     post_durable_lease_check: Mutex<Option<Arc<PostDurableLeaseCheck>>>,
+    /// G2/G3 phase G: streamed inputs and upload-before-publish for
+    /// bulk-mode clustered merges ([`stream_merge`]); unset = every input
+    /// is read hydrated and outputs stay local until the publish.
+    merge_streams: Mutex<Option<Arc<dyn stream_merge::MergeStreams>>>,
     deletes_loads: std::sync::atomic::AtomicU64,
     /// Server-wide fallback cap on distinct field names per namespace when
     /// `NamespaceSchema::total_fields_limit` is unset (#704). `None` = unlimited.
@@ -1454,6 +1459,7 @@ impl Indexer {
             adaptive_flush_max_docs: adaptive_flush_max_docs_from_env(),
             deletes_loader: Mutex::new(None),
             post_durable_lease_check: Mutex::new(None),
+            merge_streams: Mutex::new(None),
             deletes_loads: std::sync::atomic::AtomicU64::new(0),
             default_total_fields_limit: default_total_fields_limit_from_env(),
             versioned_tombstone_grace: versioned_tombstone_grace_from_env(),
@@ -1834,6 +1840,18 @@ impl Indexer {
     /// Install a lease verification hook executed after `wal.wait_durable`
     /// returns and before the write is applied to memory or acknowledged
     /// (sharding v2 P2-4).
+    /// G2/G3 phase G: stream the sorted inputs of bulk-mode clustered
+    /// merges through `streams` and hand each finished output to it before
+    /// the publish ([`stream_merge`]). `None` turns it off.
+    pub fn set_merge_streams(&self, streams: Option<Arc<dyn stream_merge::MergeStreams>>) {
+        *self.merge_streams.lock().unwrap() = streams;
+    }
+
+    /// The streams set by [`Self::set_merge_streams`].
+    pub fn merge_streams(&self) -> Option<Arc<dyn stream_merge::MergeStreams>> {
+        self.merge_streams.lock().unwrap().clone()
+    }
+
     pub fn set_post_durable_lease_check(&self, check: Arc<PostDurableLeaseCheck>) {
         *self.post_durable_lease_check.lock().unwrap() = Some(check);
     }
@@ -5504,6 +5522,7 @@ impl Indexer {
         namespace: &NamespaceId,
         plan: &MergePlan,
     ) -> Result<CompactResult, KoshaError> {
+        let streams = self.merge_streams();
         self.compact_with_selector(
             namespace,
             |manifest, seg_dir| {
@@ -5514,6 +5533,8 @@ impl Indexer {
                 // the caller retries.
                 if let Some(pl) = plan.layout.as_ref() {
                     let relabel = pl.kind == layout_compaction::PlanKind::Move;
+                    // Phase G: an input the merge streams needs no local copy.
+                    let streams = streams.is_some() && pl.bulk.is_some();
                     let mut inputs = Vec::with_capacity(plan.inputs.len());
                     for planned in &plan.inputs {
                         let entry = manifest
@@ -5523,6 +5544,12 @@ impl Indexer {
                         if !relabel
                             && !is_fully_deleted(entry, manifest.tombstones.get(&entry.segment_id))
                             && !seg_dir(&entry.segment_id).exists()
+                            && !(streams
+                                && stream_merge::streams_input(
+                                    &self.compaction_policy,
+                                    manifest,
+                                    entry,
+                                ))
                         {
                             return None;
                         }
@@ -9056,7 +9083,7 @@ pub(crate) fn collect_output_centroids(
         return;
     };
     for meta in fields {
-        if !meta.offsets || (meta.count as u64) < CENTROID_SEED_MIN_SOURCE_VECTORS {
+        if !offers_centroids(&meta) {
             continue;
         }
         let layout = match reader.vector_posting_layout(&meta.name) {
@@ -9072,28 +9099,47 @@ pub(crate) fn collect_output_centroids(
                 continue;
             }
         };
-        let target = kosha_segment::vector_target_posting_size(layout.dim).max(1);
-        let slot = acc
-            .entry(meta.name.clone())
-            .or_insert_with(|| OutputCentroids {
-                nlist: ((end - start) as usize).div_ceil(target).max(1),
-                ..OutputCentroids::default()
-            });
-        for p in layout.postings {
-            let inside = p
-                .doc_seqs
-                .iter()
-                .filter_map(|&old| global.get(old as usize).copied())
-                .filter(|&g| g != u32::MAX && g >= start && g < end)
-                .count();
-            if inside == 0 {
-                continue;
-            }
-            slot.covered += inside;
-            slot.candidates.push((inside, p.centroid));
-            if slot.candidates.len() >= 2 * slot.nlist {
-                slot.prune();
-            }
+        add_layout_centroids(&meta.name, &layout, global, start, end, acc);
+    }
+}
+
+/// Whether an input's column offers its centroids to a merge output
+/// ([`collect_output_centroids`]).
+pub(crate) fn offers_centroids(meta: &kosha_core::VectorFieldMeta) -> bool {
+    meta.offsets && (meta.count as u64) >= CENTROID_SEED_MIN_SOURCE_VECTORS
+}
+
+/// The body of [`collect_output_centroids`] for one column's `layout`
+/// (phase G: a streamed input's layout is read once and kept).
+pub(crate) fn add_layout_centroids(
+    field: &str,
+    layout: &kosha_segment::VectorPostingLayout,
+    global: &[u32],
+    start: u32,
+    end: u32,
+    acc: &mut HashMap<String, OutputCentroids>,
+) {
+    let target = kosha_segment::vector_target_posting_size(layout.dim).max(1);
+    let slot = acc
+        .entry(field.to_string())
+        .or_insert_with(|| OutputCentroids {
+            nlist: ((end - start) as usize).div_ceil(target).max(1),
+            ..OutputCentroids::default()
+        });
+    for p in &layout.postings {
+        let inside = p
+            .doc_seqs
+            .iter()
+            .filter_map(|&old| global.get(old as usize).copied())
+            .filter(|&g| g != u32::MAX && g >= start && g < end)
+            .count();
+        if inside == 0 {
+            continue;
+        }
+        slot.covered += inside;
+        slot.candidates.push((inside, p.centroid.clone()));
+        if slot.candidates.len() >= 2 * slot.nlist {
+            slot.prune();
         }
     }
 }
