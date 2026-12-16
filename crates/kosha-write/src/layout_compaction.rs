@@ -2463,6 +2463,35 @@ pub(crate) mod wa_sim {
         );
     }
 
+    /// Phase H at prod limits, through the real `plan_merge_group`:
+    /// streamed bulk (job bound θ = 50 GB) with runs-merges in bounded
+    /// key-range units, at the Haven shard (472 GB) and 1 TB. Set
+    /// `H_SIM_FLUSHES` to run one size. Release or debug:
+    /// `cargo test -p kosha-write --lib bulk_units_sim -- --ignored --nocapture`
+    #[test]
+    #[ignore = "measurement; run with --ignored --nocapture"]
+    fn bulk_units_sim_haven_and_1tb() {
+        let bulk = Policy::Bulk {
+            cold_s: 600.0,
+            theta: crate::layout_bulk::DEFAULT_SIZE_TRIGGER_BYTES,
+        };
+        let sizes: Vec<u64> = match std::env::var("H_SIM_FLUSHES") {
+            Ok(v) => v.split(',').map(|x| x.parse().unwrap()).collect(),
+            Err(_) => vec![9440, 20000],
+        };
+        for flushes in sizes {
+            let gb = flushes * 50 / 1000;
+            report(
+                &format!("{gb} GB main (tiered)"),
+                &simulate(&SimCfg::prod(Policy::Today, flushes)),
+            );
+            report(
+                &format!("{gb} GB bulk P2 streamed, units"),
+                &simulate(&SimCfg::prod_streamed(bulk, flushes)),
+            );
+        }
+    }
+
     /// Phase G regression guard at prod limits (same bytes as the 175 GB
     /// prod stream, 10x fewer, larger rows so it runs in the normal suite):
     /// with hydrated inputs the 5 GB job bound leaves one generation per

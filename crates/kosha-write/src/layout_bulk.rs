@@ -33,13 +33,18 @@
 //!    nothing read). The level is the lowest one where nothing overlaps the
 //!    output range, so disjoint ranges (keys that follow arrival) share one
 //!    level and are never revisited.
-//! 4. *runs-merge*: more than [`RUNS_MERGE`] generations: the
-//!    [`RUNS_MERGE`] smallest merge into one (fewer when they do not fit the
-//!    job bound).
-//! 5. *tier*: [`BulkShape::tier_fan_in`] (32) or more level-0 runs that are
+//! 4. *tier*: [`BulkShape::tier_fan_in`] (32) or more level-0 runs that are
 //!    still single flushes: the oldest that many merge into one level-0 run (cheap
 //!    tiering that keeps the peak segment count near main's). Tier outputs
 //!    are not tiered again (they wait for the bulk): one tier pass per byte.
+//!    Ahead of the runs-merge since phase H, so level 0 is tiered between
+//!    units.
+//! 5. *runs-merge* (phase H: bounded key-range units): where more than
+//!    [`RUNS_MERGE`] generations cover a key, the [`RUNS_MERGE`] smallest of
+//!    them there (fewer when they do not fit) merge into the lowest of them,
+//!    one unit of whole segments at a time, each within the job bound and
+//!    published in its own CAS (`runs_merge_unit`). Level 0 is served
+//!    between units.
 //! 6. *rewrite*: legacy segments (unclustered or another epoch) are sorted
 //!    into a new generation, within the rewrite budget.
 //!
@@ -49,8 +54,8 @@
 //! trigger is deliberately not clamped to the job bound (see
 //! [`BulkShape::size_trigger`]): a range past the bound is sorted in several
 //! jobs, one generation each. Generations never block level 0;
-//! a runs-merge that does not fit the job bound waits (see the handoff:
-//! bounded generation-merge units need the streaming reader, phase P2).
+//! a runs-merge whose smallest unit (two segments plus the target segments
+//! they overlap) does not fit the job bound waits.
 //!
 //! **Job bound (phase 1: inputs hydrated).** `scratch / (2 x concurrency)`
 //! input bytes per job (the outputs stay local until the publish, about as
@@ -68,8 +73,8 @@
 //! the measured merge rate, [`crate::stream_merge::streamed_job_bytes`]) and
 //! the fan-in cap. A longer job holds the namespace's one compactor while
 //! flushes queue in level 0 (Haven-shard sim: a 200 GB runs-merge took the
-//! peak to 269 segments). A runs-merge over θ waits, as in phase 1
-//! (bounded runs-merge units are phase H); level 0 always drains. It
+//! peak to 269 segments). A runs-merge runs in units of at most θ (phase
+//! H); level 0 always drains. It
 //! applies only when a job's local need, `S + MAX_FAN_IN x 4 x W`, fits its
 //! share of scratch; inputs read hydrated (legacy rewrite, a Z-order key's
 //! quantile-sampling job) keep the phase-1 bound.
@@ -407,11 +412,8 @@ fn empty_level(occupied: &Occupied<'_>) -> Option<u8> {
 
 #[derive(Default)]
 struct Gen<'a> {
+    /// The level's segments readable now.
     segs: Vec<Placed<'a>>,
-    bytes: u64,
-    /// Every segment of the level is readable now (a runs-merge consumes
-    /// whole levels).
-    complete: bool,
 }
 
 /// Bulk sort-once selection for a clustered namespace (module docs).
@@ -470,20 +472,15 @@ where
                 }),
             }),
             Some(t) => {
-                let g = gens.entry(t.level).or_insert_with(|| Gen {
-                    complete: true,
-                    ..Default::default()
-                });
-                match bytes.filter(|_| usable) {
-                    Some(b) => {
-                        g.segs.push(Placed {
-                            entry: e,
-                            tag: t,
-                            bytes: b,
-                        });
-                        g.bytes = g.bytes.saturating_add(b);
-                    }
-                    None => g.complete = false,
+                // Readable segments only; depth and the T-closure check
+                // the unreadable ones through `occupied`.
+                let g = gens.entry(t.level).or_default();
+                if let Some(b) = bytes.filter(|_| usable) {
+                    g.segs.push(Placed {
+                        entry: e,
+                        tag: t,
+                        bytes: b,
+                    });
                 }
             }
             None => {
@@ -616,40 +613,11 @@ where
         ));
     }
 
-    // 4. Runs-merge: more than RUNS_MERGE generations, the smallest merge
-    // (RUNS_MERGE of them, fewer when they do not fit the job).
-    if gens.len() > RUNS_MERGE {
-        let mut eligible: Vec<(u8, &Gen<'_>)> = gens
-            .iter()
-            .filter(|(_, g)| g.complete && !g.segs.is_empty())
-            .map(|(l, g)| (*l, g))
-            .collect();
-        eligible.sort_by_key(|(l, g)| (g.bytes, *l));
-        for k in (2..=RUNS_MERGE.min(eligible.len())).rev() {
-            let group = &eligible[..k];
-            let bytes: u64 = group.iter().map(|(_, g)| g.bytes).sum();
-            let segs: usize = group.iter().map(|(_, g)| g.segs.len()).sum();
-            if bytes > shape.job_max || segs > shape.fan_in {
-                continue;
-            }
-            let level = group.iter().map(|(l, _)| *l).min().unwrap();
-            let inputs = group
-                .iter()
-                .flat_map(|(_, g)| g.segs.iter().map(|p| p.entry.clone()))
-                .collect();
-            return Some(plan(
-                inputs,
-                PlanKind::Merge,
-                epoch,
-                level,
-                shape.s_cap,
-                job(BulkKind::RunsMerge, BulkTrigger::RunsCount, unsorted),
-            ));
-        }
-    }
-
-    // 5. Tier: the oldest TIER_FAN_IN single-flush runs merge into one
+    // 4. Tier: the oldest TIER_FAN_IN single-flush runs merge into one
     // level-0 run (never a tier output again: one tier pass per byte).
+    // Before the runs-merge (phase H): a sweep is a sequence of units, and
+    // level 0 must be tiered between them (Haven sim with tier after:
+    // level 0 reached 252 runs, peak 319 segments).
     let mut flushes: Vec<&Placed<'_>> = l0.iter().filter(|p| is_flush_run(p.entry)).collect();
     if flushes.len() >= shape.tier_fan_in {
         flushes.sort_by(|a, b| arrival_key(a.entry).cmp(&arrival_key(b.entry)));
@@ -673,6 +641,20 @@ where
                 job(BulkKind::Tier, BulkTrigger::TierCount, unsorted),
             ));
         }
+    }
+
+    // 5. Runs-merge in bounded key-range units (phase H): where more than
+    // RUNS_MERGE generations cover a key, the smallest of them there merge,
+    // one bounded key range at a time, into the lowest of them.
+    if let Some((inputs, level)) = runs_merge_unit(&occupied, &gens, &shape) {
+        return Some(plan(
+            inputs,
+            PlanKind::Merge,
+            epoch,
+            level,
+            shape.s_cap,
+            job(BulkKind::RunsMerge, BulkTrigger::RunsCount, unsorted),
+        ));
     }
 
     // 6. Legacy rewrite into a new generation (throttled).
@@ -702,6 +684,181 @@ where
         }
     }
     None
+}
+
+/// Phase H: one bounded unit of a runs-merge (handoff
+/// `g2g3-phase-h-bounded-units.md` §2), or `None` when no key is covered by
+/// more than [`RUNS_MERGE`] generations or no unit fits at any such key.
+///
+/// For each key k0 covered by more than `RUNS_MERGE` levels >= 1 (leftmost
+/// first), the levels covering k0 are ranked by their readable bytes from k0
+/// on, smallest first (the phase F rule, "the 4 smallest generations merge",
+/// applied per key range; the largest is left alone, so a sweep does not
+/// rewrite it). Up to `RUNS_MERGE` of them are taken whose minimal unit fits
+/// the job bound and the fan-in: each one's segment covering k0, plus every
+/// segment of the lowest of them (the target T) that overlaps the unit's
+/// span. The unit then grows in key order over those levels' segments while
+/// it fits. Inputs are whole segments, published in one CAS (design §7.2):
+/// a unit is an ordinary clustered job. Outputs go to T, and every T
+/// segment overlapping them is an input, so no level overlaps itself. Each
+/// unit moves at least one non-empty segment to the strictly lower level T,
+/// so with no new data the sequence ends.
+fn runs_merge_unit<'g, 'p>(
+    occupied: &Occupied<'_>,
+    gens: &'g BTreeMap<u8, Gen<'p>>,
+    shape: &BulkShape,
+) -> Option<(Vec<ManifestEntry>, u8)> {
+    // Every generation segment (readable or not), for depth.
+    let all: Vec<(u8, &[u8], &[u8])> = occupied
+        .iter()
+        .filter(|(l, _)| **l >= 1)
+        .flat_map(|(l, v)| v.iter().map(move |(lo, hi)| (*l, *lo, *hi)))
+        .collect();
+    // Depth only rises at a segment's lo: those are the candidate keys.
+    let mut starts: Vec<&[u8]> = all.iter().map(|(_, lo, _)| *lo).collect();
+    starts.sort_unstable();
+    starts.dedup();
+    for k0 in starts {
+        let mut c: Vec<u8> = all
+            .iter()
+            .filter(|(_, lo, hi)| *lo <= k0 && k0 <= *hi)
+            .map(|(l, _, _)| *l)
+            .collect();
+        c.sort_unstable();
+        c.dedup();
+        if c.len() <= RUNS_MERGE {
+            continue;
+        }
+        if let Some(unit) = unit_at(k0, &c, occupied, gens, shape) {
+            return Some(unit);
+        }
+    }
+    None
+}
+
+/// The unit at the deep key `k0` covered by levels `c` (see
+/// [`runs_merge_unit`]), or `None` when no two of them fit.
+fn unit_at<'g, 'p>(
+    k0: &[u8],
+    c: &[u8],
+    occupied: &Occupied<'_>,
+    gens: &'g BTreeMap<u8, Gen<'p>>,
+    shape: &BulkShape,
+) -> Option<(Vec<ManifestEntry>, u8)> {
+    // Each level's readable segment covering k0 (`None`: not readable now)
+    // and its readable bytes from k0 on.
+    let seed = |l: u8| -> Option<&'g Placed<'p>> {
+        gens.get(&l)?
+            .segs
+            .iter()
+            .find(|p| p.tag.lo.as_slice() <= k0 && k0 <= p.tag.hi.as_slice())
+    };
+    let right = |l: u8| -> u64 {
+        gens.get(&l).map_or(0, |g| {
+            g.segs
+                .iter()
+                .filter(|p| p.tag.hi.as_slice() >= k0)
+                .map(|p| p.bytes)
+                .sum()
+        })
+    };
+    let mut ranked: Vec<u8> = c.iter().copied().filter(|l| seed(*l).is_some()).collect();
+    ranked.sort_by_key(|l| (right(*l), *l));
+    // The minimal unit of a set of levels: seeds + T-closure.
+    let minimal = |set: &[u8]| -> Option<Vec<&'g Placed<'p>>> {
+        let target = *set.iter().min()?;
+        let seeds: Vec<&'g Placed<'p>> = set.iter().filter_map(|l| seed(*l)).collect();
+        close_unit(&seeds, target, occupied, gens, shape)
+    };
+    // Greedy, smallest first: up to RUNS_MERGE levels whose minimal unit
+    // fits; the anchor (first level) moves on when it pairs with none.
+    let mut set: Vec<u8> = Vec::new();
+    for (i, anchor) in ranked.iter().enumerate() {
+        set = vec![*anchor];
+        for l in &ranked[i + 1..] {
+            if set.len() == RUNS_MERGE {
+                break;
+            }
+            set.push(*l);
+            if minimal(&set).is_none() {
+                set.pop();
+            }
+        }
+        if set.len() >= 2 {
+            break;
+        }
+    }
+    if set.len() < 2 {
+        return None;
+    }
+    let target = *set.iter().min()?;
+    let mut chosen: Vec<&'g Placed<'p>> = set.iter().filter_map(|l| seed(*l)).collect();
+    let mut unit = minimal(&set)?;
+    // Grow in key order over the chosen levels' segments from k0 on.
+    let mut pool: Vec<&'g Placed<'p>> = set
+        .iter()
+        .filter_map(|l| gens.get(l))
+        .flat_map(|g| g.segs.iter())
+        .filter(|p| p.tag.hi.as_slice() >= k0)
+        .collect();
+    pool.sort_by(|a, b| a.tag.lo.cmp(&b.tag.lo).then(a.tag.level.cmp(&b.tag.level)));
+    for p in pool {
+        if unit
+            .iter()
+            .any(|q| q.entry.segment_id == p.entry.segment_id)
+        {
+            continue;
+        }
+        chosen.push(p);
+        match close_unit(&chosen, target, occupied, gens, shape) {
+            Some(u) => unit = u,
+            None => break,
+        }
+    }
+    Some((unit.into_iter().map(|p| p.entry.clone()).collect(), target))
+}
+
+/// `base` plus every segment of level `target` overlapping its key span
+/// (the T-closure), if each of those is readable now and the unit fits the
+/// job bound and the fan-in.
+fn close_unit<'g, 'p>(
+    base: &[&'g Placed<'p>],
+    target: u8,
+    occupied: &Occupied<'_>,
+    gens: &'g BTreeMap<u8, Gen<'p>>,
+    shape: &BulkShape,
+) -> Option<Vec<&'g Placed<'p>>> {
+    let lo = base.iter().map(|p| p.tag.lo.as_slice()).min()?;
+    let hi = base.iter().map(|p| p.tag.hi.as_slice()).max()?;
+    let overlap = |a: &[u8], b: &[u8]| a <= hi && lo <= b;
+    let readable: Vec<&'g Placed<'p>> = gens
+        .get(&target)
+        .map(|g| {
+            g.segs
+                .iter()
+                .filter(|p| overlap(&p.tag.lo, &p.tag.hi))
+                .collect()
+        })
+        .unwrap_or_default();
+    // A target segment overlapping the span that is not readable now
+    // blocks the unit: left in place it would overlap the outputs.
+    let all = occupied
+        .get(&target)
+        .map_or(0, |v| v.iter().filter(|(a, b)| overlap(a, b)).count());
+    if readable.len() != all {
+        return None;
+    }
+    let mut unit: Vec<&'g Placed<'p>> = base.to_vec();
+    for p in readable {
+        if !unit
+            .iter()
+            .any(|q| q.entry.segment_id == p.entry.segment_id)
+        {
+            unit.push(p);
+        }
+    }
+    let bytes: u64 = unit.iter().map(|p| p.bytes).sum();
+    (bytes <= shape.job_max && unit.len() <= shape.fan_in).then_some(unit)
 }
 
 /// Legacy segments, oldest first, within the rewrite budget, the job bound

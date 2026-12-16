@@ -222,6 +222,108 @@ fn runs_merge_merges_the_four_smallest_generations() {
     assert!(plan_of(&m, &opts(30, u64::MAX, None, None)).is_none());
 }
 
+/// Phase H: a runs-merge over the job bound runs as bounded key-range
+/// units. Level 1 is large (4 x 100 bytes); levels 2-5 are small (4 x 10),
+/// all four quarters of the key space, so every key has depth 5. Job bound
+/// 70 (scratch 140, 1 job). Each unit: whole segments, <= 70 bytes, target
+/// level 2 (the lowest of the 4 smallest), never the large level; units
+/// continue until depth <= 4 everywhere, levels stay disjoint after each.
+#[test]
+fn runs_merge_runs_in_bounded_key_range_units() {
+    let mut w = World::new(1);
+    for level in 1..=5u8 {
+        let n = if level == 1 { 100 } else { 10 };
+        for q in 0..4u64 {
+            let ks: Vec<u64> = (0..n).map(|i| q * 1000 + i * (999 / n)).collect();
+            w.add(ks, Some(level), None);
+        }
+    }
+    let large: Vec<SegmentId> =
+        w.m.segments
+            .iter()
+            .filter(|e| e.level.as_ref().unwrap().level == 1)
+            .map(|e| e.segment_id.clone())
+            .collect();
+    let o = opts(100, u64::MAX, None, Some(140));
+    assert_eq!(w.deepest(70).0, 5);
+    let mut units = 0;
+    while let Some(p) = w.plan(&o) {
+        assert_eq!(
+            what(&p),
+            (
+                PlanKind::Merge,
+                2,
+                BulkKind::RunsMerge,
+                BulkTrigger::RunsCount
+            )
+        );
+        assert!(p.inputs.iter().all(|e| !large.contains(&e.segment_id)));
+        let read = w.apply(&p);
+        assert!(read <= 70, "unit read {read}");
+        w.assert_levels_disjoint();
+        units += 1;
+        assert!(units < 50);
+    }
+    assert!(units >= 2, "160 bytes in units of <= 70: {units}");
+    assert!(w.deepest(70).0 <= RUNS_MERGE);
+    // The large level is untouched; the small ones drained into level 2
+    // (a remainder of one may stay where depth is already <= 4).
+    let counts = w.level_counts();
+    assert_eq!(counts[&1], 4);
+    assert!(counts.keys().all(|l| [1, 2, 3, 4, 5].contains(l)));
+    assert!(counts.len() <= 3, "{counts:?}");
+}
+
+/// Phase H: the T-closure. A wide segment of a higher level pulls in every
+/// segment of the target level it overlaps (else an output would overlap
+/// one); if one of those is not readable now, that set waits.
+#[test]
+fn runs_merge_unit_takes_every_target_segment_it_overlaps() {
+    let mut segs = vec![
+        seg("t1", Some((2, 0, 63)), 10, None),
+        seg("t2", Some((2, 64, 127)), 10, None),
+        seg("t3", Some((2, 128, 191)), 10, None),
+        seg("t4", Some((2, 192, 255)), 10, None),
+        seg("wide", Some((3, 0, 150)), 10, None),
+        seg("n4", Some((4, 0, 40)), 10, None),
+        seg("n5", Some((5, 0, 40)), 10, None),
+        seg("big", Some((1, 0, 255)), 500, None),
+    ];
+    let m = clustered(segs.clone());
+    let p = plan_of(&m, &opts(100, u64::MAX, None, None)).unwrap();
+    assert_eq!(what(&p).1, 2);
+    // Seeds t1, wide, n4, n5; wide spans [0, 150]: t2 and t3 too. Growth
+    // then adds t4 (all of level 2-5 fit, no job bound).
+    assert_eq!(ids(&p), ["n4", "n5", "t1", "t2", "t3", "t4", "wide"]);
+    // Job bound 30: adding level 2 to the 3 smallest ({3, 4, 5}) needs
+    // t1-t3 + wide + n4 + n5 = 60; {3, 4, 5} alone (target 3, the wide
+    // segment's own level: its closure is itself) fits.
+    let p = plan_of(&m, &opts(100, u64::MAX, None, Some(60))).unwrap();
+    assert_eq!(ids(&p), ["n4", "n5", "wide"]);
+    assert_eq!(what(&p).1, 3);
+    // t2 not readable: a set with target 2 spanning it waits; {3, 4, 5}
+    // does not reach level 2 (job bound 500 keeps "big" out).
+    let sizes: HashMap<SegmentId, u64> = m
+        .segments
+        .iter()
+        .map(|e| (e.segment_id.clone(), e.size_bytes.unwrap()))
+        .collect();
+    let p = select_merge_inputs(
+        &m,
+        &opts(100, u64::MAX, None, Some(1000)),
+        |id| id.0 != "t2",
+        |id| sizes.get(id).copied(),
+    )
+    .unwrap();
+    assert_eq!(ids(&p), ["n4", "n5", "wide"]);
+    // Disjoint generations add no opens: no runs-merge.
+    segs = (1..=6u8)
+        .map(|l| seg(&format!("d{l}"), Some((l, l * 20, l * 20 + 10)), 10, None))
+        .collect();
+    segs.push(seg("big", Some((7, 0, 255)), 500, None));
+    assert!(plan_of(&clustered(segs), &opts(100, u64::MAX, None, None)).is_none());
+}
+
 #[test]
 fn fan_in_cap_bounds_a_bulk() {
     // 200 tier outputs (not single flushes, so no tier job), one range.
@@ -605,6 +707,60 @@ impl World {
         c
     }
 
+    /// Per level >= 1: `(lo, hi, bytes)` of each segment.
+    fn ranges(&self) -> BTreeMap<u8, Vec<(u64, u64, u64)>> {
+        let mut by: BTreeMap<u8, Vec<(u64, u64, u64)>> = BTreeMap::new();
+        for e in &self.m.segments {
+            let l = e.level.as_ref().unwrap().level;
+            let ks = &self.keys[&e.segment_id];
+            if l >= 1 {
+                by.entry(l)
+                    .or_default()
+                    .push((ks[0], ks[ks.len() - 1], e.size_bytes.unwrap()));
+            }
+        }
+        by
+    }
+
+    /// The deepest key `(depth, key)` (depth = generations a point lookup
+    /// there opens), and whether some pair of levels covering it could
+    /// merge in one job of `job_max`: both covering segments plus every
+    /// segment of the lower level overlapping their span (the minimal
+    /// phase H unit, computed here independently of the selector).
+    pub fn deepest(&self, job_max: u64) -> (usize, u64, bool) {
+        let by = self.ranges();
+        let mut best = (0, 0, false);
+        for k in by.values().flatten().map(|(lo, _, _)| *lo) {
+            let seeds: Vec<(u8, (u64, u64, u64))> = by
+                .iter()
+                .filter_map(|(l, v)| {
+                    v.iter()
+                        .find(|(lo, hi, _)| *lo <= k && k <= *hi)
+                        .map(|s| (*l, *s))
+                })
+                .collect();
+            if seeds.len() <= best.0 {
+                continue;
+            }
+            let mut fits = false;
+            for (i, (la, sa)) in seeds.iter().enumerate() {
+                for (lb, sb) in &seeds[i + 1..] {
+                    let (lo, hi) = (sa.0.min(sb.0), sa.1.max(sb.1));
+                    let target = (*la).min(*lb);
+                    let other = if target == *la { sb } else { sa };
+                    let closure: u64 = by[&target]
+                        .iter()
+                        .filter(|(a, b, _)| *a <= hi && lo <= *b)
+                        .map(|(_, _, b)| *b)
+                        .sum();
+                    fits |= closure + other.2 <= job_max;
+                }
+            }
+            best = (seeds.len(), k, fits);
+        }
+        best
+    }
+
     /// Every level >= 1 non-overlapping.
     pub fn assert_levels_disjoint(&self) {
         let mut by: BTreeMap<u8, Vec<(u64, u64)>> = BTreeMap::new();
@@ -766,22 +922,18 @@ fn random_bulk_states_settle(streamed: Option<u64>) {
                     .count();
             assert!(flushes < shape.tier_fan_in, "{flushes} flush runs left");
         }
-        // Generations: at most RUNS_MERGE, or the two smallest do not fit
-        // one job (phase 1 limit: bounded runs-merge units need P2).
-        let mut gb: Vec<u64> = counts
-            .keys()
-            .filter(|l| **l >= 1)
-            .map(|l| {
-                w.m.segments
-                    .iter()
-                    .filter(|e| e.level.as_ref().unwrap().level == *l)
-                    .map(|e| e.size_bytes.unwrap())
-                    .sum()
-            })
-            .collect();
-        gb.sort_unstable();
-        if gb.len() > RUNS_MERGE {
-            assert!(gb[0] + gb[1] > shape.job_max, "{gb:?} vs {}", shape.job_max);
+        // Phase H: at rest a point lookup opens at most RUNS_MERGE
+        // generations, unless no unit at the deepest key fits one job.
+        let (depth, key, fits) = w.deepest(shape.job_max);
+        if depth > RUNS_MERGE {
+            assert!(!fits, "depth {depth} at {key} with a unit that fits");
+            // With the streamed bound θ every deep key gets a unit: only
+            // the phase-1 bound (4 jobs here) leaves generations waiting.
+            assert!(
+                !shape.streamed,
+                "streamed (job_max {}): depth {depth} at {key}",
+                shape.job_max
+            );
             gens_waiting += 1;
         }
         cases += 1;
@@ -789,6 +941,6 @@ fn random_bulk_states_settle(streamed: Option<u64>) {
     }
     println!(
         "{cases} random bulk states settled; most plans {plans_max}; \
-         {gens_waiting} ended with > {RUNS_MERGE} generations too big to merge in one job"
+         {gens_waiting} ended deeper than {RUNS_MERGE} with no unit that fits one job"
     );
 }

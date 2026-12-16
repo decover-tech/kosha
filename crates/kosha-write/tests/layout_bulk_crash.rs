@@ -255,3 +255,187 @@ fn bulk_sort_is_idempotent_across_a_crash_and_keeps_answers() {
     assert_eq!(answers(&dir, &ns, &done), want);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+fn kind(p: &MergePlan) -> BulkKind {
+    p.layout.as_ref().unwrap().bulk.as_ref().unwrap().kind
+}
+
+/// A segment's `[lo, hi]` sort key range.
+type KeyRange = (Vec<u8>, Vec<u8>);
+
+/// Levels >= 1: no level overlaps itself; returns the deepest key's depth
+/// (generations a point lookup there opens).
+fn levels_disjoint_and_depth(m: &Manifest) -> usize {
+    let mut by: std::collections::BTreeMap<u8, Vec<KeyRange>> = Default::default();
+    for e in &m.segments {
+        let t = e.level.as_ref().expect("placed");
+        if t.level >= 1 {
+            by.entry(t.level)
+                .or_default()
+                .push((t.lo.clone(), t.hi.clone()));
+        }
+    }
+    for (l, v) in by.iter_mut() {
+        v.sort();
+        for w in v.windows(2) {
+            assert!(w[0].1 < w[1].0, "level {l} overlaps itself");
+        }
+    }
+    by.values()
+        .flatten()
+        .map(|(k, _)| {
+            by.values()
+                .filter(|v| v.iter().any(|(lo, hi)| lo <= k && k <= hi))
+                .count()
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// G2/G3 phase H: a runs-merge over the job bound runs as several units,
+/// each a whole-segment job published in its own CAS. Five generations
+/// over the whole key range (depth 5), job bound 16 flushes, so the 4
+/// smallest (~28 flushes) need several units. Deletes land between units;
+/// the second unit fails before its publish (crash between units): the
+/// manifest is the one the first unit published, answers are unchanged,
+/// the same unit is planned again. At the end every key's depth is <= 4,
+/// no level overlaps itself, and answers equal main's on the same data.
+#[test]
+fn runs_merge_units_survive_a_crash_between_units_and_keep_answers() {
+    std::env::set_var("KOSHA_FILTERS_WRITE_VERSION", "3");
+    let root =
+        std::env::temp_dir().join(format!("kosha-layout-units-crash-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (dir, main_dir) = (root.join("bulk"), root.join("main"));
+    let ns = NamespaceId("bu".into());
+    let schema = kosha_core::NamespaceSchema {
+        layout: Some(kosha_core::LayoutConfig {
+            key: vec!["cust".into()],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut policy = CompactionPolicy {
+        max_mergeable_docs: 0,
+        max_segments_per_merge: 32,
+        min_mergeable_segments: 2,
+        trigger_mergeable_segments: 8,
+        max_merged_segment_bytes: 0,
+        tombstone_ratio_bp: None,
+        layout: LayoutPolicy::bulk_on(),
+    };
+    let idx = Indexer::new(dir.clone())
+        .with_wal(false)
+        .with_compaction_policy(policy.clone());
+    idx.set_initial_schema(&ns, schema.clone()).unwrap();
+    let mut main_policy = CompactionPolicy {
+        layout: LayoutPolicy::off(),
+        ..policy.clone()
+    };
+    let main = Indexer::new(main_dir.clone())
+        .with_wal(false)
+        .with_compaction_policy(main_policy.clone());
+    main.set_initial_schema(&ns, schema).unwrap();
+
+    let once = |policy: &CompactionPolicy| {
+        idx.compact_namespace_with_options(&ns, CompactOptions::tiered(policy.clone()))
+            .unwrap()
+            .merged
+    };
+    // Five rounds of 6 flushes + 1 upsert flush, each sorted cold into
+    // its own generation (every round spans the whole key range).
+    for round in 0..5u64 {
+        load(&idx, &ns, round * 6, 6);
+        load(&main, &ns, round * 6, 6);
+        if round == 0 {
+            let flush_bytes = idx.manifest(&ns).unwrap().segments[0].size_bytes.unwrap();
+            policy.max_merged_segment_bytes = flush_bytes * 3;
+            policy.layout.scratch_bytes = Some(flush_bytes * 2 * 16);
+            main_policy.max_merged_segment_bytes = flush_bytes * 3;
+        }
+        let m = idx.manifest(&ns).unwrap();
+        policy.layout.bulk.cold_before_version = Some(m.version + 1);
+        while let Some(p) = plan(&idx.manifest(&ns).unwrap(), &policy) {
+            if kind(&p) == BulkKind::RunsMerge {
+                break;
+            }
+            assert!(once(&policy));
+        }
+    }
+    compact_all(&main, &ns, &main_policy);
+    let mut want = answers(&main_dir, &ns, &main.manifest(&ns).unwrap());
+    let before = idx.manifest(&ns).unwrap();
+    assert_eq!(levels_disjoint_and_depth(&before), 5, "five generations");
+    assert_eq!(answers(&dir, &ns, &before), want);
+
+    // Unit 1: a bounded part of the runs-merge.
+    let p1 = plan(&before, &policy).unwrap();
+    assert_eq!(kind(&p1), BulkKind::RunsMerge);
+    let gen_segments = before
+        .segments
+        .iter()
+        .filter(|e| e.level.as_ref().unwrap().level >= 2)
+        .count();
+    assert!(p1.inputs.len() < gen_segments, "a unit, not whole levels");
+    let bound = policy.layout.scratch_bytes.unwrap() / 2;
+    let bytes: u64 = p1.inputs.iter().map(|e| e.size_bytes.unwrap()).sum();
+    assert!(bytes <= bound, "unit {bytes} > {bound}");
+    assert!(once(&policy));
+    let after1 = idx.manifest(&ns).unwrap();
+    levels_disjoint_and_depth(&after1);
+    assert_eq!(answers(&dir, &ns, &after1), want);
+
+    // Deletes between units (some in unit 1's outputs, some not yet merged).
+    let gone: Vec<DocumentId> = (0..1500)
+        .step_by(13)
+        .map(|i| DocumentId(format!("d{i:06}")))
+        .collect();
+    idx.delete_by_ids_measured(&ns, &gone, Vec::new()).unwrap();
+    main.delete_by_ids_measured(&ns, &gone, Vec::new()).unwrap();
+    want = answers(&main_dir, &ns, &main.manifest(&ns).unwrap());
+    let deleted = idx.manifest(&ns).unwrap();
+    assert_eq!(answers(&dir, &ns, &deleted), want);
+
+    // Unit 2 fails before its publish.
+    let p2 = plan(&deleted, &policy).unwrap();
+    assert_eq!(kind(&p2), BulkKind::RunsMerge);
+    let mut dirs_before = compact_dirs(&dir, &ns);
+    dirs_before.sort();
+    let scenario = fail::FailScenario::setup();
+    fail::cfg("compaction.clustered.before_publish", "1*return").unwrap();
+    let err = idx
+        .compact_namespace_with_options(&ns, CompactOptions::tiered(policy.clone()))
+        .unwrap_err();
+    scenario.teardown();
+    assert!(err.to_string().contains("before_publish"), "{err}");
+    let crashed = idx.manifest(&ns).unwrap();
+    assert_eq!(ids(&crashed), ids(&deleted), "unit 2 published nothing");
+    let mut dirs_after = compact_dirs(&dir, &ns);
+    dirs_after.sort();
+    assert_eq!(dirs_after, dirs_before, "unit 2's outputs left behind");
+    assert_eq!(answers(&dir, &ns, &crashed), want);
+    assert_eq!(
+        plan(&crashed, &policy).unwrap().input_ids(),
+        p2.input_ids(),
+        "the same unit is planned again"
+    );
+
+    // The rest of the units.
+    let mut units = 1;
+    while let Some(p) = plan(&idx.manifest(&ns).unwrap(), &policy) {
+        let k = kind(&p);
+        let bytes: u64 = p.inputs.iter().map(|e| e.size_bytes.unwrap()).sum();
+        assert!(bytes <= bound || k == BulkKind::Purge, "{k:?} {bytes}");
+        assert!(once(&policy));
+        if k == BulkKind::RunsMerge {
+            units += 1;
+        }
+        levels_disjoint_and_depth(&idx.manifest(&ns).unwrap());
+        assert!(units < 50);
+    }
+    assert!(units >= 2, "units {units}");
+    let done = idx.manifest(&ns).unwrap();
+    assert!(levels_disjoint_and_depth(&done) <= 4);
+    assert_eq!(answers(&dir, &ns, &done), want);
+    let _ = std::fs::remove_dir_all(&root);
+}
