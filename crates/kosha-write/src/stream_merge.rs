@@ -32,9 +32,13 @@ pub use kosha_segment::stream_input::{StreamStats, STREAM_WINDOW_BYTES};
 
 use crate::compaction::CompactionPolicy;
 
-/// Input bytes per second of a clustered merge, MEASURED on the laptop
+/// Input bytes per second of a clustered merge, MEASURED on the **laptop**
 /// stack (diag-layout-convergence: clustered merges ran at 40-45 MB/s of
-/// input). Converts the publish deadline into a job size.
+/// input; local NVMe, 11 cores). The prod rate (2-CPU indexer, ranged GETs
+/// with one window of read-ahead: 1 MiB / 20-50 ms = 20-50 MB/s per input
+/// stream, ARITH) is unmeasured; the INFO line of every streamed job logs
+/// its rate. Converts the publish deadline into a job size, a backstop: θ
+/// binds first (a 50 GB job meets a 12 h deadline down to ~1.2 MB/s).
 pub const STREAM_MERGE_INPUT_BYTES_PER_SEC: u64 = 43_000_000;
 
 /// The share of the orphan grace a streamed job may take from its first
@@ -85,12 +89,15 @@ pub trait MergeStreams: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct LocalStreams {
     pub window: u64,
+    /// Inputs opened for streaming (tests check the job streamed).
+    pub opened: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Default for LocalStreams {
     fn default() -> Self {
         Self {
             window: STREAM_WINDOW_BYTES,
+            opened: Arc::default(),
         }
     }
 }
@@ -102,6 +109,8 @@ impl MergeStreams for LocalStreams {
         _segment: &SegmentId,
         dir: &Path,
     ) -> Arc<dyn RangeSource> {
+        self.opened
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Arc::new(LocalRangeSource::new(dir.to_path_buf()))
     }
 
@@ -166,15 +175,18 @@ pub fn publish_deadline(orphan_grace: Duration) -> Duration {
 
 /// Memory a streamed job holds for its inputs beyond the hydrated job's
 /// terms (the 4 B/doc remap and the output writer are the same), for the
-/// C3 admission ledger: per input two windows per data file, plus 4 B per
+/// C3 admission ledger (**to wire before enabling streaming on a pod**):
+/// per input three windows per data file — the current buffer grows to
+/// about 2 W (the tail of the last record plus the next window appended)
+/// and the prefetch holds one more W (review S1) — plus 4 B per
 /// document of record lengths (contiguous spans, every segment this code
 /// writes; 16 B otherwise) and 4 B per document of posting members for an
 /// input that offers its centroids (centroids themselves are resident in
 /// a hydrated reader too). A record over a window is held once more.
-/// Prod fan-in 128: 128 x 4 MiB = 0.5 GiB + 8 B x docs.
+/// Prod fan-in 128: 128 x 6 MiB = 768 MiB + 8 B x docs.
 pub fn stream_job_memory_bytes(inputs: usize, input_docs: u64, window: u64) -> u64 {
     (inputs as u64)
-        .saturating_mul(2 * 2)
+        .saturating_mul(2 * 3)
         .saturating_mul(window)
         .saturating_add(input_docs.saturating_mul(8))
 }

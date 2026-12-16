@@ -677,9 +677,9 @@ fn random_bulk_states_settle(streamed: Option<u64>) {
         let opts = CompactOptions::tiered(policy.clone());
         let shape = BulkShape::of(&policy);
         if streamed.is_some() {
-            // θ when one 5 GiB output + 0.5 GiB of windows fit a job's
+            // θ when one 5 GiB output + 768 MiB of windows fit a job's
             // share of scratch (1 or 2 jobs); else the phase-1 bound.
-            let fits = 20_000_000_000 / conc as u64 >= (5u64 << 30) + (512 << 20);
+            let fits = 20_000_000_000 / conc as u64 >= (5u64 << 30) + (768 << 20);
             let want = if fits {
                 DEFAULT_SIZE_TRIGGER_BYTES
             } else {

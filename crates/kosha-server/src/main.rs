@@ -21620,10 +21620,12 @@ fn handle_segment_gc(body: &[u8], state: &AppState) -> String {
         .grace_seconds
         .map(Duration::from_secs)
         .unwrap_or(state.gc_settings.grace);
-    let orphan_grace = req
-        .orphan_grace_seconds
-        .map(Duration::from_secs)
-        .unwrap_or(state.gc_settings.orphan_grace);
+    let orphan_grace = merge_streams::gc_orphan_grace(
+        state,
+        req.orphan_grace_seconds
+            .map(Duration::from_secs)
+            .unwrap_or(state.gc_settings.orphan_grace),
+    );
     let config = kosha_core::gc::GcConfig {
         dry_run: req.dry_run,
         grace_ms: grace.as_millis() as u64,
@@ -22498,7 +22500,7 @@ fn compaction_pass_with(
     // G2/G3 phase F: date this manifest for the bulk cold trigger.
     bulk_observe(ns, &manifest_before, &mut opts.policy);
     // Phase G: streamed bulk jobs are bounded by time, not scratch.
-    merge_streams::bulk_policy(state, &mut opts.policy);
+    merge_streams::bulk_policy(state, ns, &mut opts.policy);
     // G2/G3 phase C: reserve this pass's rewrite bytes from the
     // cluster-wide bucket before planning (settled when the pass ends, on
     // every path). No legacy segment, no round trip.
@@ -22638,10 +22640,23 @@ fn compaction_pass_with(
         }
 
         let merge_started = Instant::now();
-        let result = state
-            .indexer
-            .compact_planned(ns, &plan)
-            .map_err(|e| format!("compaction error: {e}"))?;
+        // Phase G: a streamed job that fails has uploaded orphans; the
+        // namespace backs off to hydrated jobs (review S3).
+        let streamed_plan = merge_streams::plan_streams(&plan);
+        let result = match state.indexer.compact_planned(ns, &plan) {
+            Ok(result) => {
+                if streamed_plan && result.merged {
+                    merge_streams::job_succeeded(state, ns);
+                }
+                result
+            }
+            Err(e) => {
+                if streamed_plan {
+                    merge_streams::job_failed(state, ns);
+                }
+                return Err(format!("compaction error: {e}").into());
+            }
+        };
         let merge_elapsed = merge_started.elapsed();
         if !result.merged {
             // Hydration failed for all but one input, or a concurrent
@@ -22670,14 +22685,23 @@ fn compaction_pass_with(
         publish.map_err(|e| format!("publication failed: {e}"))?;
 
         // A clustered merge (G2 phase B) may write several outputs. One
-        // uploaded before the publish (phase G) is no longer local: its
-        // size is the manifest's.
+        // uploaded before the publish (phase G) is no longer local: its size
+        // is the one the job measured before the upload (the manifest's
+        // `size_bytes`). Its directory may exist again holding only a
+        // deletion vector the publication wrote for a carried delete, so
+        // the local size counts only for a whole segment (`footer.json`).
         let mut published: Option<Option<kosha_core::Manifest>> = None;
         let output_sizes: Vec<(kosha_core::SegmentId, u64)> = result
             .outputs
             .iter()
             .map(|id| {
-                let bytes = local_dir_bytes(&ns_dir.join(&id.0)).or_else(|| {
+                let dir = ns_dir.join(&id.0);
+                let local = dir
+                    .join("footer.json")
+                    .is_file()
+                    .then(|| local_dir_bytes(&dir))
+                    .flatten();
+                let bytes = local.or_else(|| {
                     published
                         .get_or_insert_with(|| state.indexer.manifest_cloned(ns))
                         .as_ref()?
@@ -22942,7 +22966,7 @@ fn run_compaction_scheduler_tick(state: &Arc<AppState>, now: Instant) -> Vec<Nam
             bulk_observe(&ns, &manifest, &mut policy);
             // Phase G: the pass's job bound, or a runs-merge that fits only
             // when streamed would never be scheduled.
-            merge_streams::bulk_policy(state, &mut policy);
+            merge_streams::bulk_policy(state, &ns, &mut policy);
             Some(compaction_sched::Candidate {
                 needs_compaction: kosha_write::needs_compaction(&manifest, &policy)
                     || state.indexer.has_expired_versioned_tombstones(&manifest),

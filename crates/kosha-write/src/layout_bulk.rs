@@ -239,6 +239,9 @@ pub struct BulkJob {
     pub range_unsorted_bytes: u64,
     /// Sorted generations when planned.
     pub generations: usize,
+    /// Phase G: the job streams its sorted inputs and uploads its outputs
+    /// before the publish (`BulkShape::streamed`).
+    pub streamed: bool,
 }
 
 /// The bounds of one bulk-mode job.
@@ -251,6 +254,8 @@ pub struct BulkShape {
     /// Input bytes of one merge whose inputs are read hydrated (legacy
     /// rewrite, re-sorting for quantiles): the phase-1 bound.
     pub hydrated_max: u64,
+    /// Phase G: `job_max` is the streamed bound, and the plans stream.
+    pub streamed: bool,
     /// Output segment size: the segment cap (D5).
     pub s_cap: u64,
     /// Most inputs of a bulk, runs-merge or rewrite job:
@@ -284,20 +289,21 @@ impl BulkShape {
             0,
             crate::stream_merge::STREAM_WINDOW_BYTES,
         ));
-        let job_max = match policy.layout.bulk.streamed_job_bytes {
+        let (job_max, streamed) = match policy.layout.bulk.streamed_job_bytes {
             Some(t)
                 if policy
                     .layout
                     .scratch_bytes
                     .is_none_or(|s| s / jobs >= streamed_need) =>
             {
-                t.min(policy.layout.bulk.size_trigger_bytes.max(1))
+                (t.min(policy.layout.bulk.size_trigger_bytes.max(1)), true)
             }
-            _ => hydrated_max,
+            _ => (hydrated_max, false),
         };
         Self {
             job_max,
             hydrated_max,
+            streamed,
             s_cap,
             fan_in,
             tier_fan_in: TIER_FAN_IN.min(fan_in),
@@ -426,6 +432,7 @@ where
         // The first job of a Z-order key re-sorts its inputs from their
         // local copies (quantile sampling): nothing streams.
         shape.job_max = shape.hydrated_max;
+        shape.streamed = false;
     }
     let candidate_ids: HashSet<&SegmentId> = candidates.iter().map(|c| &c.segment_id).collect();
 
@@ -494,6 +501,7 @@ where
         unsorted_bytes: unsorted,
         range_unsorted_bytes,
         generations: gens.len(),
+        streamed: shape.streamed,
     };
 
     // 1. Purge: a tombstone-heavy segment rewritten alone at its level.

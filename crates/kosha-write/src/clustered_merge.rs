@@ -95,13 +95,14 @@ impl Records {
         }
     }
 
-    fn local(&self) -> &kosha_segment::SegmentReader {
+    fn local(&self) -> Result<&kosha_segment::SegmentReader, KoshaError> {
         match self {
-            Records::Local(r) => r,
-            Records::Streamed(s) => panic!(
-                "streamed input {} read out of order (only sorted inputs stream)",
+            Records::Local(r) => Ok(r),
+            Records::Streamed(s) => Err(KoshaError::Io(std::io::Error::other(format!(
+                "compaction: streamed input {} would be read out of order (only sorted inputs \
+                 stream); nothing published",
                 s.segment.describe()
-            ),
+            )))),
         }
     }
 
@@ -318,8 +319,14 @@ impl crate::Indexer {
 
         // Phase G: a bulk job streams every input sorted under this epoch
         // (the inputs it would not re-sort) when streams are set.
-        let streams = pl.bulk.is_some().then(|| self.merge_streams()).flatten();
+        let streams = pl
+            .bulk
+            .as_ref()
+            .is_some_and(|b| b.streamed)
+            .then(|| self.merge_streams())
+            .flatten();
         let stream_stats = Arc::new(kosha_segment::stream_input::StreamStats::default());
+        let stream_started = std::time::Instant::now();
         let resampling = self.compaction_policy.layout.quantiles && spec.wants_quantiles();
         let mut inputs: Vec<Input> = Vec::new();
         for entry in &plan.inputs {
@@ -388,7 +395,7 @@ impl crate::Indexer {
                 None
             } else {
                 Some(read_images(
-                    input.reader.local(),
+                    input.reader.local()?,
                     &spec,
                     snap.tombstones.get(&input.entry.segment_id),
                 )?)
@@ -583,7 +590,7 @@ impl crate::Indexer {
             // time). Until the publish it is an orphan in object storage.
             if let Some(streams) = &streams {
                 if streams.output_finished(namespace, &seg_id, &dir)? {
-                    uploads.note(&seg_id);
+                    uploads.note(&seg_id, size_bytes.unwrap_or(0));
                     fail::fail_point!("compaction.stream.output_uploaded", |_| {
                         Err(KoshaError::Io(std::io::Error::other(
                             "failpoint compaction.stream.output_uploaded",
@@ -686,7 +693,7 @@ impl crate::Indexer {
             use std::sync::atomic::Ordering::Relaxed;
             eprintln!(
                 "INFO: compaction {}: streamed bulk inputs={} bytes_read={} reads={} retries={} \
-                 peak_window_bytes={} uploaded_outputs={}",
+                 peak_window_bytes={} uploaded_outputs={} elapsed_ms={} read_mb_per_s={:.1}",
                 namespace.0,
                 inputs
                     .iter()
@@ -697,6 +704,10 @@ impl crate::Indexer {
                 st.retries.load(Relaxed),
                 st.peak_resident_bytes.load(Relaxed),
                 uploads.count(),
+                stream_started.elapsed().as_millis(),
+                st.bytes_read.load(Relaxed) as f64
+                    / 1e6
+                    / stream_started.elapsed().as_secs_f64().max(1e-3),
             );
         }
 
@@ -919,6 +930,7 @@ impl crate::Indexer {
 struct Uploads<'a> {
     namespace: &'a NamespaceId,
     ids: std::cell::RefCell<Vec<SegmentId>>,
+    bytes: std::cell::Cell<u64>,
     first: std::cell::Cell<Option<std::time::Instant>>,
     published: std::cell::Cell<bool>,
 }
@@ -928,12 +940,14 @@ impl<'a> Uploads<'a> {
         Self {
             namespace,
             ids: Default::default(),
+            bytes: Default::default(),
             first: Default::default(),
             published: Default::default(),
         }
     }
 
-    fn note(&self, id: &SegmentId) {
+    fn note(&self, id: &SegmentId, bytes: u64) {
+        self.bytes.set(self.bytes.get() + bytes);
         if self.first.get().is_none() {
             self.first.set(Some(std::time::Instant::now()));
         }
@@ -958,10 +972,11 @@ impl Drop for Uploads<'_> {
         let ids = self.ids.borrow();
         if !self.published.get() && !ids.is_empty() {
             eprintln!(
-                "WARN: compaction {}: {} uploaded output(s) left unpublished ({}); segment GC \
-                 removes them after KOSHA_GC_ORPHAN_GRACE",
+                "WARN: compaction {}: {} uploaded output(s) left unpublished, orphan_bytes={} \
+                 ({}); segment GC removes them after KOSHA_GC_ORPHAN_GRACE",
                 self.namespace.0,
                 ids.len(),
+                self.bytes.get(),
                 ids.iter()
                     .map(|i| i.0.as_str())
                     .collect::<Vec<_>>()

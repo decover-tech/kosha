@@ -65,7 +65,7 @@ fn docs(flush: i64, n: i64) -> Vec<Document> {
 }
 
 fn policy() -> CompactionPolicy {
-    CompactionPolicy {
+    let mut p = CompactionPolicy {
         max_mergeable_docs: 0,
         max_segments_per_merge: 32,
         min_mergeable_segments: 2,
@@ -73,7 +73,10 @@ fn policy() -> CompactionPolicy {
         max_merged_segment_bytes: 0,
         tombstone_ratio_bp: None,
         layout: LayoutPolicy::bulk_on(),
-    }
+    };
+    // Streamed plans (phase G), as on an S3 indexer.
+    p.layout.bulk.streamed_job_bytes = Some(streamed_job_bytes(Duration::from_secs(86_400)));
+    p
 }
 
 fn open(dir: &Path, streams: Option<Arc<dyn MergeStreams>>) -> Indexer {
@@ -265,7 +268,12 @@ fn streamed_bulk_writes_byte_identical_outputs_to_the_hydrated_job() {
     // Big flushes over the centroid-seeding threshold, so outputs' vector
     // indexes are built from streamed inputs' posting layouts.
     let big = CENTROID_SEED_MIN as i64 + 100;
-    let a = open(&a_dir, Some(Arc::new(LocalStreams { window: 4096 })));
+    let local = LocalStreams {
+        window: 4096,
+        ..Default::default()
+    };
+    let opened = Arc::clone(&local.opened);
+    let a = open(&a_dir, Some(Arc::new(local)));
     let b = open(&b_dir, None);
     assert_eq!(load(&a, big), load(&b, big));
     let (ma, mb) = (a.manifest(&ns()).unwrap(), b.manifest(&ns()).unwrap());
@@ -278,6 +286,8 @@ fn streamed_bulk_writes_byte_identical_outputs_to_the_hydrated_job() {
     let ra = a.compact_planned(&ns(), &plan_a).unwrap();
     let rb = b.compact_planned(&ns(), &plan_b).unwrap();
     assert!(ra.merged && rb.merged);
+    // The streamed side streamed every input (review S5).
+    assert_eq!(opened.load(Ordering::Relaxed), plan_a.inputs.len());
     assert!(ra.outputs.len() >= 2, "{:?}", ra.outputs);
     assert_eq!(ra.outputs.len(), rb.outputs.len());
     let (sa, sb) = (ra.vector_seeding.unwrap(), rb.vector_seeding.unwrap());
@@ -296,7 +306,13 @@ const CENTROID_SEED_MIN: u64 = crate::CENTROID_SEED_MIN_SOURCE_VECTORS;
 #[test]
 fn deletes_landing_during_a_streamed_bulk_are_carried() {
     let dir = root("carry");
-    let idx = open(&dir, Some(Arc::new(LocalStreams { window: 2048 })));
+    let idx = open(
+        &dir,
+        Some(Arc::new(LocalStreams {
+            window: 2048,
+            ..Default::default()
+        })),
+    );
     for (flush, n) in [(0, 300), (1, 200), (2, 300), (3, 200)] {
         idx.index_documents(ns(), docs(flush, n)).unwrap();
         idx.flush_namespace(&ns()).unwrap();
@@ -670,6 +686,7 @@ fn a_crash_with_uploaded_unpublished_outputs_leaves_orphans_and_the_redo_publish
 #[test]
 fn streamed_job_bound_applies_when_one_output_and_windows_fit_scratch() {
     let mut p = policy();
+    p.layout.bulk.streamed_job_bytes = None;
     p.layout.bulk.size_trigger_bytes = 50_000_000_000;
     p.max_merged_segment_bytes = 5 << 30;
     p.layout.concurrency = 2;
@@ -703,12 +720,12 @@ fn job_bound_and_deadline_follow_the_orphan_grace() {
 
 #[test]
 fn memory_formula_at_prod_fan_in() {
-    // 128 inputs x 2 files x 2 windows x 1 MiB = 0.5 GiB.
+    // 128 inputs x 2 files x 3 windows x 1 MiB = 768 MiB.
     assert_eq!(
         stream_job_memory_bytes(128, 0, STREAM_WINDOW_BYTES),
-        512 << 20
+        768 << 20
     );
-    assert_eq!(stream_job_memory_bytes(1, 10, 1), 4 + 80);
+    assert_eq!(stream_job_memory_bytes(1, 10, 1), 6 + 80);
 }
 
 /// A delete that lands while the streamed job runs is carried onto the

@@ -1837,9 +1837,6 @@ impl Indexer {
         *self.deletes_loader.lock().unwrap() = Some(loader);
     }
 
-    /// Install a lease verification hook executed after `wal.wait_durable`
-    /// returns and before the write is applied to memory or acknowledged
-    /// (sharding v2 P2-4).
     /// G2/G3 phase G: stream the sorted inputs of bulk-mode clustered
     /// merges through `streams` and hand each finished output to it before
     /// the publish ([`stream_merge`]). `None` turns it off.
@@ -1852,6 +1849,9 @@ impl Indexer {
         self.merge_streams.lock().unwrap().clone()
     }
 
+    /// Install a lease verification hook executed after `wal.wait_durable`
+    /// returns and before the write is applied to memory or acknowledged
+    /// (sharding v2 P2-4).
     pub fn set_post_durable_lease_check(&self, check: Arc<PostDurableLeaseCheck>) {
         *self.post_durable_lease_check.lock().unwrap() = Some(check);
     }
@@ -5534,7 +5534,7 @@ impl Indexer {
                 if let Some(pl) = plan.layout.as_ref() {
                     let relabel = pl.kind == layout_compaction::PlanKind::Move;
                     // Phase G: an input the merge streams needs no local copy.
-                    let streams = streams.is_some() && pl.bulk.is_some();
+                    let streams = streams.is_some() && pl.bulk.as_ref().is_some_and(|b| b.streamed);
                     let mut inputs = Vec::with_capacity(plan.inputs.len());
                     for planned in &plan.inputs {
                         let entry = manifest

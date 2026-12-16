@@ -237,6 +237,33 @@ fn fetch(
     }
 }
 
+/// `read` with the same transient-error retries as a window read: the
+/// small objects a streamed input opens with (footer, offsets, headers).
+fn retrying<T>(
+    source: &dyn RangeSource,
+    what: &str,
+    stats: &StreamStats,
+    mut read: impl FnMut() -> Result<T, KoshaError>,
+) -> Result<T, KoshaError> {
+    let mut attempt = 1;
+    loop {
+        stats.reads.fetch_add(1, Ordering::Relaxed);
+        match read() {
+            Err(e) if attempt < STREAM_READ_ATTEMPTS && transient(&e) => {
+                stats.retries.fetch_add(1, Ordering::Relaxed);
+                eprintln!(
+                    "WARN: streamed read of {} {what} failed (attempt {attempt}/\
+                     {STREAM_READ_ATTEMPTS}), retrying: {e}",
+                    source.describe()
+                );
+                std::thread::sleep(STREAM_RETRY_PAUSE * attempt);
+                attempt += 1;
+            }
+            other => return other,
+        }
+    }
+}
+
 /// A read running in the background: the window after the current one.
 struct Prefetch {
     start: u64,
@@ -487,8 +514,7 @@ impl StreamedSegment {
     ) -> Result<Option<Self>, KoshaError> {
         let label = PathBuf::from(source.describe());
         let read_all = |file: &str| -> Result<Option<Vec<u8>>, KoshaError> {
-            stats.reads.fetch_add(1, Ordering::Relaxed);
-            match source.read_all(file) {
+            match retrying(&*source, file, &stats, || source.read_all(file)) {
                 Ok(bytes) => {
                     stats
                         .bytes_read
@@ -585,8 +611,9 @@ impl StreamedSegment {
         loop {
             if want > prefix.len() as u64 {
                 let have = prefix.len() as u64;
-                stats.reads.fetch_add(1, Ordering::Relaxed);
-                let more = source.read(DOC_VECTORS_FILE, have, want - have, None)?;
+                let more = retrying(source, DOC_VECTORS_FILE, stats, || {
+                    source.read(DOC_VECTORS_FILE, have, want - have, None)
+                })?;
                 stats
                     .bytes_read
                     .fetch_add(more.len() as u64, Ordering::Relaxed);
@@ -731,10 +758,10 @@ impl StreamedSegment {
         };
         let idx_file = kosha_core::vector_idx_file(meta.slot);
         let offsets_file = kosha_core::vector_offsets_file(meta.slot);
-        self.stats.reads.fetch_add(1, Ordering::Relaxed);
-        let header = self
-            .source
-            .read(&idx_file, 0, VECTOR_IDX_HEADER_LEN as u64, None)?;
+        let header = retrying(&*self.source, &idx_file, &self.stats, || {
+            self.source
+                .read(&idx_file, 0, VECTOR_IDX_HEADER_LEN as u64, None)
+        })?;
         if header.len() >= 8 && header[0..4] == VECTOR_MAGIC.to_le_bytes() {
             let version = u32::from_le_bytes(header[4..8].try_into().unwrap());
             if !crate::is_known_vector_index_version(version) {
@@ -748,8 +775,9 @@ impl StreamedSegment {
         let Some((dim, _total, version)) = parse_vector_idx_header(&header) else {
             return Ok(None);
         };
-        self.stats.reads.fetch_add(1, Ordering::Relaxed);
-        let offsets = match self.source.read_all(&offsets_file) {
+        let offsets = match retrying(&*self.source, &offsets_file, &self.stats, || {
+            self.source.read_all(&offsets_file)
+        }) {
             Ok(bytes) => bytes,
             Err(KoshaError::NotFound(_)) => return Ok(None),
             Err(KoshaError::Io(io)) if io.kind() == std::io::ErrorKind::NotFound => {

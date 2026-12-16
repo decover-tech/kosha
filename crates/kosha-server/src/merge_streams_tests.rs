@@ -240,6 +240,15 @@ fn a_bucket_that_keeps_refusing_reads_publishes_nothing() {
     assert!(!err.message.is_empty());
     let after = state.indexer.manifest_cloned(&ns()).unwrap();
     assert_eq!(ids(&after), ids(&manifest));
+    // Review S3: the namespace backs off to hydrated jobs (nothing uploaded
+    // before a publish) instead of re-running the streamed job at once.
+    let mut policy = compact_options(&state, kosha_write::CompactMode::Tiered, None, None).policy;
+    policy.layout = kosha_write::layout_compaction::LayoutPolicy::bulk_on();
+    merge_streams::bulk_policy(&state, &ns(), &mut policy);
+    assert_eq!(policy.layout.bulk.streamed_job_bytes, None);
+    let mut other = policy.clone();
+    merge_streams::bulk_policy(&state, &NamespaceId("other".into()), &mut other);
+    assert!(other.layout.bulk.streamed_job_bytes.is_some());
     // No output was left on the indexer's disk.
     let local: Vec<String> = fs::read_dir(state.data_dir.join(NS))
         .map(|rd| {
@@ -250,4 +259,104 @@ fn a_bucket_that_keeps_refusing_reads_publishes_nothing() {
         })
         .unwrap_or_default();
     assert!(local.is_empty(), "{local:?}");
+}
+
+/// Deletes `k < 100` on the first finished output: a delete landing
+/// mid-job, carried onto outputs that are already uploaded and evicted.
+struct DeleteMidJob {
+    inner: Arc<dyn kosha_write::stream_merge::MergeStreams>,
+    state: std::sync::Weak<AppState>,
+    deleted: std::sync::atomic::AtomicUsize,
+}
+
+impl kosha_write::stream_merge::MergeStreams for DeleteMidJob {
+    fn source(
+        &self,
+        namespace: &NamespaceId,
+        segment: &kosha_core::SegmentId,
+        dir: &Path,
+    ) -> Arc<dyn kosha_segment::stream_input::RangeSource> {
+        self.inner.source(namespace, segment, dir)
+    }
+
+    fn hydrate(&self, namespace: &NamespaceId, dir: &Path) -> Result<(), KoshaError> {
+        self.inner.hydrate(namespace, dir)
+    }
+
+    fn output_finished(
+        &self,
+        namespace: &NamespaceId,
+        segment: &kosha_core::SegmentId,
+        dir: &Path,
+    ) -> Result<bool, KoshaError> {
+        let uploaded = self.inner.output_finished(namespace, segment, dir)?;
+        if self.deleted.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            let state = self.state.upgrade().unwrap();
+            let m = state.indexer.manifest_cloned(namespace).unwrap();
+            let filter: kosha_core::FilterClause =
+                serde_json::from_str(r#"{"range": {"k": {"lt": "100"}}}"#).unwrap();
+            let n = state
+                .indexer
+                .delete_by_query(namespace, &m, &filter)
+                .unwrap();
+            self.deleted.store(n, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(uploaded)
+    }
+
+    fn publish_deadline(&self) -> Option<Duration> {
+        self.inner.publish_deadline()
+    }
+}
+
+/// Review B1: an evicted output that receives a carried delete gets its
+/// directory back holding only the deletion vector. Its recorded size (the
+/// pass's size cache, which outranks the manifest for later plans, and the
+/// `bytes_out` of the WA log line) must still be the segment's, not the
+/// few hundred bytes of that file.
+#[test]
+fn a_delete_during_a_streamed_job_keeps_each_outputs_recorded_size() {
+    let (s3, bucket, manifest) = bucket_with_runs();
+    let state = indexer_node(&s3, &manifest);
+    // Inputs local too, so the delete can evaluate its filter; the job
+    // still streams them and uploads + evicts its outputs.
+    copy_dir(&bucket.join(NS), &state.data_dir.join(NS));
+    state.indexer.set_merge_streams(Some(Arc::new(DeleteMidJob {
+        inner: merge_streams::s3_streams_for_test(&state),
+        state: Arc::downgrade(&state),
+        deleted: Default::default(),
+    })));
+    let outcome = pass(&state).unwrap();
+    assert!(outcome.merged, "{outcome:?}");
+    let after = state.indexer.manifest_cloned(&ns()).unwrap();
+    let outputs: Vec<_> = after
+        .segments
+        .iter()
+        .filter(|e| e.segment_id.0.contains("-compact-"))
+        .collect();
+    assert!(outputs.len() >= 2);
+    // A carried delete recreated at least one evicted output's directory.
+    let recreated = outputs
+        .iter()
+        .filter(|e| state.data_dir.join(NS).join(&e.segment_id.0).is_dir())
+        .count();
+    assert!(recreated > 0, "no carried delete reached an evicted output");
+    let cache = state.compaction_size_cache.lock().unwrap();
+    let sizes = cache.get(&ns()).unwrap();
+    for e in &outputs {
+        // The segment's files as uploaded (not its deletion vectors or
+        // commit marker).
+        let uploaded: u64 = fs::read_dir(bucket.join(NS).join(&e.segment_id.0))
+            .unwrap()
+            .flatten()
+            .filter(|f| {
+                let n = f.file_name().to_string_lossy().into_owned();
+                f.path().is_file() && !n.starts_with("deletes-") && n != segment_commit::COMMIT_FILE
+            })
+            .map(|f| f.metadata().unwrap().len())
+            .sum();
+        let want = e.size_bytes.unwrap();
+        assert_eq!(want, uploaded, "{}", e.segment_id.0);
+        assert_eq!(sizes.get(&e.segment_id), Some(&want), "{}", e.segment_id.0);
+    }
 }

@@ -1197,7 +1197,7 @@ pub(crate) fn explain(state: &AppState, ns: &NamespaceId) -> Option<serde_json::
         "bulk": policy.layout.bulk_mode().then(|| {
             // Phase G: the streamed job bound when this pod streams.
             let mut streamed = policy.clone();
-            crate::merge_streams::bulk_policy(state, &mut streamed);
+            crate::merge_streams::bulk_policy(state, ns, &mut streamed);
             let b = kosha_write::layout_bulk::BulkShape::of(&streamed);
             let g = kosha_write::layout_bulk::gauges_of(&manifest);
             serde_json::json!({
