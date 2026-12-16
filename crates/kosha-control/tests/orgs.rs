@@ -781,6 +781,8 @@ mod postgres {
                 "scopes": ["read"],
                 "namespaces": ["docs"],
                 "expires_at": 4_102_444_800_i64,
+                "has_mandatory_filter": false,
+                "excluded_fields": null,
             })
         );
         let text = serde_json::to_string(&log).unwrap();

@@ -229,7 +229,9 @@ converge on the highest version of every document—deletes included—using
   read-your-writes everywhere.
 - **Exception: a publication in flight.** If the tail and the manifest
   disagree on a version (a flush, compaction or delete is publishing, or
-  the writer is restarting), the search refreshes its manifest and retries
+  the writer is restarting, or the writer holds an unpublished version
+  that only shares its number with one another pod published), the search
+  refreshes its manifest and retries
   for up to `KOSHA_STRONG_PUBLICATION_WAIT_MS` (default 2000 ms; a normal
   publication settles in tens of milliseconds). If they still disagree, it
   serves the published manifest without the tail and sets

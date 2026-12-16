@@ -4811,6 +4811,24 @@ pub fn is_vector_index_file(name: &str) -> bool {
     tail == "idx" || tail == "offsets"
 }
 
+/// The data file a segment file named `name` indexes, when `name` is such
+/// an index sidecar: `doc_store.bin` for `doc_store.offsets`, and a vector
+/// column's `.idx` for its `.offsets`. Both live in the same segment
+/// directory. The disk cache keeps a sidecar while its data file is local
+/// (see `kosha_cache::Cache`'s eviction): a reader opened with the data
+/// file but not its sidecar either rebuilds the sidecar by scanning the
+/// whole data file (`doc_store.bin`, often GiBs) or refetches it.
+pub fn sidecar_data_file(name: &str) -> Option<std::borrow::Cow<'static, str>> {
+    if name == "doc_store.offsets" {
+        return Some(std::borrow::Cow::Borrowed("doc_store.bin"));
+    }
+    let column = name.strip_suffix(".offsets")?;
+    if !is_vector_index_file(name) {
+        return None;
+    }
+    Some(std::borrow::Cow::Owned(format!("{column}.idx")))
+}
+
 /// One late-interaction field of a segment; see [`Footer::multi_vectors`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MultiVectorField {
@@ -4986,23 +5004,35 @@ pub fn build_filter_blooms(
 ) -> HashMap<String, BloomFilter> {
     let mut out = HashMap::new();
     for (field, entries) in string_fields {
-        if entries.is_empty() {
-            continue;
+        if let Some(bloom) = build_filter_bloom(entries.iter().map(|(_, v)| v.as_str())) {
+            out.insert(field.clone(), bloom);
         }
-        let elements: Vec<String> = entries
-            .iter()
-            .filter_map(|(_, v)| list_elements(v))
-            .flatten()
-            .collect();
-        let bloom = BloomFilter::build(
-            entries
-                .iter()
-                .map(|(_, v)| v.as_str())
-                .chain(elements.iter().map(String::as_str)),
-        );
-        out.insert(field.clone(), bloom);
     }
     out
+}
+
+/// One field's filter bloom over its string `values` (list elements
+/// included, see [`build_filter_blooms`]); `None` when there are no values,
+/// as a field with no entries gets no bloom. The bloom depends only on the
+/// *set* of values ([`BloomFilter::build`] dedups before sizing), so passing
+/// each distinct value once — a columnar segment's dictionary — builds the
+/// same bloom as passing every entry.
+pub fn build_filter_bloom<'a, I>(values: I) -> Option<BloomFilter>
+where
+    I: IntoIterator<Item = &'a str>,
+    I::IntoIter: Clone,
+{
+    let mut values = values.into_iter().peekable();
+    values.peek()?;
+    let elements: Vec<String> = values.clone().filter_map(list_elements).flatten().collect();
+    // Shorten each value's lifetime to `elements`' so the two chain.
+    let values = values.map(|v| {
+        let v: &str = v;
+        v
+    });
+    Some(BloomFilter::build(
+        values.chain(elements.iter().map(String::as_str)),
+    ))
 }
 
 /// Build a bloom over a segment's inverted-index term vocabulary.
@@ -8494,6 +8524,28 @@ pub fn field_pattern_matches(pattern: &str, field: &str) -> bool {
 }
 
 #[cfg(test)]
+mod sidecar_data_file_tests {
+    use super::sidecar_data_file as data;
+
+    #[test]
+    fn index_sidecars_name_their_data_file() {
+        assert_eq!(data("doc_store.offsets").as_deref(), Some("doc_store.bin"));
+        assert_eq!(data("vector.offsets").as_deref(), Some("vector.idx"));
+        assert_eq!(data("vector.3.offsets").as_deref(), Some("vector.3.idx"));
+        for other in [
+            "doc_store.bin",
+            "vector.idx",
+            "vector.x.offsets",
+            "inverted.idx",
+            "footer.json",
+            "filters.offsets",
+        ] {
+            assert_eq!(data(other), None, "{other}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod field_pattern_tests {
     use super::field_pattern_matches as m;
 
@@ -10624,8 +10676,11 @@ mod tests {
     /// on a fresh query pod) is written, not refused with NotFound.
     #[test]
     fn local_storage_write_creates_missing_parent_directories() {
-        let dir = std::env::temp_dir().join("kosha-core-test-write-creates-parent");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-core-test-write-creates-parent-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let storage = LocalStorage::new(dir.clone());
         storage.write("_warmset/query.json", b"{}").unwrap();
         assert_eq!(storage.read("_warmset/query.json").unwrap(), b"{}");
@@ -10644,8 +10699,11 @@ mod tests {
     /// segments.
     #[test]
     fn concurrent_local_storage_write_never_yields_truncated_read() {
-        let dir = std::env::temp_dir().join("kosha-core-test-atomic-write-race");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-core-test-atomic-write-race-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         std::fs::create_dir_all(&dir).unwrap();
 
         let content_a = vec![b'a'; 5_000];

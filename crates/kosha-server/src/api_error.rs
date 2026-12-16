@@ -28,7 +28,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// The contract revision (`info.version` of the checked-in OpenAPI
 /// documents), sent as `Kosha-Api-Version` on every response. A test keeps
 /// it equal to the spec.
-pub(crate) const API_VERSION: &str = "1.18.0";
+pub(crate) const API_VERSION: &str = "1.19.0";
 
 /// The delay a retryable error advertises when its call site knows no
 /// better one.
@@ -302,6 +302,29 @@ pub(crate) fn reason_phrase(status: u16) -> &'static str {
 thread_local! {
     /// The id of the request this handler thread is serving.
     static REQUEST_ID: RefCell<String> = const { RefCell::new(String::new()) };
+    /// The `User-Agent` of the request this handler thread is serving, so a
+    /// slow-search line names which client sent it.
+    static CALLER: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+/// Remember the caller's `User-Agent` for this thread's request (printable
+/// ASCII without spaces, at most 64 characters), replacing the last one's.
+pub(crate) fn set_caller(user_agent: Option<&str>) {
+    let caller: String = user_agent
+        .unwrap_or("")
+        .chars()
+        .map(|c| if c.is_ascii_graphic() { c } else { '_' })
+        .take(64)
+        .collect();
+    CALLER.with(|c| *c.borrow_mut() = caller);
+}
+
+/// `" caller=<user-agent>"` for log lines (`-` when the request had none).
+pub(crate) fn log_caller() -> String {
+    CALLER.with(|c| {
+        let c = c.borrow();
+        format!(" caller={}", if c.is_empty() { "-" } else { c.as_str() })
+    })
 }
 
 /// A caller's `X-Request-Id`, kept to ASCII letters, digits and `-`, at most
@@ -752,6 +775,14 @@ mod tests {
     }
 
     #[test]
+    fn caller_is_sanitized_and_replaced() {
+        set_caller(Some("python-httpx/0.27 x\r\ny"));
+        assert_eq!(log_caller(), " caller=python-httpx/0.27_x__y");
+        set_caller(None);
+        assert_eq!(log_caller(), " caller=-");
+    }
+
+    #[test]
     fn request_ids_are_sanitized_or_generated() {
         assert_eq!(begin_request(Some("abc-123\r\nx: y")), "abc-123xy");
         assert_eq!(current_request_id(), "abc-123xy");
@@ -901,6 +932,13 @@ mod tests {
 ## Control-store failures
 
 A control store (Postgres) that cannot be reached is `unavailable` with `details.reason: "control_store"`, retryable. That covers no connection, a pool timeout, too many connections, the server starting up or shutting down, a read-only endpoint during failover, and a cancelled statement or lock timeout. A failure that a retry cannot fix, such as a constraint violation or a schema mismatch, is `internal` (500) and not retryable. A search of a namespace this pod has already loaded keeps answering from the last manifest it loaded while the control store is failing.
+
+## Searches over the hydration limit
+
+A search (or `/complete`) that would pull more segment data from the object store than one request may (`KOSHA_HYDRATE_REQUEST_MAX_BYTES`) is shed as 429 `overloaded`, in one of two forms:
+
+- `details.reason: "search_hydration_limit"`, retryable with `Retry-After`: the files it needs only add up to more than the limit, a fetch waited out the pod's in-flight byte budget, or the file over the limit was a whole-file fetch standing in for a failed range read (a retry reads the range). What was fetched stays cached, so a later retry needs less.
+- `details.reason: "query_exceeds_hydration_ceiling"`, `retryable: false`, no `Retry-After`: one file (or range) it needs is larger than the whole limit by itself. No retry of the same search can fetch it. It can be answered only once that file is already local on the pod (for example, warmup fetched it; warmup is not subject to the limit, but warms posting, document and vector files only with `KOSHA_WARMUP_POSTING_BLOBS`) or the limit is raised. Both forms count the search as demand for the namespace in the pod's warm set (at most once per `KOSHA_WARM_HINT_TTL_SECS`). That decides what a pod warms at boot. A running pod does not start warming a namespace because its searches were shed; a warm hint (`POST /v1/namespaces/{namespace}/hint_cache_warm`) does.
 
 ## Object-store reads
 

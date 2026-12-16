@@ -171,6 +171,33 @@ fn a_transient_read_failure_on_search_is_a_retryable_503() {
     assert_storage_unavailable(&response);
 }
 
+/// RC7 review: a search that fails on the object store before scoring is
+/// a 503, and is not demand evidence — only a shed (429) registers a
+/// namespace the search could not read.
+#[test]
+fn a_search_failing_on_the_store_is_not_registered_for_warmup() {
+    let (s3, manifest) = uploaded_namespace();
+    let state = s3.attach_fast_retry(AppState::new(temp_dir("unregistered-query")));
+    state
+        .indexer
+        .restore_manifest(NamespaceId(NS.into()), manifest);
+    s3.fail("GET", "", SLOW_DOWN, ALWAYS);
+    let body = serde_json::json!({
+        "namespace": NS,
+        "query_text": "alpha",
+        "max_results": 20,
+        "no_cache": true,
+    });
+    let response = handle_search_post(body.to_string().as_bytes(), &state);
+    let (status, _, body) = parts(&response);
+    assert_eq!(status, 503, "{response}");
+    assert_eq!(body["retryable"], true, "{response}");
+    assert!(
+        state.warming.tracker.namespace(NS).is_none(),
+        "a store failure must not register the namespace for warmup"
+    );
+}
+
 /// Every mapping a storage error can reach answers the same 503.
 #[test]
 fn every_error_mapping_answers_storage_unavailable_alike() {

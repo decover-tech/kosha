@@ -735,7 +735,15 @@ pub(crate) struct Metrics {
     phase_queue: AtomicHistogram,
     phase_hydrate: AtomicHistogram,
     phase_score: AtomicHistogram,
+    /// `kosha_strong_publication_wait_seconds` (see
+    /// [`Metrics::record_publication_wait`]).
+    publication_wait: AtomicHistogram,
+    /// `kosha_strong_read_fallbacks_total`.
+    consistency_fallbacks: Counter,
+    /// `kosha_strong_read_unavailable_total`.
+    read_after_unavailable: Counter,
     queue_rejections: Counter,
+    memory_wait_rejections: Counter,
     recall_samples: Counter,
     pinned_fallbacks: Counter,
     recall_found: Counter,
@@ -749,6 +757,9 @@ pub(crate) struct Metrics {
     deletion_vectors_loaded: [Counter; 2],
     namespace_loads: Counter,
     knn_degraded_segments: Counter,
+    /// The namespace-wide top-k floor (#248), in segments:
+    /// `[considered, scored, skipped, no_terms, ceiling_opens]`.
+    topk_segments: [Counter; 5],
     knn_failed_searches: [Counter; KnnFailure::ALL.len()],
     knn_self_heals: [Counter; KnnSelfHeal::ALL.len()],
     tenant_rejections: Family<Labels, Counter>,
@@ -815,15 +826,43 @@ impl Metrics {
         let (phase_queue, phase_hydrate, phase_score) =
             (phase("queue"), phase("hydrate"), phase("score"));
 
+        let publication_wait = AtomicHistogram::default();
+        registry.register(
+            "kosha_strong_publication_wait_seconds",
+            "Time each strong read (per namespace or shard view) waited for the writer's \
+             unindexed tail and this node's manifest to agree on a version; 0 when they agreed \
+             at once. Includes read_after reads that timed out with 503",
+            publication_wait.clone(),
+        );
+
         let counter = |registry: &mut Registry, name: &str, help: &str| {
             let c = Counter::default();
             registry.register(name, help, c.clone());
             c
         };
+        let consistency_fallbacks = counter(
+            &mut registry,
+            "kosha_strong_read_fallbacks",
+            "Strong namespace (or shard) views served from the published manifest without the \
+             writer's unindexed tail after KOSHA_STRONG_PUBLICATION_WAIT_MS \
+             (diagnostics.consistency_fallback); a sharded search counts once per shard that \
+             fell back",
+        );
+        let read_after_unavailable = counter(
+            &mut registry,
+            "kosha_strong_read_unavailable",
+            "read_after searches answered 503 read_snapshot_unavailable because the token was \
+             not covered within KOSHA_STRONG_PUBLICATION_WAIT_MS",
+        );
         let queue_rejections = counter(
             &mut registry,
             "kosha_search_queue_rejections",
             "Searches the scoring queue shed, because it was full or the wait timed out",
+        );
+        let memory_wait_rejections = counter(
+            &mut registry,
+            "kosha_search_memory_wait_rejections",
+            "Searches shed because no live segment memory freed within KOSHA_ADMISSION_TIMEOUT_MS",
         );
         let recall_samples = counter(
             &mut registry,
@@ -903,6 +942,30 @@ impl Metrics {
             "kosha_knn_degraded_segments",
             "Segments a kNN search could not search by vector and skipped",
         );
+
+        let topk_segments = [
+            (
+                "kosha_search_segments_considered_by_topk",
+                "Segments searches visited under the namespace-wide top-k floor",
+            ),
+            (
+                "kosha_search_segments_scored_by_topk",
+                "Segments under the top-k floor whose blocks were scored",
+            ),
+            (
+                "kosha_search_segments_skipped_by_topk",
+                "Segments under the top-k floor skipped whole because their score ceiling was below it",
+            ),
+            (
+                "kosha_search_segments_without_terms_by_topk",
+                "Segments under the top-k floor opened but holding none of the query's terms to score",
+            ),
+            (
+                "kosha_search_topk_ceiling_opens",
+                "Segment opens the top-k ceiling pass made for query terms not yet cached",
+            ),
+        ]
+        .map(|(name, help)| counter(&mut registry, name, help));
 
         // Each label value resolved once (and so exported at 0 from the
         // start): recording is an atomic add.
@@ -1012,7 +1075,11 @@ impl Metrics {
             phase_queue,
             phase_hydrate,
             phase_score,
+            publication_wait,
+            consistency_fallbacks,
+            read_after_unavailable,
             queue_rejections,
+            memory_wait_rejections,
             recall_samples,
             pinned_fallbacks,
             recall_found,
@@ -1025,6 +1092,7 @@ impl Metrics {
             deletion_vectors_loaded,
             namespace_loads,
             knn_degraded_segments,
+            topk_segments,
             knn_failed_searches,
             knn_self_heals,
             tenant_rejections,
@@ -1136,6 +1204,41 @@ impl Metrics {
         }
     }
 
+    /// The namespace-wide top-k floor's segment counts for one scored
+    /// search (#248); all zero, and nothing recorded, when it did not run.
+    pub(crate) fn record_topk_segments(&self, phases: &kosha_query::SearchPhaseStats) {
+        let [considered, scored, skipped, no_terms, ceiling_opens] = &self.topk_segments;
+        for (counter, n) in [
+            (considered, phases.wand_segments_considered),
+            (scored, phases.wand_segments_scored),
+            (skipped, phases.wand_segments_skipped),
+            (no_terms, phases.wand_segments_no_terms),
+            (ceiling_opens, phases.wand_ceiling_opens),
+        ] {
+            if n > 0 {
+                counter.inc_by(n as u64);
+            }
+        }
+    }
+
+    /// How long one strong namespace (or shard) view waited for the
+    /// writer and this node to agree on a manifest version, 0 included.
+    pub(crate) fn record_publication_wait(&self, secs: f64) {
+        self.publication_wait.observe_secs(secs);
+    }
+
+    /// One strong namespace (or shard) view served as eventual
+    /// (`consistency_fallback`).
+    pub(crate) fn record_consistency_fallback(&self) {
+        self.consistency_fallbacks.inc();
+    }
+
+    /// One `read_after` search refused with 503 `read_snapshot_unavailable`
+    /// after the publication wait.
+    pub(crate) fn record_read_after_unavailable(&self) {
+        self.read_after_unavailable.inc();
+    }
+
     /// One kNN search answered 503 `knn_segments_unavailable`.
     pub(crate) fn record_knn_failed(&self, cause: KnnFailure) {
         self.knn_failed_searches[cause as usize].inc();
@@ -1148,6 +1251,10 @@ impl Metrics {
 
     pub(crate) fn record_queue_shed(&self) {
         self.queue_rejections.inc();
+    }
+
+    pub(crate) fn record_memory_wait_shed(&self) {
+        self.memory_wait_rejections.inc();
     }
 
     pub(crate) fn record_indexed(&self, documents: u64) {
@@ -1535,6 +1642,7 @@ pub(crate) mod tests {
             "kosha_search_phase_seconds_bucket",
             "kosha_search_queue_depth",
             "kosha_search_queue_rejections_total",
+            "kosha_search_memory_wait_rejections_total",
             "kosha_index_documents_total",
             "kosha_flush_total",
             "kosha_writer_fenced_total",
@@ -1543,6 +1651,11 @@ pub(crate) mod tests {
             "kosha_hydrations_total",
             "kosha_hydration_lease_outcome_total",
             "kosha_knn_degraded_segments_total",
+            "kosha_search_segments_considered_by_topk_total",
+            "kosha_search_segments_scored_by_topk_total",
+            "kosha_search_segments_skipped_by_topk_total",
+            "kosha_search_segments_without_terms_by_topk_total",
+            "kosha_search_topk_ceiling_opens_total",
             "kosha_knn_failed_searches_total",
             "kosha_knn_self_heals_total",
             "kosha_segment_checksum_failures_total",

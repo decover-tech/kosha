@@ -17,7 +17,7 @@
 //! cold namespace larger than the cache cannot flush another tenant's warm
 //! working set below its floor.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Bound;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -29,6 +29,45 @@ use kosha_core::tenancy::{
     TenantShares,
 };
 use kosha_core::KoshaError;
+
+/// How many removals [`Cache::evicted_since`] remembers: about 400 KB of
+/// keys at ~100 B each. A burst larger than this between two looks makes
+/// the caller fall back to re-checking everything.
+pub const EVICTION_LOG_CAPACITY: usize = 4096;
+
+/// What [`Cache::evicted_since`] returns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvictedSince {
+    /// [`Cache::eviction_generation`] now: the caller's next cursor.
+    pub generation: u64,
+    /// Keys removed after the cursor, oldest first (trimmed of `/`).
+    pub keys: Vec<String>,
+    /// `false` when removals after the cursor fell off the log, so `keys`
+    /// is not everything that left.
+    pub complete: bool,
+}
+
+/// Bounded log of `(generation, key)` per counted removal.
+struct EvictionLog {
+    capacity: usize,
+    entries: VecDeque<(u64, Arc<str>)>,
+}
+
+impl EvictionLog {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            entries: VecDeque::new(),
+        }
+    }
+
+    fn push(&mut self, generation: u64, key: &str) {
+        if self.entries.len() >= self.capacity {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((generation, Arc::from(key)));
+    }
+}
 
 /// The tenant of a directory key: a segment directory
 /// (`{namespace}/{segment}`) or a per-file span-cache directory
@@ -56,6 +95,35 @@ pub(crate) fn held(pinned: &HashMap<String, usize>, key: &str) -> bool {
 }
 use policy::PolicyState;
 pub use policy::{CachePolicy, Classifier, ReadHint, CLASS_ANY};
+
+/// The key of the data file `key` indexes, when `key` names an index
+/// sidecar ([`kosha_core::sidecar_data_file`]): a key in the same
+/// directory. LRU eviction keeps such a sidecar while its data file is
+/// local, so a segment's doc store is never left with `doc_store.bin` but
+/// no `doc_store.offsets`: a reader opened in that state rebuilds the
+/// sidecar by scanning all of `doc_store.bin` (1.4 GiB on prod), and the
+/// search path does not fetch the sidecar back while `doc_store.bin` is
+/// local. Read order explains why it happened: an open reader holds its
+/// parsed sidecar and never reads the file again, while every page it
+/// serves reads (and touches) `doc_store.bin`, so the sidecar is always
+/// the older of the two. The sidecar goes once its data file has gone,
+/// in its own LRU turn.
+///
+/// The directory part is kept as `key` spells it (a leading `/` included):
+/// a sidecar and its data file are reported through the same paths, so
+/// their tracked keys share a spelling, and the result is looked up in
+/// `Tracked::sizes` as is.
+fn sidecar_data_key(key: &str) -> Option<String> {
+    let (dir, name) = match key.rsplit_once('/') {
+        Some((dir, name)) => (Some(dir), name),
+        None => (None, key),
+    };
+    let data = kosha_core::sidecar_data_file(name)?;
+    Some(match dir {
+        Some(dir) => format!("{dir}/{data}"),
+        None => data.into_owned(),
+    })
+}
 
 /// Which tracked keys the LRU may remove (see [`Cache::set_evictable`]):
 /// `true` when `key` (a file's cache key) has a durable copy elsewhere, so
@@ -113,6 +181,13 @@ struct VictimScan {
     from: HashMap<String, u64>,
     /// Tenants whose order was walked to its end.
     done: HashSet<String>,
+    /// Data files whose index sidecar was passed over because the data
+    /// file was still tracked (see `sidecar_data_key`). When the walk ends
+    /// with the cache still over budget and one of these was evicted this
+    /// pass, the pass walks again: its sidecar is free now. A data file
+    /// that stayed (pinned, not evictable) frees nothing and causes no
+    /// re-walk.
+    deferred_for: HashSet<String>,
 }
 
 /// One `Cache::select_victims` result.
@@ -376,6 +451,10 @@ pub struct Cache {
     /// `evict_dir_unless_pinned`, `evict_prefix`) — not by
     /// `drop_superseded_dir_unless_pinned`. See `eviction_generation()`.
     eviction_generation: AtomicU64,
+    /// The keys of the most recent removals counted in
+    /// `eviction_generation`, for [`Self::evicted_since`]. Bounded; a
+    /// leaf lock (nothing else is taken while it is held).
+    eviction_log: Mutex<EvictionLog>,
     /// Whether the last `enforce_limit_protecting` ended over `max_bytes` because every
     /// remaining file was pinned. Logged on each change, not on every write.
     over_budget: AtomicBool,
@@ -503,6 +582,7 @@ impl Cache {
             max_bytes: options.max_bytes,
             total_bytes: AtomicU64::new(total_bytes),
             eviction_generation: AtomicU64::new(0),
+            eviction_log: Mutex::new(EvictionLog::new(EVICTION_LOG_CAPACITY)),
             over_budget: AtomicBool::new(false),
             recency: Mutex::new(Recency::from_order(recency)),
             pinned: Mutex::new(HashMap::new()),
@@ -847,7 +927,15 @@ impl Cache {
         let pinned = self.pinned.lock().unwrap();
         let tracked = self.tracked.lock().unwrap();
         let held_since = Instant::now();
-        let held = |key: &str| held(&pinned, key) || evictable.as_ref().is_some_and(|ok| !ok(key));
+        let deferred = std::cell::RefCell::new(Vec::new());
+        let held = |key: &str| {
+            held(&pinned, key)
+                || evictable.as_ref().is_some_and(|ok| !ok(key))
+                || sidecar_data_key(key)
+                    .filter(|data| tracked.sizes.contains_key(data))
+                    .map(|data| deferred.borrow_mut().push(data))
+                    .is_some()
+        };
         let mut usage: Vec<(String, u64)> = tracked
             .tenants
             .usage()
@@ -970,6 +1058,7 @@ impl Cache {
         for (tenant, (tick, _, _)) in candidates {
             scan.from.insert(tenant, tick);
         }
+        scan.deferred_for.extend(deferred.take());
         drop(shares);
         drop(tracked);
         drop(pinned);
@@ -1020,6 +1109,14 @@ impl Cache {
             if held(&pinned, key) || evictable.as_ref().is_some_and(|ok| !ok(key)) {
                 return Ok(None);
             }
+            // A sidecar whose data file landed since it was chosen (or that
+            // the cache never counted) stays: see `sidecar_data_key`.
+            if sidecar_data_key(key).is_some_and(|data| {
+                self.path_for(&data)
+                    .is_ok_and(|p| p.symlink_metadata().is_ok_and(|m| m.is_file()))
+            }) {
+                return Ok(None);
+            }
             match path.symlink_metadata() {
                 Ok(meta) if meta.is_dir() => None,
                 Ok(_) => Some(ignore_not_found(std::fs::remove_file(&path)).map(|()| true)),
@@ -1037,7 +1134,7 @@ impl Cache {
         if removed.as_ref().is_ok_and(|removed| *removed) {
             // After the pin lock is released (see `evict_files_unless_pinned`).
             kosha_core::note_local_removal(&path);
-            self.note_eviction(tenant_of_file_key(key));
+            self.note_eviction(tenant_of_file_key(key), key);
         }
         removed?;
         Ok(Some(self.forget_gone_under("evict", key.trim_matches('/'))))
@@ -1076,6 +1173,9 @@ impl Cache {
             Err(TryLockError::WouldBlock) => return pass,
         };
         let mut scan = VictimScan::default();
+        let mut rewalked = false;
+        // A data file whose sidecar was passed over went this pass.
+        let mut freed_deferred = false;
         let mut failed = 0u32;
         loop {
             if self.total_bytes.load(Ordering::Relaxed) <= max {
@@ -1094,6 +1194,7 @@ impl Cache {
                     Ok(Some(freed)) => {
                         pass.files += 1;
                         pass.freed_bytes += freed;
+                        freed_deferred |= scan.deferred_for.contains(&*key);
                     }
                     // Pinned since it was chosen: left for a later pass.
                     Ok(None) => {}
@@ -1112,7 +1213,17 @@ impl Cache {
                 }
             }
             if batch.exhausted {
-                pass.stuck = self.total_bytes.load(Ordering::Relaxed) > max;
+                // A sidecar passed over for a data file this pass removed:
+                // walk once more. Once only, so a pass stays linear in the
+                // entries it looks at; anything still deferred after that
+                // is left to the next pass, which is not "stuck".
+                let deferred_progress = freed_deferred;
+                if deferred_progress && !rewalked {
+                    scan = VictimScan::default();
+                    rewalked = true;
+                    continue;
+                }
+                pass.stuck = self.total_bytes.load(Ordering::Relaxed) > max && !deferred_progress;
                 break;
             }
             // Let a lookup or write that queued behind this batch in.
@@ -1431,7 +1542,7 @@ impl Cache {
             tenant = Some(tenant_of_dir_key(key));
         }
         if let Some(tenant) = tenant {
-            self.note_eviction(tenant);
+            self.note_eviction(tenant, key);
         }
         // Only bytes the cache counted leave the totals: a directory can
         // hold files written by something that never reported them (an
@@ -1452,9 +1563,15 @@ impl Cache {
     /// [`Self::eviction_generation`]: right after the removal from disk,
     /// before the accounting catches up, so no presence verdict taken in
     /// between outlives the generation it was taken under.
-    fn note_eviction(&self, tenant: &str) {
+    /// `key` (the file or directory removed) goes to the eviction log for
+    /// [`Self::evicted_since`], under the generation it bumped to.
+    fn note_eviction(&self, tenant: &str, key: &str) {
         self.tracked.lock().unwrap().tenants.evicted(tenant);
-        self.eviction_generation.fetch_add(1, Ordering::Relaxed);
+        // Bumped under the log's lock, so the log's generations are
+        // consecutive and `evicted_since` can tell what fell off it.
+        let mut log = self.eviction_log.lock().unwrap();
+        let generation = self.eviction_generation.fetch_add(1, Ordering::Relaxed) + 1;
+        log.push(generation, key.trim_matches('/'));
     }
 
     /// Forget every tracked key that is `key` or under `key/` and whose
@@ -1733,7 +1850,7 @@ impl Cache {
             result = Err(e.into());
         }
         if !moved.is_empty() {
-            self.note_eviction(tenant_of_dir_key(&key));
+            self.note_eviction(tenant_of_dir_key(&key), &key);
             let keys: Vec<Arc<str>> = moved
                 .iter()
                 .map(|(_, rel, _)| Arc::from(rel.as_str()))
@@ -1809,7 +1926,7 @@ impl Cache {
             Some(removed) => removed,
         };
         if is_eviction {
-            self.note_eviction(tenant_of_dir_key(&key));
+            self.note_eviction(tenant_of_dir_key(&key), &key);
         }
         self.forget_gone_under("evict_dir_unless_pinned", &key);
         removed?;
@@ -1842,7 +1959,7 @@ impl Cache {
         } else {
             Ok(())
         };
-        self.note_eviction(tenant_of_namespace(prefix));
+        self.note_eviction(tenant_of_namespace(prefix), prefix);
         self.forget_gone_under("evict_prefix", prefix);
         result?;
         Ok(())
@@ -1867,6 +1984,45 @@ impl Cache {
     /// [`Self::tenant_stats`].
     pub fn eviction_generation(&self) -> u64 {
         self.eviction_generation.load(Ordering::Relaxed)
+    }
+
+    /// The keys removed since generation `cursor` of
+    /// [`Self::eviction_generation`] (files, segment directories or
+    /// namespace prefixes, oldest first), for a caller that keeps derived
+    /// state about what is on disk and wants to re-check only what left.
+    /// The log keeps the last [`EVICTION_LOG_CAPACITY`] removals:
+    /// [`EvictedSince::complete`] is `false` when some removal after
+    /// `cursor` already fell off it, and the caller must re-check
+    /// everything.
+    pub fn evicted_since(&self, cursor: u64) -> EvictedSince {
+        let log = self.eviction_log.lock().unwrap();
+        let generation = self.eviction_generation.load(Ordering::Relaxed);
+        let complete = generation <= cursor
+            || log
+                .entries
+                .front()
+                .is_some_and(|(oldest, _)| *oldest <= cursor + 1);
+        let keys = log
+            .entries
+            .iter()
+            .filter(|(g, _)| *g > cursor)
+            .map(|(_, k)| k.to_string())
+            .collect();
+        EvictedSince {
+            generation,
+            keys,
+            complete,
+        }
+    }
+
+    /// Change the eviction log's bound (tests: overflow it cheaply).
+    #[doc(hidden)]
+    pub fn set_eviction_log_capacity(&self, capacity: usize) {
+        let mut log = self.eviction_log.lock().unwrap();
+        log.capacity = capacity.max(1);
+        while log.entries.len() > log.capacity {
+            log.entries.pop_front();
+        }
     }
 
     /// Clear the entire cache.
@@ -2046,8 +2202,11 @@ mod tests {
 
     #[test]
     fn cache_miss_returns_none() {
-        let dir = std::env::temp_dir().join("kosha-test-cache-miss");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-cache-miss-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let cache = Cache::new(dir.clone());
         assert!(cache.get("nonexistent-key").is_none());
         let _ = fs::remove_dir_all(&dir);
@@ -2055,8 +2214,11 @@ mod tests {
 
     #[test]
     fn cache_put_and_get_preserves_hierarchy() {
-        let dir = std::env::temp_dir().join("kosha-test-cache-put");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-cache-put-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let cache = Cache::new(dir.clone());
 
         let src = dir.join("source.txt");
@@ -2078,8 +2240,11 @@ mod tests {
 
     #[test]
     fn rejects_path_traversal() {
-        let dir = std::env::temp_dir().join("kosha-test-cache-trav");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-cache-trav-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let cache = Cache::new(dir.clone());
         assert!(cache.path_for("../etc/passwd").is_err());
         let _ = fs::remove_dir_all(&dir);
@@ -2087,8 +2252,11 @@ mod tests {
 
     #[test]
     fn cache_evict() {
-        let dir = std::env::temp_dir().join("kosha-test-cache-evict");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-cache-evict-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let cache = Cache::new(dir.clone());
 
         let src = dir.join("src.txt");
@@ -2128,8 +2296,11 @@ mod tests {
 
     #[test]
     fn cache_clear() {
-        let dir = std::env::temp_dir().join("kosha-test-cache-clear");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-cache-clear-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let cache = Cache::new(dir.clone());
 
         let src = dir.join("src.txt");
@@ -2147,8 +2318,11 @@ mod tests {
 
     #[test]
     fn total_size_is_incremental_not_a_directory_walk() {
-        let dir = std::env::temp_dir().join("kosha-test-cache-incremental");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-cache-incremental-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let cache = Cache::new(dir.clone());
 
         cache.put_bytes("a/b.bin", &[0u8; 100]).unwrap();
@@ -2163,8 +2337,11 @@ mod tests {
 
     #[test]
     fn eviction_bounds_total_size_lru_first() {
-        let dir = std::env::temp_dir().join("kosha-test-cache-lru");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-cache-lru-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let cache = Cache::with_max_bytes(dir.clone(), Some(100));
 
         cache.put_bytes("first", &[0u8; 60]).unwrap();
@@ -2186,8 +2363,11 @@ mod tests {
     /// which are exactly the LRU path, not the explicit one.
     #[test]
     fn eviction_generation_bumps_on_automatic_lru_eviction() {
-        let dir = std::env::temp_dir().join("kosha-test-cache-eviction-gen-lru");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-cache-eviction-gen-lru-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let cache = Cache::with_max_bytes(dir.clone(), Some(100));
 
         cache.put_bytes("first", &[0u8; 60]).unwrap();
@@ -2204,6 +2384,52 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// `evicted_since` names what each counted removal took (LRU file,
+    /// explicit directory, namespace prefix) after a cursor, and says when
+    /// the bounded log no longer covers the cursor.
+    #[test]
+    fn evicted_since_lists_removed_keys_and_detects_overflow() {
+        let dir = std::env::temp_dir().join("kosha-test-cache-evicted-since");
+        let _ = fs::remove_dir_all(&dir);
+        let cache = Cache::with_max_bytes(dir.clone(), Some(100));
+        let none = cache.evicted_since(0);
+        assert_eq!((none.generation, none.complete), (0, true));
+        assert!(none.keys.is_empty());
+
+        cache.put_bytes("t/ns/s1/a.bin", &[0u8; 60]).unwrap();
+        // Over 100 bytes: the LRU removes the older file.
+        cache.put_bytes("t/ns/s2/b.bin", &[0u8; 60]).unwrap();
+        let after_lru = cache.evicted_since(0);
+        assert_eq!(after_lru.keys, vec!["t/ns/s1/a.bin".to_string()]);
+        assert!(after_lru.complete);
+        cache.evict("/t/ns/s2/").unwrap();
+        cache.put_bytes("u/ns/s3/c.bin", &[0u8; 10]).unwrap();
+        cache.evict_prefix("u/ns").unwrap();
+        let since = cache.evicted_since(after_lru.generation);
+        assert_eq!(since.keys, vec!["t/ns/s2".to_string(), "u/ns".to_string()]);
+        assert!(since.complete);
+        assert_eq!(since.generation, cache.eviction_generation());
+        assert!(cache.evicted_since(since.generation).keys.is_empty());
+
+        // Two more removals than a log of 2 keeps: cursor 0 is not covered,
+        // the last generation is.
+        cache.set_eviction_log_capacity(2);
+        let gen = cache.eviction_generation();
+        for i in 0..3 {
+            let key = format!("t/ns/x{i}/f.bin");
+            cache.put_bytes(&key, &[0u8; 5]).unwrap();
+            cache.evict(&key).unwrap();
+        }
+        let overflowed = cache.evicted_since(gen);
+        assert!(!overflowed.complete);
+        assert_eq!(overflowed.keys.len(), 2);
+        let covered = cache.evicted_since(gen + 1);
+        assert!(covered.complete);
+        assert_eq!(covered.keys.len(), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// Regression for the BM25 benchmark re-run's bug #5
     /// (`scripts/bench/bm25_scale/RESULTS.md`): "disk-cache LRU evicts
     /// files that in-flight hydration still needs." "first" is oldest and
@@ -2214,8 +2440,11 @@ mod tests {
     /// evict anything at all.
     #[test]
     fn pinned_entries_are_skipped_in_favor_of_the_next_oldest_unpinned_entry() {
-        let dir = std::env::temp_dir().join("kosha-test-cache-pin");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-cache-pin-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let cache = Cache::with_max_bytes(dir.clone(), Some(200));
 
         cache.put_bytes("first", &[0u8; 60]).unwrap();
@@ -2255,8 +2484,11 @@ mod tests {
 
     #[test]
     fn a_pinned_directory_holds_every_file_under_it() {
-        let dir = std::env::temp_dir().join("kosha-test-cache-pin-dir");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-cache-pin-dir-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let cache = Cache::with_max_bytes(dir.clone(), Some(200));
 
         cache
@@ -2572,8 +2804,11 @@ mod tests {
     /// fallback as a single file bigger than the whole bound.
     #[test]
     fn enforce_limit_stops_when_every_remaining_entry_is_pinned() {
-        let dir = std::env::temp_dir().join("kosha-test-cache-pin-all");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-cache-pin-all-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let cache = Cache::with_max_bytes(dir.clone(), Some(100));
 
         // Pin both keys *before* writing them — `pin` doesn't require the
@@ -2594,8 +2829,11 @@ mod tests {
 
     #[test]
     fn pin_is_ref_counted_and_unpin_is_safe_on_an_unpinned_key() {
-        let dir = std::env::temp_dir().join("kosha-test-cache-pin-refcount");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-cache-pin-refcount-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let cache = Cache::with_max_bytes(dir.clone(), Some(100));
 
         cache.put_bytes("first", &[0u8; 60]).unwrap();
@@ -2622,8 +2860,11 @@ mod tests {
 
     #[test]
     fn cache_eviction_never_removes_recovery_log_or_sequence() {
-        let dir = std::env::temp_dir().join("kosha-test-cache-wal-safety");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-cache-wal-safety-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         fs::create_dir_all(dir.join("_wal")).unwrap();
         fs::write(dir.join("_wal/sequence"), b"100").unwrap();
         fs::write(dir.join("_wal/record.wal"), [1u8; 100]).unwrap();
@@ -2818,8 +3059,11 @@ mod tests {
 
     #[test]
     fn scan_existing_accounts_for_pre_populated_cache_dir() {
-        let dir = std::env::temp_dir().join("kosha-test-cache-prescan");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-cache-prescan-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         fs::create_dir_all(dir.join("ns/seg")).unwrap();
         fs::write(dir.join("ns/seg/doc_store.bin"), [0u8; 42]).unwrap();
 
@@ -4309,5 +4553,194 @@ mod tests {
             longest < Duration::from_millis(150),
             "a write waited {longest:?} behind a {pass_took:?} eviction pass"
         );
+    }
+
+    /// Lay out `files` (`(key, bytes)`, oldest first) under a fresh
+    /// directory, mtimes in that order, and open a cache over it with
+    /// `max` bytes and `policy`: the startup scan adopts them in LRU order.
+    fn aged_cache(
+        name: &str,
+        policy: Option<CachePolicy>,
+        max: u64,
+        files: &[(&str, usize)],
+    ) -> (Cache, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "kosha-test-cache-{name}-{}-{}",
+            policy.map_or("legacy", CachePolicy::as_str),
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        for (i, (key, bytes)) in files.iter().enumerate() {
+            let path = dir.join(key);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, vec![0u8; *bytes]).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000 + i as u64))
+                .unwrap();
+        }
+        let cache = Cache::with_options(
+            dir.clone(),
+            CacheOptions {
+                max_bytes: Some(max),
+                policy,
+                classify: None,
+                exact_accounting: false,
+            },
+        );
+        (cache, dir)
+    }
+
+    fn drain(cache: &Cache) -> EvictionPass {
+        let mut total = EvictionPass::default();
+        loop {
+            let pass = cache.evict_over_budget(100);
+            total.files += pass.files;
+            total.freed_bytes += pass.freed_bytes;
+            total.stuck = pass.stuck;
+            if pass.stuck || pass.files == 0 || cache.over_budget_bytes() == 0 {
+                return total;
+            }
+        }
+    }
+
+    /// Prod 12-14: the evictor removed a segment's small, oldest
+    /// `doc_store.offsets` and kept its `doc_store.bin`; every later open of
+    /// that segment rebuilt the sidecar by reading all of `doc_store.bin`
+    /// (725 warnings a day, ~1.4 GiB each). An open reader never reads its
+    /// parsed sidecar again while each page reads `doc_store.bin`, so the
+    /// sidecar is always the older one. LRU now passes over a sidecar
+    /// while its data file is local and takes the next oldest file.
+    #[test]
+    fn eviction_never_leaves_a_data_file_without_its_index_sidecar() {
+        for policy in [None, Some(CachePolicy::Sieve), Some(CachePolicy::S3Fifo)] {
+            let files = [
+                ("ns/s1/doc_store.offsets", 100),
+                ("ns/s1/vector.offsets", 40),
+                ("ns/s1/doc_store.bin", 600),
+                ("ns/s1/vector.idx", 200),
+                ("ns/s2/inverted.idx", 300),
+            ];
+            // 1,240 bytes; 50 over.
+            let (cache, dir) = aged_cache("sidecar-coherent", policy, 1190, &files);
+            let pass = drain(&cache);
+            assert!(!pass.stuck, "{policy:?}");
+            assert!(cache.total_size() <= 1190, "{policy:?}");
+            let local = |key: &str| dir.join(key).exists();
+            for (sidecar, data) in [
+                ("ns/s1/doc_store.offsets", "ns/s1/doc_store.bin"),
+                ("ns/s1/vector.offsets", "ns/s1/vector.idx"),
+            ] {
+                assert!(
+                    !local(data) || local(sidecar),
+                    "{policy:?}: {data} left without {sidecar}"
+                );
+            }
+            if policy.is_none() {
+                // Strict LRU: the sidecars are held, the oldest other file
+                // (doc_store.bin) goes; the doc store's sidecar stays until
+                // its own turn.
+                assert!(!local("ns/s1/doc_store.bin"));
+                assert!(local("ns/s1/doc_store.offsets"));
+                assert!(local("ns/s1/vector.idx"));
+                assert_eq!(pass.files, 1);
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A sidecar passed over for its data file is evicted in the same pass
+    /// once that data file has gone, instead of the pass reporting itself
+    /// stuck while over budget.
+    #[test]
+    fn a_held_sidecar_goes_in_the_same_pass_once_its_data_file_has() {
+        let files = [
+            ("ns/s1/doc_store.offsets", 100),
+            ("ns/s1/doc_store.bin", 600),
+        ];
+        let (cache, dir) = aged_cache("sidecar-then", None, 50, &files);
+        let pass = cache.evict_over_budget(100);
+        assert!(!pass.stuck);
+        assert_eq!(pass.files, 2);
+        assert_eq!(pass.freed_bytes, 700);
+        assert_eq!(cache.total_size(), 0);
+        assert!(!dir.join("ns/s1/doc_store.offsets").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A sidecar held by a data file that stays (pinned) is not a reason
+    /// to walk again or to call the pass unstuck: evicting something else
+    /// freed nothing for it, so a pass still over budget says so.
+    #[test]
+    fn a_sidecar_behind_a_pinned_data_file_does_not_hide_a_stuck_pass() {
+        let files = [
+            ("ns/s1/doc_store.offsets", 100),
+            ("ns/s2/inverted.idx", 100),
+            ("ns/s1/doc_store.bin", 600),
+        ];
+        let (cache, dir) = aged_cache("sidecar-pinned-data", None, 150, &files);
+        cache.pin("ns/s1/doc_store.bin");
+        let pass = cache.evict_over_budget(100);
+        assert_eq!(pass.files, 1);
+        assert!(!dir.join("ns/s2/inverted.idx").exists());
+        assert!(dir.join("ns/s1/doc_store.offsets").exists());
+        assert!(pass.stuck, "over budget with nothing evictable is stuck");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The pairing keeps a key's spelling, so a sidecar reported with a
+    /// leading `/` looks up its data file spelled the same way.
+    #[test]
+    fn sidecar_data_key_keeps_the_key_spelling() {
+        assert_eq!(
+            sidecar_data_key("ns/s1/doc_store.offsets").as_deref(),
+            Some("ns/s1/doc_store.bin")
+        );
+        assert_eq!(
+            sidecar_data_key("/ns/s1/vector.2.offsets").as_deref(),
+            Some("/ns/s1/vector.2.idx")
+        );
+        assert_eq!(
+            sidecar_data_key("doc_store.offsets").as_deref(),
+            Some("doc_store.bin")
+        );
+        assert_eq!(sidecar_data_key("ns/s1/doc_store.bin"), None);
+    }
+
+    /// A data file on disk that the cache does not count (written behind
+    /// its back) still holds its sidecar: the unlink re-checks the disk.
+    #[test]
+    fn an_untracked_data_file_still_holds_its_sidecar() {
+        let files = [
+            ("ns/s1/doc_store.offsets", 100),
+            ("ns/s2/inverted.idx", 100),
+        ];
+        let (cache, dir) = aged_cache("sidecar-untracked", None, 150, &files);
+        fs::write(dir.join("ns/s1/doc_store.bin"), [0u8; 10]).unwrap();
+        let pass = drain(&cache);
+        assert!(!pass.stuck);
+        assert!(dir.join("ns/s1/doc_store.offsets").exists());
+        assert!(!dir.join("ns/s2/inverted.idx").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Victim choice ignores size, on purpose: freeing 5 bytes removes the
+    /// least recently used file whatever its size, and only it. The surplus
+    /// is room the next writes fill without evicting; over time the bytes
+    /// evicted equal the bytes written either way. Choosing a smaller,
+    /// more recently used file instead would evict data still being read.
+    #[test]
+    fn eviction_takes_the_oldest_file_even_when_it_frees_far_more_than_needed() {
+        let files = [("ns/a/doc_store.bin", 1000), ("ns/b/inverted.idx", 10)];
+        let (cache, dir) = aged_cache("overshoot", None, 1005, &files);
+        let pass = cache.evict_over_budget(100);
+        assert_eq!(pass.files, 1);
+        assert_eq!(pass.freed_bytes, 1000);
+        assert!(!dir.join("ns/a/doc_store.bin").exists());
+        assert!(dir.join("ns/b/inverted.idx").exists());
+        assert_eq!(cache.total_size(), 10);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

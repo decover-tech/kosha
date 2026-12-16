@@ -203,7 +203,7 @@ use http_routes::{
     internal_segment_response, legacy_route_disabled, route, with_legacy_deprecation,
 };
 #[cfg(feature = "s3")]
-use hydration_budget::{HydrationBudget, RequestHydration};
+use hydration_budget::{HydrationBudget, OverCeiling, RequestHydration};
 use kosha_cache::Cache;
 #[cfg(test)]
 use kosha_core::IndexRequest;
@@ -982,6 +982,11 @@ struct HydrationOutcome {
     /// Why `shed` is set, for the 429's log line.
     #[cfg(feature = "s3")]
     shed_reason: Option<String>,
+    /// Set when the shed was for an object larger than the whole request
+    /// ceiling: no retry can succeed, so the 429 says so instead of "retry
+    /// with backoff" ([`hydration_shed_response`]).
+    #[cfg(feature = "s3")]
+    shed_over_ceiling: Option<OverCeiling>,
     /// Bytes the page's documents pulled from S3 after scoring (#245):
     /// ranged spans or whole files. Filled in after the search runs.
     page: doc_spans::PageFetchStats,
@@ -1011,6 +1016,7 @@ impl HydrationOutcome {
         if request.is_shed() {
             self.shed = true;
             self.shed_reason = Some(request.shed_reason());
+            self.shed_over_ceiling = request.over_ceiling();
         }
     }
 }
@@ -3375,6 +3381,13 @@ impl AppState {
         )
         .unwrap_or_else(|e| fatal(&e));
         searcher.set_admission_tenant_shares(admission_tenant_shares);
+        // Queued span writes hold their bytes until written: they count
+        // toward the live-bytes watermark that admits searches (RC4).
+        let span_writes = span_writes::SpanWriteQueue::new(
+            span_writes::queue_bytes_from_env(),
+            span_writes::SPAN_HELD_BYTES,
+        );
+        span_writes.set_ledger(searcher.ledger_account());
         let mut result_cache = ResultCache::new(result_cache_budget());
         result_cache.shares = tenant_shares;
         let metrics = pipeline_metrics::server_metrics(role, usage.as_ref(), billing.as_deref());
@@ -3516,10 +3529,7 @@ impl AppState {
             dict_span_hydrator,
             #[cfg(feature = "s3")]
             dict_promotions: doc_spans::PromotionQueue::default(),
-            span_writes: Arc::new(span_writes::SpanWriteQueue::new(
-                span_writes::queue_bytes_from_env(),
-                span_writes::SPAN_HELD_BYTES,
-            )),
+            span_writes: Arc::new(span_writes),
             flush_queue: bg_flush::FlushQueue::default(),
             publication_lag: publish_lag::PublicationLag::new(publish_lag::max_lag_from_env()),
             consistency_fallbacks: publish_lag::ThrottledWarn::new(
@@ -5880,6 +5890,23 @@ impl AppState {
         self.try_publish_namespace(ns).map(|_| ())
     }
 
+    /// Make sure a publication of `ns` is on its way, without waiting for
+    /// one that is running: queued for a flush worker when workers run
+    /// (idempotent while queued), else attempted here if no publication
+    /// holds the lock. Failures are left to the next writer publication
+    /// (a lost lease is fenced there). For `/unindexed` refusing an
+    /// unpublished version a strong read is waiting on.
+    pub(crate) fn kick_publication(&self, ns: &NamespaceId) {
+        if self.flush_queue.active() {
+            self.flush_queue.push_publish(ns);
+        } else if let Err(e) = self.publish_namespace_if_idle(ns) {
+            eprintln!(
+                "WARN: publication of namespace {} for a waiting strong read failed: {e}",
+                ns.0
+            );
+        }
+    }
+
     /// [`Self::publish_namespace`] if no publication of `ns` is running,
     /// else `Ok(false)` at once. For a thread that serves every namespace
     /// (the idle-flush timer, a flush worker): it must not wait out one
@@ -7136,12 +7163,23 @@ impl AppState {
     /// ([`kosha_segment::segment_keeps_doc_vectors_whole`]). Only those
     /// segments are asked for the sidecar, so others never trigger a GET
     /// for it.
+    ///
+    /// Then `doc_store.offsets` for each segment `with_offsets` says has one
+    /// in S3 whose `doc_store.bin` is now local but whose sidecar is not
+    /// ([`doc_store_sidecars_missing`]). The evictor holds a sidecar only
+    /// while its data file is tracked or on disk, and a file is reported to
+    /// the cache when its download chunk completes, so a sidecar evicted
+    /// while `doc_store.bin` was still downloading would otherwise leave the
+    /// segment split: the next open rescans the whole data file to rebuild
+    /// the sidecar. Fetched after the data file, so it lands while its data
+    /// file is local and is held from then on.
     #[cfg(feature = "s3")]
     fn ensure_doc_store_local(
         &self,
         seg_paths: &[PathBuf],
         request: &Arc<RequestHydration>,
         with_vectors: impl Fn(&Path) -> bool,
+        with_offsets: impl Fn(&Path) -> bool,
     ) -> (usize, u64) {
         let (mut files, mut bytes) = self.ensure_doc_index_sidecars_local(seg_paths, request);
         let (f, b) = self.ensure_files_local(seg_paths, "doc_store.bin", request);
@@ -7155,6 +7193,12 @@ impl AppState {
         if !with_sidecar.is_empty() {
             let (f, b) =
                 self.ensure_files_local(&with_sidecar, kosha_segment::DOC_VECTORS_FILE, request);
+            files += f;
+            bytes += b;
+        }
+        let sidecars = doc_store_sidecars_missing(seg_paths, with_offsets);
+        if !sidecars.is_empty() {
+            let (f, b) = self.ensure_files_local(&sidecars, "doc_store.offsets", request);
             files += f;
             bytes += b;
         }
@@ -7264,7 +7308,19 @@ impl AppState {
                     .any(|page| page.segment_dir == p && page.vectors)
                     && kosha_segment::segment_uses_doc_vectors(p)
             };
-            let (files, bytes) = self.ensure_doc_store_local(&whole, request, page_reads_vectors);
+            if fallback_error.is_some() {
+                request.note_range_fallback();
+            }
+            // A reader of format 1 or later was written with a sidecar
+            // (see `segment_is_lazy_capable`); a legacy one never asks S3
+            // for one.
+            let has_sidecar = |p: &Path| {
+                pages
+                    .iter()
+                    .any(|page| page.segment_dir == p && page.reader.footer().format_version >= 1)
+            };
+            let (files, bytes) =
+                self.ensure_doc_store_local(&whole, request, page_reads_vectors, has_sidecar);
             stats.rounds += 1;
             stats.whole_files += files as u64;
             stats.whole_bytes += bytes;
@@ -7335,6 +7391,9 @@ impl AppState {
             &[seg.to_path_buf()],
             &RequestHydration::background(),
             kosha_segment::segment_keeps_doc_vectors_whole,
+            // Promoted only after ranged reads, which locate records
+            // through the sidecar's index: the segment has one.
+            |_| true,
         );
         let landed = doc_store_promotion_landed(seg);
         self.span_hydrator
@@ -9595,6 +9654,7 @@ impl AppState {
             // failed: hydrate whole `inverted.idx`, then resolve its postings.
             if !p.dict_whole_fallback.is_empty() {
                 let fallback_error = p.dict_fallback_error.unwrap_or_default();
+                request.note_range_fallback();
                 let (files, bytes) =
                     self.ensure_files_local(&p.dict_whole_fallback, "inverted.idx", request);
                 for seg in &p.dict_whole_fallback {
@@ -9631,6 +9691,7 @@ impl AppState {
                 }
                 let mut fallback_round = false;
                 let fallback_error = p.posting_fallback_error.unwrap_or_default();
+                request.note_range_fallback();
                 for (seg, files) in by_seg {
                     let w = self.ensure_posting_blobs_local(
                         ns,
@@ -9804,6 +9865,7 @@ impl AppState {
         }
         if !o.whole_fallback.is_empty() {
             let fallback_error = o.fallback_error.unwrap_or_default();
+            request.note_range_fallback();
             let (files, bytes) =
                 self.ensure_files_local(&o.whole_fallback, "inverted.idx", request);
             for seg in &o.whole_fallback {
@@ -10052,6 +10114,12 @@ impl AppState {
             }
             let mut fallback_round = false;
             let fallback_error = o.fallback_error.unwrap_or_default();
+            // Only when a range really failed: this block runs for every
+            // ranged search, and marking it unconditionally would hide
+            // every genuine over-ceiling object behind "fallback".
+            if !by_seg.is_empty() {
+                request.note_range_fallback();
+            }
             for (seg, files) in by_seg {
                 let w = self.ensure_posting_blobs_local(
                     ns,
@@ -10158,6 +10226,7 @@ impl AppState {
                 seg.display()
             );
         } else if o.failed && file != kosha_segment::DOC_VECTORS_FILE {
+            request.note_range_fallback();
             let (files, bytes) = self.ensure_files_local(&[seg.to_path_buf()], file, request);
             stats.rounds += 1;
             stats.whole_files = files as u64;
@@ -10671,6 +10740,27 @@ fn segment_is_lazy_capable(
         Some(_) => true,
         None => disk_format_version().is_some_and(|v| v >= 1),
     }
+}
+
+/// The segments among `seg_paths` with a local `doc_store.bin` and no
+/// local `doc_store.offsets` that `has_sidecar` says were written with
+/// one: the split a just-fetched data file can leave behind (see
+/// `AppState::ensure_doc_store_local`). Legacy segments, which never had a
+/// sidecar, are not listed, so they never cost a failed GET.
+#[cfg(feature = "s3")]
+fn doc_store_sidecars_missing(
+    seg_paths: &[PathBuf],
+    has_sidecar: impl Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
+    seg_paths
+        .iter()
+        .filter(|p| {
+            file_present_nonempty(&p.join("doc_store.bin"))
+                && !file_present_nonempty(&p.join("doc_store.offsets"))
+                && has_sidecar(p)
+        })
+        .cloned()
+        .collect()
 }
 
 /// Why a segment classified Lazy cannot be scored from its sidecar alone.
@@ -11533,11 +11623,97 @@ fn serve_until_with_private(
     listener: TcpListener,
     private_listener: Option<TcpListener>,
     state: Arc<AppState>,
-    config: http::Config,
+    mut config: http::Config,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
+    config.namespace_tenant = Some(inflight_namespace_tenant(Arc::clone(&state)));
     let handler: http::Handler = Arc::new(move |request| dispatch(&state, request));
     http::run_with_private_listener(listener, private_listener, config, handler, shutdown)
+}
+
+/// The per-namespace in-flight cap's resolver (`KOSHA_HTTP_MAX_INFLIGHT_PER_NAMESPACE`):
+/// [`InflightTarget::of`] the path, then [`inflight_namespace_id`]. The
+/// header copy is made only for a path that names a namespace.
+fn inflight_namespace_tenant(state: Arc<AppState>) -> http::NamespaceTenant {
+    http::NamespaceTenant(Arc::new(
+        move |method: &str, path: &str, headers: &dyn Fn() -> HashMap<String, String>| {
+            let target = InflightTarget::of(method, path)?;
+            inflight_namespace_id(&state, &headers(), &target)
+        },
+    ))
+}
+
+/// The one namespace a request's path names, for the per-namespace
+/// in-flight cap, before the body is read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InflightTarget<'a> {
+    /// `/v1/namespaces/{raw}/...`: the raw (still percent-encoded) segment.
+    Native(&'a str),
+    /// An OpenSearch-shaped route ([`opensearch_routes::parse`], `/{index}/...`
+    /// or `/opensearch/{index}/...`) on one concrete index, decoded as the
+    /// handler decodes it.
+    OpenSearch(String),
+}
+
+impl<'a> InflightTarget<'a> {
+    /// `None` for a route that names no single namespace: not namespaced
+    /// (`/metrics`, `/v1/admin/*`, `/internal/*`), the namespace itself
+    /// (`/v1/namespaces/{ns}` with no action, as before), cluster-level
+    /// OpenSearch forms (`/_bulk`, `/_search`, `/_mget`: the body names
+    /// the indexes), and index patterns (`logs-*`, `a,b`, `-x`, `_all`),
+    /// which act on many namespaces.
+    fn of(method: &str, path: &'a str) -> Option<Self> {
+        if let Some(raw) = http::inflight_namespace_key(path) {
+            return Some(Self::Native(raw));
+        }
+        // On the decoded name: `a%2Cb` is the list `a,b` to the handler.
+        let (_, index) = opensearch_routes::parse(method, path)?;
+        opensearch_routes::valid_concrete_index(&index).then_some(Self::OpenSearch(index))
+    }
+}
+
+/// The namespace id a request acts on, `{tenant}/{namespace}`
+/// ([`tenant_namespace`]), with the tenant decided from the credential the
+/// way [`request_caller`] decides it: an admin or internal service
+/// credential is [`SERVICE_TENANT`], a tenant API key its own tenant.
+/// `None` for a JWT (never verified here) and for a credential that maps
+/// to no tenant; the handler authenticates those as usual. Keys the
+/// per-namespace in-flight cap (`KOSHA_HTTP_MAX_INFLIGHT_PER_NAMESPACE`),
+/// which is checked before the body is read and the handler runs.
+///
+/// The namespace is decoded as the handler decodes it, so every spelling
+/// of a name shares one cap: a native segment is percent-decoded
+/// ([`path_decode`], `d%6fcs` is `docs`); an OpenSearch index already is.
+///
+/// Nothing here reads the control store: this runs on the async side
+/// before any global slot, and a store read there (Postgres: a `block_on`
+/// round trip under the controller mutex) would let a burst of requests
+/// fill the blocking pool and stall every tenant, probes included. So two
+/// aliases are not followed: a namespace created before #350 and reached
+/// through its UTF-8 spelling ([`pre_utf8_namespace_alias`] rewrites that
+/// in the handler) is keyed by the spelling, so it can hold two caps; an
+/// OpenSearch alias (#707) is keyed by the alias name, not its targets.
+fn inflight_namespace_id(
+    state: &AppState,
+    headers: &HashMap<String, String>,
+    target: &InflightTarget<'_>,
+) -> Option<String> {
+    let tenant = if admin_actor(headers, state).is_some()
+        || service_authorized(headers, state.internal_service_key.as_deref())
+    {
+        SERVICE_TENANT.to_string()
+    } else {
+        // API keys only: verifying a JWT here would run a signature check
+        // on the async threads, before any slot, for anyone who sends a
+        // token with two dots. A JWT caller takes no namespace slot; the
+        // handler still verifies it.
+        authenticate_with(headers, state.auth(), false).ok()?.tenant
+    };
+    let namespace = match target {
+        InflightTarget::Native(raw) => path_decode(raw),
+        InflightTarget::OpenSearch(index) => index.clone(),
+    };
+    Some(tenant_namespace(&tenant, &namespace))
 }
 
 /// Serve until the process exits, with the environment's HTTP settings.
@@ -11559,6 +11735,7 @@ fn serve(listener: TcpListener, state: Arc<AppState>, io_timeout: Duration) {
 fn dispatch(state: &AppState, request: http::Request) -> http::Response {
     let request_id =
         api_error::begin_request(request.headers.get("x-request-id").map(String::as_str));
+    api_error::set_caller(request.headers.get("user-agent").map(String::as_str));
     dispatch_request(state, request)
         .with_header("x-request-id", &request_id)
         .with_header("kosha-api-version", api_error::API_VERSION)
@@ -12416,19 +12593,37 @@ impl SearchObservation {
         }
     }
 
-    /// Acquire a scoring slot in the tenant's fair queue, recording a shed.
-    fn scoring_slot<'a>(&self, state: &'a AppState) -> Option<fair_admission::FairPermit<'a>> {
+    /// Hold a place in the tenant's fair queue before waiting for live
+    /// memory (RC5), recording a shed: a search the queue would shed is
+    /// shed here, before it reserves or evicts any memory.
+    fn queue_place<'a>(&self, state: &'a AppState) -> Option<fair_admission::QueuePlace<'a>> {
+        let tenant = self.tenant.borrow();
+        state
+            .search_semaphore
+            .reserve_place(&tenant)
+            .map_err(|why| self.record_shed(state, &tenant, why))
+            .ok()
+    }
+
+    /// Acquire a scoring slot in the place [`Self::queue_place`] held,
+    /// recording a shed (only the queue wait can time out now).
+    fn scoring_slot<'a>(
+        &self,
+        state: &'a AppState,
+        place: fair_admission::QueuePlace<'a>,
+    ) -> Option<fair_admission::FairPermit<'a>> {
         let tenant = self.tenant.borrow();
         let weight = state.tenant_limits.weight(&tenant);
-        match state.search_semaphore.try_acquire(&tenant, weight) {
-            Ok(slot) => Some(slot),
-            Err(why) => {
-                self.shed.set(Some(why));
-                state.metrics.record_queue_shed();
-                log_queue_shed(&state.search_semaphore, &tenant, why);
-                None
-            }
-        }
+        place
+            .acquire(weight)
+            .map_err(|why| self.record_shed(state, &tenant, why))
+            .ok()
+    }
+
+    fn record_shed(&self, state: &AppState, tenant: &str, why: metrics::QueueShed) {
+        self.shed.set(Some(why));
+        state.metrics.record_queue_shed();
+        log_queue_shed(&state.search_semaphore, tenant, why);
     }
 
     /// The 429 for a search [`Self::scoring_slot`] shed: `Retry-After` and
@@ -12529,6 +12724,69 @@ fn overload_shed_response(reason: &str, message: &str) -> String {
         .into_raw()
 }
 
+/// A request this pod can never serve as asked, however often it is
+/// retried: it needs more than a pod-wide limit allows in one request. Each
+/// cause answers 429 `overloaded` (the status and code every shed has, so
+/// clients' status handling is unchanged) with its own `details.reason`,
+/// `retryable: false` and no `Retry-After` — see
+/// [`never_servable_overload_response`]. Adding a cause is a new variant and
+/// one call at its refusal site; each new reason is a contract change (an
+/// `api/CHANGELOG.md` "Changed" entry, docs/api/errors.md).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NeverServable {
+    /// One object (or range) larger than the whole per-request hydration
+    /// ceiling, `KOSHA_HYDRATE_REQUEST_MAX_BYTES` (RC7).
+    HydrationCeiling,
+}
+
+impl NeverServable {
+    /// Its `details.reason` (and deprecated top-level `reason`).
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Self::HydrationCeiling => "query_exceeds_hydration_ceiling",
+        }
+    }
+}
+
+/// The 429 for a [`NeverServable`] refusal: unlike
+/// [`overload_shed_response`], not retryable — a retry would be refused the
+/// same way — so it carries no `Retry-After`.
+fn never_servable_overload_response(cause: NeverServable, message: impl Into<String>) -> String {
+    ApiError::new(ErrorCode::Overloaded, message)
+        .detail("reason", cause.reason())
+        // Deprecated alias, as on every shed body (pre-#350 clients).
+        .alias("reason", cause.reason())
+        .not_retryable()
+        .into_raw()
+}
+
+/// Reserve a search's live segment memory ahead of its scoring slot
+/// (RC5, `Searcher::admit_search_ahead`). A memory-wait shed answers 429
+/// with reason `memory_wait_timeout`, distinct from the scoring-queue
+/// sheds, and is counted in `kosha_search_memory_wait_rejections_total`.
+fn admit_search_memory(
+    state: &AppState,
+    ns: &NamespaceId,
+    manifest: &kosha_core::Manifest,
+    query: &SearchQuery,
+    tombstones: Option<&HashMap<kosha_core::SegmentId, std::collections::HashSet<u32>>>,
+    pruned: Option<&kosha_query::KnnPrunedSegments>,
+) -> Result<kosha_query::SearchAdmission, String> {
+    match state
+        .searcher
+        .admit_search_ahead(ns, manifest, query, tombstones, pruned)
+    {
+        Ok(admission) => Ok(admission),
+        Err(e @ KoshaError::Overloaded(_)) => {
+            state.metrics.record_memory_wait_shed();
+            Err(overload_shed_response(
+                "memory_wait_timeout",
+                &format!("search overloaded: {e}"),
+            ))
+        }
+        Err(e) => Err(search_error_response(&e)),
+    }
+}
 /// Run one search handler and record its outcome and latency.
 fn observe_search(state: &AppState, run: impl FnOnce(&SearchObservation) -> String) -> String {
     let started = Instant::now();
@@ -12628,6 +12886,16 @@ fn authenticate(
     headers: &HashMap<String, String>,
     auth: &auth::Auth,
 ) -> Result<auth::Principal, String> {
+    authenticate_with(headers, auth, true)
+}
+
+/// [`authenticate`]; with `verify_jwt` false a JWT is rejected unverified
+/// ([`auth::KeyStore::lookup_api_key`]).
+fn authenticate_with(
+    headers: &HashMap<String, String>,
+    auth: &auth::Auth,
+    verify_jwt: bool,
+) -> Result<auth::Principal, String> {
     let store = match auth {
         // Only reachable with an explicit `KOSHA_AUTH=disabled`; an empty
         // key set no longer means "auth off" (see `auth::init_global`).
@@ -12653,7 +12921,12 @@ fn authenticate(
     }
     let mut last_err = auth::Rejected::Unknown;
     for candidate in &candidates {
-        match store.lookup(candidate.trim()) {
+        let found = if verify_jwt {
+            store.lookup(candidate.trim())
+        } else {
+            store.lookup_api_key(candidate.trim())
+        };
+        match found {
             Ok(principal) => return Ok(principal),
             Err(e) => last_err = e,
         }
@@ -17228,6 +17501,9 @@ fn search_post_in(
     // every manifest-version keyed cache use the plain snapshot,
     // `view.base`.
     let owned_view;
+    // The view's own time (#690 wait included): a pinned view was resolved
+    // by the caller and costs this search nothing here.
+    let t_view = Instant::now();
     let view: &unindexed::SearchView = match pinned {
         Some(view) => view,
         None => {
@@ -17252,6 +17528,7 @@ fn search_post_in(
             &owned_view
         }
     };
+    let view_timing = ViewTiming::of(view, pinned.is_none().then(|| t_view.elapsed()));
     let manifest: &kosha_core::Manifest = &view.base;
     let searched: &kosha_core::Manifest = &view.search;
     let tombstones = Some(&searched.tombstones);
@@ -17479,6 +17756,7 @@ fn search_post_in(
             outcome
         };
         if let Some(error) = hydration_error_response(&outcome) {
+            record_shed_search_access(state, &ns, search_query, &outcome);
             return Err(error);
         }
         Ok(outcome)
@@ -17507,11 +17785,46 @@ fn search_post_in(
     let hydration = HydrationOutcome::default();
     let hydrate_ms = t_hydrate.elapsed().as_secs_f64() * 1e3;
 
+    let inline_tail = view.has_inline_docs();
+    let orig_from = search_query.from;
+    let orig_limit = search_query.max_results;
+    let adjusted_query;
+    let effective_query = if inline_tail && orig_from > 0 {
+        let mut q = search_query.clone();
+        q.from = 0;
+        q.max_results = orig_from.saturating_add(orig_limit);
+        adjusted_query = q;
+        &adjusted_query
+    } else {
+        search_query
+    };
+
+    // Claim the queue place first, so a search the scoring queue would
+    // shed is shed at once, before it reserves or evicts memory (RC5).
+    let Some(place) = obs.queue_place(state) else {
+        return obs.shed_response(state);
+    };
+    // Reserve live segment memory before the scoring slot, so a search
+    // blocked on memory does not hold a slot a search needing no new memory
+    // could run in (RC5). See `admit_search_memory`.
+    let admission = match admit_search_memory(
+        state,
+        &ns,
+        searched,
+        effective_query,
+        tombstones,
+        hydration.knn_pruned.as_ref(),
+    ) {
+        Ok(admission) => admission,
+        Err(resp) => return resp,
+    };
+
     // Bound concurrent scoring passes — see `AppState::search_semaphore`.
-    // Acquired after hydration (which has its own ceiling) so a search
-    // waiting on S3 doesn't also hold a scoring slot.
+    // Acquired after hydration (which has its own ceiling) and memory
+    // admission, so a search waiting on S3 or memory doesn't also hold a
+    // scoring slot.
     let t_queue = Instant::now();
-    let Some(slot) = obs.scoring_slot(state) else {
+    let Some(slot) = obs.scoring_slot(state, place) else {
         // Shed rather than queue: see `FairSemaphore::try_acquire`.
         return obs.shed_response(state);
     };
@@ -17562,20 +17875,6 @@ fn search_post_in(
     #[cfg(not(feature = "s3"))]
     let vector_fetch: Option<kosha_query::VectorSpanFetch<'_>> = None;
 
-    let inline_tail = view.has_inline_docs();
-    let orig_from = search_query.from;
-    let orig_limit = search_query.max_results;
-    let adjusted_query;
-    let effective_query = if inline_tail && orig_from > 0 {
-        let mut q = search_query.clone();
-        q.from = 0;
-        q.max_results = orig_from.saturating_add(orig_limit);
-        adjusted_query = q;
-        &adjusted_query
-    } else {
-        search_query
-    };
-
     // Admission and initial hydration happen on the caller. Only admitted
     // searches enter a lane; queued requests must not park scoring workers.
     let scored = query_pool::run_search(|| {
@@ -17583,7 +17882,7 @@ fn search_post_in(
         let doc_store_hydrator: DocStoreHydrator<'_> = Some(&ensure_doc_store);
         #[cfg(not(feature = "s3"))]
         let doc_store_hydrator: DocStoreHydrator<'_> = None;
-        state.searcher.search_with_hydrators_plan_and_synonyms(
+        state.searcher.search_admitted(
             &ns,
             searched,
             effective_query,
@@ -17593,6 +17892,7 @@ fn search_post_in(
             hydration.knn_pruned.as_ref(),
             (!hydration.count_only_segments.is_empty()).then_some(&hydration.count_only_segments),
             &resolved_synonyms,
+            admission,
         )
     });
     match scored {
@@ -17643,15 +17943,19 @@ fn search_post_in(
                 &phases,
                 result.total_hits,
             );
+            state.metrics.record_topk_segments(&phases);
             if state.pinned_pool {
                 state.pinning.qps.record(&ns.0);
             }
             state.record_search_access(&ns, manifest, search_query, &phases, &hydration);
             state.record_cache_reads(&ns, manifest, search_query, &phases, cache_read_at);
             #[cfg(feature = "s3")]
-            let shed = hydration_request
-                .is_shed()
-                .then(|| hydration_request.shed_reason());
+            let shed = hydration_request.is_shed().then(|| {
+                (
+                    hydration_request.shed_reason(),
+                    hydration_request.over_ceiling(),
+                )
+            });
             #[cfg(not(feature = "s3"))]
             let shed = None;
             // `wall_ms` is read when the line is logged: after the rerank
@@ -17661,6 +17965,7 @@ fn search_post_in(
                 log_search_timing(
                     &ns,
                     &hydration,
+                    view_timing,
                     hydrate_ms,
                     queue_ms,
                     &phases,
@@ -17768,10 +18073,14 @@ fn search_post_in(
             with_queue_wait_header(resp, timings.queue_ms)
         }
         Err(e) => {
-            // A search failure (segment file IO error after eviction, or
-            // admission shedding) likely means the cached hydration verdict
+            // A search failure (segment file IO error after eviction, or a
+            // shed while scoring) likely means the cached hydration verdict
             // is stale: a scoring-set file we recorded as "all local" is no
-            // longer there. Invalidate the verdict so the retry's
+            // longer there. (A live-memory admission shed returns before
+            // this, from `admit_search_memory`: it runs before anything is
+            // opened and evicts only parsed in-memory segments, never local
+            // files, so it says nothing about the verdict.) Invalidate the
+            // verdict so the retry's
             // `hydrate_segments_for_search` actually re-checks physical
             // existence and re-fetches what's missing instead of trusting
             // the cache and failing again. Also drop the posting-blob
@@ -17789,6 +18098,7 @@ fn search_post_in(
                 // as an IO error. It is a shed, not a fault — report it as
                 // one.
                 if hydration_request.is_shed() {
+                    state.record_shed_search_access(&ns, search_query, &hydration);
                     return post_scoring_shed_response(&hydration_request, &e);
                 }
                 // Likewise a page-materialize fetch the object store failed
@@ -18350,11 +18660,13 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
     // namespace's (or each shard's) unindexed tail (#255); hydration and
     // every manifest-version keyed cache use the plain snapshot,
     // `view.base`.
+    let t_view = Instant::now();
     let view = match state.search_view(&ns, consistency, max_staleness) {
         Ok(Some(view)) => view,
         Ok(None) => return namespace_not_found(&ns.0),
         Err(response) => return response,
     };
+    let view_timing = ViewTiming::of(&view, Some(t_view.elapsed()));
     let manifest: &kosha_core::Manifest = &view.base;
     let searched: &kosha_core::Manifest = &view.search;
     let tombstones = Some(&searched.tombstones);
@@ -18438,6 +18750,7 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
             outcome
         };
         if let Some(error) = hydration_error_response(&outcome) {
+            record_shed_search_access(state, &ns, &query, &outcome);
             return error;
         }
         outcome
@@ -18446,11 +18759,29 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
     let hydration = HydrationOutcome::default();
     let hydrate_ms = t_hydrate.elapsed().as_secs_f64() * 1e3;
 
+    // Queue place, then memory, then the slot (RC5) — see
+    // `handle_search_post`.
+    let Some(place) = obs.queue_place(state) else {
+        return obs.shed_response(state);
+    };
+    let admission = match admit_search_memory(
+        state,
+        &ns,
+        searched,
+        &query,
+        tombstones,
+        hydration.knn_pruned.as_ref(),
+    ) {
+        Ok(admission) => admission,
+        Err(resp) => return resp,
+    };
+
     // Bound concurrent scoring passes — see `AppState::search_semaphore`.
-    // Acquired after hydration (which has its own ceiling) so a search
-    // waiting on S3 doesn't also hold a scoring slot.
+    // Acquired after hydration (which has its own ceiling) and memory
+    // admission, so a search waiting on S3 or memory doesn't also hold a
+    // scoring slot.
     let t_queue = Instant::now();
-    let Some(_slot) = obs.scoring_slot(state) else {
+    let Some(_slot) = obs.scoring_slot(state, place) else {
         // Shed rather than queue: see `FairSemaphore::try_acquire`.
         return obs.shed_response(state);
     };
@@ -18504,7 +18835,7 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
         let doc_store_hydrator: DocStoreHydrator<'_> = Some(&ensure_doc_store);
         #[cfg(not(feature = "s3"))]
         let doc_store_hydrator: DocStoreHydrator<'_> = None;
-        state.searcher.search_with_hydrators_plan_and_synonyms(
+        state.searcher.search_admitted(
             &ns,
             searched,
             &query,
@@ -18514,6 +18845,7 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
             hydration.knn_pruned.as_ref(),
             (!hydration.count_only_segments.is_empty()).then_some(&hydration.count_only_segments),
             &resolved_synonyms,
+            admission,
         )
     });
     match scored {
@@ -18542,12 +18874,16 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
                 result.knn_degraded_segments.unwrap_or(0),
             );
             record_filter_field_stats(state, &ns, manifest, &query, &phases, result.total_hits);
+            state.metrics.record_topk_segments(&phases);
             state.record_search_access(&ns, manifest, &query, &phases, &hydration);
             state.record_cache_reads(&ns, manifest, &query, &phases, cache_read_at);
             #[cfg(feature = "s3")]
-            let shed = hydration_request
-                .is_shed()
-                .then(|| hydration_request.shed_reason());
+            let shed = hydration_request.is_shed().then(|| {
+                (
+                    hydration_request.shed_reason(),
+                    hydration_request.over_ceiling(),
+                )
+            });
             #[cfg(not(feature = "s3"))]
             let shed = None;
             // A kNN shed (429) or failure (503) is logged too, like the
@@ -18568,6 +18904,7 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
             log_search_timing(
                 &ns,
                 &hydration,
+                view_timing,
                 hydrate_ms,
                 queue_ms,
                 &phases,
@@ -18594,6 +18931,7 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
                 // as an IO error. It is a shed, not a fault — report it as
                 // one.
                 if hydration_request.is_shed() {
+                    state.record_shed_search_access(&ns, &query, &hydration);
                     return post_scoring_shed_response(&hydration_request, &e);
                 }
                 // Likewise a page-materialize fetch the object store failed
@@ -19570,15 +19908,38 @@ pub(crate) fn handle_msearch_with_ns(
         Err(e) => return api_error(ErrorCode::InvalidArgument, &e),
     };
     let ns = NamespaceId(scoped_ns.clone());
+    let t_view = Instant::now();
     let view = match state.search_view(&ns, consistency, max_staleness) {
         Ok(Some(view)) => view,
         Ok(None) => return namespace_not_found(&ns.0),
         Err(response) => return response,
     };
+    log_msearch_view(
+        &ns,
+        queries.len(),
+        ViewTiming::of(&view, Some(t_view.elapsed())),
+    );
     let responses = msearch_fan_out(queries, |query| {
         msearch_one(query, &scoped_ns, state, &view)
     });
     json_ok(&serde_json::json!({ "responses": responses }))
+}
+
+/// The one view an msearch batch shares: its resolution (and a strong
+/// read's publication wait) is logged here once, under the same
+/// `KOSHA_SLOW_SEARCH_LOG_MS` gate as `search timing:`, while each query's
+/// own line says `view=shared` with `view_ms=0.0`.
+fn log_msearch_view(ns: &NamespaceId, queries: usize, view: ViewTiming) {
+    if !search_timing_logged(view.view_ms, 0.0, slow_search_log_ms()) {
+        return;
+    }
+    println!(
+        "msearch view: ns={} queries={queries} view_ms={:.1} publication_wait_ms={:.1}{}",
+        ns.0,
+        view.view_ms,
+        view.publication_wait_ms,
+        request_id()
+    );
 }
 
 /// Run `one` over `queries` concurrently, answers in input order: the
@@ -19850,6 +20211,9 @@ pub(crate) fn handle_complete_with_ns(
             Some((&mut segment_pins, &view.search)),
         );
         if let Some(resp) = hydration_error_response(&outcome) {
+            // A shed `/complete` is demand like a shed search: without it a
+            // namespace only ever completed (and shed) is never warmed.
+            record_shed_search_access(state, &ns, &hydration_query, &outcome);
             return resp;
         }
     }
@@ -23577,7 +23941,7 @@ fn hydration_error_response(outcome: &HydrationOutcome) -> Option<String> {
             outcome.shed_reason.as_deref().unwrap_or("-"),
             request_id()
         );
-        return Some(hydration_shed_response());
+        return Some(hydration_shed_response(outcome.shed_over_ceiling));
     }
     if !outcome.missing.is_empty() {
         let message = hydration_failed_message(&outcome.missing);
@@ -23601,12 +23965,55 @@ fn hydration_error_response(outcome: &HydrationOutcome) -> Option<String> {
 /// its ceiling *after* scoring — at which point the missing doc store
 /// surfaces as an IO error. Reporting that as a 500 would call a deliberate
 /// admission decision a server bug.
-fn hydration_shed_response() -> String {
-    overload_shed_response(
-        "search_hydration_limit",
-        "search overloaded: this query needs more segment data than one request \
-         may hydrate — the namespace is still warming, retry with backoff",
+///
+/// Two shapes. A request that needed an object larger than its whole
+/// ceiling (`over_ceiling`) can never fetch it, however often it retries:
+/// `query_exceeds_hydration_ceiling`, `retryable: false`, no `Retry-After`
+/// — the status stays 429 `overloaded`. Otherwise (the needed objects only
+/// sum past the ceiling, or a fetch waited out the in-flight budget) what
+/// was admitted stays local, the search registered its access for warmup
+/// ([`record_shed_search_access`]), and a retry needs less:
+/// `search_hydration_limit`, retryable after `Retry-After`.
+fn hydration_shed_response(over_ceiling: Option<OverCeiling>) -> String {
+    let Some(over) = over_ceiling else {
+        return overload_shed_response(
+            "search_hydration_limit",
+            "search overloaded: this query needs more segment data than one request \
+             may hydrate — retry with backoff: what this request fetched stays \
+             cached, so a retry needs less",
+        );
+    };
+    let mib = |b: u64| b as f64 / (1024.0 * 1024.0);
+    never_servable_overload_response(
+        NeverServable::HydrationCeiling,
+        format!(
+            "search refused: this query needs a {:.1} MiB object, larger than the \
+             {:.1} MiB one request may hydrate (KOSHA_HYDRATE_REQUEST_MAX_BYTES) — \
+             retrying will not help until the namespace is warm on this pod or the \
+             limit is raised",
+            mib(over.bytes),
+            mib(over.ceiling)
+        ),
     )
+}
+
+/// Register a search shed during hydration as demand for its namespace
+/// (#213): warmup learns namespaces only from the access tracker, so a
+/// namespace every search of which is shed was otherwise never warmed, and
+/// the 429's "still warming" was false for as long as clients kept
+/// retrying. Namespace-level heat only (`AppState::record_shed_search_access`),
+/// so a retry storm costs O(1) per 429, not an entry per segment. A
+/// hydration failure (503) is not demand evidence and is not recorded.
+#[cfg(feature = "s3")]
+fn record_shed_search_access(
+    state: &AppState,
+    ns: &NamespaceId,
+    query: &SearchQuery,
+    outcome: &HydrationOutcome,
+) {
+    if outcome.shed {
+        state.record_shed_search_access(ns, query, outcome);
+    }
 }
 
 /// The 429 for a search that failed after scoring because its request was
@@ -23621,7 +24028,7 @@ fn post_scoring_shed_response(request: &RequestHydration, error: &KoshaError) ->
         request.shed_reason(),
         request_id()
     );
-    hydration_shed_response()
+    hydration_shed_response(request.over_ceiling())
 }
 
 /// A kNN answer that skipped segments because the request was shed (its
@@ -23629,13 +24036,13 @@ fn post_scoring_shed_response(request: &RequestHydration, error: &KoshaError) ->
 /// would serve the partial page as complete, and neither the backend nor the
 /// Python client reads `knn_degraded_segments`. Other skips (a segment of
 /// another embedding model) stay a 200 that reports them.
-fn knn_shed_response(degraded: u32, shed: Option<String>) -> Option<String> {
-    let reason = shed.filter(|_| degraded > 0)?;
+fn knn_shed_response(degraded: u32, shed: Option<(String, Option<OverCeiling>)>) -> Option<String> {
+    let (reason, over_ceiling) = shed.filter(|_| degraded > 0)?;
     eprintln!(
         "WARN: search shed: kNN skipped {degraded} segment(s): {reason}{}",
         request_id()
     );
-    Some(hydration_shed_response())
+    Some(hydration_shed_response(over_ceiling))
 }
 
 /// The least time between two re-downloads of one segment's corrupt vector
@@ -23817,10 +24224,48 @@ const SLOW_BM25_STATS_MS: f64 = 1000.0;
 /// cold-open cost). `hydrate_files`/`hydrate_mb` count only this request's
 /// own S3 fetches; a fully-warm NVMe cache logs 0/0.0 with a small
 /// residual `hydrate_ms` (local existence checks).
+/// What resolving a search's view cost ([`AppState::search_view`]): the
+/// replica freshness check, the strong read's tail fetch and build, and the
+/// publication wait (#690) inside it. It runs before any other phase of
+/// [`log_search_timing`], so it is its own term of `total_ms`.
+#[derive(Clone, Copy, Debug, Default)]
+struct ViewTiming {
+    /// Wall time of the `search_view` call; 0 for a view resolved by the
+    /// caller (`pinned`).
+    view_ms: f64,
+    /// [`unindexed::SearchView::publication_wait`], part of `view_ms`; 0
+    /// for a pinned view, whose wait the caller logs once
+    /// (`msearch view:`) rather than on every query of the batch.
+    publication_wait_ms: f64,
+    /// The view was resolved by the caller and shared (an msearch batch):
+    /// the line says `view=shared`.
+    shared: bool,
+}
+
+impl ViewTiming {
+    /// `resolved_in`: how long this search's own `search_view` call took;
+    /// `None` for a view pinned by the caller.
+    fn of(view: &unindexed::SearchView, resolved_in: Option<Duration>) -> Self {
+        match resolved_in {
+            Some(d) => Self {
+                view_ms: d.as_secs_f64() * 1e3,
+                publication_wait_ms: view.publication_wait.as_secs_f64() * 1e3,
+                shared: false,
+            },
+            None => Self {
+                view_ms: 0.0,
+                publication_wait_ms: 0.0,
+                shared: true,
+            },
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn log_search_timing(
     ns: &NamespaceId,
     hydration: &HydrationOutcome,
+    view: ViewTiming,
     hydrate_ms: f64,
     queue_ms: f64,
     phases: &kosha_query::SearchPhaseStats,
@@ -23832,7 +24277,8 @@ fn log_search_timing(
     // The handler's wall time up to the built response.
     wall_ms: f64,
 ) {
-    let total_ms = hydrate_ms
+    let total_ms = view.view_ms
+        + hydrate_ms
         + queue_ms
         + phases.admit_wall_ms
         + phases.bm25_stats_ms
@@ -23855,6 +24301,39 @@ fn log_search_timing(
     if !search_timing_logged(total_ms, wall_ms, slow_search_log_ms()) {
         return;
     }
+    println!(
+        "{}",
+        search_timing_line(
+            ns,
+            hydration,
+            view,
+            hydrate_ms,
+            queue_ms,
+            phases,
+            total_hits,
+            knn_degraded_segments,
+            wall_ms,
+            total_ms,
+        )
+    );
+}
+
+/// The `search timing:` line itself (see [`log_search_timing`]), without
+/// the trailing newline. New fields are only ever appended after
+/// `vector_whole_files`, so the existing prefix keeps its order.
+#[allow(clippy::too_many_arguments)]
+fn search_timing_line(
+    ns: &NamespaceId,
+    hydration: &HydrationOutcome,
+    view: ViewTiming,
+    hydrate_ms: f64,
+    queue_ms: f64,
+    phases: &kosha_query::SearchPhaseStats,
+    total_hits: usize,
+    knn_degraded_segments: Option<u32>,
+    wall_ms: f64,
+    total_ms: f64,
+) -> String {
     // Global bound-driven kNN rescoring (#381) logs its counters only when
     // it ran (`KOSHA_KNN_GLOBAL_RESCORE`), so the line is unchanged by
     // default.
@@ -23914,8 +24393,12 @@ fn log_search_timing(
             phases.segments_opened_no_filter_match
         ));
     }
-    println!(
-        "search timing: ns={} total_ms={:.1} wall_ms={:.1} hydrate_ms={:.1} hydrate_files={} \
+    if view.shared {
+        knn_rescore.push_str(" view=shared");
+    }
+    format!(
+        "search timing: ns={} total_ms={:.1} wall_ms={:.1} view_ms={:.1} \
+         publication_wait_ms={:.1} hydrate_ms={:.1} hydrate_files={} \
          hydrate_mb={:.1} queue_ms={:.1} admit_ms={:.1} bm25_stats={} bm25_stats_ms={:.2} \
          score_ms={:.1} materialize_ms={:.1} opens_cold={} opens_cached={} \
          open_total_ms={:.1} knn_postings={} knn_segments={} knn_centroids={} knn_plan_ms={:.1} knn_plan_exact_centroids={} knn_mode={} knn_exact_vectors={} \
@@ -23923,10 +24406,13 @@ fn log_search_timing(
          page_ranged_kb={:.1} page_whole_files={} page_whole_mb={:.1} s3_rounds={} \
          s3_bytes={} postings_gets={} postings_ranged_kb={:.1} postings_whole_files={} \
          postings_whole_mb={:.1} vector_gets={} vector_ranged_kb={:.1} \
-         vector_whole_files={}{}{}{}",
+         vector_whole_files={} wand_segments_considered={} wand_segments_scored={} \
+         wand_segments_skipped={} wand_segments_no_terms={} wand_ceiling_opens={}{}{}{}{}{}",
         ns.0,
         total_ms,
         wall_ms,
+        view.view_ms,
+        view.publication_wait_ms,
         hydrate_ms,
         hydration.files_fetched,
         hydration.bytes_fetched as f64 / (1024.0 * 1024.0),
@@ -23964,6 +24450,16 @@ fn log_search_timing(
         hydration.vectors.ranged_gets,
         hydration.vectors.ranged_bytes as f64 / 1024.0,
         hydration.vectors.whole_files,
+        // The namespace-wide top-k floor (#248): segments it was used
+        // over, scored, skipped whole on their ceiling, and opened without
+        // a query term to score; and the segment opens the ceiling pass
+        // made. All 0 when it did not run (the ceiling opens excepted after
+        // a poisoned floor's rerun).
+        phases.wand_segments_considered,
+        phases.wand_segments_scored,
+        phases.wand_segments_skipped,
+        phases.wand_segments_no_terms,
+        phases.wand_ceiling_opens,
         // #384: only with the experimental relative cutoff on, so the
         // default line is unchanged.
         phases
@@ -23973,8 +24469,25 @@ fn log_search_timing(
                 rule.as_str()
             )),
         knn_rescore,
+        api_error::log_caller(),
+        search_memory_fields(),
         request_id(),
-    );
+    )
+}
+
+/// Process memory at the moment a slow search logs (DEC-3398): RSS, its
+/// anonymous part (heap) and jemalloc's live bytes, so a RSS step on the
+/// kosha-query pod can be matched to the search that preceded it and to
+/// whether it is heap or file-mapped cache. Only built for logged searches.
+fn search_memory_fields() -> String {
+    const MB: f64 = 1024.0 * 1024.0;
+    let m = memory::stats();
+    format!(
+        " rss_mb={:.0} rss_anon_mb={:.0} heap_allocated_mb={:.0}",
+        m.process_resident as f64 / MB,
+        m.process_resident_anon as f64 / MB,
+        m.allocated as f64 / MB
+    )
 }
 
 /// One line per provider call, next to `search timing:`. Greppable as
@@ -29679,6 +30192,364 @@ mod tests {
         state
     }
 
+    /// The per-namespace in-flight cap is keyed by the `{tenant}/{namespace}`
+    /// id the request acts on, with the tenant `request_caller` gives the
+    /// same credential: two tenants' `docs` are two keys, one tenant's two
+    /// keys are one.
+    #[test]
+    fn inflight_namespace_id_is_the_callers_tenant_namespace() {
+        let state = state_with_operator_and_tenant_keys();
+        if let auth::Auth::Keys(keys) = state.auth() {
+            let row = |key: &str, tenant: &str| kosha_control::ApiKeyRecord {
+                key_hash: kosha_control::hash_api_key(key),
+                tenant_id: tenant.into(),
+                description: String::new(),
+                scopes: kosha_control::Scopes::ALL,
+                namespaces: None,
+                mandatory_filter: None,
+                excluded_fields: None,
+                expires_at: None,
+                last_used_at: None,
+                created_at: 0,
+            };
+            keys.replace_db_keys(vec![
+                row("sk-acme", "acme"),
+                row("sk-acme-2", "acme"),
+                row("sk-globex", "globex"),
+            ]);
+        }
+        let id = |key: &str| {
+            let headers = HashMap::from([("authorization".to_string(), format!("Bearer {key}"))]);
+            inflight_namespace_id(&state, &headers, &InflightTarget::Native("docs"))
+        };
+        assert_eq!(id("sk-acme").as_deref(), Some("acme/docs"));
+        assert_eq!(id("sk-acme-2").as_deref(), Some("acme/docs"));
+        assert_eq!(id("sk-globex").as_deref(), Some("globex/docs"));
+        assert_eq!(id("peer-secret").as_deref(), Some("service/docs"));
+        assert_eq!(id("admin-secret").as_deref(), Some("service/docs"));
+        assert_eq!(id("sk-unknown"), None);
+        assert_eq!(
+            inflight_namespace_id(&state, &HashMap::new(), &InflightTarget::Native("docs")),
+            None
+        );
+        // The same tenant the handler serves the request as.
+        for key in ["sk-acme", "sk-globex", "peer-secret", "admin-secret"] {
+            let caller = caller_for(&state, key, None, "GET /v1/namespaces/docs/stats");
+            let tenant = caller.authentication.expect("authenticated");
+            assert_eq!(id(key), Some(tenant_namespace(&tenant, "docs")), "{key}");
+        }
+    }
+
+    /// The per-namespace cap's tenant lookup runs before any slot, so it
+    /// never verifies a JWT: a valid token (which the handler accepts) and a
+    /// forged one both take no namespace slot, and neither costs a
+    /// signature check there.
+    #[test]
+    fn inflight_namespace_id_never_verifies_a_jwt() {
+        let secret = "inflight-jwt-secret-at-least-32-bytes!";
+        let mut keys = auth::KeyStore::with_keys(auth::parse_env_keys(None, None));
+        keys.set_jwt_verifier(
+            jwt_auth::JwtVerifier::from_lookup(|k| {
+                (k == jwt_auth::JWT_HS256_SECRET_ENV).then(|| secret.to_string())
+            })
+            .unwrap(),
+        );
+        let mut state = test_state();
+        state.auth_override = Some(auth::Auth::Keys(keys));
+        let token = |secret: &str| {
+            jwt_auth::tests::sign_hs256(
+                secret.as_bytes(),
+                &serde_json::json!({"alg": "HS256", "typ": "JWT"}),
+                &serde_json::json!({"tenant": "acme", "exp": 4_000_000_000u64}),
+            )
+        };
+        let bearer =
+            |token: String| HashMap::from([("authorization".into(), format!("Bearer {token}"))]);
+        let valid = bearer(token(secret));
+        assert_eq!(
+            authenticate(&valid, state.auth())
+                .map(|p| p.tenant)
+                .ok()
+                .as_deref(),
+            Some("acme"),
+            "the handler accepts the token"
+        );
+        assert_eq!(
+            inflight_namespace_id(&state, &valid, &InflightTarget::Native("docs")),
+            None
+        );
+        let forged = bearer(token("not-the-secret-not-the-secret-not-it"));
+        assert!(authenticate(&forged, state.auth()).is_err());
+        assert_eq!(
+            inflight_namespace_id(&state, &forged, &InflightTarget::Native("docs")),
+            None
+        );
+    }
+
+    /// `state_with_operator_and_tenant_keys` plus tenant keys `sk-acme`
+    /// (tenant `acme`) and `sk-globex` (tenant `globex`).
+    fn state_with_acme_and_globex_keys() -> AppState {
+        let state = state_with_operator_and_tenant_keys();
+        if let auth::Auth::Keys(keys) = state.auth() {
+            let row = |key: &str, tenant: &str| kosha_control::ApiKeyRecord {
+                key_hash: kosha_control::hash_api_key(key),
+                tenant_id: tenant.into(),
+                description: String::new(),
+                scopes: kosha_control::Scopes::ALL,
+                namespaces: None,
+                mandatory_filter: None,
+                excluded_fields: None,
+                expires_at: None,
+                last_used_at: None,
+                created_at: 0,
+            };
+            keys.replace_db_keys(vec![row("sk-acme", "acme"), row("sk-globex", "globex")]);
+        }
+        state
+    }
+
+    #[test]
+    fn inflight_target_names_one_namespace_on_native_and_opensearch_routes() {
+        use InflightTarget::{Native, OpenSearch};
+        let of = InflightTarget::of;
+        assert_eq!(
+            of("POST", "/v1/namespaces/d%6fcs/documents"),
+            Some(Native("d%6fcs"))
+        );
+        assert_eq!(of("GET", "/v1/namespaces/docs/stats"), Some(Native("docs")));
+        let os = |name: &str| Some(OpenSearch(name.to_string()));
+        assert_eq!(of("PUT", "/docs/_doc/1"), os("docs"));
+        assert_eq!(of("POST", "/d%6fcs/_bulk"), os("docs"));
+        assert_eq!(of("POST", "/opensearch/docs/_search"), os("docs"));
+        assert_eq!(of("GET", "/docs/_count"), os("docs"));
+        assert_eq!(of("POST", "/docs/_update_by_query"), os("docs"));
+        assert_eq!(of("PUT", "/docs"), os("docs"));
+        // Many namespaces, or none named in the path: no namespace slot.
+        for (method, path) in [
+            ("POST", "/_bulk"),
+            ("POST", "/_search"),
+            ("POST", "/_msearch"),
+            ("GET", "/_mget"),
+            ("POST", "/logs-*/_search"),
+            ("POST", "/a,b/_search"),
+            ("POST", "/a%2Cb/_search"),
+            ("POST", "/_all/_search"),
+            ("GET", "/_cat/indices"),
+            ("GET", "/"),
+            ("GET", "/metrics"),
+            ("POST", "/v1/admin/gc"),
+            ("DELETE", "/v1/namespaces/docs"),
+            ("GET", "/v1/namespaces"),
+            ("GET", "/internal/segment/a/b"),
+        ] {
+            assert_eq!(of(method, path), None, "{method} {path}");
+        }
+    }
+
+    /// Every spelling of one name keys one per-namespace cap: the
+    /// percent-encoded name and the OpenSearch routes, decoded as the
+    /// handler decodes them. The pre-#350 alias is not followed (that would
+    /// read the control store before any slot): its two spellings key two
+    /// caps.
+    #[test]
+    fn inflight_namespace_id_is_the_namespace_the_handler_reaches() {
+        let state = state_with_acme_and_globex_keys();
+        let id = |key: &str, method: &str, path: &str| {
+            let headers = HashMap::from([("authorization".to_string(), format!("Bearer {key}"))]);
+            inflight_namespace_id(&state, &headers, &InflightTarget::of(method, path)?)
+        };
+        for (method, path) in [
+            ("POST", "/v1/namespaces/docs/documents"),
+            ("POST", "/v1/namespaces/d%6fcs/documents"),
+            ("GET", "/v1/namespaces/%64%6F%63%73/stats"),
+            ("PUT", "/docs/_doc/1"),
+            ("PUT", "/d%6fcs/_doc/1"),
+            ("POST", "/opensearch/docs/_search"),
+        ] {
+            assert_eq!(
+                id("sk-acme", method, path).as_deref(),
+                Some("acme/docs"),
+                "{path}"
+            );
+            assert_eq!(
+                id("sk-globex", method, path).as_deref(),
+                Some("globex/docs"),
+                "{path}"
+            );
+            assert_eq!(
+                id("admin-secret", method, path).as_deref(),
+                Some("service/docs"),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            id("sk-acme", "POST", "/v1/namespaces/c++/documents").as_deref(),
+            Some("acme/c++")
+        );
+
+        // A namespace created through a URL before #350 (Latin-1 decoding):
+        // the handler serves `caf%C3%A9` as `cafÃ©`, the limiter keys the
+        // decoded spelling, so the namespace holds two caps.
+        state
+            .controller
+            .lock()
+            .unwrap()
+            .ensure_namespace(NamespaceId("acme/caf\u{c3}\u{a9}".into()));
+        assert_eq!(
+            id("sk-acme", "POST", "/v1/namespaces/caf%C3%A9/documents").as_deref(),
+            Some("acme/caf\u{e9}")
+        );
+        assert_eq!(
+            id(
+                "sk-acme",
+                "POST",
+                "/v1/namespaces/caf%C3%83%C2%A9/documents"
+            )
+            .as_deref(),
+            Some("acme/caf\u{c3}\u{a9}")
+        );
+        assert_eq!(id("sk-acme", "POST", "/logs-*/_search"), None);
+        assert_eq!(id("sk-unknown", "PUT", "/docs/_doc/1"), None);
+
+        // A route that names no namespace never copies the headers.
+        let resolver = inflight_namespace_tenant(Arc::new(state_with_acme_and_globex_keys()));
+        let no_copy = || -> HashMap<String, String> { panic!("headers copied") };
+        for (method, path) in [
+            ("GET", "/metrics"),
+            ("POST", "/_bulk"),
+            ("POST", "/v1/admin/gc"),
+        ] {
+            assert_eq!((resolver.0)(method, path, &no_copy), None, "{path}");
+        }
+    }
+
+    /// End to end through the HTTP server with the real resolver: while one
+    /// request holds tenant `acme`'s only `docs` slot, every other spelling
+    /// of `docs` (percent-encoded, OpenSearch routes) is refused, and other namespaces, other tenants and multi-index
+    /// OpenSearch forms are not.
+    #[test]
+    fn per_namespace_inflight_cap_covers_every_spelling_and_opensearch_routes() {
+        use std::io::Write;
+        let state = Arc::new(state_with_acme_and_globex_keys());
+        let mut config = http::Config::new(Duration::from_secs(30), auth::max_body_bytes());
+        config.max_inflight = 16;
+        config.max_inflight_per_namespace = Some(1);
+        config.namespace_tenant = Some(inflight_namespace_tenant(Arc::clone(&state)));
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let (entered_h, release_h) = (Arc::clone(&entered), Arc::clone(&release));
+        let handler: http::Handler = Arc::new(move |req: http::Request| {
+            if req.headers.contains_key("x-hold") {
+                entered_h.wait();
+                release_h.wait();
+            }
+            http::Response::json(200, "{}")
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            http::run(listener, config, handler, std::future::pending()).unwrap()
+        });
+        let send = move |key: &str, line: &str, hold: bool| -> u16 {
+            let mut s = std::net::TcpStream::connect(addr).unwrap();
+            let hold = if hold { "x-hold: 1\r\n" } else { "" };
+            write!(
+                s,
+                "{line} HTTP/1.1\r\nhost: x\r\nauthorization: Bearer {key}\r\n{hold}\
+                 content-length: 2\r\n\r\n{{}}"
+            )
+            .unwrap();
+            let (head, _) = http::read_response(&mut s).unwrap();
+            head.split(' ').nth(1).unwrap().parse().unwrap()
+        };
+        for (holder, spellings) in [(
+            "POST /v1/namespaces/docs/documents",
+            &[
+                "POST /v1/namespaces/d%6fcs/documents",
+                "GET /v1/namespaces/%64ocs/stats",
+                "PUT /docs/_doc/1",
+                "POST /d%6fcs/_bulk",
+                "POST /opensearch/docs/_search",
+            ][..],
+        )] {
+            let held = holder.to_string();
+            let slow = std::thread::spawn(move || send("sk-acme", &held, true));
+            entered.wait();
+            for line in spellings {
+                assert_eq!(
+                    send("sk-acme", line, false),
+                    503,
+                    "{line} while {holder} runs"
+                );
+            }
+            for (key, line) in [
+                ("sk-globex", "PUT /docs/_doc/1"),
+                ("sk-globex", "POST /v1/namespaces/docs/documents"),
+                ("sk-acme", "PUT /other/_doc/1"),
+                ("sk-acme", "POST /_bulk"),
+                ("sk-acme", "POST /docs,other/_search"),
+                ("sk-acme", "GET /metrics"),
+            ] {
+                assert_eq!(
+                    send(key, line, false),
+                    200,
+                    "{key} {line} while {holder} runs"
+                );
+            }
+            release.wait();
+            assert_eq!(slow.join().unwrap(), 200);
+        }
+    }
+
+    /// The limiter runs before any global slot, so it must never touch the
+    /// control store (Postgres: a blocking round trip under the controller
+    /// mutex). With the controller mutex held elsewhere, resolving every
+    /// route family, including escapes that name a pre-#350 namespace,
+    /// still returns at once.
+    #[test]
+    fn inflight_namespace_resolver_never_reads_the_control_store() {
+        let state = Arc::new(state_with_acme_and_globex_keys());
+        state
+            .controller
+            .lock()
+            .unwrap()
+            .ensure_namespace(NamespaceId("acme/caf\u{c3}\u{a9}".into()));
+        let resolver = inflight_namespace_tenant(Arc::clone(&state));
+        let held = state.controller.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let headers =
+                || HashMap::from([("authorization".to_string(), "Bearer sk-acme".to_string())]);
+            let keys: Vec<Option<String>> = [
+                ("POST", "/v1/namespaces/caf%C3%A9/documents"),
+                ("POST", "/v1/namespaces/c++/search"),
+                ("POST", "/v1/namespaces/docs/documents"),
+                ("PUT", "/docs/_doc/1"),
+                ("POST", "/opensearch/d%6fcs/_search"),
+                ("POST", "/logs-*/_search"),
+            ]
+            .into_iter()
+            .map(|(method, path)| (resolver.0)(method, path, &headers))
+            .collect();
+            let _ = tx.send(keys);
+        });
+        let keys = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the limiter waited on the controller mutex: it reads the control store");
+        drop(held);
+        assert_eq!(
+            keys,
+            [
+                Some("acme/caf\u{e9}".to_string()),
+                Some("acme/c++".to_string()),
+                Some("acme/docs".to_string()),
+                Some("acme/docs".to_string()),
+                Some("acme/docs".to_string()),
+                None,
+            ]
+        );
+    }
+
     /// The caller [`request_caller`] works out for `key`, with `tenant` in
     /// `x-kosha-tenant` when given.
     fn caller_for(state: &AppState, key: &str, tenant: Option<&str>, line: &str) -> RequestCaller {
@@ -30884,6 +31755,71 @@ mod tests {
         assert!(search_timing_logged(0.3, 0.4, all));
     }
 
+    /// The top-k floor's segment counts (#248) ride at the end of the
+    /// fixed part of the `search timing:` line, after the fields it
+    /// already had, so a parser of the old line still reads it.
+    #[test]
+    fn search_timing_line_reports_topk_segment_counts() {
+        let phases = kosha_query::SearchPhaseStats {
+            wand_segments_considered: 41,
+            wand_segments_scored: 1,
+            wand_segments_skipped: 38,
+            wand_segments_no_terms: 2,
+            wand_ceiling_opens: 7,
+            ..Default::default()
+        };
+        let line = search_timing_line(
+            &NamespaceId("ns".into()),
+            &HydrationOutcome::default(),
+            ViewTiming::default(),
+            0.0,
+            0.0,
+            &phases,
+            3,
+            None,
+            1.0,
+            1.0,
+        );
+        assert!(
+            line.starts_with("search timing: ns=ns total_ms=1.0 "),
+            "{line}"
+        );
+        let tail = " vector_whole_files=0 wand_segments_considered=41 wand_segments_scored=1 \
+                    wand_segments_skipped=38 wand_segments_no_terms=2 wand_ceiling_opens=7";
+        assert!(line.contains(tail), "{line}");
+        let line = search_timing_line(
+            &NamespaceId("ns".into()),
+            &HydrationOutcome::default(),
+            ViewTiming::default(),
+            0.0,
+            0.0,
+            &kosha_query::SearchPhaseStats::default(),
+            3,
+            None,
+            1.0,
+            1.0,
+        );
+        assert!(line.contains(" wand_segments_skipped=0 "), "{line}");
+    }
+
+    #[test]
+    fn search_memory_fields_report_rss_anon_and_heap() {
+        let line = search_memory_fields();
+        for key in [" rss_mb=", " rss_anon_mb=", " heap_allocated_mb="] {
+            assert!(line.contains(key), "{key} missing from {line:?}");
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let rss: f64 = line
+                .split(" rss_mb=")
+                .nth(1)
+                .and_then(|r| r.split(' ').next())
+                .and_then(|v| v.parse().ok())
+                .expect("rss_mb parses");
+            assert!(rss > 0.0, "a running process has a resident set: {line:?}");
+        }
+    }
+
     #[test]
     fn env_flag_default_on_semantics() {
         // Unset → on (the KOSHA_WARMUP_POSTING_BLOBS default).
@@ -30902,8 +31838,11 @@ mod tests {
     #[cfg(feature = "s3")]
     #[test]
     fn segment_is_complete_requires_all_core_files_but_not_vector_idx() {
-        let dir = std::env::temp_dir().join("kosha-test-segment-complete");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-segment-complete-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         fs::create_dir_all(&dir).unwrap();
 
         assert!(
@@ -31618,8 +32557,11 @@ mod tests {
     #[cfg(feature = "s3")]
     #[test]
     fn cache_eviction_generation_bumps_only_on_real_removal() {
-        let dir = std::env::temp_dir().join("kosha-test-eviction-generation");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-eviction-generation-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         fs::create_dir_all(&dir).unwrap();
 
         let cache = Cache::new(dir.clone());
@@ -31787,6 +32729,34 @@ mod tests {
             time_bounds: None,
             inverted_prefix_index: false,
         }
+    }
+
+    /// A segment whose `doc_store.bin` landed while its sidecar was
+    /// evicted mid-download is asked for the sidecar again; a legacy
+    /// segment (no sidecar ever written), a complete one, and one whose
+    /// data file is not local are not.
+    #[cfg(feature = "s3")]
+    #[test]
+    fn a_data_file_that_lands_without_its_sidecar_fetches_the_sidecar() {
+        let root =
+            std::env::temp_dir().join(format!("kosha-test-sidecar-missing-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let seg = |name: &str, files: &[&str]| {
+            let dir = root.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            for f in files {
+                fs::write(dir.join(f), b"x").unwrap();
+            }
+            dir
+        };
+        let split = seg("split", &["doc_store.bin"]);
+        let legacy = seg("legacy", &["doc_store.bin"]);
+        let whole = seg("whole", &["doc_store.bin", "doc_store.offsets"]);
+        let ranged = seg("ranged", &[]);
+        let all = vec![split.clone(), legacy.clone(), whole, ranged];
+        let wanted = doc_store_sidecars_missing(&all, |p| p != legacy.as_path());
+        assert_eq!(wanted, vec![split]);
+        let _ = fs::remove_dir_all(&root);
     }
 
     /// #179/#184's misclassification. Manifests cache a footer for every
@@ -32137,8 +33107,11 @@ mod tests {
         // `doc_store.bin` (lexical), `vector.idx` is required only for kNN,
         // and a legacy segment without offsets still needs `doc_store.bin`
         // (its eager open parses it).
-        let dir = std::env::temp_dir().join("kosha-test-scoring-complete");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-scoring-complete-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         fs::create_dir_all(&dir).unwrap();
         let footer = test_footer("kosha-test-scoring-complete", 1, 2);
 
@@ -32202,8 +33175,11 @@ mod tests {
 
         // Legacy segment: no offsets sidecar → doc_store.bin carries
         // eligibility; remove it and scoring is no longer complete.
-        let legacy = std::env::temp_dir().join("kosha-test-scoring-complete-legacy");
-        let _ = fs::remove_dir_all(&legacy);
+        let legacy_guard = tempfile::Builder::new()
+            .prefix("kosha-test-scoring-complete-legacy-")
+            .tempdir()
+            .unwrap();
+        let legacy = legacy_guard.path().to_path_buf();
         fs::create_dir_all(&legacy).unwrap();
         for f in [
             "footer.json",
@@ -32263,10 +33239,75 @@ mod tests {
     /// 429; a skip without a shed stays a 200.
     #[test]
     fn knn_answer_skipping_a_segment_after_a_shed_is_a_429() {
-        assert!(knn_shed_response(0, Some("x".into())).is_none());
+        assert!(knn_shed_response(0, Some(("x".into(), None))).is_none());
         assert!(knn_shed_response(2, None).is_none());
-        let shed = knn_shed_response(1, Some("waited".into())).unwrap();
+        let shed = knn_shed_response(1, Some(("waited".into(), None))).unwrap();
         assert!(shed.starts_with("HTTP/1.1 429"), "{shed}");
+        assert_eq!(
+            body_of(&shed)["details"]["reason"],
+            "search_hydration_limit"
+        );
+        let over = OverCeiling {
+            bytes: 2,
+            ceiling: 1,
+        };
+        let refused = knn_shed_response(1, Some(("over".into(), Some(over)))).unwrap();
+        assert_eq!(
+            body_of(&refused)["details"]["reason"],
+            "query_exceeds_hydration_ceiling"
+        );
+    }
+
+    /// RC7 (b): a shed for an object larger than the whole request ceiling
+    /// can never succeed on retry, so it must not say "retry with backoff":
+    /// a distinct reason, `retryable: false`, no `Retry-After` — still the
+    /// 429 `overloaded` it was (a status change would be a wire break).
+    #[cfg(feature = "s3")]
+    #[test]
+    fn a_shed_over_the_ceiling_outright_is_not_retryable() {
+        let shed = HydrationOutcome {
+            missing: vec!["ns/seg-1".to_string()],
+            shed: true,
+            shed_over_ceiling: Some(OverCeiling {
+                bytes: 40 << 20,
+                ceiling: 32 << 20,
+            }),
+            ..Default::default()
+        };
+        let response = hydration_error_response(&shed).expect("shed must not proceed");
+        assert!(response.starts_with("HTTP/1.1 429"), "got: {response}");
+        assert!(
+            !response.to_ascii_lowercase().contains("\r\nretry-after:"),
+            "{response}"
+        );
+        let body = body_of(&response);
+        assert_eq!(body["code"], "overloaded", "{response}");
+        assert_eq!(body["retryable"], false, "{response}");
+        assert!(body.get("retry_after_ms").is_none(), "{response}");
+        assert_eq!(
+            body["details"]["reason"], "query_exceeds_hydration_ceiling",
+            "{response}"
+        );
+        assert_eq!(
+            body["reason"], "query_exceeds_hydration_ceiling",
+            "{response}"
+        );
+        let error = body["error"].as_str().unwrap();
+        assert!(!error.contains("still warming"), "{error}");
+        assert!(
+            error.contains("40.0 MiB") && error.contains("32.0 MiB"),
+            "{error}"
+        );
+
+        // The transient shed keeps its contract.
+        let transient = HydrationOutcome {
+            missing: vec!["ns/seg-1".to_string()],
+            shed: true,
+            ..Default::default()
+        };
+        let body = body_of(&hydration_error_response(&transient).unwrap());
+        assert_eq!(body["retryable"], true);
+        assert_eq!(body["details"]["reason"], "search_hydration_limit");
     }
 
     /// The current value of one series of `state`'s metrics (0 if absent).
@@ -32367,6 +33408,56 @@ mod tests {
         // Finding 38: each 503 is counted, not only logged.
         assert_eq!(knn_failed_searches(&state, "segment_error"), 2.0);
         assert_eq!(knn_failed_searches(&state, "corrupt_index"), 0.0);
+    }
+
+    /// A single-term search over many segments, one of which holds every
+    /// strong match: the rest are skipped whole on their score ceiling
+    /// (#248), and the skips reach `/metrics`.
+    #[test]
+    fn topk_segment_skips_are_counted_in_metrics() {
+        let state = test_state();
+        let ns = NamespaceId("topk-skips".into());
+        let batch = |name: &str, content: &dyn Fn(usize) -> String| -> Vec<Document> {
+            (0..20)
+                .map(|i| Document {
+                    id: DocumentId(format!("{name}-{i:02}")),
+                    fields: vec![Field::text("text", content(i))],
+                })
+                .collect()
+        };
+        let mut batches = vec![batch("strong", &|i| {
+            format!("{}pad", "alpha ".repeat(5 + i % 3))
+        })];
+        for g in 0..8 {
+            batches.push(batch(&format!("weak{g}"), &|i| {
+                format!("alpha{}", " pad".repeat(30 + i % 7))
+            }));
+        }
+        for docs in batches {
+            state.indexer.index_documents(ns.clone(), docs).unwrap();
+            state.indexer.flush_namespace(&ns).unwrap();
+        }
+        assert_eq!(state.indexer.manifest(&ns).unwrap().segments.len(), 9);
+        let counter = |name: &str| metric_value(&state, name, &[]);
+        assert_eq!(counter("kosha_search_segments_skipped_by_topk_total"), 0.0);
+        let resp = handle_search_post(
+            br#"{"namespace":"topk-skips","query_text":"alpha","max_results":5,"no_cache":true}"#,
+            &state,
+        );
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        let skipped = counter("kosha_search_segments_skipped_by_topk_total");
+        let scored = counter("kosha_search_segments_scored_by_topk_total");
+        assert_eq!(
+            counter("kosha_search_segments_considered_by_topk_total"),
+            9.0
+        );
+        assert!(skipped >= 1.0, "no segment skipped: {skipped}");
+        assert_eq!(skipped + scored, 9.0, "skipped {skipped} scored {scored}");
+        assert_eq!(
+            counter("kosha_search_segments_without_terms_by_topk_total"),
+            0.0
+        );
+        assert!(counter("kosha_search_topk_ceiling_opens_total") >= 1.0);
     }
 
     /// The staging shape of the same failure (run10): the scoring set is
@@ -33680,8 +34771,325 @@ mod tests {
             status, 429,
             "a shed kNN must be a 429, not a partial answer: {body}"
         );
-        assert_eq!(body["reason"], "search_hydration_limit", "{body}");
+        // A 1-byte ceiling no posting range can ever fit under: not the
+        // transient "retry with backoff" shed.
+        assert_eq!(body["reason"], "query_exceeds_hydration_ceiling", "{body}");
+        assert_eq!(body["retryable"], false, "{body}");
         assert_eq!(vector_gets(&s3), 0, "a shed range is never fetched");
+    }
+
+    /// RC7 (a): a search shed during hydration must still register its
+    /// namespace as accessed, or warmup never learns it and the 429's
+    /// "still warming" stays false while clients retry forever (prod
+    /// 12-08: 22 retries in 6 min, 0 OK). And (b): a ceiling no segment
+    /// file fits under answers the non-retryable reason, end to end.
+    #[cfg(feature = "s3")]
+    #[test]
+    fn a_search_shed_during_hydration_registers_access_for_warmup() {
+        const NS: &str = "shed-access";
+        let (s3, mut state, _, _) = single_flight_node(
+            NS,
+            |w| w,
+            |i| vec![Field::text("text", format!("contract clause {i}"))],
+        );
+        assert!(state.warming.cfg.usage, "usage warming is on by default");
+        state.hydrate_request_max_bytes = 1;
+        let body = serde_json::json!({
+            "namespace": NS,
+            "query_text": "contract",
+            "max_results": 5,
+            "no_cache": true,
+        });
+        let resp = handle_search_post(body.to_string().as_bytes(), &state);
+        assert_eq!(status_of(&resp), 429, "{resp}");
+        let json = body_of(&resp);
+        assert_eq!(json["reason"], "query_exceeds_hydration_ceiling", "{json}");
+        assert_eq!(json["retryable"], false, "{json}");
+        assert!(
+            state.warming.tracker.namespace(NS).is_some(),
+            "a shed search must register its namespace for warmup"
+        );
+        assert_eq!(
+            state.warming.tracker.tracked_segments(),
+            0,
+            "a shed registers namespace heat, not an entry per manifest segment"
+        );
+        // Retries within KOSHA_WARM_HINT_TTL_SECS add no more heat: a retry
+        // storm is one search's worth of demand.
+        let once = state.warming.tracker.namespace(NS).unwrap().score();
+        for _ in 0..5 {
+            let retry = handle_search_post(body.to_string().as_bytes(), &state);
+            assert_eq!(status_of(&retry), 429, "{retry}");
+        }
+        let after = state.warming.tracker.namespace(NS).unwrap().score();
+        assert!(
+            after <= once * 1.01,
+            "retries must not add heat: {once} -> {after}"
+        );
+
+        // Same through GET.
+        let (_s3, mut state, _, _) = single_flight_node(
+            NS,
+            |w| w,
+            |i| vec![Field::text("text", format!("contract clause {i}"))],
+        );
+        state.hydrate_request_max_bytes = 1;
+        let resp = handle_search_get(&format!("GET /search?ns={NS}&q=contract HTTP/1.1"), &state);
+        assert_eq!(status_of(&resp), 429, "{resp}");
+        assert!(
+            state.warming.tracker.namespace(NS).is_some(),
+            "a shed GET search must register its namespace for warmup"
+        );
+        drop(s3);
+    }
+
+    /// RC7 review: a shed whose files only add up past the ceiling (each
+    /// fits alone) keeps the transient, retryable `search_hydration_limit`
+    /// — what it admitted stays local and a retry needs less — and still
+    /// registers its namespace for warmup.
+    #[cfg(feature = "s3")]
+    #[test]
+    fn a_shed_summed_past_the_ceiling_stays_retryable_and_registers_access() {
+        const NS: &str = "shed-summed";
+        let node = || {
+            single_flight_node(
+                NS,
+                |w| w,
+                |i| vec![Field::text("text", format!("contract clause {i}"))],
+            )
+        };
+        let search = |state: &AppState| {
+            let body = serde_json::json!({
+                "namespace": NS,
+                "query_text": "contract",
+                "max_results": 5,
+                "no_cache": true,
+            });
+            handle_search_post(body.to_string().as_bytes(), state)
+        };
+        // Control: what an unlimited search of a cold node fetches.
+        let (s3, state, _, _) = node();
+        let resp = search(&state);
+        assert_eq!(status_of(&resp), 200, "{resp}");
+        let sizes: Vec<u64> = s3
+            .gets
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|key| std::fs::metadata(s3.root.join(key)).ok())
+            .map(|m| m.len())
+            .filter(|len| *len > 0)
+            .collect();
+        assert!(sizes.len() >= 2, "the search fetches several objects");
+        let largest = *sizes.iter().max().unwrap();
+
+        // Every object fits under the ceiling alone; together they do not.
+        let (_s3, mut state, _, _) = node();
+        state.hydrate_request_max_bytes = largest;
+        let resp = search(&state);
+        assert_eq!(status_of(&resp), 429, "{resp}");
+        assert!(resp.contains("\r\nretry-after: "), "{resp}");
+        let body = body_of(&resp);
+        assert_eq!(
+            body["details"]["reason"], "search_hydration_limit",
+            "{body}"
+        );
+        assert_eq!(body["retryable"], true, "{body}");
+        assert!(
+            state.warming.tracker.namespace(NS).is_some(),
+            "a summed shed must register its namespace for warmup"
+        );
+    }
+
+    /// RC7 tester note: a search shed *after* scoring — the page's
+    /// doc-store reads cross the ceiling the scoring reads fit under —
+    /// returns from the search-error branch, past the success path's
+    /// access record, so it must register its namespace itself.
+    #[cfg(feature = "s3")]
+    #[test]
+    fn a_search_shed_after_scoring_registers_access_for_warmup() {
+        const NS: &str = "shed-after-scoring";
+        let query = serde_json::json!({
+            "query_text": "contract",
+            "max_results": 5,
+            "no_cache": true,
+        });
+        // Scoring files local; the query term's posting spans and the
+        // page's doc-store spans are read by range.
+        let node = || {
+            let (s3, mut state, _, seg_paths) = single_flight_node(
+                NS,
+                |w| w,
+                |i| {
+                    let filler: Vec<String> = (0..200).map(|j| format!("w{i}x{j}")).collect();
+                    vec![Field::text(
+                        "text",
+                        format!("contract clause {i} {}", filler.join(" ")),
+                    )]
+                },
+            );
+            state.posting_read_mode = doc_spans::ReadMode::Ranged;
+            let unlimited = Arc::new(RequestHydration::new(u64::MAX));
+            for file in ["inverted.idx", "doc_store.offsets"] {
+                state.ensure_files_local(&seg_paths, file, &unlimited);
+            }
+            s3.get_requests.lock().unwrap().clear();
+            (s3, state)
+        };
+        let search = |state: &AppState| {
+            let mut body = query.clone();
+            body["namespace"] = NS.into();
+            handle_search_post(body.to_string().as_bytes(), state)
+        };
+        // `bytes=a-b` is b - a + 1 bytes.
+        let span = |range: &str| {
+            let (a, b) = range
+                .strip_prefix("bytes=")
+                .unwrap()
+                .split_once('-')
+                .unwrap();
+            b.parse::<u64>().unwrap() - a.parse::<u64>().unwrap() + 1
+        };
+
+        // Control, unlimited: what scoring reads, then what the page reads.
+        let (s3, state) = node();
+        let resp = search(&state);
+        assert_eq!(status_of(&resp), 200, "{resp}");
+        let requests = s3.get_requests.lock().unwrap().clone();
+        let scoring: u64 = requests
+            .iter()
+            .filter(|(k, _)| k.contains("/postings-"))
+            .map(|(_, r)| span(r.as_deref().unwrap()))
+            .sum();
+        let page = requests
+            .iter()
+            .filter(|(k, _)| k.ends_with("/doc_store.bin"))
+            .map(|(_, r)| span(r.as_deref().unwrap()))
+            .min()
+            .expect("the page reads doc-store spans");
+        assert!(scoring > 0, "scoring reads posting spans: {requests:?}");
+
+        // Room for every scoring read, one byte short of the first page read
+        // (which alone still fits: this is a summed shed, not never-servable).
+        let (_s3, mut state) = node();
+        state.hydrate_request_max_bytes = scoring + page - 1;
+        let resp = search(&state);
+        assert_eq!(status_of(&resp), 429, "{resp}");
+        let body = body_of(&resp);
+        assert_eq!(
+            body["details"]["reason"], "search_hydration_limit",
+            "{body}"
+        );
+        assert!(
+            state.warming.tracker.namespace(NS).is_some(),
+            "a search shed after scoring must register its namespace"
+        );
+    }
+
+    /// RC7 review blocker: a range read that fails (not shed) falls back to
+    /// the whole file. That whole file being larger than the ceiling is not
+    /// "never servable" — the retry's range read usually succeeds — so the
+    /// answer stays the retryable `search_hydration_limit`. Here the range
+    /// is a posting shard's term span and the fallback the whole shard.
+    #[cfg(feature = "s3")]
+    #[test]
+    fn a_whole_file_fallback_for_a_failed_range_stays_retryable() {
+        use crate::doc_store_fallback_tests::Fault;
+        const NS: &str = "shed-range-fallback";
+        let query = serde_json::json!({
+            "query_text": "contract",
+            "max_results": 5,
+            "no_cache": true,
+        });
+        // A node whose scoring set and doc stores are local, and whose
+        // postings are read by range: the search's only fetches are the
+        // query term's posting spans.
+        let node = || {
+            let (s3, mut state, _, seg_paths) = single_flight_node(
+                NS,
+                |w| w,
+                // Many distinct terms per document, so every posting shard
+                // holds far more than the query term's span.
+                |i| {
+                    let filler: Vec<String> = (0..200).map(|j| format!("w{i}x{j}")).collect();
+                    vec![Field::text(
+                        "text",
+                        format!("contract clause {i} {}", filler.join(" ")),
+                    )]
+                },
+            );
+            state.posting_read_mode = doc_spans::ReadMode::Ranged;
+            let unlimited = Arc::new(RequestHydration::new(u64::MAX));
+            for file in ["inverted.idx", "doc_store.offsets", "doc_store.bin"] {
+                state.ensure_files_local(&seg_paths, file, &unlimited);
+            }
+            s3.get_requests.lock().unwrap().clear();
+            (s3, state)
+        };
+        let search = |state: &AppState| {
+            let mut body = query.clone();
+            body["namespace"] = NS.into();
+            handle_search_post(body.to_string().as_bytes(), state)
+        };
+
+        // Control, unlimited: which shards the term's spans are read from.
+        let (s3, state) = node();
+        let resp = search(&state);
+        assert_eq!(status_of(&resp), 200, "{resp}");
+        let requests = s3.get_requests.lock().unwrap().clone();
+        assert!(
+            !requests.is_empty()
+                && requests
+                    .iter()
+                    .all(|(k, range)| k.contains("/postings-") && range.is_some()),
+            "only posting spans are fetched: {requests:?}"
+        );
+        let shard = requests
+            .iter()
+            .filter_map(|(k, _)| std::fs::metadata(s3.root.join(k)).ok())
+            .map(|m| m.len())
+            .min()
+            .unwrap();
+        // Under every whole shard, over the spans.
+        let ceiling = shard - 1;
+        let (_s3, mut state) = node();
+        state.hydrate_request_max_bytes = ceiling;
+        let resp = search(&state);
+        assert_eq!(status_of(&resp), 200, "spans fit under {ceiling}: {resp}");
+
+        // Control for the guard: a span that is itself over the ceiling (a
+        // first choice, no range failed) is still never servable on this
+        // ranged path — a fallback mark set for every ranged search would
+        // hide it.
+        let (_s3, mut state) = node();
+        state.hydrate_request_max_bytes = 1;
+        let resp = search(&state);
+        assert_eq!(status_of(&resp), 429, "{resp}");
+        let body = body_of(&resp);
+        assert_eq!(
+            body["details"]["reason"], "query_exceeds_hydration_ceiling",
+            "{body}"
+        );
+        assert_eq!(body["retryable"], false, "{body}");
+
+        // One span refused: its whole-shard fallback is over the ceiling and
+        // the request sheds — retryably, since a retry reads the span.
+        let (s3, mut state) = node();
+        state.hydrate_request_max_bytes = ceiling;
+        s3.fail(
+            "GET",
+            "/postings-",
+            Fault::Status("403 Forbidden", "AccessDenied"),
+            1,
+        );
+        let resp = search(&state);
+        assert_eq!(status_of(&resp), 429, "{resp}");
+        let body = body_of(&resp);
+        assert_eq!(
+            body["details"]["reason"], "search_hydration_limit",
+            "{body}"
+        );
+        assert_eq!(body["retryable"], true, "{body}");
     }
 
     // ── bloom_pruned: a filtered query's hydration success must not be
@@ -38696,6 +40104,652 @@ mod tests {
         assert!(published.get("consistency_fallback").is_none());
     }
 
+    /// T4 (version aliasing): the ingest writer has a local, unpublished
+    /// version V+1 (a flush, or a materialized upsert) while an indexer pod
+    /// compacts the stored V and publishes its own, different V+1. A query
+    /// pod that follows the stored V+1 asks the writer for the tail at V+1;
+    /// the writer's local version is also V+1, so the tail is accepted —
+    /// but it is relative to the writer's segment set, not the compaction's.
+    /// Returns (query pod, ingest pod, namespace) with the stored manifest
+    /// at the compaction's V+1 and the writer's acknowledged change applied
+    /// by `change` (which must leave the writer at local V+1, unpublished).
+    fn strong_read_alias_setup(
+        ns: &str,
+        change: impl FnOnce(&AppState, &NamespaceId),
+    ) -> (AppState, Arc<AppState>, NamespaceId) {
+        let store = outage_store();
+        let (ingest, query) = read_your_writes_pods(&store, |_, _| {});
+        let ns_id = NamespaceId(ns.into());
+        let doc = |id: &str, text: &str| ryw_doc(id, text, "x");
+        // Two published segments, so the indexer has something to merge.
+        for id in ["a", "b"] {
+            ingest
+                .indexer
+                .index_documents(ns_id.clone(), vec![doc(id, "alias words old")])
+                .unwrap();
+            ingest.indexer.flush_namespace(&ns_id).unwrap();
+        }
+        ingest.publish_namespace(&ns_id).unwrap();
+        let before = store.manifest_cloned(&ns_id).unwrap();
+        let v = before.version;
+        // The query pod loads the namespace at V (strong, tail empty).
+        let loaded = ryw_search(
+            &query,
+            serde_json::json!({"namespace": ns, "query_text": "alias", "consistency": "strong"}),
+        );
+        assert_eq!(loaded["total_hits"], 2, "{loaded}");
+        assert!(loaded.get("consistency_fallback").is_none(), "{loaded}");
+        assert_eq!(query.indexer.manifest_version(&ns_id), Some(v));
+
+        // The writer acknowledges a change into local V+1, not published.
+        change(&ingest, &ns_id);
+        assert_eq!(ingest.indexer.manifest_version(&ns_id), Some(v + 1));
+        assert_eq!(ingest.indexer.published_version(&ns_id), Some(v));
+
+        // An indexer pod compacts the stored V and publishes its own V+1.
+        let compactor = test_state();
+        *compactor.controller.lock().unwrap() = Box::new(store.clone());
+        for segment in &before.segments {
+            copy_dir(
+                &before.segment_dir(&ingest.data_dir, &ns_id, &segment.segment_id),
+                &before.segment_dir(&compactor.data_dir, &ns_id, &segment.segment_id),
+            );
+        }
+        compactor
+            .indexer
+            .restore_manifest(ns_id.clone(), before.clone());
+        assert!(
+            compactor
+                .indexer
+                .compact_namespace_with_options(&ns_id, kosha_write::CompactOptions::full())
+                .unwrap()
+                .merged
+        );
+        compactor.publish_namespace(&ns_id).unwrap();
+        let compacted = store.manifest_cloned(&ns_id).unwrap();
+        // What S3 hydration does: the query pod (same data dir as ingest
+        // here) can read the compaction output.
+        for segment in &compacted.segments {
+            copy_dir(
+                &compacted.segment_dir(&compactor.data_dir, &ns_id, &segment.segment_id),
+                &compacted.segment_dir(&ingest.data_dir, &ns_id, &segment.segment_id),
+            );
+        }
+        // The collision this test is about: same number, different content.
+        assert_eq!(compacted.version, v + 1, "compaction published V+1");
+        let local = ingest.indexer.manifest_cloned(&ns_id).unwrap();
+        assert_eq!(local.version, compacted.version);
+        assert_ne!(
+            segment_set(&local),
+            segment_set(&compacted),
+            "same version number, different segment sets"
+        );
+        (query, ingest, ns_id)
+    }
+
+    /// T4a: the writer flushed acknowledged write "w" locally (local V+1,
+    /// unpublished); the indexer published a compaction as V+1. A strong
+    /// read must return "w" exactly once, or say it fell back.
+    #[test]
+    fn strong_search_with_aliased_version_sees_a_flushed_unpublished_write() {
+        let ns = "tenant/ryw-alias-flush";
+        let (query, _ingest, _ns_id) = strong_read_alias_setup(ns, |ingest, ns_id| {
+            ingest
+                .indexer
+                .index_documents(ns_id.clone(), vec![ryw_doc("w", "alias words new", "x")])
+                .unwrap();
+            ingest.indexer.flush_namespace(ns_id).unwrap();
+        });
+        let strong = ryw_search(
+            &query,
+            serde_json::json!({"namespace": ns, "query_text": "alias", "consistency": "strong"}),
+        );
+        let ids = hit_ids(&strong);
+        let fallback = strong.get("consistency_fallback").cloned();
+        assert!(
+            fallback.is_some() || ids.iter().filter(|id| *id == "w").count() == 1,
+            "acknowledged write \"w\" missing from a strong read with no fallback flag: \
+             hits {ids:?}, result {strong}"
+        );
+    }
+
+    /// T4b (the prod shape): a conditional write re-sends id "a" (already
+    /// published), the writer materializes the upsert as its own segment
+    /// (local V+1, unpublished); the indexer published a compaction as V+1
+    /// holding the old "a". A strong read must return the new "a" exactly
+    /// once and not the old one, or say it fell back.
+    #[test]
+    fn strong_search_with_aliased_version_sees_a_materialized_upsert() {
+        let ns = "tenant/ryw-alias-upsert";
+        let (query, _ingest, _ns_id) = strong_read_alias_setup(ns, |ingest, ns_id| {
+            ingest
+                .indexer
+                .index_documents(ns_id.clone(), vec![ryw_doc("a", "alias words new", "x")])
+                .unwrap();
+        });
+        let strong = ryw_search(
+            &query,
+            serde_json::json!({"namespace": ns, "query_text": "alias", "consistency": "strong"}),
+        );
+        let fallback = strong.get("consistency_fallback").cloned();
+        let a_hits: Vec<String> = strong["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|hit| hit["doc_id"] == "a")
+            .map(|hit| hit["fields"].to_string())
+            .collect();
+        assert!(
+            fallback.is_some() || (a_hits.len() == 1 && a_hits[0].contains("alias words new")),
+            "strong read served the wrong copies of upserted \"a\" with no fallback flag: \
+             a hits {a_hits:?}, result {strong}"
+        );
+    }
+
+    /// T4 fallback reason: the aliased read falls back, and says why — the
+    /// writer's version is unpublished and only shares its number — rather
+    /// than reporting a version skew that does not exist (both are V+1).
+    #[test]
+    fn strong_search_with_aliased_version_falls_back_with_the_unpublished_reason() {
+        let ns = "tenant/ryw-alias-reason";
+        let (query, ingest, ns_id) = strong_read_alias_setup(ns, |ingest, ns_id| {
+            ingest
+                .indexer
+                .index_documents(ns_id.clone(), vec![ryw_doc("w", "alias words new", "x")])
+                .unwrap();
+            ingest.indexer.flush_namespace(ns_id).unwrap();
+        });
+        // A publication is running (or backing off) for the whole wait: the
+        // route's kick cannot publish.
+        let lock = ingest.publication_lock(&ns_id);
+        let _publishing = lock.lock().unwrap();
+        let strong = ryw_search(
+            &query,
+            serde_json::json!({"namespace": ns, "query_text": "alias", "consistency": "strong"}),
+        );
+        let reason = strong["consistency_fallback"].as_str().unwrap_or_default();
+        assert!(
+            reason.contains("the writer's manifest version")
+                && reason.contains("is unpublished and shares only its number"),
+            "{strong}"
+        );
+    }
+
+    /// The legitimate case is untouched: the writer's version is the stored
+    /// one the query pod holds (only buffered writes on top), so the first
+    /// tail fetch is accepted — no retry, no wait, no fallback.
+    #[test]
+    fn strong_search_on_the_published_version_takes_the_tail_on_the_first_fetch() {
+        let store = outage_store();
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&fetches);
+        let (ingest, query) = read_your_writes_pods(&store, move |_, _| {
+            counted.fetch_add(1, Ordering::SeqCst);
+        });
+        let ns = "tenant/ryw-published-match";
+        let ns_id = NamespaceId(ns.into());
+        ingest
+            .indexer
+            .index_documents(ns_id.clone(), vec![ryw_doc("a", "match words old", "x")])
+            .unwrap();
+        ingest.indexer.flush_namespace(&ns_id).unwrap();
+        ingest.publish_namespace(&ns_id).unwrap();
+        let loaded = ryw_search(
+            &query,
+            serde_json::json!({"namespace": ns, "query_text": "match", "consistency": "strong"}),
+        );
+        assert_eq!(loaded["total_hits"], 1, "{loaded}");
+        // Acknowledged, buffered, not flushed: the writer stays on the
+        // published version.
+        ingest
+            .indexer
+            .index_documents(ns_id.clone(), vec![ryw_doc("w", "match words new", "x")])
+            .unwrap();
+        assert_eq!(
+            ingest.indexer.manifest_version(&ns_id),
+            ingest.indexer.published_version(&ns_id)
+        );
+        fetches.store(0, Ordering::SeqCst);
+        let strong = ryw_search(
+            &query,
+            serde_json::json!({"namespace": ns, "query_text": "match", "consistency": "strong"}),
+        );
+        assert!(strong.get("consistency_fallback").is_none(), "{strong}");
+        let mut ids = hit_ids(&strong);
+        ids.sort();
+        assert_eq!(ids, ["a", "w"], "{strong}");
+        // The loop sleeps only before a second attempt.
+        assert_eq!(fetches.load(Ordering::SeqCst), 1, "one fetch, no retry");
+    }
+
+    /// Rolling deploy, old ingest pod: a writer that does not send
+    /// `base_published` (and does not refuse its unpublished version) gets
+    /// today's version-number rule. This pins the residual T4 risk until
+    /// the ingest pod is upgraded: the aliased tail is accepted, "w" is
+    /// missing and no fallback is reported.
+    #[test]
+    fn strong_search_against_an_older_writer_keeps_the_version_number_rule() {
+        let ns = "tenant/ryw-alias-old-writer";
+        let (mut query, ingest, _ns_id) = strong_read_alias_setup(ns, |ingest, ns_id| {
+            ingest
+                .indexer
+                .index_documents(ns_id.clone(), vec![ryw_doc("w", "alias words new", "x")])
+                .unwrap();
+            ingest.indexer.flush_namespace(ns_id).unwrap();
+        });
+        query.unindexed.fetcher = Some(Box::new(move |ns, version, known| {
+            // What a v0.9.6 ingest pod answers.
+            let mut tail = ingest
+                .indexer
+                .unindexed_tail(ns, Some(version), known)?
+                .unwrap();
+            tail.base_published = None;
+            Ok(tail)
+        }));
+        let strong = ryw_search(
+            &query,
+            serde_json::json!({"namespace": ns, "query_text": "alias", "consistency": "strong"}),
+        );
+        assert!(strong.get("consistency_fallback").is_none(), "{strong}");
+        assert!(!hit_ids(&strong).contains(&"w".to_string()), "{strong}");
+    }
+
+    /// Rolling deploy, old query pod: it ignores `base_published` but sees
+    /// the new writer's `stale`, so it waits and falls back as it does for
+    /// any version skew — it never applies the aliased tail.
+    #[test]
+    fn strong_search_from_an_older_query_pod_is_protected_by_the_new_writer() {
+        let ns = "tenant/ryw-alias-old-query";
+        let (mut query, ingest, ns_id) = strong_read_alias_setup(ns, |ingest, ns_id| {
+            ingest
+                .indexer
+                .index_documents(ns_id.clone(), vec![ryw_doc("w", "alias words new", "x")])
+                .unwrap();
+            ingest.indexer.flush_namespace(ns_id).unwrap();
+        });
+        let lock = ingest.publication_lock(&ns_id);
+        let _publishing = lock.lock().unwrap();
+        let fetch = query.unindexed.fetcher.take().unwrap();
+        query.unindexed.fetcher = Some(Box::new(move |ns, version, known| {
+            // The new writer's answer through the real route, minus the
+            // field an old query pod does not know.
+            let mut tail = fetch(ns, version, known)?;
+            tail.base_published = None;
+            Ok(tail)
+        }));
+        let strong = ryw_search(
+            &query,
+            serde_json::json!({"namespace": ns, "query_text": "alias", "consistency": "strong"}),
+        );
+        let reason = strong["consistency_fallback"].as_str().unwrap_or_default();
+        assert!(reason.contains("is at manifest version"), "{strong}");
+    }
+
+    /// Liveness of the alias refusal: nothing else publishes here (no flush
+    /// workers, no further writes), yet the route's refusal kicks a
+    /// publication, which conflicts with the compaction's V+1, rebases onto
+    /// it and publishes V+2; the strong read follows and returns "w" with
+    /// no fallback, and the new copy of an upserted id only.
+    #[test]
+    fn strong_search_with_aliased_version_converges_once_the_writer_publishes() {
+        // (namespace, the writer's change into local V+1, expected ids,
+        // text the hit "a" must carry)
+        type Change = fn(&AppState, &NamespaceId);
+        let flushed: Change = |ingest, ns_id| {
+            ingest
+                .indexer
+                .index_documents(ns_id.clone(), vec![ryw_doc("w", "alias words new", "x")])
+                .unwrap();
+            ingest.indexer.flush_namespace(ns_id).unwrap();
+        };
+        let upserted: Change = |ingest, ns_id| {
+            ingest
+                .indexer
+                .index_documents(ns_id.clone(), vec![ryw_doc("a", "alias words newer", "x")])
+                .unwrap();
+        };
+        let cases: [(&str, Change, &[&str], &str); 2] = [
+            (
+                "tenant/ryw-alias-converge-flush",
+                flushed,
+                &["a", "b", "w"],
+                "alias words old",
+            ),
+            (
+                "tenant/ryw-alias-converge-upsert",
+                upserted,
+                &["a", "b"],
+                "alias words newer",
+            ),
+        ];
+        for (ns, change, want, a_text) in cases {
+            let (query, ingest, ns_id) = strong_read_alias_setup(ns, change);
+            let stored_before = store_version(&ingest, &ns_id);
+            let strong = ryw_search_settled(
+                &query,
+                serde_json::json!({"namespace": ns, "query_text": "alias", "consistency": "strong"}),
+            );
+            assert!(strong.get("consistency_fallback").is_none(), "{strong}");
+            let mut ids = hit_ids(&strong);
+            ids.sort();
+            assert_eq!(ids, want, "{strong}");
+            let a = strong["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|hit| hit["doc_id"] == "a")
+                .unwrap()
+                .to_string();
+            assert!(a.contains(a_text), "{strong}");
+            assert!(store_version(&ingest, &ns_id) > stored_before);
+            assert_eq!(
+                ingest.indexer.manifest_version(&ns_id),
+                ingest.indexer.published_version(&ns_id)
+            );
+        }
+    }
+
+    /// How long a convergence test waits for the writer's publication to
+    /// land. Generous: it bounds a loaded CI host, not the code under test
+    /// (which settles within one publication).
+    const SETTLE_DEADLINE: Duration = Duration::from_secs(30);
+
+    /// A strong search repeated until it is served without a fallback. The
+    /// test-mode publication wait is 200 ms, which a kicked publication on
+    /// a loaded host can outlast: each attempt in between may fall back
+    /// (safe), and only the settled answer is checked.
+    fn ryw_search_settled(state: &AppState, body: serde_json::Value) -> serde_json::Value {
+        let deadline = Instant::now() + SETTLE_DEADLINE;
+        loop {
+            let result = ryw_search(state, body.clone());
+            if result.get("consistency_fallback").is_none() {
+                return result;
+            }
+            assert!(Instant::now() < deadline, "never settled: {result}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn store_version(state: &AppState, ns: &NamespaceId) -> u64 {
+        state
+            .controller
+            .lock()
+            .unwrap()
+            .manifest_version(ns)
+            .unwrap()
+            .unwrap()
+    }
+
+    /// read_after in the alias window: the token's write is in the writer's
+    /// unpublished V+1 only; the stored V+1 (a compaction) does not cover
+    /// it, and the aliased tail must not be used to prove coverage. With
+    /// publication held off for the whole wait it ends in the existing
+    /// `read_snapshot_unavailable` 503, never a result without the write.
+    #[test]
+    fn read_after_in_the_alias_window_is_unavailable_not_wrong() {
+        let ns = "tenant/ryw-alias-token";
+        let mut token = None;
+        let (query, ingest, ns_id) = strong_read_alias_setup(ns, |ingest, ns_id| {
+            let response = handle_index_with_ns(
+                "ryw-alias-token",
+                "tenant",
+                &serde_json::to_vec(&serde_json::json!({
+                    "return_read_token": true,
+                    "documents": [ryw_doc("w", "alias words new", "x")]
+                }))
+                .unwrap(),
+                ingest,
+            );
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            let body: serde_json::Value =
+                serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+            token = Some(body["read_token"].clone());
+            ingest.indexer.flush_namespace(ns_id).unwrap();
+        });
+        let lock = ingest.publication_lock(&ns_id);
+        let publishing = lock.lock().unwrap();
+        let request = serde_json::json!({
+            "namespace": ns, "query_text": "alias", "read_after": token.clone().unwrap()
+        });
+        let unavailable = handle_search_post(request.to_string().as_bytes(), &query);
+        assert!(unavailable.starts_with("HTTP/1.1 503"), "{unavailable}");
+        assert!(
+            unavailable.contains("read_snapshot_unavailable"),
+            "{unavailable}"
+        );
+        // Once publication may run, the same token is served with the write.
+        drop(publishing);
+        let deadline = Instant::now() + SETTLE_DEADLINE;
+        let served = loop {
+            let response = handle_search_post(request.to_string().as_bytes(), &query);
+            if response.starts_with("HTTP/1.1 200") {
+                break response;
+            }
+            // Only the publication wait may run out meanwhile.
+            assert!(response.contains("read_snapshot_unavailable"), "{response}");
+            assert!(Instant::now() < deadline, "never served: {response}");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let body: serde_json::Value =
+            serde_json::from_str(&served[served.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+        let ids = hit_ids(&body);
+        assert!(ids.contains(&"w".to_string()), "{ids:?}");
+    }
+
+    /// A lost compare-and-swap reply: the writer's V+1 is committed but not
+    /// acknowledged, so the writer still calls it unpublished and refuses
+    /// it (a false stale). The kicked publication meets its own commit,
+    /// recognizes it on rebase and acknowledges it; the strong read then
+    /// succeeds with no fallback.
+    #[test]
+    fn strong_search_converges_after_a_lost_publication_reply() {
+        let store = outage_store();
+        let (ingest, query) = read_your_writes_pods(&store, |_, _| {});
+        let ns = "tenant/ryw-lost-reply";
+        let ns_id = NamespaceId(ns.into());
+        ingest
+            .indexer
+            .index_documents(ns_id.clone(), vec![ryw_doc("a", "lost words old", "x")])
+            .unwrap();
+        ingest.indexer.flush_namespace(&ns_id).unwrap();
+        ingest.publish_namespace(&ns_id).unwrap();
+        let loaded = ryw_search(
+            &query,
+            serde_json::json!({"namespace": ns, "query_text": "lost", "consistency": "strong"}),
+        );
+        assert_eq!(loaded["total_hits"], 1, "{loaded}");
+        ingest
+            .indexer
+            .index_documents(ns_id.clone(), vec![ryw_doc("w", "lost words new", "x")])
+            .unwrap();
+        ingest.indexer.flush_namespace(&ns_id).unwrap();
+        // Commit without the acknowledgement (the reply was lost).
+        let (expected, manifest) = ingest.indexer.prepare_publication(&ns_id).unwrap().unwrap();
+        ingest
+            .controller
+            .lock()
+            .unwrap()
+            .compare_and_swap_manifest_fenced(&ns_id, expected, manifest.clone(), None)
+            .unwrap();
+        assert_eq!(store_version(&ingest, &ns_id), manifest.version);
+        assert_eq!(ingest.indexer.published_version(&ns_id), Some(expected));
+        assert_eq!(
+            ingest.indexer.manifest_version(&ns_id),
+            Some(manifest.version)
+        );
+        let strong = ryw_search_settled(
+            &query,
+            serde_json::json!({"namespace": ns, "query_text": "lost", "consistency": "strong"}),
+        );
+        assert!(strong.get("consistency_fallback").is_none(), "{strong}");
+        let mut ids = hit_ids(&strong);
+        ids.sort();
+        assert_eq!(ids, ["a", "w"], "{strong}");
+        assert_eq!(
+            ingest.indexer.published_version(&ns_id),
+            Some(manifest.version)
+        );
+    }
+
+    /// Reader-side alias (rendezvous / shard forwarding): pod A lost the
+    /// namespace and still holds its own unpublished V+1 (not fenced yet);
+    /// the new holder B published a different V+1. A's strong read asks B
+    /// for the tail at V+1 and B truthfully says V+1 is published — but A's
+    /// V+1 is not that one. A must not apply the tail to its own V+1.
+    #[test]
+    fn strong_search_from_a_pod_holding_an_unpublished_version_does_not_take_a_remote_tail() {
+        let store = outage_store();
+        let mut a = test_state();
+        *a.controller.lock().unwrap() = Box::new(store.clone());
+        let mut b = test_state();
+        *b.controller.lock().unwrap() = Box::new(store.clone());
+        b.internal_service_key = Some("tail-key".into());
+        let b = Arc::new(b);
+        let ns = "tenant/ryw-reader-alias";
+        let ns_id = NamespaceId(ns.into());
+        a.indexer
+            .index_documents(ns_id.clone(), vec![ryw_doc("a", "reader words", "x")])
+            .unwrap();
+        a.indexer.flush_namespace(&ns_id).unwrap();
+        a.publish_namespace(&ns_id).unwrap();
+        let v = store_version(&a, &ns_id);
+        // B takes over at V and publishes its own V+1 (segment with "x").
+        let stored = store.manifest_cloned(&ns_id).unwrap();
+        for segment in &stored.segments {
+            copy_dir(
+                &stored.segment_dir(&a.data_dir, &ns_id, &segment.segment_id),
+                &stored.segment_dir(&b.data_dir, &ns_id, &segment.segment_id),
+            );
+        }
+        b.indexer.restore_manifest(ns_id.clone(), stored);
+        b.indexer
+            .index_documents(ns_id.clone(), vec![ryw_doc("x", "reader words", "x")])
+            .unwrap();
+        b.indexer.flush_namespace(&ns_id).unwrap();
+        b.publish_namespace(&ns_id).unwrap();
+        assert_eq!(store_version(&b, &ns_id), v + 1);
+        // A, not fenced yet, acknowledges "w" into its own local V+1.
+        a.indexer
+            .index_documents(ns_id.clone(), vec![ryw_doc("w", "reader words", "x")])
+            .unwrap();
+        a.indexer.flush_namespace(&ns_id).unwrap();
+        assert_eq!(a.indexer.manifest_version(&ns_id), Some(v + 1));
+        assert_eq!(a.indexer.published_version(&ns_id), Some(v));
+        let holder = Arc::clone(&b);
+        a.unindexed.fetcher = Some(Box::new(move |ns, version, _known| {
+            let line = format!(
+                "GET /internal/namespaces/{}/unindexed?manifest_version={version} HTTP/1.1",
+                unindexed::encode_path_segment(&ns.0)
+            );
+            let headers =
+                HashMap::from([("authorization".to_string(), "Bearer tail-key".to_string())]);
+            let response = route(&line, &headers, b"", "service", &holder);
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            let body = &response[response.find("\r\n\r\n").unwrap() + 4..];
+            let tail: kosha_write::UnindexedTail = serde_json::from_str(body).unwrap();
+            // The holder's answer is honest: its V+1 is the stored one.
+            assert_eq!(tail.base_published, Some(true));
+            Ok(tail)
+        }));
+        let strong = ryw_search(
+            &a,
+            serde_json::json!({"namespace": ns, "query_text": "reader", "consistency": "strong"}),
+        );
+        let reason = strong["consistency_fallback"].as_str().unwrap_or_default();
+        assert!(
+            reason.contains("this node's manifest version") && reason.contains("is unpublished"),
+            "{strong}"
+        );
+    }
+
+    /// The #690 publication wait is timed: a strong view that waited out
+    /// `KOSHA_STRONG_PUBLICATION_WAIT_MS` (200 ms under test) carries that
+    /// wait and counts a fallback; one whose versions agree at once carries
+    /// none. Both land in `/metrics`.
+    #[test]
+    fn strong_view_times_the_publication_wait() {
+        let store = outage_store();
+        let (ingest, query) = read_your_writes_pods(&store, |_, _| {});
+        let ns = "tenant/ryw-wait-timed";
+        let ns_id = NamespaceId(ns.into());
+        ryw_index(&ingest, ns, vec![ryw_doc("a", "timed words", "x")]);
+        flush_and_publish_namespace(&ingest, &ns_id).unwrap();
+        ryw_index(&ingest, ns, vec![ryw_doc("b", "timed words", "x")]);
+        let token = ingest.indexer.read_token(&ns_id).unwrap();
+        // Flushed locally, not published: the writer is a version ahead.
+        ingest.indexer.flush_namespace(&ns_id).unwrap();
+
+        let pending = query
+            .search_view(&ns_id, unindexed::Consistency::Strong, None)
+            .unwrap()
+            .unwrap();
+        assert!(pending.fallback.is_some());
+        assert!(
+            pending.publication_wait >= Duration::from_millis(100),
+            "waited {:?}",
+            pending.publication_wait
+        );
+        let eventual = query
+            .search_view(&ns_id, unindexed::Consistency::Eventual, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(eventual.publication_wait, Duration::ZERO);
+        // A read_after token that cannot be covered waits out the same
+        // limit and answers 503: that wait is observed too, and counted.
+        let Err(refused) = query.search_view_after(&ns_id, &token, None) else {
+            panic!("read_after past the wait must be refused");
+        };
+        assert!(refused.contains("read_snapshot_unavailable"), "{refused}");
+        let metrics = handle_metrics(&query, &HashMap::new());
+        assert!(
+            metrics.contains("kosha_strong_read_unavailable_total 1\n"),
+            "{metrics}"
+        );
+        assert!(
+            metrics.contains("kosha_strong_publication_wait_seconds_count 2\n"),
+            "{metrics}"
+        );
+        // Not under the 0.1 s bucket: it waited the 200 ms limit.
+        assert!(
+            metrics.contains("kosha_strong_publication_wait_seconds_bucket{le=\"0.1\"} 0\n"),
+            "{metrics}"
+        );
+
+        flush_and_publish_namespace(&ingest, &ns_id).unwrap();
+        let settled = query
+            .search_view(&ns_id, unindexed::Consistency::Strong, None)
+            .unwrap()
+            .unwrap();
+        assert!(settled.fallback.is_none());
+        // This node followed the publication within the view (one refresh,
+        // well inside the limit), so that much wait is recorded. Loose
+        // bound: only that it is not some unrelated, much longer interval.
+        assert!(
+            settled.publication_wait < Duration::from_secs(5),
+            "waited {:?}",
+            settled.publication_wait
+        );
+        let agreed = query
+            .search_view(&ns_id, unindexed::Consistency::Strong, None)
+            .unwrap()
+            .unwrap();
+        assert!(agreed.fallback.is_none());
+        assert_eq!(agreed.publication_wait, Duration::ZERO);
+
+        let metrics = handle_metrics(&query, &HashMap::new());
+        assert!(
+            metrics.contains("kosha_strong_read_fallbacks_total 1\n"),
+            "{metrics}"
+        );
+        // Four strong views observed, the refused read_after one included
+        // (the eventual one is not).
+        assert!(
+            metrics.contains("kosha_strong_publication_wait_seconds_count 4\n"),
+            "{metrics}"
+        );
+    }
+
     /// #690: strong searches running while the writer keeps flushing and
     /// publishing never fail; each sees every acknowledged write or says it
     /// fell back.
@@ -39928,6 +41982,538 @@ mod tests {
         assert_eq!(rewarm.warmed_items, 0);
         assert!(rewarm.skipped_items > 0);
         assert_eq!(pod.warmup_status_json()["rewarms"][0]["warmed_items"], 0);
+    }
+
+    /// Bytes per `(segment, class)` warm-up downloads for `ns`'s published
+    /// segments (the plan's own numbers).
+    fn warm_sizes(
+        ingest: &AppState,
+        shared: &SharedManifestStore,
+        ns: &NamespaceId,
+    ) -> HashMap<(String, warm::FileClass), u64> {
+        let stored = shared.inner.lock().unwrap().manifest(ns).unwrap().clone();
+        warm_run::warm_class_sizes(
+            warm_run::local_objects(&ingest.data_dir.join(&ns.0)),
+            &stored,
+        )
+    }
+
+    fn summary_of<'a>(
+        report: &'a warm::WarmReport,
+        ns: &NamespaceId,
+    ) -> &'a warm::NamespaceSummary {
+        report
+            .namespaces
+            .iter()
+            .find(|s| s.namespace == ns.0)
+            .unwrap_or_else(|| panic!("no summary for {}: {report:?}", ns.0))
+    }
+
+    /// Prod 12-14: a re-warm (every 5 s while a hot namespace's manifest
+    /// grows) fetched only the new segments but then opened the WHOLE
+    /// manifest into the segment cache, so every old segment whose local
+    /// copy the disk cache had thinned (searches fetch only scoring files;
+    /// the evictor removes single files) failed to open on every pass —
+    /// 8,712 "failed to warm segment" lines, ~700 per segment. A re-warm now
+    /// opens only the segments it covered; a partial copy is "incomplete",
+    /// not a failure; and a pass that covers the segment fetches what is
+    /// missing and opens it.
+    #[test]
+    fn rewarm_opens_only_new_segments_and_partial_copies_are_not_failures() {
+        let _legacy = auth::override_legacy_policy(true, "");
+        let shared = shared_store();
+        let ingest = warm_ingest(&shared, &["hot"]);
+        let ns = seed_segments(&ingest, "hot", 3);
+        let mut query = warm_query_replica(&shared);
+        query.warmup_namespaces = vec![ns.0.clone()];
+        let storage = MirrorStorage::new(&ingest.data_dir, &query.data_dir, &scratch_dir("wp"));
+        let boot = query.run_boot_warmup(&storage);
+        assert!(boot.errors.is_empty(), "{:?}", boot.errors);
+        let old = stored_segments(&shared, &ns);
+        for seg in &old {
+            assert!(query.searcher.cached_segment_reader(&ns.0, seg).is_some());
+            // The in-memory segment cache let them go since.
+            query.searcher.invalidate_segment(&ns.0, seg);
+        }
+        // The disk cache evicted old[0]'s dictionary; old[1] is complete.
+        let partial = query.data_dir.join(&ns.0).join(&old[0]);
+        for f in ["inverted.idx", kosha_segment::INVERTED_PREFIX_FILE] {
+            let _ = fs::remove_file(partial.join(f));
+        }
+
+        index_one(&ingest, &ns.0, "late");
+        route(
+            "POST /flush HTTP/1.1\r\n",
+            &HashMap::new(),
+            br#"{"namespace":"hot"}"#,
+            "test",
+            &ingest,
+        );
+        let new: Vec<String> = stored_segments(&shared, &ns)
+            .into_iter()
+            .filter(|s| !old.contains(s))
+            .collect();
+        assert_eq!(new.len(), 1);
+
+        let rewarm = query.run_rewarm_tick(&storage).expect("manifest grew");
+        assert!(rewarm.errors.is_empty(), "{:?}", rewarm.errors);
+        let s = summary_of(&rewarm, &ns);
+        assert_eq!(
+            (
+                s.failed_segments,
+                s.incomplete_segments,
+                s.backed_off_segments
+            ),
+            (0, 0, 0),
+            "{s:?}"
+        );
+        assert!(query
+            .searcher
+            .cached_segment_reader(&ns.0, &new[0])
+            .is_some());
+        assert!(
+            query
+                .searcher
+                .cached_segment_reader(&ns.0, &old[1])
+                .is_none(),
+            "a re-warm opens only the segments it added, not the whole manifest"
+        );
+        assert!(query
+            .searcher
+            .cached_segment_reader(&ns.0, &old[0])
+            .is_none());
+        assert!(
+            !partial.join("inverted.idx").exists(),
+            "not this pass's segment"
+        );
+
+        // A pass that covers the partial segment fetches its scoring files
+        // and opens it.
+        let hint = query.run_warm_hint(&storage, &ns);
+        assert!(hint.errors.is_empty(), "{:?}", hint.errors);
+        let s = summary_of(&hint, &ns);
+        assert_eq!((s.failed_segments, s.incomplete_segments), (0, 0), "{s:?}");
+        assert!(partial.join("inverted.idx").is_file());
+        assert!(query
+            .searcher
+            .cached_segment_reader(&ns.0, &old[0])
+            .is_some());
+        assert_eq!(query.warming.failures.len(), 0);
+    }
+
+    /// A segment whose local copy is complete but unreadable used to be
+    /// opened, and logged, on every pass; now it fails once and backs off.
+    #[test]
+    fn a_segment_that_fails_to_open_backs_off_instead_of_retrying_every_pass() {
+        let _legacy = auth::override_legacy_policy(true, "");
+        let shared = shared_store();
+        let ingest = warm_ingest(&shared, &["bad"]);
+        let ns = seed_segments(&ingest, "bad", 2);
+        let query = warm_query_replica(&shared);
+        let storage = MirrorStorage::new(&ingest.data_dir, &query.data_dir, &scratch_dir("wb"));
+        copy_tree(&ingest.data_dir.join("test"), &query.data_dir.join("test"));
+        let segs = stored_segments(&shared, &ns);
+        let broken = query.data_dir.join(&ns.0).join(&segs[0]);
+        // Garbage dictionary (and prefix sidecar, which the open prefers).
+        let mut garbage = kosha_segment::INVERTED_MAGIC.to_le_bytes().to_vec();
+        garbage.extend_from_slice(&[0xEE; 60]);
+        fs::write(broken.join("inverted.idx"), &garbage).unwrap();
+        fs::write(broken.join(kosha_segment::INVERTED_PREFIX_FILE), &garbage).unwrap();
+
+        let first = query.run_warm_hint(&storage, &ns);
+        let s = summary_of(&first, &ns);
+        assert_eq!((s.failed_segments, s.backed_off_segments), (1, 0), "{s:?}");
+        assert!(query
+            .searcher
+            .cached_segment_reader(&ns.0, &segs[1])
+            .is_some());
+        assert_eq!(query.warming.failures.len(), 1);
+
+        let second = query.run_warm_hint(&storage, &ns);
+        let s = summary_of(&second, &ns);
+        assert_eq!(
+            (s.failed_segments, s.backed_off_segments),
+            (0, 1),
+            "the broken segment is not opened again within its backoff: {s:?}"
+        );
+        assert_eq!(query.warming.failures.len(), 1);
+    }
+
+    /// Prod 12-14: the warm budget sat full (median 3.5 MB free) and 981 of
+    /// 1,213 re-warms skipped new segments, because the ledger kept the
+    /// bytes it once charged after the disk cache evicted the files. An
+    /// eviction now gives the budget back, and a later re-warm warms the
+    /// new segment with it.
+    #[test]
+    fn disk_cache_eviction_gives_warm_budget_back_for_new_segments() {
+        let _legacy = auth::override_legacy_policy(true, "");
+        let shared = shared_store();
+        let ingest = warm_ingest(&shared, &["full"]);
+        let ns = seed_segments(&ingest, "full", 3);
+        let sizes = warm_sizes(&ingest, &shared, &ns);
+        let scoring_of = |seg: &str| sizes[&(seg.to_string(), warm::FileClass::Scoring)];
+        let segs = stored_segments(&shared, &ns);
+        let scoring: u64 = segs.iter().map(|s| scoring_of(s)).sum();
+
+        let mut pod = warm_query_replica(&shared);
+        pod.warmup_namespaces = vec![ns.0.clone()];
+        pod.warming = warm_run::Warming::new(
+            warm::WarmConfig {
+                budget_bytes: Some(scoring),
+                ..Default::default()
+            },
+            warm::AccessConfig::default(),
+        );
+        let storage = MirrorStorage::new(&ingest.data_dir, &pod.data_dir, &scratch_dir("we"));
+        let boot = pod.run_boot_warmup(&storage);
+        assert_eq!(boot.warmed_bytes, scoring);
+        assert_eq!(pod.warming.ledger.total(), scoring);
+        assert_eq!(pod.warmup_status_json()["budget_remaining_bytes"], 0);
+
+        // The disk cache evicts segs[0]'s files one by one and segs[1]
+        // whole.
+        let dir0 = pod.data_dir.join(&ns.0).join(&segs[0]);
+        for f in fs::read_dir(&dir0).unwrap().flatten() {
+            let name = f.file_name().to_string_lossy().into_owned();
+            if f.path().is_file() {
+                pod.cache
+                    .evict(&format!("{}/{}/{name}", ns.0, segs[0]))
+                    .unwrap();
+            }
+        }
+        pod.cache.evict(&format!("{}/{}", ns.0, segs[1])).unwrap();
+        let freed = scoring_of(&segs[0]) + scoring_of(&segs[1]);
+        // The status endpoint does not re-measure (it would list
+        // directories on every poll); the next pass does.
+        assert_eq!(pod.warmup_status_json()["budget_remaining_bytes"], 0);
+        let reconciled = pod.reconcile_warm_ledger();
+        assert_eq!(reconciled.released, freed);
+        assert_eq!(reconciled.segments_measured, 2, "only the evicted segments");
+        assert_eq!(
+            pod.warmup_status_json()["budget_remaining_bytes"],
+            freed,
+            "evicted bytes are no longer warm"
+        );
+        assert_eq!(pod.warming.ledger.total(), scoring_of(&segs[2]));
+
+        index_one(&ingest, &ns.0, "late");
+        route(
+            "POST /flush HTTP/1.1\r\n",
+            &HashMap::new(),
+            br#"{"namespace":"full"}"#,
+            "test",
+            &ingest,
+        );
+        let new: Vec<String> = stored_segments(&shared, &ns)
+            .into_iter()
+            .filter(|s| !segs.contains(s))
+            .collect();
+        let sizes = warm_sizes(&ingest, &shared, &ns);
+        let new_scoring = sizes[&(new[0].clone(), warm::FileClass::Scoring)];
+        assert!(new_scoring <= freed, "{new_scoring} > {freed}");
+        let rewarm = pod.run_rewarm_tick(&storage).expect("manifest grew");
+        assert_eq!(rewarm.available_bytes, Some(freed));
+        assert!(
+            rewarm
+                .warmed
+                .iter()
+                .any(|i| i.segment == new[0] && i.class == warm::FileClass::Scoring),
+            "{rewarm:?}"
+        );
+        assert!(pod
+            .data_dir
+            .join(&ns.0)
+            .join(&new[0])
+            .join("inverted.idx")
+            .is_file());
+        // What stays charged: segs[2]'s scaffolding and what the re-warm
+        // put on disk for the new segment.
+        let new_warmed: u64 = rewarm
+            .warmed
+            .iter()
+            .filter(|i| i.segment == new[0])
+            .map(|i| i.bytes)
+            .sum();
+        assert_eq!(
+            pod.warming.ledger.total(),
+            scoring_of(&segs[2]) + new_warmed
+        );
+    }
+
+    /// Pod booted warm over `n` segments of `name` with an unlimited budget.
+    fn warm_pod_with_segments(
+        name: &str,
+        n: usize,
+    ) -> (AppState, NamespaceId, Vec<String>, MirrorStorage) {
+        let shared = shared_store();
+        let ingest = warm_ingest(&shared, &[name]);
+        let ns = seed_segments(&ingest, name, n);
+        let segs = stored_segments(&shared, &ns);
+        let mut pod = warm_query_replica(&shared);
+        pod.warmup_namespaces = vec![ns.0.clone()];
+        let storage = MirrorStorage::new(&ingest.data_dir, &pod.data_dir, &scratch_dir(name));
+        let boot = pod.run_boot_warmup(&storage);
+        assert!(boot.errors.is_empty(), "{:?}", boot.errors);
+        assert_eq!(pod_charged_segments(&pod), n);
+        (pod, ns, segs, storage)
+    }
+
+    /// Review S1: the re-measure used to list every charged segment's
+    /// directory whenever anything at all was evicted (~16.5K listings per
+    /// 5 s tick on a busy pod). It now lists only the segments the evicted
+    /// keys touched; the cost follows the evictions, not the ledger. When
+    /// the cache's eviction log overflowed it lists everything, at most
+    /// once per `FULL_RECONCILE_MIN_INTERVAL`.
+    #[test]
+    fn ledger_remeasure_lists_only_segments_with_evictions() {
+        let _legacy = auth::override_legacy_policy(true, "");
+        let (pod, ns, segs, _storage) = warm_pod_with_segments("many", 6);
+        assert_eq!(
+            pod.reconcile_warm_ledger(),
+            Default::default(),
+            "no evictions"
+        );
+
+        // One file of one segment.
+        let dir = |seg: &str| pod.data_dir.join(&ns.0).join(seg);
+        let before = pod.warming.ledger.total();
+        let file = format!("{}/{}/inverted.idx", ns.0, segs[0]);
+        assert!(dir(&segs[0]).join("inverted.idx").is_file());
+        pod.cache.evict(&file).unwrap();
+        let r = pod.reconcile_warm_ledger();
+        assert_eq!((r.segments_measured, r.full), (1, false), "{r:?}");
+        assert!(r.released > 0);
+        assert_eq!(pod.warming.ledger.total(), before - r.released);
+        assert_eq!(
+            pod.reconcile_warm_ledger(),
+            Default::default(),
+            "nothing new"
+        );
+
+        // Two whole segments: two listings, still not six.
+        pod.cache.evict(&format!("{}/{}", ns.0, segs[1])).unwrap();
+        pod.cache.evict(&format!("{}/{}", ns.0, segs[2])).unwrap();
+        let r = pod.reconcile_warm_ledger();
+        assert_eq!((r.segments_measured, r.full), (2, false), "{r:?}");
+        assert_eq!(pod_charged_segments(&pod), 4);
+
+        // A removal outside any charged segment lists nothing.
+        pod.cache.put_bytes("elsewhere/x/y.bin", b"zz").unwrap();
+        pod.cache.evict("elsewhere/x/y.bin").unwrap();
+        assert_eq!(pod.reconcile_warm_ledger().segments_measured, 0);
+
+        // More removals than the log keeps: one full re-measure, then none
+        // within the interval (the cursor stays, so the next one after it
+        // still sees the overflow).
+        pod.cache.set_eviction_log_capacity(1);
+        for seg in &segs[3..5] {
+            pod.cache
+                .evict(&format!("{}/{}/inverted.idx", ns.0, seg))
+                .unwrap();
+        }
+        let charged = pod_charged_segments(&pod);
+        let r = pod.reconcile_warm_ledger();
+        assert!(r.full, "{r:?}");
+        assert_eq!(r.segments_measured, charged, "every charged segment");
+        pod.cache
+            .evict(&format!("{}/{}/inverted.idx", ns.0, segs[5]))
+            .unwrap();
+        pod.cache.evict(&format!("{}/{}", ns.0, segs[5])).unwrap();
+        let r = pod.reconcile_warm_ledger();
+        assert_eq!(r, Default::default(), "full re-measure is rate-limited");
+    }
+
+    /// The real evictor (an LRU pass of a bounded cache, not an explicit
+    /// `evict`) feeds the eviction log, and the re-measure lists only the
+    /// segments its victims belonged to.
+    #[test]
+    fn ledger_remeasure_follows_the_real_lru_evictor() {
+        let _legacy = auth::override_legacy_policy(true, "");
+        let (mut pod, ns, _segs, _storage) = warm_pod_with_segments("lru", 4);
+        // The pod's disk cache, bounded one byte under what is on disk.
+        let on_disk = Cache::new(pod.data_dir.clone()).total_size();
+        assert!(on_disk > 0);
+        pod.cache = Cache::with_max_bytes(pod.data_dir.clone(), Some(on_disk - 1));
+        *pod.warming.reconcile.lock().unwrap() = Default::default();
+        let before = pod.warming.ledger.total();
+        let pass = pod.cache.evict_over_budget(1);
+        let evicted = pod.cache.evicted_since(0);
+        assert_eq!(evicted.keys.len(), 1, "{pass:?}");
+        let keys = warm::EvictedKeys::new(&evicted.keys);
+        let touched: std::collections::HashSet<String> = pod
+            .warming
+            .ledger
+            .entries()
+            .into_iter()
+            .map(|((_, seg, _), _)| seg)
+            .filter(|seg| keys.touches(&format!("{}/{seg}", ns.0)))
+            .collect();
+        let r = pod.reconcile_warm_ledger();
+        assert_eq!(r.segments_measured, touched.len(), "{r:?} {evicted:?}");
+        assert!(r.segments_measured <= 1 && !r.full);
+        assert_eq!(pod.warming.ledger.total(), before - r.released);
+    }
+
+    fn pod_charged_segments(pod: &AppState) -> usize {
+        let segs: std::collections::HashSet<String> = pod
+            .warming
+            .ledger
+            .entries()
+            .into_iter()
+            .map(|((_, seg, _), _)| seg)
+            .collect();
+        segs.len()
+    }
+
+    /// Review S3: a namespace whose manifest is not loaded here (unloaded,
+    /// not yet refreshed) used to have every entry released by the next
+    /// re-measure though its files were still on disk, so the budget
+    /// under-counted. Its entries are now left alone.
+    #[test]
+    fn ledger_remeasure_leaves_namespaces_without_a_manifest_alone() {
+        let _legacy = auth::override_legacy_policy(true, "");
+        let (pod, ns, segs, _storage) = warm_pod_with_segments("loaded", 2);
+        // Charged earlier for a namespace this pod has no manifest for,
+        // whose files are on disk.
+        let ghost = "ghost/ns";
+        let ghost_dir = pod.data_dir.join(ghost).join("seg-g");
+        fs::create_dir_all(&ghost_dir).unwrap();
+        fs::write(ghost_dir.join("inverted.idx"), [0u8; 64]).unwrap();
+        fs::write(ghost_dir.join("doc_store.offsets"), [0u8; 8]).unwrap();
+        pod.warming.ledger.charge(&[warm::PlanItem {
+            namespace: ghost.into(),
+            segment: "seg-g".into(),
+            class: warm::FileClass::Scoring,
+            bytes: 72,
+            rate: 0.0,
+            source: warm::Source::Usage,
+        }]);
+        let before = pod.warming.ledger.total();
+        // An eviction under it, and one in the loaded namespace.
+        pod.cache
+            .put_bytes("ghost/ns/seg-g/postings-00.bin", b"p")
+            .unwrap();
+        pod.cache.evict("ghost/ns/seg-g/postings-00.bin").unwrap();
+        pod.cache.evict(&format!("{}/{}", ns.0, segs[0])).unwrap();
+        let r = pod.reconcile_warm_ledger();
+        assert_eq!(r.segments_measured, 1, "only the loaded namespace's");
+        let ghost_bytes: u64 = pod
+            .warming
+            .ledger
+            .entries()
+            .into_iter()
+            .filter(|((n, _, _), _)| n == ghost)
+            .map(|(_, e)| e.bytes)
+            .sum();
+        assert_eq!(ghost_bytes, 72, "left alone");
+        assert_eq!(pod.warming.ledger.total(), before - r.released);
+        // Same for a full re-measure.
+        pod.cache.set_eviction_log_capacity(1);
+        pod.cache.evict(&format!("{}/{}", ns.0, segs[1])).unwrap();
+        pod.cache
+            .put_bytes("ghost/ns/seg-g/postings-01.bin", b"p")
+            .unwrap();
+        pod.cache.evict("ghost/ns/seg-g/postings-01.bin").unwrap();
+        let r = pod.reconcile_warm_ledger();
+        assert!(r.full, "{r:?}");
+        assert_eq!(pod.warming.ledger.total(), 72);
+    }
+
+    /// Review N2: a segment backing off from a failed open that a search
+    /// has since opened is no longer counted as backed off.
+    #[test]
+    fn a_backed_off_segment_a_search_opened_is_not_reported_backed_off() {
+        let _legacy = auth::override_legacy_policy(true, "");
+        let (pod, ns, segs, storage) = warm_pod_with_segments("healed", 2);
+        assert!(pod
+            .searcher
+            .cached_segment_reader(&ns.0, &segs[0])
+            .is_some());
+        pod.warming
+            .failures
+            .record_failure(&ns.0, &segs[0], Instant::now());
+        let hint = pod.run_warm_hint(&storage, &ns);
+        let s = summary_of(&hint, &ns);
+        assert_eq!((s.failed_segments, s.backed_off_segments), (0, 0), "{s:?}");
+        assert_eq!(pod.warming.failures.len(), 0);
+    }
+
+    /// [`MirrorStorage`] whose batches never fetch `skip`'s files: a
+    /// download that failed.
+    struct LossyStorage {
+        inner: MirrorStorage,
+        skip: String,
+    }
+
+    impl warm_run::WarmStorage for LossyStorage {
+        fn list_objects(
+            &self,
+            ns: &NamespaceId,
+            manifest: &kosha_core::Manifest,
+            segments: &[String],
+        ) -> Result<Vec<(String, u64)>, String> {
+            self.inner.list_objects(ns, manifest, segments)
+        }
+        fn fetch_footers(&self, ns: &NamespaceId, manifest: &kosha_core::Manifest) -> (u64, u64) {
+            self.inner.fetch_footers(ns, manifest)
+        }
+        fn warm_batch(
+            &self,
+            ns: &NamespaceId,
+            manifest: &kosha_core::Manifest,
+            class: warm::FileClass,
+            segments: &[String],
+        ) -> warm_run::BatchOutcome {
+            let kept: Vec<String> = segments
+                .iter()
+                .filter(|s| **s != self.skip)
+                .cloned()
+                .collect();
+            let mut o = self.inner.warm_batch(ns, manifest, class, &kept);
+            o.missing += segments.len() - kept.len();
+            o
+        }
+        fn load_warm_set(&self, role: &str) -> Result<Option<warm::WarmSet>, String> {
+            self.inner.load_warm_set(role)
+        }
+        fn store_warm_set(&self, role: &str, set: &warm::WarmSet) -> Result<(), String> {
+            self.inner.store_warm_set(role, set)
+        }
+    }
+
+    /// A pass charged the bytes it PLANNED, even for files its batch never
+    /// fetched; it now charges only what is on disk afterwards.
+    #[test]
+    fn warm_budget_is_charged_only_for_files_that_landed() {
+        let _legacy = auth::override_legacy_policy(true, "");
+        let shared = shared_store();
+        let ingest = warm_ingest(&shared, &["lossy"]);
+        let ns = seed_segments(&ingest, "lossy", 3);
+        let sizes = warm_sizes(&ingest, &shared, &ns);
+        let segs = stored_segments(&shared, &ns);
+        let mut pod = warm_query_replica(&shared);
+        pod.warmup_namespaces = vec![ns.0.clone()];
+        pod.warming = warm_run::Warming::new(
+            warm::WarmConfig {
+                budget_bytes: Some(u64::MAX / 2),
+                ..Default::default()
+            },
+            warm::AccessConfig::default(),
+        );
+        let storage = LossyStorage {
+            inner: MirrorStorage::new(&ingest.data_dir, &pod.data_dir, &scratch_dir("wl")),
+            skip: segs[0].clone(),
+        };
+        let boot = pod.run_boot_warmup(&storage);
+        let planned: u64 = sizes.values().sum();
+        assert_eq!(boot.warmed_bytes, planned);
+        let landed: u64 = sizes
+            .iter()
+            .filter(|((seg, _), _)| *seg != segs[0])
+            .map(|(_, b)| *b)
+            .sum();
+        assert!(landed < planned);
+        assert_eq!(pod.warming.ledger.total(), landed);
     }
 
     /// Finding 26: a boot pass plans its budget from the files it
@@ -42799,6 +45385,266 @@ mod tests {
                 assert_eq!(item["status"], 200, "{item}");
             }
         });
+    }
+
+    /// Seed tenant `tenant`'s `docs` namespace with `n` documents.
+    fn seed_many_docs(state: &AppState, tenant: &str, n: usize) {
+        let documents: Vec<_> = (0..n)
+            .map(|i| {
+                serde_json::json!({"id": format!("d{i}"), "fields": [{
+                    "name": "title", "field_type": "Text",
+                    "value": format!("hello world {i} {}", "padding text ".repeat(40)),
+                }]})
+            })
+            .collect();
+        let indexed = as_tenant(
+            state,
+            tenant,
+            "POST /v1/namespaces/docs/documents",
+            serde_json::json!({ "documents": documents }),
+        );
+        assert_eq!(status_of(&indexed), 200, "{indexed}");
+        let flushed = as_tenant(
+            state,
+            tenant,
+            "POST /v1/namespaces/docs/flush",
+            serde_json::json!({}),
+        );
+        assert_eq!(status_of(&flushed), 200, "{flushed}");
+    }
+
+    /// The live-memory reservation a search of tenant `tenant`'s `docs`
+    /// namespace takes on `searcher`, held until the result drops.
+    fn admit_docs(
+        state: &AppState,
+        searcher: &kosha_query::Searcher,
+        tenant: &str,
+    ) -> kosha_query::SearchAdmission {
+        let ns = NamespaceId(tenant_namespace(tenant, "docs"));
+        let view = state
+            .search_view(&ns, unindexed::Consistency::Strong, None)
+            .unwrap()
+            .unwrap();
+        let mut query = empty_search_query();
+        query.query_text = "hello".into();
+        searcher
+            .admit_search_ahead(
+                &ns,
+                &view.search,
+                &query,
+                Some(&view.search.tombstones),
+                None,
+            )
+            .unwrap()
+    }
+
+    /// RC5: give `state` a searcher whose live-memory watermark fits one
+    /// cold search of tenant `heavy` plus one of tenant `cheap`, but not two
+    /// of `heavy`, so a second `heavy` search waits for memory while a
+    /// `cheap` one fits. Returns `heavy`'s estimate.
+    fn memory_limited_searcher(
+        state: &mut AppState,
+        heavy: &str,
+        cheap: &str,
+        admission_timeout: Duration,
+    ) -> u64 {
+        let probe = kosha_query::Searcher::new(state.data_dir.clone());
+        let heavy_bytes = admit_docs(state, &probe, heavy).reserved_bytes();
+        let cheap_bytes = admit_docs(state, &probe, cheap).reserved_bytes();
+        assert!(
+            cheap_bytes > 0 && heavy_bytes > cheap_bytes,
+            "heavy {heavy_bytes} cheap {cheap_bytes}"
+        );
+        state.searcher = kosha_query::Searcher::with_memory_limits(
+            state.data_dir.clone(),
+            1024,
+            1 << 30,
+            heavy_bytes + cheap_bytes,
+            admission_timeout,
+        );
+        heavy_bytes
+    }
+
+    fn wait_for_memory_waiters(state: &AppState, n: usize) {
+        let t0 = Instant::now();
+        while state.searcher.admission_snapshot().waiting < n {
+            assert!(
+                t0.elapsed() < Duration::from_secs(10),
+                "expected {n} searches waiting for memory"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// RC5: searches blocked waiting for live memory must not hold the
+    /// scoring slots. With every permit's worth of searches waiting for
+    /// memory, a search that fits under the watermark still runs at once.
+    /// Before, each waiter took its slot first and then waited up to
+    /// `KOSHA_ADMISSION_TIMEOUT_MS` for memory, so the fitting search
+    /// queued behind them for a slot.
+    #[test]
+    fn searches_waiting_for_memory_do_not_hold_scoring_slots() {
+        const PERMITS: usize = 2;
+        let mut state = test_state();
+        state.search_semaphore =
+            fair_admission::FairSemaphore::new(PERMITS, 8, 0, Some(Duration::from_secs(30)));
+        seed_many_docs(&state, "heavy", 200);
+        seed_docs(&state, "cheap");
+        memory_limited_searcher(&mut state, "heavy", "cheap", Duration::from_secs(30));
+        let state = &state;
+        // One heavy search's worth of memory is reserved, so every other
+        // heavy search waits for it.
+        let held = admit_docs(state, &state.searcher, "heavy");
+        std::thread::scope(|scope| {
+            let blocked: Vec<_> = (0..PERMITS)
+                .map(|_| scope.spawn(|| search_docs(state, "heavy")))
+                .collect();
+            wait_for_memory_waiters(state, PERMITS);
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let _ = tx.send(search_docs(state, "cheap"));
+            });
+            let cheap = rx.recv_timeout(Duration::from_secs(5));
+            drop(held);
+            let cheap = cheap.expect("a search that fits waited behind memory-blocked searches");
+            assert_eq!(status_of(&cheap), 200, "{cheap}");
+            for search in blocked {
+                let search = search.join().unwrap();
+                assert_eq!(status_of(&search), 200, "{search}");
+            }
+        });
+        let ledger = state.searcher.admission_snapshot();
+        assert_eq!((ledger.reserved, ledger.active, ledger.waiting), (0, 0, 0));
+    }
+
+    /// RC5: a search shed for lack of live memory says so — reason
+    /// `memory_wait_timeout`, counted apart from the scoring-queue sheds.
+    #[test]
+    fn memory_wait_timeout_has_its_own_reason_and_counter() {
+        let mut state = test_state();
+        seed_many_docs(&state, "heavy", 200);
+        seed_docs(&state, "cheap");
+        memory_limited_searcher(&mut state, "heavy", "cheap", Duration::from_millis(200));
+        let held = admit_docs(&state, &state.searcher, "heavy");
+        let shed = search_docs(&state, "heavy");
+        assert_eq!(status_of(&shed), 429, "{shed}");
+        assert_eq!(
+            header_of(&shed, "retry-after").as_deref(),
+            Some("1"),
+            "{shed}"
+        );
+        let body = body_of(&shed);
+        assert_eq!(body["reason"], "memory_wait_timeout", "{shed}");
+        let samples =
+            metrics::tests::parse_exposition(&state.metrics.render(&metrics::Scrape::default()))
+                .unwrap();
+        let count = |name| metrics::tests::value(&samples, name, &[]).unwrap_or(0.0);
+        assert_eq!(count("kosha_search_memory_wait_rejections_total"), 1.0);
+        assert_eq!(count("kosha_search_queue_rejections_total"), 0.0);
+        drop(held);
+        assert_eq!(status_of(&search_docs(&state, "heavy")), 200);
+    }
+
+    /// RC5: a search the scoring queue would shed is shed at once, before
+    /// it waits for live memory, reserves any or evicts anything.
+    #[test]
+    fn queue_shed_comes_before_the_memory_wait() {
+        let mut state = test_state();
+        // One permit (held below), one queue place in all.
+        state.search_semaphore =
+            fair_admission::FairSemaphore::new(1, 1, 0, Some(Duration::from_secs(30)));
+        seed_many_docs(&state, "heavy", 200);
+        seed_docs(&state, "cheap");
+        memory_limited_searcher(&mut state, "heavy", "cheap", Duration::from_secs(30));
+        let state = &state;
+        let held_slot = state.search_semaphore.try_acquire("other", 1).unwrap();
+        let held_memory = admit_docs(state, &state.searcher, "heavy");
+        let before = state.searcher.admission_snapshot();
+        std::thread::scope(|scope| {
+            // Fills the queue's one place: waits for memory, then a slot.
+            let queued = scope.spawn(|| search_docs(state, "heavy"));
+            wait_for_memory_waiters(state, 1);
+            assert_eq!(state.search_semaphore.waiters(), 1);
+
+            let t0 = Instant::now();
+            let shed = search_docs(state, "heavy");
+            assert!(t0.elapsed() < Duration::from_secs(5), "shed waited");
+            assert_eq!(status_of(&shed), 429, "{shed}");
+            assert_eq!(body_of(&shed)["reason"], "search_queue_full", "{shed}");
+            let during = state.searcher.admission_snapshot();
+            assert_eq!(
+                (during.reserved, during.active, during.waiting),
+                (before.reserved, before.active, 1),
+                "the shed search touched the ledger"
+            );
+            drop(held_memory);
+            drop(held_slot);
+            let queued = queued.join().unwrap();
+            assert_eq!(status_of(&queued), 200, "{queued}");
+        });
+        assert_eq!(state.search_semaphore.waiters(), 0);
+    }
+
+    /// RC5 trade-off, accepted: a search admitted for memory and queued
+    /// for a slot counts as admitted, so a search larger than the whole
+    /// watermark — admitted only alone (anti-starvation) — waits for it to
+    /// finish and can be shed `memory_wait_timeout` meanwhile. Before RC5
+    /// the queued search had not admitted yet, so the oversized one went in
+    /// alone and the queued one waited for memory instead.
+    #[test]
+    fn oversized_search_waits_for_admitted_searches_queued_for_a_slot() {
+        let mut state = test_state();
+        state.search_semaphore =
+            fair_admission::FairSemaphore::new(1, 8, 0, Some(Duration::from_secs(30)));
+        seed_many_docs(&state, "heavy", 200);
+        seed_docs(&state, "cheap");
+        seed_many_docs(&state, "huge", 600);
+        let heavy =
+            memory_limited_searcher(&mut state, "heavy", "cheap", Duration::from_millis(300));
+        let probe = kosha_query::Searcher::new(state.data_dir.clone());
+        let huge = admit_docs(&state, &probe, "huge").reserved_bytes();
+        drop(probe);
+        assert!(huge > 2 * heavy, "huge {huge} must exceed the watermark");
+        let state = &state;
+        let slot = state.search_semaphore.try_acquire("other", 1).unwrap();
+        std::thread::scope(|scope| {
+            // Admitted for memory, then queued behind the held slot.
+            let queued = scope.spawn(|| search_docs(state, "cheap"));
+            wait_for_waiters(state, 1);
+            let t0 = Instant::now();
+            while state.searcher.admission_snapshot().active < 1 {
+                assert!(t0.elapsed() < Duration::from_secs(10), "never admitted");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let shed = search_docs(state, "huge");
+            assert_eq!(status_of(&shed), 429, "{shed}");
+            assert_eq!(body_of(&shed)["reason"], "memory_wait_timeout", "{shed}");
+
+            drop(slot);
+            let queued = queued.join().unwrap();
+            assert_eq!(status_of(&queued), 200, "{queued}");
+        });
+        // Alone, it goes in regardless of size.
+        let alone = search_docs(state, "huge");
+        assert_eq!(status_of(&alone), 200, "{alone}");
+    }
+
+    /// RC5: a search admitted for memory and then shed by the scoring
+    /// queue returns its reservation.
+    #[test]
+    fn queue_shed_after_memory_admission_returns_the_reservation() {
+        let mut state = test_state();
+        state.search_semaphore =
+            fair_admission::FairSemaphore::new(0, 1, 0, Some(Duration::from_millis(1)));
+        seed_many_docs(&state, "heavy", 200);
+        seed_docs(&state, "cheap");
+        memory_limited_searcher(&mut state, "heavy", "cheap", Duration::from_secs(30));
+        let shed = search_docs(&state, "heavy");
+        assert_eq!(status_of(&shed), 429, "{shed}");
+        assert_eq!(body_of(&shed)["reason"], "search_queue_timeout", "{shed}");
+        let ledger = state.searcher.admission_snapshot();
+        assert_eq!((ledger.reserved, ledger.active), (0, 0), "{ledger:?}");
     }
 
     fn wait_for_waiters(state: &AppState, n: usize) {
