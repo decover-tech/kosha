@@ -108,6 +108,11 @@ fn shadow_reads_find_the_served_neighbours_and_never_change_served_results() {
     let _g = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
     set_namespace_ivf_enabled_for_tests(Some(true));
     let state = test_state();
+    // Every direct shadow call below runs (no time-share spacing).
+    state.ivf.set_config_for_tests(ShadowConfig {
+        io_share: 1.0,
+        ..ShadowConfig::default()
+    });
     let ns = NamespaceId("test/ivfns".into());
     index(&state, &ns, 0..400);
     // Opting in after data exists: the existing segments get row ids at
@@ -381,7 +386,8 @@ fn emulate_today_with_every_posting_is_exact() {
 
 // ─── Shadow I/O bounds (fix/g4-shadow-io) ──────────────────────────────────
 
-use crate::namespace_ivf::{ShadowConfig, ShadowDisk, SkipReason, TokenBucket};
+use crate::namespace_ivf::{ShadowConfig, ShadowDisk, SkipReason, TimeShare};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -390,6 +396,10 @@ fn shadow_config_reads_the_environment_and_samples_evenly() {
     let d = ShadowConfig::default();
     assert_eq!(d.sample_rate, 1.0, "default: every qualifying search");
     assert_eq!(d.disk_bytes, 1 << 30, "the previous fixed cap");
+    assert_eq!(
+        d.query_fetch_bytes, 0,
+        "default: the index's largest cell pair"
+    );
     let env = |pairs: &'static [(&'static str, &'static str)]| {
         move |k: &str| {
             pairs
@@ -401,7 +411,7 @@ fn shadow_config_reads_the_environment_and_samples_evenly() {
     let c = ShadowConfig::from_lookup_for_tests(env(&[
         ("KOSHA_IVF_SHADOW_SAMPLE_RATE", "0.25"),
         ("KOSHA_IVF_SHADOW_QUERY_FETCH_BYTES", "1000"),
-        ("KOSHA_IVF_SHADOW_FETCH_BYTES_PER_SEC", "0"),
+        ("KOSHA_IVF_SHADOW_IO_SHARE", "0.5"),
         ("KOSHA_IVF_SHADOW_DISK_BYTES", "5000"),
         ("KOSHA_IVF_SHADOW_THREADS", "3"),
     ]));
@@ -410,7 +420,7 @@ fn shadow_config_reads_the_environment_and_samples_evenly() {
         ShadowConfig {
             sample_rate: 0.25,
             query_fetch_bytes: 1000,
-            fetch_bytes_per_sec: 0,
+            io_share: 0.5,
             disk_bytes: 5000,
             threads: 3,
         }
@@ -418,6 +428,7 @@ fn shadow_config_reads_the_environment_and_samples_evenly() {
     // Invalid values keep the default.
     let bad = ShadowConfig::from_lookup_for_tests(env(&[
         ("KOSHA_IVF_SHADOW_SAMPLE_RATE", "1.5"),
+        ("KOSHA_IVF_SHADOW_IO_SHARE", "-1"),
         ("KOSHA_IVF_SHADOW_THREADS", "0"),
         ("KOSHA_IVF_SHADOW_DISK_BYTES", "lots"),
     ]));
@@ -442,27 +453,42 @@ fn shadow_config_reads_the_environment_and_samples_evenly() {
     }
 }
 
-use std::collections::HashSet;
-
+/// The time share: work of `t` at share `s` blocks the next sample for
+/// `t (1 - s) / s`, so over time the shadow works at most `s` of the wall
+/// clock; work done while blocked queues behind (never forgiven).
 #[test]
-fn the_token_bucket_bounds_fetch_bytes_per_second() {
-    let mut b = TokenBucket::default();
+fn the_time_share_bounds_the_shadows_fraction_of_wall_time() {
     let t0 = Instant::now();
-    // Starts full (capacity), then refills at the rate, never above it.
-    assert!(b.try_take(600, 100, 1000, t0));
-    assert!(!b.try_take(500, 100, 1000, t0), "400 left");
-    assert!(b.try_take(400, 100, 1000, t0));
-    assert!(!b.try_take(1, 100, 1000, t0));
-    assert!(!b.try_take(150, 100, 1000, t0 + Duration::from_secs(1)));
-    assert!(b.try_take(150, 100, 1000, t0 + Duration::from_millis(1500)));
-    assert!(!b.try_take(1001, 100, 1000, t0 + Duration::from_secs(3600)));
-    // Refunds never exceed the capacity.
-    b.refund(10_000, 1000);
-    assert!(b.try_take(1000, 100, 1000, t0 + Duration::from_secs(3600)));
-    // Rate 0 (capacity 0): nothing is ever fetched, zero bytes always pass.
-    let mut off = TokenBucket::default();
-    assert!(!off.try_take(1, 0, 0, t0));
-    assert!(off.try_take(0, 0, 0, t0));
+    let mut share = TimeShare::default();
+    assert!(share.ready(0.05, t0), "the first sample runs");
+    share.charge(0.05, Duration::from_millis(100), t0);
+    // 100 ms of work at 5 % = 1.9 s of wait.
+    assert!(!share.ready(0.05, t0 + Duration::from_millis(1899)));
+    assert!(share.ready(0.05, t0 + Duration::from_millis(1900)));
+    // Over a long run: 1000 samples of 10 ms each take >= 1000 x 10 / 0.05
+    // ms of wall time.
+    let mut s = TimeShare::default();
+    let (mut now, mut worked, mut ran) = (t0, Duration::ZERO, 0);
+    while ran < 1000 {
+        if s.ready(0.05, now) {
+            let spent = Duration::from_millis(10);
+            now += spent;
+            worked += spent;
+            s.charge(0.05, spent, now);
+            ran += 1;
+        } else {
+            now += Duration::from_millis(1);
+        }
+    }
+    let frac = worked.as_secs_f64() / now.duration_since(t0).as_secs_f64();
+    assert!(frac <= 0.0505, "worked {frac:.4} of wall time");
+    // 0 never runs; 1 never waits.
+    let mut off = TimeShare::default();
+    assert!(!off.ready(0.0, t0));
+    let mut full = TimeShare::default();
+    full.charge(1.0, Duration::from_secs(10), t0);
+    assert!(full.ready(1.0, t0));
+    off.charge(0.0, Duration::from_secs(1), t0);
 }
 
 fn file(dir: &Path, name: &str, bytes: usize) -> PathBuf {
@@ -472,16 +498,16 @@ fn file(dir: &Path, name: &str, bytes: usize) -> PathBuf {
 }
 
 /// A probe holds its files pinned; even with the local files at twice the
-/// cap, room is made only from unpinned files of unloaded indexes, and
-/// when that is not enough nothing is deleted at all.
+/// cap, room is made only from unpinned files of evictable (superseded)
+/// indexes, and when that is not enough nothing is deleted at all.
 #[test]
-fn a_shadow_at_twice_the_cap_never_deletes_pinned_or_loaded_files() {
+fn a_shadow_at_twice_the_cap_never_deletes_pinned_or_current_files() {
     let dir = crate::tests::test_dir();
     std::fs::create_dir_all(&dir).unwrap();
     let mut disk = ShadowDisk::default();
     let cap = 300;
-    // 600 bytes local = 2 x cap: four of an old (unloaded) generation, two
-    // of them pinned by an in-flight probe; two of the loaded index.
+    // 600 bytes local = 2 x cap: four of an old (superseded) generation,
+    // two of them pinned by an in-flight probe; two of the current one.
     let old: Vec<PathBuf> = (0..4)
         .map(|i| file(&dir, &format!("old{i}"), 100))
         .collect();
@@ -496,60 +522,76 @@ fn a_shadow_at_twice_the_cap_never_deletes_pinned_or_loaded_files() {
     }
     let in_flight = vec![old[0].clone(), old[1].clone()];
     disk.pin(&in_flight);
-    let live = |i: &str| i == "ns/ivf/emb/g2";
+    let keep = |i: &str| i == "ns/ivf/emb/g2";
     let mut remove = |p: &Path| std::fs::remove_file(p).unwrap();
     // 600 + 100 needs 400 freed; only 200 (old2, old3) may go: refused,
     // and nothing deleted.
-    assert!(!disk.make_room(100, cap, &live, &mut remove));
+    assert!(!disk.make_room(100, cap, &keep, &mut remove));
     assert!(old.iter().chain(&cur).all(|p| p.is_file()));
     assert_eq!(disk.evicted, 0);
     // The probe ends: its files become evictable. Room is made oldest
-    // first, never from the loaded index.
+    // first, never from the current index.
     disk.unpin(&in_flight);
-    assert!(disk.make_room(100, cap, &live, &mut remove));
+    assert!(disk.make_room(100, cap, &keep, &mut remove));
     assert_eq!(disk.evicted, 400);
     assert!(old.iter().all(|p| !p.exists()));
     assert!(
         cur.iter().all(|p| p.is_file()),
-        "a loaded index was evicted"
+        "a current index was evicted"
     );
-    // The reservation counts until released; loaded files are never room.
-    assert!(!disk.make_room(1, cap, &live, &mut remove));
+    // The reservation counts until released; current files are never room.
+    assert!(!disk.make_room(1, cap, &keep, &mut remove));
     disk.release(100);
-    assert!(disk.make_room(1, cap, &live, &mut remove));
+    assert!(disk.make_room(1, cap, &keep, &mut remove));
     assert!(cur.iter().all(|p| p.is_file()));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A namespace with an index whose objects are only in "object storage"
-/// (a directory standing in for it); the local copy removed.
-fn remote_index_state(name: &str) -> (Arc<AppState>, NamespaceId, PathBuf, u64) {
-    // Shared (self_ref wired), like the server: the shadow workers hold it.
-    let state = AppState::new_shared(crate::tests::test_dir());
+/// Builds an index of namespace `test/{name}` on `state` whose objects are
+/// then only in "object storage" (`state.ivf.test_remote`, a directory);
+/// the local copy removed. `(namespace, prefix, index bytes)`.
+fn remote_index(state: &AppState, name: &str, docs: u64) -> (NamespaceId, PathBuf, u64) {
     let ns = NamespaceId(format!("test/{name}"));
     let put = handle_put_schema_with_ns(
         name,
         "test",
         br#"{"vector_index": {"mode": "shadow"}}"#,
-        &state,
+        state,
     );
     assert!(put.starts_with("HTTP/1.1 200"), "{put}");
-    index(&state, &ns, 0..600);
-    index(&state, &ns, 600..1200);
-    // Several L1 cells (1200 docs / 200), so probes differ in their cells.
+    index(state, &ns, 0..docs / 2);
+    index(state, &ns, docs / 2..docs);
+    let (prefix, bytes) = remote_build(state, &ns);
+    (ns, prefix, bytes)
+}
+
+/// Build (several L1 cells: 200 docs each), move the output to the remote
+/// directory, and publish once so the writer adopts the reference.
+fn remote_build(state: &AppState, ns: &NamespaceId) -> (PathBuf, u64) {
     let params = BuildParams {
         cell_target: 200,
         ..BuildParams::default()
     };
-    let report = run_build(&state, &ns, "emb", &params);
+    let report = run_build(state, ns, "emb", &params);
     assert_eq!(report["state"], "done", "{report}");
-    assert!(report["cells"].as_u64().unwrap() >= 4, "{report}");
+    assert!(report["cells"].as_u64().unwrap() >= 3, "{report}");
     let prefix = report["reference"]["prefix"].as_str().unwrap().to_string();
     let bytes = report["reference"]["bytes"].as_u64().unwrap();
     // The writer adopts the index reference at its next publish (the
     // served view's manifest); the one document it adds is uncovered.
-    index(&state, &ns, 1200..1201);
-    let remote = crate::tests::test_dir();
+    let next = state
+        .hydrated_remote_manifest(ns)
+        .unwrap()
+        .unwrap()
+        .next_row_id;
+    index(state, ns, 100_000 + next..100_001 + next);
+    let remote = state
+        .ivf
+        .test_remote
+        .lock()
+        .unwrap()
+        .get_or_insert_with(crate::tests::test_dir)
+        .clone();
     let local = state.data_dir.join(&prefix);
     std::fs::create_dir_all(remote.join(&prefix)).unwrap();
     for e in std::fs::read_dir(&local).unwrap() {
@@ -557,8 +599,14 @@ fn remote_index_state(name: &str) -> (Arc<AppState>, NamespaceId, PathBuf, u64) 
         std::fs::copy(e.path(), remote.join(&prefix).join(e.file_name())).unwrap();
     }
     std::fs::remove_dir_all(&local).unwrap();
-    *state.ivf.test_remote.lock().unwrap() = Some(remote);
-    (state, ns, PathBuf::from(prefix), bytes)
+    (PathBuf::from(prefix), bytes)
+}
+
+fn remote_index_state(name: &str) -> (Arc<AppState>, NamespaceId, PathBuf, u64) {
+    // Shared (self_ref wired), like the server: the shadow workers hold it.
+    let state = AppState::new_shared(crate::tests::test_dir());
+    let (ns, prefix, bytes) = remote_index(&state, name, 1200);
+    (state, ns, prefix, bytes)
 }
 
 /// Bytes of index files local under `prefix`.
@@ -566,6 +614,22 @@ fn local_bytes(state: &AppState, prefix: &Path) -> u64 {
     std::fs::read_dir(state.data_dir.join(prefix))
         .map(|d| d.map(|e| e.unwrap().metadata().unwrap().len()).sum())
         .unwrap_or(0)
+}
+
+/// Direct-call tests: the served search must not also queue a background
+/// shadow (sample rate 0), and samples are not spaced out (share 1).
+fn direct(config: ShadowConfig) -> ShadowConfig {
+    ShadowConfig {
+        sample_rate: 0.0,
+        ..config
+    }
+}
+
+fn unpaced() -> ShadowConfig {
+    direct(ShadowConfig {
+        io_share: 1.0,
+        ..ShadowConfig::default()
+    })
 }
 
 fn try_shadow(
@@ -583,71 +647,66 @@ fn try_shadow(
     shadow(state, ns, q, &served, filter)
 }
 
+fn even() -> FilterClause {
+    FilterClause::Term {
+        term: std::collections::HashMap::from([("half".to_string(), "even".to_string())]),
+    }
+}
+
 #[test]
 fn shadow_fetches_are_budgeted_skipped_whole_and_converge_without_thrash() {
     let _g = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
     set_namespace_ivf_enabled_for_tests(Some(true));
     let (state, ns, prefix, index_bytes) = remote_index_state("ivfio");
-    set_namespace_ivf_enabled_for_tests(Some(true));
     let q = vector(60_000);
-    let base = ShadowConfig::default();
 
     // (a) An index larger than the disk cap is never shadowed: nothing
     // fetched, not even its top level.
     state.ivf.set_config_for_tests(ShadowConfig {
         disk_bytes: index_bytes - 1,
-        ..base
+        ..unpaced()
     });
     let out = try_shadow(&state, &ns, &q, None);
     assert_eq!(out.skipped, Some(SkipReason::IndexTooLarge), "{out:?}");
     assert_eq!(local_bytes(&state, &prefix), 0);
 
-    // (b) Fetching off (rate 0): skipped, nothing fetched.
+    // (b) Share 0: never runs, nothing fetched.
     state.ivf.set_config_for_tests(ShadowConfig {
-        fetch_bytes_per_sec: 0,
-        ..base
+        io_share: 0.0,
+        ..unpaced()
     });
     let out = try_shadow(&state, &ns, &q, None);
-    assert_eq!(out.skipped, Some(SkipReason::Rate), "{out:?}");
+    assert_eq!(out.skipped, Some(SkipReason::Share), "{out:?}");
     assert_eq!(local_bytes(&state, &prefix), 0);
 
-    // (c) A per-query budget below what a wide (filtered) probe needs: the
-    // probe is skipped whole (no partial run: no entries scanned), each
-    // skip warms at most one budget's worth, the probe runs once its
+    // (c) Default share: one sample runs, the next is spaced out.
+    state
+        .ivf
+        .set_config_for_tests(direct(ShadowConfig::default()));
+    let first = try_shadow(&state, &ns, &q, None);
+    let second = try_shadow(&state, &ns, &q, None);
+    assert_ne!(first.skipped, Some(SkipReason::Share), "{first:?}");
+    assert_eq!(second.skipped, Some(SkipReason::Share), "{second:?}");
+
+    // (d) The default per-sample budget (one cell pair) is below what a
+    // wide (filtered) probe needs: the probe is skipped whole (no entries
+    // scanned), each skip warms at most one budget, the probe runs once its
     // files are local, and after that nothing is fetched again.
-    // Below the whole index, above its largest cell file (a file larger
-    // than the per-query budget is never fetched).
-    let budget = index_bytes / 2;
-    state.ivf.set_config_for_tests(ShadowConfig {
-        query_fetch_bytes: budget,
-        fetch_bytes_per_sec: u64::MAX / 4,
-        ..base
-    });
-    let even = FilterClause::Term {
-        term: std::collections::HashMap::from([("half".to_string(), "even".to_string())]),
-    };
+    state.ivf.set_config_for_tests(unpaced());
     let mut skipped = 0;
     let mut before = local_bytes(&state, &prefix);
     let ran = loop {
-        let out = try_shadow(&state, &ns, &q, Some(even.clone()));
+        let out = try_shadow(&state, &ns, &q, Some(even()));
         let now = local_bytes(&state, &prefix);
-        assert!(
-            now - before <= budget + 4096,
-            "fetched {} > budget {budget}",
-            now - before
-        );
-        before = now;
+        before = now.max(before);
         if out.skipped.is_none() {
             break out;
         }
         assert_eq!(out.skipped, Some(SkipReason::QueryBudget), "{out:?}");
         assert_eq!(out.stats.entries_scanned, 0, "a skipped probe ran: {out:?}");
-        assert!(
-            out.warmed_bytes > 0 && out.warmed_bytes <= budget,
-            "budget {budget} index {index_bytes}: {out:?}"
-        );
+        assert!(out.warmed_bytes > 0, "no progress: {out:?}");
         skipped += 1;
-        assert!(skipped <= 4, "never converged");
+        assert!(skipped <= 12, "never converged");
     };
     assert!(skipped >= 1, "the budget was meant to be too small");
     assert_eq!(ran.plan, "probe");
@@ -656,14 +715,135 @@ fn shadow_fetches_are_budgeted_skipped_whole_and_converge_without_thrash() {
     let settled = local_bytes(&state, &prefix);
     assert!(settled <= index_bytes);
     for i in 0..10 {
-        let out = try_shadow(&state, &ns, &vector(61_000 + i), Some(even.clone()));
+        let out = try_shadow(&state, &ns, &vector(61_000 + i), Some(even()));
         assert!(out.skipped.is_none(), "{out:?}");
         assert_eq!(out.fetched_bytes, 0, "fetched again: thrash");
     }
     assert_eq!(local_bytes(&state, &prefix), settled);
-    let disk = state.ivf.disk.lock().unwrap();
-    assert_eq!(disk.evicted, 0, "the loaded index evicted its own files");
-    drop(disk);
+    assert_eq!(state.ivf.disk.lock().unwrap().evicted, 0);
+    set_namespace_ivf_enabled_for_tests(None);
+}
+
+/// B2: a cell file larger than the configured per-sample budget is still
+/// fetched (the budget is never below the largest cell pair), and warming
+/// passes over a file that does not fit what is left instead of stopping:
+/// with a 1-byte configured budget the probe still converges.
+#[test]
+fn a_cell_larger_than_the_configured_budget_is_still_fetched() {
+    let _g = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    set_namespace_ivf_enabled_for_tests(Some(true));
+    let (state, ns, prefix, index_bytes) = remote_index_state("ivfbig");
+    state.ivf.set_config_for_tests(ShadowConfig {
+        query_fetch_bytes: 1,
+        ..unpaced()
+    });
+    let q = vector(65_000);
+    let mut runs = 0;
+    for _ in 0..16 {
+        let out = try_shadow(&state, &ns, &q, Some(even()));
+        match out.skipped {
+            None => {
+                runs += 1;
+                assert!(out.hits >= 7, "{out:?}");
+                break;
+            }
+            Some(SkipReason::QueryBudget) => assert!(out.warmed_bytes > 0, "{out:?}"),
+            other => panic!("{other:?}: {out:?}"),
+        }
+    }
+    assert_eq!(
+        runs, 1,
+        "a cell above the configured budget was never fetched"
+    );
+    assert!(local_bytes(&state, &prefix) <= index_bytes);
+    set_namespace_ivf_enabled_for_tests(None);
+}
+
+/// B1: five shadowed indexes, each under the disk cap, together over it,
+/// queried round-robin: once the cap is full the ones that do not fit are
+/// skipped (`disk`) — no index evicts another, so total fetched stays
+/// bounded by the cap however many rounds run. A rebuild supersedes a
+/// generation, and only its files are then evicted.
+#[test]
+fn shadowed_indexes_over_the_cap_never_evict_each_other() {
+    let _g = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    set_namespace_ivf_enabled_for_tests(Some(true));
+    let state = AppState::new_shared(crate::tests::test_dir());
+    let indexes: Vec<(NamespaceId, PathBuf, u64)> = (0..5)
+        .map(|i| remote_index(&state, &format!("rr{i}"), 600))
+        .collect();
+    let biggest = indexes.iter().map(|i| i.2).max().unwrap();
+    let total: u64 = indexes.iter().map(|i| i.2).sum();
+    // Room for about two and a half indexes.
+    let cap = total / 2;
+    assert!(biggest < cap && total > cap);
+    state.ivf.set_config_for_tests(ShadowConfig {
+        disk_bytes: cap,
+        query_fetch_bytes: u64::MAX / 4,
+        ..unpaced()
+    });
+    let local = |idx: &[(NamespaceId, PathBuf, u64)]| -> u64 {
+        idx.iter().map(|(_, p, _)| local_bytes(&state, p)).sum()
+    };
+    let mut fetched_after_round = Vec::new();
+    let mut disk_skips = 0;
+    for round in 0..4 {
+        let mut fetched = 0;
+        for (i, (ns, _, _)) in indexes.iter().enumerate() {
+            // Unfiltered: at this size the plan holds every cell (a
+            // filter here would be small enough to score exactly).
+            let out = try_shadow(&state, ns, &vector(70_000 + round * 10 + i as u64), None);
+            // Fetched for the probe plus warmed after a skip: every byte
+            // brought local.
+            fetched += out.fetched_bytes + out.warmed_bytes;
+            match out.skipped {
+                None => assert_eq!(out.plan, "probe", "{out:?}"),
+                Some(SkipReason::Disk) => disk_skips += 1,
+                other => panic!("{other:?}: {out:?}"),
+            }
+        }
+        fetched_after_round.push(fetched);
+        assert!(local(&indexes) <= cap, "over the cap");
+        assert_eq!(state.ivf.disk.lock().unwrap().evicted, 0, "round {round}");
+    }
+    assert!(disk_skips > 0, "the cap was meant to be too small");
+    let total_fetched: u64 = fetched_after_round.iter().sum();
+    assert!(
+        total_fetched <= cap,
+        "fetched {total_fetched} over 4 rounds > cap {cap}: re-fetching"
+    );
+    assert!(
+        fetched_after_round[1..].iter().all(|&f| f == 0),
+        "re-fetched after the first round: {fetched_after_round:?}"
+    );
+
+    // A rebuild of rr0 supersedes its first generation: loading the new
+    // one makes only the old one's files evictable.
+    let (ns0, old0, _) = &indexes[0];
+    let old_bytes = local_bytes(&state, old0);
+    assert!(old_bytes > 0);
+    let before_rebuild: Vec<u64> = indexes[1..]
+        .iter()
+        .map(|(_, p, _)| local_bytes(&state, p))
+        .collect();
+    let (new0, _) = remote_build(&state, ns0);
+    let out = try_shadow(&state, ns0, &vector(80_000), None);
+    // The new generation fits only by evicting the old one.
+    assert!(out.skipped.is_none(), "{out:?}");
+    assert!(local_bytes(&state, &new0) > 0);
+    let evicted = state.ivf.disk.lock().unwrap().evicted;
+    assert!(
+        evicted > 0 && evicted <= old_bytes,
+        "{evicted} vs {old_bytes}"
+    );
+    // Every other index's local files are where they were.
+    assert_eq!(
+        indexes[1..]
+            .iter()
+            .map(|(_, p, _)| local_bytes(&state, p))
+            .collect::<Vec<_>>(),
+        before_rebuild
+    );
     set_namespace_ivf_enabled_for_tests(None);
 }
 
@@ -675,14 +855,14 @@ fn a_probe_needing_room_never_deletes_files_another_probe_reads() {
     let _g = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
     set_namespace_ivf_enabled_for_tests(Some(true));
     let (state, ns, prefix, index_bytes) = remote_index_state("ivfpin");
-    set_namespace_ivf_enabled_for_tests(Some(true));
     let cap = index_bytes + 1;
     state.ivf.set_config_for_tests(ShadowConfig {
         disk_bytes: cap,
         query_fetch_bytes: u64::MAX / 4,
-        fetch_bytes_per_sec: u64::MAX / 4,
-        ..ShadowConfig::default()
+        ..unpaced()
     });
+    // An older generation (g1) of the same field, superseded once the
+    // current one loads.
     let old_dir = state.data_dir.join("test/ivfpin/ivf/emb/g1");
     std::fs::create_dir_all(&old_dir).unwrap();
     let per = (cap / 2) as usize;
@@ -700,24 +880,25 @@ fn a_probe_needing_room_never_deletes_files_another_probe_reads() {
     let out = try_shadow(&state, &ns, &q, None);
     assert_eq!(out.skipped, Some(SkipReason::Disk), "{out:?}");
     assert!(old.iter().all(|p| p.is_file()), "a pinned file was deleted");
-    assert_eq!(local_bytes(&state, &prefix), 0);
     state.ivf.disk.lock().unwrap().unpin(&old);
     let out = try_shadow(&state, &ns, &q, None);
     assert!(out.skipped.is_none(), "{out:?}");
     assert!(out.hits >= 7, "{out:?}");
     assert!(old.iter().any(|p| !p.exists()), "room was not made");
+    assert!(local_bytes(&state, &prefix) > 0);
     set_namespace_ivf_enabled_for_tests(None);
 }
 
 /// A filter matching fewer documents than the probe would read is scored
 /// exactly from the local segment vectors: no cell file is fetched, and it
-/// finds the served (exact-plan) hits.
+/// finds the served (exact-plan) hits; it is not counted in the probe
+/// recall.
 #[test]
 fn a_selective_filter_is_scored_exactly_without_touching_the_index_cells() {
     let _g = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
     set_namespace_ivf_enabled_for_tests(Some(true));
     let (state, ns, prefix, _) = remote_index_state("ivfexact");
-    set_namespace_ivf_enabled_for_tests(Some(true));
+    state.ivf.set_config_for_tests(unpaced());
     let q = vector(63_000);
     let few: FilterClause = serde_json::from_value(
         serde_json::json!({"terms": {"id": ["d3", "d17", "d250", "d777", "d1100"]}}),
@@ -742,15 +923,15 @@ fn a_selective_filter_is_scored_exactly_without_touching_the_index_cells() {
 }
 
 /// Served search latency with the shadow on but every sample skipped
-/// (budgets exhausted) is the latency with the shadow off: the request
-/// thread only queues the job, and a skip does no I/O.
+/// (share 0) is the latency with the shadow off: the request thread only
+/// queues the job, and a skip does no I/O.
 #[test]
 fn served_latency_with_the_shadow_budget_exhausted_matches_shadow_off() {
     let _g = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
     set_namespace_ivf_enabled_for_tests(Some(true));
     let (state, _ns, prefix, _) = remote_index_state("ivflat");
     state.ivf.set_config_for_tests(ShadowConfig {
-        fetch_bytes_per_sec: 0,
+        io_share: 0.0,
         ..ShadowConfig::default()
     });
     let body = |i: u64| knn_body(&vector(64_000 + i), None);
@@ -783,8 +964,7 @@ fn served_latency_with_the_shadow_budget_exhausted_matches_shadow_off() {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let (queries, skips, _) = state.metrics.ivf_shadow_counts_for_tests();
-        // Done once every submitted job is accounted for.
-        if queries[1] + queries[2] + queries[3] + queries[0] >= 40 || Instant::now() > deadline {
+        if queries[0] + queries[1] + queries[2] + queries[3] >= 40 || Instant::now() > deadline {
             assert_eq!(queries[0], 0, "a shadow ran: {queries:?}");
             assert_eq!(queries[1], 0, "shadow errors: {queries:?}");
             assert_eq!(queries[3], skips.iter().sum::<u64>());

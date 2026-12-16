@@ -47,12 +47,14 @@ plus `+Inf`.
 | `kosha_knn_recall_samples_total` | counter | none | kNN searches re-run exactly in the background to measure recall (#805), at `KOSHA_RECALL_SAMPLE_RATE` (default 0, off) |
 | `kosha_ivf_builds_total` | counter | `outcome` | Namespace vector index builds (G4 step 1, `KOSHA_NAMESPACE_IVF`), `ok` or `error` |
 | `kosha_ivf_shadow_queries_total` | counter | `outcome` | kNN searches replayed on the namespace vector index in the background: `ok`, `error`, `dropped` (queue full, or a search was waiting for a scoring slot), `skipped` (over an I/O budget: nothing ran, see `kosha_ivf_shadow_skips_total`), `unsampled` (not picked by `KOSHA_IVF_SHADOW_SAMPLE_RATE`) |
-| `kosha_ivf_shadow_skips_total` | counter | `reason` | Shadow samples skipped whole. `index_too_large`: index bytes > `KOSHA_IVF_SHADOW_DISK_BYTES`. `query_budget`: the probe's missing cell files > `KOSHA_IVF_SHADOW_QUERY_FETCH_BYTES`. `rate`: the per-second fetch budget is spent. `disk`: the files do not fit beside pinned files and loaded indexes. `not_local`: exact scoring needs segment vectors that are not whole on local disk |
+| `kosha_ivf_shadow_skips_total` | counter | `reason` | Shadow samples skipped whole. `index_too_large`: index bytes > `KOSHA_IVF_SHADOW_DISK_BYTES`. `query_budget`: the probe's missing cell files exceed the sample's fetch budget (transient: it warms, and the budget holds any one cell). `share`: the `KOSHA_IVF_SHADOW_IO_SHARE` wait after earlier samples has not passed (by time, not by query: unbiased). `disk`: the files do not fit beside current indexes' and pinned files. `not_local`: exact scoring needs segment vectors that are not whole on local disk |
 | `kosha_ivf_shadow_exact_queries_total` | counter | none | Shadow samples whose filter matched fewer documents than the probe would read in bytes (`matched x 4d <= entries x (12 + d) + rescored x 4d`), scored exactly from local vectors instead of probing |
 | `kosha_ivf_shadow_warmed_bytes_total` | counter | none | Index bytes fetched after a skipped probe (within both budgets), so later probes of the same cells fit |
-| `kosha_ivf_shadow_evicted_bytes_total` | counter | none | Local shadow index bytes deleted to make room. Only unpinned files of indexes no longer loaded |
-| `kosha_ivf_shadow_hits_total` | counter | none | Served kNN hits the shadow probe also returned; `/ kosha_ivf_shadow_served_total` = shadow recall vs served |
-| `kosha_ivf_shadow_served_total` | counter | none | Served kNN hits compared by shadow probes |
+| `kosha_ivf_shadow_evicted_bytes_total` | counter | none | Local shadow index bytes deleted to make room. Only unpinned files of superseded index generations |
+| `kosha_ivf_shadow_hits_total` | counter | none | Served kNN hits the shadow index probe also returned, **probe samples only**; `/ kosha_ivf_shadow_served_total` = the index's recall vs served |
+| `kosha_ivf_shadow_exact_hits_total` | counter | none | Served kNN hits the exact-scored shadow samples also returned (selective filters; ~1 by construction, kept apart from the probe recall) |
+| `kosha_ivf_shadow_exact_served_total` | counter | none | Served kNN hits compared by exact-scored shadow samples |
+| `kosha_ivf_shadow_served_total` | counter | none | Served kNN hits compared by shadow index probes (probe samples only) |
 | `kosha_ivf_shadow_entries_scanned_total` | counter | none | Index entries shadow probes scanned |
 | `kosha_ivf_shadow_bytes_scanned_total` | counter | none | Index bytes shadow probes read (i8 entries + f32 rescore) |
 | `kosha_ivf_shadow_clusters_probed_total` | counter | none | Fine clusters shadow probes scanned |

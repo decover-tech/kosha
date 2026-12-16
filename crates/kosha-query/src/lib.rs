@@ -8660,6 +8660,12 @@ impl Searcher {
         busy
     }
 
+    /// Filter-passing documents at or below which a filtered kNN query is
+    /// answered exactly ([`Self::with_knn_exact_policy`]); 0 = never.
+    pub fn knn_exact_threshold(&self) -> usize {
+        self.knn_exact_threshold
+    }
+
     /// Overrides when a filtered kNN query is answered exactly rather than
     /// by probing (#252): at or below `threshold` filter-passing documents
     /// namespace-wide, or in a segment where at most `fraction` of the

@@ -774,6 +774,8 @@ struct IvfMetrics {
     /// By [`crate::namespace_ivf::SkipReason::ALL`].
     shadow_skips: [Counter; 5],
     shadow_exact: Counter,
+    shadow_exact_hits: Counter,
+    shadow_exact_served: Counter,
     shadow_warmed_bytes: Counter,
     shadow_evicted_bytes: Counter,
     shadow_hits: Counter,
@@ -835,11 +837,19 @@ impl IvfMetrics {
         };
         let shadow_hits = c(
             "kosha_ivf_shadow_hits",
-            "Served kNN hits the shadow probe also returned",
+            "Served kNN hits the shadow index probe also returned (probe samples only: the IVF recall)",
         );
         let shadow_served = c(
             "kosha_ivf_shadow_served",
-            "Served kNN hits compared by shadow probes",
+            "Served kNN hits compared by shadow index probes (probe samples only)",
+        );
+        let shadow_exact_hits = c(
+            "kosha_ivf_shadow_exact_hits",
+            "Served kNN hits the exact-scored shadow samples also returned",
+        );
+        let shadow_exact_served = c(
+            "kosha_ivf_shadow_exact_served",
+            "Served kNN hits compared by exact-scored shadow samples",
         );
         let shadow_entries = c(
             "kosha_ivf_shadow_entries_scanned",
@@ -901,6 +911,8 @@ impl IvfMetrics {
             shadow_queries,
             shadow_skips,
             shadow_exact,
+            shadow_exact_hits,
+            shadow_exact_served,
             shadow_warmed_bytes,
             shadow_evicted_bytes,
             shadow_hits,
@@ -1186,8 +1198,19 @@ impl Metrics {
     ) {
         let m = &self.ivf;
         m.shadow_queries[0].inc();
-        m.shadow_hits.inc_by(out.hits as u64);
-        m.shadow_served.inc_by(out.served as u64);
+        // Recall by plan: exact samples score every match (recall ~1 by
+        // construction) and must not inflate the index probe's ratio.
+        match out.plan {
+            "probe" => {
+                m.shadow_hits.inc_by(out.hits as u64);
+                m.shadow_served.inc_by(out.served as u64);
+            }
+            "exact" => {
+                m.shadow_exact_hits.inc_by(out.hits as u64);
+                m.shadow_exact_served.inc_by(out.served as u64);
+            }
+            _ => {}
+        }
         m.shadow_entries.inc_by(out.stats.entries_scanned as u64);
         m.shadow_bytes.inc_by(out.stats.bytes_scanned);
         m.shadow_clusters.inc_by(out.stats.clusters_probed as u64);
