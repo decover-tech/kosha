@@ -62,11 +62,17 @@
 //! **Job bound (phase G: inputs streamed,** `BulkPolicy::streamed_job_bytes`
 //! set by the server when it streams). Sorted inputs are read by range and
 //! each output leaves the disk once uploaded, so a job holds one output plus
-//! its windows: the bound becomes time (the publish deadline at the measured
-//! merge rate, [`crate::stream_merge::streamed_job_bytes`]) and the fan-in
-//! cap. It applies only when a job's local need, `S + MAX_FAN_IN x 4 x W`,
-//! fits its share of scratch; inputs that are read hydrated (legacy rewrite,
-//! a Z-order key's quantile-sampling job) keep the phase-1 bound.
+//! its windows: the bound becomes the size trigger θ (user decision 12-16:
+//! a job reads at most what one bulk of a due range reads, ~19 min at
+//! 43 MB/s for θ = 50 GB), within the time bound (the publish deadline at
+//! the measured merge rate, [`crate::stream_merge::streamed_job_bytes`]) and
+//! the fan-in cap. A longer job holds the namespace's one compactor while
+//! flushes queue in level 0 (Haven-shard sim: a 200 GB runs-merge took the
+//! peak to 269 segments). A runs-merge over θ waits, as in phase 1
+//! (bounded runs-merge units are phase H); level 0 always drains. It
+//! applies only when a job's local need, `S + MAX_FAN_IN x 4 x W`, fits its
+//! share of scratch; inputs read hydrated (legacy rewrite, a Z-order key's
+//! quantile-sampling job) keep the phase-1 bound.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -240,7 +246,7 @@ pub struct BulkJob {
 pub struct BulkShape {
     /// Input bytes of one merge of sorted inputs: scratch / (2 x
     /// concurrency), unbounded when the scratch size is unknown; with
-    /// streaming (phase G), `BulkPolicy::streamed_job_bytes`.
+    /// streaming (phase G), θ within `BulkPolicy::streamed_job_bytes`.
     pub job_max: u64,
     /// Input bytes of one merge whose inputs are read hydrated (legacy
     /// rewrite, re-sorting for quantiles): the phase-1 bound.
@@ -285,7 +291,7 @@ impl BulkShape {
                     .scratch_bytes
                     .is_none_or(|s| s / jobs >= streamed_need) =>
             {
-                t
+                t.min(policy.layout.bulk.size_trigger_bytes.max(1))
             }
             _ => hydrated_max,
         };

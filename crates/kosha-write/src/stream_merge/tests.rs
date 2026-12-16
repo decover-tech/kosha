@@ -670,6 +670,7 @@ fn a_crash_with_uploaded_unpublished_outputs_leaves_orphans_and_the_redo_publish
 #[test]
 fn streamed_job_bound_applies_when_one_output_and_windows_fit_scratch() {
     let mut p = policy();
+    p.layout.bulk.size_trigger_bytes = 50_000_000_000;
     p.max_merged_segment_bytes = 5 << 30;
     p.layout.concurrency = 2;
     p.layout.scratch_bytes = Some(20_000_000_000);
@@ -677,14 +678,18 @@ fn streamed_job_bound_applies_when_one_output_and_windows_fit_scratch() {
     assert_eq!(hydrated.job_max, 5_000_000_000);
     p.layout.bulk.streamed_job_bytes = Some(streamed_job_bytes(Duration::from_secs(86_400)));
     let streamed = BulkShape::of(&p);
-    assert_eq!(streamed.job_max, 12 * 3600 * 43_000_000);
+    // θ (default 50 GB) within the time bound (1.86 TB).
+    assert_eq!(streamed.job_max, 50_000_000_000);
+    p.layout.bulk.size_trigger_bytes = 3_000_000_000_000;
+    assert_eq!(BulkShape::of(&p).job_max, 12 * 3600 * 43_000_000);
+    p.layout.bulk.size_trigger_bytes = 50_000_000_000;
     assert_eq!(streamed.hydrated_max, 5_000_000_000);
     // 8 GB scratch, 2 jobs: 4 GB each < 5 GiB + 0.5 GiB of windows.
     p.layout.scratch_bytes = Some(8_000_000_000);
     assert_eq!(BulkShape::of(&p).job_max, 2_000_000_000);
-    // Unknown scratch: the time bound.
+    // Unknown scratch: θ.
     p.layout.scratch_bytes = None;
-    assert_eq!(BulkShape::of(&p).job_max, 12 * 3600 * 43_000_000);
+    assert_eq!(BulkShape::of(&p).job_max, 50_000_000_000);
 }
 
 #[test]

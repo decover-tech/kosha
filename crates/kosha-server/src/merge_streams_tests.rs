@@ -110,7 +110,7 @@ fn indexer_node(s3: &FakeS3, manifest: &kosha_core::Manifest) -> Arc<AppState> {
     state
 }
 
-/// One bulk of every run: the size trigger set below the data, outputs cut
+/// One bulk of every run: the size trigger set at the data, outputs cut
 /// at a third of it.
 fn pass(state: &AppState) -> Result<compaction_sched::PassOutcome, PassError> {
     let total: u64 = state
@@ -123,7 +123,9 @@ fn pass(state: &AppState) -> Result<compaction_sched::PassOutcome, PassError> {
         .sum();
     let mut opts = compact_options(state, kosha_write::CompactMode::Tiered, None, None);
     opts.policy.layout = kosha_write::layout_compaction::LayoutPolicy::bulk_on();
-    opts.policy.layout.bulk.size_trigger_bytes = 1;
+    // θ = the namespace's bytes: the one key range is due, and (job
+    // bound = θ when streaming) every run fits one job.
+    opts.policy.layout.bulk.size_trigger_bytes = total;
     opts.policy.max_merged_segment_bytes = total / 3;
     compaction_pass(state, &ns(), opts, "stream-test")
 }

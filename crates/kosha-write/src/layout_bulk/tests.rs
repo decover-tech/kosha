@@ -639,6 +639,20 @@ impl World {
 /// and end with level 0 drained below the triggers (empty when cold).
 #[test]
 fn random_bulk_states_at_prod_limits_always_settle() {
+    random_bulk_states_settle(None);
+}
+
+/// The same with streamed inputs (phase G): job bound θ (50 GB) instead of
+/// scratch / (2 x jobs); a runs-merge over θ waits, every range still
+/// drains.
+#[test]
+fn random_bulk_states_with_streamed_inputs_at_prod_limits_always_settle() {
+    random_bulk_states_settle(Some(crate::stream_merge::streamed_job_bytes(
+        std::time::Duration::from_secs(24 * 3600),
+    )));
+}
+
+fn random_bulk_states_settle(streamed: Option<u64>) {
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     let bpd = 25_000_000u64;
     let (mut cases, mut plans_max, mut gens_waiting) = (0, 0, 0);
@@ -650,6 +664,7 @@ fn random_bulk_states_at_prod_limits_always_settle() {
         layout.concurrency = conc;
         layout.bulk.size_trigger_bytes = DEFAULT_SIZE_TRIGGER_BYTES;
         layout.bulk.cold_before_version = cold.then_some(u64::MAX);
+        layout.bulk.streamed_job_bytes = streamed;
         let policy = CompactionPolicy {
             max_mergeable_docs: 0,
             max_segments_per_merge: 128,
@@ -661,6 +676,17 @@ fn random_bulk_states_at_prod_limits_always_settle() {
         };
         let opts = CompactOptions::tiered(policy.clone());
         let shape = BulkShape::of(&policy);
+        if streamed.is_some() {
+            // θ when one 5 GiB output + 0.5 GiB of windows fit a job's
+            // share of scratch (1 or 2 jobs); else the phase-1 bound.
+            let fits = 20_000_000_000 / conc as u64 >= (5u64 << 30) + (512 << 20);
+            let want = if fits {
+                DEFAULT_SIZE_TRIGGER_BYTES
+            } else {
+                shape.hydrated_max
+            };
+            assert_eq!(shape.job_max, want, "{conc} jobs");
+        }
         let mut w = World::new(bpd);
         let seg_keys = |rng: &mut Rng, lo: u64, hi: u64| {
             let bytes = 25_000_000 + rng.next() % 7_000_000_000;

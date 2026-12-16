@@ -2448,18 +2448,6 @@ pub(crate) mod wa_sim {
                 report(&format!("{gb} GB {name}"), &simulate(&cfg));
             }
         }
-        // The trade-off a runs-merge's size makes: one job holds the
-        // namespace's compactor for bytes / 43 MB/s while flushes queue in
-        // level 0. Not a default: the user's decision (handoff).
-        for cap_gb in [100u64, 50] {
-            report(
-                &format!("472 GB bulk P2 streamed, job bound {cap_gb} GB"),
-                &simulate(&SimCfg {
-                    streamed: Some(cap_gb * 1_000_000_000),
-                    ..SimCfg::prod(bulk, 9440)
-                }),
-            );
-        }
         report(
             "1M bulk streamed, cold 30 s, 4 GiB scratch",
             &simulate(&SimCfg {
