@@ -322,6 +322,24 @@ impl ClusterIndex {
         build::build(vectors, config)
     }
 
+    /// Builds an index over `vectors` from given start centroids instead of
+    /// bisection: every vector goes to its exact nearest start centroid
+    /// (one k-means assignment step from a good start), centroids become
+    /// member means (empty ones are dropped), `refine_rounds` rounds of the
+    /// build's own refinement follow (as `build_refine_rounds` in
+    /// [`Self::build`]), and [`Self::rebalance`] restores the size bounds.
+    /// Cost of the assignment: vectors x centroids x dim multiply-adds.
+    /// Without start centroids (or none of `config.dim`), builds as
+    /// [`Self::build_owned`].
+    pub fn build_from_centroids(
+        vectors: Vec<(u32, Vec<f32>)>,
+        start: Vec<Vec<f32>>,
+        refine_rounds: usize,
+        config: ClusterIndexConfig,
+    ) -> Result<Self, VectorIndexError> {
+        build::build_from_centroids(vectors, start, refine_rounds, config)
+    }
+
     /// LIRE's Insert: append to the nearest posting, splitting it if that
     /// overflows `max_posting_size`.
     pub fn insert(&mut self, id: u32, vector: Vec<f32>) -> Result<(), VectorIndexError> {
@@ -1027,6 +1045,49 @@ mod tests {
             err,
             VectorIndexError::InvalidConfig("min_posting_size must be > 0")
         );
+    }
+
+    /// Phase E: from the true cluster centres every vector lands in its own
+    /// cluster's posting (exact nearest), sizes end inside the bounds, every
+    /// id once; without start centroids it builds as `build_owned`.
+    #[test]
+    fn build_from_centroids_assigns_to_the_nearest_start() {
+        let dim = 8;
+        let centres: Vec<Vec<f32>> = (0..4)
+            .map(|c| {
+                (0..dim)
+                    .map(|i| if i == c * 2 { 1.0 } else { 0.0 })
+                    .collect()
+            })
+            .collect();
+        let mut vectors = Vec::new();
+        for id in 0..400u32 {
+            let c = (id % 4) as usize;
+            let v: Vec<f32> = centres[c]
+                .iter()
+                .enumerate()
+                .map(|(i, x)| x + 0.01 * ((id as usize * 7 + i) % 5) as f32)
+                .collect();
+            vectors.push((id, v));
+        }
+        let cfg = ClusterIndexConfig::new(dim);
+        let idx =
+            ClusterIndex::build_from_centroids(vectors.clone(), centres.clone(), 2, cfg.clone())
+                .unwrap();
+        assert_eq!(idx.len(), 400);
+        let snap = idx.into_snapshot();
+        for p in &snap {
+            assert!(p.entries.len() <= cfg.max_posting_size);
+            let first = p.entries[0].0 % 4;
+            assert!(
+                p.entries.iter().all(|(id, _)| id % 4 == first),
+                "pure postings"
+            );
+        }
+        let n: usize = snap.iter().map(|p| p.entries.len()).sum();
+        assert_eq!(n, 400);
+        let plain = ClusterIndex::build_from_centroids(vectors, Vec::new(), 2, cfg).unwrap();
+        assert_eq!(plain.len(), 400);
     }
 
     #[test]

@@ -381,18 +381,18 @@ pub struct CompactResult {
     pub vector_seeding: Option<VectorSeeding>,
 }
 
-/// Vector index builds of one clustered merge's outputs, summed over its
-/// vector columns (phase E).
+/// Vector index builds of one clustered merge's outputs, one count per
+/// output column (phase E).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct VectorSeeding {
-    /// Column builds seeded from input postings (LIRE).
-    pub seeded: usize,
-    /// Column builds clustered from scratch.
-    pub reclustered: usize,
-    /// Input postings that seeded an output / that did not (the output was
-    /// not their majority owner).
-    pub postings_kept: usize,
-    pub postings_skipped: usize,
+    /// Built from start centroids (the inputs' centroids, every vector at
+    /// its exact nearest, refined).
+    pub centroids: usize,
+    /// Clustered from scratch (inputs too small, or under half the column
+    /// covered by inputs large enough).
+    pub scratch: usize,
+    /// Any other build (LIRE, rebuild).
+    pub other: usize,
 }
 
 impl CompactResult {

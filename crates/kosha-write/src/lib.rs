@@ -8980,54 +8980,75 @@ fn seed_merged_vector_index(
     }
 }
 
-/// Of one clustered (multi-output) merge input, how many vector postings
-/// seeded the output at hand and how many were left out
-/// ([`seed_output_vector_index`]).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct OutputSeedShare {
-    pub kept: usize,
-    pub skipped: usize,
+/// A clustered merge input contributes start centroids to an output only
+/// when its vector column holds at least this many vectors (8 x
+/// [`kosha_segment::LIRE_ADOPT_MIN_VECTORS`], >= ~64 postings). A
+/// flush-sized input's postings each mix many of the data's clusters, so
+/// its centroids are poor starts (harness, 100K, 256 clusters: L0 -> L1
+/// from 1-1.5K-vector flushes seeded by their centroids 0.53 recall@5%,
+/// from scratch 0.68); an output mostly fed by such inputs is clustered
+/// from scratch.
+pub(crate) const CENTROID_SEED_MIN_SOURCE_VECTORS: u64 =
+    8 * kosha_segment::LIRE_ADOPT_MIN_VECTORS as u64;
+
+/// Start centroids for one vector column of one clustered merge output,
+/// gathered over its contributors ([`collect_output_centroids`]).
+#[derive(Debug, Default)]
+pub(crate) struct OutputCentroids {
+    /// (members of the posting in this output, its centroid), pruned to
+    /// the `nlist` heaviest.
+    candidates: Vec<(usize, Vec<f32>)>,
+    nlist: usize,
+    /// Vectors of this output held by the contributing (large enough)
+    /// inputs' postings.
+    covered: usize,
 }
 
-/// A posting seeds a clustered merge output only when the output is its
-/// **majority owner**: strictly more than half of its live members land in
-/// it. So a posting seeds at most one output, and only one whose members
-/// it mostly still describes (its centroid recomputed over most of its
-/// points); a posting scattered across outputs leaves its members to be
-/// re-clustered with the output's other vectors.
-fn output_owns_posting(inside: usize, live: usize) -> bool {
-    inside * 2 > live
+impl OutputCentroids {
+    fn prune(&mut self) {
+        self.candidates
+            .sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.len().cmp(&b.1.len())));
+        self.candidates.truncate(self.nlist);
+    }
+
+    /// The start centroids (heaviest first) and the covered count.
+    pub(crate) fn finish(mut self) -> (Vec<Vec<f32>>, usize) {
+        self.prune();
+        (
+            self.candidates.into_iter().map(|(_, c)| c).collect(),
+            self.covered,
+        )
+    }
 }
 
-/// [`seed_merged_vector_index`] for one output of a clustered merge (G2,
-/// several outputs cut by key). `global[old_doc_seq]` is the doc's position
-/// in the merge's global sequence (`u32::MAX` = not copied, or not reached
-/// yet: outputs are finalized while the merge runs); the output holds
-/// `start..end`. `dead` are the input's tombstoned doc_seqs: a posting's
-/// live members are those not in it. A key unrelated to the inputs' contents splits every
-/// input posting about 1/m across m outputs; seeding each output from
-/// those thin, re-centred postings gave worse partitions than a plain
-/// merge (diag-filtered-knn-c §2, docs/posting 66-70 vs 83-86, recall
-/// 0.740 vs 0.792 at 300K). So only postings this output is the majority
-/// owner of ([`output_owns_posting`]) seed it (a key aligned with the inputs keeps them whole, as a plain
-/// merge does); the members of the others are left to the writer, which
-/// absorbs them one by one or, when most of the column is uncovered,
-/// clusters the output from scratch (bounded: one output, at most the
-/// level's segment size).
-pub(crate) fn seed_output_vector_index(
+/// Phase E: start centroids for one output of a clustered merge (G2,
+/// several outputs cut by key), from one contributing input.
+/// `global[old_doc_seq]` is the doc's position in the merge's global
+/// sequence (`u32::MAX` = not copied, or not reached yet); the output
+/// holds `start..end`.
+///
+/// Each of the input's postings with members in this output offers its
+/// centroid, weighted by those members; per column only the `nlist =
+/// ceil(output docs / target_posting_size)` heaviest are kept (bounded:
+/// at most 2 x nlist x dim floats held while gathering). The writer then
+/// assigns every output vector to its exact nearest start centroid and
+/// refines ([`kosha_segment::SegmentWriter::seed_vector_centroids`]).
+/// Unlike seeding by membership, nothing depends on how a posting's
+/// members split across outputs, so a key unrelated to the vectors costs
+/// no partition quality (diag-layout-knn-recall §4/§7). Inputs under
+/// [`CENTROID_SEED_MIN_SOURCE_VECTORS`] offer nothing.
+pub(crate) fn collect_output_centroids(
     reader: &kosha_segment::SegmentReader,
     global: &[u32],
-    dead: Option<&std::collections::HashSet<u32>>,
     start: u32,
     end: u32,
-    writer: &mut kosha_segment::SegmentWriter,
-) -> OutputSeedShare {
-    let mut share = OutputSeedShare::default();
+    acc: &mut HashMap<String, OutputCentroids>,
+) {
     let Some(fields) = reader.footer().vector_fields.clone() else {
-        return share;
+        return;
     };
     for meta in fields {
-        if !meta.offsets || (meta.count as usize) < kosha_segment::LIRE_ADOPT_MIN_VECTORS {
+        if !meta.offsets || (meta.count as u64) < CENTROID_SEED_MIN_SOURCE_VECTORS {
             continue;
         }
         let layout = match reader.vector_posting_layout(&meta.name) {
@@ -9036,47 +9057,37 @@ pub(crate) fn seed_output_vector_index(
             Err(e) => {
                 eprintln!(
                     "WARN: compaction: cannot read the vector postings of {} field '{}' ({e}) \
-                     — its vectors are re-clustered instead",
+                     — its centroids are not used",
                     reader.segment_dir().display(),
                     meta.name
                 );
                 continue;
             }
         };
-        let mut seeds = Vec::new();
+        let target = kosha_segment::vector_target_posting_size(layout.dim).max(1);
+        let slot = acc
+            .entry(meta.name.clone())
+            .or_insert_with(|| OutputCentroids {
+                nlist: ((end - start) as usize).div_ceil(target).max(1),
+                ..OutputCentroids::default()
+            });
         for p in layout.postings {
-            let before = p.doc_seqs.len();
-            let live = p
+            let inside = p
                 .doc_seqs
                 .iter()
-                .filter(|s| dead.is_none_or(|d| !d.contains(s)))
-                .count();
-            let doc_seqs: Vec<u32> = p
-                .doc_seqs
-                .into_iter()
-                .filter_map(|old| global.get(old as usize).copied())
+                .filter_map(|&old| global.get(old as usize).copied())
                 .filter(|&g| g != u32::MAX && g >= start && g < end)
-                .map(|g| g - start)
-                .collect();
-            if doc_seqs.is_empty() {
+                .count();
+            if inside == 0 {
                 continue;
             }
-            if !output_owns_posting(doc_seqs.len(), live) {
-                share.skipped += 1;
-                continue;
+            slot.covered += inside;
+            slot.candidates.push((inside, p.centroid));
+            if slot.candidates.len() >= 2 * slot.nlist {
+                slot.prune();
             }
-            share.kept += 1;
-            seeds.push(kosha_segment::VectorSeedPosting {
-                centroid: p.centroid,
-                dropped: before - doc_seqs.len(),
-                doc_seqs,
-            });
-        }
-        if !seeds.is_empty() {
-            writer.seed_vector_postings_with_reference(&meta.name, seeds, meta.radius_reference);
         }
     }
-    share
 }
 
 fn segment_flush_counter(segment_id: &SegmentId) -> Option<u64> {

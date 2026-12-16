@@ -701,7 +701,7 @@ impl XorShift {
 /// tester corpus draws each vector's cluster iid among 256 centres).
 fn mixture_point(centres: &[Vec<f32>], rng: &mut XorShift) -> Vec<f32> {
     let c = &centres[(rng.unit() * centres.len() as f32) as usize % centres.len()];
-    c.iter().map(|x| x + (rng.unit() * 2.0 - 1.0)).collect()
+    c.iter().map(|x| x + (rng.unit() * 3.2 - 1.6)).collect()
 }
 
 fn cos(a: &[f32], b: &[f32]) -> f64 {
@@ -711,34 +711,74 @@ fn cos(a: &[f32], b: &[f32]) -> f64 {
     dot / (na * nb)
 }
 
-/// What one merged namespace gives: outputs, mean recall@10, and (for a
-/// clustered merge) how the outputs' vector indexes were built.
-struct Merged {
-    outputs: usize,
-    recall: f64,
-    seeding: Option<kosha_write::VectorSeeding>,
+fn vcentres() -> Vec<Vec<f32>> {
+    let mut crng = XorShift(0xC0FF_EE11);
+    (0..VCENTRES)
+        .map(|_| (0..VDIM).map(|_| crng.unit() * 2.0 - 1.0).collect())
+        .collect()
 }
 
-/// 4 flushes of 2,000 docs (each input seeds: >= 1,024 vectors) with a
-/// layout key `k`, merged in one job: plainly (layout off, one output), or
-/// by the clustered kernel into 4 key-range outputs with the vector index
-/// seeded (`lire`) or clustered from scratch (`rebuild`). `aligned_pct` of
-/// each flush's docs get a key in that flush's quarter of the key space
-/// (so they land in "its" output), the rest a uniform key: 0 = a key
-/// unrelated to the inputs. Recall@10 at `num_candidates` (1 = the 5%
-/// probe floor).
-fn merged_knn(
-    clustered: bool,
-    mode: kosha_segment::VectorCompactionMode,
-    aligned_pct: u32,
+/// Mean recall@10 of `queries` over the namespace at `num_candidates` (1 =
+/// the 5% probe floor), against brute force over `live`.
+fn knn_recall(
+    dir: &std::path::Path,
+    ns: &NamespaceId,
+    m: &Manifest,
+    live: &[(String, Vec<f32>)],
+    queries: &[Vec<f32>],
     num_candidates: u32,
+) -> f64 {
+    let searcher = Searcher::new(dir.to_path_buf());
+    let mut total = 0.0;
+    for q in queries {
+        let mut truth: Vec<(&str, f64)> = live
+            .iter()
+            .map(|(id, v)| (id.as_str(), cos(q, v)))
+            .collect();
+        truth.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+        let truth: std::collections::HashSet<&str> =
+            truth[..10].iter().map(|(id, _)| *id).collect();
+        let q: SearchQuery = serde_json::from_value(serde_json::json!({
+            "query_text": "",
+            "max_results": 10,
+            "knn": {"field": "emb", "vector": q, "k": 10, "num_candidates": num_candidates},
+        }))
+        .unwrap();
+        let r = searcher.search(ns, m, &q, Some(&m.tombstones)).unwrap();
+        total += r
+            .results
+            .iter()
+            .filter(|d| truth.contains(d.doc_id.0.as_str()))
+            .count() as f64
+            / 10.0;
+    }
+    total / queries.len() as f64
+}
+
+/// Flushes of 10,000 docs (64-d, 256 overlapping centres; each input
+/// large enough to offer centroids) with a layout key `k` unrelated to the
+/// vectors and to arrival.
+///
+/// - `clustered == false`: main's normal merge (layout off, `full`, one
+///   output seeded from the inputs' postings), after the same flushes.
+/// - `clustered == true`: 4 flushes are cut by the clustered kernel into 4
+///   key-range outputs (L1); then `rewrites` times one more full-range
+///   flush lands and everything is rewritten into the next level with a
+///   different output count (3, 5, 4, ...), so every rewrite re-cuts every
+///   segment across outputs, as levelled merges of overlapping ranges do.
+///
+/// Returns (segments, recall at the 5% floor, recall at 50 candidates, the
+/// last clustered merge's build counts).
+fn knn_after_merges(
+    clustered: bool,
+    rewrites: usize,
     seed: u64,
     queries: &[Vec<f32>],
-) -> Merged {
+) -> (usize, f64, f64, Option<kosha_write::VectorSeeding>) {
+    use kosha_write::layout_compaction::{PlanKind, PlanLayout};
     columnar();
-    let dir = temp_dir(&format!("knn-{clustered}-{mode:?}-{aligned_pct}-{seed}"));
+    let dir = temp_dir(&format!("knn-rw-{clustered}-{rewrites}-{seed}"));
     let ns = NamespaceId("kv".into());
-    let flush_docs = 2_000u64;
     let mut p = policy(if clustered {
         LayoutPolicy::on()
     } else {
@@ -756,168 +796,125 @@ fn merged_knn(
     let centres = vcentres();
     let mut rng = XorShift(0x1234_5678 ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
     let mut live: Vec<(String, Vec<f32>)> = Vec::new();
-    for f in 0..4u64 {
+    let flush_docs = 10_000u64;
+    let mut flushed = 0u64;
+    let mut flush = |idx: &Indexer, live: &mut Vec<(String, Vec<f32>)>, rng: &mut XorShift| {
         let docs: Vec<Document> = (0..flush_docs)
             .map(|i| {
-                let id = f * flush_docs + i;
-                let v = mixture_point(&centres, &mut rng);
+                let id = flushed * flush_docs + i;
+                let v = mixture_point(&centres, rng);
                 live.push((format!("d{id}"), v.clone()));
-                let k = if rng.unit() * 100.0 < aligned_pct as f32 {
-                    f as u32 * 250 + (rng.unit() * 250.0) as u32 % 250
-                } else {
-                    (rng.unit() * 1000.0) as u32 % 1000
-                };
                 Document {
                     id: DocumentId(format!("d{id}")),
                     fields: vec![
                         Field::text("body", format!("doc {id}")),
-                        Field::keyword("k", format!("k{k:04}")),
+                        Field::keyword("k", format!("k{:05}", (rng.unit() * 100_000.0) as u32)),
                         Field::vector("emb", v),
                     ],
                 }
             })
             .collect();
+        flushed += 1;
         idx.index_documents(ns.clone(), docs).unwrap();
         idx.flush_namespace(&ns).unwrap();
+    };
+    for _ in 0..4 {
+        flush(&idx, &mut live, &mut rng);
     }
-    let before = idx.manifest(&ns).unwrap();
-    assert_eq!(before.segments.len(), 4);
-    let opts = if clustered {
-        // Outputs of a quarter of the inputs: 4 key ranges.
-        let total: u64 = before.segments.iter().filter_map(|e| e.size_bytes).sum();
-        p.max_merged_segment_bytes = total / 4 + 1;
-        CompactOptions::tiered(p)
-    } else {
-        CompactOptions::full()
-    }
-    .with_vector_index(mode);
-    let r = idx.compact_namespace_with_options(&ns, opts).unwrap();
-    assert!(r.merged);
-    let m = idx.manifest(&ns).unwrap();
+    let mut seeding = None;
     if clustered {
-        assert!(m
-            .segments
-            .iter()
-            .all(|e| e.level.as_ref().is_some_and(|t| t.level == 1)));
+        let outputs = [4u64, 3, 5, 4, 3, 5];
+        for step in 0..=rewrites {
+            if step > 0 {
+                flush(&idx, &mut live, &mut rng);
+            }
+            let level = step as u8 + 1;
+            let m = idx.manifest(&ns).unwrap();
+            let epoch = m.schema.as_ref().unwrap().layout.as_ref().unwrap().epoch;
+            let total: u64 = m.segments.iter().filter_map(|e| e.size_bytes).sum();
+            let plan = kosha_write::MergePlan {
+                inputs: m.segments.clone(),
+                layout: Some(PlanLayout {
+                    kind: PlanKind::Merge,
+                    epoch,
+                    target_level: level,
+                    target_bytes: total / outputs[step % outputs.len()] + 1,
+                }),
+            };
+            let r = idx.compact_planned(&ns, &plan).unwrap();
+            assert!(r.merged);
+            seeding = r.vector_seeding;
+            let m = idx.manifest(&ns).unwrap();
+            assert!(m
+                .segments
+                .iter()
+                .all(|e| e.level.as_ref().is_some_and(|t| t.level == level)));
+        }
+    } else {
+        for _ in 0..rewrites {
+            flush(&idx, &mut live, &mut rng);
+        }
+        let r = idx
+            .compact_namespace_with_options(
+                &ns,
+                CompactOptions::full().with_vector_index(kosha_segment::VectorCompactionMode::Lire),
+            )
+            .unwrap();
+        assert!(r.merged);
     }
-    let searcher = Searcher::new(dir.clone());
-    let mut total = 0.0;
-    for q in queries {
-        let mut truth: Vec<(&str, f64)> = live
-            .iter()
-            .map(|(id, v)| (id.as_str(), cos(q, v)))
-            .collect();
-        truth.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
-        let truth: std::collections::HashSet<&str> =
-            truth[..10].iter().map(|(id, _)| *id).collect();
-        let q: SearchQuery = serde_json::from_value(serde_json::json!({
-            "query_text": "",
-            "max_results": 10,
-            "knn": {"field": "emb", "vector": q, "k": 10, "num_candidates": num_candidates},
-        }))
-        .unwrap();
-        let r = searcher.search(&ns, &m, &q, Some(&m.tombstones)).unwrap();
-        total += r
-            .results
-            .iter()
-            .filter(|d| truth.contains(d.doc_id.0.as_str()))
-            .count() as f64
-            / 10.0;
-    }
+    let m = idx.manifest(&ns).unwrap();
+    let floor = knn_recall(&dir, &ns, &m, &live, queries, 1);
+    let wide = knn_recall(&dir, &ns, &m, &live, queries, 50);
     let _ = std::fs::remove_dir_all(&dir);
-    Merged {
-        outputs: m.segments.len(),
-        recall: total / queries.len() as f64,
-        seeding: r.vector_seeding,
-    }
+    (m.segments.len(), floor, wide, seeding)
 }
 
-fn vcentres() -> Vec<Vec<f32>> {
-    let mut crng = XorShift(0xC0FF_EE11);
-    (0..VCENTRES)
-        .map(|_| (0..VDIM).map(|_| crng.unit() * 2.0 - 1.0).collect())
-        .collect()
-}
-
-/// diag-filtered-knn-c §2 mechanism 1. A clustered merge seeds an output
-/// only from input postings it is the majority owner of (> 50% of their
-/// live members land in it).
-///
-/// - Key unrelated to the inputs: every posting splits ~1/4 across the 4
-///   outputs, so none seeds and each output is clustered from scratch; its
-///   recall equals the same merge with `KOSHA_VECTOR_COMPACTION=rebuild`
-///   (same 4 segments). The previous seeding (every posting, thinned and
-///   re-centred) lost recall against rebuild — the neuter
-///   `output_owns_posting = inside > 0` fails this test.
-/// - Key 75% aligned with the inputs (each input's postings land ~81% in
-///   one output): those postings seed (asserted from the build counts) and
-///   recall stays within noise of rebuild — a threshold that refused them
-///   (e.g. > 90%) would fail the seeded-count assertion.
-/// - A plain merge (one segment) is reported and asserted separately: one
-///   segment is probed differently at the 5% floor, so it is not the
-///   comparator for partition quality.
+/// diag-layout-knn-recall: a clustered merge builds each output's vector
+/// index from the contributors' centroids (every vector at its exact
+/// nearest, refined), not from their postings' memberships. With a key
+/// unrelated to the vectors, recall after 1 + 3 successive clustered
+/// rewrites stays within noise of main's normal merge of the same data
+/// (and no output takes another path).
 #[test]
-fn clustered_merge_knn_recall_matches_rebuild() {
-    use kosha_segment::VectorCompactionMode::{Lire, Rebuild};
+fn clustered_rewrites_keep_knn_recall_of_a_normal_merge() {
     let mut qrng = XorShift(0xABCD_EF01);
     let centres = vcentres();
     let queries: Vec<Vec<f32>> = (0..150)
         .map(|_| mixture_point(&centres, &mut qrng))
         .collect();
     let datasets = 2u64;
-    let mean = |f: &dyn Fn(u64) -> Merged| -> (f64, Vec<Merged>) {
-        let runs: Vec<Merged> = (0..datasets).map(f).collect();
-        (
-            runs.iter().map(|r| r.recall).sum::<f64>() / datasets as f64,
-            runs,
-        )
-    };
-    // Noise: two from-scratch clusterings of the same data differ by about
-    // a point of recall@10 (lire_compaction_recall).
-    let noise = 0.015;
-    for num_candidates in [1u32, 20] {
-        let (plain, runs) = mean(&|s| merged_knn(false, Lire, 0, num_candidates, s, &queries));
-        assert!(runs.iter().all(|r| r.outputs == 1));
-        let (lire, runs) = mean(&|s| merged_knn(true, Lire, 0, num_candidates, s, &queries));
-        assert!(runs.iter().all(|r| r.outputs >= 3));
-        for r in &runs {
-            let s = r.seeding.expect("clustered merge reports seeding");
-            assert_eq!(s.seeded, 0, "unrelated key: nothing seeds {s:?}");
-            assert!(s.postings_skipped > 0);
-        }
-        let (rebuild, _) = mean(&|s| merged_knn(true, Rebuild, 0, num_candidates, s, &queries));
-        let (al_lire, runs) = mean(&|s| merged_knn(true, Lire, 75, num_candidates, s, &queries));
-        for r in &runs {
-            let s = r.seeding.unwrap();
-            // Each kept posting is also counted as skipped by the up to 3
-            // other outputs holding a minority of it.
-            assert!(
-                s.seeded >= 3 && s.postings_kept * 3 >= s.postings_skipped,
-                "aligned key: outputs seed from their inputs {s:?}"
-            );
-        }
-        let (al_rebuild, _) = mean(&|s| merged_knn(true, Rebuild, 75, num_candidates, s, &queries));
-        eprintln!(
-            "num_candidates {num_candidates}: plain merge {plain:.4}; unrelated key: lire \
-             {lire:.4}, rebuild {rebuild:.4}; 75% aligned key: lire {al_lire:.4}, rebuild \
-             {al_rebuild:.4}"
-        );
+    let (mut main_floor, mut main_wide, mut c_floor, mut c_wide) = (0.0, 0.0, 0.0, 0.0);
+    for seed in 0..datasets {
+        let (n, f, w, _) = knn_after_merges(false, 3, seed, &queries);
+        assert_eq!(n, 1);
+        main_floor += f;
+        main_wide += w;
+        let (n, f, w, s) = knn_after_merges(true, 3, seed, &queries);
+        assert!(n >= 3);
+        let s = s.expect("clustered merges report their vector builds");
         assert!(
-            lire >= rebuild - noise,
-            "unrelated: lire {lire:.4} vs rebuild {rebuild:.4}"
+            s.centroids >= 3 && s.other == 0,
+            "every output built from centroids: {s:?}"
         );
-        assert!(
-            al_lire >= al_rebuild - noise,
-            "aligned: lire {al_lire:.4} vs rebuild {al_rebuild:.4}"
-        );
-        // One segment vs four at the same budget: the plain merge recalls
-        // better (MEASURED 0.792 vs 0.586 at the floor, 0.929 vs 0.864 at
-        // 20 candidates): the cost of the segment count, not of seeding.
-        let plain_min = if num_candidates == 1 { 0.75 } else { 0.9 };
-        assert!(plain >= plain_min, "plain merge {plain:.4} < {plain_min}");
-        assert!(
-            plain >= rebuild - noise,
-            "plain {plain:.4} vs rebuild {rebuild:.4}"
-        );
+        c_floor += f;
+        c_wide += w;
     }
+    let d = datasets as f64;
+    let (main_floor, main_wide, c_floor, c_wide) =
+        (main_floor / d, main_wide / d, c_floor / d, c_wide / d);
+    eprintln!(
+        "recall@10 floor / 50 candidates: main normal merge {main_floor:.4} / {main_wide:.4}; \
+         clustered after 1 + 3 rewrites {c_floor:.4} / {c_wide:.4}"
+    );
+    // Noise: 2 datasets x 150 queries; two clusterings of the same data
+    // differ by about a point of recall@10.
+    let noise = 0.02;
+    assert!(
+        c_floor >= main_floor - noise,
+        "floor: clustered {c_floor:.4} vs main {main_floor:.4}"
+    );
+    assert!(
+        c_wide >= main_wide - noise,
+        "50 candidates: clustered {c_wide:.4} vs main {main_wide:.4}"
+    );
 }

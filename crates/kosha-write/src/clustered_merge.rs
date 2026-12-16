@@ -402,43 +402,53 @@ impl crate::Indexer {
                         seeding: &mut crate::VectorSeeding|
          -> Result<(), KoshaError> {
             let (seg_id, mut writer, start, first_key, last_key) = cur;
-            let mut share = crate::OutputSeedShare::default();
+            // Phase E: start centroids from the contributors (see
+            // `collect_output_centroids`), never membership seeds.
+            let mut offered = 0usize;
             if seed_vectors {
+                let mut acc: HashMap<String, crate::OutputCentroids> = HashMap::new();
                 for &i in contributors {
-                    let s = crate::seed_output_vector_index(
+                    crate::collect_output_centroids(
                         &inputs[i].reader,
                         &inputs[i].remap,
-                        snap.tombstones.get(&inputs[i].entry.segment_id),
                         start,
                         end,
-                        &mut writer,
+                        &mut acc,
                     );
-                    share.kept += s.kept;
-                    share.skipped += s.skipped;
+                }
+                for (field, c) in acc {
+                    let (start_centroids, covered) = c.finish();
+                    offered += start_centroids.len();
+                    writer.seed_vector_centroids(&field, start_centroids, covered);
                 }
             }
             let vector_builds = writer.vector_index_builds();
             let dir = ns_dir.join(&seg_id.0);
+            let started = std::time::Instant::now();
             let footer = writer.finalize(snap.bm25_params.clone())?;
+            let finalize_ms = started.elapsed().as_millis();
             // The plain merge's line (one per column), for every column of
-            // a clustered output: seeded (lire) or clustered from scratch.
-            seeding.postings_kept += share.kept;
-            seeding.postings_skipped += share.skipped;
+            // a clustered output, plus its build path and purity proxy.
             for build in vector_builds.lock().unwrap().iter() {
-                if build.lire {
-                    seeding.seeded += 1;
-                } else {
-                    seeding.reclustered += 1;
+                match build.path() {
+                    "centroids" => seeding.centroids += 1,
+                    "scratch" => seeding.scratch += 1,
+                    _ => seeding.other += 1,
                 }
                 eprintln!(
                     "INFO: compaction {}/{} vector field '{}': {build} clustered_output=1 \
-                     seeds_kept={} seeds_skipped={} contributors={}",
+                     build_path={} start_centroids={} centroids_offered={} postings={} \
+                     cohesion={:.4} contributors={} finalize_ms={}",
                     namespace.0,
                     seg_id.0,
                     build.field,
-                    share.kept,
-                    share.skipped,
-                    contributors.len()
+                    build.path(),
+                    build.start_centroids,
+                    offered,
+                    build.postings,
+                    build.cohesion,
+                    contributors.len(),
+                    finalize_ms
                 );
             }
             cleanup.0.push(dir.clone());
