@@ -6551,8 +6551,15 @@ impl DocVectors {
     /// [`Self::visit_field_vectors`] reading each of
     /// [`Self::field_vector_ranges`] from the sparse span cache instead of
     /// the whole file (#245). Same vectors, same order, same arithmetic for
-    /// the caller. `Err` when a range is not cached (never fetched, or
-    /// evicted since).
+    /// the caller. `Err` when a range is in neither the span cache nor a
+    /// complete whole file (never fetched, or evicted since).
+    ///
+    /// A range `spans` does not serve is looked up again through
+    /// [`span_cache::read_local_range_reusing`] (whole file, a fresh
+    /// listing, whole file again): the doc-store promoter can land the
+    /// whole file and drop these spans after `spans` was listed, or before
+    /// it was. Without that look the read failed and exact kNN fell back
+    /// to the vector postings — a 503 on a quantized column.
     pub fn visit_field_vectors_cached(
         &self,
         spans: &span_cache::SpanIndex,
@@ -6612,26 +6619,26 @@ impl DocVectors {
         runs: std::ops::Range<usize>,
         visit: impl FnMut(u32, &[f32]),
     ) -> Result<usize, KoshaError> {
+        // Listed at most once for all the runs that miss, not per run.
+        let mut fresh: Option<span_cache::SpanIndex> = None;
         self.visit_runs(plan, runs, visit, |start, end, buf| {
-            // Promotion publishes the complete immutable file before retiring
-            // its spans. A listing taken before that rename can now miss.
-            *buf = spans
-                .read(start, end)
-                .or_else(|| {
-                    span_cache::read_local_range(
-                        &self.segment_dir,
-                        DOC_VECTORS_FILE,
-                        self.file_len(),
-                        start,
-                        end - start,
-                    )
-                })
+            *buf = match spans.read(start, end) {
+                Some(bytes) => bytes,
+                None => span_cache::read_local_range_reusing(
+                    &self.segment_dir,
+                    DOC_VECTORS_FILE,
+                    self.file_len,
+                    start,
+                    end - start,
+                    &mut fresh,
+                )
                 .ok_or_else(|| {
                     KoshaError::NotFound(format!(
                         "{DOC_VECTORS_FILE} bytes {start}..{end} are not cached in segment {:?}",
                         self.segment_dir
                     ))
-                })?;
+                })?,
+            };
             Ok(())
         })
     }
@@ -12756,15 +12763,29 @@ impl SegmentReader {
                 self.segment_dir
             ))
         };
-        let dv = match DocVectors::open(path) {
+        let not_found = |e: &KoshaError| match e {
+            KoshaError::Io(io) => io.kind() == std::io::ErrorKind::NotFound,
+            _ => false,
+        };
+        let dv = match DocVectors::open(path.clone()) {
             Ok(dv) => dv,
             // No whole file: the header may be in the sparse span cache
             // (#245), fetched by a ranged read for page materialization.
-            Err(KoshaError::Io(io)) if io.kind() == std::io::ErrorKind::NotFound => {
-                let prefix = span_cache::SpanIndex::load(&self.segment_dir, DOC_VECTORS_FILE)
-                    .read_prefix()
-                    .ok_or_else(missing)?;
-                DocVectors::from_prefix(self.segment_dir.clone(), &prefix)?.ok_or_else(missing)?
+            Err(e) if not_found(&e) => {
+                match span_cache::SpanIndex::load(&self.segment_dir, DOC_VECTORS_FILE).read_prefix()
+                {
+                    Some(prefix) => DocVectors::from_prefix(self.segment_dir.clone(), &prefix)?
+                        .ok_or_else(missing)?,
+                    // The doc-store promoter can land the whole file and
+                    // drop the header span between the two looks (as
+                    // `span_cache::read_local_range` allows for): look at
+                    // the whole file once more.
+                    None => match DocVectors::open(path) {
+                        Ok(dv) => dv,
+                        Err(e) if not_found(&e) => return Err(missing()),
+                        Err(other) => return Err(other),
+                    },
+                }
             }
             Err(other) => return Err(other),
         };
@@ -14822,16 +14843,25 @@ impl SegmentReader {
             }
             let ranges: Vec<(u64, u64)> = spans.iter().map(|&(_, span)| span).collect();
             let bytes = local.read_many(&ranges);
-            // Promotion can retire all spans before the post-fetch listing.
-            let promoted = bytes.iter().any(Option::is_none)
-                && fs::metadata(&whole).is_ok_and(|m| m.is_file() && m.len() == dv.file_len());
+            // Whether the whole file landed after `whole_local` was
+            // decided: checked once, on the first range the listing does
+            // not cover.
+            let mut landed: Option<bool> = None;
             for ((doc_seq, (start, end)), buf) in spans.into_iter().zip(bytes) {
                 // A span evicted between the listing and the read (its
                 // whole file may have been promoted meanwhile): the
-                // per-document read checks both. A span never cached is
-                // just unavailable, with no further listing.
+                // per-document read checks both. So does a range the
+                // listing never covered once the whole file has landed (the
+                // promoter dropped the spans before the listing). Otherwise
+                // a span never cached is just unavailable, with no further
+                // listing.
                 let buf = buf.or_else(|| {
-                    if !promoted && !local.covers(start, end) {
+                    if !local.covers(start, end)
+                        && !*landed.get_or_insert_with(|| {
+                            fs::metadata(&whole)
+                                .is_ok_and(|m| m.is_file() && m.len() == dv.file_len())
+                        })
+                    {
                         return None;
                     }
                     span_cache::read_local_range(
@@ -14940,7 +14970,9 @@ impl SegmentReader {
                 source: ExactKnnSource::Sidecar,
             }));
         }
-        if let Some(result) = self.knn_exact_from_sidecar(field, query, k, candidates, fetch) {
+        if let Some(result) =
+            self.knn_exact_from_sidecar(field, query, k, candidates, vi.quantized, fetch)
+        {
             return Some(Ok(result));
         }
         if !allow_posting_scan {
@@ -14993,14 +15025,16 @@ impl SegmentReader {
     /// index) to answer exactly.
     ///
     /// `None` sends the caller to the postings: the segment stores vectors
-    /// inline, the sidecar holds no `field`, its header is not local, or a
-    /// read failed (logged).
+    /// inline, the sidecar holds no `field`, its header is not local (and,
+    /// for a `quantized` column, could not be fetched), or a read failed
+    /// (logged).
     fn knn_exact_from_sidecar(
         &self,
         field: &str,
         query: &[f32],
         k: usize,
         candidates: &[u32],
+        quantized: bool,
         fetch: Option<VectorSpanFetch<'_>>,
     ) -> Option<ExactKnnResult> {
         if !self.footer.doc_vectors {
@@ -15019,12 +15053,27 @@ impl SegmentReader {
                 }
             }
         } else {
-            match self.local_doc_vectors() {
+            let on_demand = || {
+                // A quantized column's postings hold estimates, not exact
+                // scores, so the caller cannot use them (the query layer
+                // fails the segment): fetch the header now rather than
+                // give up. Only when the footer lists the columns, so the
+                // estimate bounds the header and the span fetched from 0
+                // holds all of it (the server takes any span from 0 as the
+                // header).
+                let fetch = fetch.filter(|_| quantized && self.footer.vector_fields.is_some())?;
+                let len = doc_vectors_header_estimate(&self.footer);
+                // Held until the header is parsed (and cached in memory).
+                let _held = fetch(&self.segment_dir, DOC_VECTORS_FILE, &[(0, len)]);
+                self.local_doc_vectors()
+            };
+            match self.local_doc_vectors().or_else(on_demand) {
                 Some(dv) => dv,
                 None => {
                     // Rare: the scoring hydration fetches the header for a
                     // filtered kNN (best-effort), so this is a shed or
-                    // failed fetch, or a caller without hydration.
+                    // failed fetch (on demand too, for a quantized column),
+                    // or a caller without hydration.
                     eprintln!(
                         "WARN: exact kNN on '{field}' in {}: {DOC_VECTORS_FILE} header not local \
                          (not hydrated, or its fetch failed) for {} candidate vectors",
