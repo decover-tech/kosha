@@ -285,6 +285,7 @@ mod tests {
             multi_vectors: Vec::new(),
             doc_store_compression: None,
             time_bounds: None,
+            unindexed_fields: Default::default(),
         };
         assert!(term_may_exist_in_footer("contract", &footer));
         assert!(term_may_exist_in_footer(

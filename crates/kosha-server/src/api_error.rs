@@ -28,7 +28,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// The contract revision (`info.version` of the checked-in OpenAPI
 /// documents), sent as `Kosha-Api-Version` on every response. A test keeps
 /// it equal to the spec.
-pub(crate) const API_VERSION: &str = "1.19.0";
+pub(crate) const API_VERSION: &str = "1.20.0";
 
 /// The delay a retryable error advertises when its call site knows no
 /// better one.
@@ -55,6 +55,7 @@ pub(crate) enum ErrorCode {
     AlreadyExists,
     Conflict,
     WriteConflict,
+    FieldReindexPending,
     LegacyRouteDisabled,
     PayloadTooLarge,
     TenantQpsExceeded,
@@ -71,7 +72,7 @@ pub(crate) enum ErrorCode {
 impl ErrorCode {
     /// Every code, in the order docs/api/errors.md lists them.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) const ALL: [ErrorCode; 28] = [
+    pub(crate) const ALL: [ErrorCode; 29] = [
         Self::InvalidArgument,
         Self::InvalidQuery,
         Self::Unauthenticated,
@@ -89,6 +90,7 @@ impl ErrorCode {
         Self::AlreadyExists,
         Self::Conflict,
         Self::WriteConflict,
+        Self::FieldReindexPending,
         Self::LegacyRouteDisabled,
         Self::PayloadTooLarge,
         Self::TenantQpsExceeded,
@@ -121,6 +123,7 @@ impl ErrorCode {
             Self::AlreadyExists => "already_exists",
             Self::Conflict => "conflict",
             Self::WriteConflict => "write_conflict",
+            Self::FieldReindexPending => "field_reindex_pending",
             Self::LegacyRouteDisabled => "legacy_route_disabled",
             Self::PayloadTooLarge => "payload_too_large",
             Self::TenantQpsExceeded => "tenant_qps_exceeded",
@@ -149,7 +152,10 @@ impl ErrorCode {
             Self::NotFound | Self::NamespaceNotFound => 404,
             Self::MethodNotAllowed => 405,
             Self::RequestTimeout => 408,
-            Self::AlreadyExists | Self::Conflict | Self::WriteConflict => 409,
+            Self::AlreadyExists
+            | Self::Conflict
+            | Self::WriteConflict
+            | Self::FieldReindexPending => 409,
             Self::LegacyRouteDisabled => 410,
             Self::PayloadTooLarge => 413,
             Self::TenantQpsExceeded
@@ -218,6 +224,9 @@ impl ErrorCode {
             }
             Self::WriteConflict => {
                 "A concurrent writer published first (`details.reason`: segment_retired when a compaction replaced a segment the write read). Retrying the identical request is safe."
+            }
+            Self::FieldReindexPending => {
+                "The request filters, sorts, aggregates, searches or deletes on a field whose indexing was enabled after some segments were written; they still hold it store-only and would be left out (`details.field`, `details.segments_pending`). Compaction rewrites them first; `POST /v1/namespaces/{namespace}/reindex` starts it now. Not retryable on a timer: wait for the rewrite."
             }
             Self::LegacyRouteDisabled => {
                 "An unversioned legacy route that is off for this tenant. `details.replacement` names the /v1 route."

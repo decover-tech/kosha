@@ -70,6 +70,7 @@ const (
 	V1ErrorResponseCodeAlreadyExists             V1ErrorResponseCode = "already_exists"
 	V1ErrorResponseCodeConflict                  V1ErrorResponseCode = "conflict"
 	V1ErrorResponseCodeDocQuotaExceeded          V1ErrorResponseCode = "doc_quota_exceeded"
+	V1ErrorResponseCodeFieldReindexPending       V1ErrorResponseCode = "field_reindex_pending"
 	V1ErrorResponseCodeInternal                  V1ErrorResponseCode = "internal"
 	V1ErrorResponseCodeInvalidArgument           V1ErrorResponseCode = "invalid_argument"
 	V1ErrorResponseCodeInvalidQuery              V1ErrorResponseCode = "invalid_query"
@@ -382,6 +383,17 @@ type KoshaServiceReadDocumentBody struct {
 
 	// PathField The field `path` is matched on (default "path").
 	PathField *string `json:"path_field,omitempty"`
+}
+
+// KoshaServiceReindexBody defines model for KoshaServiceReindexBody.
+type KoshaServiceReindexBody struct {
+	// Async Default true: answer 202 once the pass has started. False: answer 200
+	// when it is done.
+	Async *bool `json:"async,omitempty"`
+
+	// Fields Only these fields: when none of them is pending, nothing runs. Omitted:
+	// every pending field.
+	Fields *[]string `json:"fields,omitempty"`
 }
 
 // KoshaServiceReplaceDocumentsBody defines model for KoshaServiceReplaceDocumentsBody.
@@ -1002,8 +1014,15 @@ type V1GetStatsResponse struct {
 
 	// RecentQueries With the dashboard on (#214).
 	RecentQueries *[]map[string]interface{} `json:"recent_queries,omitempty"`
-	Segments      *int64                    `json:"segments,omitempty"`
-	ShardStats    *[]V1ShardStats           `json:"shard_stats,omitempty"`
+
+	// ReindexPending Segments per field that still hold the field store-only after its
+	// indexing was enabled; searches naming it answer 409
+	// `field_reindex_pending` until compaction (or
+	// `POST /v1/namespaces/{namespace}/reindex`) rewrites them. Absent when
+	// none is pending.
+	ReindexPending *map[string]int64 `json:"reindex_pending,omitempty"`
+	Segments       *int64            `json:"segments,omitempty"`
+	ShardStats     *[]V1ShardStats   `json:"shard_stats,omitempty"`
 
 	// Shards Sharded namespaces (#207).
 	Shards *int64 `json:"shards,omitempty"`
@@ -1436,6 +1455,45 @@ type V1ReadToken struct {
 	Version         *int64  `json:"version,omitempty"`
 	WalOrigin       *string `json:"wal_origin,omitempty"`
 	WalSequence     *uint64 `json:"wal_sequence,omitempty"`
+}
+
+// V1ReindexPass One compaction pass started for the reindex (one per shard of a sharded
+// namespace).
+type V1ReindexPass struct {
+	// JobId The compaction job (`job_id`), when this call started one.
+	JobId *string `json:"job_id,omitempty"`
+
+	// Merged A synchronous pass: segments merged and the segment counts around it.
+	Merged         *bool  `json:"merged,omitempty"`
+	SegmentsAfter  *int64 `json:"segments_after,omitempty"`
+	SegmentsBefore *int64 `json:"segments_before,omitempty"`
+	SegmentsMerged *int64 `json:"segments_merged,omitempty"`
+
+	// SegmentsPending Segments pending on this shard before the pass.
+	SegmentsPending *int64 `json:"segments_pending,omitempty"`
+
+	// Shard The shard, for a sharded namespace.
+	Shard *int64 `json:"shard,omitempty"`
+
+	// State "running" (async), "already_running" (another pass holds the shard and
+	// rewrites the pending segments first), or absent once a synchronous pass
+	// is done.
+	State *string `json:"state,omitempty"`
+}
+
+// V1ReindexResponse defines model for v1ReindexResponse.
+type V1ReindexResponse struct {
+	Namespace *string          `json:"namespace,omitempty"`
+	Passes    *[]V1ReindexPass `json:"passes,omitempty"`
+
+	// ReindexPending Pending segments per field before the call (only `fields`, when given).
+	ReindexPending *map[string]int64 `json:"reindex_pending,omitempty"`
+
+	// SegmentsPending Distinct pending segments before the call.
+	SegmentsPending *int64 `json:"segments_pending,omitempty"`
+
+	// StatusUrl Where to follow progress: the namespace's stats.
+	StatusUrl *string `json:"status_url,omitempty"`
 }
 
 // V1ReplaceDocumentsResponse defines model for v1ReplaceDocumentsResponse.
@@ -1962,6 +2020,9 @@ type KoshaServiceMultiSearchJSONRequestBody = KoshaServiceMultiSearchBody
 
 // KoshaServiceReadDocumentJSONRequestBody defines body for KoshaServiceReadDocument for application/json ContentType.
 type KoshaServiceReadDocumentJSONRequestBody = KoshaServiceReadDocumentBody
+
+// KoshaServiceReindexJSONRequestBody defines body for KoshaServiceReindex for application/json ContentType.
+type KoshaServiceReindexJSONRequestBody = KoshaServiceReindexBody
 
 // KoshaServiceReplaceDocumentsJSONRequestBody defines body for KoshaServiceReplaceDocuments for application/json ContentType.
 type KoshaServiceReplaceDocumentsJSONRequestBody = KoshaServiceReplaceDocumentsBody

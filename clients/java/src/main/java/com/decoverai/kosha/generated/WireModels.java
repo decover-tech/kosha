@@ -722,6 +722,48 @@ public final class WireModels {
 
     @JsonIgnoreProperties(ignoreUnknown = true)
     @JsonInclude(JsonInclude.Include.NON_NULL)
+    public static class KoshaServiceReindexBody {
+        /**
+         * Default true: answer 202 once the pass has started. False: answer 200
+         * when it is done.
+         */
+        @JsonProperty("async")
+        public @Nullable Boolean async;
+
+        /**
+         * Only these fields: when none of them is pending, nothing runs. Omitted:
+         * every pending field.
+         */
+        @JsonProperty("fields")
+        public @Nullable List<String> fields;
+
+        public KoshaServiceReindexBody() {}
+
+        public KoshaServiceReindexBody withAsync(@Nullable Boolean async) {
+            this.async = async;
+            return this;
+        }
+
+        public KoshaServiceReindexBody withFields(@Nullable List<String> fields) {
+            this.fields = fields;
+            return this;
+        }
+
+        @Override
+        public boolean equals(@Nullable Object o) {
+            if (this == o) return true;
+            if (!(o instanceof KoshaServiceReindexBody other)) return false;
+            return Objects.equals(async, other.async) && Objects.equals(fields, other.fields);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(async, fields);
+        }
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    @JsonInclude(JsonInclude.Include.NON_NULL)
     public static class KoshaServiceReplaceDocumentsBody {
         @JsonProperty("condition")
         public @Nullable V1WriteCondition condition;
@@ -3131,6 +3173,16 @@ public final class WireModels {
         @JsonProperty("recent_queries")
         public @Nullable List<Map<String, Object>> recentQueries;
 
+        /**
+         * Segments per field that still hold the field store-only after its
+         * indexing was enabled; searches naming it answer 409
+         * `field_reindex_pending` until compaction (or
+         * `POST /v1/namespaces/{namespace}/reindex`) rewrites them. Absent when
+         * none is pending.
+         */
+        @JsonProperty("reindex_pending")
+        public @Nullable Map<String, Long> reindexPending;
+
         @JsonProperty("segments")
         public @Nullable Long segments;
 
@@ -3210,6 +3262,11 @@ public final class WireModels {
             return this;
         }
 
+        public V1GetStatsResponse withReindexPending(@Nullable Map<String, Long> reindexPending) {
+            this.reindexPending = reindexPending;
+            return this;
+        }
+
         public V1GetStatsResponse withSegments(@Nullable Long segments) {
             this.segments = segments;
             return this;
@@ -3249,12 +3306,12 @@ public final class WireModels {
         public boolean equals(@Nullable Object o) {
             if (this == o) return true;
             if (!(o instanceof V1GetStatsResponse other)) return false;
-            return Objects.equals(branch, other.branch) && Objects.equals(documents, other.documents) && Objects.equals(ingest, other.ingest) && Objects.equals(lastRefreshAt, other.lastRefreshAt) && Objects.equals(manifestLagSeconds, other.manifestLagSeconds) && Objects.equals(manifestVersion, other.manifestVersion) && Objects.equals(namespace, other.namespace) && Objects.equals(pinning, other.pinning) && Objects.equals(recentQueries, other.recentQueries) && Objects.equals(segments, other.segments) && Objects.equals(shardStats, other.shardStats) && Objects.equals(shards, other.shards) && Objects.equals(storedManifestVersion, other.storedManifestVersion) && Objects.equals(unindexedBytes, other.unindexedBytes) && Objects.equals(unindexedDocuments, other.unindexedDocuments) && Objects.equals(version, other.version);
+            return Objects.equals(branch, other.branch) && Objects.equals(documents, other.documents) && Objects.equals(ingest, other.ingest) && Objects.equals(lastRefreshAt, other.lastRefreshAt) && Objects.equals(manifestLagSeconds, other.manifestLagSeconds) && Objects.equals(manifestVersion, other.manifestVersion) && Objects.equals(namespace, other.namespace) && Objects.equals(pinning, other.pinning) && Objects.equals(recentQueries, other.recentQueries) && Objects.equals(reindexPending, other.reindexPending) && Objects.equals(segments, other.segments) && Objects.equals(shardStats, other.shardStats) && Objects.equals(shards, other.shards) && Objects.equals(storedManifestVersion, other.storedManifestVersion) && Objects.equals(unindexedBytes, other.unindexedBytes) && Objects.equals(unindexedDocuments, other.unindexedDocuments) && Objects.equals(version, other.version);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(branch, documents, ingest, lastRefreshAt, manifestLagSeconds, manifestVersion, namespace, pinning, recentQueries, segments, shardStats, shards, storedManifestVersion, unindexedBytes, unindexedDocuments, version);
+            return Objects.hash(branch, documents, ingest, lastRefreshAt, manifestLagSeconds, manifestVersion, namespace, pinning, recentQueries, reindexPending, segments, shardStats, shards, storedManifestVersion, unindexedBytes, unindexedDocuments, version);
         }
     }
 
@@ -5165,6 +5222,176 @@ public final class WireModels {
         }
     }
 
+    /**
+     * One compaction pass started for the reindex (one per shard of a sharded
+     * namespace).
+     */
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public static class V1ReindexPass {
+        /**
+         * The compaction job (`job_id`), when this call started one.
+         */
+        @JsonProperty("job_id")
+        public @Nullable String jobId;
+
+        /**
+         * A synchronous pass: segments merged and the segment counts around it.
+         */
+        @JsonProperty("merged")
+        public @Nullable Boolean merged;
+
+        @JsonProperty("segments_after")
+        public @Nullable Long segmentsAfter;
+
+        @JsonProperty("segments_before")
+        public @Nullable Long segmentsBefore;
+
+        @JsonProperty("segments_merged")
+        public @Nullable Long segmentsMerged;
+
+        /**
+         * Segments pending on this shard before the pass.
+         */
+        @JsonProperty("segments_pending")
+        public @Nullable Long segmentsPending;
+
+        /**
+         * The shard, for a sharded namespace.
+         */
+        @JsonProperty("shard")
+        public @Nullable Long shard;
+
+        /**
+         * "running" (async), "already_running" (another pass holds the shard and
+         * rewrites the pending segments first), or absent once a synchronous pass
+         * is done.
+         */
+        @JsonProperty("state")
+        public @Nullable String state;
+
+        public V1ReindexPass() {}
+
+        public V1ReindexPass withJobId(@Nullable String jobId) {
+            this.jobId = jobId;
+            return this;
+        }
+
+        public V1ReindexPass withMerged(@Nullable Boolean merged) {
+            this.merged = merged;
+            return this;
+        }
+
+        public V1ReindexPass withSegmentsAfter(@Nullable Long segmentsAfter) {
+            this.segmentsAfter = segmentsAfter;
+            return this;
+        }
+
+        public V1ReindexPass withSegmentsBefore(@Nullable Long segmentsBefore) {
+            this.segmentsBefore = segmentsBefore;
+            return this;
+        }
+
+        public V1ReindexPass withSegmentsMerged(@Nullable Long segmentsMerged) {
+            this.segmentsMerged = segmentsMerged;
+            return this;
+        }
+
+        public V1ReindexPass withSegmentsPending(@Nullable Long segmentsPending) {
+            this.segmentsPending = segmentsPending;
+            return this;
+        }
+
+        public V1ReindexPass withShard(@Nullable Long shard) {
+            this.shard = shard;
+            return this;
+        }
+
+        public V1ReindexPass withState(@Nullable String state) {
+            this.state = state;
+            return this;
+        }
+
+        @Override
+        public boolean equals(@Nullable Object o) {
+            if (this == o) return true;
+            if (!(o instanceof V1ReindexPass other)) return false;
+            return Objects.equals(jobId, other.jobId) && Objects.equals(merged, other.merged) && Objects.equals(segmentsAfter, other.segmentsAfter) && Objects.equals(segmentsBefore, other.segmentsBefore) && Objects.equals(segmentsMerged, other.segmentsMerged) && Objects.equals(segmentsPending, other.segmentsPending) && Objects.equals(shard, other.shard) && Objects.equals(state, other.state);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(jobId, merged, segmentsAfter, segmentsBefore, segmentsMerged, segmentsPending, shard, state);
+        }
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public static class V1ReindexResponse {
+        @JsonProperty("namespace")
+        public @Nullable String namespace;
+
+        @JsonProperty("passes")
+        public @Nullable List<V1ReindexPass> passes;
+
+        /**
+         * Pending segments per field before the call (only `fields`, when given).
+         */
+        @JsonProperty("reindex_pending")
+        public @Nullable Map<String, Long> reindexPending;
+
+        /**
+         * Distinct pending segments before the call.
+         */
+        @JsonProperty("segments_pending")
+        public @Nullable Long segmentsPending;
+
+        /**
+         * Where to follow progress: the namespace's stats.
+         */
+        @JsonProperty("status_url")
+        public @Nullable String statusUrl;
+
+        public V1ReindexResponse() {}
+
+        public V1ReindexResponse withNamespace(@Nullable String namespace) {
+            this.namespace = namespace;
+            return this;
+        }
+
+        public V1ReindexResponse withPasses(@Nullable List<V1ReindexPass> passes) {
+            this.passes = passes;
+            return this;
+        }
+
+        public V1ReindexResponse withReindexPending(@Nullable Map<String, Long> reindexPending) {
+            this.reindexPending = reindexPending;
+            return this;
+        }
+
+        public V1ReindexResponse withSegmentsPending(@Nullable Long segmentsPending) {
+            this.segmentsPending = segmentsPending;
+            return this;
+        }
+
+        public V1ReindexResponse withStatusUrl(@Nullable String statusUrl) {
+            this.statusUrl = statusUrl;
+            return this;
+        }
+
+        @Override
+        public boolean equals(@Nullable Object o) {
+            if (this == o) return true;
+            if (!(o instanceof V1ReindexResponse other)) return false;
+            return Objects.equals(namespace, other.namespace) && Objects.equals(passes, other.passes) && Objects.equals(reindexPending, other.reindexPending) && Objects.equals(segmentsPending, other.segmentsPending) && Objects.equals(statusUrl, other.statusUrl);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(namespace, passes, reindexPending, segmentsPending, statusUrl);
+        }
+    }
+
     @JsonIgnoreProperties(ignoreUnknown = true)
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public static class V1ReplaceDocumentsResponse {
@@ -6781,6 +7008,7 @@ public final class WireModels {
     public static final String V1_ERROR_RESPONSE_CODE_ALREADY_EXISTS = "already_exists";
     public static final String V1_ERROR_RESPONSE_CODE_CONFLICT = "conflict";
     public static final String V1_ERROR_RESPONSE_CODE_WRITE_CONFLICT = "write_conflict";
+    public static final String V1_ERROR_RESPONSE_CODE_FIELD_REINDEX_PENDING = "field_reindex_pending";
     public static final String V1_ERROR_RESPONSE_CODE_LEGACY_ROUTE_DISABLED = "legacy_route_disabled";
     public static final String V1_ERROR_RESPONSE_CODE_PAYLOAD_TOO_LARGE = "payload_too_large";
     public static final String V1_ERROR_RESPONSE_CODE_TENANT_QPS_EXCEEDED = "tenant_qps_exceeded";

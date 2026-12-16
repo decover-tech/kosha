@@ -2299,6 +2299,7 @@ mod tests {
             doc_store_compression: None,
             time_bounds: None,
             inverted_prefix_index,
+            unindexed_fields: Default::default(),
         };
         let mut manifest = kosha_core::Manifest::default();
         manifest.segment_footers.insert(

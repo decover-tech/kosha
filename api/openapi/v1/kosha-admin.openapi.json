@@ -39,6 +39,7 @@
               "already_exists",
               "conflict",
               "write_conflict",
+              "field_reindex_pending",
               "legacy_route_disabled",
               "payload_too_large",
               "tenant_qps_exceeded",
@@ -105,7 +106,7 @@
   "info": {
     "description": "The operator API. Every route needs the admin credential (KOSHA_ADMIN_API_KEY) as `Authorization: Bearer <key>` or `X-Api-Key: <key>`. Beta: bodies are free-form JSON objects.",
     "title": "Kosha Admin API",
-    "version": "1.19.0"
+    "version": "1.20.0"
   },
   "openapi": "3.0.3",
   "paths": {
@@ -209,7 +210,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -390,7 +391,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -561,7 +562,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -744,7 +745,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -927,7 +928,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -1098,7 +1099,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -1279,7 +1280,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -1470,7 +1471,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -1653,7 +1654,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -1836,7 +1837,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -2007,7 +2008,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -2188,7 +2189,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -2371,7 +2372,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -2554,7 +2555,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -2737,7 +2738,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -2918,7 +2919,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -3101,7 +3102,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -3272,7 +3273,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -3465,7 +3466,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -3646,7 +3647,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -3817,7 +3818,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -4015,7 +4016,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -4198,7 +4199,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -4379,7 +4380,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -4562,7 +4563,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -4745,7 +4746,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -4916,7 +4917,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -5097,7 +5098,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -5280,7 +5281,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -5463,7 +5464,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -5656,7 +5657,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -5845,7 +5846,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -6052,7 +6053,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -6241,7 +6242,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -6440,7 +6441,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -6629,7 +6630,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -6828,7 +6829,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -7025,7 +7026,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -7234,7 +7235,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -7423,7 +7424,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -7622,7 +7623,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -7811,7 +7812,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -8010,7 +8011,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -8199,7 +8200,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -8398,7 +8399,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -8607,7 +8608,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -8790,7 +8791,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -8993,7 +8994,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -9174,7 +9175,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -9365,7 +9366,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -9564,7 +9565,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -9771,7 +9772,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -9964,7 +9965,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -10153,7 +10154,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -10324,7 +10325,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",
@@ -10495,7 +10496,7 @@
                 }
               }
             },
-            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "description": "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before retrying; sent with write_conflict only.",

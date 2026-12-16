@@ -294,6 +294,45 @@ pub fn is_tombstone_rewrite(
     inputs.len() == 1 && over_tombstone_ratio(manifest, policy, &inputs[0])
 }
 
+/// Listed segments that hold a field the schema indexes store-only
+/// ([`Manifest::reindex_pending`], see `kosha_core::reindex`). Searches on
+/// that field are refused until each one is rewritten, so compaction
+/// rewrites them before anything else, in either mode, and one may be
+/// rewritten on its own: the rewrite re-derives every column from the
+/// stored documents under the current schema.
+pub fn reindex_pending_entries(manifest: &Manifest) -> Vec<&ManifestEntry> {
+    let pending = manifest.reindex_pending_segments();
+    if pending.is_empty() {
+        return Vec::new();
+    }
+    manifest
+        .segments
+        .iter()
+        .filter(|e| pending.contains(&e.segment_id))
+        .collect()
+}
+
+/// Whether `inputs` are all reindex-pending (and there is at least one):
+/// a group worth rewriting whatever its size, even a lone segment.
+pub fn is_reindex_rewrite(manifest: &Manifest, inputs: &[ManifestEntry]) -> bool {
+    if inputs.is_empty() || manifest.reindex_pending.is_empty() {
+        return false;
+    }
+    let pending = manifest.reindex_pending_segments();
+    inputs.iter().all(|e| pending.contains(&e.segment_id))
+}
+
+/// Whether a single live input is worth rewriting on its own: a tombstone
+/// rewrite (#464) or a reindex-pending segment.
+pub fn is_single_rewrite(
+    manifest: &Manifest,
+    policy: &CompactionPolicy,
+    inputs: &[ManifestEntry],
+) -> bool {
+    inputs.len() == 1
+        && (is_tombstone_rewrite(manifest, policy, inputs) || is_reindex_rewrite(manifest, inputs))
+}
+
 /// How aggressively to select merge inputs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CompactMode {
@@ -381,6 +420,13 @@ impl MergePlan {
         self.inputs.iter().map(|e| e.segment_id.clone()).collect()
     }
 
+    /// Whether every input is reindex-pending in `manifest` (see
+    /// [`reindex_pending_entries`]). A pass that rewrote such a group goes
+    /// on to the next one until none is left.
+    pub fn rewrites_pending(&self, manifest: &Manifest) -> bool {
+        is_reindex_rewrite(manifest, &self.inputs)
+    }
+
     /// Whether every input is fully deleted in `manifest`: the merge only
     /// drops them (see [`select_merge_inputs`]).
     pub fn drops_only(&self, manifest: &Manifest) -> bool {
@@ -422,6 +468,7 @@ pub fn segment_time_bucket(
 pub fn needs_compaction(manifest: &Manifest, policy: &CompactionPolicy) -> bool {
     if !tombstone_heavy_segments(manifest, policy).is_empty()
         || manifest.segments.iter().any(|e| fully_deleted(manifest, e))
+        || !reindex_pending_entries(manifest).is_empty()
     {
         return true;
     }
@@ -502,7 +549,72 @@ where
     if !dead.is_empty() {
         return Some(MergePlan { inputs: dead });
     }
+    let mut segment_bytes = segment_bytes;
+    if let Some(plan) = select_reindex_inputs(manifest, opts, &candidates, &mut segment_bytes) {
+        return Some(plan);
+    }
     select_live_inputs(manifest, opts, candidates, segment_bytes)
+}
+
+/// The next group of reindex-pending segments (see
+/// [`reindex_pending_entries`]), in either mode: smallest first under the
+/// policy's segment-count and byte caps, never across time windows. The
+/// first one is kept even alone, and even when its size is unknown or over
+/// the cap: rewriting one segment only reproduces it, and until it is
+/// rewritten searches on its pending field are refused.
+fn select_reindex_inputs<G>(
+    manifest: &Manifest,
+    opts: &CompactOptions,
+    candidates: &[ManifestEntry],
+    segment_bytes: &mut G,
+) -> Option<MergePlan>
+where
+    G: FnMut(&SegmentId) -> Option<u64>,
+{
+    let pending = manifest.reindex_pending_segments();
+    if pending.is_empty() {
+        return None;
+    }
+    let mut group: Vec<&ManifestEntry> = candidates
+        .iter()
+        .filter(|e| pending.contains(&e.segment_id))
+        .collect();
+    if group.is_empty() {
+        return None;
+    }
+    if let Some(tp) = twcs_config(manifest) {
+        let first = group
+            .iter()
+            .map(|e| segment_time_bucket(e, tp))
+            .min()
+            .flatten();
+        group.retain(|e| segment_time_bucket(e, tp) == first);
+    }
+    let mut sized: Vec<(u64, &ManifestEntry)> = group
+        .into_iter()
+        .map(|e| (segment_bytes(&e.segment_id).unwrap_or(u64::MAX), e))
+        .collect();
+    sized.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.segment_id.0.cmp(&b.1.segment_id.0))
+    });
+    let cap = opts.policy.max_merged_segment_bytes;
+    let max_inputs = opts.policy.max_segments_per_merge.max(1);
+    let mut total = 0u64;
+    let mut inputs = Vec::new();
+    for (bytes, entry) in sized {
+        // The first input is always taken (see above).
+        if !inputs.is_empty()
+            && (inputs.len() >= max_inputs
+                || bytes == u64::MAX
+                || (cap > 0 && total.saturating_add(bytes) > cap))
+        {
+            break;
+        }
+        total = total.saturating_add(bytes);
+        inputs.push(entry.clone());
+    }
+    Some(MergePlan { inputs })
 }
 
 /// [`select_merge_inputs`] over the segments that still hold a live
@@ -1352,5 +1464,118 @@ mod tests {
         )
         .expect("active bucket plan");
         assert_eq!(ids(&active_plan), vec!["h2-a", "h2-b"]);
+    }
+
+    fn pending(m: &mut Manifest, field: &str, ids: &[&str]) {
+        m.reindex_pending.insert(
+            field.into(),
+            ids.iter().map(|id| SegmentId((*id).into())).collect(),
+        );
+    }
+
+    /// Reindex-pending segments (`kosha_core::reindex`) are planned before
+    /// any live group, in either mode, smallest first under the count and
+    /// byte caps, and a lone one is a plan of its own even when it is too
+    /// big, of unknown size, or past the doc tier.
+    #[test]
+    fn reindex_pending_segments_are_planned_first_even_alone() {
+        let mut m = manifest(vec![
+            entry("a", 10),
+            entry("b", 20),
+            entry("c", 30),
+            entry("p-big", 80_000),
+            entry("p-small", 5),
+            entry("p-mid", 6),
+        ]);
+        let policy = CompactionPolicy {
+            max_segments_per_merge: 2,
+            max_merged_segment_bytes: 100,
+            ..CompactionPolicy::default()
+        };
+        let tiered = CompactOptions::tiered(policy.clone());
+        let full = CompactOptions {
+            mode: CompactMode::Full,
+            policy: policy.clone(),
+            vector_index: None,
+        };
+        let sizes = |id: &SegmentId| match id.0.as_str() {
+            "p-big" => Some(10_000),
+            "p-small" => Some(10),
+            "p-mid" => Some(20),
+            _ => Some(40),
+        };
+        // Nothing pending: the ordinary groups, never the 80k segment.
+        assert!(!needs_compaction(&m, &policy));
+        pending(&mut m, "meta", &["p-big", "p-small", "p-mid"]);
+        assert!(needs_compaction(&m, &policy));
+        for opts in [&tiered, &full] {
+            let plan = select_merge_inputs(&m, opts, |_| true, sizes).expect("plan");
+            assert!(plan.rewrites_pending(&m));
+            assert_eq!(ids(&plan), vec!["p-small", "p-mid"]);
+        }
+        // The big one alone, over the byte cap and the doc tier.
+        m.segments
+            .retain(|e| e.segment_id.0 != "p-small" && e.segment_id.0 != "p-mid");
+        m.retain_listed_reindex_pending();
+        let plan = select_merge_inputs(&m, &tiered, |_| true, sizes).expect("plan");
+        assert_eq!(ids(&plan), vec!["p-big"]);
+        assert!(is_single_rewrite(&m, &policy, &plan.inputs));
+        // Of unknown size: still planned alone.
+        let plan = select_merge_inputs(&m, &tiered, |_| true, |_| None).expect("plan");
+        assert_eq!(ids(&plan), vec!["p-big"]);
+        // A pending segment that is not local is left for later.
+        let plan = select_merge_inputs(&m, &tiered, |id| id.0 != "p-big", sizes);
+        assert!(plan.is_none_or(|p| !p.rewrites_pending(&m)));
+        // Rewritten: the list is empty and planning is as before.
+        m.segments.retain(|e| e.segment_id.0 != "p-big");
+        m.retain_listed_reindex_pending();
+        assert!(m.reindex_pending.is_empty());
+        assert!(!needs_compaction(&m, &policy));
+        assert!(!is_single_rewrite(&m, &policy, &[entry("a", 10)]));
+    }
+
+    /// Fully deleted segments still go first; reindex-pending groups never
+    /// mix with ordinary ones nor cross time windows.
+    #[test]
+    fn reindex_pending_groups_follow_drops_and_stay_in_one_window() {
+        let hour = 3_600_000i64;
+        let base = 1_764_547_200_000i64;
+        let timed = |id: &str, h: i64| ManifestEntry {
+            segment_id: SegmentId(id.into()),
+            doc_count: 10,
+            size_bytes: None,
+            time_bounds: Some([base + h * hour, base + h * hour + 60_000]),
+            inverted_prefix_index: false,
+        };
+        let mut m = manifest(vec![
+            timed("h0-old", 0),
+            timed("h1-a", 1),
+            timed("h1-b", 1),
+            timed("h2-new", 2),
+            timed("dead", 2),
+        ]);
+        m.schema = Some(kosha_core::NamespaceSchema {
+            time_partition: Some(kosha_core::TimePartitionConfig {
+                field: None,
+                window_secs: 3600,
+                sort_within_segment: true,
+                split_late_events: true,
+                max_windows_per_flush: 8,
+            }),
+            ..Default::default()
+        });
+        m.tombstones
+            .insert(SegmentId("dead".into()), (0..10).collect());
+        pending(&mut m, "meta", &["h1-a", "h1-b", "h2-new"]);
+        let opts = CompactOptions::tiered(CompactionPolicy::default());
+        let plan = select_merge_inputs(&m, &opts, |_| true, |_| Some(1)).expect("plan");
+        assert!(plan.drops_only(&m));
+        m.segments.retain(|e| e.segment_id.0 != "dead");
+        let plan = select_merge_inputs(&m, &opts, |_| true, |_| Some(1)).expect("plan");
+        assert_eq!(ids(&plan), vec!["h1-a", "h1-b"]);
+        m.segments
+            .retain(|e| e.segment_id.0 != "h1-a" && e.segment_id.0 != "h1-b");
+        let plan = select_merge_inputs(&m, &opts, |_| true, |_| Some(1)).expect("plan");
+        assert_eq!(ids(&plan), vec!["h2-new"]);
     }
 }

@@ -195,6 +195,14 @@ module Kosha
       const_set(:WIRE_KEYS, {:bytes => "bytes", :field => "field", :id => "id", :lines => "lines", :max_bytes => "max_bytes", :page => "page", :path => "path", :path_field => "path_field"}.freeze)
     end
 
+    KoshaServiceReindexBody = Struct.new(:async, :fields, keyword_init: true) do
+      include ModelMethods
+      const_set(:SCHEMA_NAME, "KoshaServiceReindexBody")
+      const_set(:FIELDS, ["async", "fields"].freeze)
+      const_set(:REQUIRED, [].freeze)
+      const_set(:WIRE_KEYS, {:async => "async", :fields => "fields"}.freeze)
+    end
+
     KoshaServiceReplaceDocumentsBody = Struct.new(:condition, :disable_backpressure, :documents, keyword_init: true) do
       include ModelMethods
       const_set(:SCHEMA_NAME, "KoshaServiceReplaceDocumentsBody")
@@ -513,12 +521,12 @@ module Kosha
       const_set(:WIRE_KEYS, {:namespace => "namespace", :schema => "schema"}.freeze)
     end
 
-    V1GetStatsResponse = Struct.new(:branch, :documents, :ingest, :last_refresh_at, :manifest_lag_seconds, :manifest_version, :namespace, :pinning, :recent_queries, :segments, :shard_stats, :shards, :stored_manifest_version, :unindexed_bytes, :unindexed_documents, :version, keyword_init: true) do
+    V1GetStatsResponse = Struct.new(:branch, :documents, :ingest, :last_refresh_at, :manifest_lag_seconds, :manifest_version, :namespace, :pinning, :recent_queries, :reindex_pending, :segments, :shard_stats, :shards, :stored_manifest_version, :unindexed_bytes, :unindexed_documents, :version, keyword_init: true) do
       include ModelMethods
       const_set(:SCHEMA_NAME, "v1GetStatsResponse")
-      const_set(:FIELDS, ["branch", "documents", "ingest", "last_refresh_at", "manifest_lag_seconds", "manifest_version", "namespace", "pinning", "recent_queries", "segments", "shard_stats", "shards", "stored_manifest_version", "unindexed_bytes", "unindexed_documents", "version"].freeze)
+      const_set(:FIELDS, ["branch", "documents", "ingest", "last_refresh_at", "manifest_lag_seconds", "manifest_version", "namespace", "pinning", "recent_queries", "reindex_pending", "segments", "shard_stats", "shards", "stored_manifest_version", "unindexed_bytes", "unindexed_documents", "version"].freeze)
       const_set(:REQUIRED, [].freeze)
-      const_set(:WIRE_KEYS, {:branch => "branch", :documents => "documents", :ingest => "ingest", :last_refresh_at => "last_refresh_at", :manifest_lag_seconds => "manifest_lag_seconds", :manifest_version => "manifest_version", :namespace => "namespace", :pinning => "pinning", :recent_queries => "recent_queries", :segments => "segments", :shard_stats => "shard_stats", :shards => "shards", :stored_manifest_version => "stored_manifest_version", :unindexed_bytes => "unindexed_bytes", :unindexed_documents => "unindexed_documents", :version => "version"}.freeze)
+      const_set(:WIRE_KEYS, {:branch => "branch", :documents => "documents", :ingest => "ingest", :last_refresh_at => "last_refresh_at", :manifest_lag_seconds => "manifest_lag_seconds", :manifest_version => "manifest_version", :namespace => "namespace", :pinning => "pinning", :recent_queries => "recent_queries", :reindex_pending => "reindex_pending", :segments => "segments", :shard_stats => "shard_stats", :shards => "shards", :stored_manifest_version => "stored_manifest_version", :unindexed_bytes => "unindexed_bytes", :unindexed_documents => "unindexed_documents", :version => "version"}.freeze)
     end
 
     V1GetSynonymSetResponse = Struct.new(:name, :revision, :rule_count, :rules, :updated_at_ms, keyword_init: true) do
@@ -800,6 +808,24 @@ module Kosha
       const_set(:WIRE_KEYS, {:manifest_version => "manifest_version", :namespace => "namespace", :version => "version", :wal_origin => "wal_origin", :wal_sequence => "wal_sequence"}.freeze)
     end
 
+    # One compaction pass started for the reindex (one per shard of a sharded
+    # namespace).
+    V1ReindexPass = Struct.new(:job_id, :merged, :segments_after, :segments_before, :segments_merged, :segments_pending, :shard, :state, keyword_init: true) do
+      include ModelMethods
+      const_set(:SCHEMA_NAME, "v1ReindexPass")
+      const_set(:FIELDS, ["job_id", "merged", "segments_after", "segments_before", "segments_merged", "segments_pending", "shard", "state"].freeze)
+      const_set(:REQUIRED, [].freeze)
+      const_set(:WIRE_KEYS, {:job_id => "job_id", :merged => "merged", :segments_after => "segments_after", :segments_before => "segments_before", :segments_merged => "segments_merged", :segments_pending => "segments_pending", :shard => "shard", :state => "state"}.freeze)
+    end
+
+    V1ReindexResponse = Struct.new(:namespace, :passes, :reindex_pending, :segments_pending, :status_url, keyword_init: true) do
+      include ModelMethods
+      const_set(:SCHEMA_NAME, "v1ReindexResponse")
+      const_set(:FIELDS, ["namespace", "passes", "reindex_pending", "segments_pending", "status_url"].freeze)
+      const_set(:REQUIRED, [].freeze)
+      const_set(:WIRE_KEYS, {:namespace => "namespace", :passes => "passes", :reindex_pending => "reindex_pending", :segments_pending => "segments_pending", :status_url => "status_url"}.freeze)
+    end
+
     V1ReplaceDocumentsResponse = Struct.new(:indexed_count, :namespace, :results, keyword_init: true) do
       include ModelMethods
       const_set(:SCHEMA_NAME, "v1ReplaceDocumentsResponse")
@@ -1006,6 +1032,7 @@ module Kosha
     V1_ERROR_RESPONSE_CODE_ALREADY_EXISTS = "already_exists"
     V1_ERROR_RESPONSE_CODE_CONFLICT = "conflict"
     V1_ERROR_RESPONSE_CODE_WRITE_CONFLICT = "write_conflict"
+    V1_ERROR_RESPONSE_CODE_FIELD_REINDEX_PENDING = "field_reindex_pending"
     V1_ERROR_RESPONSE_CODE_LEGACY_ROUTE_DISABLED = "legacy_route_disabled"
     V1_ERROR_RESPONSE_CODE_PAYLOAD_TOO_LARGE = "payload_too_large"
     V1_ERROR_RESPONSE_CODE_TENANT_QPS_EXCEEDED = "tenant_qps_exceeded"
@@ -1070,7 +1097,7 @@ module Kosha
       "v1Bm25Params.stats" => ["namespace", "segment"].freeze,
       "v1DeletionRecord.scope" => ["namespace", "tenant", "branch", "migrated"].freeze,
       "v1DeletionRecord.state" => ["pending", "completed"].freeze,
-      "v1ErrorResponse.code" => ["invalid_argument", "invalid_query", "unauthenticated", "payment_required", "permission_denied", "private_network_required", "ip_not_allowed", "namespace_quota_exceeded", "doc_quota_exceeded", "vector_dims_exceeded", "not_found", "namespace_not_found", "method_not_allowed", "request_timeout", "already_exists", "conflict", "write_conflict", "legacy_route_disabled", "payload_too_large", "tenant_qps_exceeded", "tenant_concurrency_exceeded", "tenant_write_rate_exceeded", "tenant_queue_full", "overloaded", "internal", "not_implemented", "upstream_error", "unavailable"].freeze,
+      "v1ErrorResponse.code" => ["invalid_argument", "invalid_query", "unauthenticated", "payment_required", "permission_denied", "private_network_required", "ip_not_allowed", "namespace_quota_exceeded", "doc_quota_exceeded", "vector_dims_exceeded", "not_found", "namespace_not_found", "method_not_allowed", "request_timeout", "already_exists", "conflict", "write_conflict", "field_reindex_pending", "legacy_route_disabled", "payload_too_large", "tenant_qps_exceeded", "tenant_concurrency_exceeded", "tenant_write_rate_exceeded", "tenant_queue_full", "overloaded", "internal", "not_implemented", "upstream_error", "unavailable"].freeze,
       "v1Field.field_type" => ["Text", "Keyword", "Integer", "Float", "Date", "Boolean", "Vector", "GeoPoint", "Uuid", "Uint", "Bytes"].freeze,
       "v1KnnQuery.scoring" => ["cosine", "late_interaction", "euclidean_squared", "dot_product"].freeze,
       "v1MatchBoolPrefixQuery.operator" => ["and", "or"].freeze,
@@ -1101,6 +1128,7 @@ module Kosha
       "KoshaServicePutShardsBody" => { class_name: "KoshaServicePutShardsBody", type: "object", properties: ["shards"].freeze, required: ["shards"].freeze }.freeze,
       "KoshaServicePutSynonymSetBody" => { class_name: "KoshaServicePutSynonymSetBody", type: "object", properties: ["rules"].freeze, required: ["rules"].freeze }.freeze,
       "KoshaServiceReadDocumentBody" => { class_name: "KoshaServiceReadDocumentBody", type: "object", properties: ["bytes", "field", "id", "lines", "max_bytes", "page", "path", "path_field"].freeze, required: ["field"].freeze }.freeze,
+      "KoshaServiceReindexBody" => { class_name: "KoshaServiceReindexBody", type: "object", properties: ["async", "fields"].freeze, required: [].freeze }.freeze,
       "KoshaServiceReplaceDocumentsBody" => { class_name: "KoshaServiceReplaceDocumentsBody", type: "object", properties: ["condition", "disable_backpressure", "documents"].freeze, required: ["documents"].freeze }.freeze,
       "KoshaServiceSearchBody" => { class_name: "KoshaServiceSearchBody", type: "object", properties: ["aggs", "bm25_params", "collapse", "compute", "consistency", "exact_total_hits", "explain", "fields", "filter", "from", "fuzzy", "highlight", "knn", "limit_per", "match_bool_prefix", "match_phrase", "max_results", "max_staleness_seconds", "mode", "no_cache", "operator", "query_text", "rank", "rank_by", "read_after", "rerank", "search_after", "sort", "source_excludes", "source_includes", "sparse_knn", "timings", "total_hits_cap", "wildcard"].freeze, required: ["query_text"].freeze }.freeze,
       "KoshaServiceUpdateDocumentsBody" => { class_name: "KoshaServiceUpdateDocumentsBody", type: "object", properties: ["doc", "doc_as_upsert", "ids", "script", "scripted_upsert", "upsert"].freeze, required: ["ids"].freeze }.freeze,
@@ -1140,7 +1168,7 @@ module Kosha
       "v1GetExportResponse" => { class_name: "V1GetExportResponse", type: "object", properties: ["body"].freeze, required: [].freeze }.freeze,
       "v1GetNamespaceMetadataResponse" => { class_name: "V1GetNamespaceMetadataResponse", type: "object", properties: ["namespace", "pinning"].freeze, required: [].freeze }.freeze,
       "v1GetNamespaceSchemaResponse" => { class_name: "V1GetNamespaceSchemaResponse", type: "object", properties: ["namespace", "schema"].freeze, required: [].freeze }.freeze,
-      "v1GetStatsResponse" => { class_name: "V1GetStatsResponse", type: "object", properties: ["branch", "documents", "ingest", "last_refresh_at", "manifest_lag_seconds", "manifest_version", "namespace", "pinning", "recent_queries", "segments", "shard_stats", "shards", "stored_manifest_version", "unindexed_bytes", "unindexed_documents", "version"].freeze, required: [].freeze }.freeze,
+      "v1GetStatsResponse" => { class_name: "V1GetStatsResponse", type: "object", properties: ["branch", "documents", "ingest", "last_refresh_at", "manifest_lag_seconds", "manifest_version", "namespace", "pinning", "recent_queries", "reindex_pending", "segments", "shard_stats", "shards", "stored_manifest_version", "unindexed_bytes", "unindexed_documents", "version"].freeze, required: [].freeze }.freeze,
       "v1GetSynonymSetResponse" => { class_name: "V1GetSynonymSetResponse", type: "object", properties: ["name", "revision", "rule_count", "rules", "updated_at_ms"].freeze, required: [].freeze }.freeze,
       "v1GetUsageResponse" => { class_name: "V1GetUsageResponse", type: "object", properties: ["from", "namespaces", "tenant", "to", "total"].freeze, required: [].freeze }.freeze,
       "v1HandleStripeWebhookResponse" => { class_name: "V1HandleStripeWebhookResponse", type: "object", properties: ["body"].freeze, required: [].freeze }.freeze,
@@ -1175,6 +1203,8 @@ module Kosha
       "v1RankDetails" => { class_name: "V1RankDetails", type: "object", properties: ["base_score", "knn_rank", "knn_score", "lexical_rank", "lexical_score"].freeze, required: [].freeze }.freeze,
       "v1ReadDocumentResponse" => { class_name: "V1ReadDocumentResponse", type: "object", properties: ["byte_end", "byte_start", "end_line", "field", "id", "page", "start_line", "text", "total_bytes", "total_lines", "total_pages", "truncated"].freeze, required: [].freeze }.freeze,
       "v1ReadToken" => { class_name: "V1ReadToken", type: "object", properties: ["manifest_version", "namespace", "version", "wal_origin", "wal_sequence"].freeze, required: [].freeze }.freeze,
+      "v1ReindexPass" => { class_name: "V1ReindexPass", type: "object", properties: ["job_id", "merged", "segments_after", "segments_before", "segments_merged", "segments_pending", "shard", "state"].freeze, required: [].freeze }.freeze,
+      "v1ReindexResponse" => { class_name: "V1ReindexResponse", type: "object", properties: ["namespace", "passes", "reindex_pending", "segments_pending", "status_url"].freeze, required: [].freeze }.freeze,
       "v1ReplaceDocumentsResponse" => { class_name: "V1ReplaceDocumentsResponse", type: "object", properties: ["indexed_count", "namespace", "results"].freeze, required: [].freeze }.freeze,
       "v1Rerank" => { class_name: "V1Rerank", type: "object", properties: ["field", "model", "provider", "query", "timeout_ms", "top_n"].freeze, required: ["field", "provider"].freeze }.freeze,
       "v1RevokeTenantApiKeyResponse" => { class_name: "V1RevokeTenantApiKeyResponse", type: "object", properties: ["body"].freeze, required: [].freeze }.freeze,

@@ -33,6 +33,7 @@ EXCLUDED = {
     "KoshaService_Complete": "no typed SDK method in 0.x (#945); reachable through request()",
     "KoshaService_ReadDocument": "no typed SDK method yet (#584); reachable through request()",
     "KoshaService_HintCacheWarm": "no typed SDK method in 0.x (#770); reachable through request()",
+    "KoshaService_Reindex": "admin rewrite of reindex-pending segments, no typed SDK method in 0.x; covered by server HTTP tests, reachable through request()",
     "KoshaService_DebugRecall": "debug endpoint, no typed SDK method (#805); reachable through request()",
     "KoshaService_GetNamespaceMetadata": "no typed SDK method in 0.x (#808); reachable through request()",
     "KoshaService_PutNamespaceMetadata": "admin pinning config, no typed SDK method in 0.x (#808); reachable through request()",

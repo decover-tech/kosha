@@ -11,7 +11,7 @@ namespace Decover\Kosha\Generated;
  */
 final class WireModels
 {
-    public const OPENAPI_VERSION = '1.19.0';
+    public const OPENAPI_VERSION = '1.20.0';
 
     // Wire enum string constants from the OpenAPI specification.
     public const KOSHA_SERVICE_COMPLETE_BODY_CONSISTENCY_STRONG = 'strong';
@@ -52,6 +52,7 @@ final class WireModels
     public const V1_ERROR_RESPONSE_CODE_ALREADY_EXISTS = 'already_exists';
     public const V1_ERROR_RESPONSE_CODE_CONFLICT = 'conflict';
     public const V1_ERROR_RESPONSE_CODE_WRITE_CONFLICT = 'write_conflict';
+    public const V1_ERROR_RESPONSE_CODE_FIELD_REINDEX_PENDING = 'field_reindex_pending';
     public const V1_ERROR_RESPONSE_CODE_LEGACY_ROUTE_DISABLED = 'legacy_route_disabled';
     public const V1_ERROR_RESPONSE_CODE_PAYLOAD_TOO_LARGE = 'payload_too_large';
     public const V1_ERROR_RESPONSE_CODE_TENANT_QPS_EXCEEDED = 'tenant_qps_exceeded';
@@ -180,6 +181,10 @@ final class WireModels
             'page' => ['type' => 'integer', 'required' => false],
             'path' => ['type' => 'string', 'required' => false],
             'path_field' => ['type' => 'string', 'required' => false],
+        ],
+        'KoshaServiceReindexBody' => [
+            'async' => ['type' => 'boolean', 'required' => false],
+            'fields' => ['type' => 'list<string>', 'required' => false],
         ],
         'KoshaServiceReplaceDocumentsBody' => [
             'condition' => ['type' => 'v1WriteCondition', 'required' => false],
@@ -436,6 +441,7 @@ final class WireModels
             'namespace' => ['type' => 'string', 'required' => false],
             'pinning' => ['type' => 'v1NamespacePinning', 'required' => false],
             'recent_queries' => ['type' => 'list<object>', 'required' => false],
+            'reindex_pending' => ['type' => 'map<string, integer>', 'required' => false],
             'segments' => ['type' => 'integer', 'required' => false],
             'shard_stats' => ['type' => 'list<v1ShardStats>', 'required' => false],
             'shards' => ['type' => 'integer', 'required' => false],
@@ -646,6 +652,23 @@ final class WireModels
             'wal_origin' => ['type' => 'string', 'required' => false],
             'wal_sequence' => ['type' => 'integer', 'required' => false],
         ],
+        'v1ReindexPass' => [
+            'job_id' => ['type' => 'string', 'required' => false],
+            'merged' => ['type' => 'boolean', 'required' => false],
+            'segments_after' => ['type' => 'integer', 'required' => false],
+            'segments_before' => ['type' => 'integer', 'required' => false],
+            'segments_merged' => ['type' => 'integer', 'required' => false],
+            'segments_pending' => ['type' => 'integer', 'required' => false],
+            'shard' => ['type' => 'integer', 'required' => false],
+            'state' => ['type' => 'string', 'required' => false],
+        ],
+        'v1ReindexResponse' => [
+            'namespace' => ['type' => 'string', 'required' => false],
+            'passes' => ['type' => 'list<v1ReindexPass>', 'required' => false],
+            'reindex_pending' => ['type' => 'map<string, integer>', 'required' => false],
+            'segments_pending' => ['type' => 'integer', 'required' => false],
+            'status_url' => ['type' => 'string', 'required' => false],
+        ],
         'v1ReplaceDocumentsResponse' => [
             'indexed_count' => ['type' => 'integer', 'required' => false],
             'namespace' => ['type' => 'string', 'required' => false],
@@ -822,7 +845,7 @@ final class WireModels
         'v1Bm25Params.stats' => ['namespace', 'segment'],
         'v1DeletionRecord.scope' => ['namespace', 'tenant', 'branch', 'migrated'],
         'v1DeletionRecord.state' => ['pending', 'completed'],
-        'v1ErrorResponse.code' => ['invalid_argument', 'invalid_query', 'unauthenticated', 'payment_required', 'permission_denied', 'private_network_required', 'ip_not_allowed', 'namespace_quota_exceeded', 'doc_quota_exceeded', 'vector_dims_exceeded', 'not_found', 'namespace_not_found', 'method_not_allowed', 'request_timeout', 'already_exists', 'conflict', 'write_conflict', 'legacy_route_disabled', 'payload_too_large', 'tenant_qps_exceeded', 'tenant_concurrency_exceeded', 'tenant_write_rate_exceeded', 'tenant_queue_full', 'overloaded', 'internal', 'not_implemented', 'upstream_error', 'unavailable'],
+        'v1ErrorResponse.code' => ['invalid_argument', 'invalid_query', 'unauthenticated', 'payment_required', 'permission_denied', 'private_network_required', 'ip_not_allowed', 'namespace_quota_exceeded', 'doc_quota_exceeded', 'vector_dims_exceeded', 'not_found', 'namespace_not_found', 'method_not_allowed', 'request_timeout', 'already_exists', 'conflict', 'write_conflict', 'field_reindex_pending', 'legacy_route_disabled', 'payload_too_large', 'tenant_qps_exceeded', 'tenant_concurrency_exceeded', 'tenant_write_rate_exceeded', 'tenant_queue_full', 'overloaded', 'internal', 'not_implemented', 'upstream_error', 'unavailable'],
         'v1Field.field_type' => ['Text', 'Keyword', 'Integer', 'Float', 'Date', 'Boolean', 'Vector', 'GeoPoint', 'Uuid', 'Uint', 'Bytes'],
         'v1KnnQuery.scoring' => ['cosine', 'late_interaction', 'euclidean_squared', 'dot_product'],
         'v1MatchBoolPrefixQuery.operator' => ['and', 'or'],

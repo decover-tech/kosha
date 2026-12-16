@@ -1962,6 +1962,9 @@ impl Indexer {
     ) -> Result<DeleteOutcome, KoshaError> {
         self.ensure_deletes(namespace);
         filter.check_indexed(&manifest.analysis_config())?;
+        // Segments that still hold a filtered field store-only would keep
+        // documents the filter should delete (`kosha_core::reindex`).
+        filter.check_reindex_pending(manifest)?;
         let handle = self.ns_handle(namespace);
         let _writes = Self::lock_writes(&handle);
         if self.needs_recovery_hydration(namespace) {
@@ -3951,6 +3954,12 @@ impl Indexer {
         });
         let entry = ManifestEntry::from_footer(&footer, &time_field).with_size_bytes(size_bytes);
         state.manifest.segments.push(entry);
+        // Written under an older schema than the one now in force (a
+        // flush or merge that began before indexing was enabled for a
+        // field): pending for that field (`kosha_core::reindex`).
+        state
+            .manifest
+            .note_segment_indexing(&footer.segment_id, &footer.unindexed_fields);
         state.manifest.remember_segment_footer(footer);
         state.manifest.version += 1;
         state.manifest.tombstones = state.tombstones.clone();
@@ -4300,6 +4309,12 @@ impl Indexer {
         });
         let entry = ManifestEntry::from_footer(&footer, &time_field).with_size_bytes(size_bytes);
         state.manifest.segments.push(entry);
+        // Written under an older schema than the one now in force (a
+        // flush or merge that began before indexing was enabled for a
+        // field): pending for that field (`kosha_core::reindex`).
+        state
+            .manifest
+            .note_segment_indexing(&footer.segment_id, &footer.unindexed_fields);
         state.manifest.remember_segment_footer(footer);
         state.manifest.version += 1;
         state.manifest.tombstones = state.tombstones.clone();
@@ -4999,6 +5014,12 @@ impl Indexer {
                 let entry =
                     ManifestEntry::from_footer(&footer, &time_field).with_size_bytes(size_bytes);
                 state.manifest.segments.push(entry);
+                // Written under an older schema than the one now in force (a
+                // flush or merge that began before indexing was enabled for a
+                // field): pending for that field (`kosha_core::reindex`).
+                state
+                    .manifest
+                    .note_segment_indexing(&footer.segment_id, &footer.unindexed_fields);
                 state.manifest.remember_segment_footer(footer);
             }
             state.manifest.record_wal_checkpoint(origin, checkpoint);
@@ -5324,6 +5345,12 @@ impl Indexer {
         state.manifest.version += 1;
         let entry = ManifestEntry::from_footer(&footer, &time_field).with_size_bytes(size_bytes);
         state.manifest.segments.push(entry);
+        // Written under an older schema than the one now in force (a
+        // flush or merge that began before indexing was enabled for a
+        // field): pending for that field (`kosha_core::reindex`).
+        state
+            .manifest
+            .note_segment_indexing(&footer.segment_id, &footer.unindexed_fields);
         state.manifest.remember_segment_footer(footer);
         Ok(())
     }
@@ -5543,11 +5570,12 @@ impl Indexer {
                 let (dead, mut live): (Vec<ManifestEntry>, Vec<ManifestEntry>) = inputs
                     .into_iter()
                     .partition(|e| is_fully_deleted(e, manifest.tombstones.get(&e.segment_id)));
-                // Live inputs: two or more, or one tombstone-heavy segment
-                // (#464); a lone other one is not rewritten for nothing.
-                // Inputs with no live document are always dropped.
+                // Live inputs: two or more, or one tombstone-heavy (#464) or
+                // reindex-pending (`kosha_core::reindex`) segment; a lone
+                // other one is not rewritten for nothing. Inputs with no
+                // live document are always dropped.
                 if live.len() < 2
-                    && !compaction::is_tombstone_rewrite(manifest, &self.compaction_policy, &live)
+                    && !compaction::is_single_rewrite(manifest, &self.compaction_policy, &live)
                 {
                     live.clear();
                 }
@@ -6072,6 +6100,10 @@ impl Indexer {
                 .manifest
                 .segments
                 .retain(|e| !old_segment_ids.contains(&e.segment_id));
+            // The inputs are gone, and with them their reindex-pending
+            // entries: the output re-derived every column from the stored
+            // documents under the current schema.
+            state.manifest.retain_listed_reindex_pending();
             prune_expired_versioned_tombstones_in(
                 &mut state.manifest.versioned_tombstones,
                 unix_now_ms(),
@@ -6083,6 +6115,12 @@ impl Indexer {
                 let entry = ManifestEntry::from_footer(&footer, &time_field)
                     .with_size_bytes(output_size_bytes);
                 state.manifest.segments.push(entry);
+                // Written under an older schema than the one now in force (a
+                // flush or merge that began before indexing was enabled for a
+                // field): pending for that field (`kosha_core::reindex`).
+                state
+                    .manifest
+                    .note_segment_indexing(&footer.segment_id, &footer.unindexed_fields);
                 state.manifest.remember_segment_footer(footer);
             }
             state.known = true;
@@ -6459,7 +6497,16 @@ impl Indexer {
                 entry.time_bounds = None;
             }
         }
+        // A field the old schema stored without indexing and the new one
+        // indexes: every segment listed now lacks its column, so searches
+        // on it are refused until compaction has rewritten them
+        // (`kosha_core::reindex`). One that goes back to store-only stops
+        // being pending (queries on it are refused as store-only instead).
+        let enabled =
+            kosha_core::reindex::indexing_enabled(state.manifest.schema.as_ref(), &schema);
         state.manifest.schema = Some(schema);
+        state.manifest.mark_reindex_pending(&enabled);
+        state.manifest.retain_listed_reindex_pending();
         state.manifest.version += 1;
         state.known = true;
         drop(state);
@@ -7172,6 +7219,7 @@ impl Indexer {
             .footer_crc32
             .retain(|segment, _| listed.contains(segment));
         manifest.retain_listed_segment_homes();
+        manifest.retain_listed_reindex_pending();
         Some((state.published_version, manifest))
     }
 
@@ -8083,6 +8131,11 @@ impl Indexer {
             };
             let mut manifest = manifest;
             manifest.retain_listed_segment_homes();
+            // A segment either side lists as reindex-pending stays pending
+            // (`kosha_core::reindex`); one rewritten on either side is no
+            // longer listed and drops out.
+            manifest.reindex_pending = remote.reindex_pending.clone();
+            manifest.merge_reindex_pending_from(&state.manifest);
             (manifest, tombstones, RebaseOutcome::Rebased)
         } else {
             let mut manifest = remote.clone();
@@ -13804,6 +13857,173 @@ mod tests {
         );
         let rebased = idx.publication_snapshot(&ns).unwrap().1;
         assert_eq!(rebased.schema, Some(schema("whitespace")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A namespace schema with `meta` store-only (`indexed: false`), or
+    /// with `meta` indexed again.
+    fn meta_schema(store_only: bool) -> kosha_core::NamespaceSchema {
+        let mut schema = kosha_core::NamespaceSchema {
+            honours_indexed: true,
+            ..Default::default()
+        };
+        schema.fields.insert(
+            "meta".into(),
+            kosha_core::FieldSchema {
+                indexed: Some(!store_only),
+                ..Default::default()
+            },
+        );
+        schema
+    }
+
+    fn write_meta(idx: &Indexer, ns: &NamespaceId, ids: &[&str]) {
+        idx.index_documents(
+            ns.clone(),
+            ids.iter()
+                .map(|id| Document {
+                    id: DocumentId((*id).into()),
+                    fields: vec![Field::keyword("id", *id), Field::keyword("meta", "x")],
+                })
+                .collect(),
+        )
+        .unwrap();
+        idx.flush_namespace(ns).unwrap();
+    }
+
+    fn meta_filter() -> FilterClause {
+        serde_json::from_value(serde_json::json!({"term": {"meta": "x"}})).unwrap()
+    }
+
+    /// Enabling indexing on a store-only field lists every segment written
+    /// before as reindex-pending: a delete-by-query on the field is refused
+    /// (it would leave their documents), documents written afterwards are
+    /// indexed, and once compaction has rewritten the old segments the
+    /// list is empty and the delete reaches every document.
+    #[test]
+    fn enabling_indexing_lists_old_segments_until_compaction_rewrites_them() {
+        let dir = rebase_dir("reindex-pending");
+        let ns = NamespaceId("ns".into());
+        let idx = Indexer::new(dir.clone());
+        idx.set_schema(&ns, meta_schema(true)).unwrap();
+        write_meta(&idx, &ns, &["a"]);
+        write_meta(&idx, &ns, &["b"]);
+        let before = idx.manifest_cloned(&ns).unwrap();
+        assert!(before.reindex_pending.is_empty());
+        let old: BTreeSet<SegmentId> = segment_ids(&before).into_iter().collect();
+        assert_eq!(old.len(), 2);
+        // Footers record what they hold store-only.
+        for id in &old {
+            let footer = before.segment_footer(id).expect("footer");
+            assert!(footer.unindexed_fields.contains("meta"), "{footer:?}");
+        }
+
+        idx.set_schema(&ns, meta_schema(false)).unwrap();
+        let flipped = idx.manifest_cloned(&ns).unwrap();
+        assert_eq!(flipped.reindex_pending.get("meta"), Some(&old));
+        assert_eq!(
+            flipped.min_reader_version,
+            Some(kosha_core::reindex::REINDEX_PENDING_READER_VERSION)
+        );
+        let err = idx
+            .delete_by_query(&ns, &flipped, &meta_filter())
+            .unwrap_err();
+        assert!(
+            matches!(&err, KoshaError::ReindexPending { field, segments: 2 } if field == "meta"),
+            "{err}"
+        );
+
+        // Written after the flip: indexed, not pending.
+        write_meta(&idx, &ns, &["c"]);
+        let after = idx.manifest_cloned(&ns).unwrap();
+        assert_eq!(after.segments.len(), 3);
+        assert_eq!(after.reindex_pending.get("meta"), Some(&old));
+
+        let result = idx.compact_namespace(&ns).unwrap();
+        assert!(result.merged);
+        let compacted = idx.manifest_cloned(&ns).unwrap();
+        assert!(compacted.reindex_pending.is_empty(), "{compacted:?}");
+        assert_eq!(compacted.min_reader_version, None);
+        assert_eq!(compacted.reindex_pending_counts().len(), 0);
+        assert_eq!(
+            idx.delete_by_query(&ns, &compacted, &meta_filter())
+                .unwrap(),
+            3
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Setting `indexed: false` again clears the field's pending segments,
+    /// and a segment whose flush wrote the field store-only but published
+    /// after indexing was enabled is listed by its footer.
+    #[test]
+    fn pending_segments_follow_the_schema_and_footers() {
+        let dir = rebase_dir("reindex-flip-back");
+        let ns = NamespaceId("ns".into());
+        let idx = Indexer::new(dir.clone());
+        idx.set_schema(&ns, meta_schema(true)).unwrap();
+        write_meta(&idx, &ns, &["a"]);
+        idx.set_schema(&ns, meta_schema(false)).unwrap();
+        assert_eq!(idx.manifest_cloned(&ns).unwrap().reindex_pending.len(), 1);
+        idx.set_schema(&ns, meta_schema(true)).unwrap();
+        let back = idx.manifest_cloned(&ns).unwrap();
+        assert!(back.reindex_pending.is_empty());
+        assert_eq!(back.min_reader_version, None);
+
+        // The publish hook: a footer naming `meta` store-only, published
+        // while the schema indexes it, is listed.
+        idx.set_schema(&ns, meta_schema(false)).unwrap();
+        let mut manifest = idx.manifest_cloned(&ns).unwrap();
+        manifest.reindex_pending.clear();
+        let id = manifest.segments[0].segment_id.clone();
+        manifest.note_segment_indexing(&id, &["meta".to_string()].into());
+        assert_eq!(manifest.reindex_pending_for("meta"), Some(("meta", 1)));
+        // A field the schema leaves out is indexed (the default): listed.
+        manifest.note_segment_indexing(&id, &["other".to_string()].into());
+        assert_eq!(manifest.reindex_pending_for("other"), Some(("other", 1)));
+        // A field the schema still holds store-only: not listed.
+        manifest.schema = Some(meta_schema(true));
+        manifest.reindex_pending.clear();
+        manifest.note_segment_indexing(&id, &["meta".to_string()].into());
+        assert!(manifest.reindex_pending.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A rebase keeps the remote's pending segments and this writer's, and
+    /// drops those no longer listed.
+    #[test]
+    fn rebase_unions_reindex_pending_segments() {
+        let dir = rebase_dir("reindex-rebase");
+        let ns = NamespaceId("ns".into());
+        let idx = Indexer::new(dir.clone());
+        idx.set_schema(&ns, meta_schema(true)).unwrap();
+        write_meta(&idx, &ns, &["a"]);
+        let base = commit(&idx, &ns);
+        let local_segment = base.segments[0].segment_id.clone();
+
+        // Unpublished local flip; the other writer published a segment and
+        // listed it (with a stale id that it no longer lists).
+        idx.set_schema(&ns, meta_schema(false)).unwrap();
+        let mut remote = base.clone();
+        remote.version = base.version + 1;
+        remote.wal_origin = Some("other-writer".into());
+        remote.schema = Some(meta_schema(false));
+        let theirs = foreign(&mut remote, "ns-remote-seg", 1);
+        remote.reindex_pending.insert(
+            "meta".into(),
+            [theirs.clone(), SegmentId("gone".into())].into(),
+        );
+        assert_eq!(
+            idx.rebase_onto(&ns, remote).unwrap(),
+            RebaseOutcome::Rebased
+        );
+        let rebased = idx.publication_snapshot(&ns).unwrap().1;
+        let want: BTreeSet<SegmentId> = [local_segment, theirs].into();
+        assert_eq!(rebased.reindex_pending.get("meta"), Some(&want));
+        assert_eq!(
+            rebased.min_reader_version,
+            Some(kosha_core::reindex::REINDEX_PENDING_READER_VERSION)
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

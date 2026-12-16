@@ -36,6 +36,7 @@ message ErrorResponse {
       "already_exists",
       "conflict",
       "write_conflict",
+      "field_reindex_pending",
       "legacy_route_disabled",
       "payload_too_large",
       "tenant_qps_exceeded",

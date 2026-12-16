@@ -15565,6 +15565,10 @@ impl Searcher {
     ) -> Result<SearchAdmission, KoshaError> {
         query.validate()?;
         query.check_indexed(&manifest.analysis_config())?;
+        // Never answer from part of the data: segments written before a
+        // field's indexing was enabled have no column or postings for it
+        // until compaction rewrites them (`kosha_core::reindex`).
+        query.check_reindex_pending(manifest)?;
         if query.sparse_knn.is_some() {
             // Sparse kNN reads every local segment in full: the whole
             // manifest is admitted here too, ahead of the scoring slot,
@@ -48079,6 +48083,7 @@ mod unseen_bm25_pruning_tests {
             multi_vectors: Vec::new(),
             doc_store_compression: None,
             time_bounds: None,
+            unindexed_fields: Default::default(),
         }
     }
 

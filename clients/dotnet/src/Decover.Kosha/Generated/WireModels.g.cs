@@ -342,6 +342,25 @@ public sealed class KoshaServiceReadDocumentBody
     public string? PathField { get; set; }
 }
 
+public sealed class KoshaServiceReindexBody
+{
+    /// <summary>
+    /// Default true: answer 202 once the pass has started. False: answer 200
+    /// when it is done.
+    /// </summary>
+    [JsonPropertyName("async")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? Async { get; set; }
+
+    /// <summary>
+    /// Only these fields: when none of them is pending, nothing runs. Omitted:
+    /// every pending field.
+    /// </summary>
+    [JsonPropertyName("fields")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<string>? Fields { get; set; }
+}
+
 public sealed class KoshaServiceReplaceDocumentsBody
 {
     [JsonPropertyName("condition")]
@@ -1506,6 +1525,17 @@ public sealed class V1GetStatsResponse
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public List<JsonElement>? RecentQueries { get; set; }
 
+    /// <summary>
+    /// Segments per field that still hold the field store-only after its
+    /// indexing was enabled; searches naming it answer 409
+    /// `field_reindex_pending` until compaction (or
+    /// `POST /v1/namespaces/{namespace}/reindex`) rewrites them. Absent when
+    /// none is pending.
+    /// </summary>
+    [JsonPropertyName("reindex_pending")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Dictionary<string, long>? ReindexPending { get; set; }
+
     [JsonPropertyName("segments")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public long? Segments { get; set; }
@@ -2401,6 +2431,94 @@ public sealed class V1ReadToken
     public long? WalSequence { get; set; }
 }
 
+/// <summary>
+/// One compaction pass started for the reindex (one per shard of a sharded
+/// namespace).
+/// </summary>
+public sealed class V1ReindexPass
+{
+    /// <summary>
+    /// The compaction job (`job_id`), when this call started one.
+    /// </summary>
+    [JsonPropertyName("job_id")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? JobId { get; set; }
+
+    /// <summary>
+    /// A synchronous pass: segments merged and the segment counts around it.
+    /// </summary>
+    [JsonPropertyName("merged")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? Merged { get; set; }
+
+    [JsonPropertyName("segments_after")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? SegmentsAfter { get; set; }
+
+    [JsonPropertyName("segments_before")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? SegmentsBefore { get; set; }
+
+    [JsonPropertyName("segments_merged")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? SegmentsMerged { get; set; }
+
+    /// <summary>
+    /// Segments pending on this shard before the pass.
+    /// </summary>
+    [JsonPropertyName("segments_pending")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? SegmentsPending { get; set; }
+
+    /// <summary>
+    /// The shard, for a sharded namespace.
+    /// </summary>
+    [JsonPropertyName("shard")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? Shard { get; set; }
+
+    /// <summary>
+    /// "running" (async), "already_running" (another pass holds the shard and
+    /// rewrites the pending segments first), or absent once a synchronous pass
+    /// is done.
+    /// </summary>
+    [JsonPropertyName("state")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? State { get; set; }
+}
+
+public sealed class V1ReindexResponse
+{
+    [JsonPropertyName("namespace")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Namespace { get; set; }
+
+    [JsonPropertyName("passes")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<V1ReindexPass>? Passes { get; set; }
+
+    /// <summary>
+    /// Pending segments per field before the call (only `fields`, when given).
+    /// </summary>
+    [JsonPropertyName("reindex_pending")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Dictionary<string, long>? ReindexPending { get; set; }
+
+    /// <summary>
+    /// Distinct pending segments before the call.
+    /// </summary>
+    [JsonPropertyName("segments_pending")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? SegmentsPending { get; set; }
+
+    /// <summary>
+    /// Where to follow progress: the namespace's stats.
+    /// </summary>
+    [JsonPropertyName("status_url")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? StatusUrl { get; set; }
+}
+
 public sealed class V1ReplaceDocumentsResponse
 {
     [JsonPropertyName("indexed_count")]
@@ -3239,6 +3357,7 @@ public static class WireEnums
     public const string V1ErrorResponseCodeAlreadyExists = "already_exists";
     public const string V1ErrorResponseCodeConflict = "conflict";
     public const string V1ErrorResponseCodeWriteConflict = "write_conflict";
+    public const string V1ErrorResponseCodeFieldReindexPending = "field_reindex_pending";
     public const string V1ErrorResponseCodeLegacyRouteDisabled = "legacy_route_disabled";
     public const string V1ErrorResponseCodePayloadTooLarge = "payload_too_large";
     public const string V1ErrorResponseCodeTenantQpsExceeded = "tenant_qps_exceeded";
