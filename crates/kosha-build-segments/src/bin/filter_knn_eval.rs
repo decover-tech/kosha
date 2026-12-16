@@ -275,7 +275,8 @@ fn run(
         })
         .collect();
     // Search plans a segment where the filter matches nothing as exact: it
-    // neither shares the probe budget nor counts toward selectivity.
+    // does not share the probe budget, but its vectors still count toward
+    // the selectivity (#252: as they would unpruned).
     let live: Vec<bool> = passes.iter().map(|p| p.iter().any(|&n| n > 0)).collect();
     let bounds: Vec<Vec<f32>> = match strategy {
         Strategy::Baseline => distances
@@ -299,7 +300,8 @@ fn run(
             .collect(),
     };
     let (mut members, mut passing) = (0usize, 0usize);
-    for ((seg, p), _) in segments.iter().zip(&passes).zip(&live).filter(|(_, &l)| l) {
+    // (`pass-aware` counts no posting without a passing document anyway.)
+    for (seg, p) in segments.iter().zip(&passes) {
         for (m, &n) in seg.members.iter().zip(p) {
             if strategy == Strategy::Baseline || n > 0 {
                 members += m.len();
