@@ -8977,6 +8977,100 @@ fn seed_merged_vector_index(
     }
 }
 
+/// Of one clustered (multi-output) merge input, how many vector postings
+/// seeded the output at hand and how many were left out
+/// ([`seed_output_vector_index`]).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OutputSeedShare {
+    pub kept: usize,
+    pub skipped: usize,
+}
+
+/// A posting seeds a clustered merge output only when at least this share
+/// (in 1/100) of its live members land in that output.
+pub(crate) const OUTPUT_SEED_MIN_SHARE_PCT: usize = 50;
+
+/// [`seed_merged_vector_index`] for one output of a clustered merge (G2,
+/// several outputs cut by key). `global[old_doc_seq]` is the doc's position
+/// in the merge's global sequence (`u32::MAX` = not copied, or not reached
+/// yet: outputs are finalized while the merge runs); the output holds
+/// `start..end`. `dead` are the input's tombstoned doc_seqs: a posting's
+/// live members are those not in it. A key unrelated to the inputs' contents splits every
+/// input posting about 1/m across m outputs; seeding each output from
+/// those thin, re-centred postings gave worse partitions than a plain
+/// merge (diag-filtered-knn-c §2, docs/posting 66-70 vs 83-86, recall
+/// 0.740 vs 0.792 at 300K). So only postings with at least
+/// [`OUTPUT_SEED_MIN_SHARE_PCT`] % of their live members in this output
+/// seed it (a key aligned with the inputs keeps them whole, as a plain
+/// merge does); the members of the others are left to the writer, which
+/// absorbs them one by one or, when most of the column is uncovered,
+/// clusters the output from scratch (bounded: one output, at most the
+/// level's segment size).
+pub(crate) fn seed_output_vector_index(
+    reader: &kosha_segment::SegmentReader,
+    global: &[u32],
+    dead: Option<&std::collections::HashSet<u32>>,
+    start: u32,
+    end: u32,
+    writer: &mut kosha_segment::SegmentWriter,
+) -> OutputSeedShare {
+    let mut share = OutputSeedShare::default();
+    let Some(fields) = reader.footer().vector_fields.clone() else {
+        return share;
+    };
+    for meta in fields {
+        if !meta.offsets || (meta.count as usize) < kosha_segment::LIRE_ADOPT_MIN_VECTORS {
+            continue;
+        }
+        let layout = match reader.vector_posting_layout(&meta.name) {
+            Ok(Some(layout)) => layout,
+            Ok(None) => continue,
+            Err(e) => {
+                eprintln!(
+                    "WARN: compaction: cannot read the vector postings of {} field '{}' ({e}) \
+                     — its vectors are re-clustered instead",
+                    reader.segment_dir().display(),
+                    meta.name
+                );
+                continue;
+            }
+        };
+        let mut seeds = Vec::new();
+        for p in layout.postings {
+            let before = p.doc_seqs.len();
+            let live = p
+                .doc_seqs
+                .iter()
+                .filter(|s| dead.is_none_or(|d| !d.contains(s)))
+                .count();
+            let doc_seqs: Vec<u32> = p
+                .doc_seqs
+                .into_iter()
+                .filter_map(|old| global.get(old as usize).copied())
+                .filter(|&g| g != u32::MAX && g >= start && g < end)
+                .map(|g| g - start)
+                .collect();
+            if doc_seqs.is_empty() {
+                continue;
+            }
+            if doc_seqs.len() * 100 < live * OUTPUT_SEED_MIN_SHARE_PCT {
+                share.skipped += 1;
+                continue;
+            }
+            share.kept += 1;
+            seeds.push(kosha_segment::VectorSeedPosting {
+                centroid: p.centroid,
+                dropped: before - doc_seqs.len(),
+                doc_seqs,
+            });
+        }
+        if !seeds.is_empty() {
+            writer.seed_vector_postings_with_reference(&meta.name, seeds, meta.radius_reference);
+        }
+    }
+    share
+}
+
 fn segment_flush_counter(segment_id: &SegmentId) -> Option<u64> {
     let suffix = segment_id.0.rsplit('-').next()?;
     if suffix.len() == 6 && suffix.bytes().all(|b| b.is_ascii_hexdigit()) {

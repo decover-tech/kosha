@@ -400,24 +400,38 @@ impl crate::Indexer {
                         cleanup: &mut Cleanup|
          -> Result<(), KoshaError> {
             let (seg_id, mut writer, start, first_key, last_key) = cur;
+            let mut share = crate::OutputSeedShare::default();
             if seed_vectors {
                 for &i in contributors {
-                    let local: Vec<u32> = inputs[i]
-                        .remap
-                        .iter()
-                        .map(|&g| {
-                            if g != u32::MAX && g >= start && g < end {
-                                g - start
-                            } else {
-                                u32::MAX
-                            }
-                        })
-                        .collect();
-                    crate::seed_merged_vector_index(&inputs[i].reader, &local, &mut writer);
+                    let s = crate::seed_output_vector_index(
+                        &inputs[i].reader,
+                        &inputs[i].remap,
+                        snap.tombstones.get(&inputs[i].entry.segment_id),
+                        start,
+                        end,
+                        &mut writer,
+                    );
+                    share.kept += s.kept;
+                    share.skipped += s.skipped;
                 }
             }
+            let vector_builds = writer.vector_index_builds();
             let dir = ns_dir.join(&seg_id.0);
             let footer = writer.finalize(snap.bm25_params.clone())?;
+            // The plain merge's line (one per column), for every column of
+            // a clustered output: seeded (lire) or clustered from scratch.
+            for build in vector_builds.lock().unwrap().iter() {
+                eprintln!(
+                    "INFO: compaction {}/{} vector field '{}': {build} clustered_output=1 \
+                     seeds_kept={} seeds_skipped={} contributors={}",
+                    namespace.0,
+                    seg_id.0,
+                    build.field,
+                    share.kept,
+                    share.skipped,
+                    contributors.len()
+                );
+            }
             cleanup.0.push(dir.clone());
             outputs.push(Output {
                 seg_id,

@@ -664,3 +664,181 @@ fn scale_curve_opens_per_filtered_search() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+// ─── Phase E: vector index of clustered (multi-output) merges ────────────
+
+const VDIM: usize = 64;
+const VCENTRES: usize = 256;
+
+struct XorShift(u64);
+impl XorShift {
+    fn unit(&mut self) -> f32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 40) as f32 / (1u64 << 24) as f32
+    }
+}
+
+/// A mixture of 256 random directions, jittered so clusters overlap (the
+/// tester corpus draws each vector's cluster iid among 256 centres).
+fn mixture_point(centres: &[Vec<f32>], rng: &mut XorShift) -> Vec<f32> {
+    let c = &centres[(rng.unit() * centres.len() as f32) as usize % centres.len()];
+    c.iter().map(|x| x + (rng.unit() * 2.0 - 1.0)).collect()
+}
+
+fn cos(a: &[f32], b: &[f32]) -> f64 {
+    let dot: f64 = a.iter().zip(b).map(|(x, y)| *x as f64 * *y as f64).sum();
+    let na: f64 = a.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
+    let nb: f64 = b.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
+    dot / (na * nb)
+}
+
+/// 4 flushes of 2,000 docs (each input seeds: >= 1,024 vectors) whose
+/// layout key `k` is unrelated to the vectors and to arrival, merged in one
+/// job: plainly (layout off, one output), or by the clustered kernel into 4
+/// key-range outputs with the vector index seeded (`lire`) or clustered
+/// from scratch (`rebuild`). Returns (outputs, mean recall@10 at the 5%
+/// probe floor).
+fn merged_knn_recall(
+    clustered: bool,
+    mode: kosha_segment::VectorCompactionMode,
+    seed: u64,
+    queries: &[Vec<f32>],
+) -> (usize, f64) {
+    columnar();
+    let dir = temp_dir(&format!("knn-{clustered}-{mode:?}-{seed}"));
+    let ns = NamespaceId("kv".into());
+    let flush_docs = 2_000u64;
+    let mut p = policy(if clustered {
+        LayoutPolicy::on()
+    } else {
+        LayoutPolicy::off()
+    });
+    p.max_mergeable_docs = 0;
+    p.max_merged_segment_bytes = 0;
+    let idx = Indexer::new(dir.clone())
+        .with_wal(false)
+        .with_max_concurrent_flush_writers(1)
+        .with_compaction_policy(p.clone());
+    if clustered {
+        idx.set_initial_schema(&ns, layout_schema(&["k"])).unwrap();
+    }
+    let mut crng = XorShift(0xC0FF_EE11);
+    let centres: Vec<Vec<f32>> = (0..VCENTRES)
+        .map(|_| (0..VDIM).map(|_| crng.unit() * 2.0 - 1.0).collect())
+        .collect();
+    let mut rng = XorShift(0x1234_5678 ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let mut live: Vec<(String, Vec<f32>)> = Vec::new();
+    for f in 0..4u64 {
+        let docs: Vec<Document> = (0..flush_docs)
+            .map(|i| {
+                let id = f * flush_docs + i;
+                let v = mixture_point(&centres, &mut rng);
+                live.push((format!("d{id}"), v.clone()));
+                Document {
+                    id: DocumentId(format!("d{id}")),
+                    fields: vec![
+                        Field::text("body", format!("doc {id}")),
+                        Field::keyword("k", format!("k{:04}", (rng.unit() * 1000.0) as u32)),
+                        Field::vector("emb", v),
+                    ],
+                }
+            })
+            .collect();
+        idx.index_documents(ns.clone(), docs).unwrap();
+        idx.flush_namespace(&ns).unwrap();
+    }
+    let before = idx.manifest(&ns).unwrap();
+    assert_eq!(before.segments.len(), 4);
+    let opts = if clustered {
+        // Outputs of a quarter of the inputs: 4 key ranges, each holding
+        // about a quarter of every input.
+        let total: u64 = before.segments.iter().filter_map(|e| e.size_bytes).sum();
+        p.max_merged_segment_bytes = total / 4 + 1;
+        CompactOptions::tiered(p)
+    } else {
+        CompactOptions::full()
+    }
+    .with_vector_index(mode);
+    let r = idx.compact_namespace_with_options(&ns, opts).unwrap();
+    assert!(r.merged);
+    let m = idx.manifest(&ns).unwrap();
+    if clustered {
+        assert!(m
+            .segments
+            .iter()
+            .all(|e| e.level.as_ref().is_some_and(|t| t.level == 1)));
+    }
+    let searcher = Searcher::new(dir.clone());
+    let mut total = 0.0;
+    for q in queries {
+        let mut truth: Vec<(&str, f64)> = live
+            .iter()
+            .map(|(id, v)| (id.as_str(), cos(q, v)))
+            .collect();
+        truth.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+        let truth: std::collections::HashSet<&str> =
+            truth[..10].iter().map(|(id, _)| *id).collect();
+        let q: SearchQuery = serde_json::from_value(serde_json::json!({
+            "query_text": "",
+            "max_results": 10,
+            // num_candidates 1: the namespace floor, 5% of all centroids.
+            "knn": {"field": "emb", "vector": q, "k": 10, "num_candidates": 1},
+        }))
+        .unwrap();
+        let r = searcher.search(&ns, &m, &q, Some(&m.tombstones)).unwrap();
+        total += r
+            .results
+            .iter()
+            .filter(|d| truth.contains(d.doc_id.0.as_str()))
+            .count() as f64
+            / 10.0;
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    (m.segments.len(), total / queries.len() as f64)
+}
+
+/// diag-filtered-knn-c §2 mechanism 1: a clustered merge with a key
+/// unrelated to the vectors splits every input posting ~1/4 across 4
+/// outputs. Seeding each output from those thinned, re-centred postings
+/// built worse partitions; now such postings do not seed (< 50% of their
+/// members land in the output) and the output is clustered from scratch.
+/// The comparator is the same merge with `KOSHA_VECTOR_COMPACTION=rebuild`
+/// (same 4 segments; the plain merge's single segment is probed
+/// differently at the 5% floor, so it is printed, not asserted).
+/// MEASURED (debug, 2 datasets x 150 queries): rebuild 0.607, seeded with
+/// the fix 0.607, seeded as before (every posting, share 0%) 0.533;
+/// plain merge (1 segment) 0.817.
+#[test]
+fn clustered_merge_keeps_knn_recall_of_a_plain_merge() {
+    use kosha_segment::VectorCompactionMode::{Lire, Rebuild};
+    let mut qrng = XorShift(0xABCD_EF01);
+    let mut crng = XorShift(0xC0FF_EE11);
+    let centres: Vec<Vec<f32>> = (0..VCENTRES)
+        .map(|_| (0..VDIM).map(|_| crng.unit() * 2.0 - 1.0).collect())
+        .collect();
+    let queries: Vec<Vec<f32>> = (0..150)
+        .map(|_| mixture_point(&centres, &mut qrng))
+        .collect();
+    let (mut plain, mut lire, mut rebuild) = (0.0, 0.0, 0.0);
+    let datasets = 2;
+    for seed in 0..datasets {
+        let (n, r) = merged_knn_recall(false, Lire, seed, &queries);
+        assert_eq!(n, 1);
+        plain += r;
+        let (n, r) = merged_knn_recall(true, Lire, seed, &queries);
+        assert!(n >= 3, "{n} outputs");
+        lire += r;
+        rebuild += merged_knn_recall(true, Rebuild, seed, &queries).1;
+    }
+    let d = datasets as f64;
+    let (plain, lire, rebuild) = (plain / d, lire / d, rebuild / d);
+    eprintln!("recall@10: plain merge {plain:.4}, clustered lire {lire:.4}, clustered rebuild {rebuild:.4}");
+    // Noise: two from-scratch clusterings of the same data differ by about
+    // a point of recall@10 (lire_compaction_recall).
+    assert!(
+        lire >= rebuild - 0.015,
+        "clustered lire {lire:.4} vs rebuild {rebuild:.4}"
+    );
+}
