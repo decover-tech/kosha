@@ -209,6 +209,12 @@ impl Op {
     }
 }
 
+/// One concrete index name, not a pattern (`*`, `?`, `,` lists, `-`
+/// exclusions) or a reserved `_` name.
+pub(crate) fn valid_concrete_index(s: &str) -> bool {
+    !s.is_empty() && !s.starts_with('_') && !s.contains(['*', '?', ',']) && !s.starts_with('-')
+}
+
 /// `(op, index)` of an OpenSearch-shaped request; `None` for any other.
 /// `index` is empty for the cluster-level forms (`/_bulk`, `/_mget`, ...).
 pub(crate) fn parse(method: &str, path: &str) -> Option<(Op, String)> {
@@ -255,9 +261,7 @@ pub(crate) fn parse_full(method: &str, path: &str) -> Option<(Op, String, Option
             && !dec.contains("..")
             && (dec == "_all" || !dec.starts_with('_'))
     };
-    let valid_concrete = |s: &str| {
-        !s.is_empty() && !s.starts_with('_') && !s.contains(['*', '?', ',']) && !s.starts_with('-')
-    };
+    let valid_concrete = valid_concrete_index;
     let root = |op| Some((op, String::new(), None));
     match (method, parts.as_slice()) {
         // Cluster health (#705): `/_cluster/health[/{index}]` and `/opensearch/_cluster/health[/{index}]`.
