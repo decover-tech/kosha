@@ -880,6 +880,9 @@ fn a_probe_needing_room_never_deletes_files_another_probe_reads() {
     let out = try_shadow(&state, &ns, &q, None);
     assert_eq!(out.skipped, Some(SkipReason::Disk), "{out:?}");
     assert!(old.iter().all(|p| p.is_file()), "a pinned file was deleted");
+    // A disk-full skip fetches nothing (not even the top level).
+    assert_eq!(local_bytes(&state, &prefix), 0);
+    assert_eq!((out.fetched_bytes, out.warmed_bytes), (0, 0), "{out:?}");
     state.ivf.disk.lock().unwrap().unpin(&old);
     let out = try_shadow(&state, &ns, &q, None);
     assert!(out.skipped.is_none(), "{out:?}");

@@ -68,9 +68,11 @@ const SHADOW_DISK_BYTES: u64 = 1 << 30;
 /// shadow may spend working (fetching, reading its local index files or
 /// the served segments' vectors, scoring). A policy fraction, not a
 /// bandwidth: after each sample the shadow waits `elapsed x (1 - share) /
-/// share` before the next, so its share of whatever disk, network or core
-/// it used is at most `share` whatever their speed. 5 %: the shadow is a
-/// measurement, and 1/20 of one thread is small beside a serving pod.
+/// share` before the next, so it works at most `share` of wall time. What
+/// that protects: it limits the **fraction of served queries that overlap
+/// shadow work** to ~`share`, not how much an overlapped query is slowed
+/// (that is unbounded by this knob). At 5 % about 1 query in 20 may overlap:
+/// p50 and p90 are protected, p95 sits at the edge, p99 is not protected.
 const SHADOW_IO_SHARE: f64 = 0.05;
 /// Cell cluster tables kept parsed per loaded index (the design's L2 LRU).
 const HEADER_CACHE_BYTES: usize = 64 << 20;
@@ -290,9 +292,9 @@ impl SkipReason {
 /// The I/O time share: a sample may start only once the work of earlier
 /// ones is paid off, `elapsed x (1 - share) / share` after it. Over any
 /// long window the shadow works at most `share` of wall time (x threads at
-/// worst, when workers start together), whatever the bandwidth of the
-/// disk or network it uses: the bound is measured, not configured in
-/// bytes.
+/// worst, when workers start together), so at most ~`share` of served
+/// queries overlap its work; it does not bound the slowdown of those that
+/// do (tail percentiles above `1 - share` are not protected).
 #[derive(Debug, Default)]
 pub(crate) struct TimeShare {
     next: Option<Instant>,
