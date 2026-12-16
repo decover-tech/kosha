@@ -732,6 +732,69 @@ pub fn fetch_doc_vectors_headers_probing(
     out
 }
 
+/// The kNN path's span fetch (`hydrate_query_spans`):
+/// [`crate::posting_spans::fetch_file_spans`], except that a
+/// `doc_vectors.bin` range starting at 0 — exact kNN fetching a quantized
+/// column's header on demand, sized by
+/// [`kosha_segment::doc_vectors_header_estimate`] — goes through
+/// [`fetch_doc_vectors_headers_probing`] with that size as its probe. That
+/// path persists the span only once it parses as a complete header, reads
+/// the rest when the estimate falls short, and accepts a short read at EOF
+/// (a file smaller than the estimate). [`doc_vectors_header_local`] takes
+/// any span from 0 as the header, so an unvalidated short one would stop
+/// every later header fetch for the segment.
+pub fn fetch_query_file_spans(
+    rel: &str,
+    segment_dir: &Path,
+    file: &str,
+    ranges: &[(u64, u64)],
+    coalesce_gap: u64,
+    fetcher: &dyn RangeFetcher,
+    writes: &SpanWriteQueue,
+) -> crate::posting_spans::FileSpanOutcome {
+    let fetch_spans = |ranges: &[(u64, u64)]| {
+        crate::posting_spans::fetch_file_spans(
+            rel,
+            segment_dir,
+            file,
+            ranges,
+            coalesce_gap,
+            fetcher,
+            writes,
+        )
+    };
+    let probe = ranges
+        .iter()
+        .filter(|&&(start, end)| start == 0 && end > 0)
+        .map(|&(_, end)| end)
+        .max();
+    let Some(probe) = probe.filter(|_| file == DOC_VECTORS_FILE) else {
+        return fetch_spans(ranges);
+    };
+    let rest: Vec<(u64, u64)> = ranges.iter().copied().filter(|r| r.0 != 0).collect();
+    let mut out = if rest.is_empty() {
+        crate::posting_spans::FileSpanOutcome::default()
+    } else {
+        fetch_spans(&rest)
+    };
+    let header =
+        fetch_doc_vectors_headers_probing(&[(segment_dir, rel)], |_| probe, fetcher, writes);
+    let fetched = &header.segments[0];
+    out.gets += fetched.gets;
+    out.bytes += fetched.bytes;
+    match fetched.status {
+        HeaderStatus::Cached => {}
+        HeaderStatus::Shed => out.shed = true,
+        HeaderStatus::Failed => {
+            out.failed = true;
+            out.error.get_or_insert_with(|| {
+                format!("{DOC_VECTORS_FILE} header missing, short or corrupt")
+            });
+        }
+    }
+    out
+}
+
 /// Segments waiting for a background whole-file promotion. FIFO; the
 /// [`SpanHydrator`] already dedups, so a segment is queued at most once at
 /// a time.
@@ -989,6 +1052,91 @@ mod tests {
         let o = fetch_doc_vectors_headers_probing(targets, probe, store, &writes);
         writes.drain(cache);
         o
+    }
+
+    /// [`fetch_query_file_spans`] with its span writes done before it
+    /// returns.
+    fn query_spans_now(
+        seg: &Path,
+        rel: &str,
+        ranges: &[(u64, u64)],
+        store: &dyn RangeFetcher,
+        cache: &Cache,
+    ) -> crate::posting_spans::FileSpanOutcome {
+        let writes = SpanWriteQueue::new(
+            crate::span_writes::SPAN_WRITE_QUEUE_BYTES,
+            crate::span_writes::SPAN_HELD_BYTES,
+        );
+        let o = fetch_query_file_spans(
+            rel,
+            seg,
+            DOC_VECTORS_FILE,
+            ranges,
+            64 * 1024,
+            store,
+            &writes,
+        );
+        writes.drain(cache);
+        o
+    }
+
+    /// Every span from offset 0 of `seg`'s `doc_vectors.bin` parses as a
+    /// complete header (what [`doc_vectors_header_local`] assumes).
+    fn every_header_span_is_complete(seg: &Path) -> bool {
+        let index = SpanIndex::load(seg, DOC_VECTORS_FILE);
+        let starts: Vec<(u64, u64)> = index
+            .spans()
+            .iter()
+            .copied()
+            .filter(|&(s, _)| s == 0)
+            .collect();
+        !starts.is_empty()
+            && starts.iter().all(|&(s, e)| {
+                let bytes = index.read(s, e).unwrap();
+                matches!(doc_vectors_header_len(&bytes), Ok(Ok(_)))
+            })
+    }
+
+    /// An on-demand header fetch whose estimate falls short of the header
+    /// (#F1: a document repeating a vector field gives more entries than
+    /// the footer bound) must not persist the partial prefix: it reads the
+    /// rest and persists only the complete header.
+    #[test]
+    fn on_demand_header_fetch_never_persists_a_partial_header() {
+        let f = fixture("hdr-short", 1, 6000, true, |_| false);
+        let rel = format!("{}/s0", f.ns.0);
+        let seg = f.data.join(&rel);
+        let remote = std::fs::read(f.remote.join(&rel).join(DOC_VECTORS_FILE)).unwrap();
+        let header_len = doc_vectors_header_len(&remote).unwrap().unwrap();
+        let short = header_len / 2;
+        let store = CountingStore::new(f.remote.clone());
+        let cache = Cache::new(f.data.clone());
+        let o = query_spans_now(&seg, &rel, &[(0, short)], &store, &cache);
+        assert!(!o.failed && !o.shed, "{:?}", o.error);
+        assert_eq!(store.gets(), 2, "probe + the rest of the header");
+        assert!(doc_vectors_header_local(&seg));
+        assert!(
+            every_header_span_is_complete(&seg),
+            "a partial header was persisted"
+        );
+    }
+
+    /// An estimate past the end of a small `doc_vectors.bin` (the 64 KiB
+    /// floor): the short read at EOF is the whole header, and it is cached.
+    #[test]
+    fn on_demand_header_fetch_accepts_a_file_smaller_than_the_estimate() {
+        let f = fixture("hdr-small", 1, 5, true, |_| false);
+        let rel = format!("{}/s0", f.ns.0);
+        let seg = f.data.join(&rel);
+        let dv_len = std::fs::metadata(f.remote.join(&rel).join(DOC_VECTORS_FILE))
+            .unwrap()
+            .len();
+        assert!(dv_len < DOC_VECTORS_HEADER_PROBE);
+        let store = CountingStore::new(f.remote.clone());
+        let cache = Cache::new(f.data.clone());
+        let o = query_spans_now(&seg, &rel, &[(0, DOC_VECTORS_HEADER_PROBE)], &store, &cache);
+        assert!(!o.failed && !o.shed, "{:?}", o.error);
+        assert!(every_header_span_is_complete(&seg));
     }
 
     fn headers_now(

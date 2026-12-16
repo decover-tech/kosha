@@ -10670,7 +10670,7 @@ impl AppState {
             budget: &self.hydration_budget,
             request,
         };
-        let o = posting_spans::fetch_file_spans(
+        let o = doc_spans::fetch_query_file_spans(
             &rel,
             seg,
             file,
