@@ -89,15 +89,16 @@ pub trait MergeStreams: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct LocalStreams {
     pub window: u64,
-    /// Inputs opened for streaming (tests check the job streamed).
-    pub opened: Arc<std::sync::atomic::AtomicUsize>,
+    /// Inputs whose records were actually read by range (a
+    /// `doc_store.bin` window): tests check each input streamed.
+    pub streamed: Arc<std::sync::Mutex<std::collections::HashSet<SegmentId>>>,
 }
 
 impl Default for LocalStreams {
     fn default() -> Self {
         Self {
             window: STREAM_WINDOW_BYTES,
-            opened: Arc::default(),
+            streamed: Arc::default(),
         }
     }
 }
@@ -106,12 +107,14 @@ impl MergeStreams for LocalStreams {
     fn source(
         &self,
         _namespace: &NamespaceId,
-        _segment: &SegmentId,
+        segment: &SegmentId,
         dir: &Path,
     ) -> Arc<dyn RangeSource> {
-        self.opened
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Arc::new(LocalRangeSource::new(dir.to_path_buf()))
+        Arc::new(Recording {
+            inner: LocalRangeSource::new(dir.to_path_buf()),
+            segment: segment.clone(),
+            streamed: Arc::clone(&self.streamed),
+        })
     }
 
     fn hydrate(&self, _namespace: &NamespaceId, _dir: &Path) -> Result<(), KoshaError> {
@@ -133,6 +136,37 @@ impl MergeStreams for LocalStreams {
 
     fn window_bytes(&self) -> u64 {
         self.window
+    }
+}
+
+/// [`LocalStreams`]' source: notes the segment once a record window of
+/// its `doc_store.bin` is read.
+struct Recording {
+    inner: LocalRangeSource,
+    segment: SegmentId,
+    streamed: Arc<std::sync::Mutex<std::collections::HashSet<SegmentId>>>,
+}
+
+impl RangeSource for Recording {
+    fn read(
+        &self,
+        file: &str,
+        start: u64,
+        len: u64,
+        complete_len: Option<u64>,
+    ) -> Result<Vec<u8>, KoshaError> {
+        if file == kosha_segment::DOC_STORE_FILE && complete_len.is_some() {
+            self.streamed.lock().unwrap().insert(self.segment.clone());
+        }
+        self.inner.read(file, start, len, complete_len)
+    }
+
+    fn read_all(&self, file: &str) -> Result<Vec<u8>, KoshaError> {
+        self.inner.read_all(file)
+    }
+
+    fn describe(&self) -> String {
+        self.inner.describe()
     }
 }
 

@@ -1178,7 +1178,7 @@ seconds or a unit (`90s`, `5m`, `1h`).
 | Variable | Purpose | Default | Units |
 | --- | --- | --- | --- |
 | `KOSHA_GC_GRACE` | How long a retired segment or deletion generation stays in the object store after the publish that dropped it, before `POST /v1/admin/gc` may delete it | `1h` | duration |
-| `KOSHA_GC_ORPHAN_GRACE` | How old an object no manifest ever referenced must be before GC deletes it. A streamed bulk job (`KOSHA_LAYOUT_COMPACTION=bulk` on an S3 indexer) uploads its outputs before publishing them: it publishes only within half of min(this grace, 24 h) of its first upload. With `KOSHA_LAYOUT_COMPACTION=bulk` set on the GC pod (set it on every role), a GC run never uses less than 24 h, whatever this setting or a request's `orphan_grace_seconds` says | `24h` | duration |
+| `KOSHA_GC_ORPHAN_GRACE` | How old an object no manifest ever referenced must be before GC deletes it. A streamed bulk job (`KOSHA_LAYOUT_COMPACTION=bulk` on an S3 indexer) uploads its outputs before publishing them: it publishes only within half of min(this grace, 24 h) of its first upload. A GC run never uses less than 24 h, whatever this setting or a request's `orphan_grace_seconds` says (a value below is raised, with a WARN), so a lower value has no effect | `24h` (minimum `24h`) | duration |
 | `KOSHA_LOCAL_GC_GRACE` | How long a retired segment's local files stay after the publish that dropped it (and after every search that could read them ends) | `5m` | duration |
 | `KOSHA_LOCAL_GC_INTERVAL_MS` | How often each pod reclaims retired local segments; `0` disables | `60000` | milliseconds |
 | `KOSHA_RETENTION_INTERVAL_MS` | How often whole-segment retention sweeps expire segments older than `retention.max_age` (#708); `0` disables | `60000` | milliseconds |

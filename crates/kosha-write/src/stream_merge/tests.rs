@@ -272,7 +272,7 @@ fn streamed_bulk_writes_byte_identical_outputs_to_the_hydrated_job() {
         window: 4096,
         ..Default::default()
     };
-    let opened = Arc::clone(&local.opened);
+    let streamed = Arc::clone(&local.streamed);
     let a = open(&a_dir, Some(Arc::new(local)));
     let b = open(&b_dir, None);
     assert_eq!(load(&a, big), load(&b, big));
@@ -287,7 +287,13 @@ fn streamed_bulk_writes_byte_identical_outputs_to_the_hydrated_job() {
     let rb = b.compact_planned(&ns(), &plan_b).unwrap();
     assert!(ra.merged && rb.merged);
     // The streamed side streamed every input (review S5).
-    assert_eq!(opened.load(Ordering::Relaxed), plan_a.inputs.len());
+    let want: std::collections::HashSet<SegmentId> =
+        plan_a.inputs.iter().map(|e| e.segment_id.clone()).collect();
+    assert_eq!(
+        *streamed.lock().unwrap(),
+        want,
+        "every input streamed its records"
+    );
     assert!(ra.outputs.len() >= 2, "{:?}", ra.outputs);
     assert_eq!(ra.outputs.len(), rb.outputs.len());
     let (sa, sb) = (ra.vector_seeding.unwrap(), rb.vector_seeding.unwrap());

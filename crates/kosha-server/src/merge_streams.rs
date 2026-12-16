@@ -73,20 +73,17 @@ pub(crate) fn stream_grace(state: &AppState) -> Duration {
         .min(crate::segment_gc::DEFAULT_ORPHAN_GRACE)
 }
 
-/// The orphan grace a GC run may use: with `KOSHA_LAYOUT_COMPACTION=bulk`
-/// (streamed jobs upload outputs before publishing them), at least the
-/// default `KOSHA_GC_ORPHAN_GRACE` (24 h), whatever the setting or the
-/// request asks; unchanged otherwise.
-pub(crate) fn gc_orphan_grace(state: &AppState, asked: Duration) -> Duration {
-    gc_orphan_grace_for(state.indexer.compaction_policy().layout.bulk_mode(), asked)
-}
-
-fn gc_orphan_grace_for(bulk: bool, asked: Duration) -> Duration {
+/// The orphan grace a GC run may use: at least the default
+/// `KOSHA_GC_ORPHAN_GRACE` (24 h), whatever the setting or the request
+/// asks. Always, not only on a pod in bulk mode: GC runs on the ingest pod,
+/// whose settings need not match the indexer's that uploads outputs before
+/// publishing them (review round 2).
+pub(crate) fn gc_orphan_grace(asked: Duration) -> Duration {
     let floor = crate::segment_gc::DEFAULT_ORPHAN_GRACE;
-    if bulk && asked < floor {
+    if asked < floor {
         eprintln!(
-            "WARN: segment GC: orphan grace {} s raised to {} s: bulk layout compaction uploads \
-             outputs before publishing them",
+            "WARN: segment GC: orphan grace {} s raised to {} s: a streamed bulk compaction \
+             uploads its outputs up to half that before publishing them",
             asked.as_secs(),
             floor.as_secs()
         );
@@ -351,9 +348,11 @@ mod tests {
     fn gc_never_takes_a_streamed_upload_for_an_orphan_inside_the_default_grace() {
         let day = crate::segment_gc::DEFAULT_ORPHAN_GRACE;
         let hour = Duration::from_secs(3600);
-        assert_eq!(gc_orphan_grace_for(true, hour), day);
-        assert_eq!(gc_orphan_grace_for(true, 2 * day), 2 * day);
-        assert_eq!(gc_orphan_grace_for(false, hour), hour);
+        // Whatever the GC pod's own layout mode (it need not be the
+        // indexer's), and for a request's orphan_grace_seconds too.
+        assert_eq!(gc_orphan_grace(hour), day);
+        assert_eq!(gc_orphan_grace(Duration::ZERO), day);
+        assert_eq!(gc_orphan_grace(2 * day), 2 * day);
     }
 
     #[test]

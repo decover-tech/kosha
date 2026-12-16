@@ -21621,7 +21621,6 @@ fn handle_segment_gc(body: &[u8], state: &AppState) -> String {
         .map(Duration::from_secs)
         .unwrap_or(state.gc_settings.grace);
     let orphan_grace = merge_streams::gc_orphan_grace(
-        state,
         req.orphan_grace_seconds
             .map(Duration::from_secs)
             .unwrap_or(state.gc_settings.orphan_grace),
