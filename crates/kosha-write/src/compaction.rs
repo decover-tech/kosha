@@ -354,6 +354,10 @@ pub struct CompactResult {
     /// The segment the merge produced, if it merged. `None` after a merge
     /// whose inputs held no live document: they only left the manifest.
     pub output: Option<SegmentId>,
+    /// How each vector column of the output was built
+    /// ([`kosha_segment::VectorIndexBuild::path`]: `centroids`, `lire`,
+    /// `rebuild` or `scratch`), one entry per column.
+    pub vector_build_paths: Vec<&'static str>,
 }
 
 impl CompactResult {
@@ -366,6 +370,7 @@ impl CompactResult {
             segments_merged: 0,
             merged_inputs: Vec::new(),
             output: None,
+            vector_build_paths: Vec::new(),
         }
     }
 }
