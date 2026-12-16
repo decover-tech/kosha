@@ -843,6 +843,7 @@ pub struct NamespaceIvf {
     pub docs: u64,
     centroids: Vec<f32>,
     cell_clusters: Vec<u32>,
+    cell_docs: Vec<u32>,
 }
 
 impl NamespaceIvf {
@@ -865,6 +866,9 @@ impl NamespaceIvf {
         let cell_clusters = (0..cells)
             .map(|c| le_u32(bytes, cents_end + c * 8))
             .collect();
+        let cell_docs = (0..cells)
+            .map(|c| le_u32(bytes, cents_end + c * 8 + 4))
+            .collect();
         Ok(Self {
             dim,
             cells,
@@ -872,13 +876,117 @@ impl NamespaceIvf {
             docs,
             centroids,
             cell_clusters,
+            cell_docs,
         })
     }
 
     /// Bytes this structure holds resident.
     pub fn resident_bytes(&self) -> usize {
-        self.centroids.len() * 4 + self.cell_clusters.len() * 4
+        self.centroids.len() * 4 + self.cell_clusters.len() * 8
     }
+
+    /// Exact byte sizes of a cell's two files, `(cell-N.bin, cell-N.f32)`,
+    /// from the resident directory alone (the layout [`build_cell`]
+    /// writes): table `16 + clusters x (4d + 12)` + entries `docs x (12 +
+    /// d)`, and `docs x 4d`. What fetching the cell costs, known before
+    /// fetching it.
+    pub fn cell_file_bytes(&self, cell: u32) -> (u64, u64) {
+        let d = self.dim as u64;
+        let clusters = self.cell_clusters[cell as usize] as u64;
+        let docs = self.cell_docs[cell as usize] as u64;
+        (16 + clusters * (4 * d + 12) + docs * (12 + d), docs * 4 * d)
+    }
+}
+
+/// What a probe will touch, decided from the resident top level only: the
+/// widened posting budget and the L1 cells, best first. [`probe`] runs
+/// exactly this plan, so its cost (cell files, entries) is known before
+/// any cell is read.
+#[derive(Debug, Clone)]
+pub struct ProbePlan {
+    /// The query, unit length.
+    pub query: Vec<f32>,
+    /// Fine clusters to scan: `max(budget, k) x filter_scale`.
+    pub budget: usize,
+    pub cells: Vec<u32>,
+    /// L1 centroids scored to choose the cells.
+    pub centroids_scored: usize,
+}
+
+impl ProbePlan {
+    /// Entries the probe will scan, at most: `budget` clusters of the
+    /// index's mean size, never more than the chosen cells hold.
+    pub fn entries(&self, ivf: &NamespaceIvf) -> u64 {
+        let held: u64 = self
+            .cells
+            .iter()
+            .map(|&c| ivf.cell_docs[c as usize] as u64)
+            .sum();
+        let mean = ivf.docs as f64 / ivf.clusters.max(1) as f64;
+        ((self.budget as f64 * mean).ceil() as u64).min(held)
+    }
+
+    /// Bytes the probe reads: every scanned i8 entry (`12 + d`) plus the
+    /// `k x RESCORE_FACTOR` f32 rescore vectors (`4d`).
+    pub fn read_bytes(&self, ivf: &NamespaceIvf, k: usize) -> u64 {
+        let d = ivf.dim as u64;
+        let entries = self.entries(ivf);
+        entries * (12 + d) + entries.min((k * RESCORE_FACTOR) as u64) * 4 * d
+    }
+}
+
+/// Whether scoring `matched` filtered documents exactly reads fewer bytes
+/// than the probe `plan` would: `matched x 4d` (one f32 vector each)
+/// against [`ProbePlan::read_bytes`]. Below that count the probe can at
+/// best find what the exact scan finds, and pays more for it — and at a
+/// selective filter it finds much less, because widening the budget only
+/// adds clusters where few entries pass. Arithmetic, not a tuned knob.
+pub fn exact_is_cheaper(ivf: &NamespaceIvf, plan: &ProbePlan, k: usize, matched: u64) -> bool {
+    matched * 4 * ivf.dim as u64 <= plan.read_bytes(ivf, k)
+}
+
+/// The cells and budget a probe with `params` would use for `query`.
+pub fn plan(
+    ivf: &NamespaceIvf,
+    query: &[f32],
+    params: &ProbeParams,
+) -> Result<ProbePlan, KoshaError> {
+    let d = ivf.dim;
+    if query.len() != d {
+        return Err(KoshaError::InvalidQuery(format!(
+            "namespace ivf: query has {} dims, index {d}",
+            query.len()
+        )));
+    }
+    let mut q = query.to_vec();
+    normalize_in_place(&mut q);
+    let scale = params.filter_scale.clamp(1.0, f64::MAX);
+    let budget = ((params.budget.max(params.k) as f64) * scale).ceil() as usize;
+    // L1: best cells until they hold CELL_CLUSTER_FACTOR x budget clusters.
+    let mut cells: Vec<(f32, u32)> = ivf
+        .centroids
+        .chunks_exact(d)
+        .enumerate()
+        .map(|(c, cv)| (dot(&q, cv), c as u32))
+        .collect();
+    let centroids_scored = cells.len();
+    cells.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    let want = budget.saturating_mul(CELL_CLUSTER_FACTOR);
+    let mut held = 0usize;
+    let mut chosen = Vec::new();
+    for (_, c) in cells {
+        if held >= want {
+            break;
+        }
+        held += ivf.cell_clusters[c as usize] as usize;
+        chosen.push(c);
+    }
+    Ok(ProbePlan {
+        query: q,
+        budget,
+        cells: chosen,
+        centroids_scored,
+    })
 }
 
 /// One cell's cluster table.
@@ -1159,50 +1267,38 @@ pub fn probe(
     params: &ProbeParams,
     accept: Option<&(dyn Fn(u64) -> bool + Sync)>,
 ) -> Result<(Vec<(u64, f32)>, ProbeStats), KoshaError> {
-    let d = ivf.dim;
-    if query.len() != d {
-        return Err(KoshaError::InvalidQuery(format!(
-            "namespace ivf: query has {} dims, index {d}",
-            query.len()
-        )));
-    }
-    let mut q = query.to_vec();
-    normalize_in_place(&mut q);
-    let mut stats = ProbeStats::default();
-    let scale = params.filter_scale.clamp(1.0, f64::MAX);
-    let budget = ((params.budget.max(params.k) as f64) * scale).ceil() as usize;
-    stats.budget = budget;
+    let planned = plan(ivf, query, params)?;
+    probe_planned(ivf, src, &planned, params.k, accept)
+}
 
-    // L1: best cells until they hold CELL_CLUSTER_FACTOR x budget clusters.
-    let mut cells: Vec<(f32, u32)> = ivf
-        .centroids
-        .chunks_exact(d)
-        .enumerate()
-        .map(|(c, cv)| (dot(&q, cv), c as u32))
-        .collect();
-    stats.centroids_scored += cells.len();
-    cells.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-    let want = budget.saturating_mul(CELL_CLUSTER_FACTOR);
-    let mut held = 0usize;
-    let mut chosen = Vec::new();
-    for (_, c) in cells {
-        if held >= want {
-            break;
-        }
-        held += ivf.cell_clusters[c as usize] as usize;
-        chosen.push(c);
-    }
-    stats.cells_probed = chosen.len();
+/// [`probe`] of a [`plan`] made earlier: reads only `plan.cells`' files.
+pub fn probe_planned(
+    ivf: &NamespaceIvf,
+    src: &dyn CellSource,
+    plan: &ProbePlan,
+    k: usize,
+    accept: Option<&(dyn Fn(u64) -> bool + Sync)>,
+) -> Result<(Vec<(u64, f32)>, ProbeStats), KoshaError> {
+    let d = ivf.dim;
+    let q = &plan.query;
+    let budget = plan.budget;
+    let chosen = &plan.cells;
+    let mut stats = ProbeStats {
+        budget,
+        centroids_scored: plan.centroids_scored,
+        cells_probed: chosen.len(),
+        ..Default::default()
+    };
 
     // Fine clusters of the chosen cells, by today's posting score.
     let mut ranked: Vec<(f32, u32, u32)> = Vec::new();
     let mut headers = HashMap::new();
-    for &c in &chosen {
+    for &c in chosen {
         let h = src.header(c)?;
         for (i, cv) in h.centroids.chunks_exact(d).enumerate() {
             // `max(0, d(q,c) - alpha * radius)`, alpha = 0 (today's
             // DEFAULT_KNN_PROBE_RADIUS_ALPHA): the cosine distance.
-            ranked.push(((1.0 - dot(&q, cv)).max(0.0), c, i as u32));
+            ranked.push(((1.0 - dot(q, cv)).max(0.0), c, i as u32));
         }
         stats.centroids_scored += h.clusters();
         headers.insert(c, h);
@@ -1218,7 +1314,7 @@ pub fn probe(
     stats.clusters_probed = ranked.len();
 
     // Scan i8 entries; keep the best k x R.
-    let keep = params.k * RESCORE_FACTOR;
+    let keep = k * RESCORE_FACTOR;
     let rec = 12 + d;
     let mut heap: BinaryHeap<Cand> = BinaryHeap::with_capacity(keep + 1);
     // One file open per cell, its clusters read in file order. The result
@@ -1242,7 +1338,7 @@ pub fn probe(
             let start = *start;
             stats.bytes_scanned += bytes.len() as u64;
             scan_entries(
-                &bytes, rec, c, start, &q, accept, keep, &mut heap, &mut stats,
+                &bytes, rec, c, start, q, accept, keep, &mut heap, &mut stats,
             );
         }
     }
@@ -1265,7 +1361,7 @@ pub fn probe(
         for ((_, rid), bytes) in cands.iter().zip(src.read_many(c, true, &ranges)?) {
             stats.bytes_scanned += bytes.len() as u64;
             stats.rescored += 1;
-            out.push((*rid, dot(&q, &le_f32s(&bytes))));
+            out.push((*rid, dot(q, &le_f32s(&bytes))));
         }
     }
     out.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
@@ -1775,6 +1871,108 @@ mod tests {
         assert!(NamespaceIvf::parse(&top[..top.len() - 1]).is_err());
         let cell = fs::read(out.join(cell_file(0))).unwrap();
         assert!(CellHeader::parse(&cell[..20]).is_err());
+        let _ = fs::remove_dir_all(&c.root);
+    }
+
+    /// Records which cell files a probe opened, delegating the reads.
+    struct Recording<'a> {
+        inner: &'a LocalCells,
+        opened: Mutex<HashSet<u32>>,
+    }
+    impl CellSource for Recording<'_> {
+        fn header(&self, cell: u32) -> Result<Arc<CellHeader>, KoshaError> {
+            self.opened.lock().unwrap().insert(cell);
+            self.inner.header(cell)
+        }
+        fn read(
+            &self,
+            cell: u32,
+            f32: bool,
+            offset: u64,
+            len: usize,
+        ) -> Result<Vec<u8>, KoshaError> {
+            self.opened.lock().unwrap().insert(cell);
+            self.inner.read(cell, f32, offset, len)
+        }
+    }
+
+    #[test]
+    fn a_plan_prices_the_probe_before_any_cell_is_read() {
+        let c = corpus("plan");
+        let out = c.root.join("idx");
+        build_with("v", &c.segments, &c.root.join("s"), &out, 500).unwrap();
+        let ivf = NamespaceIvf::parse(&fs::read(out.join(TOP_FILE)).unwrap()).unwrap();
+        // File sizes from the resident directory = the files on disk.
+        let mut total = fs::metadata(out.join(TOP_FILE)).unwrap().len();
+        for cell in 0..ivf.cells as u32 {
+            let (bin, f32s) = ivf.cell_file_bytes(cell);
+            assert_eq!(bin, fs::metadata(out.join(cell_file(cell))).unwrap().len());
+            assert_eq!(
+                f32s,
+                fs::metadata(out.join(cell_f32_file(cell))).unwrap().len()
+            );
+            total += bin + f32s;
+        }
+        let on_disk: u64 = fs::read_dir(&out)
+            .unwrap()
+            .map(|e| e.unwrap().metadata().unwrap().len())
+            .sum();
+        assert_eq!(total, on_disk);
+
+        // The probe opens exactly the planned cells (a subset of them can
+        // be skipped only if they hold no chosen cluster), and gives the
+        // same answer as a probe that plans for itself.
+        let src = LocalCells::new(out.clone(), &ivf, usize::MAX, None);
+        for qi in 0..10u64 {
+            let q = vector(200_000 + qi);
+            for scale in [1.0, 8.0] {
+                let params = ProbeParams {
+                    k: 5,
+                    budget: 2,
+                    filter_scale: scale,
+                };
+                let planned = plan(&ivf, &q, &params).unwrap();
+                let rec = Recording {
+                    inner: &src,
+                    opened: Mutex::new(HashSet::new()),
+                };
+                let (a, sa) = probe_planned(&ivf, &rec, &planned, 5, None).unwrap();
+                let (b, sb) = probe(&ivf, &src, &q, &params, None).unwrap();
+                assert_eq!(a, b);
+                assert_eq!(sa.cells_probed, sb.cells_probed);
+                assert_eq!(sa.budget, sb.budget);
+                let opened = rec.opened.into_inner().unwrap();
+                let cells: HashSet<u32> = planned.cells.iter().copied().collect();
+                assert!(opened.is_subset(&cells), "{opened:?} vs {cells:?}");
+                // The entry estimate bounds what was scanned within the
+                // spread of cluster sizes (mean x budget, capped by cells).
+                let est = planned.entries(&ivf);
+                assert!(est > 0);
+                assert!(
+                    sa.entries_scanned as u64 <= est * 3,
+                    "{} vs {est}",
+                    sa.entries_scanned
+                );
+            }
+        }
+
+        // Exact vs probe: the crossover is matched x 4d = the plan's bytes.
+        let q = vector(300_000);
+        let wide = plan(
+            &ivf,
+            &q,
+            &ProbeParams {
+                k: 10,
+                budget: 8,
+                filter_scale: 8.0,
+            },
+        )
+        .unwrap();
+        let bytes = wide.read_bytes(&ivf, 10);
+        let crossover = bytes / (4 * DIM as u64);
+        assert!(exact_is_cheaper(&ivf, &wide, 10, crossover));
+        assert!(!exact_is_cheaper(&ivf, &wide, 10, crossover + 1));
+        assert!(exact_is_cheaper(&ivf, &wide, 10, 1));
         let _ = fs::remove_dir_all(&c.root);
     }
 }

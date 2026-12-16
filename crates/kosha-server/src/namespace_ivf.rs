@@ -18,8 +18,22 @@
 //!   hits, the work done and its latency (metrics + one log line). The
 //!   served response is built from the served result only: the shadow
 //!   never sees the response and the response never waits for it.
+//!
+//! A shadow must never measurably affect the served path, so its I/O is
+//! bounded ([`ShadowConfig`], `KOSHA_IVF_SHADOW_*`): a sampled fraction of
+//! queries; an index larger than the local disk cap is never shadowed; a
+//! probe is priced before it runs (exact cell file sizes from the resident
+//! top level) and **skipped whole** when its missing files exceed the
+//! per-query or per-second fetch budget or do not fit the disk cap; files
+//! a probe reads are pinned against eviction, and only files of indexes no
+//! longer loaded are evicted; a filter that matches fewer documents than
+//! the probe would read is scored exactly from local vectors instead
+//! (`ivf::exact_is_cheaper`). Every skip is counted
+//! (`kosha_ivf_shadow_skips_total{reason}`).
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
@@ -41,10 +55,22 @@ use crate::AppState;
 /// the queue is bounded at well under a megabyte; a full queue drops the
 /// job (`kosha_ivf_shadow_queries{outcome="dropped"}`).
 const SHADOW_QUEUE: usize = 8;
-/// Index files a query node keeps local for shadow probes, over all loaded
-/// indexes; past it the oldest fetched file is deleted (and re-fetched by
-/// range of need later). 1 GiB holds a 300K x 384-d index (585 MB) whole.
-const SHADOW_FILE_BYTES: u64 = 1 << 30;
+/// Default of `KOSHA_IVF_SHADOW_DISK_BYTES`: index files a query node keeps
+/// local for shadow probes, over all loaded indexes. The previous fixed cap
+/// (1 GiB holds a 300K x 384-d index, 585 MB, whole); an index larger than
+/// it is not shadowed (a 1M x 384-d index is 1.95 GB: raise it to shadow
+/// one).
+const SHADOW_DISK_BYTES: u64 = 1 << 30;
+/// Default of `KOSHA_IVF_SHADOW_QUERY_FETCH_BYTES`: most index bytes one
+/// shadow probe may fetch. 128 MiB = ~10 cells at 1536-d (a cell is ~8K x
+/// (1548 + 6144) B = 63 MB), ~37 at 384-d.
+const SHADOW_QUERY_FETCH_BYTES: u64 = 128 << 20;
+/// Default of `KOSHA_IVF_SHADOW_FETCH_BYTES_PER_SEC`: index bytes all
+/// shadow probes of the pod may fetch per second, over time (a token
+/// bucket holding at most `max(rate, per-query budget)`). 32 MiB/s makes a
+/// 1M x 384-d index (1.95 GB) local in ~1 minute and never more than
+/// 32 MiB/s of writes beside the served path's reads.
+const SHADOW_FETCH_BYTES_PER_SEC: u64 = 32 << 20;
 /// Cell cluster tables kept parsed per loaded index (the design's L2 LRU).
 const HEADER_CACHE_BYTES: usize = 64 << 20;
 /// Indexes kept loaded (top level resident, ~cells x 4 x dim bytes each).
@@ -72,8 +98,353 @@ pub(crate) struct IvfRuntime {
     resolvers: Mutex<VecDeque<(ResolverKey, Arc<RowIdResolver>)>>,
     doc_ids: Mutex<DocIdCache>,
     queue: OnceLock<SyncSender<ShadowJob>>,
-    /// Index files fetched for shadow probes, oldest first, and their total.
-    fetched: Mutex<(VecDeque<(std::path::PathBuf, u64)>, u64)>,
+    /// Shadow limits: from the environment on first use; tests set them.
+    config: Mutex<Option<ShadowConfig>>,
+    /// Qualifying searches seen, for the deterministic sample.
+    seen: AtomicU64,
+    /// Per-second fetch budget.
+    bucket: Mutex<TokenBucket>,
+    /// Index files local for shadow probes: sizes, owners, pins.
+    pub(crate) disk: Mutex<ShadowDisk>,
+    /// Tests: a directory standing in for object storage.
+    #[cfg(test)]
+    pub(crate) test_remote: Mutex<Option<PathBuf>>,
+}
+
+impl IvfRuntime {
+    pub(crate) fn config(&self) -> ShadowConfig {
+        *self
+            .config
+            .lock()
+            .unwrap()
+            .get_or_insert_with(ShadowConfig::from_env)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_config_for_tests(&self, config: ShadowConfig) {
+        *self.config.lock().unwrap() = Some(config);
+        *self.bucket.lock().unwrap() = TokenBucket::default();
+    }
+}
+
+// ─── Shadow I/O limits ─────────────────────────────────────────────────────
+
+/// Shadow limits, `KOSHA_IVF_SHADOW_*` (docs/configuration.md).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ShadowConfig {
+    /// `KOSHA_IVF_SHADOW_SAMPLE_RATE`: fraction of qualifying searches
+    /// shadowed (0..=1). Default 1: every one, as before — safe now that
+    /// the I/O below is bounded, and the shadow is opt-in twice.
+    pub sample_rate: f64,
+    /// `KOSHA_IVF_SHADOW_QUERY_FETCH_BYTES`: most index bytes one probe may
+    /// fetch; a probe needing more is skipped (and warms by this much).
+    pub query_fetch_bytes: u64,
+    /// `KOSHA_IVF_SHADOW_FETCH_BYTES_PER_SEC`: fetch rate over all probes;
+    /// 0 = never fetch (shadow only what is already local).
+    pub fetch_bytes_per_sec: u64,
+    /// `KOSHA_IVF_SHADOW_DISK_BYTES`: local index bytes; an index larger
+    /// than this is never shadowed.
+    pub disk_bytes: u64,
+    /// `KOSHA_IVF_SHADOW_THREADS`: shadow worker threads (1..=8).
+    pub threads: usize,
+}
+
+impl Default for ShadowConfig {
+    fn default() -> Self {
+        Self {
+            sample_rate: 1.0,
+            query_fetch_bytes: SHADOW_QUERY_FETCH_BYTES,
+            fetch_bytes_per_sec: SHADOW_FETCH_BYTES_PER_SEC,
+            disk_bytes: SHADOW_DISK_BYTES,
+            threads: 1,
+        }
+    }
+}
+
+impl ShadowConfig {
+    fn from_env() -> Self {
+        Self::from_lookup(|k| std::env::var(k).ok())
+    }
+
+    /// Unparsable or out-of-range values keep the default (and warn).
+    fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
+        let d = Self::default();
+        fn read<T: std::str::FromStr>(
+            get: &impl Fn(&str) -> Option<String>,
+            key: &str,
+            ok: impl Fn(&T) -> bool,
+            default: T,
+        ) -> T {
+            match get(key) {
+                None => default,
+                Some(raw) => match raw.trim().parse::<T>() {
+                    Ok(v) if ok(&v) => v,
+                    _ => {
+                        eprintln!("WARN: {key}={raw:?} is not valid; using the default");
+                        default
+                    }
+                },
+            }
+        }
+        Self {
+            sample_rate: read(
+                &get,
+                "KOSHA_IVF_SHADOW_SAMPLE_RATE",
+                |r: &f64| (0.0..=1.0).contains(r),
+                d.sample_rate,
+            ),
+            query_fetch_bytes: read(
+                &get,
+                "KOSHA_IVF_SHADOW_QUERY_FETCH_BYTES",
+                |_| true,
+                d.query_fetch_bytes,
+            ),
+            fetch_bytes_per_sec: read(
+                &get,
+                "KOSHA_IVF_SHADOW_FETCH_BYTES_PER_SEC",
+                |_| true,
+                d.fetch_bytes_per_sec,
+            ),
+            disk_bytes: read(&get, "KOSHA_IVF_SHADOW_DISK_BYTES", |_| true, d.disk_bytes),
+            threads: read(
+                &get,
+                "KOSHA_IVF_SHADOW_THREADS",
+                |t: &usize| (1..=8).contains(t),
+                d.threads,
+            ),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_lookup_for_tests(get: impl Fn(&str) -> Option<String>) -> Self {
+        Self::from_lookup(get)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sampled_for_tests(&self, n: u64) -> bool {
+        self.sampled(n)
+    }
+
+    /// Whether the `n`-th qualifying search (0-based) is shadowed: exactly
+    /// `floor(n x rate)` of the first `n`, spread evenly, no randomness.
+    fn sampled(&self, n: u64) -> bool {
+        if self.sample_rate >= 1.0 {
+            return true;
+        }
+        ((n + 1) as f64 * self.sample_rate).floor() > (n as f64 * self.sample_rate).floor()
+    }
+
+    /// Token bucket depth: one second of rate, and at least one query's
+    /// budget (so a probe within its budget can ever be admitted). 0 when
+    /// fetching is off.
+    fn bucket_capacity(&self) -> u64 {
+        if self.fetch_bytes_per_sec == 0 {
+            0
+        } else {
+            self.fetch_bytes_per_sec.max(self.query_fetch_bytes)
+        }
+    }
+}
+
+/// Why a shadow sample was not run. Every skip is whole: nothing of the
+/// probe ran (warming may have fetched files within the budgets).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SkipReason {
+    /// The index is larger than `KOSHA_IVF_SHADOW_DISK_BYTES`.
+    IndexTooLarge,
+    /// The probe's missing files exceed the per-query fetch budget.
+    QueryBudget,
+    /// The per-second fetch budget is spent.
+    Rate,
+    /// The files do not fit the disk cap beside pinned / loaded indexes.
+    Disk,
+    /// Exact scoring needs vectors that are not whole on local disk.
+    NotLocal,
+}
+
+impl SkipReason {
+    pub(crate) const ALL: [SkipReason; 5] = [
+        Self::IndexTooLarge,
+        Self::QueryBudget,
+        Self::Rate,
+        Self::Disk,
+        Self::NotLocal,
+    ];
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::IndexTooLarge => "index_too_large",
+            Self::QueryBudget => "query_budget",
+            Self::Rate => "rate",
+            Self::Disk => "disk",
+            Self::NotLocal => "not_local",
+        }
+    }
+}
+
+/// Bytes-per-second budget: refills at `rate`, holds at most `capacity`,
+/// starts full.
+#[derive(Debug, Default)]
+pub(crate) struct TokenBucket {
+    tokens: f64,
+    last: Option<Instant>,
+}
+
+impl TokenBucket {
+    fn refill(&mut self, rate: u64, capacity: u64, now: Instant) {
+        self.tokens = match self.last {
+            None => capacity as f64,
+            Some(t) => (self.tokens + now.duration_since(t).as_secs_f64() * rate as f64)
+                .min(capacity as f64),
+        };
+        self.last = Some(now);
+    }
+
+    /// Take `n` tokens if all of them are there.
+    pub(crate) fn try_take(&mut self, n: u64, rate: u64, capacity: u64, now: Instant) -> bool {
+        self.refill(rate, capacity, now);
+        if n == 0 {
+            return true;
+        }
+        if self.tokens >= n as f64 {
+            self.tokens -= n as f64;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Return tokens taken but not used.
+    pub(crate) fn refund(&mut self, n: u64, capacity: u64) {
+        self.tokens = (self.tokens + n as f64).min(capacity as f64);
+    }
+}
+
+/// One local index file.
+#[derive(Debug)]
+struct LocalFile {
+    bytes: u64,
+    /// The index prefix it belongs to.
+    index: String,
+    /// Fetch order, for oldest-first eviction.
+    seq: u64,
+}
+
+/// The local index files of shadow probes. A file is deleted only to make
+/// room, only when it is not pinned (no probe is reading it) and its index
+/// is not loaded (`live`), oldest first; when that cannot make room the
+/// caller skips. So a probe never loses a file mid-read, and a loaded
+/// index never evicts its own or another loaded index's files (no fetch /
+/// evict loop).
+#[derive(Debug, Default)]
+pub(crate) struct ShadowDisk {
+    files: HashMap<PathBuf, LocalFile>,
+    pins: HashMap<PathBuf, u32>,
+    /// Bytes of `files`.
+    total: u64,
+    /// Bytes admitted by [`Self::make_room`] and not yet fetched.
+    reserved: u64,
+    seq: u64,
+    /// Bytes deleted so far.
+    pub(crate) evicted: u64,
+}
+
+impl ShadowDisk {
+    /// Count a local file (just fetched, or found on disk).
+    pub(crate) fn track(&mut self, path: &Path, index: &str, bytes: u64) {
+        self.seq += 1;
+        let file = LocalFile {
+            bytes,
+            index: index.to_string(),
+            seq: self.seq,
+        };
+        if let Some(old) = self.files.insert(path.to_path_buf(), file) {
+            self.total -= old.bytes;
+        }
+        self.total += bytes;
+    }
+
+    pub(crate) fn is_tracked(&self, path: &Path) -> bool {
+        self.files.contains_key(path)
+    }
+
+    pub(crate) fn pin(&mut self, paths: &[PathBuf]) {
+        for p in paths {
+            *self.pins.entry(p.clone()).or_default() += 1;
+        }
+    }
+
+    pub(crate) fn unpin(&mut self, paths: &[PathBuf]) {
+        for p in paths {
+            if let Some(n) = self.pins.get_mut(p) {
+                *n -= 1;
+                if *n == 0 {
+                    self.pins.remove(p);
+                }
+            }
+        }
+    }
+
+    /// Admit `incoming` more bytes under `cap`: if they do not fit, delete
+    /// evictable files (unpinned, index not `live`), oldest first — but
+    /// only when that is enough; otherwise delete nothing and return
+    /// `false`. Admitted bytes stay reserved until [`Self::release`].
+    pub(crate) fn make_room(
+        &mut self,
+        incoming: u64,
+        cap: u64,
+        live: &dyn Fn(&str) -> bool,
+        remove: &mut dyn FnMut(&Path),
+    ) -> bool {
+        let need = self.total + self.reserved + incoming;
+        if need <= cap {
+            self.reserved += incoming;
+            return true;
+        }
+        let mut victims: Vec<(u64, PathBuf, u64)> = self
+            .files
+            .iter()
+            .filter(|(p, f)| !self.pins.contains_key(*p) && !live(&f.index))
+            .map(|(p, f)| (f.seq, p.clone(), f.bytes))
+            .collect();
+        let evictable: u64 = victims.iter().map(|v| v.2).sum();
+        if need - evictable > cap {
+            return false;
+        }
+        victims.sort_unstable();
+        let mut over = need - cap;
+        for (_, path, bytes) in victims {
+            if over == 0 {
+                break;
+            }
+            remove(&path);
+            self.files.remove(&path);
+            self.total -= bytes;
+            self.evicted += bytes;
+            over = over.saturating_sub(bytes);
+        }
+        self.reserved += incoming;
+        true
+    }
+
+    /// End of a reservation made by [`Self::make_room`].
+    pub(crate) fn release(&mut self, reserved: u64) {
+        self.reserved = self.reserved.saturating_sub(reserved);
+    }
+}
+
+/// Unpins on drop, so an error or a panic in a probe never leaves a file
+/// pinned.
+struct Pinned<'a> {
+    disk: &'a Mutex<ShadowDisk>,
+    paths: Vec<PathBuf>,
+}
+
+impl Drop for Pinned<'_> {
+    fn drop(&mut self) {
+        self.disk.lock().unwrap().unpin(&self.paths);
+    }
 }
 
 struct Loaded {
@@ -109,9 +480,23 @@ fn fetch_file(state: &AppState, rel: &str) -> Result<(), KoshaError> {
     if dest.is_file() {
         return Ok(());
     }
+    #[cfg(test)]
+    if let Some(remote) = state.ivf.test_remote.lock().unwrap().clone() {
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(remote.join(rel), &dest)?;
+        return Ok(());
+    }
     #[cfg(feature = "s3")]
     if let Some(s3) = &state.s3_storage {
-        let tmp = dest.with_extension(format!("ivf-tmp-{}", std::process::id()));
+        // Unique per fetch: shadow workers may fetch the same file at once.
+        static FETCHES: AtomicU64 = AtomicU64::new(0);
+        let tmp = dest.with_extension(format!(
+            "ivf-tmp-{}-{}",
+            std::process::id(),
+            FETCHES.fetch_add(1, Ordering::Relaxed)
+        ));
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -852,7 +1237,7 @@ pub(crate) struct ShadowJob {
     served_mode: &'static str,
 }
 
-/// What one shadow probe found.
+/// What one shadow sample did.
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub(crate) struct ShadowOutcome {
     pub ids: Vec<String>,
@@ -867,11 +1252,24 @@ pub(crate) struct ShadowOutcome {
     pub probe_ms: f64,
     pub resolve_ms: f64,
     pub total_ms: f64,
+    /// Index bytes the probe itself made local (within its budget).
     pub fetched_bytes: u64,
+    /// `probe`, `exact` (the filter's matches scored exactly), `empty`
+    /// (nothing passes the filter) or `skipped`.
+    pub plan: &'static str,
+    /// Set when the sample was skipped; nothing else ran.
+    pub skipped: Option<SkipReason>,
+    /// Index bytes fetched for a skipped probe so a later one fits.
+    pub warmed_bytes: u64,
+    /// Documents scored exactly, and their vector bytes read (local).
+    pub exact_docs: usize,
+    pub exact_bytes: u64,
 }
 
 /// Queue a shadow probe of a served search when this namespace and query
-/// qualify; never blocks, never touches `result`.
+/// qualify and the sample picks it; never blocks, never touches `result`.
+/// Runs on the request thread: only checks, a clone of the query vector
+/// and the served ids, and a non-blocking `try_send`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn maybe_submit(
     state: &AppState,
@@ -884,12 +1282,6 @@ pub(crate) fn maybe_submit(
     served_ms: f64,
 ) {
     if !namespace_ivf_enabled() || !plain || manifest.shards.is_some() {
-        return;
-    }
-    // Shed under load: a search waiting for a scoring slot means the pod
-    // is busy, and the shadow is optional work.
-    if state.search_semaphore.waiters() > 0 {
-        state.metrics.record_ivf_shadow_dropped();
         return;
     }
     let shadow = manifest
@@ -914,6 +1306,17 @@ pub(crate) fn maybe_submit(
     if !pure {
         return;
     }
+    let config = state.ivf.config();
+    if !config.sampled(state.ivf.seen.fetch_add(1, Ordering::Relaxed)) {
+        state.metrics.record_ivf_shadow_unsampled();
+        return;
+    }
+    // Shed under load: a search waiting for a scoring slot means the pod
+    // is busy, and the shadow is optional work.
+    if state.search_semaphore.waiters() > 0 {
+        state.metrics.record_ivf_shadow_dropped();
+        return;
+    }
     let served: Vec<String> = result
         .results
         .iter()
@@ -933,16 +1336,22 @@ pub(crate) fn maybe_submit(
         served_mode: phases.knn_mode.map(|m| m.as_str()).unwrap_or("-"),
     };
     let tx = state.ivf.queue.get_or_init(|| {
+        // `threads` workers share one bounded queue: the shadow's own
+        // concurrency, off every request thread.
         let (tx, rx) = sync_channel::<ShadowJob>(SHADOW_QUEUE);
-        let weak = state.self_ref.clone();
-        let _ = std::thread::Builder::new()
-            .name("kosha-ivf-shadow".into())
-            .spawn(move || {
-                while let Ok(job) = rx.recv() {
+        let rx = Arc::new(Mutex::new(rx));
+        for i in 0..config.threads {
+            let weak = state.self_ref.clone();
+            let rx = Arc::clone(&rx);
+            let _ = std::thread::Builder::new()
+                .name(format!("kosha-ivf-shadow-{i}"))
+                .spawn(move || loop {
+                    let next = rx.lock().unwrap().recv();
+                    let Ok(job) = next else { break };
                     let Some(state) = weak.upgrade() else { break };
                     run_and_record(&state, &job);
-                }
-            });
+                });
+        }
         tx
     });
     match tx.try_send(job) {
@@ -955,6 +1364,9 @@ pub(crate) fn maybe_submit(
 
 fn run_and_record(state: &AppState, job: &ShadowJob) {
     match run_shadow(state, job) {
+        Ok(out) if out.skipped.is_some() => {
+            state.metrics.record_ivf_shadow_skipped(&out);
+        }
         Ok(out) => {
             state
                 .metrics
@@ -983,8 +1395,8 @@ fn run_and_record(state: &AppState, job: &ShadowJob) {
             };
             println!(
                 "ivf shadow: ns={} field={} k={} qhash={qhash:016x} ids={ids} served={} hits={} recall={:.3} filter={filter} \
-                 selectivity={} scale={:.2} budget={} cells={} centroids={} clusters={} \
-                 entries={} accepted={} rescored={} bytes={} dead={} uncovered_docs={} \
+                 plan={} selectivity={} scale={:.2} budget={} cells={} centroids={} clusters={} \
+                 entries={} accepted={} rescored={} bytes={} exact_docs={} exact_bytes={} dead={} uncovered_docs={} \
                  fetched_bytes={} shadow_ms={:.2} filter_ms={:.2} probe_ms={:.2} resolve_ms={:.2} \
                  served_ms={:.2} served_mode={} served_vectors={} served_postings={} \
                  served_segments={}",
@@ -994,6 +1406,7 @@ fn run_and_record(state: &AppState, job: &ShadowJob) {
                 out.served,
                 out.hits,
                 if out.served == 0 { 1.0 } else { out.hits as f64 / out.served as f64 },
+                out.plan,
                 out.selectivity.map_or("-".into(), |s| format!("{s:.4}")),
                 out.filter_scale,
                 out.stats.budget,
@@ -1004,6 +1417,8 @@ fn run_and_record(state: &AppState, job: &ShadowJob) {
                 out.stats.entries_accepted,
                 out.stats.rescored,
                 out.stats.bytes_scanned,
+                out.exact_docs,
+                out.exact_bytes,
                 out.dead,
                 out.uncovered_docs,
                 out.fetched_bytes,
@@ -1025,6 +1440,165 @@ fn run_and_record(state: &AppState, job: &ShadowJob) {
     }
 }
 
+/// `{ns}/ivf/{field}` of an index prefix `{ns}/ivf/{field}/g{generation}`.
+fn index_family(prefix: &str) -> &str {
+    prefix.rsplit_once('/').map_or(prefix, |(dir, _)| dir)
+}
+
+/// Prefixes of the loaded indexes: their files are never evicted.
+fn live_indexes(state: &AppState) -> HashSet<String> {
+    state
+        .ivf
+        .loaded
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(p, _)| p.clone())
+        .collect()
+}
+
+/// Reserve `bytes` of fetching: within the per-query budget, the
+/// per-second budget and the disk cap (evicting only unpinned files of
+/// unloaded indexes, and only if that makes room). On `Err` nothing is
+/// reserved. [`settle`] ends the reservation.
+fn admit(
+    state: &AppState,
+    config: &ShadowConfig,
+    bytes: u64,
+    budget_left: u64,
+    live: &HashSet<String>,
+) -> Result<(), SkipReason> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    if bytes > budget_left {
+        return Err(SkipReason::QueryBudget);
+    }
+    let capacity = config.bucket_capacity();
+    if !state.ivf.bucket.lock().unwrap().try_take(
+        bytes,
+        config.fetch_bytes_per_sec,
+        capacity,
+        Instant::now(),
+    ) {
+        return Err(SkipReason::Rate);
+    }
+    // Without an object store the local files are the only copy of an
+    // index: never deleted, every index counts as loaded.
+    #[cfg(test)]
+    let can_evict = has_object_store(state) || state.ivf.test_remote.lock().unwrap().is_some();
+    #[cfg(not(test))]
+    let can_evict = has_object_store(state);
+    let evicted_before;
+    let room = {
+        let mut disk = state.ivf.disk.lock().unwrap();
+        evicted_before = disk.evicted;
+        let room = disk.make_room(
+            bytes,
+            config.disk_bytes,
+            &|index| !can_evict || live.contains(index),
+            &mut |path| {
+                let _ = std::fs::remove_file(path);
+            },
+        );
+        state
+            .metrics
+            .record_ivf_shadow_evicted(disk.evicted - evicted_before);
+        room
+    };
+    if !room {
+        state.ivf.bucket.lock().unwrap().refund(bytes, capacity);
+        return Err(SkipReason::Disk);
+    }
+    Ok(())
+}
+
+/// End a reservation of `reserved` bytes of which `used` were fetched:
+/// unused tokens go back, the disk reservation is dropped (fetched files
+/// are tracked by now).
+fn settle(state: &AppState, config: &ShadowConfig, reserved: u64, used: u64) {
+    if reserved == 0 {
+        return;
+    }
+    state
+        .ivf
+        .bucket
+        .lock()
+        .unwrap()
+        .refund(reserved.saturating_sub(used), config.bucket_capacity());
+    state.ivf.disk.lock().unwrap().release(reserved);
+}
+
+/// One index file a probe may read: storage path, local path, size.
+struct IndexFile {
+    rel: String,
+    path: PathBuf,
+    bytes: u64,
+}
+
+/// The files of `files` not on local disk; local ones found untracked
+/// (fetched by an earlier process) are tracked now.
+fn missing_files<'a>(state: &AppState, prefix: &str, files: &'a [IndexFile]) -> Vec<&'a IndexFile> {
+    let mut disk = state.ivf.disk.lock().unwrap();
+    files
+        .iter()
+        .filter(|f| {
+            if disk.is_tracked(&f.path) {
+                return false;
+            }
+            match std::fs::metadata(&f.path) {
+                Ok(m) if m.is_file() => {
+                    disk.track(&f.path, prefix, m.len());
+                    false
+                }
+                _ => true,
+            }
+        })
+        .collect()
+}
+
+/// Fetch whole files of `missing` in order (best cells first) while each
+/// fits what is left of `budget` and is admitted; returns the bytes
+/// fetched. Used after a skip so that later probes of the same region fit
+/// their budget: with the index under the disk cap and its files never
+/// evicted while it is loaded, this converges to the index being local.
+fn warm(
+    state: &AppState,
+    config: &ShadowConfig,
+    prefix: &str,
+    missing: &[&IndexFile],
+    live: &HashSet<String>,
+) -> u64 {
+    let mut left = config.query_fetch_bytes;
+    let mut fetched = 0;
+    for f in missing {
+        if admit(state, config, f.bytes, left, live).is_err() {
+            break;
+        }
+        let pin = Pinned::new(&state.ivf.disk, vec![f.path.clone()]);
+        let ok = fetch_file(state, &f.rel).is_ok();
+        let len = std::fs::metadata(&f.path).map_or(0, |m| m.len());
+        if ok {
+            state.ivf.disk.lock().unwrap().track(&f.path, prefix, len);
+        }
+        drop(pin);
+        settle(state, config, f.bytes, if ok { len } else { 0 });
+        if !ok {
+            break;
+        }
+        left -= f.bytes;
+        fetched += len;
+    }
+    fetched
+}
+
+impl<'a> Pinned<'a> {
+    fn new(disk: &'a Mutex<ShadowDisk>, paths: Vec<PathBuf>) -> Self {
+        disk.lock().unwrap().pin(&paths);
+        Self { disk, paths }
+    }
+}
+
 fn loaded_index(state: &AppState, reference: &VectorIndexRef) -> Result<Arc<Loaded>, KoshaError> {
     if let Some((_, hit)) = state
         .ivf
@@ -1038,17 +1612,24 @@ fn loaded_index(state: &AppState, reference: &VectorIndexRef) -> Result<Arc<Load
     }
     let top_rel = format!("{}/{}", reference.prefix, ivf::TOP_FILE);
     fetch_file(state, &top_rel)?;
-    let top = NamespaceIvf::parse(&std::fs::read(state.data_dir.join(&top_rel))?)?;
-    let weak = state.self_ref.clone();
+    let top_path = state.data_dir.join(&top_rel);
+    let top_bytes = std::fs::read(&top_path)?;
+    state
+        .ivf
+        .disk
+        .lock()
+        .unwrap()
+        .track(&top_path, &reference.prefix, top_bytes.len() as u64);
+    let top = NamespaceIvf::parse(&top_bytes)?;
+    drop(top_bytes);
+    // A probe's cell files are made local before it starts (admitted,
+    // pinned, fetched whole by `run_shadow`); a read of any other file
+    // fails rather than fetch outside the budgets.
     let prefix = reference.prefix.clone();
     let ensure: ivf::EnsureLocal = Box::new(move |name: &str| {
-        let state = weak
-            .upgrade()
-            .ok_or_else(|| KoshaError::Io(std::io::Error::other("server state unavailable")))?;
-        let rel = format!("{prefix}/{name}");
-        fetch_file(&state, &rel)?;
-        remember_fetched(&state, state.data_dir.join(&rel));
-        Ok(())
+        Err(KoshaError::Io(std::io::Error::other(format!(
+            "namespace ivf: {prefix}/{name} is not local and was not admitted for this probe"
+        ))))
     });
     let cells = LocalCells::new(
         state.data_dir.join(&reference.prefix),
@@ -1058,27 +1639,15 @@ fn loaded_index(state: &AppState, reference: &VectorIndexRef) -> Result<Arc<Load
     );
     let loaded = Arc::new(Loaded { ivf: top, cells });
     let mut cache = state.ivf.loaded.lock().unwrap();
+    // A newer generation of the same field replaces the older ones: their
+    // files become evictable.
+    let family = index_family(&reference.prefix).to_string();
+    cache.retain(|(p, _)| index_family(p) != family);
     cache.push_back((reference.prefix.clone(), Arc::clone(&loaded)));
     while cache.len() > LOADED_INDEXES {
         cache.pop_front();
     }
     Ok(loaded)
-}
-
-/// Count a fetched index file against [`SHADOW_FILE_BYTES`] and delete the
-/// oldest fetched files past it. A probe that loses a file mid-read fails
-/// (counted as a shadow error); the next one fetches it again.
-fn remember_fetched(state: &AppState, path: std::path::PathBuf) {
-    let len = std::fs::metadata(&path).map_or(0, |m| m.len());
-    let mut fetched = state.ivf.fetched.lock().unwrap();
-    fetched.0.push_back((path, len));
-    fetched.1 += len;
-    while fetched.1 > SHADOW_FILE_BYTES && fetched.0.len() > 1 {
-        if let Some((old, n)) = fetched.0.pop_front() {
-            let _ = std::fs::remove_file(old);
-            fetched.1 -= n;
-        }
-    }
 }
 
 fn resolver(state: &AppState, ns: &NamespaceId, manifest: &Manifest) -> Arc<RowIdResolver> {
@@ -1150,25 +1719,97 @@ fn doc_ids(
     Ok(ids)
 }
 
+/// `(cosine similarity, segment index, doc_seq)`.
+type ExactHit = (f32, usize, u32);
+
+/// Exact cosine scores of the filter's matches, `(score, segment,
+/// doc_seq)`, from the served segments' local vectors (already-open
+/// readers of the searcher's cache, never a fetch). `None` when any
+/// segment's vectors are not whole on local disk: the caller skips.
+fn exact_scores(
+    state: &AppState,
+    job: &ShadowJob,
+    matched: &[(usize, Vec<u32>)],
+    query: &[f32],
+    out: &mut ShadowOutcome,
+) -> Result<Option<Vec<ExactHit>>, KoshaError> {
+    use kosha_segment::vector_dot as dot;
+    let manifest = &*job.manifest;
+    let mut readers = Vec::with_capacity(matched.len());
+    for (seg, _) in matched {
+        let id = &manifest.segments[*seg].segment_id.0;
+        match state.searcher.cached_segment_reader(&job.ns.0, id) {
+            Some(r) => readers.push(r),
+            None => return Ok(None),
+        }
+    }
+    let mut scored = Vec::new();
+    for ((seg, docs), reader) in matched.iter().zip(&readers) {
+        let mut v_bytes = 0u64;
+        let visited = reader.visit_local_field_vectors(&job.knn.field, docs, |seq, v| {
+            v_bytes += v.len() as u64 * 4;
+            let n = dot(v, v).sqrt();
+            let s = if n > 0.0 { dot(query, v) / n } else { 0.0 };
+            scored.push((s, *seg, seq));
+        })?;
+        let Some(visited) = visited else {
+            return Ok(None);
+        };
+        out.exact_docs += visited;
+        out.exact_bytes += v_bytes;
+    }
+    Ok(Some(scored))
+}
+
 /// Probe the index for `job` and resolve the hits; pure function of the
 /// job and the stored objects (tests call it directly).
 pub(crate) fn run_shadow(state: &AppState, job: &ShadowJob) -> Result<ShadowOutcome, KoshaError> {
     let started = Instant::now();
+    let config = state.ivf.config();
     let manifest = &*job.manifest;
     let reference = manifest
         .vector_indexes
         .get(&job.knn.field)
         .ok_or_else(|| KoshaError::InvalidQuery("no index for this field".into()))?;
-    let loaded = loaded_index(state, reference)?;
-    let fetched_before = loaded
-        .cells
-        .fetched_bytes
-        .load(std::sync::atomic::Ordering::Relaxed);
     let mut out = ShadowOutcome {
         served: job.served.len(),
         filter_scale: 1.0,
+        plan: "probe",
         ..Default::default()
     };
+    let skip = |mut out: ShadowOutcome, why: SkipReason| -> Result<ShadowOutcome, KoshaError> {
+        out.plan = "skipped";
+        out.skipped = Some(why);
+        out.total_ms = started.elapsed().as_secs_f64() * 1e3;
+        Ok(out)
+    };
+    // An index the local cap cannot hold would be fetched and evicted
+    // over and over: never shadowed.
+    if reference.bytes > config.disk_bytes {
+        return skip(out, SkipReason::IndexTooLarge);
+    }
+    let live = {
+        let mut live = live_indexes(state);
+        live.insert(reference.prefix.clone());
+        live
+    };
+    // The resident top level, priced from the reference before fetching.
+    let top = IndexFile {
+        rel: format!("{}/{}", reference.prefix, ivf::TOP_FILE),
+        path: state.data_dir.join(&reference.prefix).join(ivf::TOP_FILE),
+        bytes: 28 + reference.cells as u64 * (4 * reference.dim as u64 + 8),
+    };
+    let top_missing = missing_files(state, &reference.prefix, std::slice::from_ref(&top));
+    if let Some(top) = top_missing.first() {
+        if let Err(why) = admit(state, &config, top.bytes, config.query_fetch_bytes, &live) {
+            return skip(out, why);
+        }
+        let _pin = Pinned::new(&state.ivf.disk, vec![top.path.clone()]);
+        let loaded = loaded_index(state, reference);
+        settle(state, &config, top.bytes, top.bytes);
+        loaded?;
+    }
+    let loaded = loaded_index(state, reference)?;
     let dead_in = |seg: usize, seq: u32| {
         manifest
             .tombstones
@@ -1188,14 +1829,38 @@ pub(crate) fn run_shadow(state: &AppState, job: &ShadowJob) -> Result<ShadowOutc
         }
     }
 
-    // A filter: the row ids of the live documents passing it (the per-
-    // segment pre-filter today's probe uses, design F2), and its
-    // selectivity over the live documents.
-    let filter_started = Instant::now();
+    let k = job.knn.k;
+    let base = ProbeParams {
+        k,
+        budget: job.knn.num_candidates.max(k),
+        filter_scale: 1.0,
+    };
     let clauses: Vec<&FilterClause> = [job.filter.as_ref(), job.knn.filter.as_ref()]
         .into_iter()
         .flatten()
         .collect();
+    // The most matches exact scoring can be cheaper for: at the widest
+    // plan (its read bytes only grow with the scale). Matches are kept
+    // per segment up to this many, for the exact path.
+    let exact_cap = if clauses.is_empty() {
+        0
+    } else {
+        let widest = ivf::plan(
+            &loaded.ivf,
+            &job.knn.vector,
+            &ProbeParams {
+                filter_scale: FILTER_MAX_SCALE,
+                ..base
+            },
+        )?;
+        widest.read_bytes(&loaded.ivf, k) / (4 * loaded.ivf.dim as u64).max(1)
+    };
+
+    // A filter: the row ids of the live documents passing it (the per-
+    // segment pre-filter today's probe uses, design F2), and its
+    // selectivity over the live documents.
+    let filter_started = Instant::now();
+    let mut matched: Option<Vec<(usize, Vec<u32>)>> = Some(Vec::new());
     let passing = if clauses.is_empty() {
         None
     } else {
@@ -1220,6 +1885,7 @@ pub(crate) fn run_shadow(state: &AppState, job: &ShadowJob) -> Result<ShadowOutc
             }
             let Some(docs) = docs else { continue };
             let ids = segment_row_ids(state, &job.ns, manifest, seg)?;
+            let mut kept = Vec::new();
             for seq in docs.iter() {
                 if tomb.is_some_and(|t| t.contains(&seq)) {
                     continue;
@@ -1227,6 +1893,17 @@ pub(crate) fn run_shadow(state: &AppState, job: &ShadowJob) -> Result<ShadowOutc
                 let rid = ids.get(seq);
                 if rid != kosha_core::row_ids::NO_ROW_ID {
                     set.insert(rid);
+                    if matched.is_some() {
+                        kept.push(seq);
+                    }
+                }
+            }
+            if set.len() > exact_cap {
+                matched = None;
+            }
+            if let Some(m) = matched.as_mut() {
+                if !kept.is_empty() {
+                    m.push((seg, kept));
                 }
             }
         }
@@ -1245,31 +1922,111 @@ pub(crate) fn run_shadow(state: &AppState, job: &ShadowJob) -> Result<ShadowOutc
     };
     out.filter_ms = filter_started.elapsed().as_secs_f64() * 1e3;
 
-    let probe_started = Instant::now();
     let params = ProbeParams {
-        k: job.knn.k,
-        budget: job.knn.num_candidates.max(job.knn.k),
         filter_scale: out.filter_scale,
+        ..base
     };
-    let accept_fn;
-    let accept: Option<&(dyn Fn(u64) -> bool + Sync)> = match &passing {
-        Some(set) => {
-            accept_fn = move |rid: u64| set.contains(rid);
-            Some(&accept_fn)
+    let plan = ivf::plan(&loaded.ivf, &job.knn.vector, &params)?;
+    let want = job.served.len().max(1).min(k);
+    let probe_started = Instant::now();
+    let candidates = match &passing {
+        Some(set) if set.is_empty() => {
+            out.plan = "empty";
+            Vec::new()
         }
-        None => None,
+        Some(set)
+            if matched.is_some() && ivf::exact_is_cheaper(&loaded.ivf, &plan, k, set.len()) =>
+        {
+            // Selective filter: score every match exactly (fewer bytes than
+            // the probe, and recall 1 by construction) instead of widening
+            // the probe.
+            out.plan = "exact";
+            let matched = matched.take().unwrap_or_default();
+            let Some(mut scored) = exact_scores(state, job, &matched, &plan.query, &mut out)?
+            else {
+                return skip(out, SkipReason::NotLocal);
+            };
+            scored.sort_by(|a, b| b.0.total_cmp(&a.0).then((a.1, a.2).cmp(&(b.1, b.2))));
+            out.probe_ms = probe_started.elapsed().as_secs_f64() * 1e3;
+            let resolve_started = Instant::now();
+            for (_, seg, seq) in scored {
+                if out.ids.len() >= want {
+                    break;
+                }
+                let ids = doc_ids(state, &job.ns, manifest, seg)?;
+                if let Some(id) = ids.get(seq as usize) {
+                    out.ids.push(id.to_string());
+                }
+            }
+            out.resolve_ms = resolve_started.elapsed().as_secs_f64() * 1e3;
+            return Ok(finish(out, job, started));
+        }
+        _ => {
+            drop(matched);
+            // Price the probe: every planned cell's two files, whole.
+            let dir = state.data_dir.join(&reference.prefix);
+            let files: Vec<IndexFile> = plan
+                .cells
+                .iter()
+                .flat_map(|&c| {
+                    let (bin, f32s) = loaded.ivf.cell_file_bytes(c);
+                    [(ivf::cell_file(c), bin), (ivf::cell_f32_file(c), f32s)]
+                })
+                .map(|(name, bytes)| IndexFile {
+                    rel: format!("{}/{name}", reference.prefix),
+                    path: dir.join(&name),
+                    bytes,
+                })
+                .collect();
+            // Pinned before anything is checked: from here no eviction
+            // can delete a file this probe reads.
+            let _pin = Pinned::new(
+                &state.ivf.disk,
+                files.iter().map(|f| f.path.clone()).collect(),
+            );
+            let missing = missing_files(state, &reference.prefix, &files);
+            let need: u64 = missing.iter().map(|f| f.bytes).sum();
+            if let Err(why) = admit(state, &config, need, config.query_fetch_bytes, &live) {
+                out.warmed_bytes = warm(state, &config, &reference.prefix, &missing, &live);
+                return skip(out, why);
+            }
+            // Fetch the admitted files whole, before the probe: the probe
+            // itself never fetches, so it cannot exceed the reservation.
+            let mut fetched = Ok(());
+            for f in &missing {
+                fetched = fetch_file(state, &f.rel);
+                if fetched.is_err() {
+                    break;
+                }
+                let len = std::fs::metadata(&f.path).map_or(0, |m| m.len());
+                state
+                    .ivf
+                    .disk
+                    .lock()
+                    .unwrap()
+                    .track(&f.path, &reference.prefix, len);
+                out.fetched_bytes += len;
+            }
+            settle(state, &config, need, out.fetched_bytes);
+            fetched?;
+            let accept_fn;
+            let accept: Option<&(dyn Fn(u64) -> bool + Sync)> = match &passing {
+                Some(set) => {
+                    accept_fn = move |rid: u64| set.contains(rid);
+                    Some(&accept_fn)
+                }
+                None => None,
+            };
+            let (candidates, stats) =
+                ivf::probe_planned(&loaded.ivf, &loaded.cells, &plan, k, accept)?;
+            out.stats = stats;
+            candidates
+        }
     };
-    let (candidates, stats) = if passing.as_ref().is_some_and(|s| s.is_empty()) {
-        (Vec::new(), ivf::ProbeStats::default())
-    } else {
-        ivf::probe(&loaded.ivf, &loaded.cells, &job.knn.vector, &params, accept)?
-    };
-    out.stats = stats;
     out.probe_ms = probe_started.elapsed().as_secs_f64() * 1e3;
 
     let resolve_started = Instant::now();
     let resolver = resolver(state, &job.ns, manifest);
-    let want = job.served.len().max(1).min(job.knn.k);
     let load = |seg: usize| -> Result<Vec<u64>, KoshaError> {
         match segment_row_ids(state, &job.ns, manifest, seg)? {
             SegmentRowIds::File(ids) => Ok(ids),
@@ -1294,19 +2051,19 @@ pub(crate) fn run_shadow(state: &AppState, job: &ShadowJob) -> Result<ShadowOutc
         }
     }
     out.resolve_ms = resolve_started.elapsed().as_secs_f64() * 1e3;
+    Ok(finish(out, job, started))
+}
+
+/// Recall against the served hits and the total time.
+fn finish(mut out: ShadowOutcome, job: &ShadowJob, started: Instant) -> ShadowOutcome {
     let served: HashSet<&str> = job.served.iter().map(String::as_str).collect();
     out.hits = out
         .ids
         .iter()
         .filter(|id| served.contains(id.as_str()))
         .count();
-    out.fetched_bytes = loaded
-        .cells
-        .fetched_bytes
-        .load(std::sync::atomic::Ordering::Relaxed)
-        .saturating_sub(fetched_before);
     out.total_ms = started.elapsed().as_secs_f64() * 1e3;
-    Ok(out)
+    out
 }
 
 #[cfg(test)]

@@ -12545,6 +12545,24 @@ impl SegmentReader {
             .map(|(_, vector)| vector))
     }
 
+    /// [`DocVectors::visit_field_vectors`] over this segment's cached
+    /// sidecar header, only when the whole `doc_vectors.bin` is on local
+    /// disk: `Ok(None)` otherwise (inline vectors, or a file that is not
+    /// local). Never fetches, so a background reader (the namespace index
+    /// shadow) cannot add object-store traffic or cache churn through it.
+    pub fn visit_local_field_vectors(
+        &self,
+        field: &str,
+        doc_seqs: &[u32],
+        visit: impl FnMut(u32, &[f32]),
+    ) -> Result<Option<usize>, KoshaError> {
+        if !self.footer.doc_vectors || !self.segment_dir.join(DOC_VECTORS_FILE).is_file() {
+            return Ok(None);
+        }
+        let dv = self.doc_vectors()?;
+        dv.visit_field_vectors(field, doc_seqs, visit).map(Some)
+    }
+
     /// The sidecar header if it is available locally (whole file or cached
     /// header span), without failing when it is not. `None` for segments
     /// that store vectors inline.

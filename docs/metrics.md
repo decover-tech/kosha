@@ -46,7 +46,11 @@ plus `+Inf`.
 | `kosha_search_queue_rejections_total` | counter | none | Searches the scoring queue shed, whether because it was full (including a waiting search shed to make room for a tenant holding less of the full queue) or because the wait timed out. Each is also counted in `kosha_search_requests_total` as `rejected` or `timeout` |
 | `kosha_knn_recall_samples_total` | counter | none | kNN searches re-run exactly in the background to measure recall (#805), at `KOSHA_RECALL_SAMPLE_RATE` (default 0, off) |
 | `kosha_ivf_builds_total` | counter | `outcome` | Namespace vector index builds (G4 step 1, `KOSHA_NAMESPACE_IVF`), `ok` or `error` |
-| `kosha_ivf_shadow_queries_total` | counter | `outcome` | kNN searches replayed on the namespace vector index in the background: `ok`, `error`, `dropped` (queue full) |
+| `kosha_ivf_shadow_queries_total` | counter | `outcome` | kNN searches replayed on the namespace vector index in the background: `ok`, `error`, `dropped` (queue full, or a search was waiting for a scoring slot), `skipped` (over an I/O budget: nothing ran, see `kosha_ivf_shadow_skips_total`), `unsampled` (not picked by `KOSHA_IVF_SHADOW_SAMPLE_RATE`) |
+| `kosha_ivf_shadow_skips_total` | counter | `reason` | Shadow samples skipped whole. `index_too_large`: index bytes > `KOSHA_IVF_SHADOW_DISK_BYTES`. `query_budget`: the probe's missing cell files > `KOSHA_IVF_SHADOW_QUERY_FETCH_BYTES`. `rate`: the per-second fetch budget is spent. `disk`: the files do not fit beside pinned files and loaded indexes. `not_local`: exact scoring needs segment vectors that are not whole on local disk |
+| `kosha_ivf_shadow_exact_queries_total` | counter | none | Shadow samples whose filter matched fewer documents than the probe would read in bytes (`matched x 4d <= entries x (12 + d) + rescored x 4d`), scored exactly from local vectors instead of probing |
+| `kosha_ivf_shadow_warmed_bytes_total` | counter | none | Index bytes fetched after a skipped probe (within both budgets), so later probes of the same cells fit |
+| `kosha_ivf_shadow_evicted_bytes_total` | counter | none | Local shadow index bytes deleted to make room. Only unpinned files of indexes no longer loaded |
 | `kosha_ivf_shadow_hits_total` | counter | none | Served kNN hits the shadow probe also returned; `/ kosha_ivf_shadow_served_total` = shadow recall vs served |
 | `kosha_ivf_shadow_served_total` | counter | none | Served kNN hits compared by shadow probes |
 | `kosha_ivf_shadow_entries_scanned_total` | counter | none | Index entries shadow probes scanned |
