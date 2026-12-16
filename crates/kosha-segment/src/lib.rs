@@ -10338,7 +10338,7 @@ impl LazyFilters {
             };
             // Only terms some entry uses: the row store held exactly those.
             let mut used = vec![false; c.term_count()];
-            for &ord in c.ords() {
+            for ord in c.ords().iter() {
                 used[ord as usize] = true;
             }
             let terms = used
@@ -18137,7 +18137,11 @@ mod tests {
         // postings (doc ids, tfs, positions, order) the writer held in
         // memory — for every term, plus sorted all_terms and negative
         // lookups.
-        let dir = std::env::temp_dir().join("kosha-test-inverted-v2-roundtrip");
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-inverted-v2-roundtrip-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let expected = write_inverted_fixture(&dir);
 
         // Sanity: the file on disk really is the split layout, at the
@@ -18181,7 +18185,11 @@ mod tests {
 
     #[test]
     fn fixed_split_v3_inverted_still_opens() {
-        let dir = std::env::temp_dir().join("kosha-test-inverted-v3-fallback");
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-inverted-v3-fallback-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let expected = write_inverted_fixture(&dir);
         write_fixed_split_inverted(&dir, &expected);
 
@@ -18222,7 +18230,11 @@ mod tests {
 
     #[test]
     fn inline_v2_inverted_still_opens_via_lazy_fallback() {
-        let dir = std::env::temp_dir().join("kosha-test-inverted-v2-fallback");
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-inverted-v2-fallback-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let expected = write_inverted_fixture(&dir);
 
         fs::write(
@@ -18251,7 +18263,11 @@ mod tests {
         // The zstd wrapper applies independently to the TOC and to each
         // posting blob shard; the reader must unwrap both transparently
         // and serve identical postings.
-        let dir = std::env::temp_dir().join("kosha-test-inverted-compressed");
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-inverted-compressed-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let expected = write_inverted_fixture(&dir);
 
         // Force-wrap every artifact, bypassing maybe_compress_inverted's
@@ -18295,7 +18311,11 @@ mod tests {
         // same answer. A KIZC-wrapped TOC must still read as a split
         // index — returning false made hydration skip every posting blob
         // and cold searches silently scored zero hits.
-        let dir = std::env::temp_dir().join("kosha-test-posting-blob-gate");
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-posting-blob-gate-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         write_inverted_fixture(&dir);
         assert!(
             inverted_uses_posting_blobs(&dir),
@@ -18322,7 +18342,11 @@ mod tests {
         // (batched blob decode used to emit in HashMap iteration order)
         // and once fully cache-warm (hits used to jump the queue) — and
         // both must come back exactly as requested.
-        let dir = std::env::temp_dir().join("kosha-test-postings-order");
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-postings-order-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let expected = write_inverted_fixture(&dir);
         let r = SegmentReader::open(dir.clone()).unwrap();
         assert!(
@@ -18476,7 +18500,11 @@ mod tests {
         // returns, so cache-hits-first / HashMap-iteration-order output
         // would let two runs of the same query swap docs tied at a page
         // boundary. Request terms out of TOC order, cold then warm.
-        let dir = std::env::temp_dir().join("kosha-test-scoring-postings-order");
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-scoring-postings-order-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let expected = write_inverted_fixture(&dir);
         let r = SegmentReader::open(dir.clone()).unwrap();
 
@@ -18500,7 +18528,11 @@ mod tests {
 
     #[test]
     fn postings_for_terms_matches_individual_lookup() {
-        let dir = std::env::temp_dir().join("kosha-test-postings-batch");
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-postings-batch-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let expected = write_inverted_fixture(&dir);
         let r = SegmentReader::open(dir.clone()).unwrap();
 
@@ -18527,7 +18559,11 @@ mod tests {
         // Segments already on disk/S3 keep the v1 stream layout — the
         // reader must detect the missing magic and fall back to the eager
         // parse with identical query results.
-        let dir = std::env::temp_dir().join("kosha-test-inverted-v1-fallback");
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-inverted-v1-fallback-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let expected = write_inverted_fixture(&dir);
 
         // Overwrite the v2 file with the same index serialized as v1.
@@ -18569,7 +18605,11 @@ mod tests {
     fn v2_inverted_with_truncated_table_is_a_clean_corrupt_error() {
         // A v2 header whose term table extends past EOF must fail open
         // with CorruptSegment — never a panic, never silent garbage.
-        let dir = std::env::temp_dir().join("kosha-test-inverted-v2-truncated");
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-inverted-v2-truncated-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         write_inverted_fixture(&dir);
 
         let raw = fs::read(dir.join("inverted.idx")).unwrap();
@@ -18593,7 +18633,11 @@ mod tests {
         // Repeated lookups of the same term must return the same shared
         // decode (pointer-equal Arc — the warm-path amortization the cache
         // exists for), and the byte budget must actually evict.
-        let dir = std::env::temp_dir().join("kosha-test-postings-cache");
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-postings-cache-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         write_inverted_fixture(&dir);
         let r = SegmentReader::open(dir.clone()).unwrap();
 
@@ -18662,7 +18706,11 @@ mod tests {
         // the postings region would be the eager parse v2 exists to avoid).
         // A corrupt postings span must therefore surface at decode time as
         // a bounds-checked None — not a panic inside a scoring thread.
-        let dir = std::env::temp_dir().join("kosha-test-inverted-v2-bad-postings");
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-inverted-v2-bad-postings-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let expected = write_inverted_fixture(&dir);
 
         fs::write(
@@ -18701,8 +18749,11 @@ mod tests {
         // Opening a segment must not parse filters.bin — only a query that
         // actually filters/aggregates/sorts-by-value pays that cost (the
         // eager parse was ~529ms/segment on the worst staging namespace).
-        let dir = std::env::temp_dir().join("kosha-test-lazy-filters");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-lazy-filters-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         // The legacy `filters.bin` path; columnar segments have their own
         // tests in `filter_column_format_tests`.
         let mut w =
@@ -18739,8 +18790,11 @@ mod tests {
         // cached reader. Snapshotting filters.bin's bytes at open would
         // freeze that reader's filters as empty forever — silently matching
         // nothing. The reader must read the file at first *use* instead.
-        let dir = std::env::temp_dir().join("kosha-test-filters-hydrated-late");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-filters-hydrated-late-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         // The legacy `filters.bin` path; columnar segments have their own
         // tests in `filter_column_format_tests`.
         let mut w =
@@ -18785,8 +18839,11 @@ mod tests {
         // silently matching zero documents. Confirmed live on staging:
         // `filters.bin` byte-verified correct on disk, yet the cached
         // reader's query still returned zero hits.
-        let dir = std::env::temp_dir().join("kosha-test-filters-first-use-races-hydration");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-filters-first-use-races-hydration-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         // The legacy `filters.bin` path; columnar segments have their own
         // tests in `filter_column_format_tests`.
         let mut w =
@@ -19116,8 +19173,11 @@ mod tests {
     fn doc_meta_ids_come_from_the_arena_correctly() {
         // The offsets sidecar's per-doc ids live in one contiguous pool —
         // every doc's id must slice back out exactly, in order.
-        let dir = std::env::temp_dir().join("kosha-test-docid-arena");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-docid-arena-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let mut w = SegmentWriter::new(SegmentId("s1".into()), dir.clone());
         for i in 0..50 {
             w.add_document(
@@ -19153,7 +19213,11 @@ mod tests {
         // doc past the truncation point ("failed to fill whole buffer"),
         // permanently. The offsets sidecar knows the expected file size —
         // presence must be validated against it.
-        let dir = std::env::temp_dir().join("kosha-test-doc-store-truncation");
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-doc-store-truncation-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         write_inverted_fixture(&dir);
         let r = SegmentReader::open(dir.clone()).unwrap();
         assert!(r.has_local_doc_store(), "intact file must read as present");
@@ -19189,8 +19253,11 @@ mod tests {
         // `doc_record_from_bytes` must equal `doc_record_full`'s local
         // read — this is what page materialization fetches over a ranged
         // S3 GET instead of the whole doc store.
-        let dir = std::env::temp_dir().join("kosha-test-doc-span-ranged");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-doc-span-ranged-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let mut w = SegmentWriter::new(SegmentId("s1".into()), dir.clone());
         for i in 0..20 {
             w.add_document(
@@ -19276,8 +19343,11 @@ mod tests {
 
     #[test]
     fn write_and_read_segment_with_positions() {
-        let dir = std::env::temp_dir().join("kosha-test-seg-positions");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-seg-positions-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let seg_id = SegmentId("test".into());
         let mut w = SegmentWriter::new(seg_id.clone(), dir.clone());
         w.add_document(
@@ -19309,8 +19379,11 @@ mod tests {
     /// without touching anything else.
     #[test]
     fn iter_doc_records_surfaces_read_failures_instead_of_dropping_them() {
-        let dir = std::env::temp_dir().join("kosha-test-iter-doc-records-error");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-iter-doc-records-error-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let seg_id = SegmentId("test".into());
         let mut w = SegmentWriter::new(seg_id.clone(), dir.clone());
         for i in 0..5 {
@@ -19365,8 +19438,11 @@ mod tests {
         // `load_vectors=false` contract: a lexical-only open must skip
         // *all* vector work — neither the legacy fields nor the lazy index
         // get populated — while lexical data stays fully readable.
-        let dir = std::env::temp_dir().join("kosha-test-seg-lazy-vectors");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-seg-lazy-vectors-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let seg_id = SegmentId("test".into());
         let mut w = SegmentWriter::new(seg_id.clone(), dir.clone());
         w.add_document(
@@ -19429,7 +19505,11 @@ mod tests {
 
     #[test]
     fn warm_knn_serves_postings_from_cache_without_touching_vector_idx() {
-        let dir = std::env::temp_dir().join("kosha-test-vector-v2-posting-cache");
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-vector-v2-posting-cache-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         write_v2_fixture(
             &dir,
             &[
@@ -19464,7 +19544,11 @@ mod tests {
 
     #[test]
     fn v2_vector_index_opens_lazily_and_knn_search_finds_nearest() {
-        let dir = std::env::temp_dir().join("kosha-test-vector-v2-lazy");
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-vector-v2-lazy-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         write_v2_fixture(
             &dir,
             &[
@@ -19513,7 +19597,11 @@ mod tests {
         // 16-byte header, even on this — the common — path, where the
         // real `LazyVectorIndex` is built from the small `vector.offsets`
         // sidecar and the rest of `vector.idx`'s body is never consulted.
-        let dir = std::env::temp_dir().join("kosha-test-vecidx-header-only-read");
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-vecidx-header-only-read-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         write_v2_fixture(&dir, &[("d0", vec![1.0, 0.0]), ("d1", vec![0.0, 1.0])]);
 
         // Balloon vector.idx well past anything a header-only read would
@@ -19560,7 +19648,11 @@ mod tests {
         // `parse_vector_idx_header` must see exactly what it saw when this
         // read the whole file — `data.len() < VECTOR_IDX_HEADER_LEN` — and
         // fall through to the legacy path, not treat this as a hard error.
-        let dir = std::env::temp_dir().join("kosha-test-vecidx-short-file");
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-vecidx-short-file-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         // Build a full, valid segment scaffold (footer/inverted/doc_store/
         // offsets) via the shared fixture, then overwrite just vector.idx —
         // `open_with_options` needs the rest of the segment to exist.
@@ -19590,7 +19682,11 @@ mod tests {
         // the first place) and must route to `Self::read_vectors`, which
         // re-reads the file independently — unaffected by how much of it
         // the header check above already consumed.
-        let dir = std::env::temp_dir().join("kosha-test-vecidx-legacy-v1");
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-vecidx-legacy-v1-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         // Same reasoning as the short-file test above: need a full, valid
         // segment scaffold before overwriting vector.idx.
         write_v2_fixture(&dir, &[("d0", vec![1.0, 0.0])]);
@@ -19628,7 +19724,11 @@ mod tests {
         // one case that legitimately needs the second, fallback full-file
         // `fs::read` this fix adds; must still mark `degraded`, not silently
         // report "no vectors" the way a segment that never had any would.
-        let dir = std::env::temp_dir().join("kosha-test-vecidx-corrupt-body");
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-vecidx-corrupt-body-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         write_v2_fixture(&dir, &[("d0", vec![1.0, 0.0]), ("d1", vec![0.0, 1.0])]);
         fs::remove_file(dir.join("vector.offsets")).unwrap();
         assert!(vector_index_needs_offsets(&dir), "clustered format");
@@ -19651,7 +19751,11 @@ mod tests {
 
     #[test]
     fn v2_vector_index_falls_back_to_eager_parse_when_sidecar_missing() {
-        let dir = std::env::temp_dir().join("kosha-test-vector-v2-eager-fallback");
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-vector-v2-eager-fallback-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         write_v2_fixture(&dir, &[("d0", vec![1.0, 0.0]), ("d1", vec![0.0, 1.0])]);
 
         // Simulate a lost/corrupt sidecar — the writer always emits both,
@@ -19675,8 +19779,11 @@ mod tests {
 
     #[test]
     fn segment_with_no_vector_fields_has_no_vector_index_at_all() {
-        let dir = std::env::temp_dir().join("kosha-test-vector-v2-no-vectors");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-vector-v2-no-vectors-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let mut w = SegmentWriter::new(SegmentId("test".into()), dir.clone());
         w.add_document(
             DocumentId("d1".into()),
@@ -19712,7 +19819,11 @@ mod tests {
         // are unreadable. `vector_index_degraded()` is the only thing that
         // tells the two apart, and it's what the query layer checks before
         // deciding whether to count the segment in `knn_degraded_segments`.
-        let dir = std::env::temp_dir().join("kosha-test-vector-v2-corrupt-body");
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-vector-v2-corrupt-body-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         write_v2_fixture(
             &dir,
             &[
@@ -19754,8 +19865,11 @@ mod tests {
 
     #[test]
     fn finalize_writes_filter_blooms() {
-        let dir = std::env::temp_dir().join("kosha-test-seg-blooms");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-seg-blooms-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let mut w = SegmentWriter::new(SegmentId("test".into()), dir.clone());
         w.add_document(
             DocumentId("d1".into()),
@@ -19786,8 +19900,11 @@ mod tests {
     /// verbatim from the doc store.
     #[test]
     fn long_text_values_skip_filter_columns() {
-        let dir = std::env::temp_dir().join("kosha-test-seg-text-ignore-above");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-seg-text-ignore-above-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let body = "contract dispute ".repeat(40); // 680 chars
         let mut w = SegmentWriter::new(SegmentId("test".into()), dir.clone())
             .with_text_filter_ignore_above(Some(256));
@@ -19848,8 +19965,11 @@ mod tests {
 
     #[test]
     fn text_filter_cap_off_copies_every_value() {
-        let dir = std::env::temp_dir().join("kosha-test-seg-text-ignore-above-off");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-seg-text-ignore-above-off-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let body = "y".repeat(5000);
         let mut w = SegmentWriter::new(SegmentId("test".into()), dir.clone())
             .with_text_filter_ignore_above(None);
@@ -19890,8 +20010,11 @@ mod tests {
     fn footer_without_text_cap_field_deserializes_as_uncapped() {
         // Footers written before #243 (and every manifest row carrying one)
         // have no `text_filter_ignore_above` key.
-        let dir = std::env::temp_dir().join("kosha-test-seg-text-cap-legacy-footer");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-seg-text-cap-legacy-footer-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let mut w = SegmentWriter::new(SegmentId("test".into()), dir.clone());
         w.add_document(DocumentId("d1".into()), vec![Field::text("t", "a")]);
         w.finalize(Bm25Params::default()).unwrap();
@@ -19907,8 +20030,11 @@ mod tests {
 
     #[test]
     fn rewrite_term_bloom_updates_legacy_footer() {
-        let dir = std::env::temp_dir().join("kosha-test-seg-rewrite-term-bloom");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-seg-rewrite-term-bloom-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let mut w = SegmentWriter::new(SegmentId("test".into()), dir.clone());
         w.add_document(
             DocumentId("d1".into()),
@@ -20035,8 +20161,11 @@ mod tests {
 
     #[test]
     fn rewrite_filter_blooms_updates_legacy_footer() {
-        let dir = std::env::temp_dir().join("kosha-test-seg-rewrite-blooms");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-seg-rewrite-blooms-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let mut w = SegmentWriter::new(SegmentId("test".into()), dir.clone());
         w.add_document(
             DocumentId("d1".into()),
@@ -20157,8 +20286,11 @@ mod tests {
 
     #[test]
     fn backfill_offset_tables_upgrades_legacy_segment() {
-        let dir = std::env::temp_dir().join("kosha-test-seg-backfill-offsets");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-seg-backfill-offsets-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let mut w = SegmentWriter::new(SegmentId("test".into()), dir.clone());
         w.add_document(
             DocumentId("d1".into()),
@@ -20227,8 +20359,11 @@ mod tests {
     /// every single read across many racing iterations to succeed.
     #[test]
     fn concurrent_footer_rewrite_never_yields_truncated_read() {
-        let dir = std::env::temp_dir().join("kosha-test-seg-atomic-footer-race");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-seg-atomic-footer-race-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let seg_id = SegmentId("test".into());
         let mut w = SegmentWriter::new(seg_id, dir.clone());
         w.add_document(
@@ -20287,8 +20422,11 @@ mod tests {
     /// file, complementing the lower-level `kosha-core` write/read test.
     #[test]
     fn concurrent_segment_finalize_never_yields_truncated_read() {
-        let dir = std::env::temp_dir().join("kosha-test-seg-finalize-race");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-seg-finalize-race-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
 
         // Publish an initial, fully-valid segment at this path so the
         // reader thread always has something parseable from the start.
@@ -20509,7 +20647,11 @@ mod tests {
         // Segments written by the previous (v4) writer: full postings
         // still decode, and the scoring API degrades to the Decoded
         // variant instead of pretending there's a skip table.
-        let dir = std::env::temp_dir().join("kosha-test-inverted-v4-fallback");
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-inverted-v4-fallback-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let expected = write_inverted_fixture(&dir);
         write_varint_split_inverted(&dir, &expected);
 
@@ -20538,7 +20680,11 @@ mod tests {
 
     #[test]
     fn skip_split_v5_scoring_is_blocked_and_matches_full_decode() {
-        let dir = std::env::temp_dir().join("kosha-test-inverted-v5-scoring");
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-inverted-v5-scoring-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let expected = write_inverted_fixture(&dir);
 
         // The freshly-written segment is v5 — and it must pass the posting

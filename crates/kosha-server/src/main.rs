@@ -197,7 +197,7 @@ use http_routes::{
     internal_segment_response, legacy_route_disabled, route, with_legacy_deprecation,
 };
 #[cfg(feature = "s3")]
-use hydration_budget::{HydrationBudget, RequestHydration};
+use hydration_budget::{HydrationBudget, OverCeiling, RequestHydration};
 use kosha_cache::Cache;
 #[cfg(test)]
 use kosha_core::IndexRequest;
@@ -972,6 +972,11 @@ struct HydrationOutcome {
     /// Why `shed` is set, for the 429's log line.
     #[cfg(feature = "s3")]
     shed_reason: Option<String>,
+    /// Set when the shed was for an object larger than the whole request
+    /// ceiling: no retry can succeed, so the 429 says so instead of "retry
+    /// with backoff" ([`hydration_shed_response`]).
+    #[cfg(feature = "s3")]
+    shed_over_ceiling: Option<OverCeiling>,
     /// Bytes the page's documents pulled from S3 after scoring (#245):
     /// ranged spans or whole files. Filled in after the search runs.
     page: doc_spans::PageFetchStats,
@@ -1001,6 +1006,7 @@ impl HydrationOutcome {
         if request.is_shed() {
             self.shed = true;
             self.shed_reason = Some(request.shed_reason());
+            self.shed_over_ceiling = request.over_ceiling();
         }
     }
 }
@@ -7277,6 +7283,9 @@ impl AppState {
                     .any(|page| page.segment_dir == p && page.vectors)
                     && kosha_segment::segment_uses_doc_vectors(p)
             };
+            if fallback_error.is_some() {
+                request.note_range_fallback();
+            }
             // A reader of format 1 or later was written with a sidecar
             // (see `segment_is_lazy_capable`); a legacy one never asks S3
             // for one.
@@ -9607,6 +9616,7 @@ impl AppState {
             // failed: hydrate whole `inverted.idx`, then resolve its postings.
             if !p.dict_whole_fallback.is_empty() {
                 let fallback_error = p.dict_fallback_error.unwrap_or_default();
+                request.note_range_fallback();
                 let (files, bytes) =
                     self.ensure_files_local(&p.dict_whole_fallback, "inverted.idx", request);
                 for seg in &p.dict_whole_fallback {
@@ -9643,6 +9653,7 @@ impl AppState {
                 }
                 let mut fallback_round = false;
                 let fallback_error = p.posting_fallback_error.unwrap_or_default();
+                request.note_range_fallback();
                 for (seg, files) in by_seg {
                     let w = self.ensure_posting_blobs_local(
                         ns,
@@ -9816,6 +9827,7 @@ impl AppState {
         }
         if !o.whole_fallback.is_empty() {
             let fallback_error = o.fallback_error.unwrap_or_default();
+            request.note_range_fallback();
             let (files, bytes) =
                 self.ensure_files_local(&o.whole_fallback, "inverted.idx", request);
             for seg in &o.whole_fallback {
@@ -10064,6 +10076,12 @@ impl AppState {
             }
             let mut fallback_round = false;
             let fallback_error = o.fallback_error.unwrap_or_default();
+            // Only when a range really failed: this block runs for every
+            // ranged search, and marking it unconditionally would hide
+            // every genuine over-ceiling object behind "fallback".
+            if !by_seg.is_empty() {
+                request.note_range_fallback();
+            }
             for (seg, files) in by_seg {
                 let w = self.ensure_posting_blobs_local(
                     ns,
@@ -10170,6 +10188,7 @@ impl AppState {
                 seg.display()
             );
         } else if o.failed && file != kosha_segment::DOC_VECTORS_FILE {
+            request.note_range_fallback();
             let (files, bytes) = self.ensure_files_local(&[seg.to_path_buf()], file, request);
             stats.rounds += 1;
             stats.whole_files = files as u64;
@@ -12532,19 +12551,37 @@ impl SearchObservation {
         }
     }
 
-    /// Acquire a scoring slot in the tenant's fair queue, recording a shed.
-    fn scoring_slot<'a>(&self, state: &'a AppState) -> Option<fair_admission::FairPermit<'a>> {
+    /// Hold a place in the tenant's fair queue before waiting for live
+    /// memory (RC5), recording a shed: a search the queue would shed is
+    /// shed here, before it reserves or evicts any memory.
+    fn queue_place<'a>(&self, state: &'a AppState) -> Option<fair_admission::QueuePlace<'a>> {
+        let tenant = self.tenant.borrow();
+        state
+            .search_semaphore
+            .reserve_place(&tenant)
+            .map_err(|why| self.record_shed(state, &tenant, why))
+            .ok()
+    }
+
+    /// Acquire a scoring slot in the place [`Self::queue_place`] held,
+    /// recording a shed (only the queue wait can time out now).
+    fn scoring_slot<'a>(
+        &self,
+        state: &'a AppState,
+        place: fair_admission::QueuePlace<'a>,
+    ) -> Option<fair_admission::FairPermit<'a>> {
         let tenant = self.tenant.borrow();
         let weight = state.tenant_limits.weight(&tenant);
-        match state.search_semaphore.try_acquire(&tenant, weight) {
-            Ok(slot) => Some(slot),
-            Err(why) => {
-                self.shed.set(Some(why));
-                state.metrics.record_queue_shed();
-                log_queue_shed(&state.search_semaphore, &tenant, why);
-                None
-            }
-        }
+        place
+            .acquire(weight)
+            .map_err(|why| self.record_shed(state, &tenant, why))
+            .ok()
+    }
+
+    fn record_shed(&self, state: &AppState, tenant: &str, why: metrics::QueueShed) {
+        self.shed.set(Some(why));
+        state.metrics.record_queue_shed();
+        log_queue_shed(&state.search_semaphore, tenant, why);
     }
 
     /// The 429 for a search [`Self::scoring_slot`] shed: `Retry-After` and
@@ -12645,6 +12682,69 @@ fn overload_shed_response(reason: &str, message: &str) -> String {
         .into_raw()
 }
 
+/// A request this pod can never serve as asked, however often it is
+/// retried: it needs more than a pod-wide limit allows in one request. Each
+/// cause answers 429 `overloaded` (the status and code every shed has, so
+/// clients' status handling is unchanged) with its own `details.reason`,
+/// `retryable: false` and no `Retry-After` — see
+/// [`never_servable_overload_response`]. Adding a cause is a new variant and
+/// one call at its refusal site; each new reason is a contract change (an
+/// `api/CHANGELOG.md` "Changed" entry, docs/api/errors.md).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NeverServable {
+    /// One object (or range) larger than the whole per-request hydration
+    /// ceiling, `KOSHA_HYDRATE_REQUEST_MAX_BYTES` (RC7).
+    HydrationCeiling,
+}
+
+impl NeverServable {
+    /// Its `details.reason` (and deprecated top-level `reason`).
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Self::HydrationCeiling => "query_exceeds_hydration_ceiling",
+        }
+    }
+}
+
+/// The 429 for a [`NeverServable`] refusal: unlike
+/// [`overload_shed_response`], not retryable — a retry would be refused the
+/// same way — so it carries no `Retry-After`.
+fn never_servable_overload_response(cause: NeverServable, message: impl Into<String>) -> String {
+    ApiError::new(ErrorCode::Overloaded, message)
+        .detail("reason", cause.reason())
+        // Deprecated alias, as on every shed body (pre-#350 clients).
+        .alias("reason", cause.reason())
+        .not_retryable()
+        .into_raw()
+}
+
+/// Reserve a search's live segment memory ahead of its scoring slot
+/// (RC5, `Searcher::admit_search_ahead`). A memory-wait shed answers 429
+/// with reason `memory_wait_timeout`, distinct from the scoring-queue
+/// sheds, and is counted in `kosha_search_memory_wait_rejections_total`.
+fn admit_search_memory(
+    state: &AppState,
+    ns: &NamespaceId,
+    manifest: &kosha_core::Manifest,
+    query: &SearchQuery,
+    tombstones: Option<&HashMap<kosha_core::SegmentId, std::collections::HashSet<u32>>>,
+    pruned: Option<&kosha_query::KnnPrunedSegments>,
+) -> Result<kosha_query::SearchAdmission, String> {
+    match state
+        .searcher
+        .admit_search_ahead(ns, manifest, query, tombstones, pruned)
+    {
+        Ok(admission) => Ok(admission),
+        Err(e @ KoshaError::Overloaded(_)) => {
+            state.metrics.record_memory_wait_shed();
+            Err(overload_shed_response(
+                "memory_wait_timeout",
+                &format!("search overloaded: {e}"),
+            ))
+        }
+        Err(e) => Err(search_error_response(&e)),
+    }
+}
 /// Run one search handler and record its outcome and latency.
 fn observe_search(state: &AppState, run: impl FnOnce(&SearchObservation) -> String) -> String {
     let started = Instant::now();
@@ -17612,6 +17712,7 @@ fn search_post_in(
             outcome
         };
         if let Some(error) = hydration_error_response(&outcome) {
+            record_shed_search_access(state, &ns, search_query, &outcome);
             return Err(error);
         }
         Ok(outcome)
@@ -17640,11 +17741,46 @@ fn search_post_in(
     let hydration = HydrationOutcome::default();
     let hydrate_ms = t_hydrate.elapsed().as_secs_f64() * 1e3;
 
+    let inline_tail = view.has_inline_docs();
+    let orig_from = search_query.from;
+    let orig_limit = search_query.max_results;
+    let adjusted_query;
+    let effective_query = if inline_tail && orig_from > 0 {
+        let mut q = search_query.clone();
+        q.from = 0;
+        q.max_results = orig_from.saturating_add(orig_limit);
+        adjusted_query = q;
+        &adjusted_query
+    } else {
+        search_query
+    };
+
+    // Claim the queue place first, so a search the scoring queue would
+    // shed is shed at once, before it reserves or evicts memory (RC5).
+    let Some(place) = obs.queue_place(state) else {
+        return obs.shed_response(state);
+    };
+    // Reserve live segment memory before the scoring slot, so a search
+    // blocked on memory does not hold a slot a search needing no new memory
+    // could run in (RC5). See `admit_search_memory`.
+    let admission = match admit_search_memory(
+        state,
+        &ns,
+        searched,
+        effective_query,
+        tombstones,
+        hydration.knn_pruned.as_ref(),
+    ) {
+        Ok(admission) => admission,
+        Err(resp) => return resp,
+    };
+
     // Bound concurrent scoring passes — see `AppState::search_semaphore`.
-    // Acquired after hydration (which has its own ceiling) so a search
-    // waiting on S3 doesn't also hold a scoring slot.
+    // Acquired after hydration (which has its own ceiling) and memory
+    // admission, so a search waiting on S3 or memory doesn't also hold a
+    // scoring slot.
     let t_queue = Instant::now();
-    let Some(slot) = obs.scoring_slot(state) else {
+    let Some(slot) = obs.scoring_slot(state, place) else {
         // Shed rather than queue: see `FairSemaphore::try_acquire`.
         return obs.shed_response(state);
     };
@@ -17695,20 +17831,6 @@ fn search_post_in(
     #[cfg(not(feature = "s3"))]
     let vector_fetch: Option<kosha_query::VectorSpanFetch<'_>> = None;
 
-    let inline_tail = view.has_inline_docs();
-    let orig_from = search_query.from;
-    let orig_limit = search_query.max_results;
-    let adjusted_query;
-    let effective_query = if inline_tail && orig_from > 0 {
-        let mut q = search_query.clone();
-        q.from = 0;
-        q.max_results = orig_from.saturating_add(orig_limit);
-        adjusted_query = q;
-        &adjusted_query
-    } else {
-        search_query
-    };
-
     // Admission and initial hydration happen on the caller. Only admitted
     // searches enter a lane; queued requests must not park scoring workers.
     let scored = query_pool::run_search(|| {
@@ -17716,7 +17838,7 @@ fn search_post_in(
         let doc_store_hydrator: DocStoreHydrator<'_> = Some(&ensure_doc_store);
         #[cfg(not(feature = "s3"))]
         let doc_store_hydrator: DocStoreHydrator<'_> = None;
-        state.searcher.search_with_hydrators_plan_and_synonyms(
+        state.searcher.search_admitted(
             &ns,
             searched,
             effective_query,
@@ -17726,6 +17848,7 @@ fn search_post_in(
             hydration.knn_pruned.as_ref(),
             (!hydration.count_only_segments.is_empty()).then_some(&hydration.count_only_segments),
             &resolved_synonyms,
+            admission,
         )
     });
     match scored {
@@ -17775,9 +17898,12 @@ fn search_post_in(
             state.record_search_access(&ns, manifest, search_query, &phases, &hydration);
             state.record_cache_reads(&ns, manifest, search_query, &phases, cache_read_at);
             #[cfg(feature = "s3")]
-            let shed = hydration_request
-                .is_shed()
-                .then(|| hydration_request.shed_reason());
+            let shed = hydration_request.is_shed().then(|| {
+                (
+                    hydration_request.shed_reason(),
+                    hydration_request.over_ceiling(),
+                )
+            });
             #[cfg(not(feature = "s3"))]
             let shed = None;
             // `wall_ms` is read when the line is logged: after the rerank
@@ -17895,10 +18021,14 @@ fn search_post_in(
             with_queue_wait_header(resp, timings.queue_ms)
         }
         Err(e) => {
-            // A search failure (segment file IO error after eviction, or
-            // admission shedding) likely means the cached hydration verdict
+            // A search failure (segment file IO error after eviction, or a
+            // shed while scoring) likely means the cached hydration verdict
             // is stale: a scoring-set file we recorded as "all local" is no
-            // longer there. Invalidate the verdict so the retry's
+            // longer there. (A live-memory admission shed returns before
+            // this, from `admit_search_memory`: it runs before anything is
+            // opened and evicts only parsed in-memory segments, never local
+            // files, so it says nothing about the verdict.) Invalidate the
+            // verdict so the retry's
             // `hydrate_segments_for_search` actually re-checks physical
             // existence and re-fetches what's missing instead of trusting
             // the cache and failing again. Also drop the posting-blob
@@ -17916,6 +18046,7 @@ fn search_post_in(
                 // as an IO error. It is a shed, not a fault — report it as
                 // one.
                 if hydration_request.is_shed() {
+                    state.record_shed_search_access(&ns, search_query, &hydration);
                     return post_scoring_shed_response(&hydration_request, &e);
                 }
                 // Likewise a page-materialize fetch the object store failed
@@ -18566,6 +18697,7 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
             outcome
         };
         if let Some(error) = hydration_error_response(&outcome) {
+            record_shed_search_access(state, &ns, &query, &outcome);
             return error;
         }
         outcome
@@ -18574,11 +18706,29 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
     let hydration = HydrationOutcome::default();
     let hydrate_ms = t_hydrate.elapsed().as_secs_f64() * 1e3;
 
+    // Queue place, then memory, then the slot (RC5) — see
+    // `handle_search_post`.
+    let Some(place) = obs.queue_place(state) else {
+        return obs.shed_response(state);
+    };
+    let admission = match admit_search_memory(
+        state,
+        &ns,
+        searched,
+        &query,
+        tombstones,
+        hydration.knn_pruned.as_ref(),
+    ) {
+        Ok(admission) => admission,
+        Err(resp) => return resp,
+    };
+
     // Bound concurrent scoring passes — see `AppState::search_semaphore`.
-    // Acquired after hydration (which has its own ceiling) so a search
-    // waiting on S3 doesn't also hold a scoring slot.
+    // Acquired after hydration (which has its own ceiling) and memory
+    // admission, so a search waiting on S3 or memory doesn't also hold a
+    // scoring slot.
     let t_queue = Instant::now();
-    let Some(_slot) = obs.scoring_slot(state) else {
+    let Some(_slot) = obs.scoring_slot(state, place) else {
         // Shed rather than queue: see `FairSemaphore::try_acquire`.
         return obs.shed_response(state);
     };
@@ -18632,7 +18782,7 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
         let doc_store_hydrator: DocStoreHydrator<'_> = Some(&ensure_doc_store);
         #[cfg(not(feature = "s3"))]
         let doc_store_hydrator: DocStoreHydrator<'_> = None;
-        state.searcher.search_with_hydrators_plan_and_synonyms(
+        state.searcher.search_admitted(
             &ns,
             searched,
             &query,
@@ -18642,6 +18792,7 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
             hydration.knn_pruned.as_ref(),
             (!hydration.count_only_segments.is_empty()).then_some(&hydration.count_only_segments),
             &resolved_synonyms,
+            admission,
         )
     });
     match scored {
@@ -18673,9 +18824,12 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
             state.record_search_access(&ns, manifest, &query, &phases, &hydration);
             state.record_cache_reads(&ns, manifest, &query, &phases, cache_read_at);
             #[cfg(feature = "s3")]
-            let shed = hydration_request
-                .is_shed()
-                .then(|| hydration_request.shed_reason());
+            let shed = hydration_request.is_shed().then(|| {
+                (
+                    hydration_request.shed_reason(),
+                    hydration_request.over_ceiling(),
+                )
+            });
             #[cfg(not(feature = "s3"))]
             let shed = None;
             // A kNN shed (429) or failure (503) is logged too, like the
@@ -18723,6 +18877,7 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
                 // as an IO error. It is a shed, not a fault — report it as
                 // one.
                 if hydration_request.is_shed() {
+                    state.record_shed_search_access(&ns, &query, &hydration);
                     return post_scoring_shed_response(&hydration_request, &e);
                 }
                 // Likewise a page-materialize fetch the object store failed
@@ -19951,6 +20106,9 @@ pub(crate) fn handle_complete_with_ns(
             Some((&mut segment_pins, &view.search)),
         );
         if let Some(resp) = hydration_error_response(&outcome) {
+            // A shed `/complete` is demand like a shed search: without it a
+            // namespace only ever completed (and shed) is never warmed.
+            record_shed_search_access(state, &ns, &hydration_query, &outcome);
             return resp;
         }
     }
@@ -23422,7 +23580,7 @@ fn hydration_error_response(outcome: &HydrationOutcome) -> Option<String> {
             outcome.shed_reason.as_deref().unwrap_or("-"),
             request_id()
         );
-        return Some(hydration_shed_response());
+        return Some(hydration_shed_response(outcome.shed_over_ceiling));
     }
     if !outcome.missing.is_empty() {
         let message = hydration_failed_message(&outcome.missing);
@@ -23446,12 +23604,55 @@ fn hydration_error_response(outcome: &HydrationOutcome) -> Option<String> {
 /// its ceiling *after* scoring — at which point the missing doc store
 /// surfaces as an IO error. Reporting that as a 500 would call a deliberate
 /// admission decision a server bug.
-fn hydration_shed_response() -> String {
-    overload_shed_response(
-        "search_hydration_limit",
-        "search overloaded: this query needs more segment data than one request \
-         may hydrate — the namespace is still warming, retry with backoff",
+///
+/// Two shapes. A request that needed an object larger than its whole
+/// ceiling (`over_ceiling`) can never fetch it, however often it retries:
+/// `query_exceeds_hydration_ceiling`, `retryable: false`, no `Retry-After`
+/// — the status stays 429 `overloaded`. Otherwise (the needed objects only
+/// sum past the ceiling, or a fetch waited out the in-flight budget) what
+/// was admitted stays local, the search registered its access for warmup
+/// ([`record_shed_search_access`]), and a retry needs less:
+/// `search_hydration_limit`, retryable after `Retry-After`.
+fn hydration_shed_response(over_ceiling: Option<OverCeiling>) -> String {
+    let Some(over) = over_ceiling else {
+        return overload_shed_response(
+            "search_hydration_limit",
+            "search overloaded: this query needs more segment data than one request \
+             may hydrate — retry with backoff: what this request fetched stays \
+             cached, so a retry needs less",
+        );
+    };
+    let mib = |b: u64| b as f64 / (1024.0 * 1024.0);
+    never_servable_overload_response(
+        NeverServable::HydrationCeiling,
+        format!(
+            "search refused: this query needs a {:.1} MiB object, larger than the \
+             {:.1} MiB one request may hydrate (KOSHA_HYDRATE_REQUEST_MAX_BYTES) — \
+             retrying will not help until the namespace is warm on this pod or the \
+             limit is raised",
+            mib(over.bytes),
+            mib(over.ceiling)
+        ),
     )
+}
+
+/// Register a search shed during hydration as demand for its namespace
+/// (#213): warmup learns namespaces only from the access tracker, so a
+/// namespace every search of which is shed was otherwise never warmed, and
+/// the 429's "still warming" was false for as long as clients kept
+/// retrying. Namespace-level heat only (`AppState::record_shed_search_access`),
+/// so a retry storm costs O(1) per 429, not an entry per segment. A
+/// hydration failure (503) is not demand evidence and is not recorded.
+#[cfg(feature = "s3")]
+fn record_shed_search_access(
+    state: &AppState,
+    ns: &NamespaceId,
+    query: &SearchQuery,
+    outcome: &HydrationOutcome,
+) {
+    if outcome.shed {
+        state.record_shed_search_access(ns, query, outcome);
+    }
 }
 
 /// The 429 for a search that failed after scoring because its request was
@@ -23466,7 +23667,7 @@ fn post_scoring_shed_response(request: &RequestHydration, error: &KoshaError) ->
         request.shed_reason(),
         request_id()
     );
-    hydration_shed_response()
+    hydration_shed_response(request.over_ceiling())
 }
 
 /// A kNN answer that skipped segments because the request was shed (its
@@ -23474,13 +23675,13 @@ fn post_scoring_shed_response(request: &RequestHydration, error: &KoshaError) ->
 /// would serve the partial page as complete, and neither the backend nor the
 /// Python client reads `knn_degraded_segments`. Other skips (a segment of
 /// another embedding model) stay a 200 that reports them.
-fn knn_shed_response(degraded: u32, shed: Option<String>) -> Option<String> {
-    let reason = shed.filter(|_| degraded > 0)?;
+fn knn_shed_response(degraded: u32, shed: Option<(String, Option<OverCeiling>)>) -> Option<String> {
+    let (reason, over_ceiling) = shed.filter(|_| degraded > 0)?;
     eprintln!(
         "WARN: search shed: kNN skipped {degraded} segment(s): {reason}{}",
         request_id()
     );
-    Some(hydration_shed_response())
+    Some(hydration_shed_response(over_ceiling))
 }
 
 /// The least time between two re-downloads of one segment's corrupt vector
@@ -31265,8 +31466,11 @@ mod tests {
     #[cfg(feature = "s3")]
     #[test]
     fn segment_is_complete_requires_all_core_files_but_not_vector_idx() {
-        let dir = std::env::temp_dir().join("kosha-test-segment-complete");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-segment-complete-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         fs::create_dir_all(&dir).unwrap();
 
         assert!(
@@ -31972,8 +32176,11 @@ mod tests {
     #[cfg(feature = "s3")]
     #[test]
     fn cache_eviction_generation_bumps_only_on_real_removal() {
-        let dir = std::env::temp_dir().join("kosha-test-eviction-generation");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-eviction-generation-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         fs::create_dir_all(&dir).unwrap();
 
         let cache = Cache::new(dir.clone());
@@ -32519,8 +32726,11 @@ mod tests {
         // `doc_store.bin` (lexical), `vector.idx` is required only for kNN,
         // and a legacy segment without offsets still needs `doc_store.bin`
         // (its eager open parses it).
-        let dir = std::env::temp_dir().join("kosha-test-scoring-complete");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-scoring-complete-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         fs::create_dir_all(&dir).unwrap();
         let footer = test_footer("kosha-test-scoring-complete", 1, 2);
 
@@ -32584,8 +32794,11 @@ mod tests {
 
         // Legacy segment: no offsets sidecar → doc_store.bin carries
         // eligibility; remove it and scoring is no longer complete.
-        let legacy = std::env::temp_dir().join("kosha-test-scoring-complete-legacy");
-        let _ = fs::remove_dir_all(&legacy);
+        let legacy_guard = tempfile::Builder::new()
+            .prefix("kosha-test-scoring-complete-legacy-")
+            .tempdir()
+            .unwrap();
+        let legacy = legacy_guard.path().to_path_buf();
         fs::create_dir_all(&legacy).unwrap();
         for f in [
             "footer.json",
@@ -32645,10 +32858,75 @@ mod tests {
     /// 429; a skip without a shed stays a 200.
     #[test]
     fn knn_answer_skipping_a_segment_after_a_shed_is_a_429() {
-        assert!(knn_shed_response(0, Some("x".into())).is_none());
+        assert!(knn_shed_response(0, Some(("x".into(), None))).is_none());
         assert!(knn_shed_response(2, None).is_none());
-        let shed = knn_shed_response(1, Some("waited".into())).unwrap();
+        let shed = knn_shed_response(1, Some(("waited".into(), None))).unwrap();
         assert!(shed.starts_with("HTTP/1.1 429"), "{shed}");
+        assert_eq!(
+            body_of(&shed)["details"]["reason"],
+            "search_hydration_limit"
+        );
+        let over = OverCeiling {
+            bytes: 2,
+            ceiling: 1,
+        };
+        let refused = knn_shed_response(1, Some(("over".into(), Some(over)))).unwrap();
+        assert_eq!(
+            body_of(&refused)["details"]["reason"],
+            "query_exceeds_hydration_ceiling"
+        );
+    }
+
+    /// RC7 (b): a shed for an object larger than the whole request ceiling
+    /// can never succeed on retry, so it must not say "retry with backoff":
+    /// a distinct reason, `retryable: false`, no `Retry-After` — still the
+    /// 429 `overloaded` it was (a status change would be a wire break).
+    #[cfg(feature = "s3")]
+    #[test]
+    fn a_shed_over_the_ceiling_outright_is_not_retryable() {
+        let shed = HydrationOutcome {
+            missing: vec!["ns/seg-1".to_string()],
+            shed: true,
+            shed_over_ceiling: Some(OverCeiling {
+                bytes: 40 << 20,
+                ceiling: 32 << 20,
+            }),
+            ..Default::default()
+        };
+        let response = hydration_error_response(&shed).expect("shed must not proceed");
+        assert!(response.starts_with("HTTP/1.1 429"), "got: {response}");
+        assert!(
+            !response.to_ascii_lowercase().contains("\r\nretry-after:"),
+            "{response}"
+        );
+        let body = body_of(&response);
+        assert_eq!(body["code"], "overloaded", "{response}");
+        assert_eq!(body["retryable"], false, "{response}");
+        assert!(body.get("retry_after_ms").is_none(), "{response}");
+        assert_eq!(
+            body["details"]["reason"], "query_exceeds_hydration_ceiling",
+            "{response}"
+        );
+        assert_eq!(
+            body["reason"], "query_exceeds_hydration_ceiling",
+            "{response}"
+        );
+        let error = body["error"].as_str().unwrap();
+        assert!(!error.contains("still warming"), "{error}");
+        assert!(
+            error.contains("40.0 MiB") && error.contains("32.0 MiB"),
+            "{error}"
+        );
+
+        // The transient shed keeps its contract.
+        let transient = HydrationOutcome {
+            missing: vec!["ns/seg-1".to_string()],
+            shed: true,
+            ..Default::default()
+        };
+        let body = body_of(&hydration_error_response(&transient).unwrap());
+        assert_eq!(body["retryable"], true);
+        assert_eq!(body["details"]["reason"], "search_hydration_limit");
     }
 
     /// The current value of one series of `state`'s metrics (0 if absent).
@@ -34112,8 +34390,325 @@ mod tests {
             status, 429,
             "a shed kNN must be a 429, not a partial answer: {body}"
         );
-        assert_eq!(body["reason"], "search_hydration_limit", "{body}");
+        // A 1-byte ceiling no posting range can ever fit under: not the
+        // transient "retry with backoff" shed.
+        assert_eq!(body["reason"], "query_exceeds_hydration_ceiling", "{body}");
+        assert_eq!(body["retryable"], false, "{body}");
         assert_eq!(vector_gets(&s3), 0, "a shed range is never fetched");
+    }
+
+    /// RC7 (a): a search shed during hydration must still register its
+    /// namespace as accessed, or warmup never learns it and the 429's
+    /// "still warming" stays false while clients retry forever (prod
+    /// 12-08: 22 retries in 6 min, 0 OK). And (b): a ceiling no segment
+    /// file fits under answers the non-retryable reason, end to end.
+    #[cfg(feature = "s3")]
+    #[test]
+    fn a_search_shed_during_hydration_registers_access_for_warmup() {
+        const NS: &str = "shed-access";
+        let (s3, mut state, _, _) = single_flight_node(
+            NS,
+            |w| w,
+            |i| vec![Field::text("text", format!("contract clause {i}"))],
+        );
+        assert!(state.warming.cfg.usage, "usage warming is on by default");
+        state.hydrate_request_max_bytes = 1;
+        let body = serde_json::json!({
+            "namespace": NS,
+            "query_text": "contract",
+            "max_results": 5,
+            "no_cache": true,
+        });
+        let resp = handle_search_post(body.to_string().as_bytes(), &state);
+        assert_eq!(status_of(&resp), 429, "{resp}");
+        let json = body_of(&resp);
+        assert_eq!(json["reason"], "query_exceeds_hydration_ceiling", "{json}");
+        assert_eq!(json["retryable"], false, "{json}");
+        assert!(
+            state.warming.tracker.namespace(NS).is_some(),
+            "a shed search must register its namespace for warmup"
+        );
+        assert_eq!(
+            state.warming.tracker.tracked_segments(),
+            0,
+            "a shed registers namespace heat, not an entry per manifest segment"
+        );
+        // Retries within KOSHA_WARM_HINT_TTL_SECS add no more heat: a retry
+        // storm is one search's worth of demand.
+        let once = state.warming.tracker.namespace(NS).unwrap().score();
+        for _ in 0..5 {
+            let retry = handle_search_post(body.to_string().as_bytes(), &state);
+            assert_eq!(status_of(&retry), 429, "{retry}");
+        }
+        let after = state.warming.tracker.namespace(NS).unwrap().score();
+        assert!(
+            after <= once * 1.01,
+            "retries must not add heat: {once} -> {after}"
+        );
+
+        // Same through GET.
+        let (_s3, mut state, _, _) = single_flight_node(
+            NS,
+            |w| w,
+            |i| vec![Field::text("text", format!("contract clause {i}"))],
+        );
+        state.hydrate_request_max_bytes = 1;
+        let resp = handle_search_get(&format!("GET /search?ns={NS}&q=contract HTTP/1.1"), &state);
+        assert_eq!(status_of(&resp), 429, "{resp}");
+        assert!(
+            state.warming.tracker.namespace(NS).is_some(),
+            "a shed GET search must register its namespace for warmup"
+        );
+        drop(s3);
+    }
+
+    /// RC7 review: a shed whose files only add up past the ceiling (each
+    /// fits alone) keeps the transient, retryable `search_hydration_limit`
+    /// — what it admitted stays local and a retry needs less — and still
+    /// registers its namespace for warmup.
+    #[cfg(feature = "s3")]
+    #[test]
+    fn a_shed_summed_past_the_ceiling_stays_retryable_and_registers_access() {
+        const NS: &str = "shed-summed";
+        let node = || {
+            single_flight_node(
+                NS,
+                |w| w,
+                |i| vec![Field::text("text", format!("contract clause {i}"))],
+            )
+        };
+        let search = |state: &AppState| {
+            let body = serde_json::json!({
+                "namespace": NS,
+                "query_text": "contract",
+                "max_results": 5,
+                "no_cache": true,
+            });
+            handle_search_post(body.to_string().as_bytes(), state)
+        };
+        // Control: what an unlimited search of a cold node fetches.
+        let (s3, state, _, _) = node();
+        let resp = search(&state);
+        assert_eq!(status_of(&resp), 200, "{resp}");
+        let sizes: Vec<u64> = s3
+            .gets
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|key| std::fs::metadata(s3.root.join(key)).ok())
+            .map(|m| m.len())
+            .filter(|len| *len > 0)
+            .collect();
+        assert!(sizes.len() >= 2, "the search fetches several objects");
+        let largest = *sizes.iter().max().unwrap();
+
+        // Every object fits under the ceiling alone; together they do not.
+        let (_s3, mut state, _, _) = node();
+        state.hydrate_request_max_bytes = largest;
+        let resp = search(&state);
+        assert_eq!(status_of(&resp), 429, "{resp}");
+        assert!(resp.contains("\r\nretry-after: "), "{resp}");
+        let body = body_of(&resp);
+        assert_eq!(
+            body["details"]["reason"], "search_hydration_limit",
+            "{body}"
+        );
+        assert_eq!(body["retryable"], true, "{body}");
+        assert!(
+            state.warming.tracker.namespace(NS).is_some(),
+            "a summed shed must register its namespace for warmup"
+        );
+    }
+
+    /// RC7 tester note: a search shed *after* scoring — the page's
+    /// doc-store reads cross the ceiling the scoring reads fit under —
+    /// returns from the search-error branch, past the success path's
+    /// access record, so it must register its namespace itself.
+    #[cfg(feature = "s3")]
+    #[test]
+    fn a_search_shed_after_scoring_registers_access_for_warmup() {
+        const NS: &str = "shed-after-scoring";
+        let query = serde_json::json!({
+            "query_text": "contract",
+            "max_results": 5,
+            "no_cache": true,
+        });
+        // Scoring files local; the query term's posting spans and the
+        // page's doc-store spans are read by range.
+        let node = || {
+            let (s3, mut state, _, seg_paths) = single_flight_node(
+                NS,
+                |w| w,
+                |i| {
+                    let filler: Vec<String> = (0..200).map(|j| format!("w{i}x{j}")).collect();
+                    vec![Field::text(
+                        "text",
+                        format!("contract clause {i} {}", filler.join(" ")),
+                    )]
+                },
+            );
+            state.posting_read_mode = doc_spans::ReadMode::Ranged;
+            let unlimited = Arc::new(RequestHydration::new(u64::MAX));
+            for file in ["inverted.idx", "doc_store.offsets"] {
+                state.ensure_files_local(&seg_paths, file, &unlimited);
+            }
+            s3.get_requests.lock().unwrap().clear();
+            (s3, state)
+        };
+        let search = |state: &AppState| {
+            let mut body = query.clone();
+            body["namespace"] = NS.into();
+            handle_search_post(body.to_string().as_bytes(), state)
+        };
+        // `bytes=a-b` is b - a + 1 bytes.
+        let span = |range: &str| {
+            let (a, b) = range
+                .strip_prefix("bytes=")
+                .unwrap()
+                .split_once('-')
+                .unwrap();
+            b.parse::<u64>().unwrap() - a.parse::<u64>().unwrap() + 1
+        };
+
+        // Control, unlimited: what scoring reads, then what the page reads.
+        let (s3, state) = node();
+        let resp = search(&state);
+        assert_eq!(status_of(&resp), 200, "{resp}");
+        let requests = s3.get_requests.lock().unwrap().clone();
+        let scoring: u64 = requests
+            .iter()
+            .filter(|(k, _)| k.contains("/postings-"))
+            .map(|(_, r)| span(r.as_deref().unwrap()))
+            .sum();
+        let page = requests
+            .iter()
+            .filter(|(k, _)| k.ends_with("/doc_store.bin"))
+            .map(|(_, r)| span(r.as_deref().unwrap()))
+            .min()
+            .expect("the page reads doc-store spans");
+        assert!(scoring > 0, "scoring reads posting spans: {requests:?}");
+
+        // Room for every scoring read, one byte short of the first page read
+        // (which alone still fits: this is a summed shed, not never-servable).
+        let (_s3, mut state) = node();
+        state.hydrate_request_max_bytes = scoring + page - 1;
+        let resp = search(&state);
+        assert_eq!(status_of(&resp), 429, "{resp}");
+        let body = body_of(&resp);
+        assert_eq!(
+            body["details"]["reason"], "search_hydration_limit",
+            "{body}"
+        );
+        assert!(
+            state.warming.tracker.namespace(NS).is_some(),
+            "a search shed after scoring must register its namespace"
+        );
+    }
+
+    /// RC7 review blocker: a range read that fails (not shed) falls back to
+    /// the whole file. That whole file being larger than the ceiling is not
+    /// "never servable" — the retry's range read usually succeeds — so the
+    /// answer stays the retryable `search_hydration_limit`. Here the range
+    /// is a posting shard's term span and the fallback the whole shard.
+    #[cfg(feature = "s3")]
+    #[test]
+    fn a_whole_file_fallback_for_a_failed_range_stays_retryable() {
+        use crate::doc_store_fallback_tests::Fault;
+        const NS: &str = "shed-range-fallback";
+        let query = serde_json::json!({
+            "query_text": "contract",
+            "max_results": 5,
+            "no_cache": true,
+        });
+        // A node whose scoring set and doc stores are local, and whose
+        // postings are read by range: the search's only fetches are the
+        // query term's posting spans.
+        let node = || {
+            let (s3, mut state, _, seg_paths) = single_flight_node(
+                NS,
+                |w| w,
+                // Many distinct terms per document, so every posting shard
+                // holds far more than the query term's span.
+                |i| {
+                    let filler: Vec<String> = (0..200).map(|j| format!("w{i}x{j}")).collect();
+                    vec![Field::text(
+                        "text",
+                        format!("contract clause {i} {}", filler.join(" ")),
+                    )]
+                },
+            );
+            state.posting_read_mode = doc_spans::ReadMode::Ranged;
+            let unlimited = Arc::new(RequestHydration::new(u64::MAX));
+            for file in ["inverted.idx", "doc_store.offsets", "doc_store.bin"] {
+                state.ensure_files_local(&seg_paths, file, &unlimited);
+            }
+            s3.get_requests.lock().unwrap().clear();
+            (s3, state)
+        };
+        let search = |state: &AppState| {
+            let mut body = query.clone();
+            body["namespace"] = NS.into();
+            handle_search_post(body.to_string().as_bytes(), state)
+        };
+
+        // Control, unlimited: which shards the term's spans are read from.
+        let (s3, state) = node();
+        let resp = search(&state);
+        assert_eq!(status_of(&resp), 200, "{resp}");
+        let requests = s3.get_requests.lock().unwrap().clone();
+        assert!(
+            !requests.is_empty()
+                && requests
+                    .iter()
+                    .all(|(k, range)| k.contains("/postings-") && range.is_some()),
+            "only posting spans are fetched: {requests:?}"
+        );
+        let shard = requests
+            .iter()
+            .filter_map(|(k, _)| std::fs::metadata(s3.root.join(k)).ok())
+            .map(|m| m.len())
+            .min()
+            .unwrap();
+        // Under every whole shard, over the spans.
+        let ceiling = shard - 1;
+        let (_s3, mut state) = node();
+        state.hydrate_request_max_bytes = ceiling;
+        let resp = search(&state);
+        assert_eq!(status_of(&resp), 200, "spans fit under {ceiling}: {resp}");
+
+        // Control for the guard: a span that is itself over the ceiling (a
+        // first choice, no range failed) is still never servable on this
+        // ranged path — a fallback mark set for every ranged search would
+        // hide it.
+        let (_s3, mut state) = node();
+        state.hydrate_request_max_bytes = 1;
+        let resp = search(&state);
+        assert_eq!(status_of(&resp), 429, "{resp}");
+        let body = body_of(&resp);
+        assert_eq!(
+            body["details"]["reason"], "query_exceeds_hydration_ceiling",
+            "{body}"
+        );
+        assert_eq!(body["retryable"], false, "{body}");
+
+        // One span refused: its whole-shard fallback is over the ceiling and
+        // the request sheds — retryably, since a retry reads the span.
+        let (s3, mut state) = node();
+        state.hydrate_request_max_bytes = ceiling;
+        s3.fail(
+            "GET",
+            "/postings-",
+            Fault::Status("403 Forbidden", "AccessDenied"),
+            1,
+        );
+        let resp = search(&state);
+        assert_eq!(status_of(&resp), 429, "{resp}");
+        let body = body_of(&resp);
+        assert_eq!(
+            body["details"]["reason"], "search_hydration_limit",
+            "{body}"
+        );
+        assert_eq!(body["retryable"], true, "{body}");
     }
 
     // ── bloom_pruned: a filtered query's hydration success must not be
@@ -44398,6 +44993,266 @@ mod tests {
                 assert_eq!(item["status"], 200, "{item}");
             }
         });
+    }
+
+    /// Seed tenant `tenant`'s `docs` namespace with `n` documents.
+    fn seed_many_docs(state: &AppState, tenant: &str, n: usize) {
+        let documents: Vec<_> = (0..n)
+            .map(|i| {
+                serde_json::json!({"id": format!("d{i}"), "fields": [{
+                    "name": "title", "field_type": "Text",
+                    "value": format!("hello world {i} {}", "padding text ".repeat(40)),
+                }]})
+            })
+            .collect();
+        let indexed = as_tenant(
+            state,
+            tenant,
+            "POST /v1/namespaces/docs/documents",
+            serde_json::json!({ "documents": documents }),
+        );
+        assert_eq!(status_of(&indexed), 200, "{indexed}");
+        let flushed = as_tenant(
+            state,
+            tenant,
+            "POST /v1/namespaces/docs/flush",
+            serde_json::json!({}),
+        );
+        assert_eq!(status_of(&flushed), 200, "{flushed}");
+    }
+
+    /// The live-memory reservation a search of tenant `tenant`'s `docs`
+    /// namespace takes on `searcher`, held until the result drops.
+    fn admit_docs(
+        state: &AppState,
+        searcher: &kosha_query::Searcher,
+        tenant: &str,
+    ) -> kosha_query::SearchAdmission {
+        let ns = NamespaceId(tenant_namespace(tenant, "docs"));
+        let view = state
+            .search_view(&ns, unindexed::Consistency::Strong, None)
+            .unwrap()
+            .unwrap();
+        let mut query = empty_search_query();
+        query.query_text = "hello".into();
+        searcher
+            .admit_search_ahead(
+                &ns,
+                &view.search,
+                &query,
+                Some(&view.search.tombstones),
+                None,
+            )
+            .unwrap()
+    }
+
+    /// RC5: give `state` a searcher whose live-memory watermark fits one
+    /// cold search of tenant `heavy` plus one of tenant `cheap`, but not two
+    /// of `heavy`, so a second `heavy` search waits for memory while a
+    /// `cheap` one fits. Returns `heavy`'s estimate.
+    fn memory_limited_searcher(
+        state: &mut AppState,
+        heavy: &str,
+        cheap: &str,
+        admission_timeout: Duration,
+    ) -> u64 {
+        let probe = kosha_query::Searcher::new(state.data_dir.clone());
+        let heavy_bytes = admit_docs(state, &probe, heavy).reserved_bytes();
+        let cheap_bytes = admit_docs(state, &probe, cheap).reserved_bytes();
+        assert!(
+            cheap_bytes > 0 && heavy_bytes > cheap_bytes,
+            "heavy {heavy_bytes} cheap {cheap_bytes}"
+        );
+        state.searcher = kosha_query::Searcher::with_memory_limits(
+            state.data_dir.clone(),
+            1024,
+            1 << 30,
+            heavy_bytes + cheap_bytes,
+            admission_timeout,
+        );
+        heavy_bytes
+    }
+
+    fn wait_for_memory_waiters(state: &AppState, n: usize) {
+        let t0 = Instant::now();
+        while state.searcher.admission_snapshot().waiting < n {
+            assert!(
+                t0.elapsed() < Duration::from_secs(10),
+                "expected {n} searches waiting for memory"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// RC5: searches blocked waiting for live memory must not hold the
+    /// scoring slots. With every permit's worth of searches waiting for
+    /// memory, a search that fits under the watermark still runs at once.
+    /// Before, each waiter took its slot first and then waited up to
+    /// `KOSHA_ADMISSION_TIMEOUT_MS` for memory, so the fitting search
+    /// queued behind them for a slot.
+    #[test]
+    fn searches_waiting_for_memory_do_not_hold_scoring_slots() {
+        const PERMITS: usize = 2;
+        let mut state = test_state();
+        state.search_semaphore =
+            fair_admission::FairSemaphore::new(PERMITS, 8, 0, Some(Duration::from_secs(30)));
+        seed_many_docs(&state, "heavy", 200);
+        seed_docs(&state, "cheap");
+        memory_limited_searcher(&mut state, "heavy", "cheap", Duration::from_secs(30));
+        let state = &state;
+        // One heavy search's worth of memory is reserved, so every other
+        // heavy search waits for it.
+        let held = admit_docs(state, &state.searcher, "heavy");
+        std::thread::scope(|scope| {
+            let blocked: Vec<_> = (0..PERMITS)
+                .map(|_| scope.spawn(|| search_docs(state, "heavy")))
+                .collect();
+            wait_for_memory_waiters(state, PERMITS);
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let _ = tx.send(search_docs(state, "cheap"));
+            });
+            let cheap = rx.recv_timeout(Duration::from_secs(5));
+            drop(held);
+            let cheap = cheap.expect("a search that fits waited behind memory-blocked searches");
+            assert_eq!(status_of(&cheap), 200, "{cheap}");
+            for search in blocked {
+                let search = search.join().unwrap();
+                assert_eq!(status_of(&search), 200, "{search}");
+            }
+        });
+        let ledger = state.searcher.admission_snapshot();
+        assert_eq!((ledger.reserved, ledger.active, ledger.waiting), (0, 0, 0));
+    }
+
+    /// RC5: a search shed for lack of live memory says so — reason
+    /// `memory_wait_timeout`, counted apart from the scoring-queue sheds.
+    #[test]
+    fn memory_wait_timeout_has_its_own_reason_and_counter() {
+        let mut state = test_state();
+        seed_many_docs(&state, "heavy", 200);
+        seed_docs(&state, "cheap");
+        memory_limited_searcher(&mut state, "heavy", "cheap", Duration::from_millis(200));
+        let held = admit_docs(&state, &state.searcher, "heavy");
+        let shed = search_docs(&state, "heavy");
+        assert_eq!(status_of(&shed), 429, "{shed}");
+        assert_eq!(
+            header_of(&shed, "retry-after").as_deref(),
+            Some("1"),
+            "{shed}"
+        );
+        let body = body_of(&shed);
+        assert_eq!(body["reason"], "memory_wait_timeout", "{shed}");
+        let samples =
+            metrics::tests::parse_exposition(&state.metrics.render(&metrics::Scrape::default()))
+                .unwrap();
+        let count = |name| metrics::tests::value(&samples, name, &[]).unwrap_or(0.0);
+        assert_eq!(count("kosha_search_memory_wait_rejections_total"), 1.0);
+        assert_eq!(count("kosha_search_queue_rejections_total"), 0.0);
+        drop(held);
+        assert_eq!(status_of(&search_docs(&state, "heavy")), 200);
+    }
+
+    /// RC5: a search the scoring queue would shed is shed at once, before
+    /// it waits for live memory, reserves any or evicts anything.
+    #[test]
+    fn queue_shed_comes_before_the_memory_wait() {
+        let mut state = test_state();
+        // One permit (held below), one queue place in all.
+        state.search_semaphore =
+            fair_admission::FairSemaphore::new(1, 1, 0, Some(Duration::from_secs(30)));
+        seed_many_docs(&state, "heavy", 200);
+        seed_docs(&state, "cheap");
+        memory_limited_searcher(&mut state, "heavy", "cheap", Duration::from_secs(30));
+        let state = &state;
+        let held_slot = state.search_semaphore.try_acquire("other", 1).unwrap();
+        let held_memory = admit_docs(state, &state.searcher, "heavy");
+        let before = state.searcher.admission_snapshot();
+        std::thread::scope(|scope| {
+            // Fills the queue's one place: waits for memory, then a slot.
+            let queued = scope.spawn(|| search_docs(state, "heavy"));
+            wait_for_memory_waiters(state, 1);
+            assert_eq!(state.search_semaphore.waiters(), 1);
+
+            let t0 = Instant::now();
+            let shed = search_docs(state, "heavy");
+            assert!(t0.elapsed() < Duration::from_secs(5), "shed waited");
+            assert_eq!(status_of(&shed), 429, "{shed}");
+            assert_eq!(body_of(&shed)["reason"], "search_queue_full", "{shed}");
+            let during = state.searcher.admission_snapshot();
+            assert_eq!(
+                (during.reserved, during.active, during.waiting),
+                (before.reserved, before.active, 1),
+                "the shed search touched the ledger"
+            );
+            drop(held_memory);
+            drop(held_slot);
+            let queued = queued.join().unwrap();
+            assert_eq!(status_of(&queued), 200, "{queued}");
+        });
+        assert_eq!(state.search_semaphore.waiters(), 0);
+    }
+
+    /// RC5 trade-off, accepted: a search admitted for memory and queued
+    /// for a slot counts as admitted, so a search larger than the whole
+    /// watermark — admitted only alone (anti-starvation) — waits for it to
+    /// finish and can be shed `memory_wait_timeout` meanwhile. Before RC5
+    /// the queued search had not admitted yet, so the oversized one went in
+    /// alone and the queued one waited for memory instead.
+    #[test]
+    fn oversized_search_waits_for_admitted_searches_queued_for_a_slot() {
+        let mut state = test_state();
+        state.search_semaphore =
+            fair_admission::FairSemaphore::new(1, 8, 0, Some(Duration::from_secs(30)));
+        seed_many_docs(&state, "heavy", 200);
+        seed_docs(&state, "cheap");
+        seed_many_docs(&state, "huge", 600);
+        let heavy =
+            memory_limited_searcher(&mut state, "heavy", "cheap", Duration::from_millis(300));
+        let probe = kosha_query::Searcher::new(state.data_dir.clone());
+        let huge = admit_docs(&state, &probe, "huge").reserved_bytes();
+        drop(probe);
+        assert!(huge > 2 * heavy, "huge {huge} must exceed the watermark");
+        let state = &state;
+        let slot = state.search_semaphore.try_acquire("other", 1).unwrap();
+        std::thread::scope(|scope| {
+            // Admitted for memory, then queued behind the held slot.
+            let queued = scope.spawn(|| search_docs(state, "cheap"));
+            wait_for_waiters(state, 1);
+            let t0 = Instant::now();
+            while state.searcher.admission_snapshot().active < 1 {
+                assert!(t0.elapsed() < Duration::from_secs(10), "never admitted");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let shed = search_docs(state, "huge");
+            assert_eq!(status_of(&shed), 429, "{shed}");
+            assert_eq!(body_of(&shed)["reason"], "memory_wait_timeout", "{shed}");
+
+            drop(slot);
+            let queued = queued.join().unwrap();
+            assert_eq!(status_of(&queued), 200, "{queued}");
+        });
+        // Alone, it goes in regardless of size.
+        let alone = search_docs(state, "huge");
+        assert_eq!(status_of(&alone), 200, "{alone}");
+    }
+
+    /// RC5: a search admitted for memory and then shed by the scoring
+    /// queue returns its reservation.
+    #[test]
+    fn queue_shed_after_memory_admission_returns_the_reservation() {
+        let mut state = test_state();
+        state.search_semaphore =
+            fair_admission::FairSemaphore::new(0, 1, 0, Some(Duration::from_millis(1)));
+        seed_many_docs(&state, "heavy", 200);
+        seed_docs(&state, "cheap");
+        memory_limited_searcher(&mut state, "heavy", "cheap", Duration::from_secs(30));
+        let shed = search_docs(&state, "heavy");
+        assert_eq!(status_of(&shed), 429, "{shed}");
+        assert_eq!(body_of(&shed)["reason"], "search_queue_timeout", "{shed}");
+        let ledger = state.searcher.admission_snapshot();
+        assert_eq!((ledger.reserved, ledger.active), (0, 0), "{ledger:?}");
     }
 
     fn wait_for_waiters(state: &AppState, n: usize) {

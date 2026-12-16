@@ -3325,7 +3325,7 @@ async fn download_parts(
             first.len
         )));
     }
-    if !request.charge(total) {
+    if !request.charge_before_fetch(total) {
         return Err(KoshaError::Overloaded(format!(
             "hydration of {path} would put this request over its byte ceiling"
         )));
@@ -3781,7 +3781,9 @@ async fn fetch_range_remote_only(
     if length == 0 {
         return Ok(Vec::new());
     }
-    if request.is_shed() || !request.charge(length) {
+    // `charge` refuses a request already shed; checked through it (not a
+    // short-circuit before it) so an oversized range is still recorded.
+    if !request.charge_before_fetch(length) {
         return Err(KoshaError::Overloaded(format!(
             "ranged read of {path} would put this request over its byte ceiling"
         )));

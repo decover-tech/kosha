@@ -743,6 +743,7 @@ pub(crate) struct Metrics {
     /// `kosha_strong_read_unavailable_total`.
     read_after_unavailable: Counter,
     queue_rejections: Counter,
+    memory_wait_rejections: Counter,
     recall_samples: Counter,
     pinned_fallbacks: Counter,
     recall_found: Counter,
@@ -854,6 +855,11 @@ impl Metrics {
             &mut registry,
             "kosha_search_queue_rejections",
             "Searches the scoring queue shed, because it was full or the wait timed out",
+        );
+        let memory_wait_rejections = counter(
+            &mut registry,
+            "kosha_search_memory_wait_rejections",
+            "Searches shed because no live segment memory freed within KOSHA_ADMISSION_TIMEOUT_MS",
         );
         let recall_samples = counter(
             &mut registry,
@@ -1051,6 +1057,7 @@ impl Metrics {
             consistency_fallbacks,
             read_after_unavailable,
             queue_rejections,
+            memory_wait_rejections,
             recall_samples,
             pinned_fallbacks,
             recall_found,
@@ -1213,6 +1220,10 @@ impl Metrics {
 
     pub(crate) fn record_queue_shed(&self) {
         self.queue_rejections.inc();
+    }
+
+    pub(crate) fn record_memory_wait_shed(&self) {
+        self.memory_wait_rejections.inc();
     }
 
     pub(crate) fn record_indexed(&self, documents: u64) {
@@ -1600,6 +1611,7 @@ pub(crate) mod tests {
             "kosha_search_phase_seconds_bucket",
             "kosha_search_queue_depth",
             "kosha_search_queue_rejections_total",
+            "kosha_search_memory_wait_rejections_total",
             "kosha_index_documents_total",
             "kosha_flush_total",
             "kosha_writer_fenced_total",

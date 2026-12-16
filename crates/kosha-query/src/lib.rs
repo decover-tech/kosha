@@ -1100,6 +1100,29 @@ impl Drop for AdmissionPermit {
     }
 }
 
+/// A search's live-memory reservation taken by
+/// [`Searcher::admit_search_ahead`], before the search holds a scoring slot
+/// (RC5), and spent by [`Searcher::search_admitted`]. Holds the
+/// [`AdmissionPermit`] (none for a search that reserves nothing) and the
+/// coarse pruning plan its estimate was made against. Dropping it unused
+/// returns the reservation.
+#[derive(Default)]
+pub struct SearchAdmission {
+    permit: Option<AdmissionPermit>,
+    local_pruned: Option<KnnPrunedSegments>,
+    /// How long the admission (estimate and ledger wait) took.
+    admit_wall: Duration,
+}
+
+impl SearchAdmission {
+    /// Bytes still reserved and not yet loaded.
+    pub fn reserved_bytes(&self) -> u64 {
+        self.permit
+            .as_ref()
+            .map_or(0, |permit| *permit.remaining.lock().unwrap())
+    }
+}
+
 /// In-memory LRU cache of parsed segments, keyed by
 /// `(namespace, segment_id)`: one reader per segment serves lexical and
 /// vector searches (OS1).
@@ -7697,6 +7720,16 @@ fn filtered_knn_budget(budget: usize, selectivity: Option<f64>) -> usize {
     }
 }
 
+/// The f32 probe budget of a filtered kNN: [`effective_knn_budget`] widened
+/// for the filter, but held to [`knn_budget_max_cap`] (or the client's own
+/// larger `requested`). Widening 8x on top of the 5% floor made a broad filter
+/// probe ~35% of a 168k-centroid namespace: 4-10 GB of vectors per search,
+/// past `KOSHA_SEARCH_DEADLINE_MS` (429 `overloaded`, DEC-3397).
+fn filtered_f32_knn_budget(requested: usize, postings: usize, selectivity: Option<f64>) -> usize {
+    let base = effective_knn_budget(requested, postings);
+    filtered_knn_budget(base, selectivity).min(base.max(knn_budget_max_cap()))
+}
+
 /// How many documents of one segment a filtered kNN may return: those
 /// passing both the query filter and `knn.filter`, less deleted ones.
 ///
@@ -9024,7 +9057,32 @@ pub struct WarmSegmentsOutcome {
     pub unreadable: Vec<(String, String)>,
 }
 
+/// A point-in-time read of the live-memory admission ledger (see
+/// [`MemoryLedger`]), from [`Searcher::admission_snapshot`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AdmissionSnapshot {
+    /// Bytes of all referenced parsed segments.
+    pub live: u64,
+    /// Bytes reserved by admitted searches and not yet loaded.
+    pub reserved: u64,
+    /// Admitted searches whose reservation is still held.
+    pub active: usize,
+    /// Searches blocked waiting for memory.
+    pub waiting: usize,
+}
+
 impl Searcher {
+    /// The admission ledger's current figures (for tests and diagnostics).
+    pub fn admission_snapshot(&self) -> AdmissionSnapshot {
+        let st = self.ledger.state.lock().unwrap();
+        AdmissionSnapshot {
+            live: st.live,
+            reserved: st.reserved,
+            active: st.active,
+            waiting: st.tenants.values().map(|t| t.waiting.len()).sum(),
+        }
+    }
+
     /// Approximate bytes held by the parsed-segment cache (the
     /// `KOSHA_SEGMENT_CACHE_MAX_BYTES` ledger), for `kosha_cache_bytes`.
     pub fn segment_cache_bytes(&self) -> u64 {
@@ -11025,10 +11083,7 @@ impl Searcher {
         // 20K cap at 24x the bytes per vector, or RaBitQ squeezed out).
         let budgets = match &rabitq {
             None => (
-                filtered_knn_budget(
-                    effective_knn_budget(requested, total_centroids),
-                    selectivity,
-                ),
+                filtered_f32_knn_budget(requested, total_centroids, selectivity),
                 0,
             ),
             Some(depth) => {
@@ -11036,7 +11091,7 @@ impl Searcher {
                 let f32_budget = if f32_postings == 0 {
                     0
                 } else {
-                    filtered_knn_budget(effective_knn_budget(requested, f32_postings), selectivity)
+                    filtered_f32_knn_budget(requested, f32_postings, selectivity)
                 };
                 let (rabitq_budget, capped) = depth.budget(selectivity, max_bytes);
                 if capped {
@@ -14457,6 +14512,7 @@ impl Searcher {
     /// dimensions (a terms filter over the field's dimension column),
     /// narrowed by the query and kNN filters, minus tombstones; each is
     /// scored from its stored sparse vector.
+    #[allow(clippy::too_many_arguments)]
     fn search_sparse(
         &self,
         namespace: &NamespaceId,
@@ -14467,6 +14523,7 @@ impl Searcher {
             &std::collections::HashMap<kosha_core::SegmentId, std::collections::HashSet<u32>>,
         >,
         doc_store_hydrator: DocStoreHydrator<'_>,
+        permit: Option<AdmissionPermit>,
     ) -> Result<SearchResult, KoshaError> {
         let hydrated;
         let manifest = if tombstones.is_none()
@@ -14487,7 +14544,12 @@ impl Searcher {
             manifest
         };
         let tombstones = tombstones.unwrap_or(&manifest.tombstones);
-        let permit = self.admit_whole_manifest(namespace, manifest)?;
+        // Admitted ahead (`Searcher::admit_search_ahead`); the hydrated copy
+        // lists the same segments.
+        let permit = match permit {
+            Some(permit) => permit,
+            None => self.admit_whole_manifest(namespace, manifest)?,
+        };
         let dims = FilterClause::Terms {
             terms: std::collections::HashMap::from([(
                 sparse.field.clone(),
@@ -14748,24 +14810,69 @@ impl Searcher {
                 Some(wf) => reader.filter_column(wf, FilterColumnKind::Integer)?,
                 None => None,
             };
-            let doc_weight = |doc_seq: u32| -> f64 {
-                if let Some(ref fc) = weight_float {
-                    if let FilterColumn::Float(ref nc) = **fc {
-                        if let Some(v) = nc.value_for_doc(doc_seq) {
-                            if v.is_finite() {
-                                return v;
-                            }
+            // A weight per doc: the float column's last value if finite, else
+            // the integer column's last value, else 0. A scan can read the
+            // weight of every doc of the segment, and on a sparse column one
+            // lookup is a roaring rank (OS3). So lookups switch to a per-doc
+            // table laid out in one pass over the weight columns (8 B per doc,
+            // dropped with the segment's closure) once they have cost about
+            // what the pass costs: benches/filter_columns_284k.rs measured the
+            // pass at 534 us and a sparse lookup at ~62 ns on 284K docs, i.e.
+            // ~8.6K lookups = doc_count / 33. Switching there (ski rental)
+            // keeps any scan within 2x of the better of the two.
+            let lookup_weight = |doc_seq: u32| -> f64 {
+                if let Some(FilterColumn::Float(nc)) = weight_float.as_deref() {
+                    if let Some(v) = nc.value_for_doc(doc_seq) {
+                        if v.is_finite() {
+                            return v;
                         }
                     }
                 }
-                if let Some(ref ic) = weight_int {
-                    if let FilterColumn::Integer(ref nc) = **ic {
-                        if let Some(v) = nc.value_for_doc(doc_seq) {
-                            return v as f64;
-                        }
+                if let Some(FilterColumn::Integer(nc)) = weight_int.as_deref() {
+                    if let Some(v) = nc.value_for_doc(doc_seq) {
+                        return v as f64;
                     }
                 }
                 0.0
+            };
+            let weight_table = || -> Vec<f64> {
+                let mut table = vec![0.0f64; reader.doc_count() as usize];
+                if let Some(FilterColumn::Integer(nc)) = weight_int.as_deref() {
+                    let values = nc.values();
+                    nc.docs()
+                        .for_each(|i, d| table[d as usize] = values[i] as f64);
+                }
+                if let Some(FilterColumn::Float(nc)) = weight_float.as_deref() {
+                    // A doc's entries are consecutive; only its last one counts.
+                    let values = nc.values();
+                    let mut pending: Option<(u32, f64)> = None;
+                    let commit = |p: Option<(u32, f64)>, table: &mut Vec<f64>| {
+                        if let Some((d, v)) = p.filter(|(_, v)| v.is_finite()) {
+                            table[d as usize] = v;
+                        }
+                    };
+                    nc.docs().for_each(|i, d| {
+                        if pending.is_some_and(|(prev, _)| prev != d) {
+                            commit(pending, &mut table);
+                        }
+                        pending = Some((d, values[i]));
+                    });
+                    commit(pending, &mut table);
+                }
+                table
+            };
+            let table_after = (reader.doc_count() as usize / 32).max(1);
+            let lookups = std::cell::Cell::new(0usize);
+            let table: std::cell::OnceCell<Vec<f64>> = std::cell::OnceCell::new();
+            let doc_weight = |doc_seq: u32| -> f64 {
+                if let Some(t) = table.get() {
+                    return t[doc_seq as usize];
+                }
+                lookups.set(lookups.get() + 1);
+                if lookups.get() > table_after {
+                    return table.get_or_init(weight_table)[doc_seq as usize];
+                }
+                lookup_weight(doc_seq)
             };
 
             let mut out: HashMap<String, (f64, u64)> = HashMap::new();
@@ -15412,46 +15519,71 @@ impl Searcher {
         out_aggs: Option<&mut HashMap<String, AggregationState>>,
         synonyms: &ResolvedSynonyms,
     ) -> Result<(SearchResult, SearchPhaseStats), KoshaError> {
-        let _execution = SearchExecution::enter();
-        // Out-of-range BM25 parameters are a client error, not something
-        // to clamp: every entry point funnels through here.
+        self.search_inner_admitted(
+            namespace,
+            manifest,
+            query,
+            tombstones,
+            doc_store_hydrator,
+            vector_fetch,
+            pruned,
+            count_only_segments,
+            out_aggs,
+            synonyms,
+            None,
+        )
+    }
+
+    /// Reserve a search's live segment memory ahead of running it: the
+    /// validation, coarse pruning plan and [`MemoryLedger::admit`] wait
+    /// that [`Searcher::search_with_hydrators_plan_and_synonyms`] would
+    /// otherwise do first thing. A server takes this *before* its scoring
+    /// slot, so a search blocked on memory waits without holding a slot a
+    /// search that needs no new memory could use (RC5). Pass the result,
+    /// with the same namespace, manifest, query, tombstones and `pruned`,
+    /// to [`Searcher::search_admitted`]. Dropping it (the slot was shed,
+    /// the request failed) returns the reservation.
+    ///
+    /// `Err(KoshaError::Overloaded)` from here is always a memory-wait shed:
+    /// nothing freed within the admission timeout.
+    pub fn admit_search_ahead(
+        &self,
+        namespace: &NamespaceId,
+        manifest: &Manifest,
+        query: &SearchQuery,
+        tombstones: Option<&HashMap<kosha_core::SegmentId, HashSet<u32>>>,
+        pruned: Option<&KnnPrunedSegments>,
+    ) -> Result<SearchAdmission, KoshaError> {
         query.validate()?;
         query.check_indexed(&manifest.analysis_config())?;
-        if let Some(sparse) = &query.sparse_knn {
-            return self
-                .search_sparse(
-                    namespace,
-                    manifest,
-                    query,
-                    sparse,
-                    tombstones,
-                    doc_store_hydrator,
-                )
-                .map(|result| (result, SearchPhaseStats::default()));
+        if query.sparse_knn.is_some() {
+            // Sparse kNN reads every local segment in full: the whole
+            // manifest is admitted here too, ahead of the scoring slot,
+            // never inside the lane (the same order as a dense search).
+            let t_admit = Instant::now();
+            let permit = self.admit_whole_manifest(namespace, manifest)?;
+            return Ok(SearchAdmission {
+                admit_wall: t_admit.elapsed(),
+                permit: Some(permit),
+                local_pruned: None,
+            });
         }
         if query.rerank.is_some() {
-            // The searcher never calls a provider; ignoring the field would
-            // silently return an unreranked page.
-            return Err(KoshaError::InvalidQuery(
-                "rerank is applied after the search: use Searcher::search_reranked, or \
-                 search SearchQuery::first_stage_query() and pass the result to \
-                 kosha_query::rerank::apply"
-                    .into(),
-            ));
+            // Refused by the search itself.
+            return Ok(SearchAdmission::default());
         }
         // Plan coarse pruning before admission so pruned segments are not
         // reserved for. Deletion vectors not yet hydrated into tombstones
         // leave the plan to `rank_inner`, which hydrates them first.
-        let local_pruned;
-        let pruned = match pruned {
-            Some(pruned) => Some(pruned),
+        let local_pruned = match pruned {
+            Some(_) => None,
             None if tombstones.is_some()
                 || !manifest
                     .deletion_vectors
                     .keys()
                     .any(|segment| !manifest.tombstones.contains_key(segment)) =>
             {
-                local_pruned = self.knn_pruned_segments(
+                Some(self.knn_pruned_segments(
                     manifest,
                     query,
                     tombstones.unwrap_or(&manifest.tombstones),
@@ -15465,8 +15597,7 @@ impl Searcher {
                             SegmentReader::read_footer(&dir).ok()
                         })
                     },
-                );
-                Some(&local_pruned)
+                ))
             }
             None => None,
         };
@@ -15487,13 +15618,116 @@ impl Searcher {
                 },
                 None => &[query_reads_vector_columns(query)],
             };
-            let mut permit = self.admit_search(namespace, manifest, query, load_modes, pruned)?;
-            permit.deadline = self.search_deadline.map(|limit| (t_admit, limit));
-            Some(permit)
+            Some(self.admit_search(
+                namespace,
+                manifest,
+                query,
+                load_modes,
+                pruned.or(local_pruned.as_ref()),
+            )?)
         };
-        let admit_wall_ms = permit
-            .as_ref()
-            .map_or(0.0, |_| t_admit.elapsed().as_secs_f64() * 1e3);
+        Ok(SearchAdmission {
+            admit_wall: permit
+                .as_ref()
+                .map_or(Duration::ZERO, |_| t_admit.elapsed()),
+            permit,
+            local_pruned,
+        })
+    }
+
+    /// [`Searcher::search_with_hydrators_plan_and_synonyms`] for a search
+    /// whose memory [`Searcher::admit_search_ahead`] already reserved.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_admitted(
+        &self,
+        namespace: &NamespaceId,
+        manifest: &Manifest,
+        query: &SearchQuery,
+        tombstones: Option<&HashMap<kosha_core::SegmentId, HashSet<u32>>>,
+        hydrator: DocStoreHydrator<'_>,
+        vector_fetch: Option<VectorSpanFetch<'_>>,
+        pruned: Option<&KnnPrunedSegments>,
+        count_only_segments: Option<&HashSet<kosha_core::SegmentId>>,
+        synonyms: &ResolvedSynonyms,
+        admission: SearchAdmission,
+    ) -> Result<(SearchResult, SearchPhaseStats), KoshaError> {
+        self.search_inner_admitted(
+            namespace,
+            manifest,
+            query,
+            tombstones,
+            hydrator,
+            vector_fetch,
+            pruned,
+            count_only_segments,
+            None,
+            synonyms,
+            Some(admission),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_inner_admitted(
+        &self,
+        namespace: &NamespaceId,
+        manifest: &Manifest,
+        query: &SearchQuery,
+        tombstones: Option<&HashMap<kosha_core::SegmentId, HashSet<u32>>>,
+        doc_store_hydrator: DocStoreHydrator<'_>,
+        vector_fetch: Option<VectorSpanFetch<'_>>,
+        pruned: Option<&KnnPrunedSegments>,
+        count_only_segments: Option<&HashSet<kosha_core::SegmentId>>,
+        out_aggs: Option<&mut HashMap<String, AggregationState>>,
+        synonyms: &ResolvedSynonyms,
+        admission: Option<SearchAdmission>,
+    ) -> Result<(SearchResult, SearchPhaseStats), KoshaError> {
+        let _execution = SearchExecution::enter();
+        // Out-of-range BM25 parameters are a client error, not something
+        // to clamp: every entry point funnels through here (the ahead
+        // admission validates the same way).
+        let admission = match admission {
+            Some(admission) => admission,
+            None => self.admit_search_ahead(namespace, manifest, query, tombstones, pruned)?,
+        };
+        let SearchAdmission {
+            permit,
+            local_pruned,
+            admit_wall,
+        } = admission;
+        if let Some(sparse) = &query.sparse_knn {
+            return self
+                .search_sparse(
+                    namespace,
+                    manifest,
+                    query,
+                    sparse,
+                    tombstones,
+                    doc_store_hydrator,
+                    permit,
+                )
+                .map(|result| (result, SearchPhaseStats::default()));
+        }
+        if query.rerank.is_some() {
+            // The searcher never calls a provider; ignoring the field would
+            // silently return an unreranked page.
+            return Err(KoshaError::InvalidQuery(
+                "rerank is applied after the search: use Searcher::search_reranked, or \
+                 search SearchQuery::first_stage_query() and pass the result to \
+                 kosha_query::rerank::apply"
+                    .into(),
+            ));
+        }
+        let pruned = pruned.or(local_pruned.as_ref());
+        // The deadline counts from the start of the admission wait, as when
+        // admission ran here, but not the scoring-slot wait in between.
+        let started = Instant::now()
+            .checked_sub(admit_wall)
+            .unwrap_or_else(Instant::now);
+        let permit = permit.map(|mut permit| {
+            permit.deadline = self.search_deadline.map(|limit| (started, limit));
+            permit
+        });
+        let admit_wall_ms = admit_wall.as_secs_f64() * 1e3;
         let (page, mut result, mut stats) = self.rank_inner(
             namespace,
             manifest,
@@ -18521,8 +18755,8 @@ fn collect_segment_topk_sort_values<F: FnMut(SortValue)>(
     use std::collections::BinaryHeap;
 
     fn topk_keys<T: Copy + Ord>(
-        docs: &[u32],
-        values: &[T],
+        docs: kosha_segment::filter_columns::ColumnDocs<'_>,
+        val_at: impl Fn(usize) -> T,
         set: &DocSet,
         descending: bool,
         k: usize,
@@ -18558,10 +18792,11 @@ fn collect_segment_topk_sort_values<F: FnMut(SortValue)>(
                 }
             }
         };
-        for (&doc, &val) in docs.iter().zip(values.iter()) {
+        for (i, doc) in docs.iter().enumerate() {
             if !set.contains(doc) {
                 continue;
             }
+            let val = val_at(i);
             if cur_doc == Some(doc) {
                 if let Some(prev) = cur_val {
                     cur_val = Some(if descending {
@@ -18593,12 +18828,14 @@ fn collect_segment_topk_sort_values<F: FnMut(SortValue)>(
             if !c.list_index().lists.is_empty() {
                 return;
             }
-            for ord in topk_keys(c.docs(), c.ords(), set, descending, k) {
+            let ords = c.ords();
+            for ord in topk_keys(c.docs(), |i| ords.get(i), set, descending, k) {
                 push_val(SortValue::Text(c.term(ord).to_string()));
             }
         }
         FilterColumn::Integer(c) => {
-            for v in topk_keys(c.docs(), c.values(), set, descending, k) {
+            let values = c.values();
+            for v in topk_keys(c.docs(), |i| values[i], set, descending, k) {
                 push_val(SortValue::Number(v as f64));
             }
         }
@@ -18620,7 +18857,7 @@ fn collect_segment_topk_sort_values<F: FnMut(SortValue)>(
                 f64::from_bits(bits)
             };
             let keys: Vec<i64> = values.iter().map(|&v| to_key(v)).collect();
-            for key in topk_keys(c.docs(), &keys, set, descending, k) {
+            for key in topk_keys(c.docs(), |i| keys[i], set, descending, k) {
                 push_val(SortValue::Number(from_key(key)));
             }
         }
@@ -18790,7 +19027,7 @@ fn select_filter_only_column_topk(
             let ords = c.ords();
             Ok(topk_from_ordered_column(
                 c.docs(),
-                |i| ords[i],
+                |i| ords.get(i),
                 set,
                 total_matching,
                 k,
@@ -18847,7 +19084,7 @@ fn select_filter_only_column_topk(
 /// secondary sort keys and `_id` tie-breaking stay 100% exact without a second
 /// scan over the column.
 fn topk_from_ordered_column<T: Copy + Ord>(
-    docs: &[u32],
+    docs: kosha_segment::filter_columns::ColumnDocs<'_>,
     val_at: impl Fn(usize) -> T,
     set: &DocSet,
     total_matching: usize,
@@ -18915,7 +19152,7 @@ fn topk_from_ordered_column<T: Copy + Ord>(
         }
     };
 
-    for (idx, &doc) in docs.iter().enumerate() {
+    for (idx, doc) in docs.iter().enumerate() {
         if !set.contains(doc) {
             continue;
         }
@@ -19038,17 +19275,12 @@ fn prune_default_ranked_group_cap(
             let ords = c.ords();
             let mut seen: HashMap<u32, usize> = HashMap::with_capacity(effective_k);
             for &(score, doc_seq) in ranked.iter() {
-                let idx = docs.partition_point(|&d| d < doc_seq);
-                if idx < docs.len() && docs[idx] == doc_seq {
+                let entries = docs.entries_of(doc_seq);
+                if !entries.is_empty() {
                     // Multi-valued string field under ascending default order:
                     // `build_sort_value_maps_columnar` picks the lexicographically
                     // smallest term, which is the smallest dictionary ordinal.
-                    let mut min_ord = ords[idx];
-                    let mut j = idx + 1;
-                    while j < docs.len() && docs[j] == doc_seq {
-                        min_ord = min_ord.min(ords[j]);
-                        j += 1;
-                    }
+                    let min_ord = entries.map(|j| ords.get(j)).min().unwrap();
                     let count = seen.entry(min_ord).or_insert(0);
                     *count += 1;
                     if *count <= cap.max {
@@ -19073,14 +19305,9 @@ fn prune_default_ranked_group_cap(
             let values = c.values();
             let mut seen: HashMap<i64, usize> = HashMap::with_capacity(effective_k);
             for &(score, doc_seq) in ranked.iter() {
-                let idx = docs.partition_point(|&d| d < doc_seq);
-                if idx < docs.len() && docs[idx] == doc_seq {
-                    let mut min_val = values[idx];
-                    let mut j = idx + 1;
-                    while j < docs.len() && docs[j] == doc_seq {
-                        min_val = min_val.min(values[j]);
-                        j += 1;
-                    }
+                let entries = docs.entries_of(doc_seq);
+                if !entries.is_empty() {
+                    let min_val = values[entries].iter().copied().min().unwrap();
                     let count = seen.entry(min_val).or_insert(0);
                     *count += 1;
                     if *count <= cap.max {
@@ -19108,15 +19335,13 @@ fn prune_default_ranked_group_cap(
             }
             let mut seen: HashMap<u64, usize> = HashMap::with_capacity(effective_k);
             for &(score, doc_seq) in ranked.iter() {
-                let idx = docs.partition_point(|&d| d < doc_seq);
-                if idx < docs.len() && docs[idx] == doc_seq {
-                    let mut min_val = values[idx];
-                    let mut j = idx + 1;
-                    while j < docs.len() && docs[j] == doc_seq {
-                        if values[j] < min_val {
-                            min_val = values[j];
+                let entries = docs.entries_of(doc_seq);
+                if !entries.is_empty() {
+                    let mut min_val = values[entries.start];
+                    for &v in &values[entries.start + 1..entries.end] {
+                        if v < min_val {
+                            min_val = v;
                         }
-                        j += 1;
                     }
                     let count = seen.entry(min_val.to_bits()).or_insert(0);
                     *count += 1;
@@ -19299,7 +19524,7 @@ fn rank_by_rows<'a>(
                     let ords = c.ords();
                     let mut rows = Vec::new();
                     for_each_wanted_entry(c.docs(), wanted, |wi, i| {
-                        rows.push((wanted[wi], c.term(ords[i]).to_string()));
+                        rows.push((wanted[wi], c.term(ords.get(i)).to_string()));
                     });
                     store.string_fields.insert(name.to_string(), rows);
                 }
@@ -19722,11 +19947,11 @@ fn id_order_seek_segment(
         for doc in set.iter() {
             visited += 1;
             debug_assert_eq!(
-                c.docs()[doc as usize],
-                doc,
+                c.docs().entries_of(doc),
+                doc as usize..doc as usize + 1,
                 "an id column's entry i is doc i"
             );
-            let ord = ords[doc as usize];
+            let ord = ords.get(doc as usize);
             if !range.contains(&ord) || dead.is_some_and(|d| d.contains(&doc)) {
                 continue;
             }
@@ -20544,8 +20769,12 @@ fn aggregation_sources(agg: &Aggregation) -> Vec<(String, String)> {
 /// column's non-decreasing doc_seqs) whose doc_seq is in `wanted` (sorted,
 /// distinct). Gallops through `docs`, so the cost follows the candidate
 /// count, not the column length, when candidates are few.
-fn for_each_wanted_entry(docs: &[u32], wanted: &[u32], f: impl FnMut(usize, usize)) {
-    for_each_wanted_entry_by(docs, |d| *d, wanted, f)
+fn for_each_wanted_entry(
+    docs: kosha_segment::filter_columns::ColumnDocs<'_>,
+    wanted: &[u32],
+    f: impl FnMut(usize, usize),
+) {
+    docs.for_each_wanted(wanted, f)
 }
 
 /// [`for_each_wanted_entry`] over any entries in non-decreasing doc_seq
@@ -20735,7 +20964,7 @@ fn source_values(
                             // zero HashMap lookups and zero per-ord Vec allocs.
                             let mut ord_to_id = vec![u32::MAX; c.term_count()];
                             for_each_wanted_entry(c.docs(), wanted, |wi, i| {
-                                let ord = ords[i] as usize;
+                                let ord = ords.get(i) as usize;
                                 let mut id = ord_to_id[ord];
                                 if id == u32::MAX {
                                     id = keys.intern(c.term(ord as u32));
@@ -20747,7 +20976,7 @@ fn source_values(
                             // Key ids per dictionary ordinal, made once.
                             let mut ord_keys: HashMap<u32, Vec<u32>> = HashMap::new();
                             for_each_wanted_entry(c.docs(), wanted, |wi, i| {
-                                let ord = ords[i];
+                                let ord = ords.get(i);
                                 let ids = ord_keys.entry(ord).or_insert_with(|| {
                                     let mut ids = Vec::new();
                                     keys.intern_value(c.term(ord), &mut ids);
@@ -21627,7 +21856,7 @@ fn visit_date_values(
                 // Milliseconds per dictionary ordinal, parsed once.
                 let mut cache: HashMap<u32, Vec<i64>> = HashMap::new();
                 for_each_wanted_entry(c.docs(), wanted, |wi, i| {
-                    let ord = ords[i];
+                    let ord = ords.get(i);
                     let millis = cache.entry(ord).or_insert_with(|| {
                         let mut millis = Vec::new();
                         text_date_millis(c.term(ord), |ms| millis.push(ms));
@@ -21762,7 +21991,7 @@ fn visit_metric_values(
                 // Samples per dictionary ordinal, parsed once.
                 let mut cache: HashMap<u32, Vec<MetricSample>> = HashMap::new();
                 for_each_wanted_entry(c.docs(), wanted, |wi, i| {
-                    let ord = ords[i];
+                    let ord = ords.get(i);
                     let samples = cache.entry(ord).or_insert_with(|| {
                         let mut samples = Vec::new();
                         text_metric_samples(c.term(ord), counting, |s| samples.push(s));
@@ -21806,7 +22035,7 @@ fn build_sort_value_maps_columnar(
                     if !gidx.ord_coords.is_empty() {
                         let ords = c.ords();
                         for_each_wanted_entry(c.docs(), sorted, |wi, i| {
-                            if let Some((lat, lon)) = gidx.coord_for_ord(ords[i]) {
+                            if let Some((lat, lon)) = gidx.coord_for_ord(ords.get(i)) {
                                 let value = SortValue::Number(geo.distance(lat, lon));
                                 match map.entry(sorted[wi]) {
                                     std::collections::hash_map::Entry::Vacant(slot) => {
@@ -21866,7 +22095,7 @@ fn build_sort_value_maps_columnar(
             Some(FilterColumn::String(c)) => {
                 let ords = c.ords();
                 for_each_wanted_entry(c.docs(), sorted, |wi, i| {
-                    let v = c.term(ords[i]);
+                    let v = c.term(ords.get(i));
                     match (is_sort_key && v.starts_with('['))
                         .then(|| kosha_core::list_elements(v))
                         .flatten()
@@ -22930,6 +23159,37 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// RC5 on RC4: a sparse kNN search's whole-manifest admission happens
+    /// ahead (before a server's scoring slot), the same order as a dense
+    /// search, never inside the lane; the search spends that permit and
+    /// takes no second one.
+    #[test]
+    fn sparse_knn_is_admitted_ahead() {
+        let (root, ns, manifest) = sparse_corpus();
+        let query = sparse_query(serde_json::json!({
+            "field": "terms", "indices": [1, 5, 9], "values": [1.0, 1.0, 1.0], "k": 3
+        }));
+        // A one-byte watermark and no wait: the ahead admission goes in
+        // alone (anti-starvation); a second admission inside the search
+        // would find it active and be shed at once.
+        let searcher = Searcher::with_memory_limits(root.clone(), 10, u64::MAX, 1, Duration::ZERO);
+        let admission = searcher
+            .admit_search_ahead(&ns, &manifest, &query, None, None)
+            .unwrap();
+        assert!(admission.reserved_bytes() > 0, "sparse admitted ahead");
+        assert_eq!(searcher.admission_snapshot().active, 1);
+        let empty = ResolvedSynonyms::new();
+        let (result, _) = searcher
+            .search_admitted(
+                &ns, &manifest, &query, None, None, None, None, None, &empty, admission,
+            )
+            .unwrap();
+        assert_eq!(result.total_hits, 3);
+        let ledger = searcher.admission_snapshot();
+        assert_eq!((ledger.reserved, ledger.active), (0, 0));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn sparse_knn_applies_filters_and_tombstones() {
         let (root, ns, mut manifest) = sparse_corpus();
@@ -23157,8 +23417,11 @@ mod tests {
         // run's — early exit may only save counting work, never alter
         // ranking — and the relation must be `gte` even when the reported
         // (clamped) total equals the cap exactly.
-        let dir = std::env::temp_dir().join("kosha-test-cap-early-exit");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-cap-early-exit-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let seg_dir = dir.join(&ns.0).join("s1");
         let mut w = SegmentWriter::new(SegmentId("s1".into()), seg_dir);
@@ -23278,8 +23541,11 @@ mod tests {
         // walked. Same corpus shape as the test above, but the strong
         // documents are spread through the list (every 100th doc) instead
         // of leading it — the last one sits in the final block.
-        let dir = std::env::temp_dir().join("kosha-test-cap-early-exit-late");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-cap-early-exit-late-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let seg_dir = dir.join(&ns.0).join("s1");
         let mut w = SegmentWriter::new(SegmentId("s1".into()), seg_dir);
@@ -23403,8 +23669,11 @@ mod tests {
         // End-to-end wiring check for `total_hits_cap` / `exact_total_hits`
         // on `SearchQuery`, without needing a >10k-document corpus to
         // exercise the (much larger) engine-wide default cap.
-        let dir = std::env::temp_dir().join("kosha-test-total-hits-cap-override");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-total-hits-cap-override-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let seg_dir = dir.join(&ns.0).join("s1");
         let mut w = SegmentWriter::new(SegmentId("s1".into()), seg_dir);
@@ -23487,8 +23756,11 @@ mod tests {
         //   * `gte` is reported even though `any_capped == false`;
         //   * exact mode overrides the central clamp and reports the true
         //     summed count, proving the cap path is gated on `!exact`.
-        let dir = std::env::temp_dir().join("kosha-test-cap-central-clamp-multi-seg");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-cap-central-clamp-multi-seg-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
 
         // Three segments, 8 matches each for "alpha beta" → summed 24.
@@ -23692,8 +23964,11 @@ mod tests {
         // the cache's bookkeeping while its memory stayed fully alive —
         // "eviction" that freed nothing. Now eviction must skip pinned
         // entries (freeing them is impossible) and evict idle ones instead.
-        let dir = std::env::temp_dir().join("kosha-test-evict-skips-pinned");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-evict-skips-pinned-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let s1_dir = mk_segment(&dir, "test", "s1", "alpha");
         let s2_dir = mk_segment(&dir, "test", "s2", "alpha");
 
@@ -23809,8 +24084,11 @@ mod tests {
         // Under global budgeting the total probes across ALL segments must
         // stay near `num_candidates`, independent of how many segments the
         // namespace happens to have.
-        let dir = std::env::temp_dir().join("kosha-test-knn-global-budget");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-knn-global-budget-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         const SEGS: usize = 16;
         let (manifest, _) = mk_vector_corpus(&dir, "test", SEGS, 64);
@@ -24090,8 +24368,11 @@ mod tests {
         // matters: the exact nearest neighbour has to survive budgeting.
         // (A cheap search that returns the wrong answer benches beautifully
         // and is worthless — cf. the KIZC silent-zero-hits regression.)
-        let dir = std::env::temp_dir().join("kosha-test-knn-budget-recall");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-knn-budget-recall-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let (manifest, all) = mk_vector_corpus(&dir, "test", 8, 64);
 
@@ -24147,8 +24428,11 @@ mod tests {
         // centroids again. The search must return what the segments would
         // have found ranking their own postings under the same cutoff and
         // cap, and probe exactly as many postings and segments.
-        let dir = std::env::temp_dir().join("kosha-test-knn-planned-rankings");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-knn-planned-rankings-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         const SEGS: usize = 12;
         const PER_SEG: usize = 400;
@@ -24246,8 +24530,11 @@ mod tests {
         // near-identically, because bodies live in `doc_store.bin` and are
         // never resident. If someone reverts to summing raw file sizes, the
         // charge tracks the bodies and this fails.
-        let dir = std::env::temp_dir().join("kosha-test-byte-charge-resident");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-byte-charge-resident-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
 
         let mk = |seg: &str, body_words: usize| -> PathBuf {
             let seg_dir = dir.join("test").join(seg);
@@ -24360,8 +24647,11 @@ mod tests {
         // exact regime the production run was in (48 GiB cache / 64 GiB
         // watermark against 266 GB of on-disk segments that are only a few
         // GB resident).
-        let dir = std::env::temp_dir().join("kosha-test-knn-watermark");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-knn-watermark-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         const N: usize = 12;
 
@@ -24524,8 +24814,11 @@ mod tests {
         // `live` must reflect actual referenced memory: counted while the
         // cache or any request can reach the segment, released only when
         // the last Arc drops.
-        let dir = std::env::temp_dir().join("kosha-test-live-bytes");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-live-bytes-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let s1_dir = mk_segment(&dir, "test", "s1", "alpha");
         let s1_bytes = approx_segment_bytes(&s1_dir, false);
         assert!(s1_bytes > 0);
@@ -24718,6 +25011,51 @@ mod tests {
             (0, 0, 0),
             "pins released with the permit"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// RC5 on RC4: an admission taken ahead of the scoring slot carries
+    /// RC4's pins through the slot wait, so the cached segments it counted
+    /// as resident cannot be evicted (and re-opened outside its
+    /// reservation) while it is queued.
+    #[test]
+    fn admission_ahead_keeps_its_pins_through_the_slot_wait() {
+        let dir =
+            std::env::temp_dir().join(format!("kosha-test-ahead-pins-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ns = NamespaceId("test".into());
+        let (manifest, bytes) = mk_tenant_namespace(&dir, &ns.0, 3);
+        let searcher =
+            Searcher::with_memory_limits(dir.clone(), 100, bytes, 2 * bytes, Duration::ZERO);
+        let query = mk_query("alpha", 10);
+        searcher.search(&ns, &manifest, &query, None).unwrap();
+        let cached = |searcher: &Searcher| {
+            manifest
+                .segments
+                .iter()
+                .filter(|e| {
+                    searcher
+                        .segment_cache
+                        .contains(&(ns.0.clone(), e.segment_id.0.clone()))
+                })
+                .count()
+        };
+        assert_eq!(cached(&searcher), 3);
+
+        let admission = searcher
+            .admit_search_ahead(&ns, &manifest, &query, None, None)
+            .unwrap();
+        assert_eq!(admission.reserved_bytes(), 0, "all cached");
+        // Queued for a slot: another tenant's admission evicts what it can.
+        searcher
+            .segment_cache
+            .evict_idle(u64::MAX, "other", bytes, AdmissionEvict::Room, |_| false);
+        assert_eq!(cached(&searcher), 3, "pinned through the queue wait");
+        drop(admission);
+        searcher
+            .segment_cache
+            .evict_idle(u64::MAX, "other", bytes, AdmissionEvict::Room, |_| false);
+        assert_eq!(cached(&searcher), 0, "released with the admission");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -25794,8 +26132,11 @@ mod tests {
         // the admission timeout instead of piling on (the staging OOM
         // pattern: concurrent broad queries each pinning the whole
         // namespace).
-        let dir = std::env::temp_dir().join("kosha-test-admission-sheds");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-admission-sheds-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         mk_segment(&dir, "test", "s1", "alpha");
 
         let searcher = Searcher::with_memory_limits(
@@ -25860,10 +26201,79 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// RC5: memory reserved ahead of the search (before a server's scoring
+    /// slot) is the reservation the search spends; dropping it unused
+    /// returns it; a memory-wait shed comes from the ahead admission, before
+    /// the search runs at all.
+    #[test]
+    fn admission_ahead_is_spent_by_the_search_or_returned_on_drop() {
+        let dir = std::env::temp_dir().join("kosha-test-admission-ahead");
+        let _ = std::fs::remove_dir_all(&dir);
+        mk_segment(&dir, "test", "s1", "alpha");
+        let searcher = Searcher::with_memory_limits(
+            dir.clone(),
+            10,
+            u64::MAX,
+            u64::MAX,
+            Duration::from_secs(5),
+        );
+        let ns = NamespaceId("test".into());
+        let manifest = Manifest {
+            version: 1,
+            segments: vec![ManifestEntry {
+                segment_id: SegmentId("s1".into()),
+                doc_count: 1,
+                size_bytes: None,
+                time_bounds: None,
+                inverted_prefix_index: false,
+            }],
+            ..Default::default()
+        };
+        let query = mk_query("alpha", 10);
+
+        let unused = searcher
+            .admit_search_ahead(&ns, &manifest, &query, None, None)
+            .unwrap();
+        assert!(unused.reserved_bytes() > 0);
+        assert_eq!(searcher.admission_snapshot().active, 1);
+        drop(unused);
+        let ledger = searcher.admission_snapshot();
+        assert_eq!((ledger.reserved, ledger.active), (0, 0));
+
+        let admission = searcher
+            .admit_search_ahead(&ns, &manifest, &query, None, None)
+            .unwrap();
+        let empty = ResolvedSynonyms::new();
+        let (result, _) = searcher
+            .search_admitted(
+                &ns, &manifest, &query, None, None, None, None, None, &empty, admission,
+            )
+            .unwrap();
+        assert_eq!(result.total_hits, 1);
+        let ledger = searcher.admission_snapshot();
+        assert_eq!((ledger.reserved, ledger.active), (0, 0));
+        assert!(ledger.live > 0, "the opened segment is live (cached)");
+
+        // A full watermark sheds at the ahead admission.
+        let tight = Searcher::with_memory_limits(dir.clone(), 10, u64::MAX, 1, Duration::ZERO);
+        let outstanding = tight.ledger.admit("_legacy", 1, |_, _| {}).unwrap();
+        assert!(matches!(
+            tight.admit_search_ahead(&ns, &manifest, &query, None, None),
+            Err(KoshaError::Overloaded(_))
+        ));
+        drop(outstanding);
+        assert_eq!(tight.admission_snapshot(), AdmissionSnapshot::default());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn search_with_stats_reports_phase_timings_and_open_counts() {
-        let dir = std::env::temp_dir().join("kosha-test-search-stats");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-search-stats-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         mk_segment(&dir, "test", "s1", "alpha beta");
         mk_segment(&dir, "test", "s2", "alpha beta");
         let manifest = Manifest {
@@ -25943,8 +26353,11 @@ mod tests {
         // against the *actual* production defaults (`Searcher::new`, not a
         // hand-tuned small capacity), and must stay reproduced-and-fixed
         // rather than passing by construction.
-        let dir = std::env::temp_dir().join("kosha-test-mixed-bm25-knn-cache");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-mixed-bm25-knn-cache-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         const N: usize = 80;
         let mut segments = Vec::with_capacity(N);
@@ -26037,8 +26450,11 @@ mod tests {
         // single-query size. A lone search over a namespace bigger than the
         // watermark must degrade like the pre-ledger code (LRU churn), not
         // be rejected or wait forever.
-        let dir = std::env::temp_dir().join("kosha-test-admission-lone");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-admission-lone-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         mk_segment(&dir, "test", "s1", "alpha");
         mk_segment(&dir, "test", "s2", "alpha");
 
@@ -26192,8 +26608,11 @@ mod tests {
 
     #[test]
     fn filtered_keyword_search_counts_and_ranks_only_the_matter() {
-        let dir = std::env::temp_dir().join("kosha-test-filtered-keyword");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-filtered-keyword-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let (ns, manifest) = mk_matter_corpus(&dir);
         let searcher = Searcher::new(dir.clone());
 
@@ -26273,8 +26692,11 @@ mod tests {
 
     #[test]
     fn phrase_with_a_filter_matches_the_phrase_inside_the_matter() {
-        let dir = std::env::temp_dir().join("kosha-test-filtered-phrase");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-filtered-phrase-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let (ns, manifest) = mk_matter_corpus(&dir);
         let searcher = Searcher::new(dir.clone());
         let mut query = mk_query("", 10);
@@ -26303,8 +26725,11 @@ mod tests {
 
     #[test]
     fn token_filter_clauses_work_with_text_filter_only_and_knn() {
-        let dir = std::env::temp_dir().join("kosha-test-token-filters");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-token-filters-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let (ns, manifest) = mk_matter_corpus(&dir);
         let searcher = Searcher::new(dir.clone());
         let filter = |v: serde_json::Value| -> FilterClause { serde_json::from_value(v).unwrap() };
@@ -26385,8 +26810,11 @@ mod tests {
 
     #[test]
     fn knn_filter_is_applied_inside_the_probe() {
-        let dir = std::env::temp_dir().join("kosha-test-knn-prefilter");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-knn-prefilter-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let (ns, manifest) = mk_matter_corpus(&dir);
         let searcher = Searcher::new(dir.clone());
         // The query vector points at matter m1. Without a filter the
@@ -26427,8 +26855,11 @@ mod tests {
 
     #[test]
     fn collapse_returns_one_hit_per_document_and_keeps_the_doc_count() {
-        let dir = std::env::temp_dir().join("kosha-test-collapse");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-collapse-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let (ns, manifest) = mk_matter_corpus(&dir);
         let searcher = Searcher::new(dir.clone());
         let mut query = mk_query("contract", 10);
@@ -26489,8 +26920,11 @@ mod tests {
 
     #[test]
     fn numeric_sort_orders_numbers_and_pages_with_a_cursor() {
-        let dir = std::env::temp_dir().join("kosha-test-numeric-sort");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-numeric-sort-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let (ns, manifest) = mk_matter_corpus(&dir);
         let searcher = Searcher::new(dir.clone());
         let order = |field: &str, order: &str| SortSpec {
@@ -26551,8 +26985,11 @@ mod tests {
         // What the backend sends for a one-word search: a `match` (OR by
         // default) with `track_total_hits: true`. With one term, OR and AND
         // are the same query and must give the same exact answer.
-        let dir = std::env::temp_dir().join("kosha-test-single-term-or");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-single-term-or-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let (ns, manifest) = mk_matter_corpus(&dir);
         let searcher = Searcher::new(dir.clone());
         let mut and = mk_query("contract", 5);
@@ -26625,8 +27062,11 @@ mod tests {
         //     == 0.0, removed.
         //   - "missing": only "quick" appears -> term_positions.len() <
         //     phrase_terms.len(), removed.
-        let dir = std::env::temp_dir().join("kosha-test-match-phrase-e2e");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-match-phrase-e2e-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let seg_dir = dir.join(&ns.0).join("s1");
         let mut w = SegmentWriter::new(SegmentId("s1".into()), seg_dir);
@@ -26701,8 +27141,11 @@ mod tests {
         // segment is cached (only `doc_store.bin`'s full field content is
         // lazily loaded, per issue #37's follow-up) — deleting it must not
         // affect a later search against the same cached segment.
-        let dir = std::env::temp_dir().join("kosha-test-segment-cache-warm");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-segment-cache-warm-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let seg_dir = dir.join(&ns.0).join("s1");
         let mut w = SegmentWriter::new(SegmentId("s1".into()), seg_dir.clone());
@@ -26898,8 +27341,11 @@ mod tests {
         // memory if individual segments are large — the cache must also
         // evict once an approximate *byte* budget is exceeded, even with
         // plenty of count headroom left.
-        let dir = std::env::temp_dir().join("kosha-test-segment-cache-bytes");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-segment-cache-bytes-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
 
         // Both segments must contain every query term — multi-term BM25 is
@@ -27008,8 +27454,11 @@ mod tests {
         // hydrated lazily per query from `vector.idx` regardless of whether
         // the segment was warmed, so deleting `vector.idx` breaks the query
         // either way and isn't a valid signal here.)
-        let dir = std::env::temp_dir().join("kosha-test-warm-segments");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-warm-segments-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let (manifest, _) = mk_vector_corpus(&dir, "test", 1, 1);
 
@@ -27745,8 +28194,11 @@ mod tests {
 
     #[test]
     fn search_with_wildcard() {
-        let dir = std::env::temp_dir().join("kosha-test-wildcard");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-wildcard-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let seg_dir = dir.join(&ns.0).join("s1");
         let mut w = SegmentWriter::new(SegmentId("s1".into()), seg_dir);
@@ -27827,8 +28279,11 @@ mod tests {
         // SegmentReader::open_with_options skips vectors/HNSW for lexical
         // queries; this proves the KNN path (query.knn.is_some()) still
         // loads and searches them correctly.
-        let dir = std::env::temp_dir().join("kosha-test-knn-lazy");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-knn-lazy-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let seg_dir = dir.join(&ns.0).join("s1");
         let mut w = SegmentWriter::new(SegmentId("s1".into()), seg_dir);
@@ -27892,8 +28347,11 @@ mod tests {
     /// stays inside, the same search answers as before.
     #[test]
     fn search_past_its_deadline_is_shed_after_a_slow_knn_plan() {
-        let dir = std::env::temp_dir().join("kosha-test-knn-plan-deadline");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-knn-plan-deadline-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let mut w = SegmentWriter::new(SegmentId("s1".into()), dir.join(&ns.0).join("s1"));
         w.add_document(
@@ -27992,8 +28450,11 @@ mod tests {
         // real `query.knn` search through `Searcher::search`, and confirm
         // the results actually match brute-force nearest neighbors over the
         // same vectors — not just "returns something without erroring".
-        let dir = std::env::temp_dir().join("kosha-test-knn-v2-recall");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-knn-v2-recall-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let seg_dir = dir.join(&ns.0).join("s1");
         let mut w = SegmentWriter::new(SegmentId("s1".into()), seg_dir);
@@ -28127,8 +28588,11 @@ mod tests {
         // construction, verified below), so a "closest centroid first"
         // global ranking always ranks every decoy ahead of the target on
         // raw distance.
-        let dir = std::env::temp_dir().join("kosha-test-knn-thin-budget-dilution");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-knn-thin-budget-dilution-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
 
         let unit = |deg: f32| {
@@ -29744,8 +30208,11 @@ mod tests {
         // off zero-ish while the true neighbour sits only 8° off) is large
         // enough that the lower bound `(distance - radius).max(0.0)` drops
         // to ~0.14 — inside the 15 nearest lower bounds of the 51 total.
-        let dir = std::env::temp_dir().join("kosha-test-knn-radius-aware-dilution");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-knn-radius-aware-dilution-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
 
         let unit = |deg: f32| {
@@ -29861,8 +30328,11 @@ mod tests {
         // segment would return a clean zero-hit result with no signal that
         // its true nearest neighbors are missing — the blind spot in the
         // original `knn_degraded_segments` (PR #152).
-        let dir = std::env::temp_dir().join("kosha-test-knn-degraded-corrupt-body");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-knn-degraded-corrupt-body-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let seg_dir = dir.join(&ns.0).join("s1");
         let mut w = SegmentWriter::new(SegmentId("s1".into()), seg_dir.clone());
@@ -29957,8 +30427,11 @@ mod tests {
         // one-shot admission also means the first touch of a posting is
         // never itself cached, so a second identical query is guaranteed to
         // re-hit disk rather than serve from the decoded-postings cache.
-        let dir = std::env::temp_dir().join("kosha-test-knn-degraded-hydration-error");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-knn-degraded-hydration-error-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let seg_dir = dir.join(&ns.0).join("s1");
         let mut w = SegmentWriter::new(SegmentId("s1".into()), seg_dir.clone());
@@ -30050,7 +30523,7 @@ mod tests {
     /// tagged with a `parity` keyword — the shared fixture for the kNN
     /// over-fetch tests below. Returns the corpus dir + manifest.
     fn knn_circle_corpus_with_parity(dir_name: &str) -> (std::path::PathBuf, Manifest) {
-        let dir = std::env::temp_dir().join(dir_name);
+        let dir = std::env::temp_dir().join(format!("{dir_name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let seg_dir = dir.join("test").join("s1");
         let mut w = SegmentWriter::new(SegmentId("s1".into()), seg_dir);
@@ -30188,8 +30661,11 @@ mod tests {
         // proportional to document count, not content size). Full field
         // content is read from disk only when a query actually materializes
         // a result page, and only for the documents on that page.
-        let dir = std::env::temp_dir().join("kosha-test-lazy-doc-store-contract");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-lazy-doc-store-contract-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let seg_dir = dir.join(&ns.0).join("s1");
         let mut w = SegmentWriter::new(SegmentId("s1".into()), seg_dir.clone());
@@ -30259,8 +30735,11 @@ mod tests {
         // page must materialize without the doc store — a cold ids-only
         // search used to make a ranged S3 GET per page segment just to drop
         // every field. A highlight still reads the field it marks up.
-        let dir = std::env::temp_dir().join("kosha-test-ids-only-page");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-ids-only-page-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let seg_dir = dir.join(&ns.0).join("s1");
         let mut w = SegmentWriter::new(SegmentId("s1".into()), seg_dir.clone());
@@ -30343,8 +30822,11 @@ mod tests {
         // key warm-path assertion: a second identical query must skip the
         // hydrator entirely because the file is now local (the 350 ms → ~ms
         // warm-latency win).
-        let dir = std::env::temp_dir().join("kosha-test-doc-store-on-demand");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-doc-store-on-demand-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
 
         let build_seg = |id: &str, doc_id: &str, text: &str| {
@@ -30504,8 +30986,11 @@ mod tests {
         // spans, and a warm repeat finds every document local and never
         // calls the hydrator again.
         use kosha_segment::span_cache;
-        let dir = std::env::temp_dir().join("kosha-test-doc-store-spans");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-doc-store-spans-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let seg_dir = dir.join(&ns.0).join("s1");
         let mut w = SegmentWriter::new(SegmentId("s1".into()), seg_dir.clone());
@@ -30599,8 +31084,11 @@ mod tests {
         // missing file, so `SegmentReader` falls back to `DocStoreAccess::Eager`
         // — the exact full-parse behavior every segment used before lazy
         // loading, not a degraded or partial mode.
-        let dir = std::env::temp_dir().join("kosha-test-legacy-no-offsets-sidecar");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-legacy-no-offsets-sidecar-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let seg_dir = dir.join(&ns.0).join("s1");
         let mut w = SegmentWriter::new(SegmentId("s1".into()), seg_dir.clone());
@@ -30656,8 +31144,11 @@ mod tests {
         // panic or silently return wrong data — `try_read_doc_index` detects
         // the mismatch and returns `None`, degrading to the same full-parse
         // path as a legacy segment: slower, but still correct.
-        let dir = std::env::temp_dir().join("kosha-test-corrupted-offsets-sidecar");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-corrupted-offsets-sidecar-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let seg_dir = dir.join(&ns.0).join("s1");
         let mut w = SegmentWriter::new(SegmentId("s1".into()), seg_dir.clone());
@@ -30726,8 +31217,11 @@ mod tests {
         // prove the partial-selection path returns exactly the same order
         // — for both the first page and a page deep enough to require
         // `from > 0`, rather than hand-deriving expected BM25 scores.
-        let dir = std::env::temp_dir().join("kosha-test-bounded-topk");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-bounded-topk-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let seg_dir = dir.join(&ns.0).join("s1");
         let mut w = SegmentWriter::new(SegmentId("s1".into()), seg_dir);
@@ -30815,8 +31309,11 @@ mod tests {
 
     #[test]
     fn term_bloom_skips_segments_without_query_terms() {
-        let dir = std::env::temp_dir().join("kosha-test-term-bloom-prune");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-term-bloom-prune-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
 
         let seg_a = dir.join(&ns.0).join("s-match");
@@ -30889,8 +31386,11 @@ mod tests {
     fn multi_term_and_intersects_and_scores() {
         // Multi-term queries take the AND path (HashMap posting lookup).
         // Docs must contain *all* terms; partial matches are excluded.
-        let dir = std::env::temp_dir().join("kosha-test-multi-term-and");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-multi-term-and-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let seg_dir = dir.join(&ns.0).join("s1");
         let mut w = SegmentWriter::new(SegmentId("s1".into()), seg_dir);
@@ -31176,8 +31676,11 @@ mod tests {
         // general path's HashMap union branch — same total_hits (both
         // exact here, well under the default cap), same page order, same
         // scores.
-        let dir = std::env::temp_dir().join("kosha-test-or-wand-parity");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-or-wand-parity-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let manifest = mk_or_corpus(&dir, &ns.0, 600);
         let searcher = Searcher::new(dir.clone());
@@ -31222,8 +31725,11 @@ mod tests {
         // docs. |union| = 200 + 150 - 50 = 300 — hand-computed so a dedup
         // bug (double-counting the overlap, or an off-by-one in the pivot
         // skip) shows up as a wrong number, not just "some number > 0".
-        let dir = std::env::temp_dir().join("kosha-test-or-union-cardinality");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-or-union-cardinality-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let manifest = mk_or_corpus(&dir, &ns.0, 600);
         let searcher = Searcher::new(dir.clone());
@@ -31243,8 +31749,11 @@ mod tests {
         // must reduce to the intersection (i%12==0 → 50 docs), not the
         // union, proving `SearchQuery::operator: None` changed nothing
         // about pre-existing AND behavior.
-        let dir = std::env::temp_dir().join("kosha-test-and-default-still-and");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-and-default-still-and-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let manifest = mk_or_corpus(&dir, &ns.0, 600);
         let searcher = Searcher::new(dir.clone());
@@ -31263,8 +31772,11 @@ mod tests {
         // is met, report exactly the cap with relation gte, and still
         // return a correctly-ranked page (capping the count must never
         // corrupt the page).
-        let dir = std::env::temp_dir().join("kosha-test-or-cap");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-or-cap-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let manifest = mk_or_corpus(&dir, &ns.0, 600);
         let searcher = Searcher::new(dir.clone());
@@ -31295,8 +31807,11 @@ mod tests {
         // WAND-skip fast path is bypassed entirely (see
         // `can_block_max_wand`'s operator/count_budget guard) rather than
         // just having its counter capped after the fact.
-        let dir = std::env::temp_dir().join("kosha-test-or-exact-ignores-cap");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-or-exact-ignores-cap-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let manifest = mk_or_corpus(&dir, &ns.0, 600);
         let searcher = Searcher::new(dir.clone());
@@ -31317,8 +31832,11 @@ mod tests {
         // still counted once) and no undercounting (dedup logic mustn't
         // mistake "different docs, same first cursor position" for a
         // shared match).
-        let dir = std::env::temp_dir().join("kosha-test-or-disjoint-additive");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-or-disjoint-additive-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let n = 600;
         let seg_dir = dir.join(&ns.0).join("s1");
@@ -31381,8 +31899,11 @@ mod tests {
         // total_hits (exact — the KIZC lesson: a pruning path that bends
         // the count would look *better* while broken), same page order,
         // same scores.
-        let dir = std::env::temp_dir().join("kosha-test-wand-parity");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-wand-parity-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let n = 600; // ≈400 "beta" postings → several 128-posting blocks
         let manifest = mk_wand_corpus(&dir, &ns.0, n);
@@ -31458,8 +31979,11 @@ mod tests {
         // b=1 the long doc is fully length-normalized and the short doc
         // wins. Before #247 both requests ranked identically because the
         // request's parameters never reached the scorer.
-        let dir = std::env::temp_dir().join("kosha-test-bm25-b-ranking");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-bm25-b-ranking-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let seg_dir = dir.join(&ns.0).join("s1");
         let mut w = SegmentWriter::new(SegmentId("s1".into()), seg_dir);
@@ -31528,8 +32052,11 @@ mod tests {
     fn bm25_b_changes_ranking_on_wand_corpus() {
         // Same property on the larger multi-block corpus the WAND tests
         // use, through the pruned single-term and AND paths.
-        let dir = std::env::temp_dir().join("kosha-test-bm25-b-wand-corpus");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-bm25-b-wand-corpus-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let manifest = mk_wand_corpus(&dir, &ns.0, 600);
         let searcher = Searcher::new(dir.clone());
@@ -31574,8 +32101,11 @@ mod tests {
         // min_field_length with the request's scorer, so pruning must stay
         // exact for any valid k1/b: single term, AND join, OR join, and a
         // deep page, each against the exhaustive (legacy) path.
-        let dir = std::env::temp_dir().join("kosha-test-bm25-params-wand-parity");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-bm25-params-wand-parity-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let and_manifest = mk_wand_corpus(&dir.join("and"), &ns.0, 600);
         let or_manifest = mk_or_corpus(&dir.join("or"), &ns.0, 600);
@@ -31649,8 +32179,11 @@ mod tests {
         // --bm25-k1/--bm25-b) keeps scoring with them when the request
         // says nothing, and a request that sets only one parameter takes
         // the other from the segment.
-        let dir = std::env::temp_dir().join("kosha-test-bm25-segment-fallback");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-bm25-segment-fallback-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let seg_dir = dir.join(&ns.0).join("s1");
         let mut w = SegmentWriter::new(SegmentId("s1".into()), seg_dir);
@@ -31725,8 +32258,11 @@ mod tests {
 
     #[test]
     fn out_of_range_bm25_params_are_rejected() {
-        let dir = std::env::temp_dir().join("kosha-test-bm25-validation");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-bm25-validation-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let manifest = mk_wand_corpus(&dir, &ns.0, 20);
         let searcher = Searcher::new(dir.clone());
@@ -31771,8 +32307,11 @@ mod tests {
         // the corresponding slice of an unbounded query — proving the
         // per-segment top-`from + max_results` bound and the block pruning
         // don't starve deep pagination.
-        let dir = std::env::temp_dir().join("kosha-test-wand-deep-page");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-wand-deep-page-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let manifest = mk_wand_corpus(&dir, &ns.0, 600);
         let searcher = Searcher::new(dir.clone());
@@ -31817,8 +32356,11 @@ mod tests {
         // the correct outcome for data needing repair. The corpus is small
         // enough that blobs stay under the KIZC compression threshold, so
         // the test can corrupt raw span bytes in place.
-        let dir = std::env::temp_dir().join("kosha-test-corrupt-fail-closed");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-corrupt-fail-closed-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let seg_dir = dir.join(&ns.0).join("s1");
         let mut w = SegmentWriter::new(SegmentId("s1".into()), seg_dir.clone());
@@ -31933,8 +32475,11 @@ mod tests {
         // eviction looks like) must surface as a hard error the server can
         // react to (invalidate presence caches, rehydrate, retry) — never
         // as a silent zero-term result.
-        let dir = std::env::temp_dir().join("kosha-test-evicted-blob");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-evicted-blob-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let seg_dir = dir.join(&ns.0).join("s1");
         let mut w = SegmentWriter::new(SegmentId("s1".into()), seg_dir.clone());
@@ -31998,8 +32543,11 @@ mod tests {
         // identical BM25 score), and doc_ids are assigned in REVERSE of
         // insertion order so "first k inserted" ≠ "k smallest doc_ids" —
         // a first-come tie policy fails this test, doc_id tiebreak passes.
-        let dir = std::env::temp_dir().join("kosha-test-wand-tie-parity");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-wand-tie-parity-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let n = 300;
         let seg_dir = dir.join(&ns.0).join("s1");
@@ -32062,8 +32610,11 @@ mod tests {
     fn multi_term_wand_absent_term_requires_all_terms() {
         // Bloom pruning and exact TOC checks must agree: an AND query
         // with an absent required term is empty on both scoring paths.
-        let dir = std::env::temp_dir().join("kosha-test-wand-absent-term");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-wand-absent-term-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let manifest = mk_wand_corpus(&dir, &ns.0, 200);
         let seg_dir = dir.join(&ns.0).join("s1");
@@ -32134,8 +32685,11 @@ mod tests {
         // this test only checks the *observable* result (parity with the
         // legacy path), not the internal probe order, since that ordering
         // is a perf detail, not a contract.
-        let dir = std::env::temp_dir().join("kosha-test-wand-skewed-df");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-wand-skewed-df-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let n = 2000;
         let needle_docs = [5usize, 15, 25];
@@ -32220,8 +32774,11 @@ mod tests {
     fn multi_term_wand_disjoint_terms_yield_zero_hits() {
         // Both terms present in the segment but never in the same doc: the
         // leapfrog join must exhaust without fabricating an intersection.
-        let dir = std::env::temp_dir().join("kosha-test-wand-disjoint");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-wand-disjoint-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let seg_dir = dir.join(&ns.0).join("s1");
         let mut w = SegmentWriter::new(SegmentId("s1".into()), seg_dir);
@@ -32266,8 +32823,11 @@ mod tests {
 
     #[test]
     fn and_missing_a_term_is_empty_even_without_a_bloom_filter() {
-        let dir = std::env::temp_dir().join("kosha-and-missing-no-bloom");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-and-missing-no-bloom-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let manifest = mk_wand_corpus(&dir, &ns.0, 60);
         let path = dir.join("test/s1/footer.json");
@@ -32296,8 +32856,11 @@ mod tests {
 
     #[test]
     fn deletes_with_custom_sort_preserve_full_candidate_order() {
-        let dir = std::env::temp_dir().join("kosha-deleted-sort-parity");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-deleted-sort-parity-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let manifest = mk_or_corpus(&dir, &ns.0, 600);
         let searcher = Searcher::new(dir.clone());
@@ -32327,8 +32890,11 @@ mod tests {
 
     #[test]
     fn deleted_wand_single_and_or_match_exhaustive_scoring() {
-        let dir = std::env::temp_dir().join("kosha-deleted-wand-parity");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-deleted-wand-parity-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let manifest = mk_or_corpus(&dir, &ns.0, 1200);
         let searcher = Searcher::new(dir.clone());
@@ -32369,8 +32935,11 @@ mod tests {
     #[test]
     fn multi_term_wand_tombstones_match_exact_full_path() {
         // Deleted hits are excluded before WAND counting and scoring.
-        let dir = std::env::temp_dir().join("kosha-test-wand-tombstone");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-wand-tombstone-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let manifest = mk_wand_corpus(&dir, &ns.0, 60);
         let searcher = Searcher::new(dir.clone());
@@ -32404,8 +32973,11 @@ mod tests {
         // Issue #37: scoring must accumulate score-only candidates and clone
         // fields only for the returned page. Correctness check: many hits,
         // small max_results, full total_hits, and page docs still carry fields.
-        let dir = std::env::temp_dir().join("kosha-test-deferred-materialize");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-deferred-materialize-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let seg_dir = dir.join(&ns.0).join("s1");
         let mut w = SegmentWriter::new(SegmentId("s1".into()), seg_dir);
@@ -32470,8 +33042,11 @@ mod tests {
 
     #[test]
     fn field_sort_still_works_with_deferred_materialization() {
-        let dir = std::env::temp_dir().join("kosha-test-deferred-field-sort");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-deferred-field-sort-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let seg_dir = dir.join(&ns.0).join("s1");
         let mut w = SegmentWriter::new(SegmentId("s1".into()), seg_dir);
@@ -32583,8 +33158,11 @@ mod tests {
         // a correct sort-by-custodian. Confirmed this test actually
         // catches the bug: temporarily inverted the `wanted` filter in
         // `build_sort_value_maps` and watched it fail, then reverted.
-        let dir = std::env::temp_dir().join("kosha-test-sort-wanted-filter");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-sort-wanted-filter-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let seg_dir = dir.join(&ns.0).join("s1");
         let mut w = SegmentWriter::new(SegmentId("s1".into()), seg_dir);
@@ -32694,8 +33272,11 @@ mod tests {
 
     #[test]
     fn search_after_by_id_paginates() {
-        let dir = std::env::temp_dir().join("kosha-test-search-after");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-search-after-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let seg_dir = dir.join(&ns.0).join("s1");
         let mut w = SegmentWriter::new(SegmentId("s1".into()), seg_dir);
@@ -32844,8 +33425,11 @@ mod tests {
         // never exceeds `effective_k`) returns, in the same order, with
         // the same `total_hits` — proving the cut doesn't reorder or drop
         // the wrong candidates.
-        let dir = std::env::temp_dir().join("kosha-test-filtered-topk-slice");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-filtered-topk-slice-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let seg_dir = dir.join(&ns.0).join("s1");
         let mut w = SegmentWriter::new(SegmentId("s1".into()), seg_dir);
@@ -32927,8 +33511,11 @@ mod tests {
         // that reduces to plain doc_id ascending. A cut that ignores the
         // tie-break (e.g. an unordered `select_nth_unstable_by` on score
         // alone) can arbitrarily keep the wrong subset of tied docs.
-        let dir = std::env::temp_dir().join("kosha-test-filtered-topk-ties");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-filtered-topk-ties-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let seg_dir = dir.join(&ns.0).join("s1");
         let mut w = SegmentWriter::new(SegmentId("s1".into()), seg_dir);
@@ -32998,8 +33585,11 @@ mod tests {
     /// for the regression test covering that failure mode directly.
     #[test]
     fn bool_must_term_filter_matches_bare_term_filter() {
-        let dir = std::env::temp_dir().join("kosha-test-bool-must-term-parity");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-bool-must-term-parity-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let seg_dir = dir.join(&ns.0).join("s1");
         let mut w = SegmentWriter::new(SegmentId("s1".into()), seg_dir);
@@ -33066,8 +33656,11 @@ mod tests {
 
     #[test]
     fn filter_keeps_hits_across_segments() {
-        let dir = std::env::temp_dir().join("kosha-test-filter-multiseg");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-filter-multiseg-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
 
         for (seg, doc_id, matter) in [("s1", "a", "m1"), ("s2", "b", "m1"), ("s3", "c", "m2")] {
@@ -33188,8 +33781,11 @@ mod tests {
     /// identical across many repeated queries.
     #[test]
     fn parallel_segment_scoring_is_deterministic_across_many_segments() {
-        let dir = std::env::temp_dir().join("kosha-test-parallel-determinism");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-parallel-determinism-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
 
         let seg_count = 24;
@@ -33281,8 +33877,11 @@ mod tests {
 
     #[test]
     fn legacy_footer_without_blooms_still_searches() {
-        let dir = std::env::temp_dir().join("kosha-test-filter-legacy-footer");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-filter-legacy-footer-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let seg_dir = dir.join(&ns.0).join("s1");
         let mut w = SegmentWriter::new(SegmentId("s1".into()), seg_dir.clone());
@@ -34184,7 +34783,11 @@ mod columnar_eval_differential_tests {
             (0..6000).collect::<Vec<u32>>(),
         ] {
             let mut got = Vec::new();
-            for_each_wanted_entry(&docs, &wanted, |wi, i| got.push((wanted[wi], i)));
+            for_each_wanted_entry(
+                kosha_segment::filter_columns::ColumnDocs::Listed(&docs),
+                &wanted,
+                |wi, i| got.push((wanted[wi], i)),
+            );
             let want: Vec<(u32, usize)> = docs
                 .iter()
                 .enumerate()
@@ -34495,7 +35098,10 @@ mod corpus_stats_tests {
     }
 
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("kosha-test-corpus-stats-{name}"));
+        let dir = std::env::temp_dir().join(format!(
+            "kosha-test-corpus-stats-{name}-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         dir
     }
@@ -41002,7 +41608,8 @@ mod prefix_filter_tests {
     ];
 
     fn corpus(name: &str) -> (std::path::PathBuf, NamespaceId, Manifest) {
-        let dir = std::env::temp_dir().join(format!("kosha-test-prefix-{name}"));
+        let dir =
+            std::env::temp_dir().join(format!("kosha-test-prefix-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let ns = NamespaceId("test".into());
         let mut segments = Vec::new();
@@ -45316,6 +45923,17 @@ mod filtered_knn_tests {
         assert_eq!(filtered_knn_budget(100, Some(0.001)), 800, "capped at 8x");
         assert_eq!(filtered_knn_budget(100, Some(0.0)), 100);
     }
+
+    #[test]
+    fn filtered_f32_budget_stays_under_the_max_cap() {
+        // 5% of 168,558 centroids = 8,428; 8x for a broad filter was 67k.
+        assert_eq!(filtered_f32_knn_budget(100, 168_558, Some(0.1)), 20_000);
+        assert_eq!(filtered_f32_knn_budget(100, 168_558, None), 8_428);
+        // a small namespace still widens as before
+        assert_eq!(filtered_f32_knn_budget(100, 1_000, Some(0.5)), 200);
+        // an explicit request above the cap is honored
+        assert_eq!(filtered_f32_knn_budget(30_000, 168_558, Some(0.1)), 30_000);
+    }
 }
 
 /// A custom sort reads its keys only for the hits that can still make the
@@ -47419,6 +48037,107 @@ mod unseen_bm25_pruning_tests {
         };
         let cs_res = searcher.complete(&ns, &manifest, &cs_req, None).unwrap();
         assert!(cs_res.completions.is_empty());
+    }
+
+    /// Completion weights read from sparse, multi-valued weight columns
+    /// with NaN/inf (float first, else integer, else 0, last value per
+    /// doc) over a segment spanning several roaring containers, against a
+    /// brute-force reference (OS3: weights are walked per term, not looked
+    /// up per doc).
+    #[test]
+    fn complete_weights_match_a_per_doc_reference_on_sparse_columns() {
+        use kosha_core::{CompleteRequest, CompleteWeightAgg, Field, SegmentId};
+        use kosha_segment::SegmentWriter;
+
+        const N: u32 = 140_000;
+        let dir = tempfile::tempdir().unwrap();
+        let ns = NamespaceId("weights".into());
+        let seg = SegmentId("s0".into());
+        let mut w = SegmentWriter::new(seg.clone(), dir.path().join(&ns.0).join(&seg.0))
+            .with_filters_write_version(2);
+        // Per doc: (term, float values, int values).
+        let mut docs: Vec<(String, Vec<f64>, Vec<i64>)> = Vec::new();
+        for d in 0..N {
+            let term = if d < 90 && d % 3 == 0 {
+                format!("u{d:03}")
+            } else {
+                format!("t{:02}", (d * 7) % 40)
+            };
+            let floats: Vec<f64> = match d % 11 {
+                0..=2 => vec![],
+                3 => vec![f64::NAN],
+                4 => vec![1.5, f64::INFINITY],
+                5 => vec![f64::INFINITY, 2.25],
+                6 if (60_000..80_000).contains(&d) => vec![],
+                _ => vec![(d % 97) as f64 / 4.0],
+            };
+            let ints: Vec<i64> = match d % 5 {
+                0 => vec![],
+                1 => vec![(d % 13) as i64, (d % 17) as i64],
+                _ => vec![(d % 23) as i64 - 5],
+            };
+            let mut fields = vec![Field::keyword("name", term.clone())];
+            fields.extend(floats.iter().map(|&v| Field::float_val("score", v)));
+            fields.extend(ints.iter().map(|&v| Field::integer("score", v)));
+            w.add_document(DocumentId(format!("d{d}")), fields);
+            docs.push((term, floats, ints));
+        }
+        let footer = w.finalize(Bm25Params::default()).unwrap();
+        let manifest = Manifest {
+            version: 1,
+            segments: vec![ManifestEntry {
+                segment_id: seg,
+                doc_count: footer.doc_count,
+                size_bytes: None,
+                time_bounds: None,
+                inverted_prefix_index: false,
+            }],
+            ..Default::default()
+        };
+        let searcher = Searcher::new(dir.path().to_path_buf());
+        let weight = |floats: &[f64], ints: &[i64]| -> f64 {
+            match (floats.last(), ints.last()) {
+                (Some(v), _) if v.is_finite() => *v,
+                (_, Some(i)) => *i as f64,
+                _ => 0.0,
+            }
+        };
+        for agg in [CompleteWeightAgg::Max, CompleteWeightAgg::Sum] {
+            for prefix in ["t", "u"] {
+                let mut want: HashMap<String, (f64, u64)> = HashMap::new();
+                for (term, floats, ints) in docs.iter().filter(|d| d.0.starts_with(prefix)) {
+                    let wt = weight(floats, ints);
+                    let e = want.entry(term.clone()).or_insert((f64::NAN, 0));
+                    e.0 = if e.1 == 0 {
+                        wt
+                    } else if matches!(agg, CompleteWeightAgg::Max) {
+                        if wt > e.0 {
+                            wt
+                        } else {
+                            e.0
+                        }
+                    } else {
+                        e.0 + wt
+                    };
+                    e.1 += 1;
+                }
+                let req = CompleteRequest {
+                    field: "name".into(),
+                    prefix: prefix.into(),
+                    weight_field: Some("score".into()),
+                    weight_agg: agg,
+                    size: 100,
+                    case_insensitive: false,
+                    filter: None,
+                };
+                let res = searcher.complete(&ns, &manifest, &req, None).unwrap();
+                assert_eq!(res.completions.len(), want.len(), "{prefix} {agg:?}");
+                for c in &res.completions {
+                    let (wt, n) = want[&c.value];
+                    assert_eq!((c.weight, c.doc_count), (wt, n), "{} {agg:?}", c.value);
+                }
+            }
+        }
     }
 
     fn make_synonym_set(name: &str, rules: &[&str]) -> Arc<kosha_core::SynonymSet> {
