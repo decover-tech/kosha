@@ -213,7 +213,7 @@ impl DictSpanHydrator {
             plan
         };
 
-        let plans: Vec<SegmentPlan> = if segments.len() > 1 {
+        let plans: Vec<SegmentPlan> = if crate::plan_in_parallel(segments.len()) {
             segments.par_iter().enumerate().map(plan_segment).collect()
         } else {
             segments.iter().enumerate().map(plan_segment).collect()
@@ -499,7 +499,7 @@ pub fn hydrate_pipelined(
         })
     };
 
-    let steps: Vec<PlanStep> = if segments.len() > 1 {
+    let steps: Vec<PlanStep> = if crate::plan_in_parallel(segments.len()) {
         segments.into_par_iter().enumerate().map(plan_one).collect()
     } else {
         segments.into_iter().enumerate().map(plan_one).collect()

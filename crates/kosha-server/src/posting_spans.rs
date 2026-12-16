@@ -292,7 +292,7 @@ impl PostingSpanHydrator {
             plan
         };
 
-        let plans: Vec<SegmentPlan> = if segments.len() > 1 {
+        let plans: Vec<SegmentPlan> = if crate::plan_in_parallel(segments.len()) {
             segments.par_iter().enumerate().map(plan_segment).collect()
         } else {
             segments.iter().enumerate().map(plan_segment).collect()

@@ -9,6 +9,7 @@ pub mod reorder;
 pub mod span_cache;
 mod span_filter;
 pub mod stream_input;
+pub mod term_maxima;
 mod token_filter;
 pub use inverted_prefix::{
     blocked_inverted_prefix_bytes, inverted_prefix_block_spans, is_blocked_inverted_local,
@@ -126,6 +127,9 @@ pub struct SegmentWriter {
     /// Uncompressed target size per dictionary block when
     /// `inverted_prefix_index` is enabled.
     dict_block_target_bytes: usize,
+    /// `Some(head terms)`: write [`term_maxima::TERM_MAXIMA_FILE`] (G5b).
+    /// See [`term_maxima::head_terms_from_env`]; off by default.
+    term_maxima_head_terms: Option<usize>,
     /// Sorted posting runs spilled so far, oldest (lowest doc_seq) first.
     runs: Vec<PathBuf>,
     /// First I/O error from streaming in `add_document`, which can't return
@@ -323,6 +327,7 @@ impl SegmentWriter {
             posting_blob_shards: POSTING_BLOB_SHARDS,
             inverted_prefix_index: InvertedPrefixMode::from_env().should_write(false),
             dict_block_target_bytes: DEFAULT_DICT_BLOCK_TARGET_BYTES,
+            term_maxima_head_terms: term_maxima::head_terms_from_env(),
             runs: Vec::new(),
             io_error: None,
             finalized: false,
@@ -431,6 +436,14 @@ impl SegmentWriter {
     /// (`KOSHA_INVERTED_PREFIX_INDEX`).
     pub fn with_inverted_prefix_index(mut self, enabled: bool) -> Self {
         self.inverted_prefix_index = enabled;
+        self
+    }
+
+    /// Override [`term_maxima::TERM_MAXIMA_FILE`] emission (G5b): `Some(n)`
+    /// writes the sidecar with up to `n` head terms, `None` writes none.
+    /// Production writers follow `KOSHA_SEGMENT_TERM_MAXIMA` (off).
+    pub fn with_term_maxima(mut self, head_terms: Option<usize>) -> Self {
+        self.term_maxima_head_terms = head_terms;
         self
     }
 
@@ -1456,6 +1469,17 @@ impl SegmentWriter {
             term_spill_limit(self.build_memory_bytes),
         );
 
+        // Term maxima sidecar (G5b): only for skip-table formats (v5+, whose
+        // blocks carry the summaries the query side bounds with) and not
+        // for two-tier segments, whose ceilings are never computed.
+        let mut term_maxima = self
+            .term_maxima_head_terms
+            .filter(|_| fraction.is_none() && write_version >= SKIP_SPLIT_INVERTED_VERSION)
+            .map(term_maxima::TermMaximaBuilder::new);
+        if term_maxima.is_some() {
+            encoder.collect_block_summaries();
+        }
+
         let mut merger = TermMerger::new(sources)?;
         while let Some(term) = merger.next_term(&mut encoder, &self.field_lengths)? {
             let blob_id = posting_blob_id_for_term(&term);
@@ -1541,7 +1565,14 @@ impl SegmentWriter {
                 blob.write_all(&span)?;
                 span.len() as u64
             } else {
-                encoder.finish(blob)?
+                let df = encoder.count;
+                let len = encoder.finish(blob)?;
+                if let (Some(builder), Some(blocks)) =
+                    (term_maxima.as_mut(), encoder.block_summaries())
+                {
+                    builder.add_term(&term, df, blocks);
+                }
+                len
             };
             let encoded_len = u32::try_from(encoded_len).map_err(|_| {
                 KoshaError::Io(std::io::Error::other(format!(
@@ -1563,6 +1594,12 @@ impl SegmentWriter {
             ));
         }
         drop(encoder);
+        if let Some(builder) = term_maxima.filter(|b| !b.is_empty()) {
+            self.backend.write(
+                term_maxima::TERM_MAXIMA_FILE,
+                &builder.encode(&self.segment_id.0),
+            )?;
+        }
 
         // Every term is in `pool` exactly once, sorted (no duplicates).
         // Per-field keys stay out of the bloom: each is also a combined
@@ -5833,6 +5870,9 @@ struct TermEncoder {
     buffered_deltas: usize,
     has_positions: Option<bool>,
     explicit_position_counts: bool,
+    /// `Some`: the current term's block summaries `(max_tf, min_fl)`, as
+    /// written to its skip entries, for the term-maxima sidecar (G5b).
+    block_summaries: Option<Vec<(u32, u32)>>,
 }
 
 impl TermEncoder {
@@ -5856,10 +5896,25 @@ impl TermEncoder {
             buffered_deltas: 0,
             has_positions: None,
             explicit_position_counts: false,
+            block_summaries: None,
         }
     }
 
+    /// Record every block's skip-entry summary (G5b); read them with
+    /// [`Self::block_summaries`] after [`Self::finish`].
+    fn collect_block_summaries(&mut self) {
+        self.block_summaries = Some(Vec::new());
+    }
+
+    /// The last finished term's block summaries, when collected.
+    fn block_summaries(&mut self) -> Option<&mut Vec<(u32, u32)>> {
+        self.block_summaries.as_mut()
+    }
+
     fn start_term(&mut self, term: &str) {
+        if let Some(blocks) = self.block_summaries.as_mut() {
+            blocks.clear();
+        }
         // Norms and NUL-containing analyzer tokens can share a key, so
         // tf is not a position count for every posting on these keys.
         self.explicit_position_counts =
@@ -6013,14 +6068,15 @@ impl TermEncoder {
             (self.scoring.len() - self.block_start) as u32,
         );
         put_var_u32(&mut self.skip, self.block_max_tf);
-        put_var_u32(
-            &mut self.skip,
-            if self.block_min_fl == u32::MAX {
-                0
-            } else {
-                self.block_min_fl
-            },
-        );
+        let min_fl = if self.block_min_fl == u32::MAX {
+            0
+        } else {
+            self.block_min_fl
+        };
+        put_var_u32(&mut self.skip, min_fl);
+        if let Some(blocks) = self.block_summaries.as_mut() {
+            blocks.push((self.block_max_tf, min_fl));
+        }
         self.in_block = 0;
     }
 
