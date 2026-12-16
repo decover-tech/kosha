@@ -4047,6 +4047,9 @@ struct SegmentShape {
     /// The footer's analysis chains (#220): which terms the query reads as
     /// in this segment.
     analysis: Option<kosha_core::analysis::SegmentAnalysis>,
+    /// The footer's per-field index (#249): each field's statistics, for
+    /// per-field ceilings (`field_segment_ceiling`). `None` before #249.
+    field_index: Option<kosha_core::FieldIndex>,
 }
 
 /// One term's score-ceiling inputs in one segment.
@@ -6401,7 +6404,7 @@ fn score_composite(
     rejected: &dyn Fn(u32) -> bool,
     filter_set: &FilterSetFn<'_>,
     span_fetch: Option<VectorSpanFetch<'_>>,
-    top_k: Option<usize>,
+    top_k: Option<FieldTopK<'_>>,
 ) -> Result<DocScores, KoshaError> {
     let (combine, clauses) = composite.parts();
     if combine == kosha_core::RankCombine::Sum && composite.all_bm25() {
@@ -6472,6 +6475,206 @@ fn score_composite(
     Ok(out)
 }
 
+/// The exact top `k` a field query's OR (or an all-BM25 composite sum)
+/// may stop at (#731), with the namespace-wide floor it may also prune
+/// against (#248) and where to count the documents it scored.
+#[derive(Clone, Copy)]
+struct FieldTopK<'a> {
+    k: usize,
+    global: Option<&'a GlobalWandFloor>,
+    docs_scored: &'a AtomicUsize,
+}
+
+/// Factor a score ceiling summed from `terms` non-negative parts is
+/// multiplied by before it is compared with a floor (prune strictly
+/// below): a document's score adds the same parts in another order, and
+/// two orders of a sum of `n` non-negative doubles differ by at most
+/// `(n - 1) · ε · Σ` (Higham, ch. 4; ε = `f64::EPSILON` = 2 · unit
+/// roundoff). `2 · (n + 1) · ε` covers that and the rounding of the
+/// multiplication itself, so a scored document can never exceed it.
+fn ceiling_margin(terms: usize) -> f64 {
+    1.0 + 2.0 * (terms as f64 + 1.0) * f64::EPSILON
+}
+
+/// Whether a request is one of the per-field shapes (a `fields` query or
+/// a composite `rank_by`) that rank through `score_field_query` /
+/// `score_composite` rather than the combined-index WAND paths.
+fn is_field_shaped(query: &SearchQuery) -> bool {
+    query.composite_rank().is_some() || !query.fields.is_empty()
+}
+
+/// Whether a per-field shape may share the namespace-wide top-k floor and
+/// skip segments by their score ceiling (#248 for field queries): the
+/// conditions of [`field_wand_eligible`], no synonyms, and either a
+/// composite `rank_by` (an OR over its clauses) or an OR `fields` query
+/// with text. An AND `fields` query is left out: a skipped segment still
+/// reports its exact count, and only the union is counted cheaply.
+fn field_floor_eligible(query: &SearchQuery, analysis: &QueryAnalysis) -> bool {
+    field_wand_eligible(query)
+        && !analysis.has_active_synonyms()
+        && match query.composite_rank() {
+            Some(_) => true,
+            None => {
+                !query.fields.is_empty()
+                    && analysis.has_text()
+                    && analysis.fields().is_some()
+                    && query.operator == Some(kosha_core::QueryOperator::Or)
+            }
+        }
+}
+
+/// One segment's score ceiling for a per-field shape: no document of the
+/// segment scores above it. The single place that turns per-key inputs
+/// into a segment ceiling, so they can come from anywhere (today the
+/// ceiling cache's `TermCeiling`s; later per-segment maxima kept outside
+/// the segment).
+///
+/// `ceiling_of(key)` answers for one per-field key (`field_term_key`) in
+/// this segment. A list scores at most `boost × BM25(max_tf, df, 0)`:
+/// BM25 grows with tf and falls with length, and per-field postings carry
+/// no lengths in their block summaries (`min_field_length` 0), which is
+/// also the ceiling `max_score_union` uses. A filter clause adds at most
+/// its weight. `+∞` (never skip) when the bound is not provable here: a
+/// segment without per-field indexes (it scores from the combined index,
+/// or not at all), an `_all` field, or a key with no stored summary.
+fn field_segment_ceiling(
+    query: &SearchQuery,
+    analysis: &QueryAnalysis,
+    shape: &SegmentShape,
+    corpus: Option<&Arc<CorpusStats>>,
+    ceiling_of: &dyn Fn(&str) -> TermCeiling,
+) -> f64 {
+    let Some(ref field_index) = shape.field_index else {
+        return f64::INFINITY;
+    };
+    let params = query.bm25_params.resolve(&shape.bm25_params);
+    let mut parts = 0usize;
+    // `boost × BM25` ceilings of one group's lists, summed; `None` = +∞.
+    let mut group = |child: &QueryAnalysis, fields: &[FieldBoost]| -> Option<f64> {
+        let mut sum = 0.0;
+        for field in fields {
+            if field.is_all() {
+                return None;
+            }
+            // A field the segment has no token in reads no keys.
+            let Some(stats) = field_index.fields.get(&field.field) else {
+                continue;
+            };
+            let scorer = Bm25Scorer::for_field(corpus, stats, &field.field, params.clone());
+            let reading = child.for_field(shape.analysis.as_ref(), &field.field);
+            for (term, _) in &reading.positioned {
+                parts += 1;
+                let key = field_term_key(&field.field, term);
+                match ceiling_of(&key) {
+                    TermCeiling::Absent => {}
+                    TermCeiling::Unknown => return None,
+                    TermCeiling::Frontier { df, pairs } => {
+                        let max_tf = pairs.iter().map(|&(tf, _)| tf).max().unwrap_or(0);
+                        let df = scorer.doc_frequency(&key, df);
+                        sum += field.boost * scorer.score_term(max_tf, df, 0);
+                    }
+                }
+            }
+        }
+        Some(sum)
+    };
+    let ceiling = match query.composite_rank() {
+        Some(composite) => {
+            let (combine, _) = composite.parts();
+            let mut values: Vec<f64> = Vec::new();
+            for (child, fields) in analysis.composite() {
+                match group(child, fields) {
+                    Some(value) => values.push(value),
+                    None => return f64::INFINITY,
+                }
+            }
+            for (_, weight) in composite.filter_clauses() {
+                parts += 1;
+                values.push(weight);
+            }
+            match combine {
+                kosha_core::RankCombine::Sum => values.iter().sum(),
+                kosha_core::RankCombine::Max => values.iter().copied().fold(0.0, f64::max),
+            }
+        }
+        None => match analysis.fields().and_then(|fields| group(analysis, fields)) {
+            Some(value) => value,
+            None => return f64::INFINITY,
+        },
+    };
+    if ceiling.is_nan() {
+        return f64::INFINITY;
+    }
+    ceiling * ceiling_margin(parts)
+}
+
+/// The exact number of documents a per-field shape matches in a segment
+/// it skips by its ceiling: the union of every queried field list and
+/// every composite filter clause, less rejected and meta-less documents
+/// (what `score_field_query` / `score_composite` would have returned, and
+/// `seg_hits.len()` counted).
+fn count_field_union(
+    reader: &SegmentReader,
+    segment: &str,
+    groups: &[(&QueryAnalysis, &[FieldBoost])],
+    filter_sets: &[Arc<DocSet>],
+    rejected: &dyn Fn(u32) -> bool,
+) -> Result<usize, KoshaError> {
+    let doc_count = reader.doc_count() as usize;
+    let mut bits = vec![0u64; doc_count.div_ceil(64)];
+    let mut count = 0usize;
+    let mut add = |doc: u32| {
+        let d = doc as usize;
+        if d >= doc_count || rejected(doc) {
+            return;
+        }
+        let (word, mask) = (d >> 6, 1u64 << (d & 63));
+        if bits[word] & mask == 0 && reader.doc_meta(doc).is_some() {
+            bits[word] |= mask;
+            count += 1;
+        }
+    };
+    if let Some(field_index) = reader.field_index() {
+        let segment_analysis = reader.footer().analysis.as_ref();
+        let mut block: Vec<ScoringPosting> = Vec::with_capacity(SCORING_BLOCK_LEN);
+        for (analysis, fields) in groups {
+            for field in *fields {
+                if !field.is_all() && !field_index.fields.contains_key(&field.field) {
+                    continue;
+                }
+                let reading = analysis.for_field(segment_analysis, &field.field);
+                for (term, _) in &reading.positioned {
+                    let key = if field.is_all() {
+                        term.clone()
+                    } else {
+                        field_term_key(&field.field, term)
+                    };
+                    if let Some((_, postings)) = reader
+                        .read_scoring_postings_for_terms(std::slice::from_ref(&key))?
+                        .pop()
+                    {
+                        for_each_scoring_posting(&postings, &mut block, segment, |doc, _| {
+                            add(doc)
+                        })?;
+                    }
+                }
+            }
+        }
+        if !reader.is_tiered() && reader.take_blob_read_failure() {
+            return Err(KoshaError::CorruptSegment(format!(
+                "segment {segment}: posting blob unreadable for a present field term \
+                 (evicted or corrupt) — retry after rehydration"
+            )));
+        }
+    }
+    for set in filter_sets {
+        for doc in set.iter() {
+            add(doc);
+        }
+    }
+    Ok(count)
+}
+
 /// How one field of a field query is scored (`None`: the combined scorer
 /// and lengths, for `_all`).
 struct FieldScoring {
@@ -6496,11 +6699,12 @@ fn max_score_union(
         u32,
         kosha_segment::ScoringPostingsRef<'_>,
     )>,
-    k: usize,
+    top: FieldTopK<'_>,
     segment: &str,
     rejected: &dyn Fn(u32) -> bool,
     length_of: &dyn Fn(&FieldScoring, u32) -> Option<u32>,
 ) -> Result<DocScores, KoshaError> {
+    let k = top.k;
     let ceiling = |(field, scorer, df, postings): &(
         &FieldScoring,
         &Bm25Scorer,
@@ -6526,6 +6730,10 @@ fn max_score_union(
     for i in (0..bounded.len()).rev() {
         rest[i] = rest[i + 1] + bounded[i].0;
     }
+    // The namespace-wide floor (#248) is compared against a ceiling summed
+    // in another order than a document's score, so with the rounding
+    // margin of `ceiling_margin`; the local comparison is unchanged.
+    let margin = ceiling_margin(bounded.len());
     let mut scores = DocScores::default();
     let mut counted: HashSet<u32> = HashSet::new();
     let mut block: Vec<ScoringPosting> = Vec::with_capacity(SCORING_BLOCK_LEN);
@@ -6539,7 +6747,8 @@ fn max_score_union(
         } else {
             f64::NEG_INFINITY
         };
-        let prune = threshold > rest[i];
+        let global = top.global.map_or(f64::NEG_INFINITY, GlobalWandFloor::get);
+        let prune = threshold > rest[i] || global > rest[i] * margin;
         for_each_scoring_posting(postings, &mut block, segment, |doc_seq, tf| {
             if rejected(doc_seq) {
                 return;
@@ -6554,6 +6763,11 @@ fn max_score_union(
             *scores.entry(doc_seq).or_insert(0.0) +=
                 field.boost * scorer.score_term(tf, *df, length);
         })?;
+    }
+    // Explain's "wand" strategy means the namespace-wide floor was in use;
+    // the per-segment MaxScore cut alone is not reported as it.
+    if top.global.is_some() {
+        top.docs_scored.fetch_add(scores.len(), Ordering::Relaxed);
     }
     for doc_seq in counted {
         scores.entry(doc_seq).or_insert(0.0);
@@ -6783,7 +6997,7 @@ fn score_field_query(
     combined: &Bm25Scorer,
     rejected: &dyn Fn(u32) -> bool,
     span_fetch: Option<VectorSpanFetch<'_>>,
-    top_k: Option<usize>,
+    top_k: Option<FieldTopK<'_>>,
 ) -> Result<DocScores, KoshaError> {
     let Some(field_index) = reader.field_index() else {
         return Ok(DocScores::default());
@@ -6873,7 +7087,7 @@ fn score_field_query(
             None => reader.doc_meta(doc_seq).map(|meta| meta.field_length),
         }
     };
-    if let (kosha_core::QueryOperator::Or, Some(k)) = (operator, top_k.filter(|&k| k > 0)) {
+    if let (kosha_core::QueryOperator::Or, Some(top)) = (operator, top_k.filter(|t| t.k > 0)) {
         let mut lists = Vec::new();
         for (i, key) in slots.values().flatten() {
             if let Some((_, postings)) = reader
@@ -6893,7 +7107,7 @@ fn score_field_query(
                  (evicted or corrupt) — retry after rehydration"
             )));
         }
-        return max_score_union(lists, k, segment, rejected, &length_of);
+        return max_score_union(lists, top, segment, rejected, &length_of);
     }
     // Heterogeneous multi-language `AND` (#946): when fields in a group have
     // different stopword lists and therefore produce different non-empty slot
@@ -12032,6 +12246,7 @@ impl Searcher {
                         avg_field_length: footer.avg_field_length,
                         bm25_params: footer.bm25_params.clone(),
                         analysis: footer.analysis.clone(),
+                        field_index: footer.field_index.clone(),
                     })
                 });
                 let complete = shapes.iter().all(Option::is_some);
@@ -12055,11 +12270,23 @@ impl Searcher {
         // it with. `None` when there is no single reading: an unreadable
         // footer, or a mixed-analyzer segment, which never takes the WAND
         // path (its ceiling is then `+∞`).
+        //
+        // A per-field shape reads per-field keys instead: whichever keys
+        // `field_segment_ceiling` asks for in that segment.
+        let field_shaped = is_field_shaped(query);
         let segment_terms: Vec<Option<Vec<String>>> = ceilings
             .shapes
             .iter()
             .map(|shape| {
                 let shape = shape.as_ref()?;
+                if field_shaped {
+                    let keys = std::cell::RefCell::new(Vec::new());
+                    field_segment_ceiling(query, analysis, shape, corpus, &|key| {
+                        keys.borrow_mut().push(key.to_string());
+                        TermCeiling::Absent
+                    });
+                    return Some(keys.into_inner());
+                }
                 let readings = analysis.for_segment(shape.analysis.as_ref());
                 match readings.as_slice() {
                     [reading] => Some(reading.terms.clone()),
@@ -12104,13 +12331,16 @@ impl Searcher {
                     let mut out = vec![TermCeiling::Absent; missing.len()];
                     // The term bloom has no false negatives: a term it
                     // rules out is absent without opening the segment.
+                    // Per-field keys are not in the bloom (#249), so they
+                    // are always looked up.
                     let candidates: Vec<String> = missing
                         .iter()
                         .filter(|term| {
-                            footer
-                                .term_bloom
-                                .as_ref()
-                                .is_none_or(|bloom| bloom.may_contain(term))
+                            kosha_core::fields::is_field_key(term)
+                                || footer
+                                    .term_bloom
+                                    .as_ref()
+                                    .is_none_or(|bloom| bloom.may_contain(term))
                         })
                         .cloned()
                         .collect();
@@ -12185,6 +12415,11 @@ impl Searcher {
                 let (Some(shape), Some(terms)) = (shape, &segment_terms[index]) else {
                     return f64::INFINITY;
                 };
+                if field_shaped {
+                    return field_segment_ceiling(query, analysis, shape, corpus, &|key| {
+                        known[key][index].clone()
+                    });
+                }
                 let scorer = shape_scorer(
                     query,
                     shape.doc_count,
@@ -12610,8 +12845,34 @@ impl Searcher {
         } else {
             None
         };
-        let field_top_k = (!analysis.has_active_synonyms() && field_wand_eligible(query))
-            .then(|| query.from.saturating_add(query.max_results));
+        let field_top_k =
+            (!analysis.has_active_synonyms() && field_wand_eligible(query)).then(|| FieldTopK {
+                k: query.from.saturating_add(query.max_results),
+                global: shared_wand.map(|w| w.floor),
+                docs_scored: &open_stats.wand_docs_scored,
+            });
+        // A per-field shape on a segment whose ceiling is already below the
+        // namespace-wide floor (#248): `shared_wand` is only set for one
+        // when `field_floor_eligible` holds, with the ceiling from
+        // `field_segment_ceiling`. A tiered segment never has a finite one.
+        let field_floor_skip = shared_wand.is_some_and(|w| {
+            is_field_shaped(query) && !reader.is_tiered() && w.segment_upper_bound < w.floor.get()
+        });
+        let field_skip_output = |total_hits: usize| {
+            open_stats
+                .wand_segments_skipped
+                .fetch_add(1, Ordering::Relaxed);
+            LexicalStep::Early(SegmentOutput {
+                candidates: Vec::new(),
+                vector_candidates: Vec::new(),
+                aggs: HashMap::new(),
+                total_hits,
+                hits_capped: false,
+                prefix_expansions_truncated: false,
+                knn_segment_degraded: None,
+                knn_failed_segment: None,
+            })
+        };
 
         // Pure count-only OR / wildcard query (size=0, no aggs/knn/cursor/rank_by):
         // union posting doc_ids into a tiny L1-resident bitset instead of computing
@@ -12697,6 +12958,21 @@ impl Searcher {
             }
 
             if let Some(composite) = query.composite_rank() {
+                if field_floor_skip {
+                    let groups: Vec<(&QueryAnalysis, &[FieldBoost])> = analysis
+                        .composite()
+                        .iter()
+                        .map(|(child, fields)| (child, fields.as_slice()))
+                        .collect();
+                    let mut sets = Vec::new();
+                    for (filter, _) in composite.filter_clauses() {
+                        let key = serde_json::to_string(filter).map_err(KoshaError::Serde)?;
+                        sets.push(reader.filter_set(&key, filter)?);
+                    }
+                    let total =
+                        count_field_union(&reader, &entry.segment_id.0, &groups, &sets, &rejected)?;
+                    return Ok(field_skip_output(total));
+                }
                 seg_hits = score_composite(
                     &reader,
                     &entry.segment_id.0,
@@ -12711,6 +12987,11 @@ impl Searcher {
                     field_top_k,
                 )?;
                 seg_hits.retain(|&doc_seq, _| reader.doc_meta(doc_seq).is_some());
+                // The merge path (filter clauses, `max`) scores every match
+                // of a segment it does not skip: that is not counted as WAND
+                // scoring, so explain reports "wand" for it only when the
+                // shared floor skipped a segment. (The floor is published
+                // after the top-k cut, below.)
             } else if let Some(ref fuzzy) = query.fuzzy {
                 let scored = score_fuzzy_query(
                     &reader,
@@ -12776,6 +13057,16 @@ impl Searcher {
                 seg_hits = scored;
                 seg_hits.retain(|&doc_seq, _| reader.doc_meta(doc_seq).is_some());
             } else if let Some(fields) = field_query {
+                if field_floor_skip {
+                    let total = count_field_union(
+                        &reader,
+                        &entry.segment_id.0,
+                        &[(analysis, fields)],
+                        &[],
+                        &rejected,
+                    )?;
+                    return Ok(field_skip_output(total));
+                }
                 let scored = score_field_query(
                     &reader,
                     &entry.segment_id.0,
@@ -14859,6 +15150,24 @@ impl Searcher {
                         })
                 });
                 ranked.truncate(effective_k);
+            }
+            // A per-field shape under the namespace-wide floor (#248):
+            // publish this segment's `effective_k`-th best score, read off
+            // the cut just made. Each value is a document's exact score, or
+            // a 0 placeholder for one pruned below the floor
+            // (`max_score_union`), so it is a lower bound on `effective_k`
+            // real, accepted documents' scores, ranked as the merge ranks
+            // them. (The combined-index WAND paths publish their own and
+            // return early; the general path's scores are final too.)
+            if let Some(w) = shared_wand.filter(|_| is_field_shaped(query)) {
+                if effective_k > 0 && ranked.len() >= effective_k {
+                    w.floor.raise(
+                        ranked
+                            .iter()
+                            .map(|&(score, _)| score)
+                            .fold(f64::INFINITY, f64::min),
+                    );
+                }
             }
         }
 
@@ -17122,10 +17431,19 @@ impl Searcher {
         // top-k floor between them and visits segments best-ceiling first,
         // so the strongest segments raise the floor early and the rest
         // prune against it from their first block. See `GlobalWandFloor`.
+        //
+        // A per-field shape (a `fields` query or a composite `rank_by`)
+        // gates on its own conditions: `wand_eligible_query` does not look
+        // at `rank_by`, and its ceilings would read the empty `query_text`
+        // of a composite as a zero ceiling for every segment.
         let global_wand = self.global_wand.load(Ordering::Relaxed)
             && manifest.segments.len() > 1
             && !query_analysis.has_active_synonyms()
-            && wand_eligible_query(query, query_analysis.has_text());
+            && if is_field_shaped(query) {
+                field_floor_eligible(query, &query_analysis)
+            } else {
+                wand_eligible_query(query, query_analysis.has_text())
+            };
         phase_stats.wand_global_threshold = global_wand;
         let mut shared_outputs = None;
         let bound_open_stats = OpenStatsCollector::default();
@@ -49808,5 +50126,497 @@ mod unseen_bm25_pruning_tests {
             budgeted_of(&pruned),
             "pruned tie capping must match unpruned bit-for-bit"
         );
+    }
+}
+
+#[cfg(test)]
+mod field_floor_tests {
+    //! The namespace-wide top-k floor and segment skip for per-field shapes
+    //! (#248 for `fields` queries and composite `rank_by`): the request
+    //! shapes the Decover backend sends (`fields: [f]` OR, `sum` of
+    //! per-field BM25, `sum` of BM25 + filter boosts, `max` of BM25, `sum`
+    //! of filters) return exactly what the per-segment and the exhaustive
+    //! paths return — ids, scores, order, totals and relation.
+    use super::*;
+    use kosha_core::{DocumentId, Field, ManifestEntry, SegmentId, TotalHitsRelation};
+    use kosha_segment::SegmentWriter;
+    use std::path::PathBuf;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    const FIELDS: [&str; 4] = ["content__t", "title__t", "sender__t", "recipients__t"];
+    const VOCAB: [&str; 12] = [
+        "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota", "kappa",
+        "lambda", "mu",
+    ];
+
+    #[derive(Clone)]
+    struct Doc {
+        id: String,
+        texts: [String; 4],
+        matter: String,
+        len: usize,
+    }
+
+    /// Zipf-ish words; field lengths vary widely, and some fields are
+    /// often empty, so per-field statistics differ by segment.
+    fn words(rng: &mut Rng, max: usize) -> String {
+        let n = rng.below(max + 1);
+        (0..n)
+            .map(|_| {
+                let r = rng.below(1 << VOCAB.len());
+                let idx = (usize::BITS - 1 - (r | 1).leading_zeros()) as usize;
+                VOCAB[VOCAB.len() - 1 - idx]
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn corpus(rng: &mut Rng, n: usize) -> Vec<Doc> {
+        (0..n)
+            .map(|i| {
+                let texts = [words(rng, 60), words(rng, 8), words(rng, 2), words(rng, 6)];
+                let len = texts.iter().map(String::len).sum();
+                Doc {
+                    // Ids collide in score order often: ties exercise the
+                    // `(score desc, _id asc)` order.
+                    id: format!("d{:05}", i),
+                    texts,
+                    matter: format!("m{}", rng.below(4)),
+                    len,
+                }
+            })
+            .collect()
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("kosha-field-floor-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// One segment per group; `legacy` groups get no per-field index.
+    fn write(
+        dir: &std::path::Path,
+        groups: &[Vec<Doc>],
+        legacy: &[bool],
+    ) -> (Manifest, HashMap<String, (SegmentId, u32)>) {
+        let mut manifest = Manifest {
+            version: 1,
+            ..Default::default()
+        };
+        let mut locations = HashMap::new();
+        for (g, docs) in groups.iter().enumerate() {
+            let id = SegmentId(format!("s-{g:03}"));
+            let mut w = SegmentWriter::new(id.clone(), dir.join("ns").join(&id.0))
+                .with_field_index(!legacy[g]);
+            for (seq, doc) in docs.iter().enumerate() {
+                let mut fields: Vec<Field> = FIELDS
+                    .iter()
+                    .zip(&doc.texts)
+                    .filter(|(_, t)| !t.is_empty())
+                    .map(|(f, t)| Field::text(*f, t.clone()))
+                    .collect();
+                fields.push(Field::keyword("matter", doc.matter.clone()));
+                w.add_document(DocumentId(doc.id.clone()), fields);
+                locations.insert(doc.id.clone(), (id.clone(), seq as u32));
+            }
+            w.finalize(Bm25Params::default()).unwrap();
+            manifest.segments.push(ManifestEntry {
+                segment_id: id,
+                doc_count: docs.len() as u32,
+                size_bytes: None,
+                time_bounds: None,
+                inverted_prefix_index: false,
+            });
+        }
+        (manifest, locations)
+    }
+
+    fn bm25(field: &str, text: &str, weight: f64) -> serde_json::Value {
+        serde_json::json!({"bm25": {"field": field, "query": text}, "weight": weight})
+    }
+
+    fn matter_clause(m: &str, weight: f64) -> serde_json::Value {
+        serde_json::json!({"filter": {"term": {"matter": m}}, "weight": weight})
+    }
+
+    /// The backend's ranked shapes for `text` (names for messages).
+    fn shapes(rng: &mut Rng, text: &str) -> Vec<(&'static str, serde_json::Value)> {
+        let mut w = || [1.0, 1.0, 0.5, 2.0, 3.25][rng.below(5)];
+        let sum4: Vec<_> = FIELDS.iter().map(|f| bm25(f, text, 1.0)).collect();
+        let weighted: Vec<_> = FIELDS.iter().map(|f| bm25(f, text, w())).collect();
+        let mut boosts = sum4.clone();
+        boosts.extend(["m0", "m1", "m2", "m3"].map(|m| matter_clause(m, 1.0)));
+        let mut mixed = weighted.clone();
+        mixed.push(matter_clause("m2", 0.0));
+        mixed.push(matter_clause("m1", w()));
+        vec![
+            (
+                "A fields or",
+                serde_json::json!({"query_text": text, "fields": ["content__t"], "operator": "or"}),
+            ),
+            (
+                "A2 fields or boosted",
+                serde_json::json!({"query_text": text,
+                    "fields": ["content__t^2", "title__t"], "operator": "or"}),
+            ),
+            (
+                "B sum bm25",
+                serde_json::json!({"query_text": "", "rank_by": {"sum": sum4}}),
+            ),
+            (
+                "B2 sum content,title",
+                serde_json::json!({"query_text": "",
+                    "rank_by": {"sum": [bm25("content__t", text, 1.0), bm25("title__t", text, 1.0)]}}),
+            ),
+            (
+                "B3 weighted sum",
+                serde_json::json!({"query_text": "", "rank_by": {"sum": weighted.clone()}}),
+            ),
+            (
+                "C sum bm25 + filters",
+                serde_json::json!({"query_text": "", "rank_by": {"sum": boosts}}),
+            ),
+            (
+                "C2 weighted mixed",
+                serde_json::json!({"query_text": "", "rank_by": {"sum": mixed}}),
+            ),
+            (
+                "D max bm25",
+                serde_json::json!({"query_text": "",
+                    "rank_by": {"max": [bm25("content__t", text, 1.0), bm25("title__t", text, 1.0)]}}),
+            ),
+            (
+                "D2 max weighted",
+                serde_json::json!({"query_text": "", "rank_by": {"max": weighted}}),
+            ),
+            (
+                "E sum filters",
+                serde_json::json!({"query_text": "",
+                    "rank_by": {"sum": [matter_clause("m0", 1.0), matter_clause("m1", 2.0),
+                        matter_clause("m3", 1.0)]}}),
+            ),
+        ]
+    }
+
+    fn page(r: &SearchResult) -> Vec<(String, u64)> {
+        r.results
+            .iter()
+            .map(|d| (d.doc_id.0.clone(), d.score.to_bits()))
+            .collect()
+    }
+
+    /// Against the exhaustive scorer: the per-segment MaxScore path that
+    /// main already runs for these shapes sums a document's lists in
+    /// another order than the exhaustive `SlotUnion` does, so a score may
+    /// differ in its last bits (it does on main too: `same` holds between
+    /// the floor and main's per-segment path). Totals are exact; a score
+    /// within 1e-12 relative; ids equal except inside such a near-tie.
+    fn near(label: &str, a: &SearchResult, b: &SearchResult) {
+        const TOL: f64 = 1e-12;
+        assert_eq!(a.total_hits, b.total_hits, "{label}: total");
+        assert_eq!(
+            a.total_hits_relation, b.total_hits_relation,
+            "{label}: relation"
+        );
+        assert_eq!(a.results.len(), b.results.len(), "{label}: page size");
+        let close = |x: f64, y: f64| (x - y).abs() <= TOL * x.abs().max(1.0);
+        for (i, (x, y)) in a.results.iter().zip(&b.results).enumerate() {
+            assert!(
+                close(x.score, y.score),
+                "{label}: rank {i}: {:?} vs {:?}",
+                page(a),
+                page(b)
+            );
+            if x.doc_id != y.doc_id {
+                let tied = a
+                    .results
+                    .iter()
+                    .chain(&b.results)
+                    .filter(|d| close(d.score, x.score))
+                    .count();
+                assert!(
+                    tied > 2,
+                    "{label}: rank {i}: {:?} vs {:?}",
+                    page(a),
+                    page(b)
+                );
+            }
+        }
+    }
+
+    fn same(label: &str, a: &SearchResult, b: &SearchResult) {
+        assert_eq!(page(a), page(b), "{label}: page");
+        assert_eq!(a.total_hits, b.total_hits, "{label}: total");
+        assert_eq!(
+            a.total_hits_relation, b.total_hits_relation,
+            "{label}: relation"
+        );
+    }
+
+    /// Floor on vs per-segment floors (main's behaviour) vs the exhaustive
+    /// scorer, bit for bit, over random corpora split into many segments
+    /// (by length, so ceilings differ and segments are skipped), with
+    /// deletes, filters, a legacy segment, exact and capped totals and
+    /// page sizes up to 10,000.
+    #[test]
+    fn field_shapes_match_exhaustive_with_the_shared_floor() {
+        let ns = NamespaceId("ns".into());
+        let mut skipped_total = 0usize;
+        // Segments skipped per (shape family, filter, from > 0): each of A,
+        // B and D must have compared a skipped segment's `count_field_union`
+        // total against the per-segment and exhaustive totals in every
+        // combination.
+        let mut skipped_by: HashMap<(char, bool, bool), usize> = HashMap::new();
+        // `KOSHA_BENCH_FIELD_FLOOR_GOLDEN=<path>` writes every page, total and
+        // relation, to diff this branch against its parent commit.
+        let mut golden = std::env::var("KOSHA_BENCH_FIELD_FLOOR_GOLDEN")
+            .ok()
+            .map(|path| std::io::BufWriter::new(std::fs::File::create(path).unwrap()));
+        for seed in 1..=5u64 {
+            let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ seed.wrapping_mul(0xD1B5_4A32_D192_ED03));
+            let n = 1200 + rng.below(1500);
+            let mut docs = corpus(&mut rng, n);
+            let k_segs = 6 + rng.below(20);
+            if seed % 2 == 1 {
+                docs.sort_by_key(|d| d.len);
+            }
+            let per = docs.len().div_ceil(k_segs);
+            let groups: Vec<Vec<Doc>> = docs.chunks(per).map(|c| c.to_vec()).collect();
+            let legacy: Vec<bool> = (0..groups.len()).map(|g| seed == 4 && g == 1).collect();
+            let deleted: HashSet<String> = docs
+                .iter()
+                .filter(|_| rng.below(15) == 0)
+                .map(|d| d.id.clone())
+                .collect();
+            let dir = scratch(&format!("eq-{seed}"));
+            let (manifest, locations) = write(&dir, &groups, &legacy);
+            let mut tombstones: HashMap<SegmentId, HashSet<u32>> = HashMap::new();
+            for id in &deleted {
+                let (seg, seq) = &locations[id];
+                tombstones.entry(seg.clone()).or_default().insert(*seq);
+            }
+            let shared = Searcher::new(dir.clone());
+            let local = Searcher::new(dir.clone());
+            local.set_global_wand_threshold(false);
+            for text in [
+                "alpha",
+                "kappa",
+                "lambda mu",
+                "alpha beta",
+                "iota kappa lambda",
+                "mu mu",
+            ] {
+                for (name, body) in shapes(&mut rng, text) {
+                    for (from, max) in [
+                        (0, 1),
+                        (1, 1),
+                        (3, 2),
+                        (0, 10),
+                        (5, 10),
+                        (0, 100),
+                        (0, 1000),
+                        (0, 10000),
+                    ] {
+                        for filter in [false, true] {
+                            for capped in [false, true] {
+                                let mut q: SearchQuery =
+                                    serde_json::from_value(body.clone()).unwrap();
+                                q.from = from;
+                                q.max_results = max;
+                                q.no_cache = Some(true);
+                                if filter {
+                                    q.filter = Some(kosha_core::FilterClause::Term {
+                                        term: HashMap::from([("matter".into(), "m1".into())]),
+                                    });
+                                }
+                                if capped {
+                                    q.exact_total_hits = Some(false);
+                                    q.total_hits_cap = Some(40);
+                                } else {
+                                    q.exact_total_hits = Some(true);
+                                }
+                                let label = format!(
+                                    "seed {seed} ({} segs) {name} '{text}' from={from} \
+                                     max={max} filter={filter} capped={capped}",
+                                    groups.len()
+                                );
+                                let (on, stats) = shared
+                                    .search_with_stats(&ns, &manifest, &q, Some(&tombstones))
+                                    .unwrap();
+                                assert!(
+                                    stats.wand_global_threshold
+                                        || std::env::var("KOSHA_BENCH_FIELD_FLOOR_GOLDEN_PARENT")
+                                            .is_ok(),
+                                    "{label}: not shared"
+                                );
+                                skipped_total += stats.wand_segments_skipped;
+                                *skipped_by
+                                    .entry((name.as_bytes()[0] as char, filter, from > 0))
+                                    .or_default() += stats.wand_segments_skipped;
+                                let off =
+                                    local.search(&ns, &manifest, &q, Some(&tombstones)).unwrap();
+                                same(&format!("{label}: shared vs per-segment"), &on, &off);
+                                // Exhaustive: every match scored, the same page
+                                // sliced from the top `from + max`.
+                                let mut ex = q.clone();
+                                ex.search_after = force_legacy_search_after();
+                                ex.from = 0;
+                                ex.max_results = from + max;
+                                let mut ex = shared
+                                    .search(&ns, &manifest, &ex, Some(&tombstones))
+                                    .unwrap();
+                                ex.results = ex.results.split_off(from.min(ex.results.len()));
+                                near(&format!("{label}: shared vs exhaustive"), &on, &ex);
+                                if let Some(out) = golden.as_mut() {
+                                    use std::io::Write;
+                                    writeln!(
+                                        out,
+                                        "{label}\t{:?}\t{}\t{:?}",
+                                        page(&on),
+                                        on.total_hits,
+                                        on.total_hits_relation
+                                    )
+                                    .unwrap();
+                                }
+                                for hit in &on.results {
+                                    assert!(!deleted.contains(&hit.doc_id.0), "{label}");
+                                }
+                                if capped && on.total_hits_relation == TotalHitsRelation::Gte {
+                                    assert_eq!(on.total_hits, 40, "{label}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        // The property is only meaningful if the skip actually ran (not
+        // on a parent commit producing goldens, which never skips).
+        if std::env::var("KOSHA_BENCH_FIELD_FLOOR_GOLDEN_PARENT").is_err() {
+            assert!(skipped_total > 0, "no segment was ever skipped");
+            for family in ['A', 'B', 'D'] {
+                for filter in [false, true] {
+                    for deep in [false, true] {
+                        let n = skipped_by
+                            .get(&(family, filter, deep))
+                            .copied()
+                            .unwrap_or(0);
+                        assert!(
+                            n > 0,
+                            "{family} filter={filter} from>0={deep}: no segment skipped \
+                             ({skipped_by:?})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Explain reports the pruned strategy for every backend shape on a
+    /// multi-segment namespace, and segments whose ceiling cannot reach
+    /// the floor are skipped (one strong segment, many weak ones).
+    #[test]
+    fn field_shapes_report_wand_and_skip_weak_segments() {
+        let ns = NamespaceId("ns".into());
+        let mut groups: Vec<Vec<Doc>> = Vec::new();
+        let doc = |id: String, content: &str, title: &str| Doc {
+            id,
+            texts: [content.into(), title.into(), "s".into(), "r".into()],
+            matter: "m1".into(),
+            len: 0,
+        };
+        // Strong: many short docs repeating the term in every field.
+        groups.push(
+            (0..50)
+                .map(|i| doc(format!("strong-{i:03}"), "kappa kappa kappa", "kappa kappa"))
+                .collect(),
+        );
+        // Weak: one occurrence in a long content field, no title match.
+        // More weak segments than scoring workers, so some start only after
+        // the strong one (visited first, highest ceiling) has published.
+        for s in 0..64 {
+            groups.push(
+                (0..40)
+                    .map(|i| {
+                        doc(
+                            format!("weak-{s:02}-{i:03}"),
+                            &format!("kappa {}", "alpha ".repeat(60)),
+                            "beta",
+                        )
+                    })
+                    .collect(),
+            );
+        }
+        let dir = scratch("skip");
+        let (manifest, _) = write(&dir, &groups, &vec![false; groups.len()]);
+        let searcher = Searcher::new(dir.clone());
+        let mut rng = Rng(7);
+        for (name, body) in shapes(&mut rng, "kappa") {
+            if name.starts_with('E') {
+                continue; // no BM25: every segment ties on the filter weights
+            }
+            let mut q: SearchQuery = serde_json::from_value(body).unwrap();
+            q.max_results = 10;
+            q.no_cache = Some(true);
+            q.exact_total_hits = Some(true);
+            let (r, stats) = searcher
+                .search_with_stats(&ns, &manifest, &q, None)
+                .unwrap();
+            assert!(stats.wand_global_threshold, "{name}");
+            // C scores its segments exhaustively and, here, skips none: it
+            // shares the floor but explain does not call that "wand".
+            if !name.starts_with('C') {
+                assert!(
+                    stats.wand_docs_scored > 0 || stats.wand_segments_skipped > 0,
+                    "{name}"
+                );
+            }
+            assert!(
+                r.results.iter().all(|h| h.doc_id.0.starts_with("strong")),
+                "{name}: {:?}",
+                page(&r)
+            );
+            let mut ex = q.clone();
+            ex.search_after = force_legacy_search_after();
+            let ex = searcher.search(&ns, &manifest, &ex, None).unwrap();
+            same(name, &r, &ex);
+            if !name.starts_with('C') {
+                // C's filter weights (4 × 1) lift every weak segment's
+                // ceiling above the strong page. How many weak segments
+                // start before the strong one publishes depends on the
+                // worker count; the strong one is visited first.
+                assert!(stats.wand_segments_skipped > 0, "{name}");
+            }
+        }
+        // A collapse is not eligible: it looks past `k` for new groups.
+        let mut q: SearchQuery = serde_json::from_value(serde_json::json!({
+            "query_text": "", "rank_by": {"sum": [bm25("content__t", "kappa", 1.0)]},
+            "collapse": {"field": "matter"}, "max_results": 10
+        }))
+        .unwrap();
+        q.no_cache = Some(true);
+        let (_, stats) = searcher
+            .search_with_stats(&ns, &manifest, &q, None)
+            .unwrap();
+        assert!(!stats.wand_global_threshold);
+        assert_eq!(stats.wand_segments_skipped, 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
