@@ -5,11 +5,16 @@
 //! runs and no new manifest field is written, so selection, flushes and
 //! manifests are byte-for-byte today's.
 //!
-//! With it on:
-//! - **arrival** (a namespace without a clustering key, or with
-//!   `layout.disabled`): merges join only segments adjacent in arrival
-//!   order (`ManifestEntry::arrival`), so a filter correlated with time
-//!   keeps pruning after compaction (step 1);
+//! Per namespace ([`LayoutPolicy::active`], phase D), the switch only
+//! applies to a namespace inside the rollout scope
+//! (`KOSHA_LAYOUT_COMPACTION_NAMESPACES`, unset = every namespace) whose
+//! schema does not say `layout.disabled`. Any other namespace is treated
+//! exactly as with the switch off.
+//!
+//! With it on, for an active namespace:
+//! - **arrival** (a namespace without a clustering key): merges join only
+//!   segments adjacent in arrival order (`ManifestEntry::arrival`), so a
+//!   filter correlated with time keeps pruning after compaction (step 1);
 //! - **clustered** (a learned or declared key): levelled compaction of
 //!   sorted runs (step 2, [`crate::layout_compaction::select_levelled`]).
 //!
@@ -46,6 +51,129 @@ pub fn layout_compaction_from_env() -> bool {
     })
 }
 
+/// `KOSHA_LAYOUT_COMPACTION_NAMESPACES`: the rollout scope of the switch.
+/// A comma-separated list of entries; an entry with `*` or `?` is a glob
+/// over the whole namespace name, any other entry a name prefix. A shard
+/// (`<root>/_shard-NNNN`) is matched by its root's name. Unset, empty or
+/// only blanks = every namespace (the behaviour before the scope existed).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LayoutScope {
+    /// `None` = every namespace.
+    entries: Option<std::sync::Arc<[String]>>,
+}
+
+impl LayoutScope {
+    /// Every namespace.
+    pub fn all() -> Self {
+        Self { entries: None }
+    }
+
+    /// Parse a `KOSHA_LAYOUT_COMPACTION_NAMESPACES` value.
+    pub fn parse(raw: &str) -> Self {
+        let entries: Vec<String> = raw
+            .split(',')
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+            .map(str::to_string)
+            .collect();
+        if entries.is_empty() {
+            return Self::all();
+        }
+        Self {
+            entries: Some(entries.into()),
+        }
+    }
+
+    /// Whether this is "every namespace".
+    pub fn is_all(&self) -> bool {
+        self.entries.is_none()
+    }
+
+    /// Whether `namespace` (or, for a shard, its root) is in scope.
+    pub fn matches(&self, namespace: &str) -> bool {
+        let Some(entries) = &self.entries else {
+            return true;
+        };
+        let name = shard_root_name(namespace);
+        entries.iter().any(|e| {
+            if e.contains(['*', '?']) {
+                glob_matches(e.as_bytes(), name.as_bytes())
+            } else {
+                name.starts_with(e.as_str())
+            }
+        })
+    }
+}
+
+/// `root` for a shard namespace `root/_shard-NNNN`, else `namespace`.
+/// Same shape as `kosha_core::sharding::shard_index_of`, without building
+/// a `NamespaceId` on every flush.
+fn shard_root_name(namespace: &str) -> &str {
+    match namespace.rsplit_once('/') {
+        Some((root, last))
+            if last
+                .strip_prefix("_shard-")
+                .is_some_and(|d| d.len() == 4 && d.bytes().all(|b| b.is_ascii_digit())) =>
+        {
+            root
+        }
+        _ => namespace,
+    }
+}
+
+/// `*` = any run of bytes (including `/`), `?` = one byte; everything else
+/// literal. Iterative with one backtrack point: O(len(p) x len(s)) worst.
+fn glob_matches(pattern: &[u8], s: &[u8]) -> bool {
+    let (mut p, mut i) = (0usize, 0usize);
+    let mut star: Option<(usize, usize)> = None;
+    while i < s.len() {
+        if p < pattern.len() && (pattern[p] == b'?' || pattern[p] == s[i]) {
+            p += 1;
+            i += 1;
+        } else if p < pattern.len() && pattern[p] == b'*' {
+            star = Some((p, i));
+            p += 1;
+        } else if let Some((sp, si)) = star {
+            p = sp + 1;
+            i = si + 1;
+            star = Some((sp, si + 1));
+        } else {
+            return false;
+        }
+    }
+    pattern[p..].iter().all(|&c| c == b'*')
+}
+
+fn layout_scope_from_env() -> LayoutScope {
+    static SCOPE: OnceLock<LayoutScope> = OnceLock::new();
+    SCOPE
+        .get_or_init(|| {
+            let raw = std::env::var("KOSHA_LAYOUT_COMPACTION_NAMESPACES").unwrap_or_default();
+            let scope = LayoutScope::parse(&raw);
+            if !scope.is_all() && layout_compaction_from_env() {
+                eprintln!(
+                    "INFO: KOSHA_LAYOUT_COMPACTION_NAMESPACES={}: layout compaction applies \
+                     only to matching namespaces; every other namespace behaves as with the \
+                     switch off",
+                    raw.trim()
+                );
+            }
+            scope
+        })
+        .clone()
+}
+
+/// Whether `manifest`'s schema turns the layout off (`layout.disabled`):
+/// the per-namespace kill switch. Such a namespace behaves exactly as
+/// with `KOSHA_LAYOUT_COMPACTION` off.
+pub fn layout_disabled(manifest: &Manifest) -> bool {
+    manifest
+        .schema
+        .as_ref()
+        .and_then(|s| s.layout.as_ref())
+        .is_some_and(|l| l.disabled)
+}
+
 /// `KOSHA_LAYOUT_QUANTILES`: quantile-normalise Z-order images. **Off by
 /// default**: measured on the shared-prefix test it moves pruning between
 /// the two key columns (cust 300 -> 126 opens, amount 46 -> 227) rather
@@ -68,8 +196,12 @@ fn quantiles_from_env() -> bool {
 /// Layout knobs carried in [`CompactionPolicy`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LayoutPolicy {
-    /// The global switch (`KOSHA_LAYOUT_COMPACTION`).
+    /// The global switch (`KOSHA_LAYOUT_COMPACTION`). Per namespace, use
+    /// [`Self::active`] / [`Self::in_scope`], never this alone.
     pub enabled: bool,
+    /// Which namespaces the switch applies to
+    /// (`KOSHA_LAYOUT_COMPACTION_NAMESPACES`).
+    pub scope: LayoutScope,
     /// Local scratch bytes compaction may use (the indexer's data volume).
     /// Derives the size ratio T and the per-job byte bound (§4.4). `None`
     /// (unknown) uses the segment cap's [`MIN_SIZE_RATIO`] shape.
@@ -95,13 +227,38 @@ impl LayoutPolicy {
         }
     }
 
-    /// The switch on, whatever the environment says (tests, explicit
-    /// opt-in by an embedding caller).
+    /// The switch on for every namespace, whatever the environment says
+    /// (tests, explicit opt-in by an embedding caller).
     pub fn on() -> Self {
         Self {
             enabled: true,
+            scope: LayoutScope::all(),
             ..Self::default()
         }
+    }
+
+    /// Switch on and `namespace` inside the rollout scope. The learner
+    /// (which applies keys, so cannot ask a schema that says `disabled`
+    /// anything else) and process-wide decisions use this; selection,
+    /// flushes and merges use [`Self::active`].
+    pub fn in_scope(&self, namespace: &str) -> bool {
+        self.enabled && self.scope.matches(namespace)
+    }
+
+    /// Whether any layout behaviour applies to `namespace` now: the switch
+    /// is on, the namespace is in scope, and its schema does not say
+    /// `layout.disabled`. `false` = exactly today's main.
+    pub fn active(&self, namespace: &str, manifest: &Manifest) -> bool {
+        self.in_scope(namespace) && !layout_disabled(manifest)
+    }
+
+    /// Resolve the scope for `namespace`: the switch stays on only when
+    /// the namespace is in scope. A policy resolved this way can be handed
+    /// to the namespace-less selectors (`needs_compaction`,
+    /// `select_merge_inputs`), which then check `layout.disabled` against
+    /// the manifest themselves.
+    pub fn scope_to(&mut self, namespace: &str) {
+        self.enabled = self.in_scope(namespace);
     }
 }
 
@@ -109,11 +266,26 @@ impl Default for LayoutPolicy {
     fn default() -> Self {
         Self {
             enabled: layout_compaction_from_env(),
+            scope: layout_scope_from_env(),
             scratch_bytes: None,
             concurrency: 1,
             rewrite_budget: None,
             quantiles: quantiles_from_env(),
         }
+    }
+}
+
+impl CompactionPolicy {
+    /// This policy for `namespace`: borrowed unchanged when the layout
+    /// switch applies to it (or is off anyway), else a copy with the
+    /// switch off ([`LayoutPolicy::scope_to`]).
+    pub fn scoped(&self, namespace: &str) -> std::borrow::Cow<'_, CompactionPolicy> {
+        if !self.layout.enabled || self.layout.scope.matches(namespace) {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut p = self.clone();
+        p.layout.enabled = false;
+        std::borrow::Cow::Owned(p)
     }
 }
 
@@ -140,9 +312,14 @@ pub fn derive_size_ratio(scratch_bytes: Option<u64>, concurrency: usize, s_cap: 
 }
 
 /// Whether `manifest` is compacted by the arrival-neighbour selector:
-/// switch on, no `time_partition`, and no usable clustering key.
+/// switch on (and scoped to this namespace by the caller, see
+/// [`LayoutPolicy::scope_to`]), layout not `disabled`, no `time_partition`,
+/// and no usable clustering key.
 pub fn uses_arrival(manifest: &Manifest, policy: &CompactionPolicy) -> bool {
-    policy.layout.enabled && !has_time_partition(manifest) && sort_spec(manifest).is_none()
+    policy.layout.enabled
+        && !layout_disabled(manifest)
+        && !has_time_partition(manifest)
+        && sort_spec(manifest).is_none()
 }
 
 pub(crate) fn has_time_partition(manifest: &Manifest) -> bool {
@@ -315,7 +492,7 @@ pub fn flush_sort_order(
     enabled: bool,
     docs: &[kosha_core::Document],
 ) -> Option<Vec<usize>> {
-    if !enabled || has_time_partition(manifest) || docs.len() < 2 {
+    if !enabled || layout_disabled(manifest) || has_time_partition(manifest) || docs.len() < 2 {
         return None;
     }
     let spec = sort_spec(manifest)?;
@@ -375,7 +552,7 @@ pub fn place_flushed(
     enabled: bool,
     docs: &[kosha_core::Document],
 ) -> ManifestEntry {
-    if !enabled {
+    if !enabled || layout_disabled(manifest) {
         return entry;
     }
     entry.arrival = Some([manifest.version, manifest.version]);
@@ -411,7 +588,10 @@ pub fn place_flushed(
 /// Whether `manifest` is compacted by the levelled selector: switch on, no
 /// `time_partition`, and a usable clustering key (learned or declared).
 pub fn uses_levels(manifest: &Manifest, policy: &CompactionPolicy) -> bool {
-    policy.layout.enabled && !has_time_partition(manifest) && sort_spec(manifest).is_some()
+    policy.layout.enabled
+        && !layout_disabled(manifest)
+        && !has_time_partition(manifest)
+        && sort_spec(manifest).is_some()
 }
 
 /// The level shape of a clustered namespace (design §4.2, §4.4).
@@ -764,6 +944,64 @@ pub struct PlanLayout {
     /// Rotate the output at a key boundary once it holds about this many
     /// bytes (estimated from the inputs' bytes per document).
     pub target_bytes: u64,
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    #[test]
+    fn scope_entries_are_prefixes_or_globs_and_shards_match_by_root() {
+        for blank in ["", "  ", " , ,"] {
+            assert!(LayoutScope::parse(blank).is_all(), "{blank:?}");
+        }
+        let s = LayoutScope::parse(" acme/pilot- , */canary-?? ,x*y");
+        assert!(!s.is_all());
+        assert!(s.matches("acme/pilot-1"));
+        assert!(s.matches("acme/pilot-"));
+        assert!(!s.matches("acme/pilo"));
+        assert!(!s.matches("other/acme/pilot-1"), "prefix, not substring");
+        assert!(s.matches("org/canary-ab"));
+        assert!(!s.matches("org/canary-abc"), "a glob spans the whole name");
+        assert!(s.matches("xy") && s.matches("x/any/y") && !s.matches("xya"));
+        // A shard is matched by its root (a glob would not match the shard
+        // name itself).
+        assert!(s.matches("org/canary-ab/_shard-0003"));
+        assert!(!s.matches("org/canary-ab/_shard-03"), "not a shard name");
+        assert!(LayoutScope::all().matches("anything"));
+    }
+
+    #[test]
+    fn active_needs_the_switch_the_scope_and_no_disabled_layout() {
+        let mut on = LayoutPolicy::on();
+        on.scope = LayoutScope::parse("p-");
+        let plain = Manifest::default();
+        let off = Manifest {
+            schema: Some(kosha_core::NamespaceSchema {
+                layout: Some(kosha_core::LayoutConfig {
+                    disabled: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(on.active("p-1", &plain));
+        assert!(!on.active("p-1", &off), "disabled");
+        assert!(!on.active("q-1", &plain), "out of scope");
+        assert!(!LayoutPolicy::off().active("p-1", &plain), "switch off");
+        let policy = CompactionPolicy {
+            layout: on,
+            ..CompactionPolicy::default()
+        };
+        assert!(uses_arrival(&plain, &policy.scoped("p-1")));
+        assert!(!uses_arrival(&off, &policy.scoped("p-1")));
+        assert!(!uses_arrival(&plain, &policy.scoped("q-1")));
+        assert!(matches!(
+            policy.scoped("p-1"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+    }
 }
 
 #[cfg(test)]

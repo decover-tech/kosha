@@ -492,3 +492,117 @@ fn the_compaction_cost_is_persisted() {
     let saved = store.load_state("__kosha_layout_costs__").unwrap().unwrap();
     assert!(saved.contains("rewrite_ms_per_byte"), "{saved}");
 }
+
+/// Phase D: an indexer whose layout switch is scoped to `scope`
+/// (`KOSHA_LAYOUT_COMPACTION_NAMESPACES`).
+fn scoped_pod(store: Arc<dyn LayoutEvidenceStore>, role: role::Role, scope: &str) -> AppState {
+    let mut state = pod(store, role);
+    state.indexer.compaction_policy_mut().layout.scope =
+        kosha_write::layout_compaction::LayoutScope::parse(scope);
+    state
+}
+
+/// Phase D: with the switch on but scoped, a namespace outside the scope
+/// and one with `layout.disabled` are left exactly as with the switch off:
+/// no arrival field on flushes or merge outputs, no evidence observed, no
+/// evaluation (no learner state written), no learned key, even when the
+/// store holds plenty of evidence for them. The matching namespace learns
+/// and applies its key in the same rounds.
+#[test]
+fn out_of_scope_and_disabled_namespaces_get_no_layout_and_no_learned_key() {
+    let clock = Clock::new();
+    layout_learner::record_compaction(1_000_000, std::time::Duration::from_millis(1));
+    let store: Arc<dyn LayoutEvidenceStore> = Arc::new(MemLayoutEvidenceStore::new());
+    // An unscoped query pod: the store gets evidence for every namespace.
+    let query = pod(Arc::clone(&store), role::Role::Query);
+    let mut indexer = scoped_pod(Arc::clone(&store), role::Role::Standalone, "acme/scin");
+    let ns = |n: &str| NamespaceId(tenant_namespace("acme", n));
+    let (inside, outside, off) = (ns("scin"), ns("scout"), ns("scinoff"));
+    indexer
+        .indexer
+        .set_initial_schema(
+            &off,
+            kosha_core::NamespaceSchema {
+                layout: Some(kosha_core::LayoutConfig {
+                    disabled: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    for n in ["scin", "scout", "scinoff"] {
+        load(&indexer, n);
+    }
+    let arrivals = |state: &AppState, n: &NamespaceId| -> Vec<bool> {
+        let m = state.indexer.manifest_cloned(n).unwrap();
+        m.segments.iter().map(|e| e.arrival.is_some()).collect()
+    };
+    assert_eq!(arrivals(&indexer, &inside), [true; 3]);
+    assert_eq!(arrivals(&indexer, &outside), [false; 3]);
+    assert_eq!(arrivals(&indexer, &off), [false; 3]);
+
+    // The indexer pod observes nothing for either (real manifests).
+    for n in [&outside, &off] {
+        let m = indexer.indexer.manifest_cloned(n).unwrap();
+        layout_learner::observe(
+            &indexer,
+            n,
+            &m,
+            &cust_query(),
+            &kosha_query::SearchPhaseStats::default(),
+            1,
+        );
+    }
+    assert_eq!(indexer.layout.pending_namespaces(), 0);
+
+    for d in 0..=4 {
+        clock.at(d, 0);
+        for n in [&inside, &outside, &off] {
+            for _ in 0..30 {
+                search(&query, n);
+            }
+        }
+        layout_learner::flush(&query).unwrap();
+        clock.at(d, 900);
+        layout_learner::evaluate_all(&indexer);
+        // Not even a direct call evaluates them.
+        assert!(layout_learner::evaluate_namespace(&indexer, &outside).is_none());
+        assert!(layout_learner::evaluate_namespace(&indexer, &off).is_none());
+    }
+    assert_eq!(
+        learned_key(&indexer, &inside),
+        Some(vec!["cust".to_string()])
+    );
+    assert_eq!(learned_key(&indexer, &outside), None);
+    let off_layout = indexer
+        .indexer
+        .manifest_cloned(&off)
+        .unwrap()
+        .schema
+        .unwrap()
+        .layout
+        .unwrap();
+    assert!(off_layout.disabled && off_layout.key.is_empty());
+    assert!(store.load_state(&outside.0).unwrap().is_none());
+    assert!(store.load_state(&off.0).unwrap().is_none());
+
+    // A compaction pass: main's merge for the two (no arrival on the
+    // output), the arrival field for the matching one.
+    indexer.role = role::Role::Standalone;
+    for n in [&inside, &outside, &off] {
+        let mut opts =
+            crate::compact_options(&indexer, kosha_write::CompactMode::Tiered, None, None);
+        opts.policy.trigger_mergeable_segments = 2;
+        opts.policy.min_mergeable_segments = 2;
+        let outcome = crate::compaction_pass(&indexer, n, opts, "scope-test").unwrap();
+        assert!(outcome.merged, "{}", n.0);
+        let want = n == &inside;
+        assert!(
+            arrivals(&indexer, n).iter().all(|&a| a == want),
+            "{}: {:?}",
+            n.0,
+            arrivals(&indexer, n)
+        );
+    }
+}

@@ -21957,8 +21957,10 @@ fn handle_compaction_status(state: &AppState) -> String {
         .into_iter()
         .filter_map(|ns| {
             let manifest = state.indexer.manifest_cloned(&ns)?;
-            let needs = kosha_write::needs_compaction(&manifest, state.indexer.compaction_policy())
-                || state.indexer.has_expired_versioned_tombstones(&manifest);
+            let needs = kosha_write::needs_compaction(
+                &manifest,
+                &state.indexer.compaction_policy().scoped(&ns.0),
+            ) || state.indexer.has_expired_versioned_tombstones(&manifest);
             Some((
                 compaction_sched::Candidate {
                     namespace: ns,
@@ -22000,12 +22002,15 @@ fn compact_mode_name(mode: kosha_write::CompactMode) -> &'static str {
 /// G2 phase B layout knobs of `ns`'s next pass: scratch bytes (the
 /// indexer's `KOSHA_CACHE_MAX_BYTES` disk cache, where merges hydrate and
 /// write), the pod's compaction concurrency, and the rewrite budget left
-/// by the throttle. Nothing changes with the switch off.
+/// by the throttle. Nothing changes with the switch off, nor for a
+/// namespace outside `KOSHA_LAYOUT_COMPACTION_NAMESPACES` (phase D: the
+/// switch is turned off in this policy, so it plans like main).
 fn layout_policy_for(
     state: &AppState,
     ns: &NamespaceId,
     policy: &mut kosha_write::CompactionPolicy,
 ) {
+    policy.layout.scope_to(&ns.0);
     if !policy.layout.enabled {
         return;
     }
@@ -22452,6 +22457,11 @@ fn compaction_pass_with(
         .manifest_cloned(ns)
         .ok_or_else(|| format!("namespace '{}' not found", ns.0))?;
     let segments_before = manifest_before.segments.len();
+    // Phase D: `layout.disabled` is the per-namespace kill switch: no
+    // rewrite reservation and no learner accounting either (main's pass).
+    if kosha_write::layout_compaction::layout_disabled(&manifest_before) {
+        opts.policy.layout.enabled = false;
+    }
     // G2/G3 phase C: reserve this pass's rewrite bytes from the
     // cluster-wide bucket before planning (settled when the pass ends, on
     // every path). No legacy segment, no round trip.

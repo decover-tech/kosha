@@ -567,7 +567,11 @@ impl crate::Indexer {
             }
         }
         let key_columns = state.manifest.layout_key_columns();
-        let arrival = if self.compaction_policy.layout.enabled {
+        let arrival = if self
+            .compaction_policy
+            .layout
+            .active(&namespace.0, &state.manifest)
+        {
             layout_compaction::merged_arrival(&plan.inputs)
         } else {
             None
