@@ -1926,7 +1926,9 @@ impl SegmentWriter {
             };
             let metric = self.distance_metric_for(&column.name);
             let seeds = self.vector_seeds.get(&column.name);
-            let centroid_seed = self.vector_centroid_seeds.get(&column.name);
+            // Moved, not cloned: the start set is only read by this build.
+            let centroid_seed = self.vector_centroid_seeds.remove(&column.name);
+            let has_centroid_seed = centroid_seed.is_some();
             let mut meta = VectorFieldMeta {
                 name: column.name.clone(),
                 dim: column.dim as u32,
@@ -1957,14 +1959,14 @@ impl SegmentWriter {
                     self.profile_vector_compaction,
                     // Compaction outputs only (logged on the compaction
                     // line); a flush skips the extra pass.
-                    self.record_radius_reference || seeds.is_some() || centroid_seed.is_some(),
+                    self.record_radius_reference || seeds.is_some() || has_centroid_seed,
                     out,
                 )
             })?;
             // Compaction outputs only: a flush segment's footer stays as it
             // was before #464.
             meta.radius_reference =
-                (self.record_radius_reference || seeds.is_some() || centroid_seed.is_some())
+                (self.record_radius_reference || seeds.is_some() || has_centroid_seed)
                     .then_some(build.radius_reference)
                     .flatten();
             self.vector_index_builds
@@ -1996,7 +1998,7 @@ impl SegmentWriter {
     fn encode_vector_column(
         mut column: Vec<(u32, Vec<f32>)>,
         seeds: Option<&Vec<SeedGroup>>,
-        centroid_seed: Option<&CentroidSeed>,
+        centroid_seed: Option<CentroidSeed>,
         quantization: VectorQuantization,
         write_version: u32,
         metric: DistanceMetric,
@@ -2028,7 +2030,7 @@ impl SegmentWriter {
         // or a from-scratch build, as without them.
         let centroid_seed = centroid_seed
             .filter(|c| !c.start.is_empty() && c.covered * 2 >= len)
-            .map(|c| c.start.clone());
+            .map(|c| c.start);
         let centroid_built = match centroid_seed {
             Some(start) => {
                 let n_start = start.len();

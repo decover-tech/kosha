@@ -94,6 +94,9 @@ struct Outcome {
     /// Non-kNN query results: (doc id, score bits) per query.
     non_knn: Vec<Vec<(String, u64)>>,
     segments: usize,
+    /// Postings of the final segment's vector column (probe work at the 5%
+    /// floor scales with it).
+    postings: usize,
 }
 
 fn run(mode: VectorCompactionMode, corpus: Corpus, seed: u64) -> Outcome {
@@ -154,10 +157,12 @@ fn run(mode: VectorCompactionMode, corpus: Corpus, seed: u64) -> Outcome {
     }
     let m = idx.manifest(&ns).unwrap();
     // Every live vector sits in exactly one posting.
+    let mut postings = 0;
     for e in &m.segments {
         let reader =
             kosha_segment::SegmentReader::open(dir.join(&ns.0).join(&e.segment_id.0)).unwrap();
         let layout = reader.vector_posting_layout("emb").unwrap().unwrap();
+        postings += layout.postings.len();
         let mut seqs: Vec<u32> = layout
             .postings
             .iter()
@@ -182,6 +187,7 @@ fn run(mode: VectorCompactionMode, corpus: Corpus, seed: u64) -> Outcome {
         paths,
         non_knn,
         segments: m.segments.len(),
+        postings,
     }
 }
 
@@ -268,8 +274,9 @@ fn centroid_seeded_merges_keep_at_least_lire_recall_and_identical_non_knn_result
                 "{corpus:?} non-kNN results differ"
             );
             eprintln!(
-                "{corpus:?} seed {seed}: recall@10 at the 5% floor lire {:.4} centroids {:.4}",
-                lire.recall, cent.recall
+                "{corpus:?} seed {seed}: recall@10 at the 5% floor lire {:.4} ({} postings) \
+                 centroids {:.4} ({} postings)",
+                lire.recall, lire.postings, cent.recall, cent.postings
             );
             lire_sum += lire.recall;
             cent_sum += cent.recall;
@@ -281,6 +288,16 @@ fn centroid_seeded_merges_keep_at_least_lire_recall_and_identical_non_knn_result
             cent >= lire - 0.02,
             "{corpus:?}: centroids recall@10 {cent:.4} below lire {lire:.4} - 0.02"
         );
+        // The point of the mode: on clustered data it must beat lire by a
+        // margin far outside noise (measured gap 0.25, SE of the difference
+        // ~0.02), so a build that silently fell back to lire or scratch
+        // quality while still labelled `centroids` fails here.
+        if matches!(corpus, Corpus::Clustered) {
+            assert!(
+                cent >= lire + 0.10,
+                "clustered: centroids recall@10 {cent:.4} not >= lire {lire:.4} + 0.10"
+            );
+        }
     }
     eprintln!("recall@10 after 1 + {ROUNDS} merges: {}", report.join("; "));
 }
