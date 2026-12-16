@@ -2934,6 +2934,7 @@ dependencies = [
 name = "kosha-write"
 version = "0.9.0"
 dependencies = [
+ "cap",
  "crc32c",
  "criterion",
  "fail",
