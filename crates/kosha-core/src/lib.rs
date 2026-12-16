@@ -5638,11 +5638,6 @@ fn base64_byte(text: &[u8], index: usize) -> Option<u8> {
     Some((n >> (16 - 8 * position)) as u8)
 }
 
-/// Whether a segment with the given footer blooms might satisfy `filter`.
-///
-/// Returns `true` when the segment must be opened (possible match, or not
-/// enough bloom metadata to decide). Returns `false` only when blooms prove
-/// no document in the segment can match.
 /// [`KoshaError::ReindexPending`] for the first of `names` that reads a
 /// field `manifest` still lists segments as pending for.
 fn reindex_pending_error<'a>(
@@ -5663,6 +5658,11 @@ fn reindex_pending_error<'a>(
     Ok(())
 }
 
+/// Whether a segment with the given footer blooms might satisfy `filter`.
+///
+/// Returns `true` when the segment must be opened (possible match, or not
+/// enough bloom metadata to decide). Returns `false` only when blooms prove
+/// no document in the segment can match.
 fn unindexed_field_error(field: &str) -> KoshaError {
     KoshaError::InvalidQuery(format!(
         "field {field:?} is store-only (schema indexed: false): it can be returned \

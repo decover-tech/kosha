@@ -308,6 +308,38 @@ mod tests {
         );
     }
 
+    /// A pending field read only inside a `filter` aggregation's clause or
+    /// as a `top_hits` sort key still refuses the search.
+    #[test]
+    fn filter_and_top_hits_aggregations_read_pending_fields() {
+        let mut m = manifest(&[("a", 3)], schema(&[], &["bates", "rank"]));
+        m.mark_reindex_pending(&set(&["bates", "rank"]));
+        let query = |aggs: serde_json::Value| -> crate::SearchQuery {
+            serde_json::from_value(serde_json::json!({"query_text": "", "aggs": aggs})).unwrap()
+        };
+        let pending = |q: crate::SearchQuery| match q.check_reindex_pending(&m) {
+            Err(crate::KoshaError::ReindexPending { field, .. }) => Some(field),
+            Err(other) => panic!("{other}"),
+            Ok(()) => None,
+        };
+        assert_eq!(
+            pending(query(serde_json::json!({"f": {"filter": {"nested": {
+                "path": "bates", "query": {"term": {"bates.prefix": "ABC"}}}}}}))),
+            Some("bates".to_string())
+        );
+        assert_eq!(
+            pending(query(serde_json::json!({"t": {"terms": {"field": "other"},
+                "aggs": {"h": {"top_hits": {"sort": [{"rank": "desc"}]}}}}}))),
+            Some("rank".to_string())
+        );
+        assert_eq!(
+            pending(query(
+                serde_json::json!({"h": {"top_hits": {"sort": ["_score"]}}})
+            )),
+            None
+        );
+    }
+
     #[test]
     fn segments_leave_when_unlisted_and_fields_when_store_only_again() {
         let mut m = manifest(&[("a", 3), ("c", 1)], schema(&[], &["bates", "tags"]));
