@@ -563,8 +563,10 @@ impl StreamedSegment {
         let complete_len = index.complete_len;
         let spans = match index.spans {
             DocSpans::Resident(spans) => Spans::of(spans),
-            // Parsed from bytes, the spans are always resident.
-            DocSpans::Sidecar(_) => return Ok(None),
+            // Parsed from bytes, the spans are always resident (neither a
+            // sidecar handle nor a G1 map is behind them); any other shape
+            // falls back to the hydrated merge, as before.
+            DocSpans::Sidecar(_) | DocSpans::Mapped(_) => return Ok(None),
         };
         let store_window = Window::new(
             Arc::clone(&source),

@@ -4249,14 +4249,21 @@ impl Indexer {
             .collect();
         // G2 phase B: a clustered namespace's segment is written in key
         // order (no-op with the switch off).
-        layout_compaction::sort_flush_docs(
-            &snapshot.manifest,
-            self.compaction_policy
-                .layout
-                .active(&namespace.0, &snapshot.manifest),
-            &mut replacements,
-            None,
-        );
+        {
+            // G2 phase B sort reads the manifest under a short state hold
+            // (main no longer copies the state for a write; `writes`,
+            // `compact` and `mutation` are still held, so the layout key
+            // cannot change before the segment is written).
+            let state = handle.state.lock().unwrap();
+            layout_compaction::sort_flush_docs(
+                &state.manifest,
+                self.compaction_policy
+                    .layout
+                    .active(&namespace.0, &state.manifest),
+                &mut replacements,
+                None,
+            );
+        }
 
         if replacements.is_empty() {
             return Ok((0, results));
@@ -4656,14 +4663,21 @@ impl Indexer {
             }
             replacements.push(doc);
         }
-        layout_compaction::sort_flush_docs(
-            &snapshot.manifest,
-            self.compaction_policy
-                .layout
-                .active(&namespace.0, &snapshot.manifest),
-            &mut replacements,
-            None,
-        );
+        {
+            // G2 phase B sort reads the manifest under a short state hold
+            // (main no longer copies the state for a write; `writes`,
+            // `compact` and `mutation` are still held, so the layout key
+            // cannot change before the segment is written).
+            let state = handle.state.lock().unwrap();
+            layout_compaction::sort_flush_docs(
+                &state.manifest,
+                self.compaction_policy
+                    .layout
+                    .active(&namespace.0, &state.manifest),
+                &mut replacements,
+                None,
+            );
+        }
         // WAL fsync and segment I/O happen with state unlocked. The operation
         // lock orders writes; compaction cannot move the old doc locations.
         let sequence = if self.wal_enabled {

@@ -39,6 +39,9 @@ fn corpus(dir: &std::path::Path, ns: &str, segs: usize, docs: usize) -> Manifest
             size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
+            key_bounds: None,
+            arrival: None,
+            level: None,
         });
     }
     Manifest {
@@ -513,7 +516,7 @@ fn warmed_segments_survive_a_burst_then_yield_to_a_busy_matter() {
     let s = shapes();
     for policy in [LRU, LFU] {
         let searcher = searcher(s._dir.path(), s.ws * 110 / 100, policy);
-        searcher.warm_segments(&s.a, &s.ma, false).unwrap();
+        searcher.warm_segments(&s.a, &s.ma, false, None).unwrap();
         assert_eq!(resident(&searcher, &s.a.0), SEGS);
         run(&searcher, &s.b, &s.mb, &kw(0));
         // The next search start judges what the burst left.

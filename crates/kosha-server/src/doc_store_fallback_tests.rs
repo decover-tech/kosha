@@ -1265,6 +1265,9 @@ fn gets_by_id_on_a_cold_node_never_need_the_id_column_file() {
             size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: footer.inverted_prefix_index,
+            key_bounds: None,
+            arrival: None,
+            level: None,
         });
     }
     manifest.segment_footers.clear();

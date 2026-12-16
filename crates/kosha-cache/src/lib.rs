@@ -1295,7 +1295,8 @@ impl Cache {
                     rewalked = true;
                     continue;
                 }
-                pass.stuck = self.total_bytes.load(Ordering::Relaxed) > budget() && !deferred_progress;
+                pass.stuck =
+                    self.total_bytes.load(Ordering::Relaxed) > budget() && !deferred_progress;
                 break;
             }
             // Let a lookup or write that queued behind this batch in.
