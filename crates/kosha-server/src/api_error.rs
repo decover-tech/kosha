@@ -302,6 +302,29 @@ pub(crate) fn reason_phrase(status: u16) -> &'static str {
 thread_local! {
     /// The id of the request this handler thread is serving.
     static REQUEST_ID: RefCell<String> = const { RefCell::new(String::new()) };
+    /// The `User-Agent` of the request this handler thread is serving, so a
+    /// slow-search line names which client sent it.
+    static CALLER: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+/// Remember the caller's `User-Agent` for this thread's request (printable
+/// ASCII without spaces, at most 64 characters), replacing the last one's.
+pub(crate) fn set_caller(user_agent: Option<&str>) {
+    let caller: String = user_agent
+        .unwrap_or("")
+        .chars()
+        .map(|c| if c.is_ascii_graphic() { c } else { '_' })
+        .take(64)
+        .collect();
+    CALLER.with(|c| *c.borrow_mut() = caller);
+}
+
+/// `" caller=<user-agent>"` for log lines (`-` when the request had none).
+pub(crate) fn log_caller() -> String {
+    CALLER.with(|c| {
+        let c = c.borrow();
+        format!(" caller={}", if c.is_empty() { "-" } else { c.as_str() })
+    })
 }
 
 /// A caller's `X-Request-Id`, kept to ASCII letters, digits and `-`, at most
@@ -749,6 +772,14 @@ mod tests {
         assert_eq!(status, 400);
         assert_eq!(body["retryable"], false);
         assert_eq!(body["details"]["outcome"], "unknown");
+    }
+
+    #[test]
+    fn caller_is_sanitized_and_replaced() {
+        set_caller(Some("python-httpx/0.27 x\r\ny"));
+        assert_eq!(log_caller(), " caller=python-httpx/0.27_x__y");
+        set_caller(None);
+        assert_eq!(log_caller(), " caller=-");
     }
 
     #[test]

@@ -703,6 +703,8 @@ fn create_rotate_and_revoke_are_audited_without_secrets() {
             "scopes": ["read", "write"],
             "namespaces": ["docs"],
             "expires_at": expires,
+            "has_mandatory_filter": false,
+            "excluded_fields": null,
         })
     );
     // The replacement keeps the scopes and namespaces; the old key's
@@ -716,6 +718,8 @@ fn create_rotate_and_revoke_are_audited_without_secrets() {
             "scopes": ["read", "write"],
             "namespaces": ["docs"],
             "expires_at": null,
+            "has_mandatory_filter": false,
+            "excluded_fields": null,
             "replaces": {
                 "key_id_prefix": id_prefix(&created.record.key_hash),
                 "expires_at": rotated.old_expires_at,
