@@ -376,6 +376,23 @@ pub struct CompactResult {
     /// instead of evicting it, so the next job does not download them again
     /// (RC2). Always a subset of `outputs`.
     pub keep_local: Vec<SegmentId>,
+    /// How a clustered merge built its outputs' vector indexes (phase E);
+    /// `None` for every other merge.
+    pub vector_seeding: Option<VectorSeeding>,
+}
+
+/// Vector index builds of one clustered merge's outputs, summed over its
+/// vector columns (phase E).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VectorSeeding {
+    /// Column builds seeded from input postings (LIRE).
+    pub seeded: usize,
+    /// Column builds clustered from scratch.
+    pub reclustered: usize,
+    /// Input postings that seeded an output / that did not (the output was
+    /// not their majority owner).
+    pub postings_kept: usize,
+    pub postings_skipped: usize,
 }
 
 impl CompactResult {
@@ -390,6 +407,7 @@ impl CompactResult {
             output: None,
             outputs: Vec::new(),
             keep_local: Vec::new(),
+            vector_seeding: None,
         }
     }
 }

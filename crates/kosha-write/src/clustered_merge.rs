@@ -391,13 +391,15 @@ impl crate::Indexer {
         let mut global: u32 = 0;
         let mut cur: Option<OpenOutput> = None;
         let mut contributors: HashSet<usize> = HashSet::new();
+        let mut seeding = crate::VectorSeeding::default();
 
         let finalize = |cur: OpenOutput,
                         end: u32,
                         contributors: &HashSet<usize>,
                         inputs: &[Input],
                         outputs: &mut Vec<Output>,
-                        cleanup: &mut Cleanup|
+                        cleanup: &mut Cleanup,
+                        seeding: &mut crate::VectorSeeding|
          -> Result<(), KoshaError> {
             let (seg_id, mut writer, start, first_key, last_key) = cur;
             let mut share = crate::OutputSeedShare::default();
@@ -420,7 +422,14 @@ impl crate::Indexer {
             let footer = writer.finalize(snap.bm25_params.clone())?;
             // The plain merge's line (one per column), for every column of
             // a clustered output: seeded (lire) or clustered from scratch.
+            seeding.postings_kept += share.kept;
+            seeding.postings_skipped += share.skipped;
             for build in vector_builds.lock().unwrap().iter() {
+                if build.lire {
+                    seeding.seeded += 1;
+                } else {
+                    seeding.reclustered += 1;
+                }
                 eprintln!(
                     "INFO: compaction {}/{} vector field '{}': {build} clustered_output=1 \
                      seeds_kept={} seeds_skipped={} contributors={}",
@@ -459,6 +468,7 @@ impl crate::Indexer {
                     &inputs,
                     &mut outputs,
                     &mut cleanup,
+                    &mut seeding,
                 )?;
                 contributors.clear();
             }
@@ -490,6 +500,7 @@ impl crate::Indexer {
                 &inputs,
                 &mut outputs,
                 &mut cleanup,
+                &mut seeding,
             )?;
         }
         fail::fail_point!("compaction.output_written");
@@ -652,6 +663,7 @@ impl crate::Indexer {
             output: produced.first().cloned(),
             outputs: produced,
             keep_local,
+            vector_seeding: seed_vectors.then_some(seeding),
         })
     }
 
@@ -698,6 +710,7 @@ impl crate::Indexer {
             output: None,
             outputs: Vec::new(),
             keep_local: Vec::new(),
+            vector_seeding: None,
         }
     }
 }

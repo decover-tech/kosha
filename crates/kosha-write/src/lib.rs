@@ -12,6 +12,7 @@ mod bulk_tests;
 pub use compaction::{
     is_fully_deleted, needs_compaction, plan_merge_group, tombstone_heavy_segments,
     tombstone_ratio, CompactMode, CompactOptions, CompactResult, CompactionPolicy, MergePlan,
+    VectorSeeding,
 };
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -5477,6 +5478,7 @@ impl Indexer {
             output: live.output,
             outputs: live.outputs,
             keep_local: live.keep_local,
+            vector_seeding: live.vector_seeding,
         })
     }
 
@@ -6185,6 +6187,7 @@ impl Indexer {
             outputs: output_segment_id.iter().cloned().collect(),
             output: output_segment_id,
             keep_local: Vec::new(),
+            vector_seeding: None,
         })
     }
 
@@ -8986,9 +8989,15 @@ pub(crate) struct OutputSeedShare {
     pub skipped: usize,
 }
 
-/// A posting seeds a clustered merge output only when at least this share
-/// (in 1/100) of its live members land in that output.
-pub(crate) const OUTPUT_SEED_MIN_SHARE_PCT: usize = 50;
+/// A posting seeds a clustered merge output only when the output is its
+/// **majority owner**: strictly more than half of its live members land in
+/// it. So a posting seeds at most one output, and only one whose members
+/// it mostly still describes (its centroid recomputed over most of its
+/// points); a posting scattered across outputs leaves its members to be
+/// re-clustered with the output's other vectors.
+fn output_owns_posting(inside: usize, live: usize) -> bool {
+    inside * 2 > live
+}
 
 /// [`seed_merged_vector_index`] for one output of a clustered merge (G2,
 /// several outputs cut by key). `global[old_doc_seq]` is the doc's position
@@ -8999,9 +9008,8 @@ pub(crate) const OUTPUT_SEED_MIN_SHARE_PCT: usize = 50;
 /// input posting about 1/m across m outputs; seeding each output from
 /// those thin, re-centred postings gave worse partitions than a plain
 /// merge (diag-filtered-knn-c §2, docs/posting 66-70 vs 83-86, recall
-/// 0.740 vs 0.792 at 300K). So only postings with at least
-/// [`OUTPUT_SEED_MIN_SHARE_PCT`] % of their live members in this output
-/// seed it (a key aligned with the inputs keeps them whole, as a plain
+/// 0.740 vs 0.792 at 300K). So only postings this output is the majority
+/// owner of ([`output_owns_posting`]) seed it (a key aligned with the inputs keeps them whole, as a plain
 /// merge does); the members of the others are left to the writer, which
 /// absorbs them one by one or, when most of the column is uncovered,
 /// clusters the output from scratch (bounded: one output, at most the
@@ -9053,7 +9061,7 @@ pub(crate) fn seed_output_vector_index(
             if doc_seqs.is_empty() {
                 continue;
             }
-            if doc_seqs.len() * 100 < live * OUTPUT_SEED_MIN_SHARE_PCT {
+            if !output_owns_posting(doc_seqs.len(), live) {
                 share.skipped += 1;
                 continue;
             }
