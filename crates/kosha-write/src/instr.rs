@@ -81,9 +81,58 @@ pub fn rebase_aborts() -> [(&'static str, u64); RebaseAbortReason::ALL.len()] {
     })
 }
 
+// ─── staging observability: flushes ─────────────────────────────────────────
+
+static FLUSHES_IN_PROGRESS: AtomicU64 = AtomicU64::new(0);
+static FLUSHED_SEGMENT_BYTES: AtomicU64 = AtomicU64::new(0);
+static FLUSHED_SEGMENTS: AtomicU64 = AtomicU64::new(0);
+
+/// Counts one flush pass in progress until dropped.
+pub(crate) struct FlushInProgress(());
+
+impl FlushInProgress {
+    pub(crate) fn start() -> Self {
+        FLUSHES_IN_PROGRESS.fetch_add(1, Ordering::Relaxed);
+        Self(())
+    }
+}
+
+impl Drop for FlushInProgress {
+    fn drop(&mut self) {
+        FLUSHES_IN_PROGRESS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// A flush chunk finalized a segment of `bytes` on local disk.
+pub(crate) fn record_flushed_segment(bytes: u64) {
+    FLUSHED_SEGMENTS.fetch_add(1, Ordering::Relaxed);
+    FLUSHED_SEGMENT_BYTES.fetch_add(bytes, Ordering::Relaxed);
+}
+
+/// `(flush passes running now, segments finalized by flushes, their bytes)`.
+pub fn flush_figures() -> (u64, u64, u64) {
+    (
+        FLUSHES_IN_PROGRESS.load(Ordering::Relaxed),
+        FLUSHED_SEGMENTS.load(Ordering::Relaxed),
+        FLUSHED_SEGMENT_BYTES.load(Ordering::Relaxed),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flush_figures_count_segments_and_in_progress() {
+        let (_, segs, bytes) = flush_figures();
+        {
+            let _g = FlushInProgress::start();
+            assert!(flush_figures().0 >= 1);
+            record_flushed_segment(42);
+        }
+        let after = flush_figures();
+        assert!(after.1 > segs && after.2 >= bytes + 42);
+    }
 
     #[test]
     fn rebase_abort_counters_are_indexed_by_reason() {

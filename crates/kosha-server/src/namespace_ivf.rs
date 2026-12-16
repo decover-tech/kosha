@@ -697,6 +697,9 @@ pub(crate) fn run_build(
     params: &ivf::BuildParams,
 ) -> serde_json::Value {
     let started = Instant::now();
+    let instr_building = crate::instr_obs::InProgress::start(crate::instr_obs::Work::G4Build);
+    let instr_rss = crate::instr_obs::RssWatch::start();
+    let instr_purpose = crate::instr_obs::s3_purpose(crate::instr_obs::S3Purpose::G4Build);
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         build_and_publish(state, ns, field, params)
     }))
@@ -726,6 +729,40 @@ pub(crate) fn run_build(
             serde_json::json!({"state": "failed", "field": field, "error": e.to_string()})
         }
     };
+    drop(instr_purpose);
+    drop(instr_building);
+    let (rss_start, rss_end, rss_peak) = instr_rss.finish();
+    let num = |k: &str| status.get(k).and_then(|v| v.as_u64()).unwrap_or(0);
+    let g4 = crate::instr_obs::G4Build {
+        elapsed: started.elapsed(),
+        peak_spill_bytes: num("peak_spill_bytes"),
+        bytes: num("bytes"),
+        fetched_bytes: num("fetched_vector_bytes"),
+        rss_start,
+        rss_peak,
+    };
+    crate::instr_obs::record_g4_build(&g4);
+    println!(
+        "instr: event=g4_build ns={} field={field} outcome={} wall_ms={:.1} build_ms={:.1} \
+         upload_ms={:.1} docs={} segments={} peak_spill_bytes={} bytes={} fetched_vector_bytes={} \
+         rss_start_bytes={rss_start} rss_end_bytes={rss_end} rss_peak_bytes={rss_peak}",
+        ns.0,
+        status.get("state").and_then(|v| v.as_str()).unwrap_or("-"),
+        g4.elapsed.as_secs_f64() * 1e3,
+        status
+            .get("build_ms")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0),
+        status
+            .get("upload_ms")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0),
+        num("docs"),
+        num("segments"),
+        g4.peak_spill_bytes,
+        g4.bytes,
+        g4.fetched_bytes,
+    );
     println!("namespace ivf build: ns={} field={field} {status}", ns.0);
     state
         .ivf

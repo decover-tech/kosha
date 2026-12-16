@@ -71,6 +71,158 @@ pub(crate) fn record_repin(evicted: u64, reserved: bool) {
     }
 }
 
+// ─── staging observability: filter-set and term-maxima caches ───────────────
+
+/// Per-segment filter-set (and id-column verdict) cache, `TrackedSegment::
+/// filter_sets`: `[hits, misses, inserts, inserted_bytes, clears,
+/// cleared_entries, cleared_bytes, resident_bytes, resident_entries]`.
+/// `resident_*` go up on insert and down on clear or when the segment
+/// reader drops (eviction from the segment cache).
+static FILTER_SETS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+/// Bytes a cached filter set costs: its bit words plus its key.
+pub(crate) fn filter_set_bytes(key: &str, universe: u32) -> u64 {
+    (universe as u64).div_ceil(64) * 8 + key.len() as u64
+}
+
+pub(crate) fn record_filter_set_hit() {
+    FILTER_SETS[0].fetch_add(1, Ordering::Relaxed);
+}
+
+/// A miss that evaluated and inserted a set of `bytes`; `cleared` = entries
+/// (and their bytes) the 64-entry cap dropped first.
+pub(crate) fn record_filter_set_insert(bytes: u64, cleared: (u64, u64)) {
+    FILTER_SETS[1].fetch_add(1, Ordering::Relaxed);
+    FILTER_SETS[2].fetch_add(1, Ordering::Relaxed);
+    FILTER_SETS[3].fetch_add(bytes, Ordering::Relaxed);
+    if cleared.0 > 0 {
+        FILTER_SETS[4].fetch_add(1, Ordering::Relaxed);
+        FILTER_SETS[5].fetch_add(cleared.0, Ordering::Relaxed);
+        FILTER_SETS[6].fetch_add(cleared.1, Ordering::Relaxed);
+    }
+    FILTER_SETS[7].fetch_add(bytes, Ordering::Relaxed);
+    FILTER_SETS[8].fetch_add(1, Ordering::Relaxed);
+    resident_sub(cleared.0, cleared.1);
+}
+
+/// A miss whose evaluation failed (nothing cached).
+pub(crate) fn record_filter_set_miss_uncached() {
+    FILTER_SETS[1].fetch_add(1, Ordering::Relaxed);
+}
+
+/// A segment reader dropped with `entries` cached sets of `bytes`.
+pub(crate) fn record_filter_sets_dropped(entries: u64, bytes: u64) {
+    resident_sub(entries, bytes);
+}
+
+fn resident_sub(entries: u64, bytes: u64) {
+    if entries == 0 && bytes == 0 {
+        return;
+    }
+    let sub = |a: &AtomicU64, v: u64| {
+        let mut cur = a.load(Ordering::Relaxed);
+        while let Err(now) = a.compare_exchange_weak(
+            cur,
+            cur.saturating_sub(v),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            cur = now;
+        }
+    };
+    sub(&FILTER_SETS[7], bytes);
+    sub(&FILTER_SETS[8], entries);
+}
+
+/// Filter-set cache figures (see [`FILTER_SETS`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FilterSetCacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub inserts: u64,
+    pub inserted_bytes: u64,
+    pub clears: u64,
+    pub cleared_entries: u64,
+    pub cleared_bytes: u64,
+    pub resident_bytes: u64,
+    pub resident_entries: u64,
+}
+
+pub fn filter_set_cache_stats() -> FilterSetCacheStats {
+    let l = |i: usize| FILTER_SETS[i].load(Ordering::Relaxed);
+    FilterSetCacheStats {
+        hits: l(0),
+        misses: l(1),
+        inserts: l(2),
+        inserted_bytes: l(3),
+        clears: l(4),
+        cleared_entries: l(5),
+        cleared_bytes: l(6),
+        resident_bytes: l(7),
+        resident_entries: l(8),
+    }
+}
+
+/// Term-maxima sidecar cache (G5b/G5c, `TermMaximaCache`): `[hits, misses
+/// (sidecar read from disk), absent (no usable sidecar), inserts,
+/// inserted_bytes, evictions, evicted_bytes, rejected_too_large]`. Bytes and
+/// entries held are read from the cache at scrape time.
+static TERM_MAXIMA: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+pub(crate) fn record_term_maxima(slot: TermMaximaEvent, bytes: u64) {
+    TERM_MAXIMA[slot as usize].fetch_add(1, Ordering::Relaxed);
+    match slot {
+        TermMaximaEvent::Insert => {
+            TERM_MAXIMA[4].fetch_add(bytes, Ordering::Relaxed);
+        }
+        TermMaximaEvent::Evict => {
+            TERM_MAXIMA[6].fetch_add(bytes, Ordering::Relaxed);
+        }
+        _ => {}
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TermMaximaEvent {
+    Hit = 0,
+    Miss = 1,
+    Absent = 2,
+    Insert = 3,
+    Evict = 5,
+    TooLarge = 7,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TermMaximaCacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub absent: u64,
+    pub inserts: u64,
+    pub inserted_bytes: u64,
+    pub evictions: u64,
+    pub evicted_bytes: u64,
+    pub rejected_too_large: u64,
+    /// Filled by [`crate::Searcher::term_maxima_cache_stats`].
+    pub bytes: u64,
+    pub entries: u64,
+    pub max_bytes: u64,
+}
+
+pub(crate) fn term_maxima_counters() -> TermMaximaCacheStats {
+    let l = |i: usize| TERM_MAXIMA[i].load(Ordering::Relaxed);
+    TermMaximaCacheStats {
+        hits: l(0),
+        misses: l(1),
+        absent: l(2),
+        inserts: l(3),
+        inserted_bytes: l(4),
+        evictions: l(5),
+        evicted_bytes: l(6),
+        rejected_too_large: l(7),
+        ..Default::default()
+    }
+}
+
 /// Snapshot of every counter, for the scrape.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct QueryInstrStats {
@@ -156,6 +308,27 @@ mod tests {
             vec![("c".to_string(), 30, 1), ("a".to_string(), 17, 2)]
         );
         assert!(top_namespaces(std::iter::empty(), 3).is_empty());
+    }
+
+    #[test]
+    fn filter_set_resident_tracks_insert_clear_and_drop() {
+        assert_eq!(filter_set_bytes("ab", 128), 16 + 2);
+        assert_eq!(filter_set_bytes("", 1), 8);
+        let before = filter_set_cache_stats();
+        record_filter_set_insert(100, (0, 0));
+        record_filter_set_insert(50, (1, 100));
+        record_filter_set_hit();
+        let after = filter_set_cache_stats();
+        assert!(after.inserts >= before.inserts + 2);
+        assert!(after.misses >= before.misses + 2);
+        assert!(after.hits > before.hits);
+        assert!(after.clears > before.clears);
+        assert!(after.cleared_bytes >= before.cleared_bytes + 100);
+        record_filter_sets_dropped(1, 50);
+        record_term_maxima(TermMaximaEvent::Insert, 7);
+        record_term_maxima(TermMaximaEvent::Evict, 7);
+        let t = term_maxima_counters();
+        assert!(t.inserts >= 1 && t.evictions >= 1 && t.inserted_bytes >= 7);
     }
 
     #[test]

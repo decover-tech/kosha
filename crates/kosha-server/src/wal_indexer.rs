@@ -779,6 +779,7 @@ impl RoundBuilder<'_> {
             }
         }
         self.started = true;
+        crate::instr_obs::note_ack(&self.ns.0, true);
         #[cfg(test)]
         if let Some(hook) = self.state.wal_round_hook.lock().unwrap().as_mut() {
             hook(self.checkpoint);

@@ -418,6 +418,11 @@ impl CompactionMemory {
         *self.source.lock().unwrap() = budget.map_or(BudgetSource::Disabled, BudgetSource::Fixed);
     }
 
+    /// instr: bytes reserved by running merge groups now (the peak sampler).
+    pub(crate) fn reserved_now(&self) -> u64 {
+        self.ledger.lock().unwrap().reserved
+    }
+
     #[cfg(test)]
     pub(crate) fn reserved(&self) -> u64 {
         self.ledger.lock().unwrap().reserved
