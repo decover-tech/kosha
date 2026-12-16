@@ -44,7 +44,12 @@
 //!    them there (fewer when they do not fit) merge into the lowest of them,
 //!    one unit of whole segments at a time, each within the job bound and
 //!    published in its own CAS (`runs_merge_unit`). Level 0 is served
-//!    between units.
+//!    between units. Units rely on **one compaction at a time per
+//!    namespace** (`handle.compact`, held across the job): the T-closure
+//!    sees only published segments, so two in-flight units whose spans
+//!    meet where T is still empty would both publish overlapping outputs
+//!    to T. Running jobs of one namespace concurrently needs a reservation
+//!    of the unit span on T first.
 //! 6. *rewrite*: legacy segments (unclustered or another epoch) are sorted
 //!    into a new generation, within the rewrite budget.
 //!
@@ -414,6 +419,10 @@ fn empty_level(occupied: &Occupied<'_>) -> Option<u8> {
 struct Gen<'a> {
     /// The level's segments readable now.
     segs: Vec<Placed<'a>>,
+    /// Every live segment of the level, readable or not: `(hi, bytes)`
+    /// (local size, else the manifest's). Ranks levels for the runs-merge:
+    /// a level mostly not local must still rank by its real size.
+    sized: Vec<(&'a [u8], u64)>,
 }
 
 /// Bulk sort-once selection for a clustered namespace (module docs).
@@ -475,6 +484,8 @@ where
                 // Readable segments only; depth and the T-closure check
                 // the unreadable ones through `occupied`.
                 let g = gens.entry(t.level).or_default();
+                g.sized
+                    .push((t.hi.as_slice(), bytes.or(e.size_bytes).unwrap_or(0)));
                 if let Some(b) = bytes.filter(|_| usable) {
                     g.segs.push(Placed {
                         entry: e,
@@ -703,6 +714,8 @@ where
 /// segment overlapping them is an input, so no level overlaps itself. Each
 /// unit moves at least one non-empty segment to the strictly lower level T,
 /// so with no new data the sequence ends.
+///
+/// Assumes no other job of the namespace is in flight (module docs).
 fn runs_merge_unit<'g, 'p>(
     occupied: &Occupied<'_>,
     gens: &'g BTreeMap<u8, Gen<'p>>,
@@ -746,19 +759,22 @@ fn unit_at<'g, 'p>(
     shape: &BulkShape,
 ) -> Option<(Vec<ManifestEntry>, u8)> {
     // Each level's readable segment covering k0 (`None`: not readable now)
-    // and its readable bytes from k0 on.
+    // and its bytes from k0 on.
     let seed = |l: u8| -> Option<&'g Placed<'p>> {
         gens.get(&l)?
             .segs
             .iter()
             .find(|p| p.tag.lo.as_slice() <= k0 && k0 <= p.tag.hi.as_slice())
     };
+    // Ranked by all of the level's bytes from k0 on, readable or not
+    // (review S1): readable bytes alone would rank a mostly non-local large
+    // level as small and rewrite it piece by piece.
     let right = |l: u8| -> u64 {
         gens.get(&l).map_or(0, |g| {
-            g.segs
+            g.sized
                 .iter()
-                .filter(|p| p.tag.hi.as_slice() >= k0)
-                .map(|p| p.bytes)
+                .filter(|(hi, _)| *hi >= k0)
+                .map(|(_, b)| *b)
                 .sum()
         })
     };

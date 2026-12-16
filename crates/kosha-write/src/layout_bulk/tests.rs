@@ -245,7 +245,7 @@ fn runs_merge_runs_in_bounded_key_range_units() {
             .map(|e| e.segment_id.clone())
             .collect();
     let o = opts(100, u64::MAX, None, Some(140));
-    assert_eq!(w.deepest(70).0, 5);
+    assert_eq!(w.deep_keys(70).0, 5);
     let mut units = 0;
     while let Some(p) = w.plan(&o) {
         assert_eq!(
@@ -265,7 +265,7 @@ fn runs_merge_runs_in_bounded_key_range_units() {
         assert!(units < 50);
     }
     assert!(units >= 2, "160 bytes in units of <= 70: {units}");
-    assert!(w.deepest(70).0 <= RUNS_MERGE);
+    assert!(w.deep_keys(70).0 <= RUNS_MERGE);
     // The large level is untouched; the small ones drained into level 2
     // (a remainder of one may stay where depth is already <= 4).
     let counts = w.level_counts();
@@ -322,6 +322,42 @@ fn runs_merge_unit_takes_every_target_segment_it_overlaps() {
         .collect();
     segs.push(seg("big", Some((7, 0, 255)), 500, None));
     assert!(plan_of(&clustered(segs), &opts(100, u64::MAX, None, None)).is_none());
+}
+
+/// Review S1: levels rank by all their bytes, not the readable ones. A
+/// large level (4 x 100) of which only the segment at k0 is local would
+/// rank smallest by readable bytes (100 < 160) and be rewritten piece by
+/// piece; ranked by its real 400 it is left out and level 2 is the target.
+#[test]
+fn runs_merge_ranks_levels_by_all_their_bytes_not_the_local_ones() {
+    let mut segs = Vec::new();
+    for (l, b) in [(1u8, 100u64), (2, 40), (3, 40), (4, 40), (5, 40)] {
+        for q in 0..4u8 {
+            segs.push(seg(
+                &format!("l{l}q{q}"),
+                Some((l, q * 64, q * 64 + 63)),
+                b,
+                None,
+            ));
+        }
+    }
+    let m = clustered(segs);
+    let sizes: HashMap<SegmentId, u64> = m
+        .segments
+        .iter()
+        .map(|e| (e.segment_id.clone(), e.size_bytes.unwrap()))
+        .collect();
+    let local = |id: &SegmentId| !id.0.starts_with("l1") || id.0 == "l1q0";
+    let p = select_merge_inputs(&m, &opts(100, u64::MAX, None, Some(1000)), local, |id| {
+        sizes.get(id).copied()
+    })
+    .unwrap();
+    assert_eq!(what(&p).1, 2, "{:?}", ids(&p));
+    assert!(
+        ids(&p).iter().all(|id| !id.starts_with("l1")),
+        "{:?}",
+        ids(&p)
+    );
 }
 
 #[test]
@@ -722,15 +758,21 @@ impl World {
         by
     }
 
-    /// The deepest key `(depth, key)` (depth = generations a point lookup
-    /// there opens), and whether some pair of levels covering it could
-    /// merge in one job of `job_max`: both covering segments plus every
-    /// segment of the lower level overlapping their span (the minimal
-    /// phase H unit, computed here independently of the selector).
-    pub fn deepest(&self, job_max: u64) -> (usize, u64, bool) {
+    /// Every key deeper than [`RUNS_MERGE`] (depth = generations a point
+    /// lookup there opens), each with whether some pair of levels covering
+    /// it could merge in one job of `job_max`: both covering segments plus
+    /// every segment of the lower level overlapping their span (the minimal
+    /// phase H unit, computed here independently of the selector; it
+    /// ignores the fan-in cap, which no prod-shaped pair reaches), and the
+    /// maximum depth.
+    pub fn deep_keys(&self, job_max: u64) -> (usize, Vec<(u64, usize, bool)>) {
         let by = self.ranges();
-        let mut best = (0, 0, false);
-        for k in by.values().flatten().map(|(lo, _, _)| *lo) {
+        let mut max = 0;
+        let mut deep = Vec::new();
+        let mut keys: Vec<u64> = by.values().flatten().map(|(lo, _, _)| *lo).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        for k in keys {
             let seeds: Vec<(u8, (u64, u64, u64))> = by
                 .iter()
                 .filter_map(|(l, v)| {
@@ -739,7 +781,8 @@ impl World {
                         .map(|s| (*l, *s))
                 })
                 .collect();
-            if seeds.len() <= best.0 {
+            max = max.max(seeds.len());
+            if seeds.len() <= RUNS_MERGE {
                 continue;
             }
             let mut fits = false;
@@ -756,9 +799,9 @@ impl World {
                     fits |= closure + other.2 <= job_max;
                 }
             }
-            best = (seeds.len(), k, fits);
+            deep.push((k, seeds.len(), fits));
         }
-        best
+        (max, deep)
     }
 
     /// Every level >= 1 non-overlapping.
@@ -923,9 +966,9 @@ fn random_bulk_states_settle(streamed: Option<u64>) {
             assert!(flushes < shape.tier_fan_in, "{flushes} flush runs left");
         }
         // Phase H: at rest a point lookup opens at most RUNS_MERGE
-        // generations, unless no unit at the deepest key fits one job.
-        let (depth, key, fits) = w.deepest(shape.job_max);
-        if depth > RUNS_MERGE {
+        // generations, unless no unit fits one job at each such key.
+        let (_, deep) = w.deep_keys(shape.job_max);
+        for (key, depth, fits) in &deep {
             assert!(!fits, "depth {depth} at {key} with a unit that fits");
             // With the streamed bound θ every deep key gets a unit: only
             // the phase-1 bound (4 jobs here) leaves generations waiting.
@@ -934,6 +977,8 @@ fn random_bulk_states_settle(streamed: Option<u64>) {
                 "streamed (job_max {}): depth {depth} at {key}",
                 shape.job_max
             );
+        }
+        if !deep.is_empty() {
             gens_waiting += 1;
         }
         cases += 1;
