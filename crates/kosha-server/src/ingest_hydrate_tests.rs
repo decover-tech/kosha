@@ -623,3 +623,58 @@ fn random_id_patches_over_a_namespace_larger_than_the_cache_all_succeed() {
         assert!(field("text").is_some(), "{} lost text", id.0);
     }
 }
+
+/// Holding a segment under a write's namespace locks never waits for disk
+/// room: with the cache over its bound only from bytes no pass can free
+/// (pinned here; on an ingest pod, not yet uploaded), each hold waited up
+/// to 100 ms (20 x 5 ms) before fetching, with the write locks held: a
+/// patch whose bases span 200 segments held them 20 s longer.
+#[test]
+fn holding_segments_never_waits_for_room_the_evictor_cannot_make() {
+    let (s3, manifest, sizes, _) = uploaded();
+    let total: u64 = sizes.iter().sum();
+    let state = ingest(&s3, &manifest, Some(total / 3));
+    let dirs: Vec<PathBuf> = (0..SEGMENTS)
+        .map(|i| seg_dir(&state, &manifest, i))
+        .collect();
+    assert!(state.ensure_segments_local(&dirs, false).missing.is_empty());
+    // Nothing of the namespace is evictable, and the cache is over its
+    // bound.
+    state.cache.pin(NS);
+    assert!(state.cache.over_budget_bytes() > 0);
+    let started = Instant::now();
+    for dir in &dirs {
+        drop(state.hold_segment_local(dir).unwrap());
+    }
+    let took = started.elapsed();
+    state.cache.unpin(NS);
+    assert!(
+        took < Duration::from_millis(200),
+        "{SEGMENTS} holds of local segments over an unfreeable bound took {took:?}"
+    );
+}
+
+/// The up-front batches of every write in flight share one budget of half
+/// the disk cache, across namespaces: batches that each fit alone no
+/// longer add up without limit (`handle_flush` held one per namespace).
+#[test]
+fn up_front_batches_share_one_budget_of_half_the_cache() {
+    let (s3, manifest, sizes, _) = uploaded();
+    let total: u64 = sizes.iter().sum();
+    // The namespace is exactly half the cache: one batch of it fits.
+    let state = ingest(&s3, &manifest, Some(total * 2));
+    let first = state.reserve_prefetch(&manifest.segments);
+    assert!(first.is_some());
+    assert!(
+        state.reserve_prefetch(&manifest.segments).is_none(),
+        "a second whole-namespace batch must not fit while the first is pinned"
+    );
+    assert!(state.reserve_prefetch(&manifest.segments[..0]).is_some());
+    drop(first);
+    assert!(state.reserve_prefetch(&manifest.segments).is_some());
+    // Without a bound every batch fits.
+    let unbounded = ingest(&s3, &manifest, None);
+    let a = unbounded.reserve_prefetch(&manifest.segments);
+    let b = unbounded.reserve_prefetch(&manifest.segments);
+    assert!(a.is_some() && b.is_some());
+}

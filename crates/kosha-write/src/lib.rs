@@ -989,9 +989,31 @@ struct DeleteCandidate {
     time_bounds: Option<[i64; 2]>,
     dir: PathBuf,
     footer: Option<Arc<kosha_core::Footer>>,
-    /// The segment's tombstones at the snapshot (unchanged until the
-    /// delete applies: see the locks it holds).
-    dead: Option<HashSet<u32>>,
+    /// How many tombstones the segment had at the snapshot (a scan result
+    /// stays valid only while that is unchanged: see the locks it holds).
+    dead_len: usize,
+}
+
+/// A delete by filter's result for one segment
+/// ([`Indexer::delete_by_query_measured`]), kept across its rescans while
+/// the segment and its tombstones are unchanged.
+struct SegmentScan {
+    /// How many tombstones the segment had when it was scanned. Its
+    /// tombstones only grow (compaction moves them to its output with the
+    /// segment, retiring this one), so an unchanged count is an unchanged
+    /// set. Not the set itself: one copy per scanned segment, held to the
+    /// apply, was a copy of every tombstone of the namespace.
+    dead_len: usize,
+    /// `None` when the segment's time bounds or column stats rule the
+    /// filter out (pruned, never opened).
+    result: Option<SegmentMatches>,
+}
+
+/// The live documents of one segment a delete by filter matches.
+struct SegmentMatches {
+    matching: Vec<u32>,
+    ids: Vec<DocumentId>,
+    stored_bytes: u64,
 }
 
 /// What [`SegmentFetcher::hold_segment`] returns: the segment stays local
@@ -2044,21 +2066,29 @@ impl Indexer {
             // it first, through the fetcher, not under `state`.
             self.ensure_id_index(namespace, &handle)?;
         }
-        // `mutation` (with `writes`) keeps every tombstone of the namespace
-        // as it is until the delete applies: no flush, rebase, retention
-        // expiry or other delete runs meanwhile. `state` itself is held
+        // `mutation` (with `writes`) keeps the tombstones this writer adds
+        // as they are until the delete applies: no flush, retention expiry
+        // or other delete or upsert runs meanwhile. `state` itself is held
         // only to snapshot and to apply, not while the segments are read:
         // reading a segment may fetch it from remote storage first
         // ([`SegmentFetcher`]), and a delete across hundreds of remote
         // segments held `state` for minutes, stalling the namespace's
         // publication, stats and reads behind it.
         //
-        // `compact` is not taken: a delete by filter must still land while
-        // a compaction merges (minutes on a large group), whose commit then
-        // carries the delete onto its output. A compaction that commits
-        // while this scan runs removes segments it read; the delete then
-        // snapshots and scans again (at most `DELETE_SCAN_ATTEMPTS` times).
+        // Neither `compact` nor anything else stops the two operations
+        // that change the segment set without `mutation`: a compaction
+        // commit (so a delete by filter still lands while a compaction
+        // merges, minutes on a large group; the commit carries it onto the
+        // output) and a rebase onto a remote manifest (`rebase_onto` takes
+        // `compact` and `state`). Either can retire a segment this scan
+        // read, or (a rebase) bring a remote segment's tombstones. A
+        // segment is therefore taken as scanned only while it is still in
+        // the manifest with the tombstones it was scanned under; at the
+        // apply (under `state`, held from the check to the end) every other
+        // segment is scanned again, and only those: a scan's per-segment
+        // result stays valid while its segment and tombstones are unchanged.
         let _mutation = handle.mutation.lock().unwrap();
+        let mut scanned: HashMap<SegmentId, SegmentScan> = HashMap::new();
         let mut attempt = 0;
         let (mut state, changes, deleted_ids, stored_bytes, segments_pruned) = loop {
             attempt += 1;
@@ -2086,7 +2116,10 @@ impl Indexer {
                             &entry.segment_id,
                         ),
                         footer: state.manifest.segment_footer_arc(&entry.segment_id),
-                        dead: state.tombstones.get(&entry.segment_id).cloned(),
+                        dead_len: state
+                            .tombstones
+                            .get(&entry.segment_id)
+                            .map_or(0, HashSet::len),
                     })
                     .collect();
                 (
@@ -2094,86 +2127,91 @@ impl Indexer {
                     candidates,
                 )
             };
-            // First compute every match; read failure must not leave a partial
-            // deletion in memory that the caller was told failed.
-            let scanned_ids: Vec<SegmentId> =
-                candidates.iter().map(|c| c.segment_id.clone()).collect();
-            let scanned = (|| -> Result<_, KoshaError> {
-                let mut changes = Vec::new();
-                let mut deleted_ids = HashSet::new();
-                let mut stored_bytes = 0u64;
-                let mut segments_pruned = 0usize;
-                for candidate in candidates {
-                    if let Some(bounds) = candidate.time_bounds {
-                        if !kosha_core::manifest_entry_may_match_range(filter, &time_field, bounds)
-                        {
-                            segments_pruned += 1;
-                            continue;
-                        }
-                    }
-                    let seg_dir = candidate.dir;
-                    // A segment whose column stats rule the filter out is never
-                    // opened. A missing or unreadable footer keeps the segment.
-                    let footer = candidate.footer.or_else(|| {
-                        kosha_segment::SegmentReader::read_footer(&seg_dir)
-                            .ok()
-                            .map(Arc::new)
-                    });
-                    if footer
-                        .is_some_and(|footer| !kosha_core::footer_stats_may_match(filter, &footer))
-                    {
-                        segments_pruned += 1;
-                        continue;
-                    }
-                    // One segment local at a time, released before the next: the
-                    // segments a delete reads need not fit the disk cache together.
-                    let _held = self.hold_segment(namespace, &seg_dir)?;
-                    let reader = kosha_segment::SegmentReader::open(seg_dir)?;
-                    // The search path's evaluator (columnar or `filters.bin`), so a
-                    // delete matches exactly the documents a search would.
-                    let mut matching_set = reader.evaluate_filter(filter)?;
-                    if let Some(dead) = &candidate.dead {
-                        matching_set.remove_all(dead);
-                    }
-                    let matching: Vec<u32> = matching_set.iter().collect();
-                    for seq in &matching {
-                        let meta = reader.doc_meta(*seq).ok_or_else(|| {
-                            KoshaError::NotFound("delete doc metadata missing".into())
-                        })?;
-                        deleted_ids.insert(DocumentId(meta.doc_id.to_owned()));
-                        // `None` for a legacy segment without `doc_store.offsets`.
-                        if let Some((_, length)) = reader.try_doc_span(*seq)? {
-                            stored_bytes = stored_bytes.saturating_add(u64::from(length));
-                        }
-                    }
-                    changes.push((candidate.segment_id, matching));
+            // Results of segments no longer in the snapshot, or whose
+            // tombstones changed since they were scanned, are dropped.
+            scanned.retain(|segment, scan| {
+                candidates
+                    .iter()
+                    .any(|c| &c.segment_id == segment && c.dead_len == scan.dead_len)
+            });
+            // First compute every match; read failure must not leave a
+            // partial deletion in memory that the caller was told failed.
+            let mut failed = None;
+            for candidate in candidates {
+                if scanned.contains_key(&candidate.segment_id) {
+                    continue;
                 }
-                Ok((changes, deleted_ids, stored_bytes, segments_pruned))
-            })();
+                let segment_id = candidate.segment_id.clone();
+                match self.scan_delete_candidate(
+                    namespace,
+                    &handle.state,
+                    filter,
+                    &time_field,
+                    candidate,
+                ) {
+                    Ok(scan) => {
+                        scanned.insert(segment_id, scan);
+                    }
+                    Err(error) => {
+                        failed = Some((segment_id, error));
+                        break;
+                    }
+                }
+            }
             let state = handle.state.lock().unwrap();
-            let gone = |segment: &SegmentId| {
-                !state
+            let current = |segment: &SegmentId, dead_len: usize| {
+                state
                     .manifest
                     .segments
                     .iter()
                     .any(|e| &e.segment_id == segment)
+                    && state.tombstones.get(segment).map_or(0, HashSet::len) == dead_len
             };
-            let (changes, deleted_ids, stored_bytes, segments_pruned) = match scanned {
-                Ok(scanned) => scanned,
-                // A segment that could not be read because a compaction
-                // committed and retired it meanwhile: scan again.
-                Err(_) if attempt < DELETE_SCAN_ATTEMPTS && scanned_ids.iter().any(gone) => {
-                    continue;
+            if let Some((segment, error)) = failed {
+                // A segment that could not be read because a compaction or
+                // rebase retired it meanwhile: scan what changed again.
+                // Anything else fails the delete.
+                if state
+                    .manifest
+                    .segments
+                    .iter()
+                    .any(|e| e.segment_id == segment)
+                {
+                    return Err(error);
                 }
-                Err(error) => return Err(error),
-            };
-            // Refuse (retryably) rather than tombstone a segment that is
-            // gone: a compaction committed meanwhile.
-            if let Some((gone, _)) = changes.iter().find(|(segment, _)| gone(segment)) {
                 if attempt < DELETE_SCAN_ATTEMPTS {
                     continue;
                 }
-                return Err(KoshaError::SegmentNotFound(gone.clone()));
+                return Err(KoshaError::SegmentNotFound(segment));
+            }
+            // Refuse (retryably) rather than apply to a segment that is gone
+            // or whose tombstones moved: scan those again.
+            if let Some(stale) = scanned
+                .iter()
+                .find(|(segment, scan)| !current(segment, scan.dead_len))
+                .map(|(segment, _)| segment.clone())
+            {
+                if attempt < DELETE_SCAN_ATTEMPTS {
+                    continue;
+                }
+                return Err(KoshaError::SegmentNotFound(stale));
+            }
+            // Every live segment has a result (the snapshot was taken under
+            // `mutation`, and anything added since came from a compaction or
+            // rebase of scanned segments, which the check above caught).
+            let mut changes = Vec::new();
+            let mut deleted_ids = HashSet::new();
+            let mut stored_bytes = 0u64;
+            let mut segments_pruned = 0usize;
+            for (segment, scan) in scanned.drain() {
+                match scan.result {
+                    None => segments_pruned += 1,
+                    Some(found) => {
+                        stored_bytes = stored_bytes.saturating_add(found.stored_bytes);
+                        deleted_ids.extend(found.ids);
+                        changes.push((segment, found.matching));
+                    }
+                }
             }
             break (state, changes, deleted_ids, stored_bytes, segments_pruned);
         };
@@ -3541,6 +3579,78 @@ impl Indexer {
     /// local first.
     pub fn fetches_segments(&self) -> bool {
         self.segment_fetcher.get().is_some()
+    }
+
+    /// One segment of a delete by filter: pruned by its time bounds or
+    /// column stats, or held local ([`Self::hold_segment`]) while the
+    /// filter is evaluated on it and its matches' ids and stored sizes are
+    /// read, then released.
+    fn scan_delete_candidate(
+        &self,
+        namespace: &NamespaceId,
+        state: &Mutex<NamespaceState>,
+        filter: &FilterClause,
+        time_field: &str,
+        candidate: DeleteCandidate,
+    ) -> Result<SegmentScan, KoshaError> {
+        let pruned = SegmentScan {
+            dead_len: candidate.dead_len,
+            result: None,
+        };
+        if let Some(bounds) = candidate.time_bounds {
+            if !kosha_core::manifest_entry_may_match_range(filter, time_field, bounds) {
+                return Ok(pruned);
+            }
+        }
+        let seg_dir = candidate.dir;
+        // A segment whose column stats rule the filter out is never
+        // opened. A missing or unreadable footer keeps the segment.
+        let footer = candidate.footer.or_else(|| {
+            kosha_segment::SegmentReader::read_footer(&seg_dir)
+                .ok()
+                .map(Arc::new)
+        });
+        if footer.is_some_and(|footer| !kosha_core::footer_stats_may_match(filter, &footer)) {
+            return Ok(pruned);
+        }
+        // One segment local at a time, released before the next: the
+        // segments a delete reads need not fit the disk cache together.
+        let _held = self.hold_segment(namespace, &seg_dir)?;
+        let reader = kosha_segment::SegmentReader::open(seg_dir)?;
+        // The search path's evaluator (columnar or `filters.bin`), so a
+        // delete matches exactly the documents a search would.
+        let mut matching_set = reader.evaluate_filter(filter)?;
+        // The segment's tombstones read in place, under `state` for just
+        // this, and the count they had recorded with the result.
+        let dead_len = {
+            let state = state.lock().unwrap();
+            let dead = state.tombstones.get(&candidate.segment_id);
+            if let Some(dead) = dead {
+                matching_set.remove_all(dead);
+            }
+            dead.map_or(0, HashSet::len)
+        };
+        let matching: Vec<u32> = matching_set.iter().collect();
+        let mut ids = Vec::with_capacity(matching.len());
+        let mut stored_bytes = 0u64;
+        for seq in &matching {
+            let meta = reader
+                .doc_meta(*seq)
+                .ok_or_else(|| KoshaError::NotFound("delete doc metadata missing".into()))?;
+            ids.push(DocumentId(meta.doc_id.to_owned()));
+            // `None` for a legacy segment without `doc_store.offsets`.
+            if let Some((_, length)) = reader.try_doc_span(*seq)? {
+                stored_bytes = stored_bytes.saturating_add(u64::from(length));
+            }
+        }
+        Ok(SegmentScan {
+            dead_len,
+            result: Some(SegmentMatches {
+                matching,
+                ids,
+                stored_bytes,
+            }),
+        })
     }
 
     /// Make `segment_dir` local and keep it so while the returned guard
@@ -14168,6 +14278,111 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A rebase onto a remote compaction that lands while a delete by
+    /// filter is reading its segments (`rebase_onto` takes `compact` and
+    /// `state`, not `mutation`, so the scan does not exclude it). The
+    /// delete must neither tombstone the retired inputs nor lose a match:
+    /// it scans again, and only what the rebase changed (the merge output),
+    /// keeping its result for the local segment the rebase kept.
+    #[test]
+    fn a_rebase_mid_delete_scan_rescans_only_the_segments_it_changed() {
+        struct Hook {
+            held: Mutex<Vec<PathBuf>>,
+            first: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        }
+        impl SegmentFetcher for Hook {
+            fn hold_segment(
+                &self,
+                _namespace: &NamespaceId,
+                segment_dir: &Path,
+            ) -> Result<SegmentHold, KoshaError> {
+                self.held.lock().unwrap().push(segment_dir.to_path_buf());
+                let first = self.first.lock().unwrap().take();
+                if let Some(first) = first {
+                    first();
+                }
+                Ok(Box::new(()))
+            }
+        }
+
+        let ingest_dir = rebase_dir("delete-scan-ingest");
+        let compactor_dir = rebase_dir("delete-scan-compactor");
+        let ns = NamespaceId("ns".into());
+        let ingest = Arc::new(Indexer::new(ingest_dir.clone()));
+        write_docs(&ingest, &ns, &["a"]);
+        write_docs(&ingest, &ns, &["b"]);
+        write_docs(&ingest, &ns, &["c"]);
+        let base = commit(&ingest, &ns);
+        copy_dir(&ingest_dir.join(&ns.0), &compactor_dir.join(&ns.0));
+        let compactor = Indexer::new(compactor_dir.clone());
+        compactor.restore_manifest(ns.clone(), base.clone());
+        assert!(
+            compactor
+                .compact_namespace_with_options(&ns, CompactOptions::full())
+                .unwrap()
+                .merged
+        );
+        let remote = commit(&compactor, &ns);
+        for entry in &remote.segments {
+            copy_dir(
+                &remote.segment_dir(&compactor_dir, &ns, &entry.segment_id),
+                &remote.segment_dir(&ingest_dir, &ns, &entry.segment_id),
+            );
+        }
+        // Local and unpublished: the rebase keeps it.
+        write_docs(&ingest, &ns, &["d"]);
+        let local = ingest.publication_snapshot(&ns).unwrap().1;
+        let kept = segment_ids(&local)
+            .difference(&segment_ids(&base))
+            .next()
+            .unwrap()
+            .clone();
+        let kept_dir = local.segment_dir(&ingest_dir, &ns, &kept);
+
+        let hook = Arc::new(Hook {
+            held: Mutex::new(Vec::new()),
+            first: Mutex::new(None),
+        });
+        let weak = Arc::downgrade(&ingest);
+        let (rebase_ns, rebase_to) = (ns.clone(), remote.clone());
+        *hook.first.lock().unwrap() = Some(Box::new(move || {
+            let ingest = weak.upgrade().unwrap();
+            assert_eq!(
+                ingest.rebase_onto(&rebase_ns, rebase_to).unwrap(),
+                RebaseOutcome::Rebased
+            );
+        }));
+        ingest.set_segment_fetcher(hook.clone());
+
+        let filter: FilterClause =
+            serde_json::from_value(serde_json::json!({"terms": {"id": ["b", "d"]}})).unwrap();
+        let manifest = ingest.manifest(&ns).unwrap();
+        assert_eq!(ingest.delete_by_query(&ns, &manifest, &filter).unwrap(), 2);
+
+        assert!(hook.first.lock().unwrap().is_none(), "the rebase ran");
+        let held = hook.held.lock().unwrap().clone();
+        let output_dir = remote.segment_dir(&ingest_dir, &ns, &remote.segments[0].segment_id);
+        assert_eq!(
+            held.iter().filter(|dir| **dir == kept_dir).count(),
+            1,
+            "the kept segment is scanned once: {held:?}"
+        );
+        assert_eq!(
+            held.iter().filter(|dir| **dir == output_dir).count(),
+            1,
+            "the merge output is scanned on the rescan: {held:?}"
+        );
+        let rebased = ingest.publication_snapshot(&ns).unwrap().1;
+        let mut live: Vec<String> = live_docs(&ingest_dir, &ns, &rebased)
+            .into_iter()
+            .map(|(_, id)| id)
+            .collect();
+        live.sort();
+        assert_eq!(live, vec!["a".to_string(), "c".to_string()]);
+        let _ = std::fs::remove_dir_all(ingest_dir);
+        let _ = std::fs::remove_dir_all(compactor_dir);
     }
 
     /// The rebase above when this writer holds only the id files of the

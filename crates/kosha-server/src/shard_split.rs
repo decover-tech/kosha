@@ -167,10 +167,46 @@ fn hydrate_doc_ids<'a>(
 }
 
 /// Segments whose id files [`precompute_masks_for_manifest`] holds local at
-/// once: the id files of a whole namespace need not fit the disk cache
-/// together (the same batch as `kosha_write`'s id index build).
+/// once, at most: the id files of a whole namespace need not fit the disk
+/// cache together (the same count as `kosha_write`'s id index build).
 #[cfg(feature = "s3")]
 const MASK_BATCH_SEGMENTS: usize = 32;
+
+/// `segments` in consecutive batches for [`precompute_masks_for_manifest`]:
+/// at most [`MASK_BATCH_SEGMENTS`] segments, and at most an eighth of the
+/// disk cache's bound by manifest `size_bytes` (a legacy segment without
+/// `doc_store.offsets` is fetched whole, so 32 of them could pin 32 whole
+/// segments); always at least one segment. A segment of unknown size is a
+/// batch of its own under a bound.
+#[cfg(feature = "s3")]
+fn mask_batches(
+    segments: &[kosha_core::ManifestEntry],
+    max_bytes: Option<u64>,
+) -> Vec<&[kosha_core::ManifestEntry]> {
+    let budget = max_bytes.map(|max| max / 8);
+    let mut batches = Vec::new();
+    let mut start = 0;
+    let mut bytes = 0u64;
+    for (i, entry) in segments.iter().enumerate() {
+        let size = match (budget, entry.size_bytes) {
+            (None, _) => 0,
+            (Some(budget), None) => budget.saturating_add(1),
+            (Some(_), Some(size)) => size,
+        };
+        let full = i - start >= MASK_BATCH_SEGMENTS
+            || budget.is_some_and(|budget| bytes.saturating_add(size) > budget);
+        if i > start && full {
+            batches.push(&segments[start..i]);
+            start = i;
+            bytes = 0;
+        }
+        bytes = bytes.saturating_add(size);
+    }
+    if start < segments.len() {
+        batches.push(&segments[start..]);
+    }
+    batches
+}
 
 /// Precompute route masks for all segments of `manifest` off-line.
 fn precompute_masks_for_manifest(
@@ -182,10 +218,10 @@ fn precompute_masks_for_manifest(
 ) -> Result<HashMap<SegmentId, HashMap<u32, RoaringBitmap>>, KoshaError> {
     let mut out = HashMap::with_capacity(manifest.segments.len());
     #[cfg(feature = "s3")]
-    let batch = MASK_BATCH_SEGMENTS;
+    let batches = mask_batches(&manifest.segments, state.cache.max_bytes());
     #[cfg(not(feature = "s3"))]
-    let batch = manifest.segments.len().max(1);
-    for chunk in manifest.segments.chunks(batch) {
+    let batches = vec![manifest.segments.as_slice()];
+    for chunk in batches {
         // Each batch's id files are held local from before their fetch
         // until its last read below, then released before the next batch.
         #[cfg(feature = "s3")]
@@ -1004,6 +1040,36 @@ mod tests {
 
     use crate::http_routes;
     use crate::tests::test_dir;
+
+    /// The id-file batches of a split are bounded by bytes as well as by
+    /// count: 32 legacy segments fetched whole could pin far more than the
+    /// disk cache holds.
+    #[cfg(feature = "s3")]
+    #[test]
+    fn mask_batches_bound_bytes_and_count_and_take_at_least_one_segment() {
+        let entry = |i: usize, size: Option<u64>| {
+            let mut entry = kosha_core::ManifestEntry::new(SegmentId(format!("s{i}")), 1);
+            entry.size_bytes = size;
+            entry
+        };
+        let lens = |batches: Vec<&[kosha_core::ManifestEntry]>| {
+            batches.iter().map(|b| b.len()).collect::<Vec<_>>()
+        };
+        // Small segments: count-bound (32).
+        let small: Vec<_> = (0..70).map(|i| entry(i, Some(10))).collect();
+        assert_eq!(lens(mask_batches(&small, Some(1 << 30))), vec![32, 32, 6]);
+        assert_eq!(lens(mask_batches(&small, None)), vec![32, 32, 6]);
+        // 5 GiB segments against a 4 GiB cache: one each, never zero.
+        let big: Vec<_> = (0..3).map(|i| entry(i, Some(5 << 30))).collect();
+        assert_eq!(lens(mask_batches(&big, Some(4 << 30))), vec![1, 1, 1]);
+        // Byte-bound: 100 B budget (800 / 8) holds 3 x 30 B.
+        let mid: Vec<_> = (0..7).map(|i| entry(i, Some(30))).collect();
+        assert_eq!(lens(mask_batches(&mid, Some(800))), vec![3, 3, 1]);
+        // Unknown size: a batch of its own under a bound.
+        let mixed = vec![entry(0, Some(1)), entry(1, None), entry(2, Some(1))];
+        assert_eq!(lens(mask_batches(&mixed, Some(800))), vec![1, 1, 1]);
+        assert!(mask_batches(&[], Some(800)).is_empty());
+    }
 
     fn call_v1(state: &AppState, line: &str, body: serde_json::Value) -> (u16, serde_json::Value) {
         let bytes = if body.is_null() {
