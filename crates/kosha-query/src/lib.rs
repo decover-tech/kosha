@@ -14317,13 +14317,14 @@ impl Searcher {
                 // otherwise a cut among score-tied docs (common: BM25
                 // scores repeat whenever tf/field_length repeat) could keep
                 // a different doc than the page would have chosen.
-                // `doc_meta` is a cheap arena borrow, not an allocation.
+                // `doc_id_bytes` is a cheap borrow, not an allocation.
                 ranked.select_nth_unstable_by(effective_k - 1, |a, b| {
                     b.0.partial_cmp(&a.0)
                         .unwrap_or(std::cmp::Ordering::Equal)
                         .then_with(|| {
-                            let a_id = reader.doc_meta(a.1).map(|m| m.doc_id).unwrap_or_default();
-                            let b_id = reader.doc_meta(b.1).map(|m| m.doc_id).unwrap_or_default();
+                            // Bytes: same order as the ids' `str` order.
+                            let a_id = reader.doc_id_bytes(a.1).unwrap_or_default();
+                            let b_id = reader.doc_id_bytes(b.1).unwrap_or_default();
                             a_id.cmp(b_id)
                         })
                 });
@@ -19274,8 +19275,9 @@ fn prune_default_ranked_group_cap(
         b.0.partial_cmp(&a.0)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| {
-                let a_id = reader.doc_meta(a.1).map(|m| m.doc_id).unwrap_or_default();
-                let b_id = reader.doc_meta(b.1).map(|m| m.doc_id).unwrap_or_default();
+                // Bytes: same order as the ids' `str` order.
+                let a_id = reader.doc_id_bytes(a.1).unwrap_or_default();
+                let b_id = reader.doc_id_bytes(b.1).unwrap_or_default();
                 a_id.cmp(b_id)
             })
     };
@@ -24639,10 +24641,16 @@ mod tests {
             let mut t = on_disk(d, "footer.json")
                 + on_disk(d, "inverted.idx")
                 // The sidecar minus its header and the 12 span bytes per
-                // record that stay on disk (read per hydrated document).
-                + on_disk(d, "doc_store.offsets")
-                - 4
-                - 12 * u64::from(SegmentReader::read_footer(d).unwrap().doc_count)
+                // record that stay on disk (read per hydrated document);
+                // with KOSHA_DOC_IDS_MMAP=1 the ids are mapped, not held:
+                // 8 B per record (no dictionary here: raw doc store).
+                + if kosha_segment::doc_ids_mmap_enabled() {
+                    8 * u64::from(SegmentReader::read_footer(d).unwrap().doc_count)
+                } else {
+                    on_disk(d, "doc_store.offsets")
+                        - 4
+                        - 12 * u64::from(SegmentReader::read_footer(d).unwrap().doc_count)
+                }
                 + SegmentReader::read_footer(d)
                     .unwrap()
                     .filter_files_for(None)
@@ -31324,7 +31332,7 @@ mod tests {
         // Corrupt the declared doc_count so it disagrees with footer.json's
         // doc_count (2), tripping the mismatch check rather than the
         // truncation check.
-        std::fs::write(seg_dir.join("doc_store.offsets"), 99u32.to_le_bytes()).unwrap();
+        kosha_core::atomic_write(&seg_dir.join("doc_store.offsets"), &99u32.to_le_bytes()).unwrap();
 
         let manifest = Manifest {
             version: 1,
@@ -31360,7 +31368,7 @@ mod tests {
         assert_eq!(r.results.len(), 2);
 
         // Also cover the truncated-header case (fewer than 4 bytes).
-        std::fs::write(seg_dir.join("doc_store.offsets"), [0u8, 1u8]).unwrap();
+        kosha_core::atomic_write(&seg_dir.join("doc_store.offsets"), &[0u8, 1u8]).unwrap();
         let searcher2 = Searcher::new(dir.clone());
         let r2 = searcher2
             .search(&ns, &manifest, &q, None)

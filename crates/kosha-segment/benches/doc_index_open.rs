@@ -14,6 +14,12 @@
 //!   - `iter_doc_records` over the whole segment;
 //!   - an FNV-1a digest of every `doc_meta`, `doc_span` and stored record,
 //!     which must be identical before and after a change.
+//!   - a sort of every document by id through `doc_meta` (the shape of the
+//!     score-tie breaks that compare ids across a whole candidate list).
+//!
+//! Held heap is read two ways: `cap` (net bytes requested) and jemalloc's
+//! `stats.allocated` (the server's allocator, which `cap` wraps here).
+//! `KOSHA_DOC_IDS_MMAP=1` runs the mapped doc-id mode (G1).
 //!
 //! ```text
 //! KOSHA_BENCH_DOCS=284000 KOSHA_BENCH_DIR=/tmp/kosha-doc-index \
@@ -27,7 +33,14 @@ use kosha_core::{Bm25Params, DocumentId, Field, SegmentId};
 use kosha_segment::{DocStoreZstdConfig, PageSpans, SegmentReader, SegmentWriter};
 
 #[global_allocator]
-static ALLOC: cap::Cap<std::alloc::System> = cap::Cap::new(std::alloc::System, usize::MAX);
+static ALLOC: cap::Cap<tikv_jemallocator::Jemalloc> =
+    cap::Cap::new(tikv_jemallocator::Jemalloc, usize::MAX);
+
+/// jemalloc's `stats.allocated`, refreshed.
+fn jemalloc_allocated() -> usize {
+    tikv_jemalloc_ctl::epoch::advance().unwrap();
+    tikv_jemalloc_ctl::stats::allocated::read().unwrap()
+}
 
 const MIB: f64 = 1024.0 * 1024.0;
 
@@ -119,14 +132,17 @@ fn main() {
     drop(SegmentReader::open(dir.clone()).unwrap());
     let mut opens = Vec::new();
     let mut held = 0;
+    let mut held_je = 0;
     let mut reader = None;
     for _ in 0..5 {
         drop(reader.take());
         let base = ALLOC.allocated();
+        let base_je = jemalloc_allocated();
         let t = Instant::now();
         let r = SegmentReader::open(dir.clone()).unwrap();
         opens.push(t.elapsed().as_secs_f64() * 1e3);
         held = ALLOC.allocated() - base;
+        held_je = jemalloc_allocated() as i64 - base_je as i64;
         reader = Some(r);
     }
     let reader = reader.unwrap();
@@ -137,6 +153,12 @@ fn main() {
         held as f64 / MIB,
         held as f64 / docs as f64,
         pct(&opens, 0.5)
+    );
+    println!(
+        "held heap (jemalloc stats.allocated) {:.2} MiB; doc index heap {:.2} MiB; mapped {:.2} MiB",
+        held_je as f64 / MIB,
+        reader.doc_index_heap_bytes() as f64 / MIB,
+        kosha_segment::doc_ids_mapped_bytes() as f64 / MIB
     );
 
     // Scoring path: doc_meta over every doc.
@@ -155,6 +177,54 @@ fn main() {
         "doc_meta all docs: p50 {:.2} ns/doc (sink {sink})",
         pct(&runs, 0.5)
     );
+
+    // Every document sorted by id through doc_meta: the score-tie-break
+    // comparator shape (`doc_meta(a).doc_id.cmp(doc_meta(b).doc_id)`).
+    let mut runs = Vec::new();
+    let mut order: Vec<u32> = Vec::new();
+    for _ in 0..3 {
+        order = (0..docs as u32).rev().collect();
+        let t = Instant::now();
+        order.sort_unstable_by(|&a, &b| {
+            reader
+                .doc_meta(a)
+                .unwrap()
+                .doc_id
+                .cmp(reader.doc_meta(b).unwrap().doc_id)
+        });
+        runs.push(t.elapsed().as_secs_f64() * 1e3);
+    }
+    runs.sort_by(f64::total_cmp);
+    sink = sink.wrapping_add(u64::from(order[docs / 2]));
+    println!(
+        "sort all docs by id: p50 {:.1} ms ({:.1} ns/doc)",
+        pct(&runs, 0.5),
+        pct(&runs, 0.5) * 1e6 / docs as f64
+    );
+    drop(order);
+
+    // The same sort through `doc_id_bytes`, which the query comparators use.
+    let mut runs = Vec::new();
+    let mut order: Vec<u32> = Vec::new();
+    for _ in 0..3 {
+        order = (0..docs as u32).rev().collect();
+        let t = Instant::now();
+        order.sort_unstable_by(|&a, &b| {
+            reader
+                .doc_id_bytes(a)
+                .unwrap()
+                .cmp(reader.doc_id_bytes(b).unwrap())
+        });
+        runs.push(t.elapsed().as_secs_f64() * 1e3);
+    }
+    runs.sort_by(f64::total_cmp);
+    sink = sink.wrapping_add(u64::from(order[docs / 2]));
+    println!(
+        "sort all docs by id bytes (query comparators): p50 {:.1} ms ({:.1} ns/doc)",
+        pct(&runs, 0.5),
+        pct(&runs, 0.5) * 1e6 / docs as f64
+    );
+    drop(order);
 
     // Span lookups alone (what hydration adds per document), random order.
     let mut rng = Lcg(7);
