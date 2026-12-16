@@ -14844,9 +14844,9 @@ impl SegmentReader {
             let ranges: Vec<(u64, u64)> = spans.iter().map(|&(_, span)| span).collect();
             let bytes = local.read_many(&ranges);
             // Whether the whole file landed after `whole_local` was
-            // decided: checked once, on the first range the listing does
-            // not cover.
-            let mut landed: Option<bool> = None;
+            // decided: checked on each range the listing does not cover
+            // until it has (a `stat` each), then remembered.
+            let mut landed = false;
             for ((doc_seq, (start, end)), buf) in spans.into_iter().zip(bytes) {
                 // A span evicted between the listing and the read (its
                 // whole file may have been promoted meanwhile): the
@@ -14856,12 +14856,11 @@ impl SegmentReader {
                 // a span never cached is just unavailable, with no further
                 // listing.
                 let buf = buf.or_else(|| {
-                    if !local.covers(start, end)
-                        && !*landed.get_or_insert_with(|| {
-                            fs::metadata(&whole)
-                                .is_ok_and(|m| m.is_file() && m.len() == dv.file_len())
-                        })
-                    {
+                    if !local.covers(start, end) && !landed {
+                        landed = fs::metadata(&whole)
+                            .is_ok_and(|m| m.is_file() && m.len() == dv.file_len());
+                    }
+                    if !local.covers(start, end) && !landed {
                         return None;
                     }
                     span_cache::read_local_range(
