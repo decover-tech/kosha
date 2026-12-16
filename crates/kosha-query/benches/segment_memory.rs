@@ -133,6 +133,7 @@ fn build_corpus(root: &Path, ns: &NamespaceId, segs: usize, docs: usize, vocab: 
             key_bounds: None,
             arrival: None,
             level: None,
+            row_ids: None,
         });
     }
     Manifest {

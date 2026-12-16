@@ -195,6 +195,7 @@ fn decode_manifest(version: u64, segments_json: &str) -> Option<Manifest> {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             })
             .collect(),
         segment_footers: Default::default(),

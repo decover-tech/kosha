@@ -200,6 +200,7 @@ fn build_corpus(root: &Path, docs: usize, blocked_v9: bool) -> Manifest {
             key_bounds: None,
             arrival: None,
             level: None,
+            row_ids: None,
         });
     }
     manifest

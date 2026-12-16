@@ -249,6 +249,7 @@ fn strong_tail_searches_keep_the_published_routing_snapshot_cached() {
         key_bounds: None,
         arrival: None,
         level: None,
+        row_ids: None,
     });
     strong.remember_segment_footer(footer);
 

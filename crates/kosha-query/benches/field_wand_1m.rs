@@ -78,6 +78,7 @@ fn manifest_for(counts: &[u32]) -> Manifest {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             })
             .collect(),
         ..Default::default()

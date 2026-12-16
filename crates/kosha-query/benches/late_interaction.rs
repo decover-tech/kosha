@@ -164,6 +164,7 @@ fn main() {
             key_bounds: None,
             arrival: None,
             level: None,
+            row_ids: None,
         });
     }
     let write = t_write.elapsed();

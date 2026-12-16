@@ -396,6 +396,7 @@ fn corpus(name: &'static str, dim: usize, segments: Vec<Vec<Vec<f32>>>) -> Corpu
             key_bounds: None,
             arrival: None,
             level: None,
+            row_ids: None,
         });
     }
     Corpus {

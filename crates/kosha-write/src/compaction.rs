@@ -853,6 +853,7 @@ mod tests {
             key_bounds: None,
             arrival: None,
             level: None,
+            row_ids: None,
         }
     }
 
@@ -1393,6 +1394,7 @@ mod tests {
             key_bounds: None,
             arrival: None,
             level: None,
+            row_ids: None,
         };
         let mut m = manifest(vec![
             timed("h0-a", 0, 100),

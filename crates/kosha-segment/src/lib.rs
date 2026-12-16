@@ -5,6 +5,7 @@ pub mod filter_columns;
 pub mod filter_eval;
 pub mod inverted_prefix;
 pub mod multivec;
+pub mod namespace_ivf;
 pub mod reorder;
 pub mod span_cache;
 mod span_filter;
@@ -7141,6 +7142,13 @@ pub fn vector_target_posting_size(dim: usize) -> usize {
     vector_cluster_config_with(dim.max(1), None).target_posting_size
 }
 
+/// The clustering config every vector column's index is built with, as
+/// flush builds it (the namespace index's fine clusters use the same, so
+/// a cluster is built exactly like a segment posting).
+pub fn vector_cluster_config(dim: usize) -> kosha_vector_spfresh::ClusterIndexConfig {
+    vector_cluster_config_with(dim, None)
+}
+
 /// The clustering config every vector column's index is built with.
 fn vector_cluster_config_with(
     dim: usize,
@@ -12000,6 +12008,10 @@ pub struct KnnScanStats {
     /// Quantized probes whose estimates were returned as final scores:
     /// only with `KOSHA_VECTOR_RESCORE_FACTOR=0`, which disables rescoring.
     pub unrescored: usize,
+    /// Posting entries scored against the query (those the probe's accept
+    /// filter let through): the docs-scanned work of the probe (G4 step 1
+    /// measurement). Counted for every scanned posting, cached or not.
+    pub vectors_scored: usize,
 }
 
 impl KnnScanStats {
@@ -12012,6 +12024,7 @@ impl KnnScanStats {
         self.postings_decoded += other.postings_decoded;
         self.postings_scanned += other.postings_scanned;
         self.bound_skips += other.bound_skips;
+        self.vectors_scored += other.vectors_scored;
     }
 }
 
@@ -13209,6 +13222,24 @@ impl SegmentReader {
             .map(|(_, vector)| vector))
     }
 
+    /// [`DocVectors::visit_field_vectors`] over this segment's cached
+    /// sidecar header, only when the whole `doc_vectors.bin` is on local
+    /// disk: `Ok(None)` otherwise (inline vectors, or a file that is not
+    /// local). Never fetches, so a background reader (the namespace index
+    /// shadow) cannot add object-store traffic or cache churn through it.
+    pub fn visit_local_field_vectors(
+        &self,
+        field: &str,
+        doc_seqs: &[u32],
+        visit: impl FnMut(u32, &[f32]),
+    ) -> Result<Option<usize>, KoshaError> {
+        if !self.footer.doc_vectors || !self.segment_dir.join(DOC_VECTORS_FILE).is_file() {
+            return Ok(None);
+        }
+        let dv = self.doc_vectors()?;
+        dv.visit_field_vectors(field, doc_seqs, visit).map(Some)
+    }
+
     /// The sidecar header if it is available locally (whole file or cached
     /// header span), without failing when it is not. `None` for segments
     /// that store vectors inline.
@@ -13745,6 +13776,33 @@ impl SegmentReader {
     /// already taken by the caller when `admission` is `Some` (see
     /// [`Self::second_touch_admissions`]); `None` takes it here.
     fn scan_posting_with(
+        &self,
+        scan: &mut PostingScan<'_>,
+        held: &PrefetchHolds<'_>,
+        range_idx: usize,
+        admission: Option<bool>,
+        f32_similarity: impl Fn(&[f32]) -> f32,
+        mut emit: impl FnMut(u32, f32, f32),
+    ) -> Result<(), KoshaError> {
+        let mut scored = 0usize;
+        let result = self.scan_posting_counted(
+            scan,
+            held,
+            range_idx,
+            admission,
+            f32_similarity,
+            |id, sim, bound| {
+                scored += 1;
+                emit(id, sim, bound)
+            },
+        );
+        scan.stats.vectors_scored += scored;
+        result
+    }
+
+    /// [`Self::scan_posting_with`]'s body; the caller counts what `emit`
+    /// receives.
+    fn scan_posting_counted(
         &self,
         scan: &mut PostingScan<'_>,
         held: &PrefetchHolds<'_>,

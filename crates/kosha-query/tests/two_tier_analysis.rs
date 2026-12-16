@@ -68,6 +68,7 @@ fn build(root: &Path, ns: &NamespaceId, sizes: &[usize]) -> Manifest {
             key_bounds: None,
             arrival: None,
             level: None,
+            row_ids: None,
         });
     }
     Manifest {
@@ -146,6 +147,7 @@ fn tiered_search_certifies_or_fetches_and_matches_full_postings() {
             key_bounds: None,
             arrival: None,
             level: None,
+            row_ids: None,
         });
     }
 

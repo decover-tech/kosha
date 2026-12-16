@@ -793,6 +793,175 @@ pub(crate) struct Metrics {
     pub(crate) write: crate::ingest_stats::WriteMetrics,
     /// Compaction memory admission (`compaction_memory`).
     pub(crate) compaction_memory: crate::compaction_memory::AdmissionMetrics,
+    /// Namespace vector index (G4 step 1): builds and shadow reads.
+    ivf: IvfMetrics,
+}
+
+/// `kosha_ivf_*` (G4 step 1). Shadow sums divide into per-query means and
+/// a recall ratio (`hits / served`).
+#[derive(Debug, Default)]
+struct IvfMetrics {
+    builds: [Counter; 2],
+    /// `[ok, error, dropped, skipped, unsampled]`.
+    shadow_queries: [Counter; 5],
+    /// By [`crate::namespace_ivf::SkipReason::ALL`].
+    shadow_skips: [Counter; 5],
+    shadow_exact: Counter,
+    shadow_exact_hits: Counter,
+    shadow_exact_served: Counter,
+    shadow_warmed_bytes: Counter,
+    shadow_evicted_bytes: Counter,
+    shadow_hits: Counter,
+    shadow_served: Counter,
+    shadow_entries: Counter,
+    shadow_bytes: Counter,
+    shadow_clusters: Counter,
+    shadow_cells: Counter,
+    shadow_centroids: Counter,
+    shadow_fetched_bytes: Counter,
+    shadow_micros: Counter,
+    served_micros: Counter,
+    served_vectors: Counter,
+    uncovered_docs: Gauge,
+}
+
+impl IvfMetrics {
+    fn register(registry: &mut Registry) -> Self {
+        let builds_family = Family::<Labels, Counter>::default();
+        registry.register(
+            "kosha_ivf_builds",
+            "Namespace vector index builds, by outcome",
+            builds_family.clone(),
+        );
+        let builds = ["ok", "error"].map(|o| {
+            builds_family
+                .get_or_create(&labels(&[("outcome", o)]))
+                .clone()
+        });
+        let shadow_family = Family::<Labels, Counter>::default();
+        registry.register(
+            "kosha_ivf_shadow_queries",
+            "kNN searches replayed on the namespace vector index, by outcome (dropped: queue full \
+             or pod busy; skipped: over an I/O budget, see kosha_ivf_shadow_skips; unsampled: \
+             not picked by KOSHA_IVF_SHADOW_SAMPLE_RATE)",
+            shadow_family.clone(),
+        );
+        let shadow_queries = ["ok", "error", "dropped", "skipped", "unsampled"].map(|o| {
+            shadow_family
+                .get_or_create(&labels(&[("outcome", o)]))
+                .clone()
+        });
+        let skips_family = Family::<Labels, Counter>::default();
+        registry.register(
+            "kosha_ivf_shadow_skips",
+            "Shadow samples skipped whole, by reason (index_too_large, query_budget, rate, disk, \
+             not_local)",
+            skips_family.clone(),
+        );
+        let shadow_skips = crate::namespace_ivf::SkipReason::ALL.map(|r| {
+            skips_family
+                .get_or_create(&labels(&[("reason", r.as_str())]))
+                .clone()
+        });
+        let mut c = |name: &str, help: &str| {
+            let metric = Counter::default();
+            registry.register(name, help, metric.clone());
+            metric
+        };
+        let shadow_hits = c(
+            "kosha_ivf_shadow_hits",
+            "Served kNN hits the shadow index probe also returned (probe samples only: the IVF recall)",
+        );
+        let shadow_served = c(
+            "kosha_ivf_shadow_served",
+            "Served kNN hits compared by shadow index probes (probe samples only)",
+        );
+        let shadow_exact_hits = c(
+            "kosha_ivf_shadow_exact_hits",
+            "Served kNN hits the exact-scored shadow samples also returned",
+        );
+        let shadow_exact_served = c(
+            "kosha_ivf_shadow_exact_served",
+            "Served kNN hits compared by exact-scored shadow samples",
+        );
+        let shadow_entries = c(
+            "kosha_ivf_shadow_entries_scanned",
+            "Index entries shadow probes scanned",
+        );
+        let shadow_bytes = c(
+            "kosha_ivf_shadow_bytes_scanned",
+            "Index bytes shadow probes read (i8 entries + f32 rescore)",
+        );
+        let shadow_clusters = c(
+            "kosha_ivf_shadow_clusters_probed",
+            "Fine clusters shadow probes scanned",
+        );
+        let shadow_cells = c(
+            "kosha_ivf_shadow_cells_probed",
+            "L1 cells shadow probes opened",
+        );
+        let shadow_centroids = c(
+            "kosha_ivf_shadow_centroids_scored",
+            "Centroids shadow probes scored (L1 + fine)",
+        );
+        let shadow_fetched_bytes = c(
+            "kosha_ivf_shadow_fetched_bytes",
+            "Index object bytes shadow probes made local",
+        );
+        let shadow_exact = c(
+            "kosha_ivf_shadow_exact_queries",
+            "Shadow samples whose filter matched fewer documents than the probe would read, \
+             scored exactly instead",
+        );
+        let shadow_warmed_bytes = c(
+            "kosha_ivf_shadow_warmed_bytes",
+            "Index object bytes fetched after a skipped shadow probe, within the budgets",
+        );
+        let shadow_evicted_bytes = c(
+            "kosha_ivf_shadow_evicted_bytes",
+            "Local index bytes deleted to make room (unpinned files of unloaded indexes only)",
+        );
+        let shadow_micros = c(
+            "kosha_ivf_shadow_microseconds",
+            "Wall time of shadow probes, summed",
+        );
+        let served_micros = c(
+            "kosha_ivf_served_microseconds",
+            "Wall time of the served kNN searches that were shadowed, summed",
+        );
+        let served_vectors = c(
+            "kosha_ivf_served_vectors_scored",
+            "Posting entries the shadowed served searches scored",
+        );
+        let uncovered_docs = Gauge::default();
+        registry.register(
+            "kosha_ivf_uncovered_docs",
+            "Live documents of the last shadowed namespace the index does not cover",
+            uncovered_docs.clone(),
+        );
+        Self {
+            builds,
+            shadow_queries,
+            shadow_skips,
+            shadow_exact,
+            shadow_exact_hits,
+            shadow_exact_served,
+            shadow_warmed_bytes,
+            shadow_evicted_bytes,
+            shadow_hits,
+            shadow_served,
+            shadow_entries,
+            shadow_bytes,
+            shadow_clusters,
+            shadow_cells,
+            shadow_centroids,
+            shadow_fetched_bytes,
+            shadow_micros,
+            served_micros,
+            served_vectors,
+            uncovered_docs,
+        }
+    }
 }
 
 impl Default for Metrics {
@@ -956,6 +1125,7 @@ impl Metrics {
             "Namespaces whose deletes were loaded after boot: first use of one restored unloaded, or one this process did not hold",
         );
 
+        let ivf = IvfMetrics::register(&mut registry);
         let knn_degraded_segments = counter(
             &mut registry,
             "kosha_knn_degraded_segments",
@@ -1135,6 +1305,7 @@ impl Metrics {
             retention_oldest_retained_timestamp_seconds,
             write,
             compaction_memory,
+            ivf,
         }
     }
 
@@ -1145,6 +1316,85 @@ impl Metrics {
                 counter.inc_by(n);
             }
         }
+    }
+
+    pub(crate) fn record_ivf_build(&self, ok: bool) {
+        self.ivf.builds[usize::from(!ok)].inc();
+    }
+
+    pub(crate) fn record_ivf_shadow(
+        &self,
+        out: &crate::namespace_ivf::ShadowOutcome,
+        served_ms: f64,
+        served_vectors: usize,
+    ) {
+        let m = &self.ivf;
+        m.shadow_queries[0].inc();
+        // Recall by plan: exact samples score every match (recall ~1 by
+        // construction) and must not inflate the index probe's ratio.
+        match out.plan {
+            "probe" => {
+                m.shadow_hits.inc_by(out.hits as u64);
+                m.shadow_served.inc_by(out.served as u64);
+            }
+            "exact" => {
+                m.shadow_exact_hits.inc_by(out.hits as u64);
+                m.shadow_exact_served.inc_by(out.served as u64);
+            }
+            _ => {}
+        }
+        m.shadow_entries.inc_by(out.stats.entries_scanned as u64);
+        m.shadow_bytes.inc_by(out.stats.bytes_scanned);
+        m.shadow_clusters.inc_by(out.stats.clusters_probed as u64);
+        m.shadow_cells.inc_by(out.stats.cells_probed as u64);
+        m.shadow_centroids.inc_by(out.stats.centroids_scored as u64);
+        m.shadow_fetched_bytes.inc_by(out.fetched_bytes);
+        if out.plan == "exact" {
+            m.shadow_exact.inc();
+        }
+        m.shadow_micros.inc_by((out.total_ms * 1e3) as u64);
+        m.served_micros.inc_by((served_ms * 1e3) as u64);
+        m.served_vectors.inc_by(served_vectors as u64);
+        m.uncovered_docs.set(out.uncovered_docs as i64);
+    }
+
+    pub(crate) fn record_ivf_shadow_error(&self) {
+        self.ivf.shadow_queries[1].inc();
+    }
+
+    pub(crate) fn record_ivf_shadow_dropped(&self) {
+        self.ivf.shadow_queries[2].inc();
+    }
+
+    pub(crate) fn record_ivf_shadow_skipped(&self, out: &crate::namespace_ivf::ShadowOutcome) {
+        let m = &self.ivf;
+        m.shadow_queries[3].inc();
+        if let Some(why) = out.skipped {
+            let at = crate::namespace_ivf::SkipReason::ALL
+                .iter()
+                .position(|r| *r == why)
+                .unwrap_or(0);
+            m.shadow_skips[at].inc();
+        }
+        m.shadow_warmed_bytes.inc_by(out.warmed_bytes);
+    }
+
+    pub(crate) fn record_ivf_shadow_unsampled(&self) {
+        self.ivf.shadow_queries[4].inc();
+    }
+
+    pub(crate) fn record_ivf_shadow_evicted(&self, bytes: u64) {
+        self.ivf.shadow_evicted_bytes.inc_by(bytes);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ivf_shadow_counts_for_tests(&self) -> ([u64; 5], [u64; 5], u64) {
+        let m = &self.ivf;
+        (
+            m.shadow_queries.each_ref().map(|c| c.get()),
+            m.shadow_skips.each_ref().map(|c| c.get()),
+            m.shadow_evicted_bytes.get(),
+        )
     }
 
     pub(crate) fn record_retention_expiry(&self, segments: u64, bytes: u64) {

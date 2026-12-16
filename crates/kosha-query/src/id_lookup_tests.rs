@@ -117,6 +117,7 @@ fn corpus(name: &str) -> Corpus {
             key_bounds: None,
             arrival: None,
             level: None,
+            row_ids: None,
         });
     }
     Corpus {
@@ -447,6 +448,7 @@ fn get_by_id_costs_about_the_same_on_a_hundred_times_larger_segment() {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             }],
             ..Default::default()
         };

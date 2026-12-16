@@ -120,6 +120,7 @@ fn candidate(segment: &str, version: u64) -> Manifest {
             key_bounds: None,
             arrival: None,
             level: None,
+            row_ids: None,
         }],
         segment_footers: Default::default(),
         footer_crc32: Default::default(),
@@ -210,6 +211,7 @@ fn postgres_cas_race_and_ambiguous_commit_retry() {
         key_bounds: None,
         arrival: None,
         level: None,
+        row_ids: None,
     });
     winner
         .compare_and_swap_manifest(&ns, 1, next.clone())

@@ -1409,6 +1409,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             });
         }
         state.import_manifest(&prod, manifest).unwrap();

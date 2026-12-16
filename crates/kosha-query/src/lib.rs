@@ -9693,6 +9693,10 @@ pub struct SearchPhaseStats {
     /// Budgeted postings the experimental `KOSHA_KNN_BOUND_STOP_ALPHA`
     /// skipped (#384). Zero with it off.
     pub knn_bound_skips: usize,
+    /// Posting entries scored across the probed postings (the documents a
+    /// kNN query scanned; exact plans count in `knn_exact_vectors`). G4
+    /// step 1 measurement; zero for non-kNN queries.
+    pub knn_vectors_scored: usize,
     /// Wall time of `knn_plan` (segment opens plus the centroid scan and
     /// budget cutoff), the part of a kNN query that is paid per segment
     /// before any posting is read. Zero for non-kNN queries. Disjoint
@@ -9916,6 +9920,8 @@ impl OpenStatsCollector {
             .fetch_add(scan.postings_cached, Ordering::Relaxed);
         self.knn_bound_skips
             .fetch_add(scan.bound_skips, Ordering::Relaxed);
+        self.knn_vectors_scored
+            .fetch_add(scan.vectors_scored, Ordering::Relaxed);
     }
 }
 
@@ -9942,6 +9948,8 @@ struct OpenStatsCollector {
     knn_rank_nanos: AtomicU64,
     knn_postings_cached: AtomicUsize,
     knn_bound_skips: AtomicUsize,
+    /// See [`SearchPhaseStats::knn_vectors_scored`].
+    knn_vectors_scored: AtomicUsize,
     /// See [`SearchPhaseStats::wand_docs_scored`].
     wand_docs_scored: AtomicUsize,
     /// See [`SearchPhaseStats::wand_segments_skipped`].
@@ -10652,6 +10660,12 @@ impl Searcher {
         busy
     }
 
+    /// Filter-passing documents at or below which a filtered kNN query is
+    /// answered exactly ([`Self::with_knn_exact_policy`]); 0 = never.
+    pub fn knn_exact_threshold(&self) -> usize {
+        self.knn_exact_threshold
+    }
+
     /// Overrides when a filtered kNN query is answered exactly rather than
     /// by probing (#252): at or below `threshold` filter-passing documents
     /// namespace-wide, or in a segment where at most `fraction` of the
@@ -11275,6 +11289,34 @@ impl Searcher {
 
     /// Already-open cached segment handle for `(namespace, segment_id)`.
     /// `None` on segment-cache miss.
+    /// The documents of `entry`'s segment that pass `clause` (tombstones
+    /// not applied), through the segment cache and its per-segment filter
+    /// set cache — what a filtered kNN probe pre-filters with. For the
+    /// namespace vector index's shadow probe (G4 step 1), which maps them
+    /// to row ids. The filter columns must be local, as for a search.
+    pub fn segment_filter_set(
+        &self,
+        namespace: &NamespaceId,
+        manifest: &Manifest,
+        entry: &ManifestEntry,
+        clause: &FilterClause,
+    ) -> Result<Arc<DocSet>, KoshaError> {
+        let key = serde_json::to_string(clause)
+            .map_err(|e| KoshaError::InvalidQuery(format!("filter clause: {e}")))?;
+        let reader = self.open_segment_lazy(
+            &namespace.0,
+            &entry.segment_id.0,
+            manifest.segment_dir(&self.data_dir, namespace, &entry.segment_id),
+            false,
+            false,
+            false,
+            manifest.segment_footers.get(&entry.segment_id).cloned(),
+            None,
+            None,
+        )?;
+        reader.filter_set(&key, clause)
+    }
+
     pub fn cached_segment_reader(
         &self,
         namespace: &str,
@@ -18651,6 +18693,7 @@ impl Searcher {
         phase_stats.knn_rank_ms = open_stats.knn_rank_nanos.load(Ordering::Relaxed) as f64 / 1e6;
         phase_stats.knn_postings_cached = open_stats.knn_postings_cached.load(Ordering::Relaxed);
         phase_stats.knn_bound_skips = open_stats.knn_bound_skips.load(Ordering::Relaxed);
+        phase_stats.knn_vectors_scored = open_stats.knn_vectors_scored.load(Ordering::Relaxed);
         phase_stats.knn_exact_vectors = open_stats.knn_exact_vectors.load(Ordering::Relaxed);
         if query.knn.is_some() && self.knn_rescore_stats_on() {
             phase_stats.knn_rescore_stats = true;
@@ -25248,6 +25291,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             });
             manifest.remember_segment_footer(footer);
         }
@@ -25290,6 +25334,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             });
             manifest.remember_segment_footer(footer);
         }
@@ -25626,6 +25671,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -25742,6 +25788,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -25872,6 +25919,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -25977,6 +26025,7 @@ mod tests {
                     key_bounds: None,
                     arrival: None,
                     level: None,
+                    row_ids: None,
                 })
                 .collect(),
             segment_footers: Default::default(),
@@ -26234,6 +26283,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             });
         }
         (
@@ -26453,6 +26503,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             });
         }
         let query = serde_json::from_value(serde_json::json!({
@@ -26505,6 +26556,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             });
         }
         let mut query = mk_query("", 10);
@@ -26884,6 +26936,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             });
         }
         let manifest = Manifest {
@@ -27565,6 +27618,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             });
         }
         let manifest = Manifest {
@@ -28363,6 +28417,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -28435,6 +28490,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             }],
             ..Default::default()
         };
@@ -28497,6 +28553,7 @@ mod tests {
                     key_bounds: None,
                     arrival: None,
                     level: None,
+                    row_ids: None,
                 },
                 ManifestEntry {
                     segment_id: SegmentId("s2".into()),
@@ -28507,6 +28564,7 @@ mod tests {
                     key_bounds: None,
                     arrival: None,
                     level: None,
+                    row_ids: None,
                 },
             ],
             segment_footers: Default::default(),
@@ -28588,6 +28646,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             });
         }
         let manifest = Manifest {
@@ -28695,6 +28754,7 @@ mod tests {
                     key_bounds: None,
                     arrival: None,
                     level: None,
+                    row_ids: None,
                 },
                 ManifestEntry {
                     segment_id: SegmentId("s2".into()),
@@ -28705,6 +28765,7 @@ mod tests {
                     key_bounds: None,
                     arrival: None,
                     level: None,
+                    row_ids: None,
                 },
             ],
             segment_footers: Default::default(),
@@ -28796,6 +28857,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             });
         }
         (
@@ -29325,6 +29387,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -29396,6 +29459,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -29625,6 +29689,7 @@ mod tests {
                     key_bounds: None,
                     arrival: None,
                     level: None,
+                    row_ids: None,
                 },
                 ManifestEntry {
                     segment_id: SegmentId("s2".into()),
@@ -29635,6 +29700,7 @@ mod tests {
                     key_bounds: None,
                     arrival: None,
                     level: None,
+                    row_ids: None,
                 },
             ],
             segment_footers: Default::default(),
@@ -29777,6 +29843,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             });
         }
         let manifest = Manifest {
@@ -29875,6 +29942,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             }],
             ..Default::default()
         };
@@ -29947,6 +30015,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             });
         }
         Manifest {
@@ -30353,6 +30422,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             }],
             ..Default::default()
         };
@@ -30474,6 +30544,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -30562,6 +30633,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -30637,6 +30709,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -30743,6 +30816,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -30888,6 +30962,7 @@ mod tests {
             key_bounds: None,
             arrival: None,
             level: None,
+            row_ids: None,
         });
 
         // Verify the dilution math holds before trusting the rest of the
@@ -30934,6 +31009,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             });
         }
 
@@ -31055,6 +31131,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             });
         }
         let manifest = Manifest {
@@ -31183,6 +31260,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             });
         }
         let manifest = Manifest {
@@ -32277,6 +32355,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             });
         }
         let manifest = Manifest {
@@ -32406,6 +32485,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             });
         }
         let manifest = Manifest {
@@ -32523,6 +32603,7 @@ mod tests {
             key_bounds: None,
             arrival: None,
             level: None,
+            row_ids: None,
         });
 
         const DECOYS: usize = 50;
@@ -32545,6 +32626,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             });
         }
 
@@ -32654,6 +32736,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -32746,6 +32829,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -32843,6 +32927,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -32982,6 +33067,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -33062,6 +33148,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -33161,6 +33248,7 @@ mod tests {
                     key_bounds: None,
                     arrival: None,
                     level: None,
+                    row_ids: None,
                 })
                 .collect(),
             segment_footers: Default::default(),
@@ -33325,6 +33413,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -33423,6 +33512,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -33489,6 +33579,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -33563,6 +33654,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -33671,6 +33763,7 @@ mod tests {
                     key_bounds: None,
                     arrival: None,
                     level: None,
+                    row_ids: None,
                 },
                 ManifestEntry {
                     segment_id: SegmentId("s-miss".into()),
@@ -33681,6 +33774,7 @@ mod tests {
                     key_bounds: None,
                     arrival: None,
                     level: None,
+                    row_ids: None,
                 },
             ],
             segment_footers: Default::default(),
@@ -33742,6 +33836,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -33814,6 +33909,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -33879,6 +33975,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -33936,6 +34033,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             });
         }
         manifest
@@ -34207,6 +34305,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -34357,6 +34456,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -34549,6 +34649,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -34730,6 +34831,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -34851,6 +34953,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -34920,6 +35023,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -35078,6 +35182,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -35157,6 +35262,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -35369,6 +35475,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -35434,6 +35541,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -35565,6 +35673,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -35670,6 +35779,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -35830,6 +35940,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -35916,6 +36027,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -35985,6 +36097,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -36068,6 +36181,7 @@ mod tests {
                     key_bounds: None,
                     arrival: None,
                     level: None,
+                    row_ids: None,
                 },
                 ManifestEntry {
                     segment_id: SegmentId("s2".into()),
@@ -36078,6 +36192,7 @@ mod tests {
                     key_bounds: None,
                     arrival: None,
                     level: None,
+                    row_ids: None,
                 },
                 ManifestEntry {
                     segment_id: SegmentId("s3".into()),
@@ -36088,6 +36203,7 @@ mod tests {
                     key_bounds: None,
                     arrival: None,
                     level: None,
+                    row_ids: None,
                 },
             ],
             segment_footers: Default::default(),
@@ -36200,6 +36316,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             });
         }
         let manifest = Manifest {
@@ -36306,6 +36423,7 @@ mod tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -36398,6 +36516,7 @@ mod columnar_filter_tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             });
         }
         Manifest {
@@ -36597,6 +36716,7 @@ mod columnar_eval_differential_tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             });
         }
         Manifest {
@@ -36934,6 +37054,7 @@ mod columnar_eval_differential_tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             });
         }
         let mut m = Manifest {
@@ -37241,6 +37362,7 @@ mod corpus_stats_tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -37276,6 +37398,7 @@ mod corpus_stats_tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             });
             let key = corpus_key(&ns, &with_tail);
             assert!(key.3);
@@ -37410,6 +37533,7 @@ mod corpus_stats_tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             });
         }
         (manifest, locations)
@@ -40059,6 +40183,7 @@ mod rrf_tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             });
         }
         (manifest, locations)
@@ -40699,6 +40824,7 @@ mod rrf_tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             });
         }
         let searcher = Searcher::new(dir.clone());
@@ -40996,6 +41122,7 @@ mod analyzer_tests {
             key_bounds: None,
             arrival: None,
             level: None,
+            row_ids: None,
         });
     }
 
@@ -41052,6 +41179,7 @@ mod analyzer_tests {
             key_bounds: None,
             arrival: None,
             level: None,
+            row_ids: None,
         });
         let unicode = schema(&["standard@2"], &[]).resolve().unwrap();
         add_segment(
@@ -41448,6 +41576,7 @@ mod field_tests {
             key_bounds: None,
             arrival: None,
             level: None,
+            row_ids: None,
         });
     }
 
@@ -41777,6 +41906,7 @@ mod field_tests {
             key_bounds: None,
             arrival: None,
             level: None,
+            row_ids: None,
         });
         // A segment written with the field index switched off.
         add_segment(
@@ -42066,6 +42196,7 @@ mod field_tests {
             key_bounds: None,
             arrival: None,
             level: None,
+            row_ids: None,
         });
 
         // Direct inverted open fails loudly.
@@ -42465,6 +42596,7 @@ mod limit_per_tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             });
         }
         (manifest, locations)
@@ -42985,6 +43117,7 @@ mod rank_by_tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             });
         }
         (manifest, locations)
@@ -43631,6 +43764,7 @@ mod rank_by_tests {
                     key_bounds: None,
                     arrival: None,
                     level: None,
+                    row_ids: None,
                 }],
                 ..Default::default()
             };
@@ -43812,6 +43946,7 @@ mod rank_by_tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             });
         }
         let manifest = Manifest {
@@ -44019,6 +44154,7 @@ mod fuzzy_tests {
             key_bounds: None,
             arrival: None,
             level: None,
+            row_ids: None,
         });
     }
 
@@ -44597,6 +44733,7 @@ mod nested_attribute_tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             });
             manifest.remember_segment_footer(footer);
         }
@@ -45021,6 +45158,7 @@ mod prefix_filter_tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             });
         }
         let manifest = Manifest {
@@ -45355,6 +45493,7 @@ mod prefix_filter_tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             });
         }
         let manifest = Manifest {
@@ -45620,6 +45759,7 @@ mod metric_aggregation_tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             });
             manifest.remember_segment_footer(footer);
         }
@@ -47638,6 +47778,7 @@ mod vector_column_tests {
                     key_bounds: None,
                     arrival: None,
                     level: None,
+                    row_ids: None,
                 })
                 .collect(),
             segment_footers: Default::default(),
@@ -48470,6 +48611,7 @@ mod filtered_knn_tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             });
         }
         Corpus {
@@ -48781,6 +48923,7 @@ mod filtered_knn_tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             });
         }
         let manifest = Manifest {
@@ -48932,6 +49075,7 @@ mod filtered_knn_tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             });
         }
         let manifest = |entries: Vec<ManifestEntry>| Manifest {
@@ -49732,6 +49876,7 @@ mod sort_keys_tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             });
         }
         let manifest = Manifest {
@@ -50084,6 +50229,7 @@ mod knn_rabitq_depth_tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             });
             docs.extend(segment);
         }
@@ -50239,6 +50385,37 @@ mod knn_rabitq_depth_tests {
             total += k;
         }
         assert_eq!(found, total, "recall@{k} vs brute force");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// G4 step 1: `knn_vectors_scored` counts the posting entries an f32
+    /// probe scored — at least `k`, at most the corpus, and exactly the
+    /// corpus when the budget covers every posting.
+    #[test]
+    fn knn_vectors_scored_counts_the_scanned_entries() {
+        let dir = temp_dir("vectors-scored");
+        let corpus = random_corpus(&dir, false);
+        let docs = corpus.docs.len();
+        let (_, stats) = searcher(&dir, None)
+            .search_with_stats(
+                &corpus.ns,
+                &corpus.manifest,
+                &query(vector(7), 10, None),
+                None,
+            )
+            .unwrap();
+        assert!(stats.knn_postings_probed > 0);
+        assert!(
+            (10..docs).contains(&stats.knn_vectors_scored),
+            "{} of {docs}",
+            stats.knn_vectors_scored
+        );
+        let mut all = query(vector(7), 10, None);
+        all.knn.as_mut().unwrap().num_candidates = 10_000;
+        let (_, stats) = searcher(&dir, None)
+            .search_with_stats(&corpus.ns, &corpus.manifest, &all, None)
+            .unwrap();
+        assert_eq!(stats.knn_vectors_scored, docs);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -50657,6 +50834,7 @@ mod aggregation_identity_tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             });
         }
         let manifest = Manifest {
@@ -51040,6 +51218,7 @@ mod aggregation_identity_tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             });
             manifest.remember_segment_footer(footer);
         }
@@ -51159,6 +51338,7 @@ mod aggregation_identity_tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             });
             manifest.remember_segment_footer(footer);
 
@@ -51476,6 +51656,7 @@ mod unseen_bm25_pruning_tests {
                         key_bounds: None,
                         arrival: None,
                         level: None,
+                        row_ids: None,
                     });
                 }
                 Manifest {
@@ -51720,6 +51901,7 @@ mod unseen_bm25_pruning_tests {
                     key_bounds: None,
                     arrival: None,
                     level: None,
+                    row_ids: None,
                 },
                 ManifestEntry {
                     segment_id: s1,
@@ -51730,6 +51912,7 @@ mod unseen_bm25_pruning_tests {
                     key_bounds: None,
                     arrival: None,
                     level: None,
+                    row_ids: None,
                 },
             ],
             tombstones,
@@ -51840,6 +52023,7 @@ mod unseen_bm25_pruning_tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             }],
             ..Default::default()
         };
@@ -51958,6 +52142,7 @@ mod unseen_bm25_pruning_tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             }],
             schema: Some(schema),
             ..Default::default()
@@ -52049,6 +52234,7 @@ mod unseen_bm25_pruning_tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             }],
             schema: Some(schema),
             ..Default::default()
@@ -52159,6 +52345,7 @@ mod unseen_bm25_pruning_tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             }],
             schema: Some(schema),
             ..Default::default()
@@ -52258,6 +52445,7 @@ mod unseen_bm25_pruning_tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             }],
             schema: Some(schema),
             ..Default::default()
@@ -52363,6 +52551,7 @@ mod unseen_bm25_pruning_tests {
                     key_bounds: None,
                     arrival: None,
                     level: None,
+                    row_ids: None,
                 },
                 ManifestEntry {
                     segment_id: s1,
@@ -52373,6 +52562,7 @@ mod unseen_bm25_pruning_tests {
                     key_bounds: None,
                     arrival: None,
                     level: None,
+                    row_ids: None,
                 },
             ],
             schema: Some(schema.clone()),
@@ -52520,6 +52710,7 @@ mod unseen_bm25_pruning_tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             }],
             schema: Some(schema),
             ..Default::default()
@@ -52775,6 +52966,7 @@ mod field_floor_tests {
                 key_bounds: None,
                 arrival: None,
                 level: None,
+                row_ids: None,
             });
         }
         (manifest, locations)

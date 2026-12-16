@@ -42,6 +42,7 @@ fn corpus(dir: &std::path::Path, ns: &str, segs: usize, docs: usize) -> Manifest
             key_bounds: None,
             arrival: None,
             level: None,
+            row_ids: None,
         });
     }
     Manifest {
