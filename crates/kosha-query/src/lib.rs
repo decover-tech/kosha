@@ -8330,8 +8330,39 @@ pub struct SearchPhaseStats {
     pub wand_docs_scored: usize,
     /// Segments whose whole score ceiling was already below the
     /// namespace-wide top-k floor, so no block of theirs was scored
-    /// (issue #248).
+    /// (issue #248). Such a segment is still opened and its term's skip
+    /// table read, so its `total_hits` stays exact (the term's document
+    /// count; postings blocks are read for it only when the segment has
+    /// deletes); only its block scoring is saved.
+    /// Only a segment in which exactly one query term is present can skip
+    /// this way; one holding several prunes block by block instead.
     pub wand_segments_skipped: usize,
+    /// Segments handed to the shared-floor scoring queue (issue #248): the
+    /// manifest's segments when `wand_global_threshold`, else 0. Each ends
+    /// up in exactly one of `wand_segments_scored`, `wand_segments_skipped`,
+    /// `wand_segments_no_terms` or none (pruned before opening by a bloom,
+    /// a range or an empty filter).
+    pub wand_segments_considered: usize,
+    /// Of `wand_segments_considered`, segments whose postings blocks were
+    /// scored under the shared floor (or, after a WAND fallback, by the
+    /// general path): neither skipped on their ceiling nor without any
+    /// query term. `considered - scored - skipped - no_terms` were pruned
+    /// before opening (a bloom, a range or an empty filter).
+    pub wand_segments_scored: usize,
+    /// Segments opened and answered without scoring a block because the
+    /// query's terms were not there (the term bloom's false positive, or an
+    /// AND query's required term missing from the segment's dictionary).
+    /// Counted under the shared floor only; 0 when it did not run.
+    pub wand_segments_no_terms: usize,
+    /// Segment opens the ceiling pass did to read block summaries for query
+    /// terms not yet in the ceiling cache at this manifest version (cold
+    /// opens and cached-reader lookups both count). 0 for a query whose
+    /// terms were all seen before at this version. Every segment the
+    /// scoring pass does not prune is opened again there (a cache hit), so
+    /// these are not extra opens of skipped segments in particular. Kept
+    /// after a poisoned floor's rerun, whose `wand_segments_*` are 0, so it
+    /// can be non-zero with `wand_segments_considered == 0`.
+    pub wand_ceiling_opens: usize,
     /// Segments skipped before opening because their footer's column stats
     /// put every value outside the query's `range` (#702), where the filter
     /// blooms alone would have kept them.
@@ -8456,6 +8487,13 @@ struct OpenStatsCollector {
     wand_docs_scored: AtomicUsize,
     /// See [`SearchPhaseStats::wand_segments_skipped`].
     wand_segments_skipped: AtomicUsize,
+    /// Segments whose WAND attempt found none of the query's terms (a term
+    /// bloom false positive); part of
+    /// [`SearchPhaseStats::wand_segments_no_terms`].
+    wand_segments_no_terms: AtomicUsize,
+    /// Segments that entered the term-scoring branch of `score_segment`;
+    /// see [`SearchPhaseStats::wand_segments_scored`].
+    term_scoring_segments: AtomicUsize,
     /// See [`SearchPhaseStats::segments_pruned_by_range`].
     segments_pruned_by_range: AtomicUsize,
     /// See [`SearchPhaseStats::id_order_segments`].
@@ -11764,6 +11802,12 @@ impl Searcher {
                 || ((!effective_terms.is_empty() || phrase_tokenized.is_some())
                     && !missing_required_term)
             {
+                // A segment that may hold the query's terms: its postings are
+                // scored below unless the WAND path finds none of them or
+                // skips it on its ceiling (`SearchPhaseStats::wand_segments_scored`).
+                open_stats
+                    .term_scoring_segments
+                    .fetch_add(1, Ordering::Relaxed);
                 let terms_for_bm25 = if let Some(ref pt) = phrase_tokenized {
                     pt
                 } else {
@@ -11925,6 +11969,9 @@ impl Searcher {
                         }
                         if sources.is_empty() {
                             // No query term appears in this segment.
+                            open_stats
+                                .wand_segments_no_terms
+                                .fetch_add(1, Ordering::Relaxed);
                             return Some(SegmentOutput {
                                 candidates: Vec::new(),
                                 vector_candidates: Vec::new(),
@@ -15744,6 +15791,8 @@ impl Searcher {
                 &score_one,
             )?;
             phase_stats.wand_bounds_ms = bounds_ms;
+            phase_stats.wand_ceiling_opens = bound_open_stats.cold.load(Ordering::Relaxed)
+                + bound_open_stats.cached.load(Ordering::Relaxed);
             if floor.poisoned.load(Ordering::Relaxed) {
                 // A segment fell back to the general path after raising the
                 // floor; score everything again with per-segment floors
@@ -15753,6 +15802,10 @@ impl Searcher {
                 open_stats.wand_docs_scored.store(0, Ordering::Relaxed);
                 open_stats.wand_segments_skipped.store(0, Ordering::Relaxed);
                 open_stats
+                    .wand_segments_no_terms
+                    .store(0, Ordering::Relaxed);
+                open_stats.term_scoring_segments.store(0, Ordering::Relaxed);
+                open_stats
                     .segments_pruned_by_range
                     .store(0, Ordering::Relaxed);
                 open_stats.and_join_early_exits.store(0, Ordering::Relaxed);
@@ -15760,6 +15813,26 @@ impl Searcher {
                     .and_join_members_past_cap
                     .store(0, Ordering::Relaxed);
             } else {
+                phase_stats.wand_segments_considered = outputs.len();
+                // Scored: entered the term-scoring branch, minus those the
+                // WAND path skipped on their ceiling or found no term in.
+                // Every other segment with output was answered without a
+                // term to score. Count-only segments (`effective_k == 0`, a
+                // columnar `count_only_segment`) never run under the floor:
+                // it needs `from + max_results > 0` and the default ranking.
+                let skipped = open_stats.wand_segments_skipped.load(Ordering::Relaxed);
+                let scored = open_stats
+                    .term_scoring_segments
+                    .load(Ordering::Relaxed)
+                    .saturating_sub(skipped)
+                    .saturating_sub(open_stats.wand_segments_no_terms.load(Ordering::Relaxed));
+                phase_stats.wand_segments_scored = scored;
+                phase_stats.wand_segments_no_terms = outputs
+                    .iter()
+                    .filter(|output| output.is_some())
+                    .count()
+                    .saturating_sub(scored)
+                    .saturating_sub(skipped);
                 shared_outputs = Some(outputs);
             }
         }
@@ -34342,9 +34415,65 @@ mod corpus_stats_tests {
             );
             if text == "alpha" {
                 assert_eq!(on_stats.wand_segments_skipped, 40, "{label}");
+                assert_eq!(on_stats.wand_segments_considered, 41, "{label}");
+                assert_eq!(on_stats.wand_segments_scored, 1, "{label}");
+                // First sight of the term at this manifest version: the
+                // ceiling pass opens every segment that may hold it.
+                assert_eq!(on_stats.wand_ceiling_opens, 41, "{label}");
             }
+            assert_eq!(on_stats.wand_segments_no_terms, 0, "{label}");
+            assert_eq!(
+                on_stats.wand_segments_scored + on_stats.wand_segments_skipped,
+                on_stats.wand_segments_considered,
+                "{label}: nothing pruned here"
+            );
             assert_eq!(off_stats.wand_segments_skipped, 0, "{label}");
+            assert_eq!(off_stats.wand_segments_considered, 0, "{label}");
+            assert_eq!(off_stats.wand_segments_scored, 0, "{label}");
+            assert_eq!(off_stats.wand_ceiling_opens, 0, "{label}");
         }
+        // The term's ceilings are cached now: no ceiling-pass opens.
+        let (_, again) = pool.install(|| {
+            shared
+                .search_with_stats(&ns, &manifest, &query("alpha", 10), None)
+                .unwrap()
+        });
+        assert_eq!(again.wand_segments_skipped, 40);
+        assert_eq!(again.wand_ceiling_opens, 0);
+
+        // A term no segment holds but some segments' term blooms admit
+        // (false positives): an AND query with it opens those segments,
+        // finds the required term missing and scores nothing. They count
+        // as `no_terms`, never as `scored`; the rest are pruned unopened.
+        let blooms: Vec<_> = manifest
+            .segments
+            .iter()
+            .map(|entry| {
+                let seg = manifest.segment_dir(&dir, &ns, &entry.segment_id);
+                SegmentReader::read_footer(&seg)
+                    .unwrap()
+                    .term_bloom
+                    .unwrap()
+            })
+            .collect();
+        let (ghost, admitted) = (0..100_000)
+            .map(|n| format!("zq{n}"))
+            .find_map(|term| {
+                let admitted = blooms.iter().filter(|b| b.may_contain(&term)).count();
+                (admitted > 0).then_some((term, admitted))
+            })
+            .expect("some bloom false positive among 100k terms");
+        let (page, ghost_stats) = pool.install(|| {
+            shared
+                .search_with_stats(&ns, &manifest, &query(&format!("alpha {ghost}"), 10), None)
+                .unwrap()
+        });
+        assert_eq!(page.total_hits, 0);
+        assert!(ghost_stats.wand_global_threshold);
+        assert_eq!(ghost_stats.wand_segments_considered, 41);
+        assert_eq!(ghost_stats.wand_segments_no_terms, admitted, "{ghost}");
+        assert_eq!(ghost_stats.wand_segments_scored, 0, "{ghost}");
+        assert_eq!(ghost_stats.wand_segments_skipped, 0, "{ghost}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -34374,6 +34503,9 @@ mod corpus_stats_tests {
             "rerun without the floor"
         );
         assert_eq!(poisoned_stats.wand_segments_skipped, 0);
+        assert_eq!(poisoned_stats.wand_segments_considered, 0);
+        assert_eq!(poisoned_stats.wand_segments_scored, 0);
+        assert_eq!(poisoned_stats.wand_segments_no_terms, 0);
         same_page_exactly("poisoned rerun", &clean, &poisoned);
         assert_eq!(clean.total_hits, poisoned.total_hits);
         let _ = std::fs::remove_dir_all(&dir);
