@@ -164,6 +164,14 @@ fn corpus() -> Vec<Vec<Chunk>> {
 }
 
 fn build(root: &Path, segments: &[Vec<Chunk>]) -> (NamespaceId, Manifest) {
+    build_with_versions(root, segments, &[])
+}
+
+fn build_with_versions(
+    root: &Path,
+    segments: &[Vec<Chunk>],
+    versions: &[u32],
+) -> (NamespaceId, Manifest) {
     let ns = NamespaceId("ns".into());
     let mut manifest = Manifest {
         version: 1,
@@ -172,6 +180,9 @@ fn build(root: &Path, segments: &[Vec<Chunk>]) -> (NamespaceId, Manifest) {
     for (i, chunks) in segments.iter().enumerate() {
         let id = SegmentId(format!("seg{i}"));
         let mut writer = SegmentWriter::new(id.clone(), root.join(&ns.0).join(&id.0));
+        if let Some(&version) = versions.get(i) {
+            writer = writer.with_filters_write_version(version);
+        }
         for chunk in chunks {
             writer.add_document(DocumentId(chunk.id.clone()), chunk.fields());
         }
@@ -246,19 +257,14 @@ fn distinct_files<'a>(chunks: impl Iterator<Item = &'a Chunk>) -> usize {
         .len()
 }
 
-/// The matter overview a document-review backend sends, verbatim in shape:
-/// counts by type and custodian, email date range, per-prefix stamp ranges
-/// with document counts, and unstamped documents.
-#[test]
-fn overview_matches_brute_force() {
-    let f = Fixture::new("overview");
+fn overview_spec() -> serde_json::Value {
     let docs = json!({"cardinality": {"field": "documentId", "precision_threshold": 40000}});
     let edge = |field: &str, order: &str, label: &str| {
         json!({"top_hits": {"size": 1,
             "sort": [{format!("batesAssignments.{field}"): {"order": order, "unmapped_type": "integer"}}],
             "_source": [format!("batesAssignments.{label}"), format!("batesAssignments.{field}")]}})
     };
-    let out = f.aggs(json!({
+    json!({
         "documents": docs,
         "types": {"terms": {"field": "fileType.keyword", "size": 50}, "aggs": {"docs": docs}},
         "custodians": {"terms": {"field": "custodian", "size": 50}, "aggs": {"docs": docs}},
@@ -275,7 +281,16 @@ fn overview_matches_brute_force() {
             "filter": {"bool": {"must_not": [{"nested": {"path": "batesAssignments",
                 "query": {"exists": {"field": "batesAssignments.prefix"}}}}]}},
             "aggs": {"docs": docs}},
-    }));
+    })
+}
+
+/// The matter overview a document-review backend sends, verbatim in shape:
+/// counts by type and custodian, email date range, per-prefix stamp ranges
+/// with document counts, and unstamped documents.
+#[test]
+fn overview_matches_brute_force() {
+    let f = Fixture::new("overview");
+    let out = f.aggs(overview_spec());
     let chunks = &f.chunks;
 
     assert_eq!(
@@ -707,7 +722,7 @@ fn top_hits_fetch_only_the_hits_the_response_keeps() {
         "aggs": {"t": {"terms": {"field": "custodian", "size": 1},
                        "aggs": {"one": {"top_hits": {"size": 2, "_source": ["custodian"]}}}}}}))
     .unwrap();
-    let (result, _) = Searcher::new(f.root.clone())
+    let (result, stats) = Searcher::new(f.root.clone())
         .search_with_doc_store_hydrator(&f.ns, &f.manifest, &q, None, Some(&hydrate))
         .unwrap();
     let aggs = serde_json::to_value(result.aggregations.unwrap()).unwrap();
@@ -718,6 +733,12 @@ fn top_hits_fetch_only_the_hits_the_response_keeps() {
     assert!(hits
         .iter()
         .all(|h| h["_source"]["custodian"] == buckets[0]["key"]));
+    assert_eq!(stats.aggregations.top_hits_fetched, 2);
+    assert!(stats.aggregations.top_hits_fetch_ms > 0.0);
+    assert!(stats.aggregations.merge_ms > 0.0);
+    assert!(stats.aggregations.render_ms > 0.0);
+    assert!(stats.aggregations.collect_total_ms > 0.0);
+    assert_eq!(stats.aggregations.replay_ms, 0.0);
     // Three custodians had winners; only the kept bucket's two were read.
     assert_eq!(
         fetched.lock().unwrap().len(),
@@ -860,4 +881,368 @@ fn nested_aggregation_refuses_values_that_are_not_objects() {
     let aggs = serde_json::to_value(ok.aggregations.unwrap()).unwrap();
     assert_eq!(aggs["s"]["doc_count"], json!(0));
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn nested_top_hits_rank_each_root_of_a_shared_container() {
+    let mut one = corpus()[0][0].clone();
+    one.id = "a".into();
+    one.text = "report with many unrelated words";
+    let mut two = one.clone();
+    two.id = "b".into();
+    two.text = "report report report";
+    let root = temp_root("nested-scores");
+    let (ns, manifest) = build(&root, &[vec![one, two]]);
+    let f = Fixture {
+        root,
+        ns,
+        manifest,
+        chunks: Vec::new(),
+    };
+    let out = f.aggs_with(json!({"query_text":"report", "aggs":{
+        "root":{"top_hits":{"size":1}},
+        "n":{"nested":{"path":"batesAssignments"},"aggs":{
+            "best":{"top_hits":{"size":1,"sort":[{"_score":"desc"}]}}
+        }}
+    }}));
+    let best = &out["n"]["best"]["hits"]["hits"][0];
+    assert_eq!(best["_id"], "b");
+    assert_eq!(best["_score"], out["root"]["hits"]["hits"][0]["_score"]);
+    assert_eq!(best["sort"][0], best["_score"]);
+}
+
+#[test]
+fn deferred_terms_use_global_counts_and_the_live_snapshot() {
+    let root = temp_root("global-terms");
+    let template = corpus()[0][0].clone();
+    let segments: Vec<Vec<_>> = (0..2)
+        .map(|seg| {
+            (0..100)
+                .map(|row| Chunk {
+                    id: format!("{seg}:{row}"),
+                    file: match row {
+                        0..=1 => "global".into(),
+                        2..=4 => format!("local{seg}"),
+                        _ => format!("file{seg}:{row}"),
+                    },
+                    custodian: if seg == 0 { "alice" } else { "bob" },
+                    rank: Some(row),
+                    ..template.clone()
+                })
+                .collect()
+        })
+        .collect();
+    let (ns, manifest) = build(&root, &segments);
+    let f = Fixture {
+        root,
+        ns,
+        manifest,
+        chunks: Vec::new(),
+    };
+    let se = Searcher::new(f.root.clone());
+    let mut request = json!({
+        "query_text":"","max_results":0,"filter":{"match_all":{}},
+        "aggs":{
+            "files":{"terms":{"field":"documentId","size":1},"aggs":{
+                "owners":{"cardinality":{"field":"custodian"}},
+                "one":{"top_hits":{"size":1,"_source":["documentId"]}}
+            }},
+            "first":{"min":{"field":"rank"}},
+            "last":{"max":{"field":"rank"}},
+            "people":{"terms":{"field":"custodian","size":1}},
+            "documents":{"cardinality":{"field":"documentId"}}
+        }
+    });
+    let q: SearchQuery = serde_json::from_value(request.clone()).unwrap();
+    request["aggs"]["files"]["terms"]["order"] = json!({"_count":"desc"});
+    let eager: SearchQuery = serde_json::from_value(request).unwrap();
+    let deleted = |rows| HashMap::from([(SegmentId("seg0".into()), HashSet::from(rows))]);
+    let head = deleted([0u32, 1]);
+    let tail = deleted([98, 99]);
+    for (mask, winner, count, owners, distinct) in [
+        (None, "global", 4, 2, 193),
+        (Some(&head), "local0", 3, 1, 193),
+        (Some(&tail), "global", 4, 2, 191),
+        (None, "global", 4, 2, 193),
+    ] {
+        let run = |query| {
+            serde_json::to_value(
+                se.search(&f.ns, &f.manifest, query, mask)
+                    .unwrap()
+                    .aggregations
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        let result = run(&q);
+        assert_eq!(result, run(&eager));
+        let best = &result["files"]["buckets"][0];
+        assert_eq!(best["key"], winner);
+        assert_eq!(best["doc_count"], count);
+        assert_eq!(best["owners"]["value"], owners);
+        assert_eq!(
+            best["one"]["hits"]["hits"][0]["_source"]["documentId"],
+            winner
+        );
+        assert_eq!(
+            result["files"]["sum_other_doc_count"],
+            if mask.is_some() {
+                198 - count
+            } else {
+                200 - count
+            }
+        );
+        assert_eq!(result["documents"]["value"], distinct);
+        assert_eq!(
+            result["people"]["buckets"][0]["key"],
+            if mask.is_some() { "bob" } else { "alice" }
+        );
+        assert_eq!(result["first"]["value"], 0.0);
+        assert_eq!(result["last"]["value"], 99.0);
+    }
+    // Force column replay without keeping any ordinal buffers. A non-dense
+    // candidate list catches confusing candidate indices and segment row IDs.
+    let reader = se.cached_segment(&f.ns.0, "seg0").unwrap();
+    let mut mask = DocSet::empty(100);
+    for seq in 2..100 {
+        mask.insert(seq);
+    }
+    let wanted: Vec<_> = mask.iter().collect();
+    for budget in [0, agg_plan::REPLAY_BYTES] {
+        let mut collected = agg_plan::collect(
+            &reader,
+            &Arc::new(mask.clone()),
+            &wanted,
+            &q.aggs,
+            &AtomicUsize::new(budget),
+            false,
+        )
+        .unwrap();
+        assert_eq!(collected["files"].deferred.len(), 1);
+        agg_plan::resolve(&q, &mut collected, false, None).unwrap();
+        let files = &collected["files"];
+        assert_eq!(files.sub_aggs.len(), 1);
+        assert!(files.sub_aggs.contains_key(&vec!["local0".to_owned()]));
+        assert_eq!(collected["first"].metric.min, 2.0);
+    }
+    // An external merge may promote any key, even one with only one row here.
+    let (_, states) = se.search_partial(&f.ns, &f.manifest, &q, None).unwrap();
+    assert!(states["files"].deferred.is_empty());
+    assert_eq!(states["files"].sub_aggs.len(), 193);
+}
+
+#[test]
+fn filtered_and_reverse_cardinality_follow_sparse_root_ordinals() {
+    let f = Fixture::new("shared-ordinals");
+    let se = Searcher::new(f.root.clone());
+    let docs = json!({"cardinality":{"field":"documentId","precision_threshold":40000}});
+    let q: SearchQuery = serde_json::from_value(json!({
+        "query_text": "", "max_results":0, "filter":{"term":{"custodian":"alice"}},
+        "aggs":{
+            "total": docs,
+            "mail":{"filter":{"term":{"fileType":"email"}}, "aggs":{
+                "docs":docs,
+                "addresses":{"cardinality":{"field":"recipientEmails"}},
+                "rank":{"max":{"field":"rank"}}
+            }},
+            "stamps":{"nested":{"path":"batesAssignments"},"aggs":{
+                "files":{"reverse_nested":{},"aggs":{"docs":docs}},
+                "label":{"top_hits":{"size":1,"_source":["batesAssignments.startLabel"]}}
+            }}
+        }
+    }))
+    .unwrap();
+    let segments = corpus();
+    for deleted in [None, Some(0u32), Some(1u32)] {
+        let mask: HashMap<_, _> = (0..segments.len())
+            .map(|i| {
+                (
+                    SegmentId(format!("seg{i}")),
+                    deleted.into_iter().collect::<HashSet<_>>(),
+                )
+            })
+            .collect();
+        let live: Vec<_> = segments
+            .iter()
+            .flat_map(|seg| seg.iter().enumerate())
+            .filter(|(i, c)| Some(*i as u32) != deleted && c.custodian == "alice")
+            .map(|(_, c)| c)
+            .collect();
+        let (result, stats) = se
+            .search_with_stats(&f.ns, &f.manifest, &q, Some(&mask))
+            .unwrap();
+        let out = serde_json::to_value(result.aggregations.unwrap()).unwrap();
+        let emails = live.iter().copied().filter(|c| c.file_type == "email");
+        let recipients = emails
+            .clone()
+            .flat_map(|c| c.recipients.iter())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(out["total"]["value"], distinct_files(live.iter().copied()));
+        assert_eq!(out["mail"]["docs"]["value"], distinct_files(emails.clone()));
+        assert_eq!(out["mail"]["addresses"]["value"], recipients.len());
+        assert_eq!(
+            out["mail"]["rank"]["value"],
+            emails.filter_map(|c| c.rank).max().unwrap() as f64
+        );
+        assert_eq!(
+            out["stamps"]["files"]["docs"]["value"],
+            distinct_files(live.iter().copied().filter(|c| !c.stamps.is_empty()))
+        );
+        // Nested sources are already in hand. Materialization can still
+        // spend time merging their buckets, even with zero page fetches.
+        assert_eq!(stats.aggregations.top_hits_fetched, 0);
+        assert_eq!(stats.aggregations.top_hits_fetch_ms, 0.0);
+        assert!(stats.aggregations.merge_ms > 0.);
+    }
+}
+
+fn overview_query() -> SearchQuery {
+    serde_json::from_value(json!({
+        "query_text":"", "filter":{"match_all":{}}, "max_results":0, "aggs":overview_spec()
+    }))
+    .unwrap()
+}
+
+#[test]
+fn segment_summaries_follow_appends_deletes_and_compaction() {
+    let root = temp_root("summary");
+    let (ns, manifest) = build_with_versions(&root, &corpus(), &[2, 3, 1]);
+    let f = Fixture {
+        root,
+        ns,
+        manifest,
+        chunks: Vec::new(),
+    };
+    let se = Searcher::new(f.root.clone());
+    let q = overview_query();
+    let verify = |m: &Manifest, q: &SearchQuery, hits, builds| {
+        let (r, stats) = se.search_with_stats(&f.ns, m, q, None).unwrap();
+        let a = stats.aggregations;
+        assert_eq!(
+            (a.summary_hits, a.summary_builds, a.summary_bypasses),
+            (hits, builds, 0)
+        );
+        // Force the non-summary path and avoid any warmed metric cache.
+        let mut direct = q.clone();
+        direct.max_results = 1;
+        let oracle = Searcher::new(f.root.clone())
+            .search(&f.ns, m, &direct, None)
+            .unwrap();
+        assert_eq!(r.total_hits, oracle.total_hits);
+        assert_eq!(
+            serde_json::to_value(r.aggregations).unwrap(),
+            serde_json::to_value(oracle.aggregations).unwrap()
+        );
+    };
+    let mut m = f.manifest.clone();
+    let appended = m.segments.pop().unwrap();
+    verify(&m, &q, 0, 2);
+    verify(&m, &overview_query(), 2, 0);
+    // Pending fields still fail even when every summary is warm.
+    let mut pending = m.clone();
+    pending.reindex_pending.insert(
+        "batesAssignments".to_owned(),
+        BTreeSet::from([m.segments[0].segment_id.clone()]),
+    );
+    assert!(matches!(
+        se.search(&f.ns, &pending, &q, None),
+        Err(KoshaError::ReindexPending { .. })
+    ));
+    // The rewarmer runs the learned query against just the append.
+    m.version += 1;
+    let mut delta = m.clone();
+    delta.segments = vec![appended.clone()];
+    verify(&delta, &se.aggregation_warm_query(&f.ns).unwrap(), 0, 1);
+    m.segments.push(appended);
+    verify(&m, &q, 3, 0);
+    let id = m.segments[0].segment_id.clone();
+    for dead in [0, 1] {
+        m.version += 1;
+        m.tombstones.insert(id.clone(), HashSet::from([dead]));
+        verify(&m, &q, 2, 1);
+        verify(&m, &q, 3, 0);
+    }
+    // A reader of an older manifest must see its own live rows.
+    verify(&f.manifest, &q, 2, 1);
+    let compacted = SegmentId("compacted".into());
+    let mut writer = SegmentWriter::new(compacted.clone(), f.root.join(&f.ns.0).join(&compacted.0));
+    for c in corpus().iter().take(2).flatten() {
+        writer.add_document(DocumentId(c.id.clone()), c.fields());
+    }
+    let footer = writer.finalize(Bm25Params::default()).unwrap();
+    let mut replacement = f.manifest.clone();
+    replacement.version = 5;
+    replacement.segments.remove(0);
+    replacement.segments[0].segment_id = compacted;
+    replacement.segments[0].doc_count = footer.doc_count;
+    replacement.remember_segment_footer(footer);
+    verify(&replacement, &q, 1, 1);
+    verify(&replacement, &q, 2, 0);
+    assert!(se.ledger.summary_bytes.load(Ordering::Relaxed) > 0);
+    se.forget_namespaces(|_| true);
+    assert_eq!(se.ledger.summary_bytes.load(Ordering::Relaxed), 0);
+    assert!(se.aggregation_warm_query(&f.ns).is_none());
+}
+
+#[test]
+fn segment_summaries_isolate_filters_specs_and_concurrent_misses() {
+    let f = Fixture::new("summary-isolation");
+    let se = Searcher::new(f.root.clone());
+    let mut q = overview_query();
+    let run = |q: &SearchQuery| {
+        let (r, s) = se.search_with_stats(&f.ns, &f.manifest, q, None).unwrap();
+        (
+            serde_json::to_value(r.aggregations).unwrap(),
+            s.aggregations,
+        )
+    };
+    // Open the readers before racing the first builds.
+    se.warm_segments(&f.ns, &f.manifest, false, None).unwrap();
+    std::thread::scope(|scope| {
+        let a = scope.spawn(|| run(&q));
+        let (right, b) = run(&q);
+        let (left, a) = a.join().unwrap();
+        assert_eq!(left, right);
+        assert_eq!(a.summary_builds + b.summary_builds, 3);
+        assert_eq!(a.summary_hits + b.summary_hits, 3);
+    });
+    for custodian in ["alice", "bob"] {
+        q.filter = Some(serde_json::from_value(json!({"term":{"custodian":custodian}})).unwrap());
+        let (result, a) = run(&q);
+        assert_eq!(a.summary_hits, 0);
+        assert_eq!(result["custodians"]["buckets"][0]["key"], custodian);
+        assert_eq!(run(&q).1.summary_hits, 3);
+    }
+    q.aggs.insert(
+        "documents".into(),
+        serde_json::from_value(json!({"cardinality":{"field":"fileType","precision_threshold":1}}))
+            .unwrap(),
+    );
+    let (r, a) = run(&q);
+    assert_eq!(a.summary_hits, 0);
+    assert_eq!(r["documents"]["value"], 4);
+    assert_eq!(run(&q).1.summary_hits, 3);
+    q.aggs.insert(
+        "sample".into(),
+        serde_json::from_value(json!({"top_hits":{"size":1}})).unwrap(),
+    );
+    assert!(agg_summary::key(&q).is_none());
+}
+
+#[test]
+fn summary_budget_exhaustion_keeps_the_response_and_retries_later() {
+    let f = Fixture::new("summary-budget");
+    let se = Searcher::new(f.root.clone());
+    let q = overview_query();
+    se.ledger.summary_bytes.store(512 << 20, Ordering::Relaxed);
+    let (plain, stats) = se.search_with_stats(&f.ns, &f.manifest, &q, None).unwrap();
+    assert_eq!(stats.aggregations.summary_bypasses, 3);
+    assert!(se.aggregation_warm_query(&f.ns).is_none());
+    se.ledger.summary_bytes.store(0, Ordering::Relaxed);
+    let (cached, stats) = se.search_with_stats(&f.ns, &f.manifest, &q, None).unwrap();
+    assert_eq!(stats.aggregations.summary_builds, 3);
+    assert_eq!(
+        serde_json::to_value(plain.aggregations).unwrap(),
+        serde_json::to_value(cached.aggregations).unwrap()
+    );
 }

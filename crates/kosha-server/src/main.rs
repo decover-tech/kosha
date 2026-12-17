@@ -197,7 +197,7 @@ use http_routes::{
     internal_segment_response, legacy_route_disabled, route, with_legacy_deprecation,
 };
 #[cfg(feature = "s3")]
-use hydration_budget::{HydrationBudget, OverCeiling, RequestHydration};
+use hydration_budget::{HydrationBudget, RequestHydration};
 use kosha_cache::Cache;
 #[cfg(test)]
 use kosha_core::IndexRequest;
@@ -920,6 +920,16 @@ impl Drop for SemaphorePermit<'_> {
         *self.sem.permits.lock().unwrap() += 1;
         self.sem.cv.notify_one();
     }
+}
+
+/// An object a request needed that is larger than its whole hydration
+/// ceiling. The response path also compiles in a local-only build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OverCeiling {
+    /// The object's (or range's) size.
+    pub bytes: u64,
+    /// The request's ceiling (`KOSHA_HYDRATE_REQUEST_MAX_BYTES`).
+    pub ceiling: u64,
 }
 
 /// What one hydration pass actually did: which segments are still
@@ -17965,6 +17975,7 @@ fn search_post_in(
                 bm25_stats_ms: phases.bm25_stats_ms,
                 score_ms: phases.score_wall_ms,
                 materialize_ms: phases.materialize_wall_ms,
+                aggregations: phases.aggregations,
                 cached: false,
                 s3_rounds: hydration.s3_rounds(),
                 s3_bytes: hydration.s3_bytes(),
@@ -24193,6 +24204,19 @@ fn search_timing_line(
         knn_rescore.push_str(&format!(
             " segments_pruned_by_range={}",
             phases.segments_pruned_by_range
+        ));
+    }
+    let agg = phases.aggregations;
+    if !agg.is_empty() {
+        knn_rescore.push_str(&format!(
+            " agg_collect_total_ms={:.2} agg_merge_ms={:.2} agg_replay_ms={:.2} \
+             agg_render_ms={:.2} top_hits_fetch_ms={:.2} top_hits_fetched={} agg_summary_hits={} agg_summary_builds={} agg_summary_bypasses={}",
+            agg.collect_total_ms,
+            agg.merge_ms,
+            agg.replay_ms,
+            agg.render_ms,
+            agg.top_hits_fetch_ms,
+            agg.top_hits_fetched, agg.summary_hits, agg.summary_builds, agg.summary_bypasses
         ));
     }
     if view.shared {
@@ -31574,6 +31598,11 @@ mod tests {
     #[test]
     fn search_timing_line_reports_topk_segment_counts() {
         let phases = kosha_query::SearchPhaseStats {
+            aggregations: kosha_query::AggregationTimings {
+                collect_total_ms: 7.25,
+                merge_ms: 3.5,
+                ..Default::default()
+            },
             wand_segments_considered: 41,
             wand_segments_scored: 1,
             wand_segments_skipped: 38,
@@ -31597,6 +31626,8 @@ mod tests {
             line.starts_with("search timing: ns=ns total_ms=1.0 "),
             "{line}"
         );
+        assert!(line.contains("agg_collect_total_ms=7.25 agg_merge_ms=3.50"));
+        assert!(line.contains("top_hits_fetch_ms=0.00 top_hits_fetched=0"));
         let tail = " vector_whole_files=0 wand_segments_considered=41 wand_segments_scored=1 \
                     wand_segments_skipped=38 wand_segments_no_terms=2 wand_ceiling_opens=7";
         assert!(line.contains(tail), "{line}");
@@ -41484,6 +41515,48 @@ mod tests {
             "{:?}",
             report.errors
         );
+    }
+
+    #[test]
+    fn rewarm_precomputes_the_new_segments_overview() {
+        let _legacy = auth::override_legacy_policy(true, "");
+        let shared = shared_store();
+        let ingest = warm_ingest(&shared, &["hot"]);
+        let ns = seed_segments(&ingest, "hot", 2);
+        let mut pod = warm_query_replica(&shared);
+        pod.warmup_namespaces = vec![ns.0.clone()];
+        let storage = MirrorStorage::new(&ingest.data_dir, &pod.data_dir, &scratch_dir("overview"));
+        copy_tree(&ingest.data_dir.join("test"), &pod.data_dir.join("test"));
+        assert!(search_hits(&pod, &ns.0).contains("\"total_hits\":2"));
+        assert!(pod.run_rewarm_tick(&storage).is_none());
+        let q: SearchQuery = serde_json::from_value(serde_json::json!({
+            "query_text":"", "filter":{"match_all":{}}, "max_results":0,
+            "aggs":{
+                "documents":{"cardinality":{"field":"title"}},
+                "types":{"terms":{"field":"title"},"aggs":{"docs":{"cardinality":{"field":"title"}}}}
+            }
+        })).unwrap();
+        let run = || {
+            let m = pod.indexer.manifest_shared(&ns).unwrap();
+            pod.searcher.search_with_stats(&ns, &m, &q, None).unwrap()
+        };
+        assert_eq!(run().1.aggregations.summary_builds, 2);
+        index_one(&ingest, &ns.0, "late");
+        route(
+            "POST /flush HTTP/1.1\r\n",
+            &HashMap::new(),
+            br#"{"namespace":"hot"}"#,
+            "test",
+            &ingest,
+        );
+        // The mirror only knows scoring files. Supply the new filter file
+        // locally, as the S3 background hydration step would.
+        copy_tree(&ingest.data_dir.join("test"), &pod.data_dir.join("test"));
+        pod.run_rewarm_tick(&storage).expect("manifest grew");
+        let (result, stats) = run();
+        assert_eq!(result.total_hits, 3);
+        assert_eq!(stats.aggregations.summary_hits, 3);
+        assert_eq!(stats.aggregations.summary_builds, 0);
     }
 
     /// Acceptance (a): after a compaction publishes, the re-warm poll on a

@@ -9,6 +9,8 @@ use rayon::prelude::*;
 mod agg_hits;
 #[cfg(test)]
 mod agg_hits_tests;
+mod agg_plan;
+mod agg_summary;
 mod hll;
 #[cfg(test)]
 mod id_order_tests;
@@ -355,6 +357,7 @@ enum AdmissionEvict {
 }
 
 pub struct MemoryLedger {
+    summary_bytes: AtomicU64,
     state: Mutex<LedgerState>,
     cv: Condvar,
     max_live_bytes: u64,
@@ -369,6 +372,7 @@ pub struct MemoryLedger {
 impl MemoryLedger {
     fn new(max_live_bytes: u64, admission_timeout: Duration) -> Self {
         Self {
+            summary_bytes: AtomicU64::new(0),
             state: Mutex::new(LedgerState {
                 live: 0,
                 reserved: 0,
@@ -682,6 +686,8 @@ pub struct TrackedSegment {
     /// Filter clause (as canonical JSON) → the documents of this segment
     /// that pass it. See [`Self::filter_set`].
     filter_sets: Mutex<HashMap<String, Arc<DocSet>>>,
+    agg_cache: Mutex<agg_plan::SegmentCache>,
+    summary: agg_summary::Cache,
     /// Field → whether its string column holds exactly each document's own
     /// `_id`. See [`Self::id_column`].
     id_columns: Mutex<HashMap<String, bool>>,
@@ -785,6 +791,8 @@ impl TrackedSegment {
             ledger,
             tenant: tenant.to_string(),
             filter_sets: Mutex::new(HashMap::new()),
+            agg_cache: Mutex::default(),
+            summary: Default::default(),
             id_columns: Mutex::new(HashMap::new()),
         }
     }
@@ -1007,6 +1015,7 @@ impl TrackedSegment {
 
 impl Drop for TrackedSegment {
     fn drop(&mut self) {
+        self.summary.release(&self.ledger);
         self.ledger
             .release_live(&self.tenant, *self.bytes.get_mut());
     }
@@ -8560,6 +8569,47 @@ pub fn flat_knn_with_metric(
     scores
 }
 
+/// Aggregation sub-phases, already included in score and materialization.
+/// Collection sums segment workers (so it can exceed elapsed time). The
+/// other measurements are elapsed times, not accumulated worker times.
+#[derive(Default, Debug, Clone, Copy, serde::Serialize)]
+pub struct AggregationTimings {
+    pub summary_bypasses: usize,
+    pub summary_builds: usize,
+    pub summary_hits: usize,
+    pub collect_total_ms: f64,
+    pub merge_ms: f64,
+    pub replay_ms: f64,
+    pub render_ms: f64,
+    pub top_hits_fetch_ms: f64,
+    pub top_hits_fetched: usize,
+}
+
+impl AggregationTimings {
+    pub fn is_empty(&self) -> bool {
+        self.collect_total_ms == 0.0
+            && self.summary_bypasses == 0
+            && self.summary_builds == 0
+            && self.summary_hits == 0
+            && self.merge_ms == 0.0
+            && self.replay_ms == 0.0
+            && self.render_ms == 0.0
+            && self.top_hits_fetched == 0
+    }
+
+    fn accumulate(&mut self, other: Self) {
+        self.summary_hits += other.summary_hits;
+        self.summary_builds += other.summary_builds;
+        self.summary_bypasses += other.summary_bypasses;
+        self.collect_total_ms += other.collect_total_ms;
+        self.merge_ms += other.merge_ms;
+        self.replay_ms += other.replay_ms;
+        self.render_ms += other.render_ms;
+        self.top_hits_fetch_ms += other.top_hits_fetch_ms;
+        self.top_hits_fetched += other.top_hits_fetched;
+    }
+}
+
 /// Per-request phase timings for one `search` call — the query-side half of
 /// the cold-read instrumentation (the server adds hydration wall time and
 /// bytes on top). Wall-clock phases are disjoint; `open_total_ms` is summed
@@ -8576,6 +8626,7 @@ pub struct SearchPhaseStats {
     /// Sort / top-k selection / page materialization (the only phase that
     /// touches `doc_store.bin`).
     pub materialize_wall_ms: f64,
+    pub aggregations: AggregationTimings,
     /// Segments opened cold (in-memory segment-cache miss) vs served from
     /// the cache.
     pub open_cold: usize,
@@ -8846,6 +8897,10 @@ struct OpenStatsCollector {
     cold: AtomicUsize,
     cached: AtomicUsize,
     open_nanos: AtomicU64,
+    summary_hits: AtomicUsize,
+    summary_builds: AtomicUsize,
+    summary_bypasses: AtomicUsize,
+    agg_collect_nanos: AtomicU64,
     /// Vector postings hydrated across segments (kNN only) — see
     /// [`SearchPhaseStats::knn_postings_probed`].
     knn_postings: AtomicUsize,
@@ -8951,6 +9006,7 @@ pub struct Searcher {
     /// Id-column verdicts kept across segment reopen; see
     /// [`IdColumnVerdicts`].
     id_column_verdicts: IdColumnVerdicts,
+    agg_recipes: agg_summary::Recipes,
     /// Per-segment rescoring counters (#381): see
     /// [`Searcher::with_knn_rescore_stats`]. Default from
     /// `KOSHA_KNN_RESCORE_STATS`, off.
@@ -9226,6 +9282,7 @@ impl Searcher {
             knn_segment_prune: knn_segment_prune_from_env(),
             id_order_paging: true,
             id_column_verdicts: IdColumnVerdicts::default(),
+            agg_recipes: Default::default(),
             knn_rescore_stats: knn_rescore_stats_from_env(),
             knn_rabitq_budget_fraction: knn_rabitq_budget_fraction_from_env(),
         }
@@ -9274,6 +9331,7 @@ impl Searcher {
     /// do, so a later `release_segment` of that segment still answers
     /// "busy" until the search lets go.
     pub fn forget_namespaces(&self, matches: impl Fn(&str) -> bool) -> usize {
+        self.agg_recipes.forget(&matches);
         let removed = self.segment_cache.remove_namespaces(&matches);
         let count = removed.len();
         let weak: Vec<((String, String), std::sync::Weak<TrackedSegment>)> = removed
@@ -11691,6 +11749,7 @@ impl Searcher {
         // its cached footer.
         manifest: &Manifest,
         permit: &AdmissionPermit,
+        replay_budget: &AtomicUsize,
         open_stats: &OpenStatsCollector,
         // `Some((cutoff, effective_budget))` = a global probe budget was
         // computed for this kNN query (see `knn_plan`): probe
@@ -14214,8 +14273,23 @@ impl Searcher {
         // docs in this segment — decoupled from the (possibly truncated)
         // candidate list built below, mirroring the WAND paths'
         // total_hits/candidates split (see `SegmentOutput`).
+        let collect_started = aggregate_in_segment.then(Instant::now);
         let aggs = if !aggregate_in_segment {
             HashMap::new()
+        } else if let Some(spec) = filter_keys
+            .summary
+            .as_ref()
+            .filter(|_| filter_only_count.is_some())
+        {
+            agg_summary::collect(
+                &reader,
+                filter_set.as_ref().expect("filter only"),
+                spec,
+                query,
+                replay_budget,
+                open_stats,
+                permit,
+            )?
         } else {
             let wanted: Vec<u32> = if filter_only_count.is_some() {
                 // `filter_set` already yields matching, non-deleted doc_seqs
@@ -14246,12 +14320,30 @@ impl Searcher {
                 scores: filter_only_count.is_none().then_some(&seg_hits),
                 nested: None,
             };
-            query
-                .aggs
-                .iter()
-                .map(|(name, agg)| Ok((name.clone(), aggregate_matches(src, &wanted, agg, &ctx)?)))
-                .collect::<Result<_, KoshaError>>()?
+            if filter_only_count.is_some() && query.knn.is_none() && columnar_filters {
+                agg_plan::collect(
+                    &reader,
+                    filter_set.as_ref().expect("filter only"),
+                    &wanted,
+                    &query.aggs,
+                    replay_budget,
+                    false,
+                )?
+            } else {
+                query
+                    .aggs
+                    .iter()
+                    .map(|(name, agg)| {
+                        Ok((name.clone(), aggregate_matches(src, &wanted, agg, &ctx)?))
+                    })
+                    .collect::<Result<_, KoshaError>>()?
+            }
         };
+        if let Some(start) = collect_started {
+            open_stats
+                .agg_collect_nanos
+                .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
         let total_hits = filter_only_count.unwrap_or(seg_hits.len());
 
         // Hybrid: the lexical retriever's list is its best
@@ -15768,6 +15860,15 @@ impl Searcher {
             &mut stats,
         )?;
         if !query.aggs.is_empty() {
+            // External mergers may select different global winners. They need
+            // every key, whereas a terminal search can prune before replay.
+            if raw_aggs.values().any(|state| !state.deferred.is_empty()) {
+                let replay = Instant::now();
+                agg_plan::resolve(query, &mut raw_aggs, out_aggs.is_some(), permit.as_ref())?;
+                stats.aggregations.replay_ms += replay.elapsed().as_secs_f64() * 1e3;
+            }
+            let render = Instant::now();
+            let fetch_before = stats.aggregations.top_hits_fetch_ms;
             let mut plan = agg_hits::plan_fetches(&query.aggs, &mut raw_aggs);
             match out_aggs {
                 // A caller merging several searches' partials gets every
@@ -15812,6 +15913,11 @@ impl Searcher {
                     result.aggregations = Some(aggregation_results(values));
                 }
             }
+            // Includes bucket selection and source patching, excludes the
+            // actual page fetch and transport JSON serialization.
+            stats.aggregations.render_ms += (render.elapsed().as_secs_f64() * 1e3
+                - (stats.aggregations.top_hits_fetch_ms - fetch_before))
+                .max(0.0);
         }
         stats.materialize_wall_ms += started.elapsed().as_secs_f64() * 1e3;
         Ok((result, stats))
@@ -15832,6 +15938,7 @@ impl Searcher {
         if indices.is_empty() {
             return Ok(HashMap::new());
         }
+        let fetch = Instant::now();
         let candidates: Vec<HitCandidate> = indices
             .iter()
             .map(|&i| {
@@ -15872,6 +15979,8 @@ impl Searcher {
                 .unwrap_or_default();
             out.insert(i, source);
         }
+        stats.aggregations.top_hits_fetch_ms += fetch.elapsed().as_secs_f64() * 1e3;
+        stats.aggregations.top_hits_fetched += indices.len();
         Ok(out)
     }
 
@@ -16180,6 +16289,7 @@ impl Searcher {
                     .extend(phase.knn_degraded_segments);
                 stats.score_wall_ms += phase.score_wall_ms;
                 stats.materialize_wall_ms += phase.materialize_wall_ms;
+                stats.aggregations.accumulate(phase.aggregations);
                 stats.open_total_ms += phase.open_total_ms;
                 stats.open_cold += phase.open_cold;
                 stats.open_cached += phase.open_cached;
@@ -16627,6 +16737,7 @@ impl Searcher {
             }
             None => None,
         };
+        let replay_budget = AtomicUsize::new(agg_plan::REPLAY_BYTES);
         let score_one = |entry: &ManifestEntry, shared_wand: Option<SharedWand<'_>>| {
             if !pruned.is_empty() && pruned.contains(&entry.segment_id) {
                 return Ok(None);
@@ -16645,6 +16756,7 @@ impl Searcher {
                 tombstones,
                 manifest,
                 permit,
+                &replay_budget,
                 &open_stats,
                 knn_plan.cutoff_for(&entry.segment_id),
                 knn_plan.rankings.get(&entry.segment_id),
@@ -16774,6 +16886,17 @@ impl Searcher {
             .cached
             .load(Ordering::Relaxed)
             .saturating_sub(stats_cold);
+        phase_stats.aggregations.summary_hits = open_stats.summary_hits.load(Ordering::Relaxed);
+        phase_stats.aggregations.summary_builds = open_stats.summary_builds.load(Ordering::Relaxed);
+        phase_stats.aggregations.summary_bypasses =
+            open_stats.summary_bypasses.load(Ordering::Relaxed);
+        if phase_stats.aggregations.summary_builds > 0
+            && filter_keys.query.as_ref().is_some_and(|k| k.len() <= 16384)
+        {
+            self.agg_recipes.remember(namespace, query);
+        }
+        phase_stats.aggregations.collect_total_ms =
+            open_stats.agg_collect_nanos.load(Ordering::Relaxed) as f64 / 1e6;
         phase_stats.open_total_ms = (open_stats.open_nanos.load(Ordering::Relaxed)
             + stats_open_stats.open_nanos.load(Ordering::Relaxed)
             + bound_open_stats.open_nanos.load(Ordering::Relaxed))
@@ -16842,6 +16965,7 @@ impl Searcher {
                 per_segment_aggs.push(output.aggs);
             }
         }
+        let merge_started = (!per_segment_aggs.is_empty()).then(Instant::now);
         let mut all_aggs: HashMap<String, AggregationState> = if per_segment_aggs.len() >= 4 {
             use rayon::prelude::*;
             per_segment_aggs
@@ -16852,6 +16976,10 @@ impl Searcher {
                 .into_iter()
                 .fold(HashMap::new(), merge_agg_maps)
         };
+
+        if let Some(start) = merge_started {
+            phase_stats.aggregations.merge_ms = start.elapsed().as_secs_f64() * 1e3;
+        }
 
         // ── Hybrid: Reciprocal Rank Fusion over namespace-wide lists ──
         // Each segment handed back its best `rank_window_size` lexical hits
@@ -16876,8 +17004,12 @@ impl Searcher {
             if !query.aggs.is_empty() {
                 merge_vector_aggregations(
                     query,
-                    fused.vector_only.iter().map(|(reader, seq)| (reader, *seq)),
+                    fused
+                        .vector_only
+                        .iter()
+                        .map(|(reader, seq, score)| (reader, *seq, *score)),
                     &mut all_aggs,
+                    &mut phase_stats.aggregations,
                 )?;
             }
         }
@@ -16913,8 +17045,11 @@ impl Searcher {
                 if !query.aggs.is_empty() {
                     merge_vector_aggregations(
                         query,
-                        candidates.iter().map(|hit| (&hit.reader, hit.doc_seq)),
+                        candidates
+                            .iter()
+                            .map(|hit| (&hit.reader, hit.doc_seq, hit.score)),
                         &mut all_aggs,
+                        &mut phase_stats.aggregations,
                     )?;
                 }
                 (candidates.len(), TotalHitsRelation::Eq)
@@ -17004,7 +17139,12 @@ impl Searcher {
             *slot = all_aggs;
             None
         } else {
-            finish_aggregations(query, all_aggs)?
+            let render = (!query.aggs.is_empty()).then(Instant::now);
+            let finished = finish_aggregations(query, all_aggs)?;
+            if let Some(start) = render {
+                phase_stats.aggregations.render_ms += start.elapsed().as_secs_f64() * 1e3;
+            }
+            finished
         };
         phase_stats.materialize_wall_ms = t_materialize.elapsed().as_secs_f64() * 1e3;
         candidates.truncate(to);
@@ -18352,7 +18492,7 @@ struct FusedLists {
     candidates: Vec<HitCandidate>,
     /// Members of the vector window that did not match the lexical query:
     /// the hits `total_hits` and the aggregations have not seen yet.
-    vector_only: Vec<(Arc<TrackedSegment>, u32)>,
+    vector_only: Vec<(Arc<TrackedSegment>, u32, f64)>,
 }
 
 /// Rank both retrievers across the whole namespace and fuse them with
@@ -18411,7 +18551,7 @@ fn rrf_fuse(
     for (i, (mut cand, lexical_match)) in vector.into_iter().enumerate() {
         let rank = i + 1;
         if !lexical_match {
-            vector_only.push((Arc::clone(&cand.reader), cand.doc_seq));
+            vector_only.push((Arc::clone(&cand.reader), cand.doc_seq, cand.score));
         }
         match position.get(&cand.doc_id.0) {
             Some(&at) => {
@@ -18480,22 +18620,25 @@ fn fuse_ranked_hits<T>(
 /// buckets (issue #215).
 fn merge_vector_aggregations<'a>(
     query: &SearchQuery,
-    matches: impl Iterator<Item = (&'a Arc<TrackedSegment>, u32)>,
+    matches: impl Iterator<Item = (&'a Arc<TrackedSegment>, u32, f64)>,
     aggs: &mut HashMap<String, AggregationState>,
+    timings: &mut AggregationTimings,
 ) -> Result<(), KoshaError> {
-    let mut by_segment: Vec<(&Arc<TrackedSegment>, Vec<u32>)> = Vec::new();
-    for (reader, doc_seq) in matches {
+    let mut by_segment: Vec<(&Arc<TrackedSegment>, DocScores)> = Vec::new();
+    for (reader, doc_seq, score) in matches {
         match by_segment
             .iter_mut()
             .find(|(seen, _)| Arc::ptr_eq(seen, reader))
         {
-            Some((_, seqs)) => seqs.push(doc_seq),
-            None => by_segment.push((reader, vec![doc_seq])),
+            Some((_, scores)) => {
+                scores.insert(doc_seq, score);
+            }
+            None => by_segment.push((reader, [(doc_seq, score)].into_iter().collect())),
         }
     }
-    for (reader, mut wanted) in by_segment {
+    for (reader, scores) in by_segment {
+        let mut wanted: Vec<_> = scores.keys().copied().collect();
         wanted.sort_unstable();
-        wanted.dedup();
         let store;
         let src = if reader.has_filter_columns() {
             AggSource::Columns(reader)
@@ -18505,13 +18648,17 @@ fn merge_vector_aggregations<'a>(
         };
         let ctx = AggCtx {
             segment: Some(reader),
-            scores: None,
+            scores: Some(&scores),
             nested: None,
         };
+        let mut columns = DistinctColumns::default();
         for (name, agg) in &query.aggs {
-            aggs.entry(name.clone())
-                .or_default()
-                .merge(aggregate_matches(src, &wanted, agg, &ctx)?);
+            let collect = Instant::now();
+            let partial = aggregate_with_columns(src, &wanted, agg, &ctx, &mut columns)?;
+            timings.collect_total_ms += collect.elapsed().as_secs_f64() * 1e3;
+            let merge = Instant::now();
+            aggs.entry(name.clone()).or_default().merge(partial);
+            timings.merge_ms += merge.elapsed().as_secs_f64() * 1e3;
         }
     }
     Ok(())
@@ -19779,6 +19926,7 @@ impl GroupCap {
 /// request here instead of once per segment.
 #[derive(Debug, Default)]
 struct FilterKeys {
+    summary: Option<Arc<str>>,
     /// `SearchQuery::filter`.
     query: Option<String>,
     /// `SearchQuery::knn.filter`.
@@ -19791,6 +19939,7 @@ impl FilterKeys {
     fn for_query(query: &SearchQuery) -> Self {
         let key = |clause: &FilterClause| serde_json::to_string(clause).ok();
         Self {
+            summary: agg_summary::key(query),
             query: query.filter.as_ref().and_then(key),
             knn: query
                 .knn
@@ -20250,7 +20399,7 @@ fn select_filter_only_id_topk(
 /// value: an average of per-segment averages is wrong whenever segments
 /// hold different numbers of values, so `avg` divides only in
 /// [`finish_aggregations`].
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct AggregationState {
     /// Bucket aggregations (`terms`, `composite`, `filters`).
     buckets: std::collections::BTreeMap<Vec<String>, usize>,
@@ -20281,15 +20430,16 @@ pub struct AggregationState {
     reverse: Option<Box<ReversePartial>>,
     /// `top_hits`: the bucket's best hits so far.
     top_hits: Option<Box<agg_hits::TopHitsPartial>>,
+    deferred: Vec<agg_plan::DeferredTerms>,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct NestedPartial {
     doc_count: usize,
     subs: HashMap<String, AggregationState>,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct ReversePartial {
     doc_count: usize,
     subs: HashMap<String, AggregationState>,
@@ -20297,6 +20447,7 @@ struct ReversePartial {
 
 impl AggregationState {
     pub fn merge(&mut self, mut other: Self) {
+        self.deferred.append(&mut other.deferred);
         if other.buckets.len() > self.buckets.len() {
             std::mem::swap(&mut self.buckets, &mut other.buckets);
         }
@@ -20305,7 +20456,7 @@ impl AggregationState {
         }
         if let Some(theirs) = other.cardinality {
             match &mut self.cardinality {
-                Some(mine) => mine.merge(&theirs),
+                Some(mine) => mine.merge_owned(theirs),
                 None => self.cardinality = Some(theirs),
             }
         }
@@ -20316,7 +20467,7 @@ impl AggregationState {
         for (key, subs) in other.sub {
             let mine = self.sub.entry(key).or_default();
             for (name, partial) in subs {
-                mine.entry(name).or_default().merge(&partial);
+                mine.entry(name).or_default().merge_owned(partial);
             }
         }
         if other.sub_aggs.len() > self.sub_aggs.len() {
@@ -20352,7 +20503,7 @@ impl AggregationState {
         for (index, subs) in other.histogram_sub {
             let mine = self.histogram_sub.entry(index).or_default();
             for (name, partial) in subs {
-                mine.entry(name).or_default().merge(&partial);
+                mine.entry(name).or_default().merge_owned(partial);
             }
         }
         if other.histogram_sub_aggs.len() > self.histogram_sub_aggs.len() {
@@ -20638,6 +20789,16 @@ impl MetricPartial {
             }
             MetricSample::Values(n) => self.count += n,
         }
+    }
+
+    fn merge_owned(&mut self, mut other: Self) {
+        if let Some(theirs) = other.cardinality.take() {
+            match &mut self.cardinality {
+                Some(mine) => mine.merge_owned(theirs),
+                None => self.cardinality = Some(theirs),
+            }
+        }
+        self.merge(&other);
     }
 
     fn merge(&mut self, other: &Self) {
@@ -21013,6 +21174,7 @@ enum AggSource<'a> {
 }
 
 /// One aggregation source's values for the candidates, as interned key ids.
+#[derive(Clone)]
 struct SourceValues {
     /// Key id -> key text.
     names: Vec<String>,
@@ -21242,6 +21404,8 @@ struct NestedLink<'a> {
     /// The root level: `reverse_nested` runs its aggregations there.
     root_src: AggSource<'a>,
     root_ctx: AggCtx<'a>,
+    // The original (possibly sparse) row numbers index the shared columns.
+    root_columns: (&'a [u32], &'a DistinctColumns),
     /// Per element row: how many elements it stands for.
     weight: Vec<u64>,
     /// Per element row: its group, one per distinct container value.
@@ -21265,11 +21429,23 @@ fn aggregate_matches(
     agg: &Aggregation,
     ctx: &AggCtx<'_>,
 ) -> Result<AggregationState, KoshaError> {
+    aggregate_with_columns(src, wanted, agg, ctx, &mut DistinctColumns::default())
+}
+
+// A shared column is valid only for exactly this ordered candidate list.
+// Recursion over a different subset starts with an empty map.
+fn aggregate_with_columns(
+    src: AggSource<'_>,
+    wanted: &[u32],
+    agg: &Aggregation,
+    ctx: &AggCtx<'_>,
+    columns: &mut DistinctColumns,
+) -> Result<AggregationState, KoshaError> {
     let mut state = AggregationState::default();
     let weight = |wi: usize| ctx.weight(wanted[wi]);
     match agg {
         Aggregation::Nested { nested, aggs } => {
-            return aggregate_nested(src, wanted, &nested.path, aggs.as_ref(), ctx)
+            return aggregate_nested(src, wanted, &nested.path, aggs.as_ref(), ctx, columns)
         }
         Aggregation::ReverseNested { aggs, .. } => {
             return aggregate_reverse_nested(wanted, aggs.as_ref(), ctx)
@@ -21278,17 +21454,8 @@ fn aggregate_matches(
             return agg_hits::aggregate_top_hits(src, wanted, top_hits, ctx)
         }
         Aggregation::Cardinality { cardinality } => {
-            let values = source_values(src, &cardinality.field, wanted)?;
-            let mut card = hll::CardinalityState::with_threshold(cardinality.precision_threshold);
-            let mut seen_ids = vec![false; values.names.len()];
-            for &(_, id) in &values.pairs {
-                let slot = &mut seen_ids[id as usize];
-                if !*slot {
-                    *slot = true;
-                    card.insert(values.names[id as usize].clone());
-                }
-            }
-            state.cardinality = Some(card);
+            let column = DistinctColumn::read(src, &cardinality.field, wanted, false)?;
+            state.cardinality = Some(column.all(cardinality.precision_threshold));
             return Ok(state);
         }
         Aggregation::Filters { filters, .. } => {
@@ -21308,7 +21475,7 @@ fn aggregate_matches(
                     .clone()
                     .unwrap_or_else(|| "_other_".to_string())
             });
-            return aggregate_filter_buckets(src, wanted, agg, entries, other, ctx);
+            return aggregate_filter_buckets(src, wanted, agg, entries, other, ctx, columns);
         }
         Aggregation::Filter { filter, .. } => {
             return aggregate_filter_buckets(
@@ -21318,6 +21485,7 @@ fn aggregate_matches(
                 vec![(FILTER_BUCKET.to_string(), filter)],
                 None,
                 ctx,
+                columns,
             );
         }
         _ => {}
@@ -21343,13 +21511,28 @@ fn aggregate_matches(
     if sources.is_empty() {
         return Ok(state);
     }
-    let mut values: Vec<SourceValues> = sources
+    let values: Vec<SourceValues> = sources
         .iter()
         .map(|(_, field)| source_values(src, field, wanted))
         .collect::<Result<_, _>>()?;
+    aggregate_values(src, wanted, agg, ctx, values, columns)
+}
+
+/// Evaluate bucket children using a prepared group column and any distinct
+/// columns already read over exactly this candidate list.
+fn aggregate_values(
+    src: AggSource<'_>,
+    wanted: &[u32],
+    agg: &Aggregation,
+    ctx: &AggCtx<'_>,
+    mut values: Vec<SourceValues>,
+    columns: &mut DistinctColumns,
+) -> Result<AggregationState, KoshaError> {
+    let mut state = AggregationState::default();
+    let weight = |wi: usize| ctx.weight(wanted[wi]);
     // Per-candidate partials of each metric sub-aggregation (indexed like
     // `wanted`), folded into every bucket the document lands in below.
-    let subs = metric_sub_partials(src, wanted, agg)?;
+    let subs = metric_sub_partials(src, wanted, agg, columns)?;
     let bucket_subs: Vec<(&String, &Aggregation)> = agg
         .sub_aggregations()
         .into_iter()
@@ -21449,8 +21632,8 @@ fn aggregate_matches(
                         }
                     }
                     for (slot, &si) in distinct_subs.iter().enumerate() {
-                        if let PerDocPartials::Distinct { by_doc, .. } = &subs[si].1 {
-                            distinct_ids[idx][slot].extend_from_slice(by_doc.ids(wi));
+                        if let PerDocPartials::Distinct { column, .. } = &subs[si].1 {
+                            distinct_ids[idx][slot].extend_from_slice(column.by_doc.ids(wi));
                         }
                     }
                     if !bucket_docs.is_empty() {
@@ -21464,18 +21647,14 @@ fn aggregate_matches(
                     let mut bucket_partials = std::mem::take(&mut partials[id]);
                     for (slot, &si) in distinct_subs.iter().enumerate() {
                         if let PerDocPartials::Distinct {
-                            names, threshold, ..
+                            column, threshold, ..
                         } = &subs[si].1
                         {
                             let ids = &mut distinct_ids[id][slot];
                             ids.sort_unstable();
                             ids.dedup();
-                            let card = bucket_partials[si].cardinality.get_or_insert_with(|| {
-                                hll::CardinalityState::with_threshold(*threshold)
-                            });
-                            for &vid in ids.iter() {
-                                card.insert(names[vid as usize].clone());
-                            }
+                            bucket_partials[si].cardinality =
+                                Some(column.selected(*threshold, ids));
                         }
                     }
                     let key = vec![std::mem::take(&mut only.names[id])];
@@ -21685,6 +21864,7 @@ fn aggregate_filter_buckets(
     entries: Vec<(String, &FilterClause)>,
     other: Option<String>,
     ctx: &AggCtx<'_>,
+    columns: &mut DistinctColumns,
 ) -> Result<AggregationState, KoshaError> {
     let mut state = AggregationState::default();
     let weight = |wi: usize| ctx.weight(wanted[wi]);
@@ -21692,7 +21872,7 @@ fn aggregate_filter_buckets(
         AggSource::Columns(reader) => reader.doc_count(),
         AggSource::Rows(_) => wanted.last().map_or(0, |&d| d.saturating_add(1)),
     };
-    let subs = metric_sub_partials(src, wanted, agg)?;
+    let subs = metric_sub_partials(src, wanted, agg, columns)?;
     let bucket_subs: Vec<(&String, &Aggregation)> = agg
         .sub_aggregations()
         .into_iter()
@@ -21706,20 +21886,57 @@ fn aggregate_filter_buckets(
      -> Result<(), KoshaError> {
         let mut docs = Vec::new();
         let mut count = 0usize;
+        // Accumulate by slot, without cloning bucket/metric names for every
+        // matching row. Mark each distinct ordinal once per filter bucket.
+        let mut partials: Vec<_> = subs
+            .iter()
+            .map(|(_, sub)| {
+                let seen = match sub {
+                    PerDocPartials::Distinct { column, .. } => vec![
+                        false;
+                        column.packed.as_ref().map_or(
+                            column.names.len(),
+                            |d| d.len()
+                        )
+                    ],
+                    _ => Vec::new(),
+                };
+                (MetricPartial::default(), seen, Vec::<u32>::new())
+            })
+            .collect();
         for (wi, &doc_seq) in wanted.iter().enumerate() {
             if !pick(wi) {
                 continue;
             }
-            count += weight(wi);
-            if !subs.is_empty() {
-                let bucket = state.sub.entry(key.clone()).or_default();
-                for (name, per_doc) in &subs {
-                    let partial = bucket.entry((*name).clone()).or_default();
-                    per_doc.merge_into_n(wi, partial, weight(wi) as u64);
+            let n = weight(wi);
+            count += n;
+            for ((_, sub), (partial, seen, ids)) in subs.iter().zip(&mut partials) {
+                if let PerDocPartials::Distinct { column, .. } = sub {
+                    if n > 0 {
+                        for &id in column.by_doc.ids(wi) {
+                            if !std::mem::replace(&mut seen[id as usize], true) {
+                                ids.push(id);
+                            }
+                        }
+                    }
+                } else {
+                    sub.merge_into_n(wi, partial, n as u64);
                 }
             }
             if !bucket_subs.is_empty() {
                 docs.push(doc_seq);
+            }
+        }
+        if count != 0 && !subs.is_empty() {
+            let bucket = state.sub.entry(key.clone()).or_default();
+            for ((name, sub), (mut partial, _, ids)) in subs.iter().zip(partials) {
+                if let PerDocPartials::Distinct { column, threshold } = sub {
+                    partial.cardinality = Some(column.selected(*threshold, &ids));
+                }
+                bucket
+                    .entry((*name).clone())
+                    .or_default()
+                    .merge_owned(partial);
             }
         }
         *state.buckets.entry(key.clone()).or_default() += count;
@@ -21739,14 +21956,23 @@ fn aggregate_filter_buckets(
         // Root-level rows are the segment's documents: evaluate on it (a
         // segment without filter columns still answers its filters).
         let doc_set = match (ctx.nested, ctx.segment) {
-            (None, Some(reader)) => reader.evaluate_filter(clause)?,
-            _ => match src {
+            (None, Some(reader)) => {
+                let key = serde_json::to_string(clause)
+                    .map_err(|e| KoshaError::InvalidQuery(e.to_string()))?;
+                // A large filter key would be copied into each segment.
+                if key.len() <= 4096 {
+                    reader.filter_set(&key, clause)?
+                } else {
+                    Arc::new(reader.evaluate_filter(clause)?)
+                }
+            }
+            _ => Arc::new(match src {
                 AggSource::Columns(reader) => reader.evaluate_filter(clause)?,
                 AggSource::Rows(store) => {
                     kosha_core::check_filter(clause, store).map_err(KoshaError::InvalidQuery)?;
                     kosha_core::evaluate_filter(clause, store, doc_count)
                 }
-            },
+            }),
         };
         let hits: Vec<bool> = wanted.iter().map(|&d| doc_set.contains(d)).collect();
         for (wi, hit) in hits.iter().enumerate() {
@@ -21833,6 +22059,7 @@ fn aggregate_nested(
     path: &str,
     aggs: Option<&HashMap<String, Aggregation>>,
     ctx: &AggCtx<'_>,
+    columns: &DistinctColumns,
 ) -> Result<AggregationState, KoshaError> {
     let mut elements = FilterStore::default();
     let (root_src, root_ctx) = match ctx.nested {
@@ -21843,6 +22070,9 @@ fn aggregate_nested(
         path,
         root_src,
         root_ctx,
+        root_columns: ctx
+            .nested
+            .map_or((wanted, columns), |link| link.root_columns),
         weight: Vec::new(),
         group: Vec::new(),
         offset: Vec::new(),
@@ -21947,6 +22177,30 @@ fn aggregate_reverse_nested(
     roots.dedup();
     let mut subs = HashMap::new();
     for (name, sub) in aggs.into_iter().flatten() {
+        if let Aggregation::Cardinality { cardinality: c } = sub {
+            let (candidates, columns) = link.root_columns;
+            if let Some(column) = columns.map.get(&c.field) {
+                let mut ids = Vec::new();
+                for_each_wanted_entry_by(
+                    candidates,
+                    |&seq| seq,
+                    &roots,
+                    |_, wi| {
+                        ids.extend_from_slice(column.by_doc.ids(wi));
+                    },
+                );
+                ids.sort_unstable();
+                ids.dedup();
+                subs.insert(
+                    name.clone(),
+                    AggregationState {
+                        cardinality: Some(column.selected(c.precision_threshold, &ids)),
+                        ..Default::default()
+                    },
+                );
+                continue;
+            }
+        }
         subs.insert(
             name.clone(),
             aggregate_matches(link.root_src, &roots, sub, &link.root_ctx)?,
@@ -21974,10 +22228,113 @@ enum PerDocPartials {
     /// `cardinality`: each candidate's value ids, folded into a bucket's
     /// distinct counter without a counter per document.
     Distinct {
-        names: Vec<String>,
-        by_doc: DocIds,
+        column: std::rc::Rc<DistinctColumn>,
         threshold: usize,
     },
+}
+
+struct DistinctColumn {
+    packed: Option<Arc<hll::Dictionary>>,
+    names: Vec<hll::Key>,
+    by_doc: DocIds,
+}
+#[derive(Default)]
+struct DistinctColumns {
+    map: HashMap<String, std::rc::Rc<DistinctColumn>>,
+    pack: bool,
+}
+
+impl DistinctColumn {
+    fn all(&self, threshold: usize) -> hll::CardinalityState {
+        if let Some(dict) = &self.packed {
+            return hll::CardinalityState::from_ids(dict, threshold, 0..dict.len() as u32);
+        }
+        hll::CardinalityState::from_unique(threshold, self.names.iter())
+    }
+
+    /// Input ordinals must already be distinct.
+    fn selected(&self, threshold: usize, ids: &[u32]) -> hll::CardinalityState {
+        if let Some(dict) = &self.packed {
+            return hll::CardinalityState::from_ids(dict, threshold, ids.iter().copied());
+        }
+        hll::CardinalityState::from_unique(
+            threshold,
+            ids.iter().map(|&id| &self.names[id as usize]),
+        )
+    }
+
+    fn read(
+        src: AggSource<'_>,
+        field: &str,
+        wanted: &[u32],
+        pack: bool,
+    ) -> Result<Self, KoshaError> {
+        use kosha_core::FilterColumnKind;
+        use kosha_segment::filter_columns::FilterColumn;
+        use kosha_segment::filter_eval::resolve_column;
+        // A scalar string dictionary already interns distinct keys. Only
+        // materialize ordinals encountered on matching, non-deleted rows.
+        if let AggSource::Columns(reader) = src {
+            if let Some(column) = resolve_column(reader, field, FilterColumnKind::String)? {
+                if let FilterColumn::String(c) = column.as_ref() {
+                    if c.list_index().lists.is_empty()
+                        && resolve_column(reader, field, FilterColumnKind::Integer)?.is_none()
+                        && resolve_column(reader, field, FilterColumnKind::Float)?.is_none()
+                    {
+                        let mut remap = vec![u32::MAX; c.term_count()];
+                        let mut names = Vec::new();
+                        let mut dictionary = Vec::new();
+                        let mut pairs = Vec::with_capacity(wanted.len());
+                        let ords = c.ords();
+                        for_each_wanted_entry(c.docs(), wanted, |wi, i| {
+                            let ord = ords.get(i);
+                            let id = &mut remap[ord as usize];
+                            if *id == u32::MAX {
+                                if pack {
+                                    *id = dictionary.len() as u32;
+                                    dictionary.push(ord);
+                                } else {
+                                    *id = names.len() as u32;
+                                    names.push(hll::Key::new(c.term(ord)));
+                                }
+                            }
+                            pairs.push((wi as u32, *id));
+                        });
+                        return Ok(Self {
+                            by_doc: DocIds::from_pairs(&pairs, wanted.len()),
+                            packed: pack
+                                .then(|| Arc::new(hll::Dictionary::new(column, dictionary))),
+                            names,
+                        });
+                    }
+                }
+            }
+        }
+        let values = source_values(src, field, wanted)?;
+        Ok(Self {
+            by_doc: DocIds::from_pairs(&values.pairs, wanted.len()),
+            packed: None,
+            names: values
+                .names
+                .into_iter()
+                .map(|v| hll::Key::new(&v))
+                .collect(),
+        })
+    }
+}
+
+fn distinct_column(
+    columns: &mut DistinctColumns,
+    src: AggSource<'_>,
+    field: &str,
+    wanted: &[u32],
+) -> Result<std::rc::Rc<DistinctColumn>, KoshaError> {
+    if let Some(found) = columns.map.get(field) {
+        return Ok(found.clone());
+    }
+    let column = std::rc::Rc::new(DistinctColumn::read(src, field, wanted, columns.pack)?);
+    columns.map.insert(field.to_owned(), column.clone());
+    Ok(column)
 }
 
 /// Per candidate (by index), the ids of its values.
@@ -22023,12 +22380,8 @@ impl PerDocPartials {
                     target.merge_n(doc_partial, n);
                 }
             }
-            Self::Distinct {
-                names,
-                by_doc,
-                threshold,
-            } => {
-                let ids = by_doc.ids(wi);
+            Self::Distinct { column, threshold } => {
+                let ids = column.by_doc.ids(wi);
                 if n == 0 || ids.is_empty() {
                     return;
                 }
@@ -22036,7 +22389,11 @@ impl PerDocPartials {
                     .cardinality
                     .get_or_insert_with(|| hll::CardinalityState::with_threshold(*threshold));
                 for &id in ids {
-                    card.insert(names[id as usize].clone());
+                    if let Some(dict) = &column.packed {
+                        card.insert(&dict.key(id));
+                    } else {
+                        card.insert(&column.names[id as usize]);
+                    }
                 }
             }
         }
@@ -22053,6 +22410,7 @@ fn metric_sub_partials<'a>(
     src: AggSource<'_>,
     wanted: &[u32],
     agg: &'a Aggregation,
+    columns: &mut DistinctColumns,
 ) -> Result<SubPartials<'a>, KoshaError> {
     let mut subs = Vec::new();
     for (name, sub) in agg.sub_aggregations().into_iter().flatten() {
@@ -22061,12 +22419,11 @@ fn metric_sub_partials<'a>(
             continue;
         }
         if let Aggregation::Cardinality { cardinality } = sub {
-            let values = source_values(src, &cardinality.field, wanted)?;
+            let column = distinct_column(columns, src, &cardinality.field, wanted)?;
             subs.push((
                 name,
                 PerDocPartials::Distinct {
-                    by_doc: DocIds::from_pairs(&values.pairs, wanted.len()),
-                    names: values.names,
+                    column,
                     threshold: cardinality.precision_threshold,
                 },
             ));
@@ -22160,7 +22517,7 @@ fn aggregate_histogram(
         })?,
     }
     sort_dedup(&mut hits);
-    let subs = metric_sub_partials(src, wanted, agg)?;
+    let subs = metric_sub_partials(src, wanted, agg, &mut DistinctColumns::default())?;
     let bucket_subs: Vec<(&String, &Aggregation)> = agg
         .sub_aggregations()
         .into_iter()
@@ -22677,28 +23034,42 @@ fn finish_aggregation_ref(
     let value = match agg {
         Aggregation::Terms { terms, .. } => {
             let min_doc = terms.min_doc_count.unwrap_or(1);
-            let mut buckets: Vec<AggBucket> = state
-                .buckets
-                .iter()
-                .filter(|(_, &doc_count)| doc_count >= min_doc)
-                .map(|(key, &doc_count)| {
-                    Ok(AggBucket {
-                        sub_aggregations: render_sub_aggregations_full(
-                            agg,
-                            state.sub.get(key),
-                            state.sub_aggs.get(key),
-                        )?,
-                        key: key[0].clone(),
-                        doc_count,
-                    })
+            let render = |key: &[String], doc_count| -> Result<AggBucket, KoshaError> {
+                Ok(AggBucket {
+                    sub_aggregations: render_sub_aggregations_full(
+                        agg,
+                        state.sub.get(key),
+                        state.sub_aggs.get(key),
+                    )?,
+                    key: key[0].clone(),
+                    doc_count,
                 })
-                .collect::<Result<Vec<_>, KoshaError>>()?;
-            sort_terms_buckets(&mut buckets, terms.order.as_ref());
-            // Exact: every segment keeps every key (no `shard_size` cut), so
-            // the counts left out are known, as on a one-shard OpenSearch
-            // index.
-            let other: usize = buckets.iter().skip(terms.size).map(|b| b.doc_count).sum();
-            buckets.truncate(terms.size);
+            };
+            // For default order only counts determine the cut. In particular
+            // never construct JSON for rejected top_hits or distinct counts.
+            let (buckets, other) = if terms.order.is_none() {
+                let total: usize = state.buckets.values().filter(|&&n| n >= min_doc).sum();
+                let mut other = total;
+                let buckets = agg_plan::winners(state, terms)
+                    .into_iter()
+                    .map(|(key, n)| {
+                        other -= n;
+                        render(key, n)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                (buckets, other)
+            } else {
+                let mut buckets = state
+                    .buckets
+                    .iter()
+                    .filter(|(_, n)| **n >= min_doc)
+                    .map(|(key, n)| render(key, *n))
+                    .collect::<Result<Vec<_>, _>>()?;
+                sort_terms_buckets(&mut buckets, terms.order.as_ref());
+                let other: usize = buckets.iter().skip(terms.size).map(|b| b.doc_count).sum();
+                buckets.truncate(terms.size);
+                (buckets, other)
+            };
             let mut value = serde_json::to_value(AggBucketResult { buckets }).unwrap();
             value["doc_count_error_upper_bound"] = serde_json::json!(0);
             value["sum_other_doc_count"] = serde_json::json!(other);
@@ -37683,6 +38054,27 @@ mod rrf_tests {
             lexical_matters.len() > 1,
             "knn.filter must not scope the lexical list"
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn vector_top_hits_keep_the_nearest_documents_scores() {
+        let dir = scratch("knn-top-hits");
+        let (manifest, _) = write(&dir, "s", &[agreement_corpus()]);
+        let searcher = Searcher::new(dir.clone());
+        let mut q = hybrid("", 5, 5, None);
+        q.aggs = serde_json::from_value(serde_json::json!({
+            "best": {"top_hits": {"size": 2, "_source": false}}
+        }))
+        .unwrap();
+        let result = searcher.search(&ns(), &manifest, &q, None).unwrap();
+        let aggs = serde_json::to_value(result.aggregations.unwrap()).unwrap();
+        assert_eq!(result.results[0].doc_id.0, "vec_top");
+        for (i, hit) in result.results.iter().take(2).enumerate() {
+            let best = &aggs["best"]["hits"]["hits"][i];
+            assert_eq!(best["_id"], hit.doc_id.0);
+            assert_eq!(best["_score"], hit.score);
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
