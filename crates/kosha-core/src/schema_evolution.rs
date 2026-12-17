@@ -11,9 +11,10 @@
 //! | Change | On a namespace with documents |
 //! | --- | --- |
 //! | Add a field (any settings) | online |
-//! | Remove a field from the schema | online: new segments use the defaults |
+//! | Remove a field from the schema | online: new segments use the defaults (a store-only field removed becomes indexed: see the next rows) |
 //! | Change `type` or `stored` | online, reported as `declarative_changed`: the engine does not read them, so existing documents are unchanged |
-//! | Set or clear `indexed: false` | online, reported as `indexing_changed`: new segments store the field without (or with) indexing it; existing segments keep what they indexed until compaction rewrites them |
+//! | Set `indexed: false` | online, reported as `indexing_changed`: new segments store the field without indexing it; queries naming it are rejected (400) from now on; existing segments keep their index until compaction rewrites them |
+//! | Clear `indexed: false` (or remove a store-only field) | online, reported as `indexing_changed` (or `field_removed`): new segments index the field; existing segments are listed as reindex-pending ([`crate::reindex`]) and compaction rewrites them first (`POST /v1/namespaces/{ns}/reindex` starts it now); until none is left, searches, sorts, aggregations and deletes naming the field answer 409 `field_reindex_pending` instead of leaving their documents out |
 //! | Change a field's `analyzer` / `stopwords`, `default_analyzer`, `default_stopwords` | online, lazily: new segments use the new chain; existing segments answer with the chain their footer records until compaction re-analyzes them (or a reindex) |
 //! | Declare an `embedding` on a field that holds no vectors | online |
 //! | Drop a field's `embedding` | online: stored vectors stay; clients send vectors again |
@@ -81,6 +82,13 @@ pub struct SchemaChange {
     /// What happens to existing documents.
     pub effect: &'static str,
 }
+
+/// The effect of enabling indexing of a store-only field (see
+/// [`crate::reindex`]).
+const INDEXING_ENABLED: &str = "new segments index the field; existing segments hold it \
+     store-only and are listed as reindex-pending until compaction rewrites them, which it \
+     does first (POST /v1/namespaces/{ns}/reindex starts it now). Until then searches, sorts, \
+     aggregations and deletes naming the field answer 409 field_reindex_pending";
 
 /// A change that needs a reindex.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -239,8 +247,12 @@ pub fn check(
             (Some(_), None) => changes.push(SchemaChange {
                 field: name.clone(),
                 change: "field_removed",
-                effect: "new segments use the namespace defaults for this field; existing \
-                         segments keep what they recorded until compaction rewrites them",
+                effect: if old.store_only(name) {
+                    INDEXING_ENABLED
+                } else {
+                    "new segments use the namespace defaults for this field; existing \
+                     segments keep what they recorded until compaction rewrites them"
+                },
             }),
             (Some(before), Some(after)) => {
                 // Equal, or equal once spelled the same way (`"float"` and
@@ -294,10 +306,13 @@ pub fn check(
                     changes.push(SchemaChange {
                         field: name.clone(),
                         change: "indexing_changed",
-                        effect: "new segments apply indexed; existing segments keep what they \
-                                 indexed until compaction rewrites them \
-                                 (POST /v1/admin/compact-namespace). While indexed is false, \
-                                 queries naming the field are rejected",
+                        effect: if new.store_only(name) {
+                            "new segments store the field without indexing it; queries naming \
+                             it are rejected from now on; existing segments keep their index \
+                             until compaction rewrites them"
+                        } else {
+                            INDEXING_ENABLED
+                        },
                     });
                 }
                 if declarative_of(before) != declarative_of(after) {
@@ -483,6 +498,37 @@ mod tests {
         .unwrap();
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].change, "indexing_changed");
+        assert!(
+            changes[0].effect.contains("rejected"),
+            "{}",
+            changes[0].effect
+        );
+        // Back to indexed: existing segments are reindex-pending.
+        let store_only = schema(serde_json::json!({
+            "fields": {"price": {"type": "float", "indexed": false}},
+            "honours_indexed": true,
+        }));
+        let indexed = schema(serde_json::json!({
+            "fields": {"price": {"type": "float"}},
+            "honours_indexed": true,
+        }));
+        let changes = check(Some(&store_only), &indexed, &with_docs()).unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].change, "indexing_changed");
+        assert!(
+            changes[0].effect.contains("field_reindex_pending"),
+            "{}",
+            changes[0].effect
+        );
+        // Removing a store-only field indexes it too.
+        let removed = schema(serde_json::json!({"fields": {}, "honours_indexed": true}));
+        let changes = check(Some(&store_only), &removed, &with_docs()).unwrap();
+        assert_eq!(changes[0].change, "field_removed");
+        assert!(
+            changes[0].effect.contains("field_reindex_pending"),
+            "{}",
+            changes[0].effect
+        );
         // The same type spelled differently is no change.
         let same = schema(serde_json::json!({"fields": {"price": {"type": "float"}}}));
         assert!(check(Some(&old), &same, &with_docs()).unwrap().is_empty());

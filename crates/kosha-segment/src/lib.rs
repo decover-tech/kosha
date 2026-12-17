@@ -2140,6 +2140,7 @@ impl SegmentWriter {
             vector_fields: Some(vector_fields),
             multi_vectors,
             doc_store_compression: self.doc_store_compression_meta.clone(),
+            unindexed_fields: self.unindexed_fields.clone(),
             time_bounds: (!self.time_unparsed)
                 .then(|| {
                     self.time_min_ms

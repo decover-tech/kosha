@@ -2223,6 +2223,7 @@ pub(crate) fn server_error(context: &str, error: &KoshaError) -> String {
     match error {
         KoshaError::StorageUnavailable { .. } => storage_unavailable(context, error),
         KoshaError::ControlPlane(_) => control_store_unavailable(&format!("{context}: {error}")),
+        KoshaError::ReindexPending { .. } => reindex_pending_response(error),
         KoshaError::Io(io) if fd_limit::is_fd_exhausted(io) => {
             ApiError::new(ErrorCode::Unavailable, format!("{context}: {error}"))
                 .redact(format!(
@@ -17118,6 +17119,9 @@ fn delete_in(
             // A filter the data cannot answer (e.g. `prefix` on a numeric
             // field) is the client's mistake, not a server fault.
             KoshaError::InvalidQuery(_) => api_error(ErrorCode::InvalidArgument, &e.to_string()),
+            // A filter on a field some segments still hold store-only
+            // would leave their matching documents undeleted.
+            KoshaError::ReindexPending { .. } => reindex_pending_response(&e),
             e => server_error("delete error", &e),
         })?;
     if let Some(meter) = state.usage.as_ref() {
@@ -20294,6 +20298,159 @@ fn recall_at(ann: &[String], exact: &[String]) -> Option<f64> {
     Some(hits as f64 / exact.len() as f64)
 }
 
+/// `POST /v1/namespaces/{ns}/reindex`: rewrite now the segments that still
+/// hold a field store-only after its indexing was enabled
+/// ([`kosha_core::reindex`]). Searches, sorts, aggregations and deletes on
+/// such a field answer 409 `field_reindex_pending` until none is left; the
+/// compaction scheduler rewrites them first anyway, this starts it at once.
+///
+/// Body (optional): `{"fields": ["meta"], "async": true}`. `fields` limits
+/// the call to those fields: when none of them is pending nothing runs. A
+/// pass rewrites every pending segment, whichever field it is pending for
+/// (one rewrite re-derives all of them). `async` (default `true`; a rewrite
+/// of a large namespace takes as long as compacting it) answers `202` at
+/// once; `false` blocks until the pass is done. Progress shows in
+/// `GET /v1/namespaces/{ns}/stats` (`reindex_pending`, absent once none is
+/// left). A pass runs per shard of a sharded namespace; a shard already
+/// being compacted is reported `already_running` (that pass rewrites the
+/// pending segments first). The answer lists the pending segments per
+/// field before the pass (`reindex_pending`, `segments_pending`).
+fn handle_reindex_with_ns(namespace: &str, tenant: &str, body: &[u8], state: &AppState) -> String {
+    let req: serde_json::Value = if body.iter().all(u8::is_ascii_whitespace) {
+        serde_json::json!({})
+    } else {
+        match serde_json::from_slice(body) {
+            Ok(v @ serde_json::Value::Object(_)) => v,
+            Ok(_) => {
+                return api_error(ErrorCode::InvalidArgument, "the body must be a JSON object")
+            }
+            Err(e) => return api_error(ErrorCode::InvalidArgument, &format!("invalid JSON: {e}")),
+        }
+    };
+    let fields: Option<std::collections::BTreeSet<String>> = match req.get("fields") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::Array(items)) => {
+            let mut fields = std::collections::BTreeSet::new();
+            for item in items {
+                match item.as_str() {
+                    Some(name) if !name.is_empty() => {
+                        fields.insert(name.to_string());
+                    }
+                    _ => {
+                        return ApiError::new(
+                            ErrorCode::InvalidArgument,
+                            "'fields' must be a list of field names",
+                        )
+                        .detail("field", "fields")
+                        .into_raw()
+                    }
+                }
+            }
+            Some(fields)
+        }
+        Some(_) => {
+            return ApiError::new(
+                ErrorCode::InvalidArgument,
+                "'fields' must be a list of field names",
+            )
+            .detail("field", "fields")
+            .into_raw()
+        }
+    };
+    let run_async = match req.get("async") {
+        None | Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(_) => {
+            return ApiError::new(ErrorCode::InvalidArgument, "'async' must be a boolean")
+                .detail("field", "async")
+                .into_raw()
+        }
+    };
+    if state.role == role::Role::Indexer {
+        state.indexer_follow_all();
+    }
+    let root = NamespaceId(tenant_namespace(tenant, namespace));
+    if state.indexer.manifest_version(&root).is_none() {
+        return namespace_not_found(namespace);
+    }
+    let targets: Vec<NamespaceId> = match state.indexer.shard_count(&root) {
+        Some(shards) => kosha_core::sharding::shard_namespaces(&root, shards),
+        None => vec![root.clone()],
+    };
+    let mut pending_by_field: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut segments_pending = 0usize;
+    let mut passes = Vec::new();
+    let mut started = false;
+    for (shard, target) in targets.iter().enumerate() {
+        let Some(manifest) = state.indexer.manifest_cloned(target) else {
+            continue;
+        };
+        let counts: std::collections::BTreeMap<String, usize> = manifest
+            .reindex_pending_counts()
+            .into_iter()
+            .filter(|(field, _)| fields.as_ref().is_none_or(|f| f.contains(field)))
+            .collect();
+        if counts.is_empty() {
+            continue;
+        }
+        for (field, count) in &counts {
+            *pending_by_field.entry(field.clone()).or_default() += count;
+        }
+        let pending = manifest.reindex_pending_segments().len();
+        segments_pending += pending;
+        drop(manifest);
+        let opts = compact_options(state, kosha_write::CompactMode::Tiered, None, None);
+        let mut pass = match compact_one(
+            state,
+            target,
+            kosha_write::CompactMode::Tiered,
+            opts,
+            run_async,
+        ) {
+            Ok(pass) => {
+                started = true;
+                pass
+            }
+            // Another pass holds the namespace (a scheduled one, or a
+            // compaction on another pod): it takes the pending segments
+            // first, so there is nothing to add.
+            Err(response) if response.starts_with("HTTP/1.1 409") => {
+                serde_json::json!({ "state": "already_running" })
+            }
+            Err(response) => return response,
+        };
+        // The job itself is polled on the admin surface; a tenant follows
+        // the namespace's stats instead.
+        if let Some(pass) = pass.as_object_mut() {
+            pass.remove("namespace");
+            pass.remove("status_url");
+        }
+        pass["segments_pending"] = serde_json::json!(pending);
+        if targets.len() > 1 {
+            pass["shard"] = serde_json::json!(shard);
+        }
+        passes.push(pass);
+    }
+    println!(
+        "reindex: ns={} segments_pending={segments_pending} fields={:?} passes={} async={run_async}",
+        root.0,
+        pending_by_field,
+        passes.len()
+    );
+    let body = serde_json::json!({
+        "namespace": namespace,
+        "reindex_pending": pending_by_field,
+        "segments_pending": segments_pending,
+        "passes": passes,
+        "status_url": format!("/v1/namespaces/{namespace}/stats"),
+    });
+    if run_async && started {
+        json_accepted(&body)
+    } else {
+        json_ok(&body)
+    }
+}
+
 fn handle_hint_cache_warm(namespace: &str, tenant: &str, state: &AppState) -> String {
     let ns = NamespaceId(tenant_namespace(tenant, namespace));
     let status = match state.hint_cache_warm(&ns) {
@@ -20416,6 +20573,13 @@ fn handle_namespace_stats(namespace: &str, tenant: &str, state: &AppState) -> St
         "version": manifest.version,
         "manifest_version": manifest.version,
     });
+    // Segments still holding a field store-only after its indexing was
+    // enabled (`kosha_core::reindex`): searches on it answer 409 until
+    // compaction has rewritten them. Absent when there are none.
+    let reindex_pending = manifest.reindex_pending_counts();
+    if !reindex_pending.is_empty() {
+        body["reindex_pending"] = serde_json::json!(reindex_pending);
+    }
     if let Some(manifest) = state.indexer.manifest_shared(&root_id) {
         body["pinning"] = pinning_json(
             &root_id,
@@ -22768,6 +22932,10 @@ fn compaction_pass_with(
         // A group of segments with no live document only drops them: it
         // reads nothing, and a tiered pass goes on to its live group.
         let drops_only = plan.drops_only(&manifest);
+        // A group of reindex-pending segments (`kosha_core::reindex`): the
+        // pass goes on until none is left, whatever its mode, since
+        // searches on their pending fields are refused until then.
+        let rewrites_pending = plan.rewrites_pending(&manifest);
         // A branch's inherited inputs live under their home namespace's
         // prefix (#208). An input with no live document is dropped without
         // being read, so it is not hydrated.
@@ -22890,6 +23058,7 @@ fn compaction_pass_with(
         on_group(&outcome);
 
         if !drops_only
+            && !rewrites_pending
             && (opts.mode != kosha_write::CompactMode::Full
                 || opts.policy.max_merged_segment_bytes == 0)
         {
@@ -24141,6 +24310,20 @@ fn log_rerank(ns: &NamespaceId, call: &kosha_query::rerank::RerankCall) {
     );
 }
 
+/// The 409 `field_reindex_pending` for [`KoshaError::ReindexPending`]: a
+/// request naming a field some segments still hold store-only
+/// (`kosha_core::reindex`). `details.field` and `details.segments_pending`
+/// say which and how many are left.
+fn reindex_pending_response(e: &KoshaError) -> String {
+    let mut error = ApiError::new(ErrorCode::FieldReindexPending, e.to_string());
+    if let KoshaError::ReindexPending { field, segments } = e {
+        error = error
+            .detail("field", field.as_str())
+            .detail("segments_pending", *segments as u64);
+    }
+    error.into_raw()
+}
+
 /// Map a search failure onto its error code, every `KoshaError` variant
 /// explicitly (#350): load-shedding (`KoshaError::Overloaded`, see
 /// `kosha_query::MemoryLedger`) is a retryable 429; a control-store outage
@@ -24185,6 +24368,7 @@ fn search_error_response(e: &KoshaError) -> String {
         }
         KoshaError::NotFound(_) => api_error(ErrorCode::NotFound, &e.to_string()),
         KoshaError::UnsupportedFeature(_) => api_error(ErrorCode::NotImplemented, &e.to_string()),
+        KoshaError::ReindexPending { .. } => reindex_pending_response(e),
         // Internal I/O, serde and segment text (local paths among it) goes
         // to the log keyed by request id, never to the caller (ADR-350 §b).
         KoshaError::SegmentNotFound(_)
@@ -29495,6 +29679,7 @@ mod tests {
             doc_store_compression: None,
             time_bounds: None,
             inverted_prefix_index: false,
+            unindexed_fields: Default::default(),
         };
         let mut query: SearchQuery = serde_json::from_str(
             r#"{"query_text": "contract breach", "filter": {"term": {"matter": "m1"}}}"#,
@@ -32347,6 +32532,7 @@ mod tests {
             doc_store_compression: None,
             time_bounds: None,
             inverted_prefix_index: false,
+            unindexed_fields: Default::default(),
         }
     }
 
@@ -38928,6 +39114,7 @@ mod tests {
             doc_store_compression: None,
             time_bounds: None,
             inverted_prefix_index: false,
+            unindexed_fields: Default::default(),
         };
         // Deliberately unsorted input: S3 listing order must not leak into
         // the rebuilt manifest.
@@ -43319,6 +43506,456 @@ mod tests {
             serde_json::json!({"filter": {"term": {"rank": 7}}}),
         );
         assert_eq!(status_of(&resp), 400, "{resp}");
+    }
+
+    /// A document whose `meta` keyword holds a JSON array of objects (a
+    /// container `nested` aggregations and `meta.*` filters read).
+    fn meta_doc(id: &str, meta: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({"documents": [{"id": id, "fields": [
+            {"name": "body", "field_type": "Text", "value": "report"},
+            {"name": "meta", "field_type": "Keyword", "value": meta.to_string()},
+        ]}]})
+    }
+
+    /// The searches that read `meta`, each refused while some segment
+    /// holds it store-only: a nested aggregation, a filter on a leaf, a
+    /// sort and a terms aggregation on the container.
+    fn meta_searches() -> Vec<serde_json::Value> {
+        vec![
+            serde_json::json!({"query_text": "", "filter": {"match_all": {}}, "aggs": {"m": {
+                "nested": {"path": "meta"},
+                "aggs": {"tags": {"terms": {"field": "meta.tag"}}}}}}),
+            serde_json::json!({"query_text": "", "filter": {"term": {"meta.tag": "b"}}}),
+            serde_json::json!({"query_text": "report", "sort": [{"meta": {"order": "asc"}}]}),
+            serde_json::json!({"query_text": "", "filter": {"match_all": {}},
+                "aggs": {"t": {"terms": {"field": "meta"}}}}),
+        ]
+    }
+
+    /// The exact answer over d1-d3 once nothing is pending: four elements,
+    /// tags a and b twice each, n summing to 11; `meta.tag: b` matches d1
+    /// and d3.
+    fn assert_meta_aggs_exact(state: &AppState, ns: &str) {
+        let resp = v1(
+            state,
+            "acme",
+            &format!("POST /v1/namespaces/{ns}/search"),
+            serde_json::json!({"query_text": "", "filter": {"match_all": {}}, "aggs": {"m": {
+                "nested": {"path": "meta"},
+                "aggs": {"tags": {"terms": {"field": "meta.tag"}},
+                         "n": {"sum": {"field": "meta.n"}}}}}}),
+        );
+        assert_eq!(status_of(&resp), 200, "{resp}");
+        let aggs = &body_of(&resp)["aggregations"]["m"];
+        assert_eq!(aggs["doc_count"], 4, "{aggs}");
+        assert_eq!(aggs["n"]["value"], 11.0, "{aggs}");
+        let mut tags: Vec<(String, u64)> = aggs["tags"]["buckets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| {
+                (
+                    b["key"].as_str().unwrap().to_string(),
+                    b["doc_count"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        tags.sort();
+        assert_eq!(tags, vec![("a".into(), 2), ("b".into(), 2)], "{aggs}");
+        let resp = v1(
+            state,
+            "acme",
+            &format!("POST /v1/namespaces/{ns}/search"),
+            serde_json::json!({"query_text": "", "filter": {"term": {"meta.tag": "b"}}}),
+        );
+        assert_eq!(status_of(&resp), 200, "{resp}");
+        assert_eq!(body_of(&resp)["total_hits"], 2, "{resp}");
+    }
+
+    /// Writes d1 and d2 (one flush each) with `meta` store-only, then
+    /// enables indexing on it: both segments are reindex-pending.
+    fn flip_meta_to_indexed(state: &AppState, ns: &str) {
+        let ok = |resp: String| {
+            assert_eq!(status_of(&resp), 200, "{resp}");
+            body_of(&resp)
+        };
+        let at = |action: &str| format!("POST /v1/namespaces/{ns}/{action}");
+        ok(v1(
+            state,
+            "acme",
+            &at("schema"),
+            serde_json::json!({"fields": {"meta": {"indexed": false}}}),
+        ));
+        ok(v1(
+            state,
+            "acme",
+            &at("documents"),
+            meta_doc(
+                "d1",
+                serde_json::json!([{"tag": "a", "n": 1}, {"tag": "b", "n": 2}]),
+            ),
+        ));
+        ok(v1(state, "acme", &at("flush"), serde_json::json!({})));
+        ok(v1(
+            state,
+            "acme",
+            &at("documents"),
+            meta_doc("d2", serde_json::json!([{"tag": "a", "n": 3}])),
+        ));
+        ok(v1(state, "acme", &at("flush"), serde_json::json!({})));
+        let flipped = ok(v1(
+            state,
+            "acme",
+            &at("schema"),
+            serde_json::json!({"fields": {"meta": {"indexed": true}}}),
+        ));
+        let changes = flipped["changes"].to_string();
+        assert!(changes.contains("indexing_changed"), "{flipped}");
+        assert!(changes.contains("reindex"), "{flipped}");
+    }
+
+    /// Enabling indexing on a store-only JSON container: until the segments
+    /// written before are rewritten, every search, batch search and delete
+    /// naming it is a 409 `field_reindex_pending` (not a silent undercount);
+    /// documents written afterwards are indexed; `POST .../reindex`
+    /// rewrites the old segments, after which the nested aggregation and
+    /// the leaf filter are exact and stats show nothing pending.
+    #[test]
+    fn enabling_indexing_refuses_queries_until_reindexed() {
+        let state = test_state();
+        flip_meta_to_indexed(&state, "re");
+        let search =
+            |body: serde_json::Value| v1(&state, "acme", "POST /v1/namespaces/re/search", body);
+        for body in meta_searches() {
+            let resp = search(body.clone());
+            assert_eq!(status_of(&resp), 409, "{body}: {resp}");
+            let err = body_of(&resp);
+            assert_eq!(err["code"], "field_reindex_pending", "{resp}");
+            assert_eq!(err["retryable"], false, "{resp}");
+            assert_eq!(err["details"]["field"], "meta", "{resp}");
+            assert_eq!(err["details"]["segments_pending"], 2, "{resp}");
+        }
+        // A search that does not name the field is answered.
+        let resp = search(serde_json::json!({"query_text": "report"}));
+        assert_eq!(status_of(&resp), 200, "{resp}");
+        assert_eq!(body_of(&resp)["total_hits"], 2, "{resp}");
+        // Batch search: per query.
+        let resp = v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/re/msearch",
+            serde_json::json!({"queries": [
+                {"query_text": "report"},
+                {"query_text": "", "filter": {"term": {"meta.tag": "a"}}},
+            ]}),
+        );
+        assert_eq!(status_of(&resp), 200, "{resp}");
+        let items = body_of(&resp)["responses"].clone();
+        assert_eq!(items[0]["status"], 200, "{items}");
+        assert_eq!(items[1]["status"], 409, "{items}");
+        assert_eq!(
+            items[1]["error"]["code"], "field_reindex_pending",
+            "{items}"
+        );
+        // Delete by query: refused, nothing deleted.
+        let resp = v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/re/delete",
+            serde_json::json!({"filter": {"term": {"meta.tag": "a"}}}),
+        );
+        assert_eq!(status_of(&resp), 409, "{resp}");
+        assert_eq!(body_of(&resp)["code"], "field_reindex_pending", "{resp}");
+
+        let stats = v1(
+            &state,
+            "acme",
+            "GET /v1/namespaces/re/stats",
+            serde_json::Value::Null,
+        );
+        assert_eq!(
+            body_of(&stats)["reindex_pending"],
+            serde_json::json!({"meta": 2})
+        );
+
+        // Written after the flip: indexed, not pending.
+        v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/re/documents",
+            meta_doc("d3", serde_json::json!([{"tag": "b", "n": 5}])),
+        );
+        v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/re/flush",
+            serde_json::json!({}),
+        );
+        let manifest = state
+            .indexer
+            .manifest_cloned(&NamespaceId("acme/re".into()))
+            .unwrap();
+        assert_eq!(manifest.segments.len(), 3);
+        assert_eq!(manifest.reindex_pending_counts().get("meta"), Some(&2));
+
+        // `fields` naming nothing pending: nothing runs.
+        let resp = v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/re/reindex",
+            serde_json::json!({"fields": ["body"], "async": false}),
+        );
+        assert_eq!(status_of(&resp), 200, "{resp}");
+        assert_eq!(body_of(&resp)["passes"], serde_json::json!([]), "{resp}");
+        assert_eq!(body_of(&resp)["segments_pending"], 0, "{resp}");
+        for bad in [
+            serde_json::json!({"fields": "meta"}),
+            serde_json::json!({"fields": [1]}),
+            serde_json::json!({"async": "no"}),
+            serde_json::json!([]),
+        ] {
+            let resp = v1(
+                &state,
+                "acme",
+                "POST /v1/namespaces/re/reindex",
+                bad.clone(),
+            );
+            assert_eq!(status_of(&resp), 400, "{bad}: {resp}");
+        }
+        let resp = v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/missing/reindex",
+            serde_json::Value::Null,
+        );
+        assert_eq!(status_of(&resp), 404, "{resp}");
+
+        let resp = v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/re/reindex",
+            serde_json::json!({"fields": ["meta"], "async": false}),
+        );
+        assert_eq!(status_of(&resp), 200, "{resp}");
+        let body = body_of(&resp);
+        assert_eq!(
+            body["reindex_pending"],
+            serde_json::json!({"meta": 2}),
+            "{body}"
+        );
+        assert_eq!(body["segments_pending"], 2, "{body}");
+        assert_eq!(body["passes"][0]["merged"], true, "{body}");
+
+        let manifest = state
+            .indexer
+            .manifest_cloned(&NamespaceId("acme/re".into()))
+            .unwrap();
+        assert!(
+            manifest.reindex_pending.is_empty(),
+            "{:?}",
+            manifest.reindex_pending
+        );
+        assert_eq!(manifest.min_reader_version, None);
+        let stats = v1(
+            &state,
+            "acme",
+            "GET /v1/namespaces/re/stats",
+            serde_json::Value::Null,
+        );
+        assert!(body_of(&stats).get("reindex_pending").is_none(), "{stats}");
+        assert_meta_aggs_exact(&state, "re");
+        for body in meta_searches() {
+            let resp = search(body.clone());
+            assert_eq!(status_of(&resp), 200, "{body}: {resp}");
+        }
+        // Nothing pending: a reindex runs nothing.
+        let resp = v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/re/reindex",
+            serde_json::Value::Null,
+        );
+        assert_eq!(status_of(&resp), 200, "{resp}");
+        assert_eq!(body_of(&resp)["passes"], serde_json::json!([]), "{resp}");
+    }
+
+    /// A scheduled tiered compaction pass rewrites pending segments first,
+    /// and goes on until none is left, even where its ordinary trigger
+    /// would merge nothing.
+    #[test]
+    fn a_tiered_pass_rewrites_every_pending_segment() {
+        let state = test_state();
+        flip_meta_to_indexed(&state, "tp");
+        v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/tp/documents",
+            meta_doc("d3", serde_json::json!([{"tag": "b", "n": 5}])),
+        );
+        v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/tp/flush",
+            serde_json::json!({}),
+        );
+        let ns = NamespaceId("acme/tp".into());
+        let policy = kosha_write::CompactionPolicy {
+            max_segments_per_merge: 1,
+            ..state.indexer.compaction_policy().clone()
+        };
+        assert!(kosha_write::needs_compaction(
+            &state.indexer.manifest_cloned(&ns).unwrap(),
+            &policy
+        ));
+        let opts = kosha_write::CompactOptions::tiered(policy.clone());
+        let outcome = compaction_pass(&state, &ns, opts, "test-job").unwrap();
+        // One pending segment per group (the cap is 1): two groups.
+        assert_eq!(outcome.groups, 2, "{outcome:?}");
+        let manifest = state.indexer.manifest_cloned(&ns).unwrap();
+        assert!(manifest.reindex_pending.is_empty());
+        assert_eq!(manifest.segments.len(), 3);
+        assert!(!kosha_write::needs_compaction(&manifest, &policy));
+        assert_meta_aggs_exact(&state, "tp");
+    }
+
+    /// The same on a sharded namespace: each shard lists its own segments,
+    /// the 409 counts them over all shards, and a reindex runs a pass per
+    /// shard.
+    #[test]
+    fn reindex_pending_on_a_sharded_namespace() {
+        let state = test_state();
+        shard_v1(
+            &state,
+            "POST /v1/namespaces/sh/shards",
+            serde_json::json!({"shards": 2}),
+        );
+        flip_meta_to_indexed(&state, "sh");
+        v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/sh/documents",
+            meta_doc("d3", serde_json::json!([{"tag": "b", "n": 5}])),
+        );
+        v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/sh/flush",
+            serde_json::json!({}),
+        );
+        let root = NamespaceId("acme/sh".into());
+        let shards = kosha_core::sharding::shard_namespaces(&root, 2);
+        let pending: usize = shards
+            .iter()
+            .map(|shard| {
+                state
+                    .indexer
+                    .manifest_cloned(shard)
+                    .unwrap()
+                    .reindex_pending_counts()
+                    .get("meta")
+                    .copied()
+                    .unwrap_or(0)
+            })
+            .sum();
+        assert!(pending >= 1, "d1 and d2 were written before the flip");
+        let resp = v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/sh/search",
+            serde_json::json!({"query_text": "", "filter": {"term": {"meta.tag": "a"}}}),
+        );
+        assert_eq!(status_of(&resp), 409, "{resp}");
+        assert_eq!(
+            body_of(&resp)["details"]["segments_pending"],
+            pending,
+            "{resp}"
+        );
+        let stats = v1(
+            &state,
+            "acme",
+            "GET /v1/namespaces/sh/stats",
+            serde_json::Value::Null,
+        );
+        assert_eq!(
+            body_of(&stats)["reindex_pending"],
+            serde_json::json!({"meta": pending}),
+            "{stats}"
+        );
+
+        let resp = v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/sh/reindex",
+            serde_json::json!({"async": false}),
+        );
+        assert_eq!(status_of(&resp), 200, "{resp}");
+        let body = body_of(&resp);
+        assert_eq!(body["segments_pending"], pending, "{body}");
+        for pass in body["passes"].as_array().unwrap() {
+            assert!(pass["shard"].is_u64(), "{body}");
+        }
+        for shard in &shards {
+            assert!(state
+                .indexer
+                .manifest_cloned(shard)
+                .unwrap()
+                .reindex_pending
+                .is_empty());
+        }
+        assert_meta_aggs_exact(&state, "sh");
+    }
+
+    /// store-only -> indexed -> store-only leaves nothing pending: the
+    /// field is a 400 store-only again, and the manifest carries no list
+    /// and no raised reader version.
+    #[test]
+    fn flipping_back_to_store_only_leaves_nothing_pending() {
+        let state = test_state();
+        flip_meta_to_indexed(&state, "fb");
+        let resp = v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/fb/schema",
+            serde_json::json!({"fields": {"meta": {"indexed": false}}}),
+        );
+        assert_eq!(status_of(&resp), 200, "{resp}");
+        let manifest = state
+            .indexer
+            .manifest_cloned(&NamespaceId("acme/fb".into()))
+            .unwrap();
+        assert!(manifest.reindex_pending.is_empty());
+        assert_eq!(manifest.min_reader_version, None);
+        let stats = v1(
+            &state,
+            "acme",
+            "GET /v1/namespaces/fb/stats",
+            serde_json::Value::Null,
+        );
+        assert!(body_of(&stats).get("reindex_pending").is_none(), "{stats}");
+        let resp = v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/fb/search",
+            serde_json::json!({"query_text": "", "filter": {"term": {"meta.tag": "a"}}}),
+        );
+        assert_eq!(status_of(&resp), 400, "{resp}");
+        assert!(resp.contains("store-only"), "{resp}");
+        // Removing the store-only field from the schema enables indexing
+        // too: pending again.
+        let resp = v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/fb/schema",
+            serde_json::json!({"fields": {}}),
+        );
+        assert_eq!(status_of(&resp), 200, "{resp}");
+        let resp = v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/fb/search",
+            serde_json::json!({"query_text": "", "filter": {"term": {"meta.tag": "a"}}}),
+        );
+        assert_eq!(status_of(&resp), 409, "{resp}");
     }
 
     /// #730: a batch search answers in input order with per-query errors

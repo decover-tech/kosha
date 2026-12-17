@@ -17,7 +17,7 @@ option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_swagger) = {
     // The contract revision (ADR-350 §a): 1.MINOR.PATCH now that v1 is GA
     // (0.9.x and 0.10.x were pre-GA). Independent of the crate version; kept
     // equal to `api_error::API_VERSION` by a test.
-    version: "1.19.0"
+    version: "1.20.0"
     description:
       "The public Kosha HTTP/JSON API. The OpenAPI document is the wire contract; "
       "proto3 canonical JSON is not (see docs/api/versioning.md). Every request carries "
@@ -116,7 +116,7 @@ option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_swagger) = {
   responses: {
     key: "409"
     value: {
-      description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+      description: "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds"
       schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
       headers: {
         key: "Retry-After"
@@ -259,7 +259,7 @@ service KoshaService {
       responses: {
         key: "409"
         value: {
-          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          description: "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds"
           schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
           headers: {
             key: "Retry-After"
@@ -347,7 +347,7 @@ service KoshaService {
       responses: {
         key: "409"
         value: {
-          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          description: "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds"
           schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
           headers: {
             key: "Retry-After"
@@ -433,7 +433,7 @@ service KoshaService {
       responses: {
         key: "409"
         value: {
-          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          description: "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds"
           schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
           headers: {
             key: "Retry-After"
@@ -519,7 +519,7 @@ service KoshaService {
       responses: {
         key: "409"
         value: {
-          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          description: "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds"
           schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
           headers: {
             key: "Retry-After"
@@ -608,7 +608,7 @@ service KoshaService {
       responses: {
         key: "409"
         value: {
-          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          description: "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds"
           schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
           headers: {
             key: "Retry-After"
@@ -699,7 +699,7 @@ service KoshaService {
       responses: {
         key: "409"
         value: {
-          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          description: "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds"
           schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
           headers: {
             key: "Retry-After"
@@ -793,7 +793,7 @@ service KoshaService {
       responses: {
         key: "409"
         value: {
-          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          description: "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds"
           schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
           headers: {
             key: "Retry-After"
@@ -882,7 +882,7 @@ service KoshaService {
       responses: {
         key: "409"
         value: {
-          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          description: "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds"
           schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
           headers: {
             key: "Retry-After"
@@ -909,7 +909,7 @@ service KoshaService {
       }
       extensions: {
         key: "x-kosha-error-codes"
-        value: {list_value: {values: [{string_value: "internal"}, {string_value: "invalid_argument"}, {string_value: "invalid_query"}, {string_value: "method_not_allowed"}, {string_value: "namespace_not_found"}, {string_value: "not_implemented"}, {string_value: "overloaded"}, {string_value: "payload_too_large"}, {string_value: "permission_denied"}, {string_value: "request_timeout"}, {string_value: "tenant_concurrency_exceeded"}, {string_value: "tenant_qps_exceeded"}, {string_value: "tenant_queue_full"}, {string_value: "unauthenticated"}, {string_value: "unavailable"}, {string_value: "upstream_error"}]}}
+        value: {list_value: {values: [{string_value: "field_reindex_pending"}, {string_value: "internal"}, {string_value: "invalid_argument"}, {string_value: "invalid_query"}, {string_value: "method_not_allowed"}, {string_value: "namespace_not_found"}, {string_value: "not_implemented"}, {string_value: "overloaded"}, {string_value: "payload_too_large"}, {string_value: "permission_denied"}, {string_value: "request_timeout"}, {string_value: "tenant_concurrency_exceeded"}, {string_value: "tenant_qps_exceeded"}, {string_value: "tenant_queue_full"}, {string_value: "unauthenticated"}, {string_value: "unavailable"}, {string_value: "upstream_error"}]}}
       }
       extensions: {
         key: "x-stability-level"
@@ -971,7 +971,7 @@ service KoshaService {
       responses: {
         key: "409"
         value: {
-          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          description: "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds"
           schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
           headers: {
             key: "Retry-After"
@@ -1062,7 +1062,7 @@ service KoshaService {
       responses: {
         key: "409"
         value: {
-          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          description: "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds"
           schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
           headers: {
             key: "Retry-After"
@@ -1089,7 +1089,7 @@ service KoshaService {
       }
       extensions: {
         key: "x-kosha-error-codes"
-        value: {list_value: {values: [{string_value: "internal"}, {string_value: "invalid_argument"}, {string_value: "invalid_query"}, {string_value: "method_not_allowed"}, {string_value: "namespace_not_found"}, {string_value: "not_implemented"}, {string_value: "overloaded"}, {string_value: "payload_too_large"}, {string_value: "permission_denied"}, {string_value: "request_timeout"}, {string_value: "tenant_concurrency_exceeded"}, {string_value: "tenant_qps_exceeded"}, {string_value: "tenant_queue_full"}, {string_value: "unauthenticated"}, {string_value: "unavailable"}, {string_value: "upstream_error"}]}}
+        value: {list_value: {values: [{string_value: "field_reindex_pending"}, {string_value: "internal"}, {string_value: "invalid_argument"}, {string_value: "invalid_query"}, {string_value: "method_not_allowed"}, {string_value: "namespace_not_found"}, {string_value: "not_implemented"}, {string_value: "overloaded"}, {string_value: "payload_too_large"}, {string_value: "permission_denied"}, {string_value: "request_timeout"}, {string_value: "tenant_concurrency_exceeded"}, {string_value: "tenant_qps_exceeded"}, {string_value: "tenant_queue_full"}, {string_value: "unauthenticated"}, {string_value: "unavailable"}, {string_value: "upstream_error"}]}}
       }
       extensions: {
         key: "x-stability-level"
@@ -1111,7 +1111,7 @@ service KoshaService {
       responses: {
         key: "409"
         value: {
-          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          description: "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds"
           schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
           headers: {
             key: "Retry-After"
@@ -1241,7 +1241,7 @@ service KoshaService {
       responses: {
         key: "409"
         value: {
-          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          description: "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds"
           schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
           headers: {
             key: "Retry-After"
@@ -1329,7 +1329,7 @@ service KoshaService {
       responses: {
         key: "409"
         value: {
-          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          description: "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds"
           schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
           headers: {
             key: "Retry-After"
@@ -1357,6 +1357,103 @@ service KoshaService {
       extensions: {
         key: "x-kosha-error-codes"
         value: {list_value: {values: [{string_value: "internal"}, {string_value: "invalid_argument"}, {string_value: "method_not_allowed"}, {string_value: "namespace_not_found"}, {string_value: "overloaded"}, {string_value: "payload_too_large"}, {string_value: "payment_required"}, {string_value: "permission_denied"}, {string_value: "request_timeout"}, {string_value: "tenant_concurrency_exceeded"}, {string_value: "tenant_qps_exceeded"}, {string_value: "tenant_queue_full"}, {string_value: "tenant_write_rate_exceeded"}, {string_value: "unauthenticated"}, {string_value: "unavailable"}, {string_value: "write_conflict"}]}}
+      }
+      extensions: {
+        key: "x-stability-level"
+        value: {string_value: "stable"}
+      }
+    };
+  }
+
+  // Rewrite now the segments that still hold a field store-only after its
+  // indexing was enabled (`indexed: false` cleared, or a store-only field
+  // removed from the schema). Until they are rewritten, a search, count,
+  // sort, aggregation, collapse or delete naming the field answers 409
+  // `field_reindex_pending`; compaction rewrites them first anyway, this
+  // starts it at once. `fields` limits the call to those fields (nothing
+  // runs when none of them is pending); a pass rewrites every pending
+  // segment. Progress shows in `GET /v1/namespaces/{namespace}/stats`
+  // (`reindex_pending`, absent once none is left). 202 when a pass started
+  // in the background, else 200.
+  rpc Reindex(ReindexRequest) returns (ReindexResponse) {
+    option (google.api.http) = {
+      post: "/v1/namespaces/{namespace}/reindex"
+      body: "*"
+    };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      responses: {
+        key: "429"
+        value: {
+          description: "overloaded and tenant rate limits; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "503"
+        value: {
+          description: "unavailable; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "408"
+        value: {
+          description: "request_timeout: the request body did not arrive in time; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "409"
+        value: {
+          description: "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying; sent with write_conflict only."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "502"
+        value: {
+          description: "upstream_error: a provider the server called (embedding) failed; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      extensions: {
+        key: "x-kosha-error-codes"
+        value: {list_value: {values: [{string_value: "internal"}, {string_value: "invalid_argument"}, {string_value: "method_not_allowed"}, {string_value: "namespace_not_found"}, {string_value: "overloaded"}, {string_value: "payload_too_large"}, {string_value: "permission_denied"}, {string_value: "request_timeout"}, {string_value: "tenant_concurrency_exceeded"}, {string_value: "tenant_qps_exceeded"}, {string_value: "tenant_queue_full"}, {string_value: "unauthenticated"}, {string_value: "unavailable"}]}}
       }
       extensions: {
         key: "x-stability-level"
@@ -1417,7 +1514,7 @@ service KoshaService {
       responses: {
         key: "409"
         value: {
-          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          description: "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds"
           schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
           headers: {
             key: "Retry-After"
@@ -1444,7 +1541,7 @@ service KoshaService {
       }
       extensions: {
         key: "x-kosha-error-codes"
-        value: {list_value: {values: [{string_value: "internal"}, {string_value: "invalid_argument"}, {string_value: "invalid_query"}, {string_value: "method_not_allowed"}, {string_value: "namespace_not_found"}, {string_value: "overloaded"}, {string_value: "payload_too_large"}, {string_value: "payment_required"}, {string_value: "permission_denied"}, {string_value: "request_timeout"}, {string_value: "tenant_concurrency_exceeded"}, {string_value: "tenant_qps_exceeded"}, {string_value: "tenant_queue_full"}, {string_value: "tenant_write_rate_exceeded"}, {string_value: "unauthenticated"}, {string_value: "unavailable"}, {string_value: "write_conflict"}]}}
+        value: {list_value: {values: [{string_value: "field_reindex_pending"}, {string_value: "internal"}, {string_value: "invalid_argument"}, {string_value: "invalid_query"}, {string_value: "method_not_allowed"}, {string_value: "namespace_not_found"}, {string_value: "overloaded"}, {string_value: "payload_too_large"}, {string_value: "payment_required"}, {string_value: "permission_denied"}, {string_value: "request_timeout"}, {string_value: "tenant_concurrency_exceeded"}, {string_value: "tenant_qps_exceeded"}, {string_value: "tenant_queue_full"}, {string_value: "tenant_write_rate_exceeded"}, {string_value: "unauthenticated"}, {string_value: "unavailable"}, {string_value: "write_conflict"}]}}
       }
       extensions: {
         key: "x-stability-level"
@@ -1509,7 +1606,7 @@ service KoshaService {
       responses: {
         key: "409"
         value: {
-          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          description: "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds"
           schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
           headers: {
             key: "Retry-After"
@@ -1599,7 +1696,7 @@ service KoshaService {
       responses: {
         key: "409"
         value: {
-          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          description: "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds"
           schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
           headers: {
             key: "Retry-After"
@@ -1684,7 +1781,7 @@ service KoshaService {
       responses: {
         key: "409"
         value: {
-          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          description: "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds"
           schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
           headers: {
             key: "Retry-After"
@@ -1774,7 +1871,7 @@ service KoshaService {
       responses: {
         key: "409"
         value: {
-          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          description: "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds"
           schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
           headers: {
             key: "Retry-After"
@@ -1858,7 +1955,7 @@ service KoshaService {
       responses: {
         key: "409"
         value: {
-          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          description: "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds"
           schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
           headers: {
             key: "Retry-After"
@@ -1943,7 +2040,7 @@ service KoshaService {
       responses: {
         key: "409"
         value: {
-          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          description: "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds"
           schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
           headers: {
             key: "Retry-After"
@@ -2033,7 +2130,7 @@ service KoshaService {
       responses: {
         key: "409"
         value: {
-          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          description: "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds"
           schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
           headers: {
             key: "Retry-After"
@@ -2123,7 +2220,7 @@ service KoshaService {
       responses: {
         key: "409"
         value: {
-          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          description: "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds"
           schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
           headers: {
             key: "Retry-After"
@@ -2211,7 +2308,7 @@ service KoshaService {
       responses: {
         key: "409"
         value: {
-          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          description: "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds"
           schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
           headers: {
             key: "Retry-After"
@@ -2300,7 +2397,7 @@ service KoshaService {
       responses: {
         key: "409"
         value: {
-          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          description: "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds"
           schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
           headers: {
             key: "Retry-After"
@@ -2384,7 +2481,7 @@ service KoshaService {
       responses: {
         key: "409"
         value: {
-          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          description: "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds"
           schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
           headers: {
             key: "Retry-After"
@@ -2471,7 +2568,7 @@ service KoshaService {
       responses: {
         key: "409"
         value: {
-          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          description: "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds"
           schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
           headers: {
             key: "Retry-After"
@@ -2556,7 +2653,7 @@ service KoshaService {
       responses: {
         key: "409"
         value: {
-          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          description: "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds"
           schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
           headers: {
             key: "Retry-After"
@@ -2642,7 +2739,7 @@ service KoshaService {
       responses: {
         key: "409"
         value: {
-          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          description: "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds"
           schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
           headers: {
             key: "Retry-After"
@@ -2729,7 +2826,7 @@ service KoshaService {
       responses: {
         key: "409"
         value: {
-          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          description: "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds"
           schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
           headers: {
             key: "Retry-After"
@@ -2816,7 +2913,7 @@ service KoshaService {
       responses: {
         key: "409"
         value: {
-          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          description: "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds"
           schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
           headers: {
             key: "Retry-After"
@@ -2905,7 +3002,7 @@ service KoshaService {
       responses: {
         key: "409"
         value: {
-          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          description: "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds"
           schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
           headers: {
             key: "Retry-After"
@@ -2996,7 +3093,7 @@ service KoshaService {
       responses: {
         key: "409"
         value: {
-          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          description: "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds"
           schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
           headers: {
             key: "Retry-After"
@@ -3086,7 +3183,7 @@ service KoshaService {
       responses: {
         key: "409"
         value: {
-          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          description: "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds"
           schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
           headers: {
             key: "Retry-After"
@@ -3175,7 +3272,7 @@ service KoshaService {
       responses: {
         key: "409"
         value: {
-          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          description: "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds"
           schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
           headers: {
             key: "Retry-After"
@@ -3265,7 +3362,7 @@ service KoshaService {
       responses: {
         key: "409"
         value: {
-          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          description: "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds"
           schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
           headers: {
             key: "Retry-After"
@@ -3355,7 +3452,7 @@ service KoshaService {
       responses: {
         key: "409"
         value: {
-          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          description: "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds"
           schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
           headers: {
             key: "Retry-After"
@@ -3445,7 +3542,7 @@ service KoshaService {
       responses: {
         key: "409"
         value: {
-          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          description: "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds"
           schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
           headers: {
             key: "Retry-After"
@@ -3535,7 +3632,7 @@ service KoshaService {
       responses: {
         key: "409"
         value: {
-          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          description: "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds"
           schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
           headers: {
             key: "Retry-After"
@@ -3623,7 +3720,7 @@ service KoshaService {
       responses: {
         key: "409"
         value: {
-          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          description: "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds"
           schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
           headers: {
             key: "Retry-After"
@@ -3711,7 +3808,7 @@ service KoshaService {
       responses: {
         key: "409"
         value: {
-          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          description: "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds"
           schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
           headers: {
             key: "Retry-After"
@@ -3799,7 +3896,7 @@ service KoshaService {
       responses: {
         key: "409"
         value: {
-          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          description: "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds"
           schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
           headers: {
             key: "Retry-After"
@@ -3888,7 +3985,7 @@ service KoshaService {
       responses: {
         key: "409"
         value: {
-          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          description: "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds"
           schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
           headers: {
             key: "Retry-After"
@@ -3978,7 +4075,7 @@ service KoshaService {
       responses: {
         key: "409"
         value: {
-          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          description: "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds"
           schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
           headers: {
             key: "Retry-After"
@@ -4064,7 +4161,7 @@ service KoshaService {
       responses: {
         key: "409"
         value: {
-          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          description: "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds"
           schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
           headers: {
             key: "Retry-After"
@@ -4149,7 +4246,7 @@ service KoshaService {
       responses: {
         key: "409"
         value: {
-          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          description: "already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds"
           schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
           headers: {
             key: "Retry-After"
@@ -4976,6 +5073,47 @@ message FlushResponse {
   string status = 1;
 }
 
+message ReindexRequest {
+  string namespace = 1;
+  // Only these fields: when none of them is pending, nothing runs. Omitted:
+  // every pending field.
+  repeated string fields = 2;
+  // Default true: answer 202 once the pass has started. False: answer 200
+  // when it is done.
+  optional bool async = 3;
+}
+
+// One compaction pass started for the reindex (one per shard of a sharded
+// namespace).
+message ReindexPass {
+  // The compaction job (`job_id`), when this call started one.
+  string job_id = 1;
+  // "running" (async), "already_running" (another pass holds the shard and
+  // rewrites the pending segments first), or absent once a synchronous pass
+  // is done.
+  string state = 2;
+  // Segments pending on this shard before the pass.
+  uint32 segments_pending = 3;
+  // The shard, for a sharded namespace.
+  optional uint32 shard = 4;
+  // A synchronous pass: segments merged and the segment counts around it.
+  optional bool merged = 5;
+  optional uint32 segments_before = 6;
+  optional uint32 segments_after = 7;
+  optional uint32 segments_merged = 8;
+}
+
+message ReindexResponse {
+  string namespace = 1;
+  // Pending segments per field before the call (only `fields`, when given).
+  map<string, uint32> reindex_pending = 2;
+  // Distinct pending segments before the call.
+  uint32 segments_pending = 3;
+  repeated ReindexPass passes = 4;
+  // Where to follow progress: the namespace's stats.
+  string status_url = 5;
+}
+
 // ─── Delete by query ────────────────────────────────────────────────────────
 
 // One item of a version-checked delete (#948): document id and version value.
@@ -5556,6 +5694,12 @@ message GetStatsResponse {
   optional NamespaceIngestStats ingest = 15;
   // The namespace's pinning (#808); null when it is not pinned.
   NamespacePinning pinning = 16;
+  // Segments per field that still hold the field store-only after its
+  // indexing was enabled; searches naming it answer 409
+  // `field_reindex_pending` until compaction (or
+  // `POST /v1/namespaces/{namespace}/reindex`) rewrites them. Absent when
+  // none is pending.
+  map<string, uint32> reindex_pending = 17;
 }
 
 // A writer pod's write-path figures for one namespace since it started (#785).

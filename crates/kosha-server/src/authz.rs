@@ -198,7 +198,7 @@ pub fn requirement(method: &str, path: &str) -> Requirement {
             }
             ("GET", "schema" | "branches" | "stats" | "metadata") => Read,
             ("POST", "documents" | "replace" | "update" | "flush" | "delete") => Write,
-            ("POST", "schema" | "shards" | "metadata") => Admin,
+            ("POST", "schema" | "shards" | "metadata" | "reindex") => Admin,
             ("PATCH", "metadata") => Admin,
             ("DELETE", "branch") => Admin,
             ("POST", "branch") => return scoped(Admin, Target::PathAndBody(ns, "name")),
@@ -499,6 +499,7 @@ mod tests {
         ("POST", "/v1/namespaces/docs/metadata", Scope::Admin),
         ("PATCH", "/v1/namespaces/docs/metadata", Scope::Admin),
         ("POST", "/v1/namespaces/docs/shards", Scope::Admin),
+        ("POST", "/v1/namespaces/docs/reindex", Scope::Admin),
         ("POST", "/v1/namespaces/docs/branch", Scope::Admin),
         ("DELETE", "/v1/namespaces/docs/branch", Scope::Admin),
         ("GET", "/v1/api-keys", Scope::Admin),

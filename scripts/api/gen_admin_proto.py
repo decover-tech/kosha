@@ -114,8 +114,8 @@ ADMIN_RESPONSES = (
         ),
         (
             "409",
-            "already_exists, conflict, write_conflict; write_conflict is "
-            "retryable after `Retry-After` seconds",
+            "already_exists, conflict, write_conflict, field_reindex_pending; "
+            "write_conflict is retryable after `Retry-After` seconds",
             "Seconds to wait before retrying; sent with write_conflict only.",
         ),
         ("413", "payload_too_large", None),

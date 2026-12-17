@@ -167,6 +167,12 @@ pub(crate) static ROUTES: &[Route] = &[
     ),
     public(
         "POST",
+        "/v1/namespaces/{namespace}/reindex",
+        "KoshaService_Reindex",
+        Write,
+    ),
+    public(
+        "POST",
         "/v1/namespaces/{namespace}/delete",
         "KoshaService_DeleteByQuery",
         Write,
@@ -792,6 +798,7 @@ mod tests {
         ("POST /v1/namespaces/docs/read HTTP/1.1", false, true),
         ("POST /v1/namespaces/docs/exists HTTP/1.1", true, false),
         ("POST /v1/namespaces/docs/flush HTTP/1.1", true, false),
+        ("POST /v1/namespaces/docs/reindex HTTP/1.1", true, false),
         ("POST /v1/namespaces/docs/delete HTTP/1.1", true, false),
         ("GET /v1/namespaces/docs/stats HTTP/1.1", false, false),
         (

@@ -9,6 +9,7 @@ pub mod gc;
 pub mod geo;
 pub mod prefix;
 pub mod rank;
+pub mod reindex;
 pub mod schema_evolution;
 pub mod snapshot;
 pub mod stopwords;
@@ -779,7 +780,7 @@ pub fn initial_manifest_version(retired: Option<u64>) -> u64 {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct NamespaceId(pub String);
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct SegmentId(pub String);
 /// A document id. On the wire it may also be a non-negative integer
 /// (#825), stored as its decimal string, so `1` and `"1"` are the same
@@ -1718,6 +1719,20 @@ impl FilterClause {
             Some(field) => Err(unindexed_field_error(&field)),
             None => Ok(()),
         }
+    }
+
+    /// Reject a clause naming a field some of `manifest`'s segments still
+    /// hold store-only ([`Manifest::reindex_pending`]): those segments have
+    /// no column or postings for it, so it would silently match nothing
+    /// there.
+    pub fn check_reindex_pending(&self, manifest: &Manifest) -> Result<(), KoshaError> {
+        if manifest.reindex_pending.is_empty() {
+            return Ok(());
+        }
+        let mut names = Vec::new();
+        self.for_each_field(&mut |field: &str| names.push(field.to_string()));
+        self.for_each_token_field(&mut |field: &str| names.push(field.to_string()));
+        reindex_pending_error(manifest, names.iter().map(String::as_str))
     }
 
     /// Whether this clause (recursively) holds a `contains_tokens` or
@@ -4898,6 +4913,15 @@ pub struct Footer {
     /// columnar filters are enabled and populates `ManifestEntry::time_bounds`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_bounds: Option<SegmentTimeBounds>,
+    /// Fields this segment stored without indexing them (`indexed: false`,
+    /// #727) because the schema said so when it was written. Empty —
+    /// segments without store-only fields, and every segment written
+    /// before this was recorded — serializes nothing, so such footers stay
+    /// byte-identical. Read when the segment is published, to list it as
+    /// [`Manifest::reindex_pending`] for a field whose indexing was enabled
+    /// while it was being written (see [`reindex`]).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub unindexed_fields: std::collections::BTreeSet<String>,
 }
 
 /// Per-segment chronological bounds for one time field (#702).
@@ -5614,6 +5638,26 @@ fn base64_byte(text: &[u8], index: usize) -> Option<u8> {
     Some((n >> (16 - 8 * position)) as u8)
 }
 
+/// [`KoshaError::ReindexPending`] for the first of `names` that reads a
+/// field `manifest` still lists segments as pending for.
+fn reindex_pending_error<'a>(
+    manifest: &Manifest,
+    names: impl IntoIterator<Item = &'a str>,
+) -> Result<(), KoshaError> {
+    for name in names {
+        if name.is_empty() {
+            continue;
+        }
+        if let Some((field, segments)) = manifest.reindex_pending_for(name) {
+            return Err(KoshaError::ReindexPending {
+                field: field.to_string(),
+                segments,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Whether a segment with the given footer blooms might satisfy `filter`.
 ///
 /// Returns `true` when the segment must be opened (possible match, or not
@@ -6274,7 +6318,7 @@ impl ManifestEntry {
 /// P1-6). Any manifest whose `min_reader_version` exceeds this constant is
 /// refused on deserialization so an older binary never silently ignores new
 /// persisted manifest fields.
-pub const MANIFEST_READER_VERSION: u32 = 1;
+pub const MANIFEST_READER_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(try_from = "RawManifest")]
@@ -6355,6 +6399,14 @@ pub struct Manifest {
     /// written before it existed still parse and older binaries ignore it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub retired: Vec<gc::RetiredObject>,
+    /// Fields whose indexing was enabled after some of this manifest's
+    /// segments were written, with the segments that still hold them
+    /// store-only (see [`reindex`]). Searches and deletes naming such a
+    /// field are refused until compaction rewrites those segments. Omitted
+    /// when empty; a manifest that carries one requires
+    /// [`reindex::REINDEX_PENDING_READER_VERSION`].
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub reindex_pending: reindex::ReindexPending,
     /// Fixed shard count (#207), set once when the namespace is created
     /// sharded. `Some(n)` with `n > 1` marks a *root* manifest: it lists no
     /// segments itself; documents live in the shard namespaces
@@ -6413,6 +6465,8 @@ struct RawManifest {
     #[serde(default)]
     retired: Vec<gc::RetiredObject>,
     #[serde(default)]
+    reindex_pending: reindex::ReindexPending,
+    #[serde(default)]
     shards: Option<u32>,
     #[serde(default)]
     branch: Option<branch::BranchInfo>,
@@ -6447,6 +6501,7 @@ impl TryFrom<RawManifest> for Manifest {
             deletion_snapshot: raw.deletion_snapshot,
             schema: raw.schema,
             retired: raw.retired,
+            reindex_pending: raw.reindex_pending,
             shards: raw.shards,
             branch: raw.branch,
             min_reader_version: raw.min_reader_version,
@@ -6550,6 +6605,7 @@ impl Manifest {
             deletion_snapshot: None,
             schema: None,
             retired: Default::default(),
+            reindex_pending: Default::default(),
             shards: None,
             branch: None,
             min_reader_version: None,
@@ -8333,6 +8389,45 @@ impl SearchQuery {
         if analysis.unindexed.is_empty() {
             return Ok(());
         }
+        if let Some(field) = self
+            .searched_fields()
+            .iter()
+            .find(|name| !name.is_empty() && !analysis.is_indexed(name))
+        {
+            return Err(unindexed_field_error(field));
+        }
+        if let Some(subqueries) = self.rrf_subqueries() {
+            for subquery in subqueries {
+                subquery.check_indexed(analysis)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reject a query that filters, sorts, aggregates or searches on a
+    /// field some of `manifest`'s segments still hold store-only
+    /// ([`Manifest::reindex_pending`], see [`reindex`]): those segments
+    /// have no postings or column for it, so the answer would silently
+    /// leave out their documents. An `Err` is
+    /// [`KoshaError::ReindexPending`] (HTTP 409).
+    pub fn check_reindex_pending(&self, manifest: &Manifest) -> Result<(), KoshaError> {
+        if manifest.reindex_pending.is_empty() {
+            return Ok(());
+        }
+        let names = self.searched_fields();
+        reindex_pending_error(manifest, names.iter().map(String::as_str))?;
+        if let Some(subqueries) = self.rrf_subqueries() {
+            for subquery in subqueries {
+                subquery.check_reindex_pending(manifest)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Every field this query (not its RRF subqueries) reads postings,
+    /// columns or vectors of: what [`Self::check_indexed`] and
+    /// [`Self::check_reindex_pending`] check.
+    fn searched_fields(&self) -> Vec<String> {
         let mut names: Vec<String> = self.filter_column_fields().into_iter().collect();
         let mut add = |field: &str| names.push(field.to_string());
         for filter in self
@@ -8366,18 +8461,7 @@ impl SearchQuery {
                 filter.for_each_token_field(&mut add);
             }
         }
-        if let Some(field) = names
-            .iter()
-            .find(|name| !name.is_empty() && !analysis.is_indexed(name))
-        {
-            return Err(unindexed_field_error(field));
-        }
-        if let Some(subqueries) = self.rrf_subqueries() {
-            for subquery in subqueries {
-                subquery.check_indexed(analysis)?;
-            }
-        }
-        Ok(())
+        names
     }
 
     /// Whether `field` should be returned with a hit, per
@@ -9320,6 +9404,18 @@ pub enum KoshaError {
     /// `cjk` for Lindera Chinese/Japanese/Korean tokenizers, #814) that is not
     /// enabled in this binary. Surfaces loudly (HTTP 501 `not_implemented`).
     UnsupportedFeature(String),
+    /// The request filters, sorts, aggregates or searches on a field whose
+    /// indexing was enabled after some of the namespace's segments were
+    /// written, and `segments` of them still hold it store-only
+    /// ([`Manifest::reindex_pending`]): answering would silently leave out
+    /// their documents. Clears once compaction has rewritten them (`POST
+    /// /v1/namespaces/{ns}/reindex` starts that now). Maps to HTTP 409
+    /// `field_reindex_pending`, not retryable: the wait is minutes to
+    /// hours, not a backoff.
+    ReindexPending {
+        field: String,
+        segments: usize,
+    },
 }
 
 impl std::fmt::Display for KoshaError {
@@ -9361,6 +9457,13 @@ impl std::fmt::Display for KoshaError {
                 write!(f, "object store unavailable: {message}")
             }
             Self::UnsupportedFeature(msg) => write!(f, "unsupported feature: {msg}"),
+            Self::ReindexPending { field, segments } => write!(
+                f,
+                "field {field:?} is not yet indexed in {segments} segment(s) written before its \
+                 indexing was enabled; they are rewritten by compaction (POST \
+                 /v1/namespaces/{{ns}}/reindex starts it now), and until then searches on it \
+                 would leave out their documents"
+            ),
         }
     }
 }
@@ -10159,6 +10262,7 @@ mod tests {
             multi_vectors: Vec::new(),
             doc_store_compression: None,
             time_bounds: None,
+            unindexed_fields: Default::default(),
         }
     }
 

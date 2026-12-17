@@ -228,6 +228,17 @@ pub fn merge_shard_manifests_for(
                 }
                 None => (merged_segment_id(index, &entry.segment_id), None),
             };
+            // A shard's pending segments (see `crate::reindex`) under the
+            // ids the merged view lists them by.
+            for (field, ids) in &shard.reindex_pending {
+                if ids.contains(&entry.segment_id) {
+                    merged
+                        .reindex_pending
+                        .entry(field.clone())
+                        .or_default()
+                        .insert(merged_id.clone());
+                }
+            }
 
             let shard_bm = shard.tombstone_bitmap(&entry.segment_id);
             let shard_footer = shard.segment_footers.get(&entry.segment_id).cloned();
