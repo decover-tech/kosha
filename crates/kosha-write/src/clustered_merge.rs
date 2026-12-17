@@ -485,7 +485,7 @@ impl crate::Indexer {
         let _ = live_docs;
         let seed_vectors = vector_index
             .unwrap_or_else(kosha_segment::VectorCompactionMode::from_env)
-            == kosha_segment::VectorCompactionMode::Lire;
+            != kosha_segment::VectorCompactionMode::Rebuild;
         let ns_dir = self.data_dir.join(&namespace.0);
         let new_writer = |seg_id: &SegmentId| {
             let mut w = self.apply_segment_format(
