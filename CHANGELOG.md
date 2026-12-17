@@ -8,6 +8,20 @@ A `v*` tag publishes `decoverai/kosha:X.Y.Z`, `:X.Y` and `:latest`
 
 ## [Unreleased]
 
+### Fixed
+
+- Compaction no longer takes memory beyond what the pod has. Every merge
+  group reserves its estimated peak (vectors, filter values, per-document
+  structures) from a pod-wide budget before it hydrates
+  (`KOSHA_COMPACTION_MEMORY_BUDGET_BYTES`, default: cgroup limit minus 1/10
+  minus memory in use): groups queue first come, first served, a group
+  larger than the budget is cut to the inputs that fit, instead of two
+  concurrent merges running the indexer into the OOM killer. New
+  `kosha_compaction_memory_*` metrics. Limitation: a group whose two
+  smallest inputs alone exceed the whole budget still runs, alone (WARN
+  line, `outcome="alone"`), and can still be OOM-killed; lower
+  `KOSHA_COMPACT_MAX_SEGMENT_BYTES` or raise the pod limit if it appears.
+
 ## [0.10.1] - 2026-12-16
 
 - Added native filter, nested top hits and reverse-nested aggregations for document overviews (#1051).
