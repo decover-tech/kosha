@@ -119,6 +119,87 @@ pub(crate) fn build(
     Ok(index)
 }
 
+/// [`ClusterIndex::build_from_centroids`]: one exact assignment of every
+/// vector to its nearest start centroid (cosine: highest dot with the unit
+/// centroid; other metrics: their own distance), centroids recomputed as
+/// member means, `refine_rounds` rounds of [`refine_postings`] (the build's
+/// own refinement), then a full [`ClusterIndex::rebalance`].
+pub(crate) fn build_from_centroids(
+    vectors: Vec<(u32, Vec<f32>)>,
+    start: Vec<Vec<f32>>,
+    refine_rounds: usize,
+    config: ClusterIndexConfig,
+) -> Result<ClusterIndex, VectorIndexError> {
+    validate(&vectors, &config)?;
+    let dim = config.dim;
+    let start: Vec<Vec<f32>> = start.into_iter().filter(|c| c.len() == dim).collect();
+    if vectors.is_empty() || start.is_empty() {
+        return build(vectors, config);
+    }
+    let cosine = config.metric == DistanceMetric::Cosine;
+    let units: Vec<Vec<f32>> = start
+        .into_iter()
+        .map(|mut c| {
+            if cosine {
+                normalize_in_place(&mut c);
+            }
+            c
+        })
+        .collect();
+    let mut groups: Vec<Vec<PostingEntry>> = (0..units.len()).map(|_| Vec::new()).collect();
+    for (id, vector) in vectors {
+        let mut best = 0usize;
+        let mut best_score = f32::NEG_INFINITY;
+        for (c, u) in units.iter().enumerate() {
+            let score = match config.metric {
+                DistanceMetric::Cosine | DistanceMetric::DotProduct => dot(&vector, u),
+                DistanceMetric::EuclideanSquared => -l2_squared(&vector, u),
+            };
+            if score > best_score {
+                best_score = score;
+                best = c;
+            }
+        }
+        groups[best].push(PostingEntry {
+            id,
+            vector,
+            deleted: false,
+            version: 0,
+        });
+    }
+    let mut postings: Vec<Posting> = groups
+        .into_iter()
+        .filter(|g| !g.is_empty())
+        .map(|entries| Posting {
+            centroid: mean_vector(entries.iter().map(|e| e.vector.as_slice()), dim),
+            entries,
+        })
+        .collect();
+    if refine_rounds > 0 {
+        let mut refine_config = config.clone();
+        refine_config.build_refine_rounds = refine_rounds;
+        refine_postings(&mut postings, &refine_config);
+    }
+    let owner_map = postings
+        .iter()
+        .enumerate()
+        .flat_map(|(pid, p)| p.entries.iter().map(move |e| (e.id, pid)))
+        .collect();
+    let rng = DeterministicRng::new(config.seed);
+    let mut index = ClusterIndex {
+        config,
+        postings: postings.into_iter().map(Some).collect(),
+        free_slots: Vec::new(),
+        owner_map,
+        rng,
+        defer_cascade_splits: false,
+        #[cfg(test)]
+        deferred_reassign: None,
+    };
+    index.rebalance();
+    Ok(index)
+}
+
 /// The config, then every vector's dimension, then unique ids: what
 /// [`build`] rejects, in that order.
 pub(crate) fn validate(
