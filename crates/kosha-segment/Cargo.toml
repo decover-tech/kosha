@@ -16,6 +16,9 @@ cjk = ["kosha-core/cjk", "dep:lindera"]
 
 [dependencies]
 kosha-core = { path = "../kosha-core" }
+# Read-only maps of doc_store.offsets (`KOSHA_DOC_IDS_MMAP`, G1): the one
+# crate allowed `unsafe` (for the map call), so this one stays `forbid`.
+kosha-mmap = { path = "../kosha-mmap" }
 kosha-vector-spfresh = { path = "../kosha-vector-spfresh" }
 lindera = { version = "7.4", default-features = false, features = ["embed-cc-cedict", "embed-ipadic", "embed-ko-dic"], optional = true }
 serde = { workspace = true }
@@ -48,6 +51,13 @@ tempfile = "3"
 # benches use this same crate for the same reason).
 cap = { version = "0.1.2", features = ["stats"] }
 proptest = "1"
+
+# The server's allocator (kosha-server, #785), for the doc_index_open bench:
+# "held heap" there is read from jemalloc's own `stats.allocated` as well as
+# from `cap`. Already in Cargo.lock through kosha-server.
+[target.'cfg(not(target_env = "msvc"))'.dev-dependencies]
+tikv-jemallocator = "0.6"
+tikv-jemalloc-ctl = { version = "0.6", features = ["stats"] }
 
 [[bench]]
 name = "tokenizer"

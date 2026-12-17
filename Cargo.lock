@@ -2824,6 +2824,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "kosha-mmap"
+version = "0.10.1"
+dependencies = [
+ "memmap2",
+]
+
+[[package]]
 name = "kosha-opensearch"
 version = "0.10.1"
 dependencies = [
@@ -2861,6 +2868,7 @@ dependencies = [
  "half",
  "instant-distance",
  "kosha-core",
+ "kosha-mmap",
  "kosha-vector-spfresh",
  "lindera",
  "proptest",
@@ -2870,6 +2878,8 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tikv-jemalloc-ctl",
+ "tikv-jemallocator",
  "unicode-normalization",
  "unicode-segmentation",
  "zstd",

@@ -362,9 +362,12 @@ fn evict_offsets_sidecar(state: &AppState, seg_dir: &Path) -> PathBuf {
         .into_owned();
     state.cache.evict(&key).unwrap();
     assert!(!offsets.exists());
-    assert!(
+    // With KOSHA_DOC_IDS_MMAP=1 (G1) the reader maps the sidecar: it keeps
+    // reading the unlinked inode and wants nothing fetched.
+    assert_eq!(
         kosha_segment::doc_index_sidecar_wanted(seg_dir),
-        "a cached reader lost its sidecar"
+        !kosha_segment::doc_ids_mmap_enabled(),
+        "a cached reader lost its sidecar (unless it maps it)"
     );
     offsets
 }
@@ -408,8 +411,15 @@ fn evicting_a_cached_readers_offsets_sidecar_is_refetched_by_the_next_search() {
             "pass {pass}: same documents after eviction"
         );
     }
-    assert!(offsets.is_file(), "the search fetched the sidecar again");
     assert!(!kosha_segment::doc_index_sidecar_wanted(&seg_dirs[0]));
+    if kosha_segment::doc_ids_mmap_enabled() {
+        // G1 trade-off: the mapped reader serves from the unlinked inode,
+        // so no search fetches the file again; its blocks stay allocated
+        // (outside the cache's tracked size) until the reader drops.
+        assert!(!offsets.exists(), "nothing fetched a second copy");
+        return;
+    }
+    assert!(offsets.is_file(), "the search fetched the sidecar again");
     assert_eq!(state.cache.total_size(), tracked_before);
     assert_one_sidecar_copy_each(&state, NS, &seg_dirs);
 }
@@ -442,7 +452,13 @@ fn evicting_a_cached_readers_offsets_sidecar_is_refetched_by_the_next_write() {
     });
     let reply = handle_delete(second.to_string().as_bytes(), &state);
     assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
-    assert!(offsets.is_file(), "the write fetched the sidecar again");
+    // A mapped reader (KOSHA_DOC_IDS_MMAP=1) wants nothing fetched: the
+    // write reads spans from the unlinked inode it maps.
+    assert_eq!(
+        offsets.is_file(),
+        !kosha_segment::doc_ids_mmap_enabled(),
+        "the write fetched the sidecar again (only an unmapped reader needs it)"
+    );
     assert!(!kosha_segment::doc_index_sidecar_wanted(&seg_dirs[0]));
     state.publish_namespace(&NamespaceId(NS.into())).unwrap();
 
@@ -461,5 +477,7 @@ fn evicting_a_cached_readers_offsets_sidecar_is_refetched_by_the_next_write() {
     expected.retain(|id| id != "r0-doc-002");
     assert_eq!(expected.len(), 78, "the delete matched one live document");
     assert_eq!(ids(&shared_hits(&state, NS)), expected);
-    assert_one_sidecar_copy_each(&state, NS, &seg_dirs);
+    if !kosha_segment::doc_ids_mmap_enabled() {
+        assert_one_sidecar_copy_each(&state, NS, &seg_dirs);
+    }
 }
