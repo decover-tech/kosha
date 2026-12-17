@@ -30,6 +30,7 @@ one line per successful search, format v1::
      "segs": ["default/msmarco/seg-a", ...],  # every segment dir searched
      "classes": ["scoring", "postings"],       # + "vectors" for kNN
      "postings": ["postings-3f.bin", ...],     # exact shards; null = all
+     "exact_sidecars": ["default/msmarco/seg-b"],  # optional file-level hints
      "pages": ["default/msmarco/seg-a"]}       # doc stores read for the page
 
 Segment directories are data-dir relative and, on the server, tenant
@@ -239,6 +240,15 @@ def expand(rec: dict, sizes: dict, stats: collections.Counter) -> Query:
                 add(key, size)
                 found += 1
             stats[f"{cls}_resolved" if found else f"{cls}_unresolved"] += 1
+    for seg in rec.get("exact_sidecars") or []:
+        stats["segment_refs"] += 1
+        files = sizes.get(seg)
+        if files is None:
+            stats["segments_missing_sizes"] += 1
+            continue
+        for key, name, size in files.by_class.get("docstore", ()):
+            if name == "doc_vectors.bin":
+                add(key, size)
     for seg in rec.get("pages") or []:
         stats["segment_refs"] += 1
         files = sizes.get(seg)

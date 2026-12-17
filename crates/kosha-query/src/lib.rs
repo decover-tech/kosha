@@ -8778,6 +8778,8 @@ pub struct SearchPhaseStats {
     /// doc-store reads per segment, so usage-driven warming knows which
     /// segments' doc stores are actually hot.
     pub page_segments: Vec<PathBuf>,
+    /// Segments actually scored from exact vector sidecars, for cache policy hints.
+    pub exact_sidecars: Vec<PathBuf>,
     /// Vectors scored by exact filtered kNN (#252), summed over segments.
     pub knn_exact_vectors: usize,
     /// Global bound-driven rescoring (#381, `KOSHA_KNN_GLOBAL_RESCORE`)
@@ -9013,6 +9015,7 @@ struct OpenStatsCollector {
     /// Vectors scored by exact filtered kNN — see
     /// [`SearchPhaseStats::knn_exact_vectors`].
     knn_exact_vectors: AtomicUsize,
+    exact_sidecars: Mutex<Vec<PathBuf>>,
     knn_segment_rescored: AtomicUsize,
     /// See [`SearchPhaseStats::knn_seg_quantized`].
     knn_seg_quantized: AtomicUsize,
@@ -9054,6 +9057,7 @@ pub struct Searcher {
     /// `KOSHA_KNN_GLOBAL_RESCORE`, off.
     knn_global_rescore: bool,
     knn_filtered_global_rescore: bool,
+    hint_exact_sidecars: bool,
     /// Cap on the candidates global rescoring reads exact vectors for: see
     /// [`Searcher::with_knn_global_rescore_max`]. Default from
     /// `KOSHA_KNN_GLOBAL_RESCORE_MAX`, none.
@@ -9347,6 +9351,12 @@ impl Searcher {
                 .unwrap_or(0),
             knn_exact_cost_model: knn_exact_cost_model_from_env(),
             knn_global_rescore: knn_global_rescore_from_env(),
+            hint_exact_sidecars: matches!(
+                std::env::var("KOSHA_CACHE_HINT_EXACT_SIDECARS")
+                    .as_deref()
+                    .map(str::trim),
+                Ok("1" | "true" | "on")
+            ),
             knn_filtered_global_rescore: matches!(
                 std::env::var("KOSHA_KNN_FILTERED_GLOBAL_RESCORE")
                     .as_deref()
@@ -14262,6 +14272,16 @@ impl Searcher {
                                 if exact.postings_hydrated > 0 || exact.vectors_scored > 0 {
                                     open_stats.knn_segments.fetch_add(1, Ordering::Relaxed);
                                 }
+                                if self.hint_exact_sidecars
+                                    && exact.vectors_scored > 0
+                                    && exact.source == kosha_segment::ExactKnnSource::Sidecar
+                                {
+                                    open_stats
+                                        .exact_sidecars
+                                        .lock()
+                                        .unwrap()
+                                        .push(reader.segment_dir().to_path_buf());
+                                }
                                 open_stats
                                     .knn_exact_vectors
                                     .fetch_add(exact.vectors_scored, Ordering::Relaxed);
@@ -17379,6 +17399,10 @@ impl Searcher {
         phase_stats.knn_postings_cached = open_stats.knn_postings_cached.load(Ordering::Relaxed);
         phase_stats.knn_bound_skips = open_stats.knn_bound_skips.load(Ordering::Relaxed);
         phase_stats.knn_exact_vectors = open_stats.knn_exact_vectors.load(Ordering::Relaxed);
+        if self.hint_exact_sidecars {
+            phase_stats.exact_sidecars =
+                std::mem::take(&mut *open_stats.exact_sidecars.lock().unwrap());
+        }
         if query.knn.is_some() && self.knn_rescore_stats_on() {
             phase_stats.knn_rescore_stats = true;
             // With the global pass, segments it left to the scoring pass
@@ -46812,10 +46836,12 @@ mod filtered_knn_tests {
         let corpus = corpus(&dir, 4, 2_000, VectorStoreMode::Sidecar);
         let query = Lcg(0xfeed).vector();
         let run = |cap, tag, fraction| {
-            Searcher::new(dir.clone())
+            let mut searcher = Searcher::new(dir.clone())
                 .with_knn_exact_policy(50_000, fraction)
                 .with_knn_exact_max_bytes(16 * 1024)
-                .with_knn_adaptive_exact_max_bytes(cap)
+                .with_knn_adaptive_exact_max_bytes(cap);
+            searcher.hint_exact_sidecars = true;
+            searcher
                 .search_with_stats(
                     &corpus.ns,
                     &corpus.manifest,
@@ -46826,11 +46852,14 @@ mod filtered_knn_tests {
         };
         // 400 passing rows across four segments, 128 bytes each.
         for cap in [0, 51_199] {
-            assert_eq!(run(cap, "s5", 0.10).0.knn_mode.as_deref(), Some("ann"));
+            let (result, stats) = run(cap, "s5", 0.10);
+            assert_eq!(result.knn_mode.as_deref(), Some("ann"));
+            assert!(stats.exact_sidecars.is_empty());
         }
         let (r, stats) = run(51_200, "s5", 0.10);
         assert_eq!(r.knn_mode.as_deref(), Some("exact"));
         assert_eq!(stats.knn_exact_vectors, 400);
+        assert_eq!(stats.exact_sidecars.len(), 4);
         assert_eq!(stats.knn_postings_probed, 0);
         assert!(!stats.knn_global_rescore);
         assert_eq!(

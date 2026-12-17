@@ -507,6 +507,7 @@ pub fn fetch_file_spans(
         .map(|registry| registry.claim(&mut plan))
         .unwrap_or_default();
     let mut dispatches = 0;
+    let mut wait = writes.vector_wait_budget();
     let mut execute = |plan: RangeReadPlan,
                        owners: Vec<crate::shared_vector_reads::Owner<'_>>,
                        outcomes: &mut [FileSpanOutcome]| {
@@ -523,7 +524,18 @@ pub fn fetch_file_spans(
             match fetched.result {
                 Ok(bytes) if bytes.len() as u64 == len => {
                     out.bytes += bytes.len() as u64;
-                    let hold = writes.persist(file.segment_dir, &file.rel, file.file, s, bytes);
+                    let hold = if file.file == kosha_segment::TIER_TAIL_FILE {
+                        writes.persist(file.segment_dir, &file.rel, file.file, s, bytes)
+                    } else {
+                        writes.persist_with(
+                            file.segment_dir,
+                            &file.rel,
+                            file.file,
+                            s,
+                            bytes,
+                            Some(&mut wait),
+                        )
+                    };
                     if let Some(owner) = owner {
                         let mut published = SpanHolds::new();
                         published.extend(hold.clone());

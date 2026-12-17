@@ -3397,6 +3397,12 @@ impl AppState {
         let span_writes = span_writes::SpanWriteQueue::new(
             span_writes::queue_bytes_from_env(),
             span_writes::SPAN_HELD_BYTES,
+        )
+        .with_vector_wait(
+            std::env::var("KOSHA_VECTOR_WRITE_WAIT_MS")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or_default(),
         );
         span_writes.set_ledger(searcher.ledger_account());
         let mut result_cache = ResultCache::new(result_cache_budget());
