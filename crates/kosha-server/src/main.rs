@@ -478,6 +478,8 @@ struct AppState {
     span_writes: Arc<span_writes::SpanWriteQueue>,
     #[cfg(feature = "s3")]
     shared_vector_reads: Option<shared_vector_reads::SharedVectorReads>,
+    #[cfg(feature = "s3")]
+    defer_knn_metadata: bool,
     /// Namespaces waiting for a background flush and publication (#785),
     /// drained by `KOSHA_FLUSH_WORKERS` threads.
     flush_queue: bg_flush::FlushQueue,
@@ -925,6 +927,12 @@ impl Drop for SemaphorePermit<'_> {
     }
 }
 
+struct KnnOffsetStats {
+    segments: usize,
+    bytes: u64,
+    ms: f64,
+}
+
 /// An object a request needed that is larger than its whole hydration
 /// ceiling. The response path also compiles in a local-only build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -943,6 +951,8 @@ pub(crate) struct OverCeiling {
 /// zeroed hydration fields through the same code path.
 #[derive(Default)]
 struct HydrationOutcome {
+    /// Late kNN offset fetches. Bytes are included in bytes_fetched.
+    knn_offsets: Option<KnnOffsetStats>,
     missing: Vec<String>,
     files_fetched: usize,
     bytes_fetched: u64,
@@ -3526,6 +3536,13 @@ impl AppState {
             span_writes: Arc::new(span_writes),
             #[cfg(feature = "s3")]
             shared_vector_reads: shared_vector_reads::SharedVectorReads::from_env(),
+            #[cfg(feature = "s3")]
+            defer_knn_metadata: matches!(
+                std::env::var("KOSHA_KNN_DEFER_METADATA")
+                    .as_deref()
+                    .map(str::trim),
+                Ok("1" | "true" | "on")
+            ),
             flush_queue: bg_flush::FlushQueue::default(),
             publication_lag: publish_lag::PublicationLag::new(publish_lag::max_lag_from_env()),
             consistency_fallbacks: publish_lag::ThrottledWarn::new(
@@ -8005,10 +8022,19 @@ impl AppState {
         // `None` for warm-up, which reads nothing afterwards.
         search: Option<(&mut SegmentPins<'_>, &kosha_core::Manifest)>,
     ) -> HydrationOutcome {
-        self.hydrate_search_scoring_set(ns, manifest, query, request, search, false)
+        self.hydrate_search_scoring_set(
+            ns,
+            manifest,
+            query,
+            request,
+            search,
+            false,
+            ScoringNeeds::for_query(query),
+        )
     }
 
     #[cfg(feature = "s3")]
+    #[allow(clippy::too_many_arguments)]
     fn hydrate_search_scoring_set(
         &self,
         ns: &NamespaceId,
@@ -8017,6 +8043,7 @@ impl AppState {
         request: &Arc<RequestHydration>,
         mut search: Option<(&mut SegmentPins<'_>, &kosha_core::Manifest)>,
         exact_quantized_vectors: bool,
+        scoring_needs: ScoringNeeds,
     ) -> HydrationOutcome {
         // The query is analyzed per segment with the chains its footer
         // records (#220), layered with any namespace `search_analyzer` /
@@ -8038,7 +8065,6 @@ impl AppState {
         // vector column at all.
         let knn_field = single_vector_knn_field(query);
         let filter_fields = query_filter_fields(query);
-        let scoring_needs = ScoringNeeds::for_query(query);
         let all_seg_paths: Vec<PathBuf> = manifest
             .segments
             .iter()
@@ -17628,7 +17654,11 @@ fn search_post_in(
     // Footer-first hydrate: bloom-prune before downloading full segments.
     let t_hydrate = Instant::now();
     #[cfg(feature = "s3")]
-    let mut hydrate = |search_query: &SearchQuery, fused| {
+    let defer_knn_metadata = state.defer_knn_metadata
+        && state.s3_storage.is_some()
+        && kosha_query::can_defer_knn_metadata(search_query);
+    #[cfg(feature = "s3")]
+    let mut hydrate = |search_query: &SearchQuery, fused: bool| {
         // Namespace-level cached hydration verdict (Tier 1 O2): skip
         // `hydrate_segments_for_search` entirely when we've already
         // confirmed — for this `(namespace, manifest_version)` pair — that
@@ -17647,7 +17677,16 @@ fn search_post_in(
         // need one of them; `covers` enforces that per-file-class check
         // instead of trusting a flat "namespace hydrated" bool.
         let needs_filters = query_filter_fields(search_query);
-        let scoring_needs = ScoringNeeds::for_query(search_query);
+        // A partial pass must never certify the offsets or dictionary of
+        // the whole namespace, even after a successful page fetch.
+        let scoring_needs = if defer_knn_metadata && !fused {
+            ScoringNeeds {
+                inverted: false,
+                doc_access: false,
+            }
+        } else {
+            ScoringNeeds::for_query(search_query)
+        };
         let exact_quantized_vectors = fused
             && state.s3_storage.is_some()
             && search_query
@@ -17693,6 +17732,7 @@ fn search_post_in(
                 &hydration_request,
                 Some((&mut segment_pins, searched)),
                 exact_quantized_vectors,
+                scoring_needs,
             );
             // Cache what this pass verified: the static scoring set is
             // local for this manifest version, so future warm queries with
@@ -17858,6 +17898,52 @@ fn search_post_in(
     #[cfg(not(feature = "s3"))]
     let vector_fetch: Option<kosha_query::VectorSpanFetch<'_>> = None;
 
+    // Deferred kNN IDs reuse the regular single-flight fetch, including
+    // offsets validation, legacy full-store fallback and request accounting.
+    #[cfg(feature = "s3")]
+    let offset_fetch = std::sync::OnceLock::new();
+    #[cfg(feature = "s3")]
+    let fetch_offsets = |readers: &[&SegmentReader]| {
+        let started = Instant::now();
+        let paths: Vec<_> = readers
+            .iter()
+            .map(|r| r.segment_dir().to_path_buf())
+            .collect();
+        let footers = paths
+            .iter()
+            .cloned()
+            .zip(readers.iter().map(|r| r.footer()))
+            .collect();
+        let mut outcome = state.ensure_scoring_files_local_inner(
+            &paths,
+            None,
+            &HashMap::new(),
+            &footers,
+            &Default::default(),
+            &hydration_request,
+            true,
+            false,
+            ScoringNeeds {
+                inverted: false,
+                doc_access: true,
+            },
+        );
+        outcome.set_shed(&hydration_request);
+        let failed = outcome.shed || !outcome.missing.is_empty();
+        outcome.knn_offsets = Some(KnnOffsetStats {
+            segments: paths.len(),
+            bytes: outcome.bytes_fetched,
+            ms: started.elapsed().as_secs_f64() * 1e3,
+        });
+        let _ = offset_fetch.set(outcome);
+        if failed {
+            return Err(KoshaError::NotFound(
+                "kNN document offsets unavailable".into(),
+            ));
+        }
+        Ok(())
+    };
+
     // Admission and initial hydration happen on the caller. Only admitted
     // searches enter a lane; queued requests must not park scoring workers.
     let scored = query_pool::run_search(|| {
@@ -17865,7 +17951,12 @@ fn search_post_in(
         let doc_store_hydrator: DocStoreHydrator<'_> = Some(&ensure_doc_store);
         #[cfg(not(feature = "s3"))]
         let doc_store_hydrator: DocStoreHydrator<'_> = None;
-        state.searcher.search_admitted(
+        #[cfg(feature = "s3")]
+        let offsets =
+            defer_knn_metadata.then_some(&fetch_offsets as kosha_query::KnnOffsetsHydrator<'_>);
+        #[cfg(not(feature = "s3"))]
+        let offsets = None;
+        state.searcher.search_admitted_with_knn_offsets(
             &ns,
             searched,
             effective_query,
@@ -17876,8 +17967,26 @@ fn search_post_in(
             (!hydration.count_only_segments.is_empty()).then_some(&hydration.count_only_segments),
             &resolved_synonyms,
             admission,
+            offsets,
         )
     });
+    #[cfg(feature = "s3")]
+    let hydration = if let Some(late) = offset_fetch.into_inner() {
+        if let Some(response) = hydration_error_response(&late) {
+            state.forget_hydration_verdict(&ns, manifest.version);
+            state.record_shed_search_access(&ns, search_query, &late);
+            return response;
+        }
+        HydrationOutcome {
+            files_fetched: hydration.files_fetched + late.files_fetched,
+            bytes_fetched: hydration.bytes_fetched + late.bytes_fetched,
+            rounds: hydration.rounds + late.rounds,
+            knn_offsets: late.knn_offsets,
+            ..hydration
+        }
+    } else {
+        hydration
+    };
     match scored {
         Ok((mut result, phases)) => {
             // Scoring is done; a reranker round trip must not hold a
@@ -24189,6 +24298,12 @@ fn search_timing_line(
     } else {
         String::new()
     };
+    if let Some(offsets) = &hydration.knn_offsets {
+        knn_rescore.push_str(&format!(
+            " knn_offset_segments={} knn_offset_bytes={} knn_offset_ms={:.1}",
+            offsets.segments, offsets.bytes, offsets.ms
+        ));
+    }
     if hydration.vectors.shared_gets > 0 {
         knn_rescore.push_str(&format!(
             " vector_shared_gets={} vector_shared_kb={:.1}",
@@ -34970,6 +35085,218 @@ mod tests {
     // segments it actually needed, understating counts by up to 80% until
     // the pod was restarted (which drops the in-memory cache — the only
     // reason it ever "recovered").
+
+    #[cfg(feature = "s3")]
+    fn deferred_knn_body(ns: &str) -> serde_json::Value {
+        serde_json::json!({
+            "namespace": ns, "query_text": "", "max_results": 1, "no_cache": true,
+            "source_includes": ["text"],
+            "knn": {"field":"emb", "vector":[1.0, 0.0], "k":1, "num_candidates":100,
+                "filter":{"term":{"scope":"live"}}}
+        })
+    }
+
+    #[cfg(feature = "s3")]
+    fn deferred_knn_page(state: &AppState, body: &serde_json::Value) -> serde_json::Value {
+        let response = handle_search_post(body.to_string().as_bytes(), state);
+        assert_eq!(status_of(&response), 200, "{response}");
+        let result: serde_json::Value =
+            serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(result["knn_degraded_segments"].as_u64().unwrap_or(0), 0);
+        result
+    }
+
+    #[cfg(feature = "s3")]
+    #[test]
+    fn deferred_knn_offsets_only_load_winners_and_do_not_certify_lexical_files() {
+        let seq = std::cell::Cell::new(0);
+        let ns = "late-ids";
+        let (s3, mut state, manifest, _) = single_flight_node(
+            ns,
+            |w| w,
+            |i| {
+                let batch = seq.get() / 6;
+                seq.set(seq.get() + 1);
+                vec![
+                    Field::keyword("scope", "live"),
+                    Field::text("text", "contract"),
+                    Field::vector("emb", vec![1.0, (10 * batch + i) as f32]),
+                ]
+            },
+        );
+        state.defer_knn_metadata = true;
+        let mut body = deferred_knn_body(ns);
+        // An unfiltered search can populate a namespace-wide verdict.
+        body["knn"].as_object_mut().unwrap().remove("filter");
+        let result = deferred_knn_page(&state, &body);
+        assert_eq!(result["results"][0]["doc_id"], "d0-0");
+        let gets = s3.gets.lock().unwrap().clone();
+        assert!(!gets.iter().any(|k| k.contains("/inverted.")), "{gets:?}");
+        assert_eq!(
+            gets.iter()
+                .filter(|k| k.ends_with("doc_store.offsets"))
+                .count(),
+            1,
+            "{gets:?}"
+        );
+        assert!(!gets
+            .iter()
+            .any(|k| k.contains(&manifest.segments[1].segment_id.0) && k.contains("doc_store.")));
+        let verdicts = state.completed_hydrations.lock().unwrap();
+        let verdict = &verdicts[&(ns.into(), manifest.version)];
+        assert!(!verdict.doc_access_verified && !verdict.inverted_verified);
+        drop(verdicts);
+        let again = deferred_knn_page(&state, &body);
+        assert_eq!(again["results"], result["results"]);
+        assert_eq!(
+            s3.gets
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|k| k.ends_with("doc_store.offsets"))
+                .count(),
+            1
+        );
+        // Reverse the ranking on the warm scoring set. The missing second
+        // sidecar is still charged against the original request limit.
+        let mut reverse = body.clone();
+        reverse["knn"]["vector"] = serde_json::json!([-1.0, 1.0]);
+        let limit = state.hydrate_request_max_bytes;
+        state.hydrate_request_max_bytes = 1;
+        let shed = handle_search_post(reverse.to_string().as_bytes(), &state);
+        assert_eq!(status_of(&shed), 429, "{shed}");
+        state.hydrate_request_max_bytes = limit;
+        assert_eq!(
+            deferred_knn_page(&state, &reverse)["results"][0]["doc_id"],
+            "d1-5"
+        );
+        let lexical = serde_json::json!({"namespace": ns, "query_text":"contract", "max_results": 20, "no_cache":true});
+        assert_eq!(
+            deferred_knn_page(&state, &lexical)["results"]
+                .as_array()
+                .unwrap()
+                .len(),
+            12
+        );
+    }
+
+    #[cfg(feature = "s3")]
+    #[test]
+    fn deferred_knn_offsets_keep_boundary_ties_and_fall_back_on_missing_sidecars() {
+        let ns = "late-ids-ties";
+        let (s3, mut state, manifest, _) = single_flight_node(
+            ns,
+            |w| w,
+            |i| {
+                vec![
+                    Field::keyword("scope", "live"),
+                    Field::vector("emb", vec![1.0, i as f32]),
+                ]
+            },
+        );
+        state.defer_knn_metadata = true;
+        let path = manifest.segment_dir(
+            &s3.root,
+            &NamespaceId(ns.into()),
+            &manifest.segments[0].segment_id,
+        );
+        fs::remove_file(path.join("doc_store.offsets")).unwrap();
+        let body = deferred_knn_body(ns);
+        let result = deferred_knn_page(&state, &body);
+        assert_eq!(result["results"][0]["doc_id"], "d0-0");
+        assert_eq!(
+            s3.gets
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|k| k.ends_with("doc_store.offsets"))
+                .count(),
+            2
+        );
+        fs::remove_file(path.join("doc_store.bin")).unwrap();
+        let mut cold = crate::doc_store_fallback_tests::cold_node(&s3, ns, manifest);
+        cold.defer_knn_metadata = true;
+        let error = handle_search_post(body.to_string().as_bytes(), &cold);
+        assert_eq!(status_of(&error), 503, "{error}");
+    }
+
+    /// Cold control versus deferred metadata. Keep the vectors sparse in
+    /// every segment, so a filter bloom alone cannot avoid any segment.
+    #[cfg(feature = "s3")]
+    #[test]
+    fn deferred_knn_cold_bytes_and_page_match() {
+        compare_cold_knn(32, 4, 32);
+    }
+
+    #[cfg(feature = "s3")]
+    #[test]
+    #[ignore = "large synthetic cold object-store benchmark"]
+    fn bench_deferred_knn_many_segments() {
+        compare_cold_knn(776, 60, 41_452);
+    }
+
+    #[cfg(feature = "s3")]
+    fn compare_cold_knn(segments: usize, k: usize, vectors: usize) {
+        use crate::doc_store_fallback_tests::{cold_node, temp_dir, FakeS3};
+        let ns = "late-ids-compare";
+        let bucket = temp_dir(ns);
+        let mut manifest = kosha_core::Manifest::empty(1);
+        for batch in 0..segments {
+            let id = kosha_core::SegmentId(format!("s{batch:03}"));
+            let mut w = kosha_segment::SegmentWriter::new(id.clone(), bucket.join(ns).join(&id.0))
+                .with_filters_write_version(2)
+                .with_vector_store_mode(kosha_segment::VectorStoreMode::Sidecar);
+            for i in 0..256 {
+                let rank = i * segments + batch;
+                let mut fields = vec![
+                    Field::text("text", format!("document {batch} entry {i}")),
+                    Field::keyword("scope", if rank < vectors { "live" } else { "other" }),
+                ];
+                if rank < vectors {
+                    fields.push(Field::vector("emb", vec![1.0, rank as f32 * 0.02]));
+                }
+                w.add_document(DocumentId(format!("{batch:016x}-{i:016x}")), fields);
+            }
+            let footer = w.finalize(Default::default()).unwrap();
+            manifest.segments.push(kosha_core::ManifestEntry {
+                segment_id: id.clone(),
+                doc_count: footer.doc_count,
+                size_bytes: None,
+                time_bounds: None,
+                inverted_prefix_index: footer.inverted_prefix_index,
+            });
+            manifest.segment_footers.insert(id, Arc::new(footer));
+        }
+        let s3 = FakeS3::start(bucket);
+        let mut body = deferred_knn_body(ns);
+        body["max_results"] = (k - 1).into();
+        body["knn"]["k"] = k.into();
+        body["knn"]["num_candidates"] = (10 * k).into();
+        body["from"] = 1.into();
+        body["timings"] = true.into();
+        let run = |defer| {
+            let mut state = cold_node(&s3, ns, manifest.clone());
+            state.defer_knn_metadata = defer;
+            state.dashboard = dashboard::Dashboard::new(true);
+            state.searcher = Searcher::new(state.data_dir.clone())
+                .with_knn_exact_policy(0, 0.0)
+                .with_knn_filtered_global_rescore(true);
+            s3.gets.lock().unwrap().clear();
+            let result = deferred_knn_page(&state, &body);
+            let bytes = result["timings"]["s3_bytes"].as_u64().unwrap();
+            let offsets = s3.gets_ending_with("/doc_store.offsets").len();
+            let gets = s3.gets.lock().unwrap().len();
+            eprintln!("defer={defer} segments={segments} bytes={bytes} gets={gets} offsets={offsets} ms={}", result["timings"]["total_ms"]);
+            assert_eq!(offsets, if defer { k } else { segments });
+            assert_eq!(result["total_hits"], k);
+            assert_eq!(result["results"].as_array().unwrap().len(), k - 1);
+            (result["results"].clone(), bytes)
+        };
+        let (control, before) = run(false);
+        let (deferred, after) = run(true);
+        assert_eq!(control, deferred);
+        assert!(after < before, "{after} >= {before}");
+    }
 
     #[cfg(feature = "s3")]
     #[test]

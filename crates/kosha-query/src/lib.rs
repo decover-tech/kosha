@@ -140,6 +140,33 @@ pub struct PageSegment<'a> {
 /// Pass `None` to materialize straight from disk — the local-dev path.
 pub type DocStoreHydrator<'a> = Option<&'a dyn Fn(&[PageSegment<'_>])>;
 
+/// Batch fetch of the document offsets for the surviving pure kNN segments.
+/// The caller holds the same disk pins and hydration budget as for scoring.
+pub type KnnOffsetsHydrator<'a> = &'a dyn Fn(&[&SegmentReader]) -> Result<(), KoshaError>;
+
+/// Only plain vector ranking can postpone the ID tie break until global
+/// reduction. Check both filters: IDs need offsets and token predicates
+/// need the inverted index. Keep all other query shapes on the full path.
+pub fn can_defer_knn_metadata(query: &SearchQuery) -> bool {
+    let Some(knn) = &query.knn else { return false };
+    query.is_pure_knn()
+        && !knn.is_late_interaction()
+        && knn.k > 0
+        && query.sparse_knn.is_none()
+        && query.rrf().is_none()
+        && query.multi_rrf().is_none()
+        && query.aggs.is_empty()
+        && query.rank_by.is_none()
+        && query.sort.is_empty()
+        && query.limit_per.is_none()
+        && query.collapse.is_none()
+        && query.highlight.is_none()
+        && query.search_after.is_none()
+        && query.filter.iter().chain(&knn.filter).all(|clause| {
+            !filter_clause_reads_inverted(clause) && !filter_clause_reads_doc_offsets(clause)
+        })
+}
+
 /// Default number of parsed segments kept resident in memory (see
 /// [`SegmentCache`]). Segments are immutable once written (DESIGN.md §6.2),
 /// so caching a parsed segment indefinitely is safe — the only reason to
@@ -10441,11 +10468,13 @@ impl Searcher {
                     return None;
                 }
                 let reader = self
-                    .open_segment(
+                    .open_segment_lazy(
                         &namespace.0,
                         &entry.segment_id.0,
                         seg_dir,
                         true,
+                        !filter_keys.defer_knn_metadata,
+                        !filter_keys.defer_knn_metadata,
                         manifest.segment_footer_arc(&entry.segment_id),
                         Some(permit),
                         Some(open_stats),
@@ -10810,11 +10839,13 @@ impl Searcher {
                     }
                 }
                 let reader = self
-                    .open_segment(
+                    .open_segment_lazy(
                         &namespace.0,
                         &entry.segment_id.0,
                         seg_dir,
                         true,
+                        !filter_keys.defer_knn_metadata,
+                        !filter_keys.defer_knn_metadata,
                         manifest.segment_footer_arc(&entry.segment_id),
                         Some(permit),
                         Some(open_stats),
@@ -12061,8 +12092,10 @@ impl Searcher {
         // need no vector columns (see `query_reads_vector_columns`).
         // Filter/agg-only queries (#701) likewise skip `inverted.idx` and (for
         // zero-hit or count-only sorted segments) `doc_store.offsets`.
-        let need_inverted = query_reads_inverted(query);
-        let need_doc_store = !count_only_segment && query_reads_doc_offsets(query);
+        let need_inverted = !filter_keys.defer_knn_metadata && query_reads_inverted(query);
+        let need_doc_store = !filter_keys.defer_knn_metadata
+            && !count_only_segment
+            && query_reads_doc_offsets(query);
         let reader = self.open_segment_lazy(
             &namespace.0,
             &entry.segment_id.0,
@@ -14384,7 +14417,13 @@ impl Searcher {
                     .unwrap_or(knn_results)
                     .into_iter()
                     // Filters and tombstones were applied inside the probe.
-                    .filter(|(doc_seq, _)| reader.doc_meta(*doc_seq).is_some())
+                    .filter(|(doc_seq, _)| {
+                        if filter_keys.defer_knn_metadata {
+                            *doc_seq < reader.doc_count()
+                        } else {
+                            reader.doc_meta(*doc_seq).is_some()
+                        }
+                    })
                     .take(keep_k);
                 knn_out.extend(knn_results);
             }
@@ -14693,7 +14732,12 @@ impl Searcher {
         };
         let mut candidates = Vec::with_capacity(ranked.len());
         for (score, doc_seq) in ranked {
-            let Some(meta) = reader.doc_meta(doc_seq) else {
+            let doc_id = if filter_keys.defer_knn_metadata {
+                // No ID comparison is allowed until resolve_knn_ids below.
+                DocumentId(String::new())
+            } else if let Some(meta) = reader.doc_meta(doc_seq) {
+                DocumentId(meta.doc_id.to_owned())
+            } else {
                 continue;
             };
             let sort_values = if sort_value_fields.is_empty() {
@@ -14704,7 +14748,7 @@ impl Searcher {
             candidates.push(HitCandidate {
                 reader: Arc::clone(&reader),
                 doc_seq,
-                doc_id: DocumentId(meta.doc_id.to_owned()),
+                doc_id,
                 score,
                 distance: seg_distances.get(&doc_seq).copied(),
                 sort_values,
@@ -15852,7 +15896,80 @@ impl Searcher {
             out_aggs,
             synonyms,
             None,
+            None,
         )
+    }
+
+    /// A strictly lower score cannot enter the global k, regardless of ID.
+    /// Keep every boundary tie until its real ID can break the tie. On a
+    /// non-finite score avoid partitioning and use the ordinary comparator.
+    fn resolve_knn_ids(
+        &self,
+        namespace: &NamespaceId,
+        candidates: &mut Vec<HitCandidate>,
+        k: usize,
+        fetch: KnnOffsetsHydrator<'_>,
+        permit: &AdmissionPermit,
+    ) -> Result<(), KoshaError> {
+        if candidates.len() > k && candidates.iter().all(|c| c.score.is_finite()) {
+            let floor = candidates
+                .select_nth_unstable_by(k - 1, |a, b| b.score.total_cmp(&a.score))
+                .1
+                .score;
+            candidates.retain(|c| c.score >= floor);
+        }
+        let mut readers = HashMap::new();
+        for hit in candidates.iter() {
+            if !hit.reader.is_doc_store_loaded() {
+                readers
+                    .entry(Arc::as_ptr(&hit.reader))
+                    .or_insert(&hit.reader);
+            }
+        }
+        if !readers.is_empty() {
+            permit.check_deadline("loading kNN document offsets")?;
+            let missing: Vec<_> = readers.values().map(|r| &r.reader).collect();
+            fetch(&missing)?;
+            permit.check_deadline("opening kNN document offsets")?;
+            // The offsets weren't on disk at admission. Reserve just their
+            // added resident cost without waiting while holding a scoring slot.
+            let growth = readers.values().fold(0u64, |total, r| {
+                total.saturating_add(r.pending_growth(r.segment_dir(), false, true, false))
+            });
+            if growth > 0
+                && !permit.over_watermark
+                && !self.ledger.extend_until(permit, growth, Instant::now())
+            {
+                self.segment_cache.evict_idle(
+                    growth,
+                    &permit.tenant,
+                    growth,
+                    AdmissionEvict::Room,
+                    |_| false,
+                );
+                if !self.ledger.extend_until(permit, growth, Instant::now()) {
+                    return Err(KoshaError::Overloaded(
+                        "insufficient memory for kNN document offsets".into(),
+                    ));
+                }
+            }
+            for r in readers.values() {
+                r.ensure_doc_store_loaded()?;
+                let grown = r.recharge(r.segment_dir(), false, true);
+                if grown > 0 {
+                    permit.consume(grown);
+                    let key = (namespace.0.clone(), r.footer().segment_id.0.clone());
+                    self.segment_cache.grow(&key, r, grown);
+                }
+            }
+        }
+        for hit in candidates {
+            let meta = hit.reader.doc_meta(hit.doc_seq).ok_or_else(|| {
+                KoshaError::CorruptSegment("missing document metadata for kNN candidate".into())
+            })?;
+            hit.doc_id = DocumentId(meta.doc_id.to_owned());
+        }
+        Ok(())
     }
 
     /// Reserve a search's live segment memory ahead of running it: the
@@ -15976,6 +16093,38 @@ impl Searcher {
         synonyms: &ResolvedSynonyms,
         admission: SearchAdmission,
     ) -> Result<(SearchResult, SearchPhaseStats), KoshaError> {
+        self.search_admitted_with_knn_offsets(
+            namespace,
+            manifest,
+            query,
+            tombstones,
+            hydrator,
+            vector_fetch,
+            pruned,
+            count_only_segments,
+            synonyms,
+            admission,
+            None,
+        )
+    }
+
+    /// Like [`Self::search_admitted`], with document metadata deferred until
+    /// the global score cutoff is known for [`can_defer_knn_metadata`] queries.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_admitted_with_knn_offsets(
+        &self,
+        namespace: &NamespaceId,
+        manifest: &Manifest,
+        query: &SearchQuery,
+        tombstones: Option<&HashMap<kosha_core::SegmentId, HashSet<u32>>>,
+        hydrator: DocStoreHydrator<'_>,
+        vector_fetch: Option<VectorSpanFetch<'_>>,
+        pruned: Option<&KnnPrunedSegments>,
+        count_only_segments: Option<&HashSet<kosha_core::SegmentId>>,
+        synonyms: &ResolvedSynonyms,
+        admission: SearchAdmission,
+        offsets: Option<KnnOffsetsHydrator<'_>>,
+    ) -> Result<(SearchResult, SearchPhaseStats), KoshaError> {
         self.search_inner_admitted(
             namespace,
             manifest,
@@ -15988,6 +16137,7 @@ impl Searcher {
             None,
             synonyms,
             Some(admission),
+            offsets,
         )
     }
 
@@ -16005,6 +16155,7 @@ impl Searcher {
         out_aggs: Option<&mut HashMap<String, AggregationState>>,
         synonyms: &ResolvedSynonyms,
         admission: Option<SearchAdmission>,
+        offsets: Option<KnnOffsetsHydrator<'_>>,
     ) -> Result<(SearchResult, SearchPhaseStats), KoshaError> {
         let _execution = SearchExecution::enter();
         // Out-of-range BM25 parameters are a client error, not something
@@ -16068,6 +16219,7 @@ impl Searcher {
             count_only_segments,
             Some(&mut raw_aggs),
             synonyms,
+            offsets.filter(|_| can_defer_knn_metadata(query)),
         )?;
         stats.admit_wall_ms = admit_wall_ms;
         let started = Instant::now();
@@ -16433,6 +16585,7 @@ impl Searcher {
         count_only_segments: Option<&HashSet<kosha_core::SegmentId>>,
         out_aggs: Option<&mut HashMap<String, AggregationState>>,
         synonyms: &ResolvedSynonyms,
+        offsets: Option<KnnOffsetsHydrator<'_>>,
     ) -> Result<(Vec<HitCandidate>, SearchResult, SearchPhaseStats), KoshaError> {
         if let Some(subqueries) = query.rrf_subqueries() {
             let rrf = query
@@ -16470,6 +16623,7 @@ impl Searcher {
                             None,
                             None,
                             synonyms,
+                            None,
                         )
                     })
                     .collect::<Result<Vec<_>, _>>()?
@@ -16489,6 +16643,7 @@ impl Searcher {
                             None,
                             None,
                             synonyms,
+                            None,
                         )
                     })
                     .collect::<Result<Vec<_>, _>>()?
@@ -16767,7 +16922,8 @@ impl Searcher {
         let count_budget = (!exact).then_some(cap);
 
         let open_stats = OpenStatsCollector::default();
-        let filter_keys = FilterKeys::for_query(query);
+        let mut filter_keys = FilterKeys::for_query(query);
+        filter_keys.defer_knn_metadata = offsets.is_some();
 
         // ── global kNN probe budget ────────────────────────────────────
         // `num_candidates` is a whole-query budget. Applied per segment
@@ -17252,6 +17408,9 @@ impl Searcher {
         // instead applies after rescoring.
         let (total_hits, total_hits_relation) =
             if let Some(knn) = query.knn.as_ref().filter(|_| query.is_pure_knn()) {
+                if let Some(fetch) = offsets {
+                    self.resolve_knn_ids(namespace, &mut candidates, knn.k, fetch, permit)?;
+                }
                 if let Some(cap) = group_cap.filter(|_| rank_by.is_none()) {
                     candidates.sort_by(by_score_then_id);
                     if query.collapse.is_some() && !sort_is_default_ranking(&query.sort) {
@@ -20147,6 +20306,9 @@ impl GroupCap {
 /// request here instead of once per segment.
 #[derive(Debug, Default)]
 struct FilterKeys {
+    /// Both filters can be evaluated without IDs or text, and the caller
+    /// can fetch the winning segments' offsets after scoring.
+    defer_knn_metadata: bool,
     summary: Option<Arc<str>>,
     /// `SearchQuery::filter`.
     query: Option<String>,
@@ -20160,6 +20322,7 @@ impl FilterKeys {
     fn for_query(query: &SearchQuery) -> Self {
         let key = |clause: &FilterClause| serde_json::to_string(clause).ok();
         Self {
+            defer_knn_metadata: false,
             summary: agg_summary::key(query),
             query: query.filter.as_ref().and_then(key),
             knn: query
@@ -31759,6 +31922,26 @@ mod tests {
             scoring: None,
         });
         q
+    }
+
+    #[test]
+    fn deferred_knn_metadata_checks_both_filters_and_excludes_hybrid_queries() {
+        let mut q = mk_knn_circle_query(5, None);
+        assert!(can_defer_knn_metadata(&q));
+        for clause in [
+            serde_json::json!({"ids":{"values":["d1"]}}),
+            serde_json::json!({"bool":{"must_not":[{"contains_tokens":{"field":"text","tokens":["x"]}}]}}),
+        ] {
+            let f: FilterClause = serde_json::from_value(clause).unwrap();
+            q.filter = Some(f.clone());
+            assert!(!can_defer_knn_metadata(&q));
+            q.filter = None;
+            q.knn.as_mut().unwrap().filter = Some(f);
+            assert!(!can_defer_knn_metadata(&q));
+            q.knn.as_mut().unwrap().filter = None;
+        }
+        q.query_text = "text".into();
+        assert!(!can_defer_knn_metadata(&q));
     }
 
     #[test]
