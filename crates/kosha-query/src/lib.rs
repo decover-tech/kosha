@@ -6295,7 +6295,9 @@ fn field_segment_ceiling(
                 match ceiling_of(&key) {
                     TermCeiling::Absent => {}
                     TermCeiling::Unknown => return None,
-                    TermCeiling::Frontier { df, pairs } => {
+                    // G5b sidecar bounds score like a frontier (they
+                    // dominate the term's blocks; `df` is a lower bound).
+                    TermCeiling::Frontier { df, pairs } | TermCeiling::Bound { df, pairs } => {
                         let max_tf = pairs.iter().map(|&(tf, _)| tf).max().unwrap_or(0);
                         let df = scorer.doc_frequency(&key, df);
                         sum += field.boost * scorer.score_term(max_tf, df, 0);
@@ -12500,9 +12502,14 @@ impl Searcher {
                     };
                 };
                 if field_shaped {
-                    return field_segment_ceiling(query, analysis, shape, corpus, &|key| {
-                        known[key][index].clone()
-                    });
+                    // Field-shaped (G5 WAND): a bound only; no single-term
+                    // count shortcut across weighted fields.
+                    return SegmentCeiling {
+                        bound: field_segment_ceiling(query, analysis, shape, corpus, &|key| {
+                            known[key][index].clone()
+                        }),
+                        sole_term_df: None,
+                    };
                 }
                 let scorer = shape_scorer(
                     query,
