@@ -111,3 +111,7 @@ harness = false
 [[bench]]
 name = "relevance"
 harness = false
+
+[[bench]]
+name = "matter_facets"
+harness = false

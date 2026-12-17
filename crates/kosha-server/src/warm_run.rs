@@ -1187,11 +1187,27 @@ impl AppState {
         manifest: &kosha_core::Manifest,
         segments: &[String],
     ) -> HashMap<(String, FileClass), u64> {
-        warm_class_sizes_for_mode(
-            local_objects_for_segments(&self.data_dir, ns, manifest, segments),
-            manifest,
-            self.warm_ranged_dict(),
-        )
+        let files = local_objects_for_segments(&self.data_dir, ns, manifest, segments);
+        let mut filters = HashMap::<String, u64>::new();
+        // The ordinary unfiltered warm pass deliberately skips columns.
+        // Include them in resident scoring bytes for overview precomputation
+        // so eviction reconciliation also releases their disk charge.
+        if self.searcher.aggregation_warm_query(ns).is_some() {
+            for (path, size) in &files {
+                if let Some((seg, file)) = path.split_once('/') {
+                    if file == kosha_core::FILTERS_BIN_FILE
+                        || kosha_core::is_filter_column_file(file)
+                    {
+                        *filters.entry(seg.to_owned()).or_default() += size;
+                    }
+                }
+            }
+        }
+        let mut sizes = warm_class_sizes_for_mode(files, manifest, self.warm_ranged_dict());
+        for (seg, bytes) in filters {
+            *sizes.entry((seg, FileClass::Scoring)).or_default() += bytes;
+        }
+        sizes
     }
 
     /// Lower the warm ledger to the bytes still on disk for the segments
@@ -1808,6 +1824,7 @@ impl AppState {
             return None;
         }
         let mut specs = Vec::new();
+        let mut summaries = Vec::new();
         let mut newly_ready_pinned: Vec<(NamespaceId, u64)> = Vec::new();
         let hot = self.hot_specs();
         if self.pinned_pool {
@@ -1874,6 +1891,9 @@ impl AppState {
                     .lock()
                     .unwrap()
                     .insert(ns.0.clone(), after.clone());
+                if let Some(before) = &observed_before {
+                    self.queue_summary_delta(&mut summaries, &ns, before, &after);
+                }
                 let only = observed_before.as_ref().and_then(|before| {
                     let was_pinned = before.schema.as_ref().is_some_and(|s| s.pinning.is_some());
                     if !was_pinned || self.pinning.local_ready_version(&ns.0).is_none() {
@@ -1927,6 +1947,7 @@ impl AppState {
             if after.version <= before.version {
                 continue;
             }
+            self.queue_summary_delta(&mut summaries, &ns, &before, &after);
             let old: HashSet<&str> = before
                 .segments
                 .iter()
@@ -1974,6 +1995,8 @@ impl AppState {
                     },
                 );
             }
+            // A delete-only publication has no new scoring files.
+            self.precompute_summaries(summaries);
             return None;
         }
         self.reconcile_warm_ledger();
@@ -2003,12 +2026,125 @@ impl AppState {
                 );
             }
         }
+        self.precompute_summaries(summaries);
         let mut kept = self.warming.rewarms.lock().unwrap();
         kept.push_back(report.clone());
         while kept.len() > REWARM_REPORTS_KEPT {
             kept.pop_front();
         }
         Some(report)
+    }
+
+    fn queue_summary_delta(
+        &self,
+        pending: &mut Vec<(NamespaceId, kosha_core::Manifest)>,
+        ns: &NamespaceId,
+        before: &kosha_core::Manifest,
+        after: &kosha_core::Manifest,
+    ) {
+        if after.version <= before.version || self.searcher.aggregation_warm_query(ns).is_none() {
+            return;
+        }
+        let old: HashSet<_> = before.segments.iter().map(|e| &e.segment_id).collect();
+        let mut delta = kosha_core::Manifest {
+            version: after.version,
+            schema: after.schema.clone(),
+            reindex_pending: after.reindex_pending.clone(),
+            branch: after.branch.clone(),
+            ..Default::default()
+        };
+        for entry in &after.segments {
+            let id = &entry.segment_id;
+            if old.contains(id)
+                && before.deletion_vectors.get(id) == after.deletion_vectors.get(id)
+                && before.tombstones.get(id) == after.tombstones.get(id)
+            {
+                continue;
+            }
+            delta.segments.push(entry.clone());
+            if let Some(footer) = after.segment_footer_arc(id) {
+                delta.segment_footers.insert(id.clone(), footer);
+            }
+            if let Some(crc) = after.footer_crc32.get(id) {
+                delta.footer_crc32.insert(id.clone(), *crc);
+            }
+            if let Some(dead) = after.tombstones.get(id) {
+                delta.tombstones.insert(id.clone(), dead.clone());
+            }
+            if let Some(vector) = after.deletion_vectors.get(id) {
+                delta.deletion_vectors.insert(id.clone(), vector.clone());
+            }
+        }
+        if !delta.segments.is_empty() {
+            pending.push((ns.clone(), delta));
+        }
+    }
+
+    /// Best effort, after the regular warm pass and readiness updates.
+    /// Never publish the subset as a namespace result or hydration verdict.
+    fn precompute_summaries(&self, pending: Vec<(NamespaceId, kosha_core::Manifest)>) {
+        for (ns, delta) in pending {
+            let Some(query) = self.searcher.aggregation_warm_query(&ns) else {
+                continue;
+            };
+            if query.check_reindex_pending(&delta).is_err() {
+                continue;
+            }
+            #[cfg(feature = "s3")]
+            let mut pins = self.pin_search_footers(&ns, &delta);
+            #[cfg(feature = "s3")]
+            if self.s3_storage.is_some() {
+                let available = self.warming.cfg.budget_bytes.map_or(u64::MAX, |limit| {
+                    limit.saturating_sub(self.warming.ledger.total())
+                });
+                let ceiling = self.hydrate_request_max_bytes.min(256 << 20).min(available);
+                let request = RequestHydration::background_with_ceiling(ceiling);
+                let outcome = self.hydrate_segments_for_search(
+                    &ns,
+                    &delta,
+                    &query,
+                    &request,
+                    Some((&mut pins, &delta)),
+                );
+                if request.fetched_bytes() > 0 {
+                    let segments = delta
+                        .segments
+                        .iter()
+                        .map(|e| e.segment_id.0.clone())
+                        .collect::<Vec<_>>();
+                    let items = self
+                        .resident_class_bytes(&ns, &delta, &segments)
+                        .into_iter()
+                        .filter(|((_, class), _)| *class == FileClass::Scoring)
+                        .map(|((segment, class), bytes)| PlanItem {
+                            namespace: ns.0.clone(),
+                            segment,
+                            class,
+                            bytes,
+                            rate: 0.,
+                            source: Source::Usage,
+                        })
+                        .collect::<Vec<_>>();
+                    self.warming.ledger.charge(&items);
+                }
+                if request.is_shed() || !outcome.missing.is_empty() {
+                    continue;
+                }
+            }
+            match self.searcher.search_with_stats(&ns, &delta, &query, None) {
+                Ok((_, stats)) => {
+                    let a = stats.aggregations;
+                    println!(
+                        "warmup[rewarm]: '{}' aggregation summaries builds={} hits={} bypasses={}",
+                        ns.0, a.summary_builds, a.summary_hits, a.summary_bypasses
+                    );
+                }
+                Err(e) => eprintln!(
+                    "warn: warmup[rewarm]: '{}' aggregation summaries skipped: {e}",
+                    ns.0
+                ),
+            }
+        }
     }
 
     /// Record a warm hint for `ns` (#770): `false` when one was already

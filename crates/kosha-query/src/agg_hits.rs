@@ -127,35 +127,16 @@ fn effective_order(spec: &kosha_core::AggTopHits) -> Vec<kosha_core::TopHitsSort
     }
 }
 
-/// Per row of `wanted`, the value of `field` it sorts by: its smallest
-/// (ascending) or largest (descending) value, or `Missing`.
-fn field_sort_values(
+/// Visit values without constructing a column for a single min/max hit.
+fn visit_sort_values(
     src: AggSource<'_>,
     field: &str,
     wanted: &[u32],
-    descending: bool,
-) -> Result<Vec<SortValue>, KoshaError> {
+    mut offer: impl FnMut(usize, SortValue),
+) -> Result<(), KoshaError> {
     use kosha_core::FilterColumnKind;
     use kosha_segment::filter_columns::FilterColumn;
     use kosha_segment::filter_eval::resolve_column;
-    let mut out = vec![SortValue::Missing; wanted.len()];
-    let mut offer = |wi: usize, value: SortValue| {
-        let slot = &mut out[wi];
-        let better = match &*slot {
-            SortValue::Missing => true,
-            current => {
-                let ord = value.compare(current);
-                if descending {
-                    ord == std::cmp::Ordering::Greater
-                } else {
-                    ord == std::cmp::Ordering::Less
-                }
-            }
-        };
-        if better {
-            *slot = value;
-        }
-    };
     let text = |wi: usize, v: &str, offer: &mut dyn FnMut(usize, SortValue)| {
         match v
             .starts_with('[')
@@ -228,7 +209,137 @@ fn field_sort_values(
             }
         }
     }
-    Ok(out)
+    Ok(())
+}
+
+/// Keep the worst retained row at the top. A shared nested element may
+/// represent several roots with different scores.
+struct Pick<'a> {
+    order: &'a [kosha_core::TopHitsSort],
+    keys: Vec<SortValue>,
+    wi: usize,
+    root: u32,
+}
+impl Ord for Pick<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        compare_keys(&self.keys, &other.keys, self.order)
+            .then_with(|| (self.wi, self.root).cmp(&(other.wi, other.root)))
+    }
+}
+impl PartialOrd for Pick<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl PartialEq for Pick<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+impl Eq for Pick<'_> {}
+
+fn pick_rows<'a>(
+    order: &'a [kosha_core::TopHitsSort],
+    window: usize,
+    src: AggSource<'_>,
+    wanted: &[u32],
+    ctx: &AggCtx<'_>,
+    scores: Option<&DocScores>,
+) -> Result<Vec<Pick<'a>>, KoshaError> {
+    if window == 0 || wanted.is_empty() {
+        return Ok(Vec::new());
+    }
+    let roots = |wi: usize| -> &[u32] {
+        match ctx.nested {
+            Some(link) => &link.roots[link.group[wanted[wi] as usize] as usize],
+            None => &wanted[wi..=wi],
+        }
+    };
+    // Unscored hits in index order need only the first window of rows.
+    if scores.is_none() && order.iter().all(|s| s.field == "_score") {
+        let mut out = Vec::new();
+        for wi in 0..wanted.len() {
+            for &root in roots(wi) {
+                out.push(Pick {
+                    order,
+                    keys: vec![SortValue::Number(0.0); order.len()],
+                    wi,
+                    root,
+                });
+                if out.len() == window {
+                    return Ok(out);
+                }
+            }
+        }
+        return Ok(out);
+    }
+    // With missing last, the best value over all entries also wins over
+    // the per-row extrema, including rows with more than one value.
+    if let [sort] = order {
+        if window == 1 && !sort.missing_first && !matches!(sort.field.as_str(), "_score" | "_doc") {
+            let mut best = (0, SortValue::Missing);
+            visit_sort_values(src, &sort.field, wanted, |wi, v| {
+                if compare_one(&v, &best.1, sort)
+                    .then_with(|| wi.cmp(&best.0))
+                    .is_lt()
+                {
+                    best = (wi, v);
+                }
+            })?;
+            return Ok(vec![Pick {
+                order,
+                keys: vec![best.1],
+                wi: best.0,
+                root: roots(best.0)[0],
+            }]);
+        }
+    }
+    let mut columns = Vec::with_capacity(order.len());
+    for sort in order {
+        let mut column = Vec::new();
+        if !matches!(sort.field.as_str(), "_score" | "_doc") {
+            column.resize(wanted.len(), SortValue::Missing);
+            visit_sort_values(src, &sort.field, wanted, |wi, v| {
+                let old = &mut column[wi];
+                if matches!(old, SortValue::Missing) || compare_one(&v, old, sort).is_lt() {
+                    *old = v;
+                }
+            })?;
+        }
+        columns.push(column);
+    }
+    let mut heap = std::collections::BinaryHeap::with_capacity(window);
+    let mut keys = Vec::with_capacity(order.len());
+    for (wi, &seq) in wanted.iter().enumerate() {
+        for &root in roots(wi) {
+            keys.clear();
+            for (sort, col) in order.iter().zip(&columns) {
+                keys.push(match sort.field.as_str() {
+                    "_score" => {
+                        SortValue::Number(scores.and_then(|s| s.get(&root).copied()).unwrap_or(0.0))
+                    }
+                    "_doc" => SortValue::Number(seq as f64),
+                    _ => col[wi].clone(),
+                });
+            }
+            let mut pick = Pick {
+                order,
+                keys,
+                wi,
+                root,
+            };
+            if heap.len() < window {
+                heap.push(pick);
+                keys = Vec::with_capacity(order.len());
+            } else {
+                if pick < *heap.peek().unwrap() {
+                    std::mem::swap(&mut *heap.peek_mut().unwrap(), &mut pick);
+                }
+                keys = pick.keys;
+            }
+        }
+    }
+    Ok(heap.into_sorted_vec())
 }
 
 /// The id of root document `seq` of `segment`.
@@ -252,111 +363,47 @@ pub(crate) fn aggregate_top_hits(
     let order = Arc::new(effective_order(spec));
     let window = spec.window();
     let by_score = spec.by_score();
-    let total: usize = wanted.iter().map(|&r| ctx.weight(r)).sum();
-    // A row's score: a root document's, or its root's inside `nested`
-    // (the first root a shared element row stands for). A filter-only
-    // search scores nothing: every document scores 0, as in OpenSearch's
-    // filter context.
-    let score_of = |row: u32| -> f64 {
-        let (scores, seq) = match ctx.nested {
-            Some(link) => (
-                link.root_ctx.scores,
-                link.roots[link.group[row as usize] as usize][0],
-            ),
-            None => (ctx.scores, row),
-        };
-        scores.and_then(|s| s.get(&seq).copied()).unwrap_or(0.0)
+    let total = if ctx.nested.is_some() {
+        wanted.iter().map(|&r| ctx.weight(r)).sum()
+    } else {
+        wanted.len()
     };
-    let mut columns: Vec<Vec<SortValue>> = Vec::with_capacity(order.len());
-    for sort in order.iter() {
-        columns.push(match sort.field.as_str() {
-            "_score" => wanted
-                .iter()
-                .map(|&r| SortValue::Number(score_of(r)))
-                .collect(),
-            "_doc" => wanted
-                .iter()
-                .map(|&r| SortValue::Number(r as f64))
-                .collect(),
-            field => field_sort_values(src, field, wanted, sort.descending)?,
+    let root_ctx = ctx.nested.map_or(*ctx, |link| link.root_ctx);
+    let picked = pick_rows(&order, window, src, wanted, ctx, root_ctx.scores)?;
+    let mut hits = Vec::with_capacity(picked.len());
+    for Pick { wi, root, keys, .. } in picked {
+        let score = by_score.then(|| {
+            root_ctx
+                .scores
+                .and_then(|s| s.get(&root).copied())
+                .unwrap_or(0.0)
         });
-    }
-    let keys_of = |wi: usize| -> Vec<SortValue> { columns.iter().map(|c| c[wi].clone()).collect() };
-    // Rows in result order within the segment: keys, then index order.
-    let mut picked: Vec<usize> = (0..wanted.len()).collect();
-    let cmp = |a: &usize, b: &usize| {
-        for (column, spec) in columns.iter().zip(order.iter()) {
-            let ord = compare_one(&column[*a], &column[*b], spec);
-            if ord != std::cmp::Ordering::Equal {
-                return ord;
-            }
-        }
-        a.cmp(b)
-    };
-    // By score with nothing scored: every row ties, so index order.
-    let unscored = match ctx.nested {
-        Some(link) => link.root_ctx.scores.is_none(),
-        None => ctx.scores.is_none(),
-    };
-    let constant_order = unscored && order.iter().all(|s| s.field == "_score");
-    if !constant_order && window < picked.len() && window > 0 {
-        picked.select_nth_unstable_by(window - 1, cmp);
-        picked.truncate(window);
-    }
-    if !constant_order {
-        picked.sort_by(cmp);
-    }
-    let mut hits = Vec::with_capacity(window.min(wanted.len()));
-    'rows: for wi in picked {
-        if hits.len() >= window {
-            break;
-        }
-        let row = wanted[wi];
-        let keys = keys_of(wi);
-        match ctx.nested {
+        let (nested, source) = match ctx.nested {
             None => {
-                let score = by_score.then(|| score_of(row));
                 let segment = ctx.segment.ok_or_else(|| {
                     KoshaError::InvalidQuery("top_hits needs the segment's documents".into())
                 })?;
-                hits.push(TopHit {
-                    keys,
-                    id: root_id(Some(segment), row)?,
-                    score,
-                    nested: None,
-                    source: HitSource::Stored(Arc::clone(segment), row),
-                });
+                (None, HitSource::Stored(Arc::clone(segment), root))
             }
             Some(link) => {
-                // A shared element row stands for the element in each of
-                // its roots, in index order.
+                let row = wanted[wi] as usize;
                 let source = spec.source.apply_at(
-                    link.source[row as usize]
-                        .as_object()
-                        .cloned()
-                        .unwrap_or_default(),
+                    link.source[row].as_object().cloned().unwrap_or_default(),
                     link.path,
                 );
-                for &root in &link.roots[link.group[row as usize] as usize] {
-                    if hits.len() >= window {
-                        break 'rows;
-                    }
-                    let score = by_score.then(|| {
-                        link.root_ctx
-                            .scores
-                            .and_then(|s| s.get(&root).copied())
-                            .unwrap_or(0.0)
-                    });
-                    hits.push(TopHit {
-                        keys: keys.clone(),
-                        id: root_id(link.root_ctx.segment, root)?,
-                        score,
-                        nested: Some((link.path.to_string(), link.offset[row as usize])),
-                        source: HitSource::Ready(source.clone()),
-                    });
-                }
+                (
+                    Some((link.path.to_string(), link.offset[row])),
+                    HitSource::Ready(source),
+                )
             }
-        }
+        };
+        hits.push(TopHit {
+            keys,
+            id: root_id(root_ctx.segment, root)?,
+            score,
+            nested,
+            source,
+        });
     }
     let max_score = by_score
         .then(|| {
@@ -653,4 +700,45 @@ pub(crate) fn source_of(
         }
     }
     out
+}
+
+impl TopHitsPartial {
+    /// Summary slots can hold projected nested edges, never reader handles
+    /// or pending fetch references. Account for JSON nodes as well as text.
+    pub(super) fn summary_bytes(&self) -> Option<usize> {
+        fn value_bytes(v: &serde_json::Value) -> usize {
+            256 + match v {
+                serde_json::Value::String(s) => s.len(),
+                serde_json::Value::Array(a) => a.iter().map(value_bytes).sum(),
+                serde_json::Value::Object(o) => {
+                    o.iter().map(|(k, v)| k.len() + value_bytes(v)).sum()
+                }
+                _ => 0,
+            }
+        }
+        let mut bytes = 256
+            + self
+                .order
+                .iter()
+                .map(|k| 128 + k.field.len() + k.unmapped_type.as_ref().map_or(0, String::len))
+                .sum::<usize>();
+        for hit in &self.hits {
+            let HitSource::Ready(source) = &hit.source else {
+                return None;
+            };
+            bytes += 512 + hit.id.len() + hit.nested.as_ref().map_or(0, |(s, _)| s.len());
+            for key in &hit.keys {
+                bytes += 64
+                    + if let SortValue::Text(s) = key {
+                        s.len()
+                    } else {
+                        0
+                    };
+            }
+            for (k, v) in source.iter().flatten() {
+                bytes += k.len() + value_bytes(v);
+            }
+        }
+        Some(bytes)
+    }
 }

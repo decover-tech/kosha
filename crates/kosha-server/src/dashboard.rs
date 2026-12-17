@@ -66,6 +66,9 @@ pub struct SearchTimings {
     pub bm25_stats_ms: f64,
     pub score_ms: f64,
     pub materialize_ms: f64,
+    /// Breakdown of score and materialization, omitted for non-aggregation reads.
+    #[serde(skip_serializing_if = "kosha_query::AggregationTimings::is_empty")]
+    pub aggregations: kosha_query::AggregationTimings,
     /// Served from the whole-response result cache: no phase ran.
     pub cached: bool,
     /// Sequential S3 round trips this search made (scoring scaffolding,
