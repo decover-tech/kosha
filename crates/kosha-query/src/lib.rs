@@ -24373,13 +24373,13 @@ mod tests {
     }
 
     fn regression_corpus() -> (std::path::PathBuf, NamespaceId, Manifest) {
-        let root = std::env::temp_dir().join(format!(
-            "kosha-regression-query-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        // Parallel builders can observe the same clock tick and race
+        // on the segment renames. Each caller removes its own fixture.
+        let root = tempfile::Builder::new()
+            .prefix("kosha-regression-query-")
+            .tempdir()
+            .unwrap()
+            .keep();
         let ns = NamespaceId("ns".into());
         let mut manifest = Manifest {
             version: 1,
