@@ -488,6 +488,7 @@ pub fn fetch_file_spans(
     fetcher: &dyn RangeFetcher,
     writes: &SpanWriteQueue,
     shared: Option<&crate::shared_vector_reads::SharedVectorReads>,
+    deadline: Option<std::time::Instant>,
 ) -> (Vec<FileSpanOutcome>, u64) {
     let mut outcomes = vec![FileSpanOutcome::default(); files.len()];
     let mut paths = HashMap::with_capacity(files.len());
@@ -562,10 +563,12 @@ pub fn fetch_file_spans(
     let mut retry = Vec::new();
     for waiter in waiters {
         let out = &mut outcomes[paths[&waiter.range.0]];
-        if let Some(mut held) = waiter.wait() {
+        if let Some(mut held) = waiter.wait(deadline) {
             out.shared_gets += 1;
             out.shared_bytes += waiter.range.2;
             out.held.append(&mut held);
+        } else if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            out.shed = true;
         } else {
             retry.push(waiter.range);
         }
@@ -763,7 +766,7 @@ mod tests {
             .collect::<Vec<_>>();
         let writes = SpanWriteQueue::new(0, 1024);
         let registry = crate::shared_vector_reads::SharedVectorReads::default();
-        let (out, dispatches) = fetch_file_spans(&files, 0, &Mixed, &writes, Some(&registry));
+        let (out, dispatches) = fetch_file_spans(&files, 0, &Mixed, &writes, Some(&registry), None);
         assert_eq!(dispatches, 1);
         assert!(out[0].shed && !out[0].failed);
         assert!(out[2].failed && !out[2].shed);
@@ -1030,6 +1033,7 @@ mod tests {
                 64 * 1024,
                 store,
                 writes,
+                None,
                 None,
             );
             drain();

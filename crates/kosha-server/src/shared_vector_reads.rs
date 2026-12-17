@@ -102,13 +102,24 @@ impl Drop for Owner<'_> {
 }
 
 impl Waiter {
-    pub fn wait(&self) -> Option<SpanHolds> {
+    pub fn wait(&self, deadline: Option<std::time::Instant>) -> Option<SpanHolds> {
         let state = self.flight.result.lock().unwrap_or_else(|e| e.into_inner());
-        let done = self
-            .flight
-            .ready
-            .wait_while(state, |s| s.is_none())
-            .unwrap_or_else(|e| e.into_inner());
+        let done = if let Some(limit) = deadline {
+            self.flight
+                .ready
+                .wait_timeout_while(
+                    state,
+                    limit.saturating_duration_since(std::time::Instant::now()),
+                    |s| s.is_none(),
+                )
+                .unwrap_or_else(|e| e.into_inner())
+                .0
+        } else {
+            self.flight
+                .ready
+                .wait_while(state, |s| s.is_none())
+                .unwrap_or_else(|e| e.into_inner())
+        };
         done.as_ref()?.as_ref().ok().cloned()
     }
 }
@@ -149,6 +160,7 @@ mod tests {
                     store,
                     &writes,
                     Some(&registry),
+                    None,
                 )
                 .0
                 .pop()
@@ -216,8 +228,9 @@ mod tests {
             assert_eq!(independent.len(), 1);
             assert!(peers.is_empty());
         }
+        assert!(waiters[0].wait(Some(std::time::Instant::now())).is_none());
         drop(owners);
-        assert!(waiters[0].wait().is_none());
+        assert!(waiters[0].wait(None).is_none());
         assert!(registry.active.lock().unwrap().is_empty());
     }
 }

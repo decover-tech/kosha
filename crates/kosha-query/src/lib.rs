@@ -11,6 +11,7 @@ mod agg_hits;
 mod agg_hits_tests;
 mod agg_plan;
 mod agg_summary;
+mod exact_windows;
 mod hll;
 #[cfg(test)]
 mod id_order_tests;
@@ -144,7 +145,7 @@ pub type DocStoreHydrator<'a> = Option<&'a dyn Fn(&[PageSegment<'_>])>;
 /// The caller holds the same disk pins and hydration budget as for scoring.
 pub type KnnOffsetsHydrator<'a> = &'a dyn Fn(&[&SegmentReader]) -> Result<(), KoshaError>;
 
-/// Fetch one bounded window of independent initial posting reads. Keep
+/// Fetch one bounded window of independent kNN reads. Keep
 /// any bytes that could not be queued alive until all probes finish.
 pub type KnnBatchFetch<'a> =
     &'a dyn Fn(&[kosha_segment::KnnPostingRead]) -> kosha_segment::span_cache::SpanHolds;
@@ -153,6 +154,7 @@ pub type KnnBatchFetch<'a> =
 pub struct KnnHydration<'a> {
     pub offsets: Option<KnnOffsetsHydrator<'a>>,
     pub postings: Option<KnnBatchFetch<'a>>,
+    pub exact: Option<KnnBatchFetch<'a>>,
 }
 
 /// Only plain vector ranking can postpone the ID tie break until global
@@ -1087,6 +1089,11 @@ pub struct AdmissionPermit {
 }
 
 impl AdmissionPermit {
+    fn expires_at(&self) -> Option<Instant> {
+        self.deadline
+            .and_then(|(start, duration)| start.checked_add(duration))
+    }
+
     /// `Err(Overloaded)` once the search has run past its deadline, checked
     /// before `stage` starts: the search is shed with a retryable 429
     /// rather than keep its scoring slot and memory reservation for
@@ -1165,6 +1172,11 @@ pub struct SearchAdmission {
 }
 
 impl SearchAdmission {
+    /// Common absolute deadline for shared range waiters and scoring.
+    pub fn expires_at(&self) -> Option<Instant> {
+        self.permit.as_ref().and_then(AdmissionPermit::expires_at)
+    }
+
     /// Bytes still reserved and not yet loaded.
     pub fn reserved_bytes(&self) -> u64 {
         self.permit
@@ -7871,6 +7883,10 @@ impl KnnMode {
 /// says rather than deciding alone.
 #[derive(Debug, Default)]
 struct KnnPlan {
+    exact_candidate_us: u64,
+    exact_range_us: u64,
+    exact_reads: Vec<(kosha_core::SegmentId, kosha_segment::ExactVectorPlan)>,
+    exact_results: HashMap<kosha_core::SegmentId, Result<kosha_segment::ExactKnnResult, String>>,
     /// The global probe budget: see [`Searcher::knn_plan`].
     cutoff: Option<(f32, usize)>,
     /// Each probed segment's postings inside `cutoff`, already ranked
@@ -8758,11 +8774,19 @@ pub struct SearchPhaseStats {
     pub knn_bound_skips: usize,
     /// Wall time of `knn_plan` (segment opens plus the centroid scan and
     /// budget cutoff), the part of a kNN query that is paid per segment
-    /// before any posting is read. Zero for non-kNN queries. Disjoint
-    /// from the other wall-clock phases here (it runs between admission and
-    /// the BM25 statistics pass), so the server's `total_ms`, which sums
-    /// those phases, does not include it.
+    /// before any posting is read. Zero for non-kNN queries. Hybrid
+    /// requests overlap this phase with namespace BM25 statistics.
     pub knn_plan_ms: f64,
+    /// Exact window times are included in score_wall_ms.
+    pub knn_exact_fetch_ms: f64,
+    pub knn_exact_local_ms: f64,
+    pub knn_exact_windows: usize,
+    pub knn_exact_ranges: usize,
+    /// Cumulative worker time, overlapping across segments.
+    pub knn_exact_candidate_us: u64,
+    pub knn_exact_range_us: u64,
+    /// Time from submitting a search to entering its Rayon lane.
+    pub query_pool_wait_ms: f64,
     /// Of `knn_centroids_scanned`, the centroids `knn_plan` computed an
     /// exact f32 score for. With two-stage planning (`KOSHA_KNN_PLAN_I8`,
     /// default on) every centroid of a unit-norm column is first bounded
@@ -10856,6 +10880,7 @@ impl Searcher {
         >,
         permit: &AdmissionPermit,
         open_stats: &OpenStatsCollector,
+        batch_exact: bool,
     ) -> Result<KnnPlan, KoshaError> {
         #[cfg(test)]
         std::thread::sleep(KNN_PLAN_DELAY.with(|delay| delay.get()));
@@ -11036,6 +11061,59 @@ impl Searcher {
             .knn_adaptive_exact_max_bytes
             .min(self.rrf_shortlist_hydration_limit.max_bytes);
         let count = filtered_candidates.unwrap_or_default();
+        let candidate_us = AtomicU64::new(0);
+        let range_us = AtomicU64::new(0);
+        let mut exact_reads = Vec::new();
+        let prepare = |s: &SegmentInfo<'_>| {
+            let (passing, _) = s.passing?;
+            let reader = s.reader.as_ref()?;
+            let started = batch_exact.then(Instant::now);
+            let filter = filter_clauses
+                .0
+                .map(|(c, k)| reader.filter_set(k, c))
+                .transpose()
+                .ok()?;
+            let vector_filter = filter_clauses
+                .1
+                .map(|(c, k)| reader.filter_set(k, c))
+                .transpose()
+                .ok()?;
+            let (base, other) = match (filter.as_deref(), vector_filter.as_deref()) {
+                (Some(a), Some(b)) if a.count() < b.count() => (a, Some(b)),
+                (a, Some(b)) => (b, a),
+                (Some(a), None) => (a, None),
+                _ => return None,
+            };
+            let dead = tombstones.and_then(|t| t.get(s.segment_id));
+            let ids: Vec<_> = base
+                .iter()
+                .filter(|id| {
+                    other.is_none_or(|f| f.contains(*id)) && dead.is_none_or(|d| !d.contains(id))
+                })
+                .collect();
+            if ids.len() != passing {
+                return None;
+            }
+            if let Some(start) = started {
+                candidate_us.fetch_add(start.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
+            let planned = batch_exact.then(Instant::now);
+            let (cost, plan) = reader.plan_exact_vectors(
+                &knn.field,
+                &ids,
+                self.rrf_shortlist_hydration_limit.coalesce_gap,
+            )?;
+            if let Some(start) = planned {
+                range_us.fetch_add(start.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
+            let selection =
+                if batch_exact && !segment_embedding_model_mismatch(reader.footer(), knn) {
+                    plan.map(|plan| (s.segment_id.clone(), plan))
+                } else {
+                    None
+                };
+            Some((cost, selection))
+        };
         let adaptive_exact = if exact_enabled
             && budgeted
             && !knn.is_late_interaction()
@@ -11062,46 +11140,21 @@ impl Searcher {
                     .par_iter()
                     .filter(|s| s.probeable && !matches!(s.passing, Some((0, _))))
                     .map(|s| {
-                        let (passing, _) = s.passing?;
-                        let reader = s.reader.as_ref()?;
-                        let cost = reader.knn_column_cost(&knn.field, knn.vector.len())?;
-                        let filter = filter_clauses
-                            .0
-                            .map(|(c, k)| reader.filter_set(k, c))
-                            .transpose()
-                            .ok()?;
-                        let vector_filter = filter_clauses
-                            .1
-                            .map(|(c, k)| reader.filter_set(k, c))
-                            .transpose()
-                            .ok()?;
-                        let (base, other) = match (filter.as_deref(), vector_filter.as_deref()) {
-                            (Some(a), Some(b)) if a.count() < b.count() => (a, Some(b)),
-                            (a, Some(b)) => (b, a),
-                            (Some(a), None) => (a, None),
-                            _ => return None,
-                        };
-                        let dead = tombstones.and_then(|t| t.get(s.segment_id));
-                        let ids: Vec<_> = base
-                            .iter()
-                            .filter(|id| {
-                                other.is_none_or(|f| f.contains(*id))
-                                    && dead.is_none_or(|d| !d.contains(id))
-                            })
-                            .collect();
-                        if ids.len() != passing {
-                            return None;
-                        }
-                        let (bytes, gets) = reader.exact_vector_read_cost(
-                            &knn.field,
-                            &ids,
-                            self.rrf_shortlist_hydration_limit.coalesce_gap,
-                        )?;
-                        Some((cost, bytes, gets))
+                        let cost = s
+                            .reader
+                            .as_ref()?
+                            .knn_column_cost(&knn.field, knn.vector.len())?;
+                        let ((bytes, gets), plan) = prepare(s)?;
+                        Some(((cost, bytes, gets), plan))
                     })
                     .collect();
                 costs.is_some_and(|columns| {
-                    adaptive_exact_is_cheaper(&columns, requested, count, adaptive_cap)
+                    let (costs, selections): (Vec<_>, Vec<_>) = columns.into_iter().unzip();
+                    if !adaptive_exact_is_cheaper(&costs, requested, count, adaptive_cap) {
+                        return false;
+                    }
+                    exact_reads.extend(selections.into_iter().flatten());
+                    true
                 })
             }
         } else {
@@ -11208,7 +11261,30 @@ impl Searcher {
             (_, 0) => KnnMode::Exact,
             _ => KnnMode::Mixed,
         };
+        // Explicit full scans and unbounded cost-model plans stay streaming.
+        // Bound the retained run tables as well as the fetched bytes.
+        if batch_exact && !adaptive_exact && restricted && !knn.exact && exact_count > 0 {
+            let selected = |s: &&SegmentInfo<'_>| {
+                exact_segments.contains(s.segment_id) && s.passing.is_some_and(|(n, _)| n > 0)
+            };
+            let candidates = per_segment
+                .iter()
+                .filter(selected)
+                .map(|s| s.passing.unwrap().0 as u64)
+                .sum::<u64>();
+            if candidates <= 100_000 && candidates.saturating_mul(dim_bytes) <= 96 << 20 {
+                exact_reads = per_segment
+                    .par_iter()
+                    .filter(selected)
+                    .filter_map(|info| prepare(info)?.1)
+                    .collect();
+            }
+        }
         let mut plan = KnnPlan {
+            exact_reads,
+            exact_candidate_us: candidate_us.into_inner(),
+            exact_range_us: range_us.into_inner(),
+            exact_results: HashMap::new(),
             cutoff: None,
             rankings: HashMap::new(),
             exact_segments,
@@ -14223,29 +14299,35 @@ impl Searcher {
                         global.hits.clone()
                     }
                     Ok(Some(index)) if index.has_lazy_index() && knn_exact => {
-                        // Every document the filters and tombstones let
-                        // through, scored exactly (#252). Planned only for a
-                        // filtered query, so one of the sets exists.
-                        let base = knn_filter_set.as_deref().or(filter_set.as_deref());
-                        let candidates: Vec<u32> = match base {
-                            Some(set) => {
-                                set.iter().filter(|&doc_seq| knn_accept(doc_seq)).collect()
-                            }
-                            None => (0..reader.doc_count())
-                                .filter(|&doc_seq| knn_accept(doc_seq))
-                                .collect(),
-                        };
-                        let (exact, scan) = kosha_segment::with_knn_scan_stats(|| {
-                            reader.knn_exact_filtered_with_fallback(
-                                &knn.field,
-                                &knn.vector,
-                                fetch_k,
-                                &candidates,
-                                vector_fetch,
-                                !knn_plan.adaptive_exact,
-                            )
-                        });
-                        open_stats.add_knn_scan(&scan);
+                        let exact =
+                            if let Some(result) = knn_plan.exact_results.get(&entry.segment_id) {
+                                Some(result.clone().map_err(KoshaError::NotFound))
+                            } else {
+                                // Every document the filters and tombstones let
+                                // through, scored exactly (#252). Planned only for a
+                                // filtered query, so one of the sets exists.
+                                let base = knn_filter_set.as_deref().or(filter_set.as_deref());
+                                let candidates: Vec<u32> = match base {
+                                    Some(set) => {
+                                        set.iter().filter(|&doc_seq| knn_accept(doc_seq)).collect()
+                                    }
+                                    None => (0..reader.doc_count())
+                                        .filter(|&doc_seq| knn_accept(doc_seq))
+                                        .collect(),
+                                };
+                                let (exact, scan) = kosha_segment::with_knn_scan_stats(|| {
+                                    reader.knn_exact_filtered_with_fallback(
+                                        &knn.field,
+                                        &knn.vector,
+                                        fetch_k,
+                                        &candidates,
+                                        vector_fetch,
+                                        !knn_plan.adaptive_exact,
+                                    )
+                                });
+                                open_stats.add_knn_scan(&scan);
+                                exact
+                            };
                         match exact {
                             // A quantized column scored from its postings (the
                             // sidecar header was not local) holds estimates, not
@@ -17084,6 +17166,7 @@ impl Searcher {
                             tombstones,
                             permit,
                             &open_stats,
+                            false,
                         );
                         (res, t.elapsed().as_secs_f64() * 1e3)
                     },
@@ -17112,6 +17195,13 @@ impl Searcher {
                         tombstones,
                         permit,
                         &open_stats,
+                        knn_hydration.exact.is_some()
+                            && fused_shortlist.is_none()
+                            && can_defer_knn_metadata(query)
+                            && !matches!(
+                                knn.scoring,
+                                Some(KnnScoring::EuclideanSquared | KnnScoring::DotProduct)
+                            ),
                     );
                     ((res, t.elapsed().as_secs_f64() * 1e3), (None, 0.0))
                 }
@@ -17132,11 +17222,13 @@ impl Searcher {
                 }
                 (None, false) => ((Ok(KnnPlan::default()), 0.0), (None, 0.0)),
             };
-        let knn_plan = knn_plan_res?;
+        let mut knn_plan = knn_plan_res?;
         if knn_plan_target.is_some() {
             phase_stats.knn_plan_ms = knn_plan_ms;
             permit.check_deadline("scoring (after the kNN plan)")?;
         }
+        phase_stats.knn_exact_candidate_us = knn_plan.exact_candidate_us;
+        phase_stats.knn_exact_range_us = knn_plan.exact_range_us;
         phase_stats.knn_mode = knn_plan.mode;
         phase_stats.knn_filtered_candidates = knn_plan.filtered_candidates;
         phase_stats.knn_cutoff_rule = knn_plan.cutoff_rule;
@@ -17208,6 +17300,9 @@ impl Searcher {
         phase_stats.bm25_stats_ms = bm25_stats_ms;
 
         let t_score = Instant::now();
+        if let (Some(fetch), Some(knn)) = (knn_hydration.exact, &query.knn) {
+            exact_windows::score(&mut knn_plan, knn, fetch, permit, &mut phase_stats)?;
+        }
         let local_count_only;
         let effective_count_only = match count_only_segments {
             Some(set) => Some(set),

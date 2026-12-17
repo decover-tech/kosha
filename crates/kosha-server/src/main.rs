@@ -482,6 +482,8 @@ struct AppState {
     defer_knn_metadata: bool,
     #[cfg(feature = "s3")]
     batch_knn_reads: bool,
+    #[cfg(feature = "s3")]
+    batch_exact_reads: bool,
     /// Namespaces waiting for a background flush and publication (#785),
     /// drained by `KOSHA_FLUSH_WORKERS` threads.
     flush_queue: bg_flush::FlushQueue,
@@ -3554,6 +3556,13 @@ impl AppState {
             #[cfg(feature = "s3")]
             batch_knn_reads: matches!(
                 std::env::var("KOSHA_KNN_BATCH_READS")
+                    .as_deref()
+                    .map(str::trim),
+                Ok("1" | "true" | "on")
+            ),
+            #[cfg(feature = "s3")]
+            batch_exact_reads: matches!(
+                std::env::var("KOSHA_KNN_BATCH_EXACT_READS")
                     .as_deref()
                     .map(str::trim),
                 Ok("1" | "true" | "on")
@@ -10203,7 +10212,7 @@ impl AppState {
         request: &Arc<RequestHydration>,
         rid: &str,
     ) -> (posting_spans::PostingFetchStats, SpanHolds) {
-        self.hydrate_span_files([(seg, file, ranges)], request, rid)
+        self.hydrate_span_files([(seg, file, ranges)], request, rid, None)
     }
 
     #[cfg(feature = "s3")]
@@ -10212,6 +10221,7 @@ impl AppState {
         reads: impl IntoIterator<Item = (&'a Path, &'a str, &'a [(u64, u64)])>,
         request: &Arc<RequestHydration>,
         rid: &str,
+        deadline: Option<Instant>,
     ) -> (posting_spans::PostingFetchStats, SpanHolds) {
         let mut total = posting_spans::PostingFetchStats::default();
         let mut held = SpanHolds::new();
@@ -10250,6 +10260,7 @@ impl AppState {
                     .iter()
                     .all(|f| f.file != kosha_segment::TIER_TAIL_FILE)
             }),
+            deadline,
         );
         total.dispatches = dispatches;
         for (f, o) in files.into_iter().zip(outcomes) {
@@ -17943,6 +17954,8 @@ fn search_post_in(
     let vector_fetch: Option<kosha_query::VectorSpanFetch<'_>> = None;
 
     #[cfg(feature = "s3")]
+    let deadline = admission.expires_at();
+    #[cfg(feature = "s3")]
     let fetch_batch = |reads: &[kosha_segment::KnnPostingRead]| {
         let (stats, held) = state.hydrate_span_files(
             reads.iter().map(|r| {
@@ -17954,6 +17967,7 @@ fn search_post_in(
             }),
             &hydration_request,
             &rid,
+            deadline,
         );
         let mut totals = vector_fetch_stats.lock().unwrap();
         // The windows run sequentially, unlike the parallel single-file probes.
@@ -18011,7 +18025,9 @@ fn search_post_in(
 
     // Admission and initial hydration happen on the caller. Only admitted
     // searches enter a lane; queued requests must not park scoring workers.
+    let submitted = Instant::now();
     let scored = query_pool::run_search(|| {
+        let query_pool_wait_ms = submitted.elapsed().as_secs_f64() * 1e3;
         #[cfg(feature = "s3")]
         let doc_store_hydrator: DocStoreHydrator<'_> = Some(&ensure_doc_store);
         #[cfg(not(feature = "s3"))]
@@ -18020,24 +18036,33 @@ fn search_post_in(
         let knn_hydration = kosha_query::KnnHydration {
             offsets: defer_knn_metadata
                 .then_some(&fetch_offsets as kosha_query::KnnOffsetsHydrator<'_>),
+            exact: (state.batch_exact_reads && state.s3_storage.is_some())
+                .then_some(&fetch_batch as kosha_query::KnnBatchFetch<'_>),
             postings: (state.batch_knn_reads && state.s3_storage.is_some())
                 .then_some(&fetch_batch as kosha_query::KnnBatchFetch<'_>),
         };
         #[cfg(not(feature = "s3"))]
         let knn_hydration = kosha_query::KnnHydration::default();
-        state.searcher.search_admitted_with_knn_hydration(
-            &ns,
-            searched,
-            effective_query,
-            tombstones,
-            doc_store_hydrator,
-            vector_fetch,
-            hydration.knn_pruned.as_ref(),
-            (!hydration.count_only_segments.is_empty()).then_some(&hydration.count_only_segments),
-            &resolved_synonyms,
-            admission,
-            knn_hydration,
-        )
+        state
+            .searcher
+            .search_admitted_with_knn_hydration(
+                &ns,
+                searched,
+                effective_query,
+                tombstones,
+                doc_store_hydrator,
+                vector_fetch,
+                hydration.knn_pruned.as_ref(),
+                (!hydration.count_only_segments.is_empty())
+                    .then_some(&hydration.count_only_segments),
+                &resolved_synonyms,
+                admission,
+                knn_hydration,
+            )
+            .map(|(result, mut phases)| {
+                phases.query_pool_wait_ms = query_pool_wait_ms;
+                (result, phases)
+            })
     });
     #[cfg(feature = "s3")]
     let hydration = if let Some(late) = offset_fetch.into_inner() {
@@ -18172,6 +18197,10 @@ fn search_post_in(
                 cached: false,
                 s3_rounds: hydration.s3_rounds(),
                 vector_dispatches: phases.knn_mode.map(|_| hydration.vectors.dispatches),
+                knn_exact_fetch_ms: (phases.knn_exact_local_ms > 0.)
+                    .then_some(phases.knn_exact_fetch_ms),
+                knn_exact_local_ms: (phases.knn_exact_local_ms > 0.)
+                    .then_some(phases.knn_exact_local_ms),
                 knn_rescore_ms: phases.knn_global_rescore.then_some(phases.knn_rescore_ms),
                 s3_bytes: hydration.s3_bytes(),
                 fully_cached: search_fully_cached(&hydration, &phases, knn_degraded),
@@ -24299,7 +24328,9 @@ fn log_search_timing(
         + hydrate_ms
         + queue_ms
         + phases.admit_wall_ms
-        + phases.bm25_stats_ms
+        + phases.query_pool_wait_ms
+        // Hybrid requests run planning and corpus stats concurrently.
+        + phases.bm25_stats_ms.max(phases.knn_plan_ms)
         + phases.score_wall_ms
         + phases.materialize_wall_ms
         + phases.knn_rescore_ms;
@@ -24369,6 +24400,13 @@ fn search_timing_line(
     } else {
         String::new()
     };
+    if phases.knn_exact_local_ms > 0. {
+        knn_rescore.push_str(&format!(
+            " knn_exact_candidate_worker_us={} knn_exact_range_worker_us={} knn_exact_windows={} knn_exact_ranges={} knn_exact_fetch_ms={:.1} knn_exact_local_ms={:.1}",
+            phases.knn_exact_candidate_us, phases.knn_exact_range_us,
+            phases.knn_exact_windows, phases.knn_exact_ranges, phases.knn_exact_fetch_ms, phases.knn_exact_local_ms
+        ));
+    }
     if let Some(offsets) = &hydration.knn_offsets {
         knn_rescore.push_str(&format!(
             " knn_offset_segments={} knn_offset_bytes={} knn_offset_ms={:.1}",
@@ -24437,7 +24475,7 @@ fn search_timing_line(
     format!(
         "search timing: ns={} total_ms={:.1} wall_ms={:.1} view_ms={:.1} \
          publication_wait_ms={:.1} hydrate_ms={:.1} hydrate_files={} \
-         hydrate_mb={:.1} queue_ms={:.1} admit_ms={:.1} bm25_stats={} bm25_stats_ms={:.2} \
+         hydrate_mb={:.1} queue_ms={:.1} query_pool_wait_ms={:.1} admit_ms={:.1} bm25_stats={} bm25_stats_ms={:.2} \
          score_ms={:.1} materialize_ms={:.1} opens_cold={} opens_cached={} \
          open_total_ms={:.1} knn_postings={} knn_segments={} knn_centroids={} knn_plan_ms={:.1} knn_plan_exact_centroids={} knn_mode={} knn_exact_vectors={} \
          knn_filtered={} knn_degraded={} hits={} page_gets={} \
@@ -24455,6 +24493,7 @@ fn search_timing_line(
         hydration.files_fetched,
         hydration.bytes_fetched as f64 / (1024.0 * 1024.0),
         queue_ms,
+        phases.query_pool_wait_ms,
         phases.admit_wall_ms,
         phases.bm25_stats.as_str(),
         phases.bm25_stats_ms,
@@ -35297,7 +35336,7 @@ mod tests {
     #[cfg(feature = "s3")]
     #[test]
     fn deferred_knn_cold_bytes_and_page_match() {
-        compare_cold_knn(32, 4, 32, 2);
+        compare_cold_knn(32, 4, 32, 2, false);
     }
 
     #[cfg(feature = "s3")]
@@ -35311,12 +35350,28 @@ mod tests {
             .and_then(|s| s.parse().ok())
             .unwrap_or(2);
         assert!((2..=1536).contains(&dim));
-        compare_cold_knn(776, 60, 41_452, dim);
+        compare_cold_knn(776, 60, 41_452, dim, false);
     }
 
     #[cfg(feature = "s3")]
-    fn compare_cold_knn(segments: usize, k: usize, vectors: usize, dim: usize) {
+    #[test]
+    fn exact_batch_matches_cold_held_and_warm_pages() {
+        compare_cold_knn(12, 4, 384, 768, true);
+    }
+
+    #[cfg(feature = "s3")]
+    #[test]
+    #[ignore = "95-segment synthetic filtered kNN comparison"]
+    fn exact_batch_comparison() {
+        for candidates in [12_834, 7_277] {
+            compare_cold_knn(95, 60, candidates, 768, true);
+        }
+    }
+
+    #[cfg(feature = "s3")]
+    fn compare_cold_knn(segments: usize, k: usize, vectors: usize, dim: usize, exact: bool) {
         use crate::doc_store_fallback_tests::{cold_node, temp_dir, FakeS3};
+        let sparse = exact && segments > 64 && std::env::var_os("KOSHA_BENCH_SPARSE").is_some();
         let ns = "late-ids-compare";
         let bucket = temp_dir(ns);
         let mut manifest = kosha_core::Manifest::empty(1);
@@ -35331,13 +35386,43 @@ mod tests {
                     Field::text("text", format!("document {batch} entry {i}")),
                     Field::keyword("scope", if rank < vectors { "live" } else { "other" }),
                 ];
+                if exact && segments <= 64 {
+                    fields.push(Field::keyword(
+                        "subset",
+                        if batch % 2 == 0 || i < 24 {
+                            "yes"
+                        } else {
+                            "no"
+                        },
+                    ));
+                }
                 if rank < vectors {
                     let mut embedding = vec![0.001; dim];
                     embedding[0] = 1.0;
-                    embedding[1] = rank as f32 * 0.02;
+                    // Exercise equal scores across segments as well.
+                    let score_rank = if exact && segments <= 64 {
+                        rank / 2
+                    } else {
+                        rank
+                    };
+                    embedding[1] = score_rank as f32 * 0.02;
                     fields.push(Field::vector("emb", embedding));
                 }
                 w.add_document(DocumentId(format!("{batch:016x}-{i:016x}")), fields);
+                // More than 64 KiB of rejected vectors between groups defeats
+                // run coalescing, creating thousands of reads across 95 segments.
+                if sparse && rank < vectors && (i + 1) % (if vectors > 10_000 { 4 } else { 3 }) == 0
+                {
+                    for gap in 0..=(64 << 10) / (dim * 4) {
+                        w.add_document(
+                            DocumentId(format!("skip-{batch}-{i}-{gap}")),
+                            vec![
+                                Field::keyword("scope", "other"),
+                                Field::vector("emb", vec![0.1; dim]),
+                            ],
+                        );
+                    }
+                }
             }
             let footer = w.finalize(Default::default()).unwrap();
             manifest.segments.push(kosha_core::ManifestEntry {
@@ -35366,9 +35451,62 @@ mod tests {
         body["knn"]["num_candidates"] = (10 * k).into();
         body["from"] = 1.into();
         body["timings"] = true.into();
+        if sparse {
+            let group = |batch: bool| {
+                let mut state = cold_node(&s3, ns, manifest.clone());
+                state.dashboard = dashboard::Dashboard::new(true);
+                state.batch_exact_reads = batch;
+                state.shared_vector_reads = Some(Default::default());
+                state.defer_knn_metadata = true;
+                state.searcher = Searcher::new(state.data_dir.clone())
+                    .with_knn_exact_policy(20_000, 1.0)
+                    .with_knn_exact_max_bytes(1)
+                    .with_knn_adaptive_exact_max_bytes(96 << 20)
+                    .with_knn_exact_cost_model(false)
+                    .with_rrf_shortlist_hydration_limit(1 << 30, 64 << 10);
+                s3.gets.lock().unwrap().clear();
+                let phrasings = if vectors > 10_000 { 2 } else { 3 };
+                let start = Instant::now();
+                let pages = std::thread::scope(|scope| {
+                    let tasks: Vec<_> = (0..phrasings)
+                        .map(|i| {
+                            let mut q = body.clone();
+                            q["knn"]["vector"][1] = (0.1 * i as f64).into();
+                            let state = &state;
+                            scope.spawn(move || deferred_knn_page(state, &q))
+                        })
+                        .collect();
+                    tasks
+                        .into_iter()
+                        .map(|t| t.join().unwrap())
+                        .collect::<Vec<_>>()
+                });
+                let elapsed = start.elapsed();
+                let gets = s3.gets_ending_with("/doc_vectors.bin").len();
+                let dispatches: Vec<_> = pages
+                    .iter()
+                    .map(|p| p["timings"]["vector_dispatches"].as_u64().unwrap())
+                    .collect();
+                eprintln!("sparse candidates={vectors} phrasings={phrasings} batch={batch} sidecar_gets={gets} dispatches={dispatches:?} elapsed_ms={}",elapsed.as_millis());
+                for page in &pages {
+                    assert_eq!(page["knn_mode"], "exact");
+                    assert_eq!(page["timings"]["knn_exact_local_ms"].is_number(), batch);
+                }
+                let _ = std::fs::remove_dir_all(&state.data_dir);
+                pages
+                    .into_iter()
+                    .map(|mut p| p["results"].take())
+                    .collect::<Vec<_>>()
+            };
+            let control = group(false);
+            assert_eq!(control, group(true));
+            let _ = std::fs::remove_dir_all(&s3.root);
+            return;
+        }
         let run = |defer: bool, batch: bool| {
             let mut state = cold_node(&s3, ns, manifest.clone());
-            state.batch_knn_reads = batch;
+            state.batch_knn_reads = batch && !exact;
+            state.batch_exact_reads = batch && exact;
             if batch && !defer {
                 state.span_writes = Arc::new(span_writes::SpanWriteQueue::new(0, 1 << 24));
                 state.shared_vector_reads = Some(Default::default());
@@ -35376,7 +35514,10 @@ mod tests {
             state.defer_knn_metadata = defer;
             state.dashboard = dashboard::Dashboard::new(true);
             state.searcher = Searcher::new(state.data_dir.clone())
-                .with_knn_exact_policy(0, 0.0)
+                .with_knn_exact_policy(if exact { 20_000 } else { 0 }, 1.0)
+                .with_knn_exact_max_bytes(0)
+                .with_knn_exact_cost_model(false)
+                .with_rrf_shortlist_hydration_limit(1 << 30, 64 << 10)
                 .with_knn_filtered_global_rescore(true);
             s3.gets.lock().unwrap().clear();
             let result = deferred_knn_page(&state, &body);
@@ -35386,16 +35527,29 @@ mod tests {
             let vector_gets = s3.gets_ending_with("/vector.idx").len();
             let dispatches = result["timings"]["vector_dispatches"].as_u64().unwrap() as usize;
             eprintln!("defer={defer} batch={batch} segments={segments} dim={dim} bytes={bytes} gets={gets} offsets={offsets} vector_gets={vector_gets} dispatches={dispatches} rescore_ms={} ms={}", result["timings"]["knn_rescore_ms"], result["timings"]["total_ms"]);
-            assert_eq!(vector_gets, segments);
+            if exact {
+                let sidecar = s3.gets_ending_with("/doc_vectors.bin").len();
+                eprintln!("exact candidates={vectors} sidecar_gets={sidecar} score_ms={} fetch_ms={} local_ms={}", result["timings"]["score_ms"],result["timings"]["knn_exact_fetch_ms"],result["timings"]["knn_exact_local_ms"]);
+                assert_eq!(vector_gets, 0);
+                assert!(sidecar >= segments);
+                assert_eq!(result["timings"]["knn_exact_local_ms"].is_number(), batch);
+            } else {
+                assert_eq!(vector_gets, segments);
+            }
             assert_eq!(
                 dispatches,
-                if batch {
+                if batch && exact {
+                    let per_window = (32 << 20) / (vectors.div_ceil(segments) * dim * 4);
+                    segments.div_ceil(per_window.min(256))
+                } else if batch {
                     segments.div_ceil(64)
                 } else {
                     segments
                 }
             );
-            assert_eq!(offsets, if defer { k } else { segments });
+            if !exact {
+                assert_eq!(offsets, if defer { k } else { segments });
+            }
             assert_eq!(result["total_hits"], k);
             assert_eq!(result["results"].as_array().unwrap().len(), k - 1);
             if batch && defer {
@@ -35403,9 +35557,39 @@ mod tests {
                 assert_eq!(repeat["results"], result["results"]);
                 assert_eq!(repeat["timings"]["vector_dispatches"], 0);
                 assert_eq!(s3.gets_ending_with("/vector.idx").len(), vector_gets);
+                if exact {
+                    let mut none = body.clone();
+                    none["knn"]["filter"]["term"]["scope"] = "absent".into();
+                    let empty = deferred_knn_page(&state, &none);
+                    assert_eq!(empty["total_hits"], 0);
+                    assert_eq!(empty["timings"]["vector_dispatches"], 0);
+                }
             }
+            let _ = std::fs::remove_dir_all(&state.data_dir);
             (result["results"].clone(), bytes)
         };
+        if exact && segments <= 64 {
+            let mixed = |batch| {
+                let mut state = cold_node(&s3, ns, manifest.clone());
+                state.dashboard = dashboard::Dashboard::new(true);
+                state.batch_exact_reads = batch;
+                state.batch_knn_reads = true;
+                state.defer_knn_metadata = true;
+                state.searcher = Searcher::new(state.data_dir.clone())
+                    .with_knn_exact_policy(24, 1.0)
+                    .with_knn_exact_max_bytes(0)
+                    .with_knn_exact_cost_model(false)
+                    .with_knn_filtered_global_rescore(true);
+                let mut q = body.clone();
+                q["filter"] = serde_json::json!({"term":{"subset":"yes"}});
+                let result = deferred_knn_page(&state, &q);
+                assert_eq!(result["knn_mode"], "mixed");
+                assert_eq!(result["timings"]["knn_exact_local_ms"].is_number(), batch);
+                let _ = std::fs::remove_dir_all(&state.data_dir);
+                result["results"].clone()
+            };
+            assert_eq!(mixed(false), mixed(true));
+        }
         let (control, before) = run(false, false);
         let (deferred, after) = run(true, false);
         let (batched, batched_bytes) = run(true, true);
@@ -35418,6 +35602,7 @@ mod tests {
             assert_eq!(held_bytes, before);
         }
         assert!(after < before, "{after} >= {before}");
+        let _ = std::fs::remove_dir_all(&s3.root);
     }
 
     #[cfg(feature = "s3")]
