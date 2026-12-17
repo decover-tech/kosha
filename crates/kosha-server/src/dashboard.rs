@@ -75,6 +75,12 @@ pub struct SearchTimings {
     /// postings, kNN postings, page documents). Same figure as `s3_rounds`
     /// on the `search timing:` log line.
     pub s3_rounds: u64,
+    /// Bounded range-fetch calls for vector data, each issuing one or more GETs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vector_dispatches: Option<u64>,
+    /// Candidate probing and global rescoring, including vector hydration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub knn_rescore_ms: Option<f64>,
     /// Bytes this search pulled from S3. Same figure as `s3_bytes` on the
     /// `search timing:` log line.
     pub s3_bytes: u64,

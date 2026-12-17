@@ -144,6 +144,17 @@ pub type DocStoreHydrator<'a> = Option<&'a dyn Fn(&[PageSegment<'_>])>;
 /// The caller holds the same disk pins and hydration budget as for scoring.
 pub type KnnOffsetsHydrator<'a> = &'a dyn Fn(&[&SegmentReader]) -> Result<(), KoshaError>;
 
+/// Fetch one bounded window of independent initial posting reads. Keep
+/// any bytes that could not be queued alive until all probes finish.
+pub type KnnBatchFetch<'a> =
+    &'a dyn Fn(&[kosha_segment::KnnPostingRead]) -> kosha_segment::span_cache::SpanHolds;
+
+#[derive(Clone, Copy, Default)]
+pub struct KnnHydration<'a> {
+    pub offsets: Option<KnnOffsetsHydrator<'a>>,
+    pub postings: Option<KnnBatchFetch<'a>>,
+}
+
 /// Only plain vector ranking can postpone the ID tie break until global
 /// reduction. Check both filters: IDs need offsets and token predicates
 /// need the inverted index. Keep all other query shapes on the full path.
@@ -10374,21 +10385,22 @@ impl Searcher {
     /// unchanged, since fusion keeps only the best `min(k,
     /// rank_window_size)` vector hits of the namespace.
     #[allow(clippy::too_many_arguments)]
-    fn knn_global_rescore(
+    fn knn_global_rescore<'m>(
         &self,
         namespace: &NamespaceId,
-        manifest: &Manifest,
+        manifest: &'m Manifest,
         query: &SearchQuery,
         knn: &kosha_core::KnnQuery,
         pruned: &KnnPrunedSegments,
         plan: &KnnPlan,
         filter_keys: &FilterKeys,
         tombstones: Option<
-            &std::collections::HashMap<kosha_core::SegmentId, std::collections::HashSet<u32>>,
+            &'m std::collections::HashMap<kosha_core::SegmentId, std::collections::HashSet<u32>>,
         >,
         permit: &AdmissionPermit,
         open_stats: &OpenStatsCollector,
         vector_fetch: Option<VectorSpanFetch<'_>>,
+        batch_fetch: Option<KnnBatchFetch<'_>>,
     ) -> Result<GlobalKnnOutcome, KoshaError> {
         // The same per-segment depth the scoring pass would ask for
         // (`limit_per` never reaches here: see the gate in `search_inner`).
@@ -10425,132 +10437,206 @@ impl Searcher {
             std::sync::Mutex::new(Vec::new());
         #[cfg(test)]
         let test_skip: HashSet<String> = GLOBAL_RESCORE_SKIP.with(|skip| skip.borrow().clone());
-        let probed: Vec<(
-            &kosha_core::SegmentId,
-            Arc<TrackedSegment>,
-            kosha_segment::KnnCandidates,
-        )> = manifest
-            .segments
-            .par_iter()
-            .with_min_len(segment_batch_size(manifest.segments.len()))
-            .filter(|entry| pruned.is_empty() || !pruned.contains(&entry.segment_id))
-            // Planned exact (#252): the scoring pass scores every passing
-            // vector there. Leaving them out of the global bound only
-            // lowers it, which prunes less, never wrongly.
-            .filter(|entry| !plan.exact_segments.contains(&entry.segment_id))
-            .filter_map(|entry| {
-                #[cfg(test)]
-                if test_skip.contains(&entry.segment_id.0) {
-                    return None;
-                }
-                // The scoring pass's own pre-open pruning (`score_segment`):
-                // a segment the filters rule out by its manifest time range
-                // or footer blooms is never opened, so its vector files are
-                // not needed locally (and may not be hydrated).
-                if query.has_prunable_filter()
-                    && query.manifest_entry_pruned_by_range(manifest.effective_time_field(), entry)
-                {
-                    return None;
-                }
-                let seg_dir = manifest.segment_dir(&self.data_dir, namespace, &entry.segment_id);
-                if query.has_prunable_filter() {
-                    let footer = manifest.footer_or_read(&entry.segment_id, || {
-                        SegmentReader::read_footer(&seg_dir).ok()
-                    });
-                    if footer
-                        .as_deref()
-                        .is_some_and(|footer| !query.segment_may_match_filters(footer))
-                    {
-                        return None;
-                    }
-                }
-                if !seg_dir.exists() {
-                    return None;
-                }
-                let reader = self
-                    .open_segment_lazy(
-                        &namespace.0,
-                        &entry.segment_id.0,
-                        seg_dir,
-                        true,
-                        !filter_keys.defer_knn_metadata,
-                        !filter_keys.defer_knn_metadata,
-                        manifest.segment_footer_arc(&entry.segment_id),
-                        Some(permit),
-                        Some(open_stats),
-                    )
-                    .ok()?;
-                if segment_embedding_model_mismatch(reader.footer(), knn) {
-                    return None;
-                }
-                let index = reader.vector_field(&knn.field).ok()??;
-                if (strict && !index.has_strict_cosine_bounds())
-                    || !index.has_lazy_index()
-                    || index.dim().is_some_and(|d| d != knn.vector.len())
-                {
-                    return None;
-                }
-                let dead = tombstones
-                    .and_then(|t| t.get(&entry.segment_id))
-                    .filter(|seqs| !seqs.is_empty());
-                // The documents the scoring pass would accept: the
-                // top-level filter, `knn.filter`, and not deleted. The sets
-                // are the segment's cached ones (`TrackedSegment::filter_set`),
-                // which the kNN plan and the scoring pass also use. An
-                // unreadable filter leaves the segment to the scoring pass,
-                // which fails it with the same error.
-                let filter_set = match (&query.filter, &filter_keys.query) {
-                    (Some(clause), Some(key)) => Some(reader.filter_set(key, clause).ok()?),
-                    _ => None,
-                };
-                let knn_filter_set = match (&knn.filter, &filter_keys.knn) {
-                    (Some(clause), Some(key)) => Some(reader.filter_set(key, clause).ok()?),
-                    _ => None,
-                };
-                if (filter_set.is_some() || knn_filter_set.is_some())
-                    && knn_passing_count(
-                        filter_set.as_deref(),
-                        knn_filter_set.as_deref(),
-                        dead,
-                        reader.doc_count(),
-                    ) == 0
-                {
-                    // A probe that refills until `k` pass would walk every
-                    // posting here to find none.
-                    nothing_passes
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(&entry.segment_id);
-                    return None;
-                }
-                let accept = |doc_seq: u32| {
-                    filter_set.as_ref().is_none_or(|set| set.contains(doc_seq))
-                        && knn_filter_set
-                            .as_ref()
-                            .is_none_or(|set| set.contains(doc_seq))
-                        && dead.is_none_or(|seqs| !seqs.contains(&doc_seq))
-                };
-                let restricted = dead.is_some() || filter_set.is_some() || knn_filter_set.is_some();
-                let accept_dyn: Option<kosha_segment::KnnAccept<'_>> =
-                    if restricted { Some(&accept) } else { None };
-                let (found, scan) = kosha_segment::with_knn_scan_stats(|| {
-                    reader.knn_candidates_fetching(
-                        &knn.field,
-                        &knn.vector,
-                        fetch_k,
-                        budget_for(&entry.segment_id),
-                        accept_dyn,
-                        vector_fetch,
-                    )
+        struct Prepared<'a> {
+            id: &'a kosha_core::SegmentId,
+            reader: Arc<TrackedSegment>,
+            filter_set: Option<Arc<DocSet>>,
+            knn_filter_set: Option<Arc<DocSet>>,
+            dead: Option<&'a HashSet<u32>>,
+        }
+        let prepare = |entry: &'m ManifestEntry| {
+            // Exact segments are scored separately and never need a probe.
+            if pruned.contains(&entry.segment_id) || plan.exact_segments.contains(&entry.segment_id)
+            {
+                return None;
+            }
+            #[cfg(test)]
+            if test_skip.contains(&entry.segment_id.0) {
+                return None;
+            }
+            // The scoring pass's own pre-open pruning (`score_segment`):
+            // a segment the filters rule out by its manifest time range
+            // or footer blooms is never opened, so its vector files are
+            // not needed locally (and may not be hydrated).
+            if query.has_prunable_filter()
+                && query.manifest_entry_pruned_by_range(manifest.effective_time_field(), entry)
+            {
+                return None;
+            }
+            let seg_dir = manifest.segment_dir(&self.data_dir, namespace, &entry.segment_id);
+            if query.has_prunable_filter() {
+                let footer = manifest.footer_or_read(&entry.segment_id, || {
+                    SegmentReader::read_footer(&seg_dir).ok()
                 });
-                open_stats.add_knn_scan(&scan);
-                let found = found?.ok()?;
-                open_stats
-                    .knn_postings
-                    .fetch_add(found.postings, Ordering::Relaxed);
-                Some((&entry.segment_id, reader, found))
+                if footer
+                    .as_deref()
+                    .is_some_and(|footer| !query.segment_may_match_filters(footer))
+                {
+                    return None;
+                }
+            }
+            if !seg_dir.exists() {
+                return None;
+            }
+            let reader = self
+                .open_segment_lazy(
+                    &namespace.0,
+                    &entry.segment_id.0,
+                    seg_dir,
+                    true,
+                    !filter_keys.defer_knn_metadata,
+                    !filter_keys.defer_knn_metadata,
+                    manifest.segment_footer_arc(&entry.segment_id),
+                    Some(permit),
+                    Some(open_stats),
+                )
+                .ok()?;
+            if segment_embedding_model_mismatch(reader.footer(), knn) {
+                return None;
+            }
+            let index = reader.vector_field(&knn.field).ok()??;
+            if (strict && !index.has_strict_cosine_bounds())
+                || !index.has_lazy_index()
+                || index.dim().is_some_and(|d| d != knn.vector.len())
+            {
+                return None;
+            }
+            let dead = tombstones
+                .and_then(|t| t.get(&entry.segment_id))
+                .filter(|seqs| !seqs.is_empty());
+            // The documents the scoring pass would accept: the
+            // top-level filter, `knn.filter`, and not deleted. The sets
+            // are the segment's cached ones (`TrackedSegment::filter_set`),
+            // which the kNN plan and the scoring pass also use. An
+            // unreadable filter leaves the segment to the scoring pass,
+            // which fails it with the same error.
+            let filter_set = match (&query.filter, &filter_keys.query) {
+                (Some(clause), Some(key)) => Some(reader.filter_set(key, clause).ok()?),
+                _ => None,
+            };
+            let knn_filter_set = match (&knn.filter, &filter_keys.knn) {
+                (Some(clause), Some(key)) => Some(reader.filter_set(key, clause).ok()?),
+                _ => None,
+            };
+            if (filter_set.is_some() || knn_filter_set.is_some())
+                && knn_passing_count(
+                    filter_set.as_deref(),
+                    knn_filter_set.as_deref(),
+                    dead,
+                    reader.doc_count(),
+                ) == 0
+            {
+                // A probe that refills until `k` pass would walk every
+                // posting here to find none.
+                nothing_passes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(&entry.segment_id);
+                return None;
+            }
+            Some(Prepared {
+                id: &entry.segment_id,
+                reader,
+                filter_set,
+                knn_filter_set,
+                dead,
             })
-            .collect();
+        };
+        let probe = |input: Prepared<'m>, fetch: Option<VectorSpanFetch<'_>>| {
+            let Prepared {
+                id,
+                reader,
+                filter_set,
+                knn_filter_set,
+                dead,
+            } = input;
+            let accept = |doc_seq: u32| {
+                filter_set.as_ref().is_none_or(|set| set.contains(doc_seq))
+                    && knn_filter_set
+                        .as_ref()
+                        .is_none_or(|set| set.contains(doc_seq))
+                    && dead.is_none_or(|seqs| !seqs.contains(&doc_seq))
+            };
+            let restricted = dead.is_some() || filter_set.is_some() || knn_filter_set.is_some();
+            let accept_dyn: Option<kosha_segment::KnnAccept<'_>> =
+                if restricted { Some(&accept) } else { None };
+            let (found, scan) = kosha_segment::with_knn_scan_stats(|| {
+                reader.knn_candidates_fetching(
+                    &knn.field,
+                    &knn.vector,
+                    fetch_k,
+                    budget_for(id),
+                    accept_dyn,
+                    fetch,
+                )
+            });
+            open_stats.add_knn_scan(&scan);
+            let found = found?.ok()?;
+            open_stats
+                .knn_postings
+                .fetch_add(found.postings, Ordering::Relaxed);
+            Some((id, reader, found))
+        };
+
+        // Keep manifest order through both parallel passes. Limit live filters,
+        // disk pins and unqueued response bytes to one window at a time.
+        const WINDOW: usize = 64;
+        let entries = &manifest.segments;
+        let mut probed = Vec::new();
+        if let (Some(batch), Some(single)) = (batch_fetch, vector_fetch) {
+            for window in entries.chunks(WINDOW) {
+                permit.check_deadline("before kNN posting batch")?;
+                let inputs: Vec<_> = window
+                    .par_iter()
+                    .with_min_len(segment_batch_size(window.len()))
+                    .filter_map(prepare)
+                    .collect();
+                let reads: Vec<_> = inputs
+                    .par_iter()
+                    .filter_map(|input| {
+                        let restricted =
+                            input.filter_set.is_some() || input.knn_filter_set.is_some();
+                        input
+                            .reader
+                            .initial_knn_read(&knn.field, budget_for(input.id), restricted)
+                    })
+                    .collect();
+                permit.check_deadline("after planning kNN posting batch")?;
+                let held = if reads.is_empty() {
+                    kosha_segment::span_cache::SpanHolds::new()
+                } else {
+                    batch(&reads)
+                };
+                // Queued spans are visible to the usual prefetch. When the
+                // queue fills, only this window owns the returned bytes.
+                let remaining = |seg: &Path, file: &str, ranges: &[(u64, u64)]| {
+                    let missing: Vec<_> = ranges
+                        .iter()
+                        .copied()
+                        .filter(|&(s, e)| !held.covers(seg, file, s, e))
+                        .collect();
+                    if missing.is_empty() {
+                        kosha_segment::span_cache::SpanHolds::new()
+                    } else {
+                        single(seg, file, &missing)
+                    }
+                };
+                let fetch: VectorSpanFetch<'_> = if held.is_empty() { single } else { &remaining };
+                probed.par_extend(
+                    inputs
+                        .into_par_iter()
+                        .filter_map(|input| probe(input, Some(fetch))),
+                );
+            }
+        } else {
+            probed.par_extend(
+                entries
+                    .par_iter()
+                    .with_min_len(segment_batch_size(entries.len()))
+                    .filter_map(prepare)
+                    .filter_map(|input| probe(input, vector_fetch)),
+            );
+        }
 
         // 2. The global k-th lower bound.
         let all: Vec<kosha_segment::KnnCandidate> = probed
@@ -15896,7 +15982,7 @@ impl Searcher {
             out_aggs,
             synonyms,
             None,
-            None,
+            KnnHydration::default(),
         )
     }
 
@@ -16093,7 +16179,7 @@ impl Searcher {
         synonyms: &ResolvedSynonyms,
         admission: SearchAdmission,
     ) -> Result<(SearchResult, SearchPhaseStats), KoshaError> {
-        self.search_admitted_with_knn_offsets(
+        self.search_admitted_with_knn_hydration(
             namespace,
             manifest,
             query,
@@ -16104,14 +16190,13 @@ impl Searcher {
             count_only_segments,
             synonyms,
             admission,
-            None,
+            KnnHydration::default(),
         )
     }
 
-    /// Like [`Self::search_admitted`], with document metadata deferred until
-    /// the global score cutoff is known for [`can_defer_knn_metadata`] queries.
+    /// Admitted search with independent optional kNN hydration optimizations.
     #[allow(clippy::too_many_arguments)]
-    pub fn search_admitted_with_knn_offsets(
+    pub fn search_admitted_with_knn_hydration(
         &self,
         namespace: &NamespaceId,
         manifest: &Manifest,
@@ -16123,7 +16208,7 @@ impl Searcher {
         count_only_segments: Option<&HashSet<kosha_core::SegmentId>>,
         synonyms: &ResolvedSynonyms,
         admission: SearchAdmission,
-        offsets: Option<KnnOffsetsHydrator<'_>>,
+        knn_hydration: KnnHydration<'_>,
     ) -> Result<(SearchResult, SearchPhaseStats), KoshaError> {
         self.search_inner_admitted(
             namespace,
@@ -16137,7 +16222,7 @@ impl Searcher {
             None,
             synonyms,
             Some(admission),
-            offsets,
+            knn_hydration,
         )
     }
 
@@ -16155,7 +16240,7 @@ impl Searcher {
         out_aggs: Option<&mut HashMap<String, AggregationState>>,
         synonyms: &ResolvedSynonyms,
         admission: Option<SearchAdmission>,
-        offsets: Option<KnnOffsetsHydrator<'_>>,
+        knn_hydration: KnnHydration<'_>,
     ) -> Result<(SearchResult, SearchPhaseStats), KoshaError> {
         let _execution = SearchExecution::enter();
         // Out-of-range BM25 parameters are a client error, not something
@@ -16219,7 +16304,7 @@ impl Searcher {
             count_only_segments,
             Some(&mut raw_aggs),
             synonyms,
-            offsets.filter(|_| can_defer_knn_metadata(query)),
+            knn_hydration,
         )?;
         stats.admit_wall_ms = admit_wall_ms;
         let started = Instant::now();
@@ -16585,7 +16670,7 @@ impl Searcher {
         count_only_segments: Option<&HashSet<kosha_core::SegmentId>>,
         out_aggs: Option<&mut HashMap<String, AggregationState>>,
         synonyms: &ResolvedSynonyms,
-        offsets: Option<KnnOffsetsHydrator<'_>>,
+        knn_hydration: KnnHydration<'_>,
     ) -> Result<(Vec<HitCandidate>, SearchResult, SearchPhaseStats), KoshaError> {
         if let Some(subqueries) = query.rrf_subqueries() {
             let rrf = query
@@ -16623,7 +16708,7 @@ impl Searcher {
                             None,
                             None,
                             synonyms,
-                            None,
+                            KnnHydration::default(),
                         )
                     })
                     .collect::<Result<Vec<_>, _>>()?
@@ -16643,7 +16728,7 @@ impl Searcher {
                             None,
                             None,
                             synonyms,
-                            None,
+                            KnnHydration::default(),
                         )
                     })
                     .collect::<Result<Vec<_>, _>>()?
@@ -16923,6 +17008,9 @@ impl Searcher {
 
         let open_stats = OpenStatsCollector::default();
         let mut filter_keys = FilterKeys::for_query(query);
+        let offsets = knn_hydration
+            .offsets
+            .filter(|_| can_defer_knn_metadata(query));
         filter_keys.defer_knn_metadata = offsets.is_some();
 
         // ── global kNN probe budget ────────────────────────────────────
@@ -17070,6 +17158,7 @@ impl Searcher {
                     permit,
                     &open_stats,
                     vector_fetch,
+                    knn_hydration.postings,
                 )?;
                 // Nothing to decide (every segment planned exact, e.g.
                 // `knn.exact`, or pruned): not reported as a global pass.

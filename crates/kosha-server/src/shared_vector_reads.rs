@@ -117,7 +117,7 @@ impl Waiter {
 mod tests {
     use super::*;
     use crate::cold_read_plan::RangeFetcher;
-    use crate::posting_spans::fetch_file_spans;
+    use crate::posting_spans::{fetch_file_spans, FileSpans};
     use crate::span_writes::SpanWriteQueue;
     use kosha_core::KoshaError;
     use kosha_segment::{span_cache::SpanIndex, DOC_VECTORS_FILE};
@@ -139,15 +139,20 @@ mod tests {
             let writes = SpanWriteQueue::new(0, 1024);
             let fetch = |ranges: &[(u64, u64)], store: &dyn RangeFetcher| {
                 fetch_file_spans(
-                    "tenant/ns/seg",
-                    dir,
-                    DOC_VECTORS_FILE,
-                    ranges,
+                    &[FileSpans {
+                        rel: "tenant/ns/seg".into(),
+                        segment_dir: dir,
+                        file: DOC_VECTORS_FILE,
+                        ranges,
+                    }],
                     0,
                     store,
                     &writes,
                     Some(&registry),
                 )
+                .0
+                .pop()
+                .unwrap()
             };
             // Pause the first GET until the second query is fetching its
             // disjoint range. Both queries need [0,8), one via two runs.

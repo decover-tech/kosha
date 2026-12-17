@@ -101,6 +101,15 @@ impl SpanHolds {
         self.0.iter().map(|p| p.bytes.len() as u64).sum()
     }
 
+    /// A full write queue leaves these bytes readable only for the owner.
+    /// They deliberately do not count as cached in SpanIndex::covers.
+    pub fn covers(&self, segment_dir: &Path, file: &str, start: u64, end: u64) -> bool {
+        let dir = spans_dir(segment_dir, file);
+        self.0
+            .iter()
+            .any(|p| p.dir() == dir && p.start() <= start && p.end() >= end)
+    }
+
     pub fn append(&mut self, other: &mut SpanHolds) {
         self.0.append(&mut other.0);
     }

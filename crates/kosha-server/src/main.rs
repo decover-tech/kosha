@@ -480,6 +480,8 @@ struct AppState {
     shared_vector_reads: Option<shared_vector_reads::SharedVectorReads>,
     #[cfg(feature = "s3")]
     defer_knn_metadata: bool,
+    #[cfg(feature = "s3")]
+    batch_knn_reads: bool,
     /// Namespaces waiting for a background flush and publication (#785),
     /// drained by `KOSHA_FLUSH_WORKERS` threads.
     flush_queue: bg_flush::FlushQueue,
@@ -3539,6 +3541,13 @@ impl AppState {
             #[cfg(feature = "s3")]
             defer_knn_metadata: matches!(
                 std::env::var("KOSHA_KNN_DEFER_METADATA")
+                    .as_deref()
+                    .map(str::trim),
+                Ok("1" | "true" | "on")
+            ),
+            #[cfg(feature = "s3")]
+            batch_knn_reads: matches!(
+                std::env::var("KOSHA_KNN_BATCH_READS")
                     .as_deref()
                     .map(str::trim),
                 Ok("1" | "true" | "on")
@@ -10188,71 +10197,100 @@ impl AppState {
         request: &Arc<RequestHydration>,
         rid: &str,
     ) -> (posting_spans::PostingFetchStats, SpanHolds) {
-        let mut stats = posting_spans::PostingFetchStats::default();
+        self.hydrate_span_files([(seg, file, ranges)], request, rid)
+    }
+
+    #[cfg(feature = "s3")]
+    fn hydrate_span_files<'a>(
+        &self,
+        reads: impl IntoIterator<Item = (&'a Path, &'a str, &'a [(u64, u64)])>,
+        request: &Arc<RequestHydration>,
+        rid: &str,
+    ) -> (posting_spans::PostingFetchStats, SpanHolds) {
+        let mut total = posting_spans::PostingFetchStats::default();
+        let mut held = SpanHolds::new();
         let Some(ref s3) = self.s3_storage else {
-            return (stats, SpanHolds::new());
+            return (total, held);
         };
-        let Some(rel) = seg
-            .strip_prefix(&self.data_dir)
-            .ok()
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-        else {
-            return (stats, SpanHolds::new());
-        };
+        let files: Vec<_> = reads
+            .into_iter()
+            .filter_map(|(segment_dir, file, ranges)| {
+                let rel = segment_dir
+                    .strip_prefix(&self.data_dir)
+                    .ok()?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                Some(posting_spans::FileSpans {
+                    rel,
+                    segment_dir,
+                    file,
+                    ranges,
+                })
+            })
+            .collect();
         let fetcher = doc_spans::S3RangeFetcher {
             s3,
             concurrency: self.ranged_get_concurrency,
             budget: &self.hydration_budget,
             request,
         };
-        let o = posting_spans::fetch_file_spans(
-            &rel,
-            seg,
-            file,
-            ranges,
+        let (outcomes, dispatches) = posting_spans::fetch_file_spans(
+            &files,
             self.posting_span_hydrator.coalesce_gap(),
             &fetcher,
             &self.span_writes,
-            self.shared_vector_reads
-                .as_ref()
-                .filter(|_| file != kosha_segment::TIER_TAIL_FILE),
+            self.shared_vector_reads.as_ref().filter(|_| {
+                files
+                    .iter()
+                    .all(|f| f.file != kosha_segment::TIER_TAIL_FILE)
+            }),
         );
-        // The physical GET counts once. The cold bytes must still fit
-        // every participating request's hydration ceiling.
-        stats.shared_shed = o.shared_bytes > 0 && !request.charge(o.shared_bytes);
-        stats.shared_gets = o.shared_gets;
-        stats.shared_bytes = o.shared_bytes;
-        stats.rounds = u64::from(o.gets > 0);
-        stats.ranged_gets = o.gets;
-        stats.ranged_bytes = o.bytes;
-        // A failed range of `doc_vectors.bin` (only global rescoring, #381,
-        // asks for those) is NOT retried as the whole file: that is the
-        // full-precision sidecar the codes-only tier exists to keep remote,
-        // as large as the f32 vector index itself (1.9-2.7 GB per compacted
-        // segment on staging). The pass reports the vectors it could not
-        // read as unavailable (and the segment degraded) instead.
-        let error = o.error.as_deref().unwrap_or_default();
-        if o.failed && file == kosha_segment::TIER_TAIL_FILE {
-            eprintln!(
-                "WARN: ranged read of {}/{file} failed ({error}){rid}",
-                seg.display()
-            );
-        } else if o.failed && file != kosha_segment::DOC_VECTORS_FILE {
-            request.note_range_fallback();
-            let (files, bytes) = self.ensure_files_local(&[seg.to_path_buf()], file, request);
-            stats.rounds += 1;
-            stats.whole_files = files as u64;
-            stats.whole_bytes = bytes;
-            log_ranged_fallback(seg, file, 1, error, bytes, rid);
-        } else if o.failed {
-            eprintln!(
-                "WARN: ranged read of {}/{file} failed ({error}); not fetching the whole \
+        total.dispatches = dispatches;
+        for (f, o) in files.into_iter().zip(outcomes) {
+            let seg = f.segment_dir;
+            let file = f.file;
+            // The physical GET counts once. The cold bytes must still fit
+            // every participating request's hydration ceiling.
+            let mut stats = posting_spans::PostingFetchStats {
+                shared_shed: o.shared_bytes > 0 && !request.charge(o.shared_bytes),
+                shared_gets: o.shared_gets,
+                shared_bytes: o.shared_bytes,
+                rounds: u64::from(o.gets > 0),
+                ranged_gets: o.gets,
+                ranged_bytes: o.bytes,
+                ..Default::default()
+            };
+            // A failed range of `doc_vectors.bin` (only global rescoring, #381,
+            // asks for those) is NOT retried as the whole file: that is the
+            // full-precision sidecar the codes-only tier exists to keep remote,
+            // as large as the f32 vector index itself (1.9-2.7 GB per compacted
+            // segment on staging). The pass reports the vectors it could not
+            // read as unavailable (and the segment degraded) instead.
+            let error = o.error.as_deref().unwrap_or_default();
+            if o.failed && file == kosha_segment::TIER_TAIL_FILE {
+                eprintln!(
+                    "WARN: ranged read of {}/{file} failed ({error}){rid}",
+                    seg.display()
+                );
+            } else if o.failed && file != kosha_segment::DOC_VECTORS_FILE {
+                request.note_range_fallback();
+                let (files, bytes) = self.ensure_files_local(&[seg.to_path_buf()], file, request);
+                stats.rounds += 1;
+                stats.whole_files = files as u64;
+                stats.whole_bytes = bytes;
+                log_ranged_fallback(seg, file, 1, error, bytes, rid);
+            } else if o.failed {
+                eprintln!(
+                    "WARN: ranged read of {}/{file} failed ({error}); not fetching the whole \
                  file, its vectors are reported unavailable{rid}",
-                seg.display()
-            );
+                    seg.display()
+                );
+            }
+            total.add(&stats);
+            held.extend([o.held]);
         }
-        self.posting_reads.record(&stats);
-        (stats, o.held)
+        self.posting_reads.record(&total);
+        (total, held)
     }
 
     /// Start the worker threads that write fetched spans into the span cache
@@ -17898,6 +17936,27 @@ fn search_post_in(
     #[cfg(not(feature = "s3"))]
     let vector_fetch: Option<kosha_query::VectorSpanFetch<'_>> = None;
 
+    #[cfg(feature = "s3")]
+    let fetch_batch = |reads: &[kosha_segment::KnnPostingRead]| {
+        let (stats, held) = state.hydrate_span_files(
+            reads.iter().map(|r| {
+                (
+                    r.segment_dir.as_path(),
+                    r.file.as_str(),
+                    r.ranges.as_slice(),
+                )
+            }),
+            &hydration_request,
+            &rid,
+        );
+        let mut totals = vector_fetch_stats.lock().unwrap();
+        // The windows run sequentially, unlike the parallel single-file probes.
+        let rounds = totals.rounds + stats.rounds;
+        totals.add(&stats);
+        totals.rounds = rounds;
+        held
+    };
+
     // Deferred kNN IDs reuse the regular single-flight fetch, including
     // offsets validation, legacy full-store fallback and request accounting.
     #[cfg(feature = "s3")]
@@ -17952,11 +18011,15 @@ fn search_post_in(
         #[cfg(not(feature = "s3"))]
         let doc_store_hydrator: DocStoreHydrator<'_> = None;
         #[cfg(feature = "s3")]
-        let offsets =
-            defer_knn_metadata.then_some(&fetch_offsets as kosha_query::KnnOffsetsHydrator<'_>);
+        let knn_hydration = kosha_query::KnnHydration {
+            offsets: defer_knn_metadata
+                .then_some(&fetch_offsets as kosha_query::KnnOffsetsHydrator<'_>),
+            postings: (state.batch_knn_reads && state.s3_storage.is_some())
+                .then_some(&fetch_batch as kosha_query::KnnBatchFetch<'_>),
+        };
         #[cfg(not(feature = "s3"))]
-        let offsets = None;
-        state.searcher.search_admitted_with_knn_offsets(
+        let knn_hydration = kosha_query::KnnHydration::default();
+        state.searcher.search_admitted_with_knn_hydration(
             &ns,
             searched,
             effective_query,
@@ -17967,7 +18030,7 @@ fn search_post_in(
             (!hydration.count_only_segments.is_empty()).then_some(&hydration.count_only_segments),
             &resolved_synonyms,
             admission,
-            offsets,
+            knn_hydration,
         )
     });
     #[cfg(feature = "s3")]
@@ -18102,6 +18165,8 @@ fn search_post_in(
                 aggregations: phases.aggregations,
                 cached: false,
                 s3_rounds: hydration.s3_rounds(),
+                vector_dispatches: phases.knn_mode.map(|_| hydration.vectors.dispatches),
+                knn_rescore_ms: phases.knn_global_rescore.then_some(phases.knn_rescore_ms),
                 s3_bytes: hydration.s3_bytes(),
                 fully_cached: search_fully_cached(&hydration, &phases, knn_degraded),
                 knn_postings: phases.knn_mode.map(|_| phases.knn_postings_probed),
@@ -24372,7 +24437,7 @@ fn search_timing_line(
          knn_filtered={} knn_degraded={} hits={} page_gets={} \
          page_ranged_kb={:.1} page_whole_files={} page_whole_mb={:.1} s3_rounds={} \
          s3_bytes={} postings_gets={} postings_ranged_kb={:.1} postings_whole_files={} \
-         postings_whole_mb={:.1} vector_gets={} vector_ranged_kb={:.1} \
+         postings_whole_mb={:.1} vector_gets={} vector_dispatches={} vector_ranged_kb={:.1} \
          vector_whole_files={} wand_segments_considered={} wand_segments_scored={} \
          wand_segments_skipped={} wand_segments_no_terms={} wand_ceiling_opens={}{}{}{}{}{}",
         ns.0,
@@ -24415,6 +24480,7 @@ fn search_timing_line(
         hydration.postings.whole_files,
         hydration.postings.whole_bytes as f64 / (1024.0 * 1024.0),
         hydration.vectors.ranged_gets,
+        hydration.vectors.dispatches,
         hydration.vectors.ranged_bytes as f64 / 1024.0,
         hydration.vectors.whole_files,
         // The namespace-wide top-k floor (#248): segments it was used
@@ -35225,18 +35291,25 @@ mod tests {
     #[cfg(feature = "s3")]
     #[test]
     fn deferred_knn_cold_bytes_and_page_match() {
-        compare_cold_knn(32, 4, 32);
+        compare_cold_knn(32, 4, 32, 2);
     }
 
     #[cfg(feature = "s3")]
     #[test]
     #[ignore = "large synthetic cold object-store benchmark"]
     fn bench_deferred_knn_many_segments() {
-        compare_cold_knn(776, 60, 41_452);
+        // Use 1536 to match the original vector payload, or 2 for the
+        // small fixture used by the deferred-metadata benchmark.
+        let dim = std::env::var("KOSHA_BENCH_VECTOR_DIM")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(2);
+        assert!((2..=1536).contains(&dim));
+        compare_cold_knn(776, 60, 41_452, dim);
     }
 
     #[cfg(feature = "s3")]
-    fn compare_cold_knn(segments: usize, k: usize, vectors: usize) {
+    fn compare_cold_knn(segments: usize, k: usize, vectors: usize, dim: usize) {
         use crate::doc_store_fallback_tests::{cold_node, temp_dir, FakeS3};
         let ns = "late-ids-compare";
         let bucket = temp_dir(ns);
@@ -35253,7 +35326,10 @@ mod tests {
                     Field::keyword("scope", if rank < vectors { "live" } else { "other" }),
                 ];
                 if rank < vectors {
-                    fields.push(Field::vector("emb", vec![1.0, rank as f32 * 0.02]));
+                    let mut embedding = vec![0.001; dim];
+                    embedding[0] = 1.0;
+                    embedding[1] = rank as f32 * 0.02;
+                    fields.push(Field::vector("emb", embedding));
                 }
                 w.add_document(DocumentId(format!("{batch:016x}-{i:016x}")), fields);
             }
@@ -35268,14 +35344,29 @@ mod tests {
             manifest.segment_footers.insert(id, Arc::new(footer));
         }
         let s3 = FakeS3::start(bucket);
+        if segments > 64 {
+            let ms = std::env::var("KOSHA_BENCH_S3_LATENCY_MS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            *s3.latency.lock().unwrap() = Duration::from_millis(ms);
+        }
         let mut body = deferred_knn_body(ns);
+        let mut query = vec![0.0; dim];
+        query[0] = 1.0;
+        body["knn"]["vector"] = query.into();
         body["max_results"] = (k - 1).into();
         body["knn"]["k"] = k.into();
         body["knn"]["num_candidates"] = (10 * k).into();
         body["from"] = 1.into();
         body["timings"] = true.into();
-        let run = |defer| {
+        let run = |defer: bool, batch: bool| {
             let mut state = cold_node(&s3, ns, manifest.clone());
+            state.batch_knn_reads = batch;
+            if batch && !defer {
+                state.span_writes = Arc::new(span_writes::SpanWriteQueue::new(0, 1 << 24));
+                state.shared_vector_reads = Some(Default::default());
+            }
             state.defer_knn_metadata = defer;
             state.dashboard = dashboard::Dashboard::new(true);
             state.searcher = Searcher::new(state.data_dir.clone())
@@ -35286,15 +35377,40 @@ mod tests {
             let bytes = result["timings"]["s3_bytes"].as_u64().unwrap();
             let offsets = s3.gets_ending_with("/doc_store.offsets").len();
             let gets = s3.gets.lock().unwrap().len();
-            eprintln!("defer={defer} segments={segments} bytes={bytes} gets={gets} offsets={offsets} ms={}", result["timings"]["total_ms"]);
+            let vector_gets = s3.gets_ending_with("/vector.idx").len();
+            let dispatches = result["timings"]["vector_dispatches"].as_u64().unwrap() as usize;
+            eprintln!("defer={defer} batch={batch} segments={segments} dim={dim} bytes={bytes} gets={gets} offsets={offsets} vector_gets={vector_gets} dispatches={dispatches} rescore_ms={} ms={}", result["timings"]["knn_rescore_ms"], result["timings"]["total_ms"]);
+            assert_eq!(vector_gets, segments);
+            assert_eq!(
+                dispatches,
+                if batch {
+                    segments.div_ceil(64)
+                } else {
+                    segments
+                }
+            );
             assert_eq!(offsets, if defer { k } else { segments });
             assert_eq!(result["total_hits"], k);
             assert_eq!(result["results"].as_array().unwrap().len(), k - 1);
+            if batch && defer {
+                let repeat = deferred_knn_page(&state, &body);
+                assert_eq!(repeat["results"], result["results"]);
+                assert_eq!(repeat["timings"]["vector_dispatches"], 0);
+                assert_eq!(s3.gets_ending_with("/vector.idx").len(), vector_gets);
+            }
             (result["results"].clone(), bytes)
         };
-        let (control, before) = run(false);
-        let (deferred, after) = run(true);
+        let (control, before) = run(false, false);
+        let (deferred, after) = run(true, false);
+        let (batched, batched_bytes) = run(true, true);
         assert_eq!(control, deferred);
+        assert_eq!(batched, deferred);
+        assert_eq!(batched_bytes, after);
+        if segments <= 64 {
+            let (held_page, held_bytes) = run(false, true);
+            assert_eq!(held_page, control);
+            assert_eq!(held_bytes, before);
+        }
         assert!(after < before, "{after} >= {before}");
     }
 
