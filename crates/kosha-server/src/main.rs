@@ -145,6 +145,8 @@ mod scripted_update;
 mod shard_backlog_precheck_tests;
 #[cfg(all(test, feature = "s3"))]
 mod storage_unavailable_tests;
+#[cfg(all(test, feature = "s3"))]
+mod term_maxima_s3_tests;
 #[cfg(feature = "s3")]
 mod upload_journal;
 #[cfg(all(test, feature = "s3"))]
@@ -606,6 +608,13 @@ struct AppState {
     /// heal attempt, so it holds only the segments healed in that window.
     #[cfg(feature = "s3")]
     knn_self_heals: Mutex<HashMap<(String, String), Instant>>,
+    /// G5c: segment directories (relative to the data dir) S3 answered
+    /// "not found" for `term_maxima.bin`: segments written without the
+    /// sidecar, which never gain one (segments are immutable), so a search
+    /// does not pay a 404 GET for each of them every time. Cleared whole at
+    /// [`TERM_MAXIMA_ABSENT_MAX`] entries.
+    #[cfg(feature = "s3")]
+    term_maxima_absent: Mutex<std::collections::HashSet<String>>,
     /// Whole-response cache for POST /search — see [`ResultCache`].
     result_cache: Mutex<ResultCache>,
     /// Lazy bounded cache of tenant synonym sets referenced by active schemas
@@ -1007,6 +1016,11 @@ struct HydrationOutcome {
     /// so a later query retries the fetch.
     #[cfg_attr(not(feature = "s3"), allow(dead_code))]
     exact_knn_headers_missing: usize,
+    /// G5c: the segments this pass left unhydrated for the searcher to
+    /// have fetched only if it opens them (see [`DeferredScoring`]).
+    /// `None` unless the caller is lazy-capable and the plan applies.
+    #[cfg(feature = "s3")]
+    deferred: Option<Arc<DeferredScoring>>,
 }
 
 #[cfg(feature = "s3")]
@@ -3594,6 +3608,8 @@ impl AppState {
             completed_hydrations: Mutex::new(HashMap::new()),
             #[cfg(feature = "s3")]
             knn_self_heals: Mutex::new(HashMap::new()),
+            #[cfg(feature = "s3")]
+            term_maxima_absent: Mutex::new(std::collections::HashSet::new()),
             result_cache: Mutex::new(result_cache),
             synonym_cache: synonyms::SynonymCache::new(
                 manifest_follow::refresh_interval_from_env().unwrap_or(Duration::from_secs(5)),
@@ -7986,6 +8002,220 @@ impl AppState {
     ///
     /// Returns a [`HydrationOutcome`]: the missing list above plus how many
     /// files/bytes this request actually pulled from S3.
+    /// G5c: split a search's scoring set `seg_paths` into the segments to
+    /// hydrate now and those left for the searcher to have fetched only if
+    /// it opens them: the ones with a usable term-maxima sidecar. Fetches
+    /// the sidecar (`term_maxima.bin`, ~10 KB at 1,024 head terms) first
+    /// for any of them that has none locally and is not known to have none
+    /// in S3, in one round; a 404 is remembered, any other failure only
+    /// leaves that segment eager. The sidecar lands in the disk cache under
+    /// its cap like any segment file; its parsed copy is the searcher's
+    /// (bounded cache, charged to the memory ledger).
+    ///
+    /// Returns `(eager, deferred, files fetched, bytes fetched)`.
+    #[cfg(feature = "s3")]
+    fn split_by_term_maxima(
+        &self,
+        ns: &NamespaceId,
+        manifest: &kosha_core::Manifest,
+        seg_paths: Vec<PathBuf>,
+        // Whether a segment's scoring files are already all local: such a
+        // segment is never deferred (and its sidecar never fetched).
+        local: impl Fn(&PathBuf) -> bool,
+        request: &Arc<RequestHydration>,
+    ) -> (Vec<PathBuf>, Vec<PathBuf>, usize, u64) {
+        let Some(ref s3) = self.s3_storage else {
+            return (seg_paths, Vec::new(), 0, 0);
+        };
+        let file = kosha_segment::term_maxima::TERM_MAXIMA_FILE;
+        let entries: HashMap<PathBuf, &kosha_core::ManifestEntry> = manifest
+            .segments
+            .iter()
+            .map(|entry| {
+                (
+                    manifest.segment_dir(&self.data_dir, ns, &entry.segment_id),
+                    entry,
+                )
+            })
+            .collect();
+        // One sidecar read (and CRC check) per segment: the searcher caches
+        // a valid one; an invalid or absent one is decided here once.
+        let usable = |path: &PathBuf| {
+            entries
+                .get(path)
+                .is_some_and(|entry| self.searcher.segment_has_term_maxima(ns, entry, path))
+        };
+        let mut eager = Vec::new();
+        let mut deferred = Vec::new();
+        // Not local, no usable sidecar yet: (path, sidecar key).
+        let mut fetch: Vec<(PathBuf, String)> = Vec::new();
+        {
+            let absent = self.term_maxima_absent.lock().unwrap();
+            for path in seg_paths {
+                if local(&path) {
+                    eager.push(path);
+                } else if usable(&path) {
+                    deferred.push(path);
+                } else {
+                    let rel = path
+                        .strip_prefix(&self.data_dir)
+                        .ok()
+                        .map(|rel| rel.to_string_lossy().into_owned());
+                    match rel {
+                        // A present local file the searcher rejected is
+                        // corrupt or another segment's: not fetched again.
+                        Some(rel)
+                            if !request.is_shed()
+                                && !absent.contains(&rel)
+                                && !file_present_nonempty(&path.join(file)) =>
+                        {
+                            fetch.push((path, format!("{rel}/{file}")))
+                        }
+                        _ => eager.push(path),
+                    }
+                }
+            }
+        }
+        let (mut files, mut bytes) = (0usize, 0u64);
+        if !fetch.is_empty() {
+            let keys: Vec<String> = fetch.iter().map(|(_, key)| key.clone()).collect();
+            for (key, result) in s3.read_many(
+                &keys,
+                self.scoring_hydrate_concurrency,
+                Some(&self.hydration_budget),
+                request,
+            ) {
+                match result {
+                    Ok(stats) => {
+                        self.cache.note_external_write(&key);
+                        if !stats.cached {
+                            files += 1;
+                            bytes += stats.bytes;
+                        }
+                    }
+                    // S3 holds no such object (or refuses it for good):
+                    // a segment written without the sidecar.
+                    Err(KoshaError::NotFound(_)) => {
+                        let mut absent = self.term_maxima_absent.lock().unwrap();
+                        if absent.len() >= TERM_MAXIMA_ABSENT_MAX {
+                            absent.clear();
+                        }
+                        if let Some(dir) = key.strip_suffix(&format!("/{file}")) {
+                            absent.insert(dir.to_string());
+                        }
+                    }
+                    // Transient, or shed: that segment is hydrated as today.
+                    Err(_) => {}
+                }
+            }
+            for (path, _) in fetch {
+                if usable(&path) {
+                    deferred.push(path);
+                } else {
+                    eager.push(path);
+                }
+            }
+        }
+        (eager, deferred, files, bytes)
+    }
+
+    /// G5c: fetch the scoring files of those of `entries` this search
+    /// deferred and has not fetched yet — the same files, through the same
+    /// single-flight fetch and the same request accountant (so the request
+    /// ceiling, `KOSHA_HYDRATE_REQUEST_MAX_BYTES`, covers them), as the
+    /// eager scoring-set pass. Called by the searcher, from its scoring
+    /// workers, for a segment it is about to open. A shed request is
+    /// `Overloaded` (429); a file that could not be fetched fails the
+    /// search like the eager pass's `missing` (see
+    /// [`DeferredScoring::missing`]).
+    #[cfg(feature = "s3")]
+    fn hydrate_deferred(
+        &self,
+        ns: &NamespaceId,
+        manifest: &kosha_core::Manifest,
+        deferred: &DeferredScoring,
+        entries: &[&kosha_core::ManifestEntry],
+        request: &Arc<RequestHydration>,
+    ) -> Result<(), KoshaError> {
+        let wanted: Vec<&PathBuf> = entries
+            .iter()
+            .filter_map(|entry| deferred.paths.get(&entry.segment_id))
+            .collect();
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        // Re-entering on this thread would block on the lock it holds (see
+        // `plan_in_parallel`): the span planners must stay sequential.
+        debug_assert!(
+            !SEQUENTIAL_SPAN_PLANS.with(std::cell::Cell::get),
+            "G5c lazy fetch re-entered on its own thread"
+        );
+        let mut state = deferred.state.lock().unwrap();
+        let todo: Vec<PathBuf> = wanted
+            .iter()
+            .filter(|path| !state.hydrated.contains(**path))
+            .map(|path| (*path).clone())
+            .collect();
+        if !todo.is_empty() && !request.is_shed() {
+            let _sequential = SequentialSpanPlans::enter();
+            let footers: HashMap<PathBuf, &kosha_core::Footer> = todo
+                .iter()
+                .filter_map(|path| {
+                    deferred
+                        .footers
+                        .get(path)
+                        .map(|footer| (path.clone(), footer.as_ref()))
+                })
+                .collect();
+            let scoring = self.ensure_scoring_files_local_inner(
+                &todo,
+                None,
+                &deferred.filter_files,
+                &footers,
+                &deferred.prefix_eligible,
+                request,
+                true,
+                false,
+                deferred.needs,
+            );
+            let postings = if deferred.needs.inverted && !request.is_shed() {
+                self.ensure_query_dict_and_postings(
+                    ns,
+                    manifest,
+                    &todo,
+                    &footers,
+                    &deferred.posting_terms,
+                    &deferred.posting_files,
+                    deferred.needs_full_dict,
+                    request,
+                )
+            } else {
+                HydrationOutcome::default()
+            };
+            state.files_fetched += scoring.files_fetched + postings.files_fetched;
+            state.bytes_fetched += scoring.bytes_fetched + postings.bytes_fetched;
+            state.rounds += scoring.rounds + postings.rounds;
+            state.postings.add(&postings.postings);
+            state.missing.extend(scoring.missing);
+            state.missing.extend(postings.missing);
+            state.hydrated.extend(todo);
+        }
+        if request.is_shed() {
+            return Err(KoshaError::Overloaded(request.shed_reason()));
+        }
+        if request.deadline_passed() {
+            return Err(KoshaError::Overloaded(
+                "search deadline passed while fetching segments — retry with backoff".into(),
+            ));
+        }
+        if !state.missing.is_empty() {
+            return Err(KoshaError::NotFound(hydration_failed_message(
+                &state.missing,
+            )));
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "s3")]
     fn hydrate_segments_for_search(
         &self,
@@ -8000,10 +8230,11 @@ impl AppState {
         // `None` for warm-up, which reads nothing afterwards.
         search: Option<(&mut SegmentPins<'_>, &kosha_core::Manifest)>,
     ) -> HydrationOutcome {
-        self.hydrate_search_scoring_set(ns, manifest, query, request, search, false)
+        self.hydrate_search_scoring_set(ns, manifest, query, request, search, false, false)
     }
 
     #[cfg(feature = "s3")]
+    #[allow(clippy::too_many_arguments)]
     fn hydrate_search_scoring_set(
         &self,
         ns: &NamespaceId,
@@ -8012,6 +8243,10 @@ impl AppState {
         request: &Arc<RequestHydration>,
         mut search: Option<(&mut SegmentPins<'_>, &kosha_core::Manifest)>,
         exact_quantized_vectors: bool,
+        // G5c: the caller passes the searcher a `SegmentHydrator` built from
+        // `HydrationOutcome::deferred`, so segments the top-k floor may skip
+        // unopened can be left unfetched here.
+        lazy_capable: bool,
     ) -> HydrationOutcome {
         // The query is analyzed per segment with the chains its footer
         // records (#220), layered with any namespace `search_analyzer` /
@@ -8061,10 +8296,28 @@ impl AppState {
                         .join("footer.json"),
                 )
         });
-        let defer_footers = (!needs_bloom_check
-            || (query.composite_rank().is_some()
-                && !query.has_prunable_filter()
-                && !all_footers_local))
+        // G5c (`KOSHA_TERM_MAXIMA_PLAN`): a query whose search may skip a
+        // segment below its top-k floor without opening it fetches the
+        // footers first (never folded into the scoring round), so the
+        // scoring set is known — and its segments' term-maxima sidecars
+        // fetched — before any scoring file is.
+        let lazy = lazy_capable
+            && search.is_some()
+            && self.s3_storage.is_some()
+            && self.searcher.may_skip_segments_unopened(
+                query,
+                &query_analysis,
+                manifest.segments.len(),
+            );
+        let mut deferred_paths: Vec<PathBuf> = Vec::new();
+        let mut deferred_filter_files: HashMap<PathBuf, Vec<String>> = HashMap::new();
+        let mut deferred_prefix: std::collections::HashSet<PathBuf> =
+            std::collections::HashSet::new();
+        let defer_footers = !lazy
+            && (!needs_bloom_check
+                || (query.composite_rank().is_some()
+                    && !query.has_prunable_filter()
+                    && !all_footers_local))
             && !any_manifest_range_pruned
             && knn_field.is_none()
             && filter_fields.is_none();
@@ -8192,7 +8445,7 @@ impl AppState {
             // Footers borrowed, never cloned: they hold every bloom. A segment
             // with no cached footer was already read (once) into
             // `fetched_footers` above.
-            let (to_hydrate, stats_only) = search_segment_sets(
+            let (mut to_hydrate, stats_only) = search_segment_sets(
                 query,
                 &query_analysis,
                 stats_terms.as_deref(),
@@ -8214,6 +8467,9 @@ impl AppState {
             if let Some((pins, _)) = search.as_mut() {
                 pins.hold_all(to_hydrate.iter().chain(&stats_only));
             }
+            // G5c: the segments with a usable term-maxima sidecar are left
+            // for the searcher to have fetched when it opens them (pinned
+            // above all the same, so what it fetches stays for the search).
             // The filter files each segment needs for this query (#244): its
             // whole `filters.bin`, or `filters.toc` plus only the columns the
             // query names, as its footer says. Footers are all known by now:
@@ -8230,6 +8486,37 @@ impl AppState {
                 }
             }
             let prefix_eligible = prefix_eligible_set(&manifest_footers);
+            let mut maxima_fetch = (0usize, 0u64);
+            if lazy {
+                // A segment whose scoring files are already local stays
+                // on the eager path (warm: nothing to save, and nothing
+                // fetched or deferred for it).
+                let vectors_ranged = self.posting_read_mode == doc_spans::ReadMode::Ranged;
+                let local = |path: &PathBuf| {
+                    Self::scoring_complete_with_prefix(
+                        path,
+                        knn_field,
+                        vectors_ranged,
+                        filter_files.get(path).map(Vec::as_slice).unwrap_or(&[]),
+                        manifest_footers.get(path).copied(),
+                        prefix_eligible.contains(path),
+                        scoring_needs,
+                    )
+                };
+                let (eager, deferred, files, bytes) =
+                    self.split_by_term_maxima(ns, manifest, to_hydrate, local, request);
+                to_hydrate = eager;
+                deferred_paths = deferred;
+                maxima_fetch = (files, bytes);
+            }
+            for path in &deferred_paths {
+                if let Some(files) = filter_files.get(path) {
+                    deferred_filter_files.insert(path.clone(), files.clone());
+                }
+                if prefix_eligible.contains(path) {
+                    deferred_prefix.insert(path.clone());
+                }
+            }
             let two_phase_sort_prune = !scoring_needs.inverted
                 && scoring_needs.doc_access
                 && to_hydrate.len() > 1
@@ -8319,6 +8606,11 @@ impl AppState {
                     scoring_needs,
                 )
             };
+            if maxima_fetch.0 > 0 {
+                outcome.files_fetched += maxima_fetch.0;
+                outcome.bytes_fetched += maxima_fetch.1;
+                outcome.rounds += 1;
+            }
             if let Some(field) =
                 knn_field.filter(|_| !filter_files.is_empty() || exact_quantized_vectors)
             {
@@ -8397,6 +8689,43 @@ impl AppState {
         } else {
             (Vec::new(), Vec::new())
         };
+        if !deferred_paths.is_empty() {
+            let ids: HashMap<PathBuf, &kosha_core::SegmentId> = manifest
+                .segments
+                .iter()
+                .map(|entry| {
+                    (
+                        manifest.segment_dir(&self.data_dir, ns, &entry.segment_id),
+                        &entry.segment_id,
+                    )
+                })
+                .collect();
+            let mut paths = HashMap::new();
+            let mut footers = HashMap::new();
+            for path in &deferred_paths {
+                let Some(id) = ids.get(path) else {
+                    continue;
+                };
+                if let Some(footer) = manifest
+                    .segment_footer_arc(id)
+                    .or_else(|| fetched_footers.get(*id).cloned())
+                {
+                    footers.insert(path.clone(), footer);
+                }
+                paths.insert((*id).clone(), path.clone());
+            }
+            outcome.deferred = Some(Arc::new(DeferredScoring {
+                paths,
+                footers,
+                filter_files: deferred_filter_files,
+                prefix_eligible: deferred_prefix,
+                posting_terms: posting_terms.clone(),
+                posting_files: posting_files.clone(),
+                needs_full_dict,
+                needs: scoring_needs,
+                state: Mutex::new(DeferredState::default()),
+            }));
+        }
         // Late interaction (#205) reads the queried field's bag store and
         // token index, which only some segments have (their footers say
         // which); single-vector kNN never fetches them.
@@ -10795,6 +11124,138 @@ pub(crate) fn merged_view_alias(
         NamespaceId(root.to_string()),
         kosha_core::sharding::merged_segment_id(index, segment),
     ))
+}
+
+thread_local! {
+    /// Set while this thread hydrates a search's deferred segments (G5c).
+    static SEQUENTIAL_SPAN_PLANS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the dictionary / posting span planners may plan `segments`
+/// segments with a rayon `par_iter`. Not while this thread hydrates a
+/// search's deferred segments (G5c): that runs inside the search's own
+/// rayon workers holding the search's hydration lock, and a `par_iter`
+/// there lets the waiting thread steal another scoring task of the same
+/// search, which would then block on the lock this thread holds. The plans
+/// are CPU-only (which ranges to fetch) and cover one wave of segments, so
+/// planning them in sequence costs little.
+pub(crate) fn plan_in_parallel(segments: usize) -> bool {
+    segments > 1 && !SEQUENTIAL_SPAN_PLANS.with(std::cell::Cell::get)
+}
+
+/// Plans span fetches in sequence on this thread until dropped (see
+/// [`plan_in_parallel`]).
+#[cfg(feature = "s3")]
+struct SequentialSpanPlans(bool);
+
+#[cfg(feature = "s3")]
+impl SequentialSpanPlans {
+    fn enter() -> Self {
+        Self(SEQUENTIAL_SPAN_PLANS.with(|flag| flag.replace(true)))
+    }
+}
+
+#[cfg(feature = "s3")]
+impl Drop for SequentialSpanPlans {
+    fn drop(&mut self) {
+        let previous = self.0;
+        SEQUENTIAL_SPAN_PLANS.with(|flag| flag.set(previous));
+    }
+}
+
+/// G5c: at most this many segment directories are remembered as holding no
+/// `term_maxima.bin` in S3 before the set is cleared and relearnt (one 404
+/// GET per segment). Derived, not tuned: 64× the largest namespace's live
+/// segment count (Haven, 776 → 49,664, rounded up to 2^16), so a pod
+/// serving several such namespaces does not re-probe; at ~100 bytes per
+/// relative path the set stays under ~7 MB.
+#[cfg(feature = "s3")]
+const TERM_MAXIMA_ABSENT_MAX: usize = 1 << 16;
+
+/// What a search left unhydrated on purpose (G5c,
+/// `KOSHA_TERM_MAXIMA_PLAN` on an S3 query pod): the segments whose
+/// term-maxima sidecar lets the top-k floor skip them without opening
+/// them, with everything the scoring-set fetch would have needed for them,
+/// so the searcher can have one fetched when it is about to open it
+/// ([`AppState::hydrate_deferred`]). One per search; dropped with it.
+#[cfg(feature = "s3")]
+struct DeferredScoring {
+    /// Segment id → its directory, for the deferred segments only.
+    paths: HashMap<kosha_core::SegmentId, PathBuf>,
+    /// Their footers (the manifest's cached ones, else the ones read from
+    /// `footer.json`), shared, not copied.
+    footers: HashMap<PathBuf, Arc<kosha_core::Footer>>,
+    /// Their filter files (`segment_filter_files`), as the eager pass
+    /// computed them.
+    filter_files: HashMap<PathBuf, Vec<String>>,
+    /// Those of them read through `inverted.prefix` (blocked dictionaries).
+    prefix_eligible: std::collections::HashSet<PathBuf>,
+    posting_terms: Vec<String>,
+    posting_files: Vec<String>,
+    needs_full_dict: bool,
+    needs: ScoringNeeds,
+    /// Held for the whole of one wave's fetch: waves are serialized, so a
+    /// worker whose segment another worker's wave is fetching waits for it
+    /// instead of fetching it again.
+    state: Mutex<DeferredState>,
+}
+
+#[cfg(feature = "s3")]
+#[derive(Default)]
+struct DeferredState {
+    /// Deferred segments already fetched (or attempted) by this search.
+    hydrated: std::collections::HashSet<PathBuf>,
+    /// What those fetches left missing (relative paths).
+    missing: Vec<String>,
+    files_fetched: usize,
+    bytes_fetched: u64,
+    rounds: u64,
+    postings: posting_spans::PostingFetchStats,
+}
+
+#[cfg(feature = "s3")]
+impl DeferredScoring {
+    /// `(segments never hydrated, scoring files they would have fetched
+    /// whole)`: the second counts, per such segment, the files the eager
+    /// scoring-set fetch lists for it that are not local (its dictionary
+    /// file, `doc_store.offsets`, its filter files). Ranged dictionary /
+    /// posting GETs are not counted: their number depends on a plan that
+    /// was never made.
+    fn unhydrated(&self) -> (u64, u64) {
+        let state = self.state.lock().unwrap();
+        let mut segments = 0u64;
+        let mut files = 0u64;
+        for path in self.paths.values() {
+            if state.hydrated.contains(path) {
+                continue;
+            }
+            segments += 1;
+            let mut wanted: Vec<&str> = Vec::new();
+            if self.needs.inverted {
+                wanted.push(if self.prefix_eligible.contains(path) {
+                    kosha_segment::INVERTED_PREFIX_FILE
+                } else {
+                    "inverted.idx"
+                });
+            }
+            if self.needs.doc_access && !file_present_nonempty(&path.join("doc_store.bin")) {
+                wanted.push("doc_store.offsets");
+            }
+            for file in self.filter_files.get(path).into_iter().flatten() {
+                wanted.push(file);
+            }
+            files += wanted
+                .iter()
+                .filter(|file| !file_present_nonempty(&path.join(file)))
+                .count() as u64;
+        }
+        (segments, files)
+    }
+
+    /// The deferred fetches' failures, if any.
+    fn missing(&self) -> Vec<String> {
+        self.state.lock().unwrap().missing.clone()
+    }
 }
 
 /// Redact the password portion of a Postgres URL for logs.
@@ -17680,6 +18141,8 @@ fn search_post_in(
                 &hydration_request,
                 Some((&mut segment_pins, searched)),
                 exact_quantized_vectors,
+                // RRF legs (`fused`) are searched without a segment hydrator.
+                !fused,
             );
             // Cache what this pass verified: the static scoring set is
             // local for this manifest version, so future warm queries with
@@ -17705,6 +18168,8 @@ fn search_post_in(
             // and vice versa.
             if outcome.missing.is_empty()
                 && !outcome.bloom_pruned
+                // Segments left for the searcher to fetch are not local.
+                && outcome.deferred.is_none()
                 && outcome
                     .knn_pruned
                     .as_ref()
@@ -17753,6 +18218,28 @@ fn search_post_in(
     };
     #[cfg(not(feature = "s3"))]
     let hydration = HydrationOutcome::default();
+    // G5c: what a lazy search fetches first (its `df` pass's opens and its
+    // strongest segment), fetched now, before the scoring slot is taken.
+    #[cfg(feature = "s3")]
+    if let Some(d) = &hydration.deferred {
+        let fetch = |entries: &[&kosha_core::ManifestEntry]| {
+            state.hydrate_deferred(&ns, manifest, d, entries, &hydration_request)
+        };
+        if let Err(e) = state.searcher.prepare_lazy_search(
+            &ns,
+            searched,
+            search_query,
+            &resolved_synonyms,
+            &fetch,
+        ) {
+            let mut failed = HydrationOutcome {
+                missing: d.missing(),
+                ..HydrationOutcome::default()
+            };
+            failed.set_shed(&hydration_request);
+            return hydration_error_response(&failed).unwrap_or_else(|| search_error_response(&e));
+        }
+    }
     let hydrate_ms = t_hydrate.elapsed().as_secs_f64() * 1e3;
 
     let inline_tail = view.has_inline_docs();
@@ -17799,6 +18286,14 @@ fn search_post_in(
         return obs.shed_response(state);
     };
     let queue_ms = t_queue.elapsed().as_secs_f64() * 1e3;
+    // G5c: lazy fetches under the slot wait for in-flight budget no longer
+    // than the search's own deadline.
+    #[cfg(feature = "s3")]
+    if hydration.deferred.is_some() {
+        if let Some(limit) = state.searcher.search_deadline() {
+            hydration_request.set_wait_deadline(Instant::now() + limit);
+        }
+    }
 
     // On-demand page documents: scoring hydrated only the offsets sidecar
     // for Lazy segments, so the searcher asks back for the page's
@@ -17842,6 +18337,15 @@ fn search_post_in(
     };
     #[cfg(feature = "s3")]
     let vector_fetch: Option<kosha_query::VectorSpanFetch<'_>> = Some(&fetch_vectors);
+    // G5c: the segments hydration left for the searcher, fetched when it
+    // is about to open one (never for a segment it skips unopened).
+    #[cfg(feature = "s3")]
+    let deferred = hydration.deferred.clone();
+    #[cfg(feature = "s3")]
+    let hydrate_deferred = |entries: &[&kosha_core::ManifestEntry]| match &deferred {
+        Some(d) => state.hydrate_deferred(&ns, manifest, d, entries, &hydration_request),
+        None => Ok(()),
+    };
     #[cfg(not(feature = "s3"))]
     let vector_fetch: Option<kosha_query::VectorSpanFetch<'_>> = None;
 
@@ -17852,7 +18356,15 @@ fn search_post_in(
         let doc_store_hydrator: DocStoreHydrator<'_> = Some(&ensure_doc_store);
         #[cfg(not(feature = "s3"))]
         let doc_store_hydrator: DocStoreHydrator<'_> = None;
-        state.searcher.search_admitted(
+        #[cfg(feature = "s3")]
+        let segment_hydrator: kosha_query::SegmentHydrator<'_> = if deferred.is_some() {
+            Some(&hydrate_deferred)
+        } else {
+            None
+        };
+        #[cfg(not(feature = "s3"))]
+        let segment_hydrator: kosha_query::SegmentHydrator<'_> = None;
+        state.searcher.search_admitted_with_lazy_segments(
             &ns,
             searched,
             effective_query,
@@ -17863,6 +18375,7 @@ fn search_post_in(
             (!hydration.count_only_segments.is_empty()).then_some(&hydration.count_only_segments),
             &resolved_synonyms,
             admission,
+            segment_hydrator,
         )
     });
     match scored {
@@ -17870,6 +18383,23 @@ fn search_post_in(
             // Scoring is done; a reranker round trip must not hold a
             // scoring slot.
             drop(slot);
+            // G5c: never answer over a lazy fetch that left files missing
+            // (the searcher fails on any such segment it opens; this is
+            // the backstop).
+            #[cfg(feature = "s3")]
+            if let Some(missing) = deferred
+                .as_ref()
+                .map(|d| d.missing())
+                .filter(|missing| !missing.is_empty())
+            {
+                let failed = HydrationOutcome {
+                    missing,
+                    ..HydrationOutcome::default()
+                };
+                if let Some(response) = hydration_error_response(&failed) {
+                    return response;
+                }
+            }
             if inline_tail {
                 let tail_docs = view.inline_docs();
                 if let Err(e) = unindexed::merge_inline_tail(
@@ -17889,12 +18419,24 @@ fn search_post_in(
                 let tier = *tier_fetch_stats.lock().unwrap();
                 let mut postings = hydration.postings;
                 postings.add(&tier);
+                // G5c: what the searcher had fetched lazily, and what it
+                // never needed.
+                let (mut lazy_files, mut lazy_bytes, mut lazy_rounds) = (0, 0, 0);
+                if let Some(d) = &deferred {
+                    let (segments, files) = d.unhydrated();
+                    state.metrics.record_unhydrated_skips(segments, files);
+                    let lazy = d.state.lock().unwrap();
+                    postings.add(&lazy.postings);
+                    (lazy_files, lazy_bytes, lazy_rounds) =
+                        (lazy.files_fetched, lazy.bytes_fetched, lazy.rounds);
+                }
                 HydrationOutcome {
                     page: *page_fetch.lock().unwrap(),
                     vectors: *vector_fetch_stats.lock().unwrap(),
                     postings,
-                    rounds: hydration.rounds + tier.rounds,
-                    bytes_fetched: hydration.bytes_fetched + tier.ranged_bytes,
+                    rounds: hydration.rounds + tier.rounds + lazy_rounds,
+                    files_fetched: hydration.files_fetched + lazy_files,
+                    bytes_fetched: hydration.bytes_fetched + tier.ranged_bytes + lazy_bytes,
                     ..hydration
                 }
             };
@@ -18063,6 +18605,26 @@ fn search_post_in(
                 if hydration_request.is_shed() {
                     state.record_shed_search_access(&ns, search_query, &hydration);
                     return post_scoring_shed_response(&hydration_request, &e);
+                }
+                // A lazy fetch cut short by the search deadline: an
+                // overload (429), not missing data.
+                if hydration_request.deadline_passed() {
+                    return search_error_response(&e);
+                }
+                // A deferred segment's scoring files could not be fetched
+                // (G5c): the same 503 the eager pass answers.
+                if let Some(missing) = deferred
+                    .as_ref()
+                    .map(|d| d.missing())
+                    .filter(|missing| !missing.is_empty())
+                {
+                    let failed = HydrationOutcome {
+                        missing,
+                        ..HydrationOutcome::default()
+                    };
+                    if let Some(response) = hydration_error_response(&failed) {
+                        return response;
+                    }
                 }
                 // Likewise a page-materialize fetch the object store failed
                 // transiently: the store's retryable 503, not a 500.
