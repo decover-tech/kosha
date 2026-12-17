@@ -8,6 +8,12 @@ A `v*` tag publishes `decoverai/kosha:X.Y.Z`, `:X.Y` and `:latest`
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-16
+
+- Added native filter, nested top hits and reverse-nested aggregations for document overviews (#1051).
+- Searches using fields newly enabled for indexing return HTTP 409 until the remaining segments are reindexed (#1052).
+- Repeated filtered overviews reuse per-segment summaries. Hot namespaces precompute changes after appends, deletions and compaction. The first search after a restart may need to rebuild summaries (#1053).
+
 ## [0.10.0] - 2026-12-16
 
 Everything merged to `main` since `0.9.0` (`#999`–`#1047`, superseding patch tags `0.9.1`–`0.9.6`). Highlights include: major query and ingest memory reductions (single-entry lexical+kNN segment cache, encoded-size filter columns, paged doc-store record spans, elimination of columnar row stores and full-state write clones, live-memory admission ahead of scoring slots), strong-read correctness & explicit read snapshots (`return_read_token` / `read_after`), `Uint` / `Bytes` field types and numeric document IDs, unified cold-read planning, O(page) `_id`-ordered paging, and production warmup/cache/compaction hardening.

@@ -277,7 +277,7 @@ fn defer(
         + values.names.capacity() * std::mem::size_of::<String>()
         + values.names.iter().map(String::capacity).sum::<usize>();
     let prepared = replay_budget
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
             left.checked_sub(bytes)
         })
         .is_ok();

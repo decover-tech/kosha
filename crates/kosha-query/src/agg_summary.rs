@@ -150,7 +150,7 @@ impl Slot {
         if reader
             .ledger
             .summary_bytes
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 n.checked_add(growth).filter(|&total| total <= limit)
             })
             .is_err()
