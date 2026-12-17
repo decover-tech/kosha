@@ -10250,7 +10250,7 @@ impl AppState {
             budget: &self.hydration_budget,
             request,
         };
-        let (outcomes, dispatches) = posting_spans::fetch_file_spans(
+        let (outcomes, dispatches) = doc_spans::fetch_query_file_spans(
             &files,
             self.posting_span_hydrator.coalesce_gap(),
             &fetcher,

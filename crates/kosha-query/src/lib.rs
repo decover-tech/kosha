@@ -14329,9 +14329,11 @@ impl Searcher {
                                 exact
                             };
                         match exact {
-                            // A quantized column scored from its postings (the
-                            // sidecar header was not local) holds estimates, not
-                            // exact scores: a lost segment (503), never a 200.
+                            // A quantized column scored from its postings holds
+                            // estimates, not exact scores: a lost segment (503),
+                            // never a 200. The segment layer logged why the
+                            // sidecar could not serve (header not local and not
+                            // fetchable, or a vector read that failed).
                             Some(Ok(exact))
                                 if index.is_quantized()
                                     && reader.footer().doc_vectors
@@ -14339,8 +14341,8 @@ impl Searcher {
                             {
                                 eprintln!(
                                 "WARN: exact knn on a quantized column of {} could not read its \
-                                 exact vectors (doc_vectors.bin header not local) — treating as \
-                                 a lost segment",
+                                 exact vectors from doc_vectors.bin (see the preceding WARN for \
+                                 why) — treating as a lost segment",
                                 reader.segment_dir().display()
                             );
                                 knn_segment_degraded = true;
