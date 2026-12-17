@@ -478,6 +478,7 @@ const _: () = assert!(MAX_RANGE_BYTES == crate::s3_storage::DOWNLOAD_PART_BYTES)
 /// the reader takes from `vector.offsets` (#245). Returns the GETs, bytes,
 /// and whether any range failed for a reason other than load shedding (the
 /// caller then fetches the whole file) or was shed.
+#[allow(clippy::too_many_arguments)]
 pub fn fetch_file_spans(
     rel: &str,
     segment_dir: &Path,
@@ -486,6 +487,7 @@ pub fn fetch_file_spans(
     coalesce_gap: u64,
     fetcher: &dyn RangeFetcher,
     writes: &SpanWriteQueue,
+    shared: Option<&crate::shared_vector_reads::SharedVectorReads>,
 ) -> FileSpanOutcome {
     let mut out = FileSpanOutcome::default();
     let have = SpanIndex::load(segment_dir, file);
@@ -502,29 +504,62 @@ pub fn fetch_file_spans(
         .iter()
         .map(|&(s, e)| (format!("{rel}/{file}"), s, e.saturating_sub(s)))
         .collect();
-    for fetched in RangeReadPlan::new(&reqs, coalesce_gap, MAX_RANGE_BYTES).execute(fetcher) {
-        let s = fetched.read.start;
-        let len = fetched.read.len;
-        out.gets += u64::from(fetched.attempted);
-        match fetched.result {
-            Ok(bytes) if bytes.len() as u64 == len => {
-                out.bytes += bytes.len() as u64;
-                out.held
-                    .extend(writes.persist(segment_dir, rel, file, s, bytes));
-            }
-            Ok(bytes) => {
-                out.bytes += bytes.len() as u64;
-                out.error.get_or_insert_with(|| {
-                    format!("returned {} bytes, expected {}", bytes.len(), len)
-                });
-                out.failed = true;
-            }
-            Err(KoshaError::Overloaded(_)) => out.shed = true,
-            Err(err) => {
-                out.error.get_or_insert_with(|| err.to_string());
-                out.failed = true;
+    let mut plan = RangeReadPlan::new(&reqs, coalesce_gap, MAX_RANGE_BYTES);
+    let (owners, waiters) = shared
+        .map(|registry| registry.claim(&mut plan))
+        .unwrap_or_default();
+    let execute = |plan: RangeReadPlan,
+                   owners: Vec<crate::shared_vector_reads::Owner<'_>>,
+                   out: &mut FileSpanOutcome| {
+        let mut owners = owners.into_iter();
+        for fetched in plan.execute(fetcher) {
+            let owner = owners.next();
+            let s = fetched.read.start;
+            let len = fetched.read.len;
+            out.gets += u64::from(fetched.attempted);
+            match fetched.result {
+                Ok(bytes) if bytes.len() as u64 == len => {
+                    out.bytes += bytes.len() as u64;
+                    let hold = writes.persist(segment_dir, rel, file, s, bytes);
+                    if let Some(owner) = owner {
+                        let mut published = SpanHolds::new();
+                        published.extend(hold.clone());
+                        owner.publish(published);
+                    }
+                    out.held.extend(hold);
+                }
+                Ok(bytes) => {
+                    out.bytes += bytes.len() as u64;
+                    out.error.get_or_insert_with(|| {
+                        format!("returned {} bytes, expected {}", bytes.len(), len)
+                    });
+                    out.failed = true;
+                }
+                Err(KoshaError::Overloaded(_)) => out.shed = true,
+                Err(err) => {
+                    out.error.get_or_insert_with(|| err.to_string());
+                    out.failed = true;
+                }
             }
         }
+    };
+    execute(plan, owners, &mut out);
+    let mut retry = Vec::new();
+    for waiter in waiters {
+        if let Some(mut held) = waiter.wait() {
+            out.shared_gets += 1;
+            out.shared_bytes += waiter.range.2;
+            out.held.append(&mut held);
+        } else {
+            retry.push(waiter.range);
+        }
+    }
+    if !retry.is_empty() {
+        execute(
+            RangeReadPlan::new(&retry, 0, MAX_RANGE_BYTES),
+            Vec::new(),
+            &mut out,
+        );
     }
     out
 }
@@ -532,6 +567,8 @@ pub fn fetch_file_spans(
 /// See [`fetch_file_spans`].
 #[derive(Debug, Default, Clone)]
 pub struct FileSpanOutcome {
+    pub shared_gets: u64,
+    pub shared_bytes: u64,
     pub gets: u64,
     pub bytes: u64,
     pub failed: bool,
@@ -557,6 +594,11 @@ pub struct PostingReadCounters {
 /// One query's posting fetch, for the `search timing:` line.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PostingFetchStats {
+    /// Another request may have made the bytes visible even when this
+    /// request could not admit them. Such a response must still be shed.
+    pub shared_shed: bool,
+    pub shared_gets: u64,
+    pub shared_bytes: u64,
     pub rounds: u64,
     pub ranged_gets: u64,
     pub ranged_bytes: u64,
@@ -566,6 +608,9 @@ pub struct PostingFetchStats {
 
 impl PostingFetchStats {
     pub fn add(&mut self, other: &Self) {
+        self.shared_shed |= other.shared_shed;
+        self.shared_gets += other.shared_gets;
+        self.shared_bytes += other.shared_bytes;
         self.rounds = self.rounds.max(other.rounds);
         self.ranged_gets += other.ranged_gets;
         self.ranged_bytes += other.ranged_bytes;
@@ -913,7 +958,16 @@ mod tests {
             held.lock().unwrap().extend([o.held]);
         };
         let fetch_vectors = |seg: &Path, file: &str, ranges: &[(u64, u64)]| {
-            let o = fetch_file_spans(&f.rel(seg), seg, file, ranges, 64 * 1024, store, writes);
+            let o = fetch_file_spans(
+                &f.rel(seg),
+                seg,
+                file,
+                ranges,
+                64 * 1024,
+                store,
+                writes,
+                None,
+            );
             drain();
             o.held
         };

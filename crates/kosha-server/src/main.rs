@@ -143,6 +143,7 @@ mod schema_rules;
 mod scripted_update;
 #[cfg(test)]
 mod shard_backlog_precheck_tests;
+mod shared_vector_reads;
 #[cfg(all(test, feature = "s3"))]
 mod storage_unavailable_tests;
 #[cfg(feature = "s3")]
@@ -475,6 +476,8 @@ struct AppState {
     /// `kosha-span-writer` thread so no request (or rayon scoring task)
     /// writes to disk. See [`span_writes`].
     span_writes: Arc<span_writes::SpanWriteQueue>,
+    #[cfg(feature = "s3")]
+    shared_vector_reads: Option<shared_vector_reads::SharedVectorReads>,
     /// Namespaces waiting for a background flush and publication (#785),
     /// drained by `KOSHA_FLUSH_WORKERS` threads.
     flush_queue: bg_flush::FlushQueue,
@@ -3521,6 +3524,8 @@ impl AppState {
             #[cfg(feature = "s3")]
             dict_promotions: doc_spans::PromotionQueue::default(),
             span_writes: Arc::new(span_writes),
+            #[cfg(feature = "s3")]
+            shared_vector_reads: shared_vector_reads::SharedVectorReads::from_env(),
             flush_queue: bg_flush::FlushQueue::default(),
             publication_lag: publish_lag::PublicationLag::new(publish_lag::max_lag_from_env()),
             consistency_fallbacks: publish_lag::ThrottledWarn::new(
@@ -10182,7 +10187,15 @@ impl AppState {
             self.posting_span_hydrator.coalesce_gap(),
             &fetcher,
             &self.span_writes,
+            self.shared_vector_reads
+                .as_ref()
+                .filter(|_| file != kosha_segment::TIER_TAIL_FILE),
         );
+        // The physical GET counts once. The cold bytes must still fit
+        // every participating request's hydration ceiling.
+        stats.shared_shed = o.shared_bytes > 0 && !request.charge(o.shared_bytes);
+        stats.shared_gets = o.shared_gets;
+        stats.shared_bytes = o.shared_bytes;
         stats.rounds = u64::from(o.gets > 0);
         stats.ranged_gets = o.gets;
         stats.ranged_bytes = o.bytes;
@@ -17938,16 +17951,18 @@ fn search_post_in(
             };
             // Before a rerank replaces `result`.
             let knn_degraded = result.knn_degraded_segments.unwrap_or(0);
-            if let Some(response) = knn_shed_response(knn_degraded, shed).or_else(|| {
-                knn_failed_response(
-                    state,
-                    &ns,
-                    manifest.version,
-                    &phases.knn_failed_segments,
-                    &phases.knn_corrupt_segments,
-                    knn_degraded,
-                )
-            }) {
+            if let Some(response) =
+                knn_shed_response(knn_degraded, hydration.vectors.shared_shed, shed).or_else(|| {
+                    knn_failed_response(
+                        state,
+                        &ns,
+                        manifest.version,
+                        &phases.knn_failed_segments,
+                        &phases.knn_corrupt_segments,
+                        knn_degraded,
+                    )
+                })
+            {
                 log_timing(result.total_hits, result.knn_degraded_segments);
                 #[cfg(feature = "s3")]
                 {
@@ -18850,7 +18865,7 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
             // A kNN shed (429) or failure (503) is logged too, like the
             // search it answers.
             let degraded = result.knn_degraded_segments.unwrap_or(0);
-            let resp = knn_shed_response(degraded, shed)
+            let resp = knn_shed_response(degraded, hydration.vectors.shared_shed, shed)
                 .or_else(|| {
                     knn_failed_response(
                         state,
@@ -23855,8 +23870,12 @@ fn post_scoring_shed_response(request: &RequestHydration, error: &KoshaError) ->
 /// would serve the partial page as complete, and neither the backend nor the
 /// Python client reads `knn_degraded_segments`. Other skips (a segment of
 /// another embedding model) stay a 200 that reports them.
-fn knn_shed_response(degraded: u32, shed: Option<(String, Option<OverCeiling>)>) -> Option<String> {
-    let (reason, over_ceiling) = shed.filter(|_| degraded > 0)?;
+fn knn_shed_response(
+    degraded: u32,
+    shared_shed: bool,
+    shed: Option<(String, Option<OverCeiling>)>,
+) -> Option<String> {
+    let (reason, over_ceiling) = shed.filter(|_| degraded > 0 || shared_shed)?;
     eprintln!(
         "WARN: search shed: kNN skipped {degraded} segment(s): {reason}{}",
         request_id()
@@ -24170,6 +24189,13 @@ fn search_timing_line(
     } else {
         String::new()
     };
+    if hydration.vectors.shared_gets > 0 {
+        knn_rescore.push_str(&format!(
+            " vector_shared_gets={} vector_shared_kb={:.1}",
+            hydration.vectors.shared_gets,
+            hydration.vectors.shared_bytes as f64 / 1024.0
+        ));
+    }
     // Per-segment path counters (#381, `KOSHA_KNN_RESCORE_STATS`, or with
     // the flag above): quantized segments probed there, and how many of
     // them returned unrescored estimates.
@@ -33075,9 +33101,13 @@ mod tests {
     /// 429; a skip without a shed stays a 200.
     #[test]
     fn knn_answer_skipping_a_segment_after_a_shed_is_a_429() {
-        assert!(knn_shed_response(0, Some(("x".into(), None))).is_none());
-        assert!(knn_shed_response(2, None).is_none());
-        let shed = knn_shed_response(1, Some(("waited".into(), None))).unwrap();
+        assert!(knn_shed_response(0, false, Some(("x".into(), None))).is_none());
+        // A peer can publish all needed spans even if our own charge
+        // failed. Do not serve the page over budget.
+        let shared = knn_shed_response(0, true, Some(("shared".into(), None))).unwrap();
+        assert!(shared.starts_with("HTTP/1.1 429"));
+        assert!(knn_shed_response(2, false, None).is_none());
+        let shed = knn_shed_response(1, false, Some(("waited".into(), None))).unwrap();
         assert!(shed.starts_with("HTTP/1.1 429"), "{shed}");
         assert_eq!(
             body_of(&shed)["details"]["reason"],
@@ -33087,7 +33117,7 @@ mod tests {
             bytes: 2,
             ceiling: 1,
         };
-        let refused = knn_shed_response(1, Some(("over".into(), Some(over)))).unwrap();
+        let refused = knn_shed_response(1, false, Some(("over".into(), Some(over)))).unwrap();
         assert_eq!(
             body_of(&refused)["details"]["reason"],
             "query_exceeds_hydration_ceiling"
@@ -44846,6 +44876,7 @@ mod tests {
                 ranged_bytes: 20,
                 whole_files: 1,
                 whole_bytes: 300,
+                ..Default::default()
             },
             page: doc_spans::PageFetchStats {
                 rounds: 1,

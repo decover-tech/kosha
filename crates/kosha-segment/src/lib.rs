@@ -3989,6 +3989,19 @@ struct ProbeQuery<'q> {
     i8_error_per_scale: f32,
 }
 
+fn probabilistic_i8_bounds() -> bool {
+    static PROBABILISTIC: OnceLock<bool> = OnceLock::new();
+    *PROBABILISTIC.get_or_init(|| {
+        matches!(
+            std::env::var("KOSHA_KNN_I8_BOUND")
+                .ok()
+                .as_deref()
+                .map(str::trim),
+            Some("probabilistic")
+        )
+    })
+}
+
 /// How an i8 entry's error bound is derived (#381, global rescoring only;
 /// `KOSHA_KNN_I8_BOUND`).
 ///
@@ -4002,20 +4015,10 @@ struct ProbeQuery<'q> {
 ///   `scale * ||q||_2 / sqrt(12)`; the bound is `RABITQ_EPSILON0` of those
 ///   (the same confidence the RaBitQ bound uses). Not a guarantee.
 fn i8_error_per_scale(unit_query: &[f32]) -> f32 {
-    static PROBABILISTIC: OnceLock<bool> = OnceLock::new();
-    let probabilistic = *PROBABILISTIC.get_or_init(|| {
-        matches!(
-            std::env::var("KOSHA_KNN_I8_BOUND")
-                .ok()
-                .as_deref()
-                .map(str::trim),
-            Some("probabilistic")
-        )
-    });
     // Slack for f32 accumulation in `dot_i8` and in the exact cosine the
     // bound is compared against.
     const SLACK: f32 = 1e-4;
-    if probabilistic {
+    if probabilistic_i8_bounds() {
         let l2 = unit_query.iter().map(|x| x * x).sum::<f32>().sqrt();
         kosha_vector_spfresh::RABITQ_EPSILON0 * l2 / 12f32.sqrt() + SLACK
     } else {
@@ -6559,12 +6562,25 @@ impl DocVectors {
     ) -> Result<usize, KoshaError> {
         let plan = self.field_vector_runs(field, doc_seqs);
         self.visit_runs(&plan, visit, |start, end, buf| {
-            *buf = spans.read(start, end).ok_or_else(|| {
-                KoshaError::NotFound(format!(
-                    "{DOC_VECTORS_FILE} bytes {start}..{end} are not cached in segment {:?}",
-                    self.segment_dir
-                ))
-            })?;
+            // Promotion publishes the complete immutable file before retiring
+            // its spans. A listing taken before that rename can now miss.
+            *buf = spans
+                .read(start, end)
+                .or_else(|| {
+                    span_cache::read_local_range(
+                        &self.segment_dir,
+                        DOC_VECTORS_FILE,
+                        self.file_len(),
+                        start,
+                        end - start,
+                    )
+                })
+                .ok_or_else(|| {
+                    KoshaError::NotFound(format!(
+                        "{DOC_VECTORS_FILE} bytes {start}..{end} are not cached in segment {:?}",
+                        self.segment_dir
+                    ))
+                })?;
             Ok(())
         })
     }
@@ -11040,6 +11056,15 @@ impl VectorFieldIndex {
     pub fn is_quantized(&self) -> bool {
         self.lazy.as_ref().is_some_and(|vi| vi.quantized)
     }
+    /// Whether the posting scores have deterministic bounds in cosine
+    /// score space. RaBitQ and the experimental statistical i8 bound do not.
+    pub fn has_strict_cosine_bounds(&self) -> bool {
+        self.metric == DistanceMetric::Cosine
+            && self
+                .lazy
+                .as_ref()
+                .is_some_and(|vi| !vi.quantized || (!vi.rabitq && !probabilistic_i8_bounds()))
+    }
     /// Legacy / missing-sidecar vectors, served by exact flat scan. Empty
     /// when [`Self::has_lazy_index`].
     pub fn flat(&self) -> &VectorStore {
@@ -13838,6 +13863,32 @@ impl SegmentReader {
         })
     }
 
+    /// Missing physical sidecar bytes and GETs for an exact scan, using
+    /// the same run boundaries and span cache as the scoring pass. Does
+    /// not fetch a header or any vectors. None means we cannot safely
+    /// select an exact scan on the strength of this estimate.
+    pub fn exact_vector_read_cost(
+        &self,
+        field: &str,
+        candidates: &[u32],
+        gap: u64,
+    ) -> Option<(u64, usize)> {
+        let dv = self.local_doc_vectors()?;
+        if !dv.has_field(field) {
+            return None;
+        }
+        if fs::metadata(self.segment_dir.join(DOC_VECTORS_FILE))
+            .is_ok_and(|m| m.is_file() && m.len() == dv.file_len())
+        {
+            return Some((0, 0));
+        }
+        let local = span_cache::SpanIndex::load(&self.segment_dir, DOC_VECTORS_FILE);
+        let mut ranges = dv.field_vector_ranges(field, candidates);
+        ranges.retain(|&(s, e)| !local.covers(s, e));
+        let reads = span_cache::coalesce_capped(ranges, gap, 16 << 20);
+        Some((reads.iter().map(|(s, e)| e - s).sum(), reads.len()))
+    }
+
     /// Bytes of `field`'s `vector.idx` a probe of `postings` (indexes into
     /// the column, as [`KnnSegmentRanking::budgeted`] lists them) reads;
     /// `None` exactly when [`Self::knn_centroid_count`] is `None`. An index
@@ -14546,13 +14597,16 @@ impl SegmentReader {
             }
             let ranges: Vec<(u64, u64)> = spans.iter().map(|&(_, span)| span).collect();
             let bytes = local.read_many(&ranges);
+            // Promotion can retire all spans before the post-fetch listing.
+            let promoted = bytes.iter().any(Option::is_none)
+                && fs::metadata(&whole).is_ok_and(|m| m.is_file() && m.len() == dv.file_len());
             for ((doc_seq, (start, end)), buf) in spans.into_iter().zip(bytes) {
                 // A span evicted between the listing and the read (its
                 // whole file may have been promoted meanwhile): the
                 // per-document read checks both. A span never cached is
                 // just unavailable, with no further listing.
                 let buf = buf.or_else(|| {
-                    if !local.covers(start, end) {
+                    if !promoted && !local.covers(start, end) {
                         return None;
                     }
                     span_cache::read_local_range(
@@ -14631,6 +14685,20 @@ impl SegmentReader {
         candidates: &[u32],
         fetch: Option<VectorSpanFetch<'_>>,
     ) -> Option<Result<ExactKnnResult, KoshaError>> {
+        self.knn_exact_filtered_with_fallback(field, query, k, candidates, fetch, true)
+    }
+
+    /// An adaptive plan priced only selected sidecar runs. If one becomes
+    /// unavailable, fail the segment instead of hydrating the entire index.
+    pub fn knn_exact_filtered_with_fallback(
+        &self,
+        field: &str,
+        query: &[f32],
+        k: usize,
+        candidates: &[u32],
+        fetch: Option<VectorSpanFetch<'_>>,
+        allow_posting_scan: bool,
+    ) -> Option<Result<ExactKnnResult, KoshaError>> {
         let index = match self.vector_field(field) {
             Ok(index) => index?,
             Err(e) => return Some(Err(e)),
@@ -14649,6 +14717,12 @@ impl SegmentReader {
         }
         if let Some(result) = self.knn_exact_from_sidecar(field, query, k, candidates, fetch) {
             return Some(Ok(result));
+        }
+        if !allow_posting_scan {
+            return Some(Err(KoshaError::NotFound(format!(
+                "exact sidecar vectors unavailable for '{field}' in {}",
+                self.segment_dir.display()
+            ))));
         }
         // No usable sidecar: every posting, filtered while it is scored.
         let held = self.prefetch_vector_postings(vi, 0..vi.ranges.len(), fetch);
@@ -14713,7 +14787,7 @@ impl SegmentReader {
                 Ok(dv) => dv,
                 Err(e) => {
                     eprintln!(
-                        "WARN: exact kNN could not open {DOC_VECTORS_FILE} of {}: {e} — scoring from vector postings instead",
+                        "WARN: exact kNN could not open {DOC_VECTORS_FILE} of {}: {e}",
                         self.segment_dir.display()
                     );
                     return None;
@@ -14728,14 +14802,8 @@ impl SegmentReader {
                     // failed fetch, or a caller without hydration.
                     eprintln!(
                         "WARN: exact kNN on '{field}' in {}: {DOC_VECTORS_FILE} header not local \
-                         (not hydrated, or its fetch failed) — scoring all {} vector postings \
-                         instead of {} candidate vectors",
+                         (not hydrated, or its fetch failed) for {} candidate vectors",
                         self.segment_dir.display(),
-                        self.vector_field(field)
-                            .ok()
-                            .flatten()
-                            .and_then(|index| index.lazy.as_ref().map(|vi| vi.ranges.len()))
-                            .unwrap_or(0),
                         candidates.len()
                     );
                     return None;
@@ -14760,7 +14828,7 @@ impl SegmentReader {
                 }),
                 Err(e) => {
                     eprintln!(
-                        "WARN: exact kNN could not read {DOC_VECTORS_FILE} of {} (whole file): {e} — scoring from vector postings instead",
+                        "WARN: exact kNN could not read {DOC_VECTORS_FILE} of {} (whole file): {e}",
                         self.segment_dir.display(),
                     );
                     None
@@ -14822,7 +14890,7 @@ impl SegmentReader {
             }
             Err(e) => {
                 eprintln!(
-                    "WARN: exact kNN could not read {DOC_VECTORS_FILE} of {} (cached ranges): {e} — scoring from vector postings instead",
+                    "WARN: exact kNN could not read {DOC_VECTORS_FILE} of {} (cached ranges): {e}",
                     self.segment_dir.display(),
                 );
                 None
@@ -23432,6 +23500,39 @@ mod global_rescore_tests {
             used_expanded_candidates |= actual.iter().any(|(seq, _)| !narrow.contains(seq));
         }
         assert!(used_expanded_candidates);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cached_vectors_recover_after_whole_file_promotion() {
+        let dir = scratch("vector-promotion");
+        let mut writer = SegmentWriter::new(SegmentId("s".into()), dir.clone())
+            .with_vector_store_mode(VectorStoreMode::Sidecar);
+        let v = vector(1);
+        writer.add_document(
+            DocumentId("d".into()),
+            vec![Field::vector("emb", v.clone())],
+        );
+        writer.finalize(Bm25Params::default()).unwrap();
+        let path = dir.join(DOC_VECTORS_FILE);
+        let dv = DocVectors::open(path.clone()).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        let spans = span_cache::spans_dir(&dir, DOC_VECTORS_FILE);
+        fs::create_dir_all(&spans).unwrap();
+        let span = spans.join(span_cache::span_file_name(0, bytes.len() as u64));
+        fs::write(&span, &bytes).unwrap();
+        let stale = span_cache::SpanIndex::load(&dir, DOC_VECTORS_FILE);
+        assert!(stale.covers(0, bytes.len() as u64));
+        fs::rename(span, &path).unwrap();
+        let n = dv
+            .visit_field_vectors_cached(&stale, "emb", &[0], |_, got| assert_eq!(got, v))
+            .unwrap();
+        assert_eq!(n, 1);
+        fs::remove_file(path).unwrap();
+        assert!(dv
+            .visit_field_vectors_cached(&stale, "emb", &[0], |_, _| {})
+            .is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 

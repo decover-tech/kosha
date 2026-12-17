@@ -7746,6 +7746,39 @@ fn filtered_f32_knn_budget(requested: usize, postings: usize, selectivity: Optio
     filtered_knn_budget(base, selectivity).min(base.max(knn_budget_max_cap()))
 }
 
+/// Compare missing coalesced sidecar reads with the initial ANN budget
+/// at average posting size. Refills and rescoring can add more ANN work.
+/// The estimated probe cost assumes cold postings, even for a warm index.
+fn adaptive_exact_is_cheaper(
+    columns: &[(kosha_segment::KnnColumnCost, u64, usize)],
+    requested: usize,
+    passing: u64,
+    ceiling: u64,
+) -> bool {
+    let mut reads = 0u64;
+    let mut gets = 0usize;
+    let mut posting_bytes = 0u64;
+    let mut postings = 0usize;
+    let mut entries = 0u64;
+    for (cost, bytes, ranges) in columns {
+        reads = reads.saturating_add(*bytes);
+        gets += ranges;
+        postings += cost.postings;
+        entries += cost.entries;
+        posting_bytes =
+            posting_bytes.saturating_add(cost.entries.saturating_mul(cost.entry_bytes as u64));
+    }
+    if reads > ceiling || postings == 0 || entries == 0 {
+        return false;
+    }
+    let probes =
+        filtered_f32_knn_budget(requested, postings, Some(passing as f64 / entries as f64))
+            .min(postings);
+    let overhead = knn_cost_posting_overhead_bytes();
+    reads as f64 + gets as f64 * overhead
+        < probes as f64 * (posting_bytes as f64 / postings as f64 + overhead)
+}
+
 /// How many documents of one segment a filtered kNN may return: those
 /// passing both the query filter and `knn.filter`, less deleted ones.
 ///
@@ -7810,6 +7843,8 @@ struct KnnPlan {
     rankings: HashMap<kosha_core::SegmentId, kosha_segment::KnnSegmentRanking>,
     /// Segments searched exactly over their filter-passing documents.
     exact_segments: HashSet<kosha_core::SegmentId>,
+    /// Only the planned sidecar ranges are affordable on this exact path.
+    adaptive_exact: bool,
     mode: Option<KnnMode>,
     /// Filter-passing, undeleted documents across the segments searched;
     /// `None` without a filter.
@@ -8970,6 +9005,8 @@ pub struct Searcher {
     knn_exact_fraction: f64,
     /// See [`DEFAULT_KNN_EXACT_MAX_BYTES`]; `0` disables the byte cap (#986).
     knn_exact_max_bytes: u64,
+    /// Optional query-wide ceiling for costed exact scans.
+    knn_adaptive_exact_max_bytes: u64,
     /// Cost-model exact selection (#465): see
     /// [`Searcher::with_knn_exact_cost_model`]. Default from
     /// `KOSHA_KNN_EXACT_COST_MODEL`, off.
@@ -8978,6 +9015,7 @@ pub struct Searcher {
     /// [`Searcher::with_knn_global_rescore`]. Default from
     /// `KOSHA_KNN_GLOBAL_RESCORE`, off.
     knn_global_rescore: bool,
+    knn_filtered_global_rescore: bool,
     /// Cap on the candidates global rescoring reads exact vectors for: see
     /// [`Searcher::with_knn_global_rescore_max`]. Default from
     /// `KOSHA_KNN_GLOBAL_RESCORE_MAX`, none.
@@ -9265,8 +9303,18 @@ impl Searcher {
             knn_exact_threshold: knn_exact_threshold_from_env(),
             knn_exact_fraction: knn_exact_fraction_from_env(),
             knn_exact_max_bytes: knn_exact_max_bytes_from_env(),
+            knn_adaptive_exact_max_bytes: std::env::var("KOSHA_KNN_ADAPTIVE_EXACT_MAX_BYTES")
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(0),
             knn_exact_cost_model: knn_exact_cost_model_from_env(),
             knn_global_rescore: knn_global_rescore_from_env(),
+            knn_filtered_global_rescore: matches!(
+                std::env::var("KOSHA_KNN_FILTERED_GLOBAL_RESCORE")
+                    .as_deref()
+                    .map(str::trim),
+                Ok("1" | "true" | "on")
+            ),
             knn_global_rescore_max: knn_global_rescore_max_from_env(),
             rrf_shortlist_hydration_limit: ShortlistHydrationLimit::UNLIMITED,
             knn_plan_i8: kosha_segment::knn_plan_i8_from_env(),
@@ -9419,6 +9467,14 @@ impl Searcher {
         self
     }
 
+    /// Allow sparse filtered searches to exceed the ordinary exact byte
+    /// ceiling only when the estimated sidecar reads beat probing. Zero
+    /// disables this extension. Explicit exact searches are unaffected.
+    pub fn with_knn_adaptive_exact_max_bytes(mut self, bytes: u64) -> Self {
+        self.knn_adaptive_exact_max_bytes = bytes;
+        self
+    }
+
     /// Experimental (#465): pick exact or probed per segment by estimated
     /// bytes read ([`knn_exact_is_cheaper`]) instead of the fixed threshold
     /// and fraction of [`Self::with_knn_exact_policy`]. A threshold of `0`
@@ -9434,6 +9490,13 @@ impl Searcher {
     /// `KOSHA_KNN_GLOBAL_RESCORE` and is off.
     pub fn with_knn_global_rescore(mut self, enabled: bool) -> Self {
         self.knn_global_rescore = enabled;
+        self
+    }
+
+    /// Apply strict global bounds to filtered cosine searches only. Always
+    /// rescore every surviving i8 candidate, regardless of the legacy cap.
+    pub fn with_knn_filtered_global_rescore(mut self, enabled: bool) -> Self {
+        self.knn_filtered_global_rescore = enabled;
         self
     }
 
@@ -9743,7 +9806,7 @@ impl Searcher {
     /// reads it to hydrate `doc_vectors.bin` headers with a kNN's scoring
     /// files, since the pass reads exact vectors by range.
     pub fn knn_global_rescore_enabled(&self) -> bool {
-        self.knn_global_rescore
+        self.knn_global_rescore || self.knn_filtered_global_rescore
     }
 
     /// Turns the per-segment rescoring counters (#381,
@@ -9756,7 +9819,7 @@ impl Searcher {
     }
 
     fn knn_rescore_stats_on(&self) -> bool {
-        self.knn_rescore_stats || self.knn_global_rescore
+        self.knn_rescore_stats || self.knn_global_rescore || self.knn_filtered_global_rescore
     }
 
     /// Return the cached parsed segment for `(namespace, segment_id)`,
@@ -10299,7 +10362,7 @@ impl Searcher {
         permit: &AdmissionPermit,
         open_stats: &OpenStatsCollector,
         vector_fetch: Option<VectorSpanFetch<'_>>,
-    ) -> GlobalKnnOutcome {
+    ) -> Result<GlobalKnnOutcome, KoshaError> {
         // The same per-segment depth the scoring pass would ask for
         // (`limit_per` never reaches here: see the gate in `search_inner`).
         debug_assert!(query.limit_per.is_none());
@@ -10309,6 +10372,7 @@ impl Searcher {
         // chose nothing from, so a filtered probe refills everywhere;
         // deleted documents alone do not.
         let filtered = query.filter.is_some() || knn.filter.is_some();
+        let strict = self.knn_filtered_global_rescore && filtered;
         let refill = if filtered {
             kosha_segment::KnnRefill::Always
         } else {
@@ -10391,7 +10455,10 @@ impl Searcher {
                     return None;
                 }
                 let index = reader.vector_field(&knn.field).ok()??;
-                if !index.has_lazy_index() || index.dim().is_some_and(|d| d != knn.vector.len()) {
+                if (strict && !index.has_strict_cosine_bounds())
+                    || !index.has_lazy_index()
+                    || index.dim().is_some_and(|d| d != knn.vector.len())
+                {
                     return None;
                 }
                 let dead = tombstones
@@ -10461,28 +10528,93 @@ impl Searcher {
             .iter()
             .flat_map(|(_, _, found)| found.candidates.iter().copied())
             .collect();
-        let threshold = kosha_segment::kth_lower_bound(&all, fetch_k);
+        let mut threshold = kosha_segment::kth_lower_bound(&all, fetch_k);
+        let candidates = all.len();
+        drop(all);
+        permit.check_deadline("after probing global kNN candidates")?;
+        // If many quantized scores overlap the cutoff, resolve the best k
+        // estimates first. Their *minimum exact score* is a new lower bound
+        // on the global kth score, even if none of them ultimately wins.
+        // Reuse these scores in the final pass, including ties.
+        let seeds = if strict && fetch_k > 0 && candidates > fetch_k.saturating_mul(2) {
+            let mut ranked: Vec<_> = probed
+                .iter()
+                .enumerate()
+                .flat_map(|(i, (_, _, found))| {
+                    found
+                        .candidates
+                        .iter()
+                        .filter(|c| threshold.is_none_or(|t| c.upper() >= t))
+                        .map(move |c| (i, c))
+                })
+                .collect();
+            let quantized = ranked.iter().filter(|(i, _)| !probed[*i].2.exact).count();
+            if quantized > fetch_k.saturating_mul(2) {
+                ranked
+                    .select_nth_unstable_by(fetch_k, |a, b| b.1.estimate.total_cmp(&a.1.estimate));
+                let mut by_segment = vec![Vec::new(); probed.len()];
+                let mut floor = f64::INFINITY;
+                for &(i, c) in &ranked[..fetch_k] {
+                    if probed[i].2.exact {
+                        floor = floor.min(c.estimate);
+                    } else {
+                        by_segment[i].push(c.doc_seq);
+                    }
+                }
+                let scores: Vec<_> = probed
+                    .par_iter()
+                    .zip(&by_segment)
+                    .map(|((_, reader, _), ids)| {
+                        if ids.is_empty() {
+                            return kosha_segment::ExactRescore::default();
+                        }
+                        reader.knn_exact_scores_fetching(&knn.field, &knn.vector, ids, vector_fetch)
+                    })
+                    .collect();
+                permit.check_deadline("between global kNN rescore waves")?;
+                if scores
+                    .iter()
+                    .zip(&by_segment)
+                    .all(|(s, ids)| s.scores.len() == ids.len())
+                {
+                    for (_, score) in scores.iter().flat_map(|s| &s.scores) {
+                        floor = floor.min(*score);
+                    }
+                    if floor.is_finite() {
+                        threshold = Some(threshold.map_or(floor, |t| t.max(floor)));
+                    }
+                }
+                scores
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
         let reaches = |c: &kosha_segment::KnnCandidate| threshold.is_none_or(|t| c.upper() >= t);
         // The cap (`with_knn_global_rescore_max`): when more quantized
         // candidates reach the threshold than it allows, keep the best by
         // estimate. Exact (f32) segments are not capped; their candidates
         // cost no read.
-        let estimate_floor: Option<f64> = self.knn_global_rescore_max.and_then(|max| {
-            let mut estimates: Vec<f64> = probed
-                .iter()
-                .filter(|(_, _, found)| !found.exact)
-                .flat_map(|(_, _, found)| found.candidates.iter())
-                .filter(|c| reaches(c))
-                .map(|c| c.estimate)
-                .collect();
-            if estimates.len() <= max {
-                return None;
-            }
-            let (_, floor, _) = estimates.select_nth_unstable_by(max - 1, |a, b| {
-                b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal)
-            });
-            Some(*floor)
-        });
+        let estimate_floor: Option<f64> =
+            self.knn_global_rescore_max
+                .filter(|_| !strict)
+                .and_then(|max| {
+                    let mut estimates: Vec<f64> = probed
+                        .iter()
+                        .filter(|(_, _, found)| !found.exact)
+                        .flat_map(|(_, _, found)| found.candidates.iter())
+                        .filter(|c| reaches(c))
+                        .map(|c| c.estimate)
+                        .collect();
+                    if estimates.len() <= max {
+                        return None;
+                    }
+                    let (_, floor, _) = estimates.select_nth_unstable_by(max - 1, |a, b| {
+                        b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                    Some(*floor)
+                });
 
         // 3-4. Rescore the survivors, per segment, in parallel.
         struct Rescored {
@@ -10491,65 +10623,80 @@ impl Searcher {
             rescored: usize,
             ranged_spans: usize,
         }
-        let rescored: Vec<(&kosha_core::SegmentId, Rescored)> =
-            probed
-                .par_iter()
-                .map(|(segment_id, reader, found)| {
-                    let survivors: Vec<&kosha_segment::KnnCandidate> = found
-                        .candidates
-                        .iter()
-                        .filter(|c| reaches(c))
-                        .filter(|c| found.exact || estimate_floor.is_none_or(|f| c.estimate >= f))
+        let rescored: Vec<(&kosha_core::SegmentId, Rescored)> = probed
+            .par_iter()
+            .enumerate()
+            .map(|(i, (segment_id, reader, found))| {
+                let survivors: Vec<&kosha_segment::KnnCandidate> = found
+                    .candidates
+                    .iter()
+                    .filter(|c| reaches(c))
+                    .filter(|c| found.exact || estimate_floor.is_none_or(|f| c.estimate >= f))
+                    .collect();
+                let mut out = Rescored {
+                    segment: GlobalKnnSegment::default(),
+                    selected: 0,
+                    rescored: 0,
+                    ranged_spans: 0,
+                };
+                let mut hits: Vec<(u32, f64)> = if found.exact {
+                    survivors.iter().map(|c| (c.doc_seq, c.estimate)).collect()
+                } else {
+                    let seed = seeds.get(i);
+                    let mut scores: HashMap<u32, f64> = seed
+                        .into_iter()
+                        .flat_map(|s| s.scores.iter().copied())
                         .collect();
-                    let mut out = Rescored {
-                        segment: GlobalKnnSegment::default(),
-                        selected: 0,
-                        rescored: 0,
-                        ranged_spans: 0,
-                    };
-                    let mut hits: Vec<(u32, f64)> =
-                        if found.exact {
-                            survivors.iter().map(|c| (c.doc_seq, c.estimate)).collect()
-                        } else {
-                            out.selected = survivors.len();
-                            let seqs: Vec<u32> = survivors.iter().map(|c| c.doc_seq).collect();
-                            let exact = reader.knn_exact_scores_fetching(
-                                &knn.field,
-                                &knn.vector,
-                                &seqs,
-                                vector_fetch,
-                            );
-                            if exact.unavailable > 0 {
-                                eprintln!(
-                            "WARN: {} kNN candidates of {} kept their quantized estimate: {}",
+                    let seqs: Vec<u32> = survivors
+                        .iter()
+                        .map(|c| c.doc_seq)
+                        .filter(|id| !scores.contains_key(id))
+                        .collect();
+                    out.selected = seqs.len() + scores.len();
+                    let exact = reader.knn_exact_scores_fetching(
+                        &knn.field,
+                        &knn.vector,
+                        &seqs,
+                        vector_fetch,
+                    );
+                    if exact.unavailable > 0 {
+                        eprintln!(
+                            "WARN: {} kNN candidates of {} missing exact vectors: {}",
                             exact.unavailable,
                             reader.segment_dir().display(),
-                            exact.reason.as_deref().unwrap_or("exact vectors unavailable")
+                            exact
+                                .reason
+                                .as_deref()
+                                .unwrap_or("exact vectors unavailable")
                         );
-                            }
-                            out.rescored = exact.scores.len();
-                            out.ranged_spans = exact.ranged_spans;
-                            out.segment.unavailable = exact.unavailable;
-                            let exact: HashMap<u32, f64> = exact.scores.into_iter().collect();
-                            survivors
-                                .iter()
-                                .map(|c| {
-                                    (
-                                        c.doc_seq,
-                                        exact.get(&c.doc_seq).copied().unwrap_or(c.estimate),
-                                    )
-                                })
-                                .collect()
-                        };
-                    hits.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-                    hits.truncate(fetch_k);
-                    out.segment.hits = hits;
-                    (*segment_id, out)
-                })
-                .collect();
+                    }
+                    out.rescored = scores.len() + exact.scores.len();
+                    out.ranged_spans = exact.ranged_spans + seed.map_or(0, |s| s.ranged_spans);
+                    out.segment.unavailable = exact.unavailable;
+                    scores.extend(exact.scores);
+                    if strict && exact.unavailable > 0 {
+                        // The scoring pass reports a lost segment (503).
+                        return (*segment_id, out);
+                    }
+                    survivors
+                        .iter()
+                        .map(|c| {
+                            (
+                                c.doc_seq,
+                                scores.get(&c.doc_seq).copied().unwrap_or(c.estimate),
+                            )
+                        })
+                        .collect()
+                };
+                hits.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                hits.truncate(fetch_k);
+                out.segment.hits = hits;
+                (*segment_id, out)
+            })
+            .collect();
 
         let mut outcome = GlobalKnnOutcome {
-            candidates: all.len(),
+            candidates,
             ..GlobalKnnOutcome::default()
         };
         for segment_id in nothing_passes
@@ -10567,7 +10714,7 @@ impl Searcher {
             outcome.ranged_spans += r.ranged_spans;
             outcome.segments.insert(segment_id.clone(), r.segment);
         }
-        outcome
+        Ok(outcome)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -10750,10 +10897,90 @@ impl Searcher {
             self.knn_exact_max_bytes == 0
                 || passing.saturating_mul(dim_bytes) <= self.knn_exact_max_bytes
         };
-        let namespace_exact = exact_enabled
+        let ordinary_exact = exact_enabled
             && !cost_model
             && filtered_candidates.unwrap_or(0) <= threshold as u64
             && within_byte_cap(filtered_candidates.unwrap_or(0));
+        // The ordinary cap protects dense filters. For a sparse filter,
+        // the amplified ANN probe and per-segment refills can cost much
+        // more than the exact scan. Price only sets small enough to fit
+        // *as a whole*, never grant this allowance once per segment.
+        let adaptive_cap = self
+            .knn_adaptive_exact_max_bytes
+            .min(self.rrf_shortlist_hydration_limit.max_bytes);
+        let count = filtered_candidates.unwrap_or_default();
+        let adaptive_exact = if exact_enabled
+            && budgeted
+            && !knn.is_late_interaction()
+            && !knn.exact
+            && !cost_model
+            && !ordinary_exact
+            && count > 0
+            && count <= threshold as u64
+            && adaptive_cap > 0
+            && count.saturating_mul(dim_bytes) <= adaptive_cap
+        {
+            let indexed: usize = per_segment
+                .iter()
+                .filter(|s| s.probeable)
+                .filter_map(|s| s.reader.as_ref()?.vector_field_count(&knn.field))
+                .map(|n| n as usize)
+                .sum();
+            if count as f64 > self.knn_exact_fraction * indexed as f64 {
+                false
+            } else {
+                // Reuse cached bitmaps. Only read sidecar metadata after
+                // the query-wide cardinality and raw-byte checks pass.
+                let costs: Option<Vec<_>> = per_segment
+                    .par_iter()
+                    .filter(|s| s.probeable && !matches!(s.passing, Some((0, _))))
+                    .map(|s| {
+                        let (passing, _) = s.passing?;
+                        let reader = s.reader.as_ref()?;
+                        let cost = reader.knn_column_cost(&knn.field, knn.vector.len())?;
+                        let filter = filter_clauses
+                            .0
+                            .map(|(c, k)| reader.filter_set(k, c))
+                            .transpose()
+                            .ok()?;
+                        let vector_filter = filter_clauses
+                            .1
+                            .map(|(c, k)| reader.filter_set(k, c))
+                            .transpose()
+                            .ok()?;
+                        let (base, other) = match (filter.as_deref(), vector_filter.as_deref()) {
+                            (Some(a), Some(b)) if a.count() < b.count() => (a, Some(b)),
+                            (a, Some(b)) => (b, a),
+                            (Some(a), None) => (a, None),
+                            _ => return None,
+                        };
+                        let dead = tombstones.and_then(|t| t.get(s.segment_id));
+                        let ids: Vec<_> = base
+                            .iter()
+                            .filter(|id| {
+                                other.is_none_or(|f| f.contains(*id))
+                                    && dead.is_none_or(|d| !d.contains(id))
+                            })
+                            .collect();
+                        if ids.len() != passing {
+                            return None;
+                        }
+                        let (bytes, gets) = reader.exact_vector_read_cost(
+                            &knn.field,
+                            &ids,
+                            self.rrf_shortlist_hydration_limit.coalesce_gap,
+                        )?;
+                        Some((cost, bytes, gets))
+                    })
+                    .collect();
+                costs.is_some_and(|columns| {
+                    adaptive_exact_is_cheaper(&columns, requested, count, adaptive_cap)
+                })
+            }
+        } else {
+            false
+        };
+        let namespace_exact = ordinary_exact || adaptive_exact;
         // The cost model splits the budget over the probeable columns by
         // posting count, as the global cutoff spends it on average.
         let costs: HashMap<&kosha_core::SegmentId, kosha_segment::KnnColumnCost> =
@@ -10858,6 +11085,7 @@ impl Searcher {
             cutoff: None,
             rankings: HashMap::new(),
             exact_segments,
+            adaptive_exact,
             mode: Some(mode),
             filtered_candidates,
             cutoff_rule: None,
@@ -11751,21 +11979,7 @@ impl Searcher {
         permit: &AdmissionPermit,
         replay_budget: &AtomicUsize,
         open_stats: &OpenStatsCollector,
-        // `Some((cutoff, effective_budget))` = a global probe budget was
-        // computed for this kNN query (see `knn_plan`): probe
-        // only centroids within `cutoff`, capped at `effective_budget` per
-        // segment — NOT this segment's raw `knn.num_candidates`, which
-        // `effective_budget` may already have widened past (see
-        // `effective_knn_budget`). `None` = no budget available (legacy
-        // flat segments, or budgeting disabled) — fall back to per-segment
-        // `nprobe`.
-        knn_cutoff: Option<(f32, usize)>,
-        // The plan's ranking of this segment's postings inside
-        // `knn_cutoff` (#436); `None` and the segment ranks its own.
-        knn_ranking: Option<&kosha_segment::KnnSegmentRanking>,
-        // The plan put this segment on the exact path (#252): score every
-        // filter-passing document's vector instead of probing.
-        knn_exact: bool,
+        knn_plan: &KnnPlan,
         // This segment's kNN hits, already decided by the global
         // rescoring pass (#381); `None` probes here as usual.
         knn_global: Option<&GlobalKnnSegment>,
@@ -11788,6 +12002,9 @@ impl Searcher {
         // aggregations) and needs neither `doc_store.offsets` nor sort scans.
         count_only_segment: bool,
     ) -> Result<Option<SegmentOutput>, KoshaError> {
+        let knn_cutoff = knn_plan.cutoff_for(&entry.segment_id);
+        let knn_ranking = knn_plan.rankings.get(&entry.segment_id);
+        let knn_exact = knn_plan.exact_segments.contains(&entry.segment_id);
         let mut manifest_footer = manifest.segment_footer_arc(&entry.segment_id);
         let seg_dir = manifest.segment_dir(&self.data_dir, namespace, &entry.segment_id);
 
@@ -13871,6 +14088,8 @@ impl Searcher {
                         let global = knn_global.expect("checked by the guard");
                         if global.unavailable > 0 {
                             knn_segment_degraded = true;
+                            knn_segment_failed = self.knn_filtered_global_rescore
+                                && (query.filter.is_some() || knn.filter.is_some());
                         }
                         global.hits.clone()
                     }
@@ -13888,12 +14107,13 @@ impl Searcher {
                                 .collect(),
                         };
                         let (exact, scan) = kosha_segment::with_knn_scan_stats(|| {
-                            reader.knn_exact_filtered_fetching(
+                            reader.knn_exact_filtered_with_fallback(
                                 &knn.field,
                                 &knn.vector,
                                 fetch_k,
                                 &candidates,
                                 vector_fetch,
+                                !knn_plan.adaptive_exact,
                             )
                         });
                         open_stats.add_knn_scan(&scan);
@@ -16670,7 +16890,10 @@ impl Searcher {
         let knn_global: Option<GlobalKnnOutcome> = match query.knn {
             Some(ref knn)
                 if fused_shortlist.is_none()
-                    && self.knn_global_rescore
+                    && (self.knn_global_rescore
+                        || (self.knn_filtered_global_rescore
+                            && !knn.exact
+                            && (query.filter.is_some() || knn.filter.is_some())))
                     && !knn.is_late_interaction()
                     && !matches!(
                         knn.scoring,
@@ -16691,7 +16914,7 @@ impl Searcher {
                     permit,
                     &open_stats,
                     vector_fetch,
-                );
+                )?;
                 // Nothing to decide (every segment planned exact, e.g.
                 // `knn.exact`, or pruned): not reported as a global pass.
                 phase_stats.knn_global_rescore = !outcome.segments.is_empty();
@@ -16758,9 +16981,7 @@ impl Searcher {
                 permit,
                 &replay_budget,
                 &open_stats,
-                knn_plan.cutoff_for(&entry.segment_id),
-                knn_plan.rankings.get(&entry.segment_id),
-                knn_plan.exact_segments.contains(&entry.segment_id),
+                &knn_plan,
                 knn_global
                     .as_ref()
                     .and_then(|global| global.segments.get(&entry.segment_id)),
@@ -30090,6 +30311,9 @@ mod tests {
         let global = Searcher::new(dir.clone())
             .with_knn_global_rescore(true)
             .with_knn_exact_policy(0, 0.0);
+        let strict = Searcher::new(dir.clone())
+            .with_knn_filtered_global_rescore(true)
+            .with_knn_exact_policy(0, 0.0);
         let default = Searcher::new(dir.clone())
             .with_knn_global_rescore(false)
             .with_knn_exact_policy(0, 0.0);
@@ -30107,6 +30331,8 @@ mod tests {
                         .map(|h| (h.doc_id.0.clone(), (h.score * 1e4).round() as i64))
                         .collect()
                 };
+                let bounded = strict.search(&ns, &manifest, &q, None).unwrap();
+                assert_eq!(page(&bounded), page(&g), "strict ties k {k} query {q_seed}");
                 assert_eq!(page(&g), page(&d), "k {k} query {q_seed}");
                 let want = filtered_brute_force(&corpus, &query, k, at);
                 for (hit, (_, cosine)) in g.results.iter().zip(&want) {
@@ -30115,6 +30341,100 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strict_filtered_rescore_rejects_missing_vectors_and_skips_unfiltered_queries() {
+        use kosha_core::VectorQuantization::I8;
+        let (dir, ns, manifest, _) =
+            filtered_rescore_corpus("strict-missing", &[I8], 200, filtered_matter, |_, i| {
+                global_rescore_vector(i)
+            });
+        let strict = || {
+            Searcher::new(dir.clone())
+                .with_knn_exact_policy(0, 0.0)
+                .with_knn_filtered_global_rescore(true)
+        };
+        let q = global_rescore_query(global_rescore_vector(42), 10);
+        assert!(
+            !strict()
+                .search_with_stats(&ns, &manifest, &q, None)
+                .unwrap()
+                .1
+                .knn_global_rescore
+        );
+        let path = manifest
+            .segment_dir(&dir, &ns, &manifest.segments[0].segment_id)
+            .join(kosha_segment::DOC_VECTORS_FILE);
+        std::fs::remove_file(path).unwrap();
+        let q = filtered_rescore_query(
+            global_rescore_vector(42),
+            10,
+            10_000,
+            FilterAt::Knn("broad"),
+        );
+        let (result, stats) = strict()
+            .search_with_stats(&ns, &manifest, &q, None)
+            .unwrap();
+        assert!(stats.knn_global_rescore);
+        assert!(stats.knn_rescore_unavailable > 0);
+        assert_eq!(stats.knn_failed_segments.len(), 1);
+        assert!(result.results.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn strict_filtered_rescore_ignores_caps_and_reuses_exact_seeds() {
+        use kosha_core::VectorQuantization::{F32, I8};
+        // High dimensions give the strict i8 intervals enough overlap
+        // to warrant a second wave.
+        let vector = |seed| {
+            (0..48)
+                .flat_map(|i| global_rescore_vector(seed * 48 + i))
+                .collect()
+        };
+        let (dir, ns, manifest, corpus) = filtered_rescore_corpus(
+            "strict",
+            &[I8, I8, F32, I8, I8, I8, I8, I8],
+            160,
+            filtered_matter,
+            |s, i| vector(s as u64 * 1000 + i),
+        );
+        let strict = Searcher::new(dir.clone())
+            .with_knn_exact_policy(0, 0.0)
+            .with_knn_filtered_global_rescore(true)
+            .with_knn_global_rescore_max(Some(1));
+        let single = Searcher::new(dir.clone())
+            .with_knn_exact_policy(0, 0.0)
+            .with_knn_filtered_global_rescore(false)
+            .with_knn_global_rescore(true)
+            .with_knn_global_rescore_max(None);
+        let mut totals = (0, 0);
+        for seed in 0..5u64 {
+            let query = vector(940_000 + seed);
+            let at = if seed % 2 == 0 {
+                FilterAt::Top("broad")
+            } else {
+                FilterAt::Knn("broad")
+            };
+            let q = filtered_rescore_query(query.clone(), 40, 10_000, at);
+            let (r, stats) = strict.search_with_stats(&ns, &manifest, &q, None).unwrap();
+            let (_, old) = single.search_with_stats(&ns, &manifest, &q, None).unwrap();
+            assert!(stats.knn_global_rescore);
+            assert_eq!(stats.knn_rescore_unavailable, 0);
+            assert_eq!(stats.knn_rescored, stats.knn_rescore_selected);
+            assert!(stats.knn_rescored <= old.knn_rescored);
+            totals.0 += stats.knn_rescored;
+            totals.1 += old.knn_rescored;
+            let want = filtered_brute_force(&corpus, &query, 40, at);
+            assert_eq!(
+                r.results.iter().map(|h| &h.doc_id.0).collect::<Vec<_>>(),
+                want.iter().map(|(id, _)| id).collect::<Vec<_>>()
+            );
+        }
+        eprintln!("strict vs single-wave vector reads: {totals:?}");
+        assert!(totals.0 < totals.1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -46195,6 +46515,58 @@ mod filtered_knn_tests {
         assert_eq!(r_forced.knn_mode.as_deref(), Some("exact"));
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn adaptive_exact_charges_coalesced_bytes_and_scattered_gets() {
+        let column = kosha_segment::KnnColumnCost {
+            postings: 10,
+            entries: 1000,
+            entry_bytes: 132,
+            quantized: false,
+            rabitq: false,
+            exact_vector_bytes: Some(128),
+        };
+        let cheaper =
+            |bytes, gets| adaptive_exact_is_cheaper(&[(column, bytes, gets)], 10, 100, 64_000);
+        assert!(cheaper(64_000, 2));
+        assert!(!cheaper(64_001, 2));
+        assert!(!cheaper(64_000, 100));
+    }
+
+    #[test]
+    fn adaptive_exact_prices_the_entire_filtered_query() {
+        let dir = temp_dir("adaptive-exact");
+        let corpus = corpus(&dir, 4, 2_000, VectorStoreMode::Sidecar);
+        let query = Lcg(0xfeed).vector();
+        let run = |cap, tag, fraction| {
+            Searcher::new(dir.clone())
+                .with_knn_exact_policy(50_000, fraction)
+                .with_knn_exact_max_bytes(16 * 1024)
+                .with_knn_adaptive_exact_max_bytes(cap)
+                .search_with_stats(
+                    &corpus.ns,
+                    &corpus.manifest,
+                    &knn_query(query.clone(), 10, Some(term(tag))),
+                    None,
+                )
+                .unwrap()
+        };
+        // 400 passing rows across four segments, 128 bytes each.
+        for cap in [0, 51_199] {
+            assert_eq!(run(cap, "s5", 0.10).0.knn_mode.as_deref(), Some("ann"));
+        }
+        let (r, stats) = run(51_200, "s5", 0.10);
+        assert_eq!(r.knn_mode.as_deref(), Some("exact"));
+        assert_eq!(stats.knn_exact_vectors, 400);
+        assert_eq!(stats.knn_postings_probed, 0);
+        assert!(!stats.knn_global_rescore);
+        assert_eq!(
+            ids(&r),
+            brute_force(&corpus, &query, 10, |i| i.is_multiple_of(20))
+        );
+        assert_eq!(run(1 << 20, "s50", 0.10).0.knn_mode.as_deref(), Some("ann"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
