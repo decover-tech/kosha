@@ -301,3 +301,202 @@ fn only_quantized_columns_keep_the_sidecar_whole() {
         let _ = std::fs::remove_dir_all(dir);
     }
 }
+
+/// What the doc-store promoter does to a query node's segment: land the
+/// whole `doc_vectors.bin`, then drop its spans (`finish_promotion`).
+fn promote(seg: &Path, node: &Path) {
+    std::fs::copy(seg.join(DOC_VECTORS_FILE), node.join(DOC_VECTORS_FILE)).unwrap();
+    std::fs::remove_dir_all(span_cache::spans_dir(node, DOC_VECTORS_FILE)).unwrap();
+}
+
+fn i8_emb() -> VectorQuantizationConfig {
+    VectorQuantizationConfig::default().with_field("emb", VectorQuantization::I8)
+}
+
+/// The race behind the cold-pass 503: the span listing is taken, the
+/// promoter lands the whole file and drops the spans, then the vectors are
+/// read. The read must find them in the whole file, not fail.
+#[test]
+fn cached_vector_read_survives_a_promotion_after_the_listing() {
+    let (n, dim) = (800, 32);
+    let seg = temp_dir("seg");
+    write(&seg, n, dim, i8_emb());
+    let node = node_copy(&seg, "promoted-after-listing", false);
+    let all = std::fs::read(seg.join(DOC_VECTORS_FILE)).unwrap();
+    let header_len = doc_vectors_header_len(&all).unwrap().unwrap() as usize;
+    let dv = kosha_segment::DocVectors::from_prefix(node.clone(), &all[..header_len])
+        .unwrap()
+        .unwrap();
+    let candidates: Vec<u32> = (0..n as u32).filter(|i| i % 3 == 0).collect();
+    for (s, e) in dv.field_vector_ranges("emb", &candidates) {
+        put_span(&node, s, &all[s as usize..e as usize]);
+    }
+    let whole = kosha_segment::DocVectors::open(seg.join(DOC_VECTORS_FILE)).unwrap();
+    let mut want: Vec<(u32, Vec<u32>)> = Vec::new();
+    whole
+        .visit_field_vectors("emb", &candidates, |d, v| {
+            want.push((d, v.iter().map(|x| x.to_bits()).collect()))
+        })
+        .unwrap();
+
+    let spans = span_cache::SpanIndex::load(&node, DOC_VECTORS_FILE);
+    assert!(!spans.is_empty());
+    promote(&seg, &node);
+    let mut got: Vec<(u32, Vec<u32>)> = Vec::new();
+    dv.visit_field_vectors_cached(&spans, "emb", &candidates, |d, v| {
+        got.push((d, v.iter().map(|x| x.to_bits()).collect()))
+    })
+    .expect("spans dropped by a promotion are read from the whole file");
+    assert_eq!(got, want);
+    for dir in [seg, node] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// End to end on a quantized column: the promotion lands while exact
+/// filtered kNN fetches the candidates' ranges (so before its second
+/// listing). It must still answer from the sidecar, bit-identical to the
+/// whole-file run — scoring postings here is what the query layer turned
+/// into a 503 "lost segment".
+#[test]
+fn exact_filtered_knn_survives_a_promotion_during_its_fetch() {
+    let (n, dim) = (1_000, 32);
+    let seg = temp_dir("seg");
+    write(&seg, n, dim, i8_emb());
+    let candidates: Vec<u32> = (0..n as u32).filter(|i| i % 7 == 0).collect();
+    let query = vector(31_337, dim);
+    let want = SegmentReader::open(seg.clone())
+        .unwrap()
+        .knn_exact_filtered("emb", &query, 10, &candidates)
+        .unwrap()
+        .unwrap();
+    assert_eq!(want.source, ExactKnnSource::Sidecar);
+
+    let node = node_copy(&seg, "promoted-during-fetch", true);
+    let remote = std::fs::read(seg.join(DOC_VECTORS_FILE)).unwrap();
+    let promoted = AtomicU64::new(0);
+    let fetch = |dir: &Path, file: &str, ranges: &[(u64, u64)]| {
+        assert_eq!(file, DOC_VECTORS_FILE);
+        for &(s, e) in ranges {
+            put_span(dir, s, &remote[s as usize..e as usize]);
+        }
+        promote(&seg, dir);
+        promoted.fetch_add(1, Ordering::Relaxed);
+        span_cache::SpanHolds::new()
+    };
+    let got = SegmentReader::open(node.clone())
+        .unwrap()
+        .knn_exact_filtered_fetching("emb", &query, 10, &candidates, Some(&fetch))
+        .unwrap()
+        .unwrap();
+    assert_eq!(promoted.load(Ordering::Relaxed), 1);
+    assert_eq!(got.source, ExactKnnSource::Sidecar, "not the posting scan");
+    assert_eq!(got.postings_hydrated, 0);
+    assert_eq!(bits(&got.hits), bits(&want.hits), "bit-identical hits");
+    for dir in [seg, node] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// A quantized column whose header is not local (its best-effort
+/// pre-fetch was shed or failed) fetches it on demand and answers exactly
+/// from the sidecar; an f32 column, whose postings are exact, still scores
+/// them as before (no extra fetch).
+#[test]
+fn exact_filtered_knn_fetches_a_missing_header_on_demand_for_a_quantized_column() {
+    let (n, dim) = (900, 32);
+    let candidates: Vec<u32> = (0..n as u32).filter(|i| i % 9 == 0).collect();
+    let query = vector(4_242, dim);
+    for quantized in [true, false] {
+        let seg = temp_dir("seg");
+        let config = if quantized {
+            i8_emb()
+        } else {
+            VectorQuantizationConfig::default()
+        };
+        write(&seg, n, dim, config);
+        let want = SegmentReader::open(seg.clone())
+            .unwrap()
+            .knn_exact_filtered("emb", &query, 10, &candidates)
+            .unwrap()
+            .unwrap();
+        let node = node_copy(&seg, "no-header", false);
+        let remote = std::fs::read(seg.join(DOC_VECTORS_FILE)).unwrap();
+        let header_asks = AtomicU64::new(0);
+        let fetch = |dir: &Path, file: &str, ranges: &[(u64, u64)]| {
+            if file == DOC_VECTORS_FILE {
+                for &(s, e) in ranges {
+                    if s == 0 {
+                        header_asks.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let e = (e as usize).min(remote.len());
+                    put_span(dir, s, &remote[s as usize..e]);
+                }
+            } else {
+                // Vector postings: the f32 column's scan reads them whole.
+                let src = seg.join(file);
+                if !dir.join(file).exists() {
+                    std::fs::copy(src, dir.join(file)).unwrap();
+                }
+            }
+            span_cache::SpanHolds::new()
+        };
+        let got = SegmentReader::open(node.clone())
+            .unwrap()
+            .knn_exact_filtered_fetching("emb", &query, 10, &candidates, Some(&fetch))
+            .unwrap()
+            .unwrap();
+        if quantized {
+            assert_eq!(header_asks.load(Ordering::Relaxed), 1);
+            assert_eq!(got.source, ExactKnnSource::Sidecar, "not the posting scan");
+            assert_eq!(bits(&got.hits), bits(&want.hits), "bit-identical hits");
+        } else {
+            assert_eq!(
+                header_asks.load(Ordering::Relaxed),
+                0,
+                "f32: no header fetch"
+            );
+            assert_eq!(got.source, ExactKnnSource::Postings, "f32: as before");
+        }
+        for dir in [seg, node] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// Global rescoring's ranged read (#381) under the same race: the
+/// promotion lands during its fetch, so its second listing already lacks
+/// the spans. Every vector must still be read (from the whole file).
+#[test]
+fn exact_rescore_survives_a_promotion_during_its_fetch() {
+    let (n, dim) = (700, 32);
+    let seg = temp_dir("seg");
+    write(&seg, n, dim, i8_emb());
+    let doc_seqs: Vec<u32> = (0..n as u32).filter(|i| i % 4 == 0).collect();
+    let query = vector(8_080, dim);
+    let mut want = SegmentReader::open(seg.clone())
+        .unwrap()
+        .knn_exact_scores_fetching("emb", &query, &doc_seqs, None);
+    assert_eq!(want.unavailable, 0);
+
+    let node = node_copy(&seg, "rescore-promoted", true);
+    let remote = std::fs::read(seg.join(DOC_VECTORS_FILE)).unwrap();
+    let fetch = |dir: &Path, _: &str, ranges: &[(u64, u64)]| {
+        for &(s, e) in ranges {
+            put_span(dir, s, &remote[s as usize..e as usize]);
+        }
+        promote(&seg, dir);
+        span_cache::SpanHolds::new()
+    };
+    let mut got = SegmentReader::open(node.clone())
+        .unwrap()
+        .knn_exact_scores_fetching("emb", &query, &doc_seqs, Some(&fetch));
+    assert!(got.ranged);
+    assert_eq!(got.unavailable, 0, "{:?}", got.reason);
+    want.scores.sort_unstable_by_key(|s| s.0);
+    got.scores.sort_unstable_by_key(|s| s.0);
+    assert_eq!(bits(&got.scores), bits(&want.scores));
+    for dir in [seg, node] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
