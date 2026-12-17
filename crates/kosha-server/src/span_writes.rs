@@ -141,6 +141,11 @@ struct DropLog {
 pub struct SpanWriteQueue {
     cap: u64,
     held_cap: u64,
+    vector_wait: Duration,
+    space: Condvar,
+    waits: AtomicU64,
+    wait_us: AtomicU64,
+    recovered_bytes: AtomicU64,
     queue: Mutex<Queue>,
     cv: Condvar,
     held: Arc<AtomicU64>,
@@ -191,6 +196,11 @@ impl SpanWriteQueue {
         Self {
             cap,
             held_cap,
+            vector_wait: Duration::ZERO,
+            space: Condvar::new(),
+            waits: AtomicU64::new(0),
+            wait_us: AtomicU64::new(0),
+            recovered_bytes: AtomicU64::new(0),
             queue: Mutex::new(Queue::default()),
             cv: Condvar::new(),
             held: Arc::new(AtomicU64::new(0)),
@@ -205,6 +215,17 @@ impl SpanWriteQueue {
             ledger: OnceLock::new(),
             dir_gates: std::array::from_fn(|_| RwLock::new(())),
         }
+    }
+
+    pub fn with_vector_wait(mut self, ms: u64) -> Self {
+        self.vector_wait = Duration::from_millis(ms.min(5));
+        self
+    }
+
+    /// One cumulative sleep allowance for the whole vector dispatch,
+    /// shared by all its files, ranges and retries.
+    pub fn vector_wait_budget(&self) -> Duration {
+        self.vector_wait
     }
 
     /// Charge queued span bytes to `ledger` from now on (see
@@ -271,7 +292,8 @@ impl SpanWriteQueue {
         start: u64,
         bytes: Vec<u8>,
     ) -> Option<Arc<PendingSpan>> {
-        self.persist_with(segment_dir, rel, file, start, bytes, false)
+        let mut wait = Duration::ZERO;
+        self.persist_with(segment_dir, rel, file, start, bytes, Some(&mut wait))
     }
 
     /// [`Self::persist`] for a span that is never dropped: queued even past
@@ -284,18 +306,20 @@ impl SpanWriteQueue {
         start: u64,
         bytes: Vec<u8>,
     ) {
-        let none = self.persist_with(segment_dir, rel, file, start, bytes, true);
+        let none = self.persist_with(segment_dir, rel, file, start, bytes, None);
         debug_assert!(none.is_none());
     }
 
-    fn persist_with(
+    /// None is a required write. Optional writes may spend at most the
+    /// dispatch's remaining budget before falling back to a request hold.
+    pub(super) fn persist_with(
         &self,
         segment_dir: &Path,
         rel: &str,
         file: &str,
         start: u64,
         bytes: Vec<u8>,
-        required: bool,
+        remaining: Option<&mut Duration>,
     ) -> Option<Arc<PendingSpan>> {
         let len = bytes.len() as u64;
         if len == 0 {
@@ -308,6 +332,27 @@ impl SpanWriteQueue {
         }
         let key = format!("{rel}/{file}{}/{name}", span_cache::SPANS_SUFFIX);
         let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let required = remaining.is_none();
+        if let Some(budget) = remaining {
+            if !budget.is_zero() && len <= self.cap && queue.bytes.saturating_add(len) > self.cap {
+                let start = Instant::now();
+                self.waits.fetch_add(1, Ordering::Relaxed);
+                // A dedicated condition variable keeps writer wakeups separate.
+                // Never hold the queue lock while waiting for space.
+                queue = self
+                    .space
+                    .wait_timeout_while(queue, *budget, |q| q.bytes.saturating_add(len) > self.cap)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+                let elapsed = start.elapsed();
+                *budget = budget.saturating_sub(elapsed);
+                self.wait_us
+                    .fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+                if queue.bytes.saturating_add(len) <= self.cap {
+                    self.recovered_bytes.fetch_add(len, Ordering::Relaxed);
+                }
+            }
+        }
         if required || queue.bytes.saturating_add(len) <= self.cap {
             let span = PendingSpan::register(segment_dir, file, start, bytes, true);
             queue.bytes += len;
@@ -396,6 +441,9 @@ impl SpanWriteQueue {
                 let mut queue = self.q.queue.lock().unwrap_or_else(|e| e.into_inner());
                 queue.bytes = queue.bytes.saturating_sub(self.bytes);
                 drop(queue);
+                if !self.q.vector_wait.is_zero() && self.bytes > 0 {
+                    self.q.space.notify_all();
+                }
                 if let Some(ledger) = self.q.ledger.get() {
                     ledger.release(self.charged);
                 }
@@ -562,6 +610,10 @@ impl SpanWriteQueue {
         let s = self.stats();
         serde_json::json!({
             "queue_cap_bytes": self.cap,
+            "vector_wait_budget_ms": self.vector_wait.as_millis() as u64,
+            "vector_waits": self.waits.load(Ordering::Relaxed),
+            "vector_wait_us": self.wait_us.load(Ordering::Relaxed),
+            "vector_admitted_after_wait_bytes": self.recovered_bytes.load(Ordering::Relaxed),
             "held_cap_bytes": self.held_cap,
             "queued_bytes": s.queued_bytes,
             "held_bytes": s.held_bytes,
@@ -1118,3 +1170,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 }
+
+#[cfg(test)]
+#[path = "span_pressure_tests.rs"]
+mod pressure_tests;

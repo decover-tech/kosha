@@ -1,5 +1,6 @@
 """Unit tests for cache_sim.py (#389). Run: python3 -m unittest discover -s scripts/bench/cache_sim"""
 
+import collections
 import gzip
 import json
 import os
@@ -114,6 +115,13 @@ class TraceTests(unittest.TestCase):
         self.assertEqual(k1, {"ns/a/footer.json", "ns/a/inverted.idx", "ns/a/doc_store.bin"})
         self.assertEqual(stats["segments_missing_sizes"], 1)
 
+    def test_exact_sidecar_hint_does_not_heat_other_doc_store_files(self):
+        with open(self.sizes, "a") as f:
+            f.write("ns/a/doc_vectors.bin\t1000\n")
+        sizes = cs.load_sizes(self.sizes)
+        q = cs.expand({"t_ms": 1, "ns": "ns", "exact_sidecars": ["ns/a"]}, sizes, collections.Counter())
+        self.assertEqual(q.objects, [("ns/a/doc_vectors.bin", 1000)])
+
     def test_replay_rows_cover_every_policy(self):
         sizes = cs.load_sizes(self.sizes)
         queries, _ = cs.load_trace(self.trace, sizes)
@@ -198,7 +206,7 @@ class TenantLayoutTests(unittest.TestCase):
             ("segments/default/msmarco-10m/seg-a/doc_store.bin", 9000),
             ("other/x/y/z", 1),
         ])
-        stats = cs.collections.Counter()
+        stats = collections.Counter()
         sizes = cs.load_sizes(sizes_path, strip_prefix="segments/", stats=stats)
         self.assertEqual(stats["sizes_outside_prefix"], 1)
         queries, qstats = cs.load_trace(self.trace, sizes)
@@ -237,7 +245,7 @@ class TenantLayoutTests(unittest.TestCase):
             ("default/msmarco-10m/seg-a/postings-01.bin.spans/0000-0040", 64),
         ]
         sizes_path = self.write_sizes(lines)
-        stats = cs.collections.Counter()
+        stats = collections.Counter()
         skip = cs.load_sizes(sizes_path, stats=stats)
         self.assertEqual(stats["span_only_files"], 2)
         _, qstats = cs.load_trace(self.trace, skip)
