@@ -196,7 +196,7 @@ pub fn requirement(method: &str, path: &str) -> Requirement {
             ("POST", "search" | "msearch" | "complete" | "read" | "exists" | "hint_cache_warm") => {
                 Read
             }
-            ("GET", "schema" | "branches" | "stats" | "metadata") => Read,
+            ("GET", "schema" | "branches" | "stats" | "metadata" | "layout") => Read,
             ("POST", "documents" | "replace" | "update" | "flush" | "delete") => Write,
             ("POST", "schema" | "shards" | "metadata" | "reindex") => Admin,
             ("PATCH", "metadata") => Admin,
@@ -468,6 +468,7 @@ mod tests {
         ("POST", "/v1/namespaces/docs/read", Scope::Read),
         ("POST", "/v1/namespaces/docs/exists", Scope::Read),
         ("GET", "/v1/namespaces/docs/schema", Scope::Read),
+        ("GET", "/v1/namespaces/docs/layout", Scope::Read),
         ("GET", "/v1/namespaces/docs/metadata", Scope::Read),
         ("GET", "/v1/namespaces/docs/branches", Scope::Read),
         ("GET", "/v1/namespaces/docs/stats", Scope::Read),

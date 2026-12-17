@@ -56,6 +56,9 @@ mod hydration_lease;
 #[cfg(feature = "postgres")]
 pub use hydration_lease::{HydrationLease, HydrationLeaseStore};
 
+/// The layout learner's evidence, state and rewrite throttle (G2/G3 phase C).
+pub mod layout_evidence;
+
 pub mod billing;
 pub mod billing_ledger;
 pub mod dunning;
@@ -1082,6 +1085,9 @@ mod tests {
             size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
+            key_bounds: None,
+            arrival: None,
+            level: None,
         });
         manifest
     }
@@ -1514,6 +1520,9 @@ mod tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    key_bounds: None,
+                    arrival: None,
+                    level: None,
                 }],
                 segment_footers: Default::default(),
                 footer_crc32: Default::default(),
@@ -1576,6 +1585,9 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),

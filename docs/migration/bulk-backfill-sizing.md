@@ -32,7 +32,8 @@ Rules of thumb for the HTTP path on an S3 WAL (`KOSHA_WAL_MODE=s3`):
   local-disk WAL). Throughput is about `writers × batch_size ÷ write latency`:
   12 writers × 500 rows ÷ 1 s ≈ 6K rows/s, or ~50 minutes for a 17M-row
   namespace, **if** flushes and compaction keep up.
-- With the trickle defaults (`KOSHA_FLUSH_THRESHOLD=1000`,
+- With the trickle settings of the time (`KOSHA_FLUSH_THRESHOLD=1000`, the
+  default until phase F raised it to 10,000, and
   `KOSHA_FLUSH_MAX_AGE_MS=1000`) the same load fell from ~8.4K to
   0.5K to 0.65K rows/s: a 6M-row namespace written by 16 workers reached 4,296
   segments in 15 minutes. Apply the server settings below before any
@@ -73,7 +74,7 @@ From [Bulk loads on an S3 WAL](../configuration.md#bulk-loads-on-an-s3-wal):
 
 | Variable | Default | Bulk value | Effect |
 | --- | --- | --- | --- |
-| `KOSHA_FLUSH_THRESHOLD` | `1000` | `20000` to `50000` | Fewer, larger segments and fewer manifest publications |
+| `KOSHA_FLUSH_THRESHOLD` | `10000` | `20000` to `50000` | Fewer, larger segments and fewer manifest publications |
 | `KOSHA_FLUSH_BYTES` | 64 MiB | 64 MiB to 256 MiB | With large vectors the byte limit decides the segment size, not the document count |
 | `KOSHA_FLUSH_MAX_AGE_MS` | `1000` | `5000` to `30000` | Stops the idle timer cutting a segment every second; writes are durable in the WAL either way |
 | `KOSHA_WAL_STRIPES` | `1` | `4` to `8` | Namespaces on different stripes commit in parallel |

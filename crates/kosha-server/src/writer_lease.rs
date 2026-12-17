@@ -505,6 +505,33 @@ impl WriterLeases {
         }
         self.release(&compaction_lease_id(ns), controller);
     }
+
+    /// Claim the layout learner's evaluation lease of `ns` (G2/G3 phase C):
+    /// with several indexer (or writer) pods following the same namespaces,
+    /// exactly one evaluates and applies at a time; the others skip it this
+    /// tick. Its own id, not the compaction lease, so an evaluation never
+    /// releases a running pass's lease. `true` when leases are off (one pod).
+    pub(crate) fn try_acquire_learner_lease(
+        &self,
+        ns: &NamespaceId,
+        controller: &Controller,
+    ) -> bool {
+        !self.enabled || self.token(&learner_lease_id(ns), controller).is_ok()
+    }
+
+    /// Release the evaluation lease of `ns`.
+    pub(crate) fn release_learner_lease(&self, ns: &NamespaceId, controller: &Controller) {
+        if self.enabled {
+            self.release(&learner_lease_id(ns), controller);
+        }
+    }
+}
+
+/// Prefix of the layout learner's per-namespace evaluation lease.
+const LEARNER_LEASE_PREFIX: &str = "__layout_learn__/";
+
+pub(crate) fn learner_lease_id(ns: &NamespaceId) -> NamespaceId {
+    NamespaceId(format!("{LEARNER_LEASE_PREFIX}{}", ns.0))
 }
 
 #[cfg(test)]

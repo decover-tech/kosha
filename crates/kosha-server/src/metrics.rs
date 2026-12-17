@@ -769,6 +769,9 @@ pub(crate) struct Metrics {
     retention_segments_expired: Counter,
     retention_bytes_expired: Counter,
     retention_oldest_retained_timestamp_seconds: Gauge,
+    /// Filtered searches' segments `[opened, opened with no filter match,
+    /// pruned before opening]` (G3 learned-key evidence).
+    filtered_segments: [Counter; 3],
     /// The write path's series (#785).
     pub(crate) write: crate::ingest_stats::WriteMetrics,
 }
@@ -1042,10 +1045,29 @@ impl Metrics {
             retention_oldest_retained_timestamp_seconds.clone(),
         );
 
+        let filtered_segments: [Counter; 3] = Default::default();
+        for (counter, (name, help)) in filtered_segments.iter().zip([
+            (
+                "kosha_search_filtered_segments_opened",
+                "Segments opened by searches with a filter",
+            ),
+            (
+                "kosha_search_filtered_segments_wasted",
+                "Segments opened by searches with a filter where the filter matched no live document",
+            ),
+            (
+                "kosha_search_filtered_segments_pruned",
+                "Segments ruled out before opening by manifest bounds or footer stats, in searches with a filter",
+            ),
+        ]) {
+            registry.register(name, help, counter.clone());
+        }
+
         Self {
             config,
             registry,
             scrape,
+            filtered_segments,
             render_lock: Mutex::new(()),
             search_requests,
             search_outcomes,
@@ -1080,6 +1102,15 @@ impl Metrics {
             retention_bytes_expired,
             retention_oldest_retained_timestamp_seconds,
             write,
+        }
+    }
+
+    /// One filtered search's segment counts (G3 learned-key evidence).
+    pub(crate) fn record_filtered_search(&self, opened: u64, wasted: u64, pruned: u64) {
+        for (counter, n) in self.filtered_segments.iter().zip([opened, wasted, pruned]) {
+            if n > 0 {
+                counter.inc_by(n);
+            }
         }
     }
 

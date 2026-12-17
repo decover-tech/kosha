@@ -52,7 +52,13 @@ mod boot_restore_tests;
 mod branching;
 mod cache_reads;
 mod compaction_sched;
+mod layout_learner;
+#[cfg(test)]
+mod layout_learner_tests;
 mod local_crypto;
+mod merge_streams;
+#[cfg(all(test, feature = "s3"))]
+mod merge_streams_tests;
 mod opensearch_byquery;
 mod opensearch_docs;
 mod opensearch_indices;
@@ -548,6 +554,10 @@ struct AppState {
     /// Background builds (WAL-indexer and compaction passes) that SIGTERM
     /// waits for, and whether shutdown has begun (see `shutdown`).
     shutdown: shutdown::Shutdown,
+    /// G2/G3 phase C: the layout learner's evidence store (Postgres with a
+    /// Postgres control plane and `KOSHA_LAYOUT_COMPACTION` on, else in
+    /// process), unflushed evidence deltas and throttle snapshot.
+    layout: layout_learner::LayoutPod,
     /// Compaction jobs and per-namespace scheduler state (#242): every pass,
     /// scheduled or requested through the API, is registered here, so the
     /// global concurrency budget and one-pass-per-namespace hold across both.
@@ -2549,16 +2559,21 @@ impl AppState {
         );
         // `KOSHA_FLUSH_THRESHOLD`: docs buffered per namespace before an
         // auto-flush writes a new immutable segment (kosha-write's
-        // Indexer::index_documents). Default (1000) is tuned for steady-state
-        // production write volume, not bulk backfills — at that threshold a
-        // 10M-doc load produces ~10k segments before any compaction. Bulk
+        // Indexer::index_documents). Default 10,000 (G2/G3 phase F, user
+        // decision D7, was 1,000): every flush is a segment that searches
+        // open and compaction merges, and at 1,000 a 1M-doc load cut 1,000
+        // of them (10M: ~10k). Visibility is unchanged while the
+        // `KOSHA_FLUSH_MAX_AGE_MS` idle timer (1 s) fires first (at 10K
+        // docs/s, 10K docs is ~1 s), durability is the WAL's either way, and
+        // buffer memory stays capped by `KOSHA_FLUSH_BYTES` (64 MiB). Prod
+        // ingest sets 50,000 / 30 s (k8s/prod), so is unaffected. Bulk
         // loaders (and migrate.rs's offline --flush-docs, default 20000)
-        // should raise this so fewer, larger segments get created.
+        // may raise it further.
         let flush_threshold: usize = std::env::var("KOSHA_FLUSH_THRESHOLD")
             .ok()
             .and_then(|v| v.parse().ok())
             .filter(|n| *n > 0)
-            .unwrap_or(1000);
+            .unwrap_or(DEFAULT_FLUSH_THRESHOLD);
         // `KOSHA_FLUSH_BYTES` (#785): approximate buffered bytes per
         // namespace that also trigger that auto-flush, whatever the doc
         // count, so a bulk load of large vector documents cuts bounded
@@ -3430,6 +3445,11 @@ impl AppState {
             segment_checksum_failures: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "s3")]
             doc_store_fallbacks: std::sync::atomic::AtomicU64::new(0),
+            // Before `indexer` moves: the switch lives in its policy.
+            layout: layout_learner::LayoutPod::for_process(
+                control_plane_kind == "postgres",
+                indexer.compaction_policy().layout.enabled,
+            ),
             indexer,
             searcher,
             data_dir,
@@ -3655,6 +3675,11 @@ impl AppState {
     fn wire_self_ref(&mut self, weak: &Weak<AppState>) {
         self.self_ref = weak.clone();
         Self::install_doc_id_fetcher_weak(&self.indexer, weak.clone());
+        #[cfg(feature = "s3")]
+        let has_s3 = self.s3_storage.is_some();
+        #[cfg(not(feature = "s3"))]
+        let has_s3 = false;
+        merge_streams::install(&self.indexer, self.role, has_s3, weak.clone());
         let weak_deletes = weak.clone();
         self.indexer.set_deletes_loader(Arc::new(
             move |ns: &NamespaceId, manifest: &mut kosha_core::Manifest| match weak_deletes
@@ -7914,9 +7939,7 @@ impl AppState {
         let time_field = manifest.effective_time_field();
         let mut missing = Vec::new();
         for entry in &manifest.segments {
-            if query.is_some_and(|q| {
-                q.has_prunable_filter() && q.manifest_entry_pruned_by_range(time_field, entry)
-            }) {
+            if query.is_some_and(|q| manifest_prune(q, time_field, entry) == ManifestPrune::Skip) {
                 continue;
             }
             if manifest.segment_footer(&entry.segment_id).is_some() {
@@ -8048,11 +8071,13 @@ impl AppState {
         // `footer.json`, `inverted.idx`, and `doc_store.offsets` hydrate
         // together in one S3 round trip.
         let time_field = manifest.effective_time_field();
+        // Time-bound prunes only (#702): key-bound ones (G3) keep namespace
+        // BM25 statistics, see `manifest_prune`.
         let any_manifest_range_pruned = query.has_prunable_filter()
             && manifest
                 .segments
                 .iter()
-                .any(|entry| query.manifest_entry_pruned_by_range(time_field, entry));
+                .any(|entry| query.manifest_entry_pruned_by_time_bounds(time_field, entry));
         let all_footers_local = manifest.segments.iter().all(|entry| {
             manifest.segment_footer(&entry.segment_id).is_some()
                 || file_present_nonempty(
@@ -8200,16 +8225,22 @@ impl AppState {
                     .iter()
                     .cloned()
                     .zip(&manifest.segments)
-                    .filter(|(_, entry)| {
-                        !(query.has_prunable_filter()
-                            && query.manifest_entry_pruned_by_range(time_field, entry))
+                    .filter_map(|(path, entry)| {
+                        let prune = manifest_prune(query, time_field, entry);
+                        (prune != ManifestPrune::Skip).then_some((path, entry, prune))
                     })
-                    .filter(|(_, entry)| {
+                    .filter(|(_, entry, _)| {
                         knn_pruned
                             .as_ref()
                             .is_none_or(|pruned| !pruned.contains(&entry.segment_id))
                     })
-                    .map(|(path, entry)| (path, segment_footer(entry))),
+                    .map(|(path, entry, prune)| {
+                        (
+                            path,
+                            segment_footer(entry),
+                            prune == ManifestPrune::StatsOnly,
+                        )
+                    }),
             );
             if let Some((pins, _)) = search.as_mut() {
                 pins.hold_all(to_hydrate.iter().chain(&stats_only));
@@ -9242,18 +9273,23 @@ impl AppState {
         pins: &mut SegmentPins<'_>,
     ) -> HydrationOutcome {
         let time_field = manifest.effective_time_field();
-        let candidate_entries: Vec<&kosha_core::ManifestEntry> = manifest
+        let candidate_entries: Vec<(&kosha_core::ManifestEntry, bool)> = manifest
             .segments
             .iter()
-            .filter(|entry| {
-                !(query.has_prunable_filter()
-                    && query.manifest_entry_pruned_by_range(time_field, entry))
+            .filter_map(|entry| match manifest_prune(query, time_field, entry) {
+                ManifestPrune::Skip => None,
+                prune => Some((entry, prune == ManifestPrune::StatsOnly)),
             })
             .collect();
-        let any_manifest_range_pruned = candidate_entries.len() < manifest.segments.len();
+        // Time-bound prunes only (#702); see `manifest_prune`.
+        let any_manifest_range_pruned = query.has_prunable_filter()
+            && manifest
+                .segments
+                .iter()
+                .any(|entry| query.manifest_entry_pruned_by_time_bounds(time_field, entry));
         let seg_paths: Vec<PathBuf> = candidate_entries
             .iter()
-            .map(|entry| manifest.segment_dir(&self.data_dir, ns, &entry.segment_id))
+            .map(|(entry, _)| manifest.segment_dir(&self.data_dir, ns, &entry.segment_id))
             .collect();
         // Footers are local whenever the namespace verdict is cached (it
         // means every segment's scoring set is present). Held together for
@@ -9262,7 +9298,7 @@ impl AppState {
         let footers: Vec<Option<std::borrow::Cow<'_, kosha_core::Footer>>> = candidate_entries
             .iter()
             .zip(&seg_paths)
-            .map(|(entry, dir)| {
+            .map(|((entry, _), dir)| {
                 manifest.footer_or_read(&entry.segment_id, || {
                     kosha_segment::SegmentReader::read_footer(dir).ok()
                 })
@@ -9310,7 +9346,9 @@ impl AppState {
             seg_paths
                 .iter()
                 .cloned()
-                .zip(footers.iter().map(Option::as_deref)),
+                .zip(footers.iter().map(Option::as_deref))
+                .zip(candidate_entries.iter().map(|(_, stats_only)| *stats_only))
+                .map(|((path, footer), stats_only)| (path, footer, stats_only)),
         );
         pins.hold_all(scoring.iter().chain(&stats_only));
         let posting_files = posting_blob_files_for_segments(
@@ -11302,6 +11340,10 @@ fn main() {
     state.spawn_idle_flush_timer();
     state.spawn_flush_workers();
     state.spawn_compaction_scheduler();
+    if state.runs_compaction_scheduler() {
+        layout_learner::spawn(Arc::clone(&state));
+    }
+    layout_learner::spawn_flusher(Arc::clone(&state));
     wal_indexer::spawn_wal_indexer(&state);
     if state.namespace_centroids_enabled
         && matches!(state.role, role::Role::Indexer | role::Role::Standalone)
@@ -16417,6 +16459,10 @@ fn handle_flush(body: &[u8], state: &AppState) -> String {
     json_ok(&serde_json::json!({"status": "flushed"}))
 }
 
+/// Default for `KOSHA_FLUSH_THRESHOLD` (documents per namespace buffer):
+/// the library's, so server and embedded `Indexer` agree (phase F, D7).
+const DEFAULT_FLUSH_THRESHOLD: usize = kosha_write::DEFAULT_FLUSH_THRESHOLD;
+
 /// Default for `KOSHA_FLUSH_MAX_AGE_MS` — Elasticsearch's default
 /// `refresh_interval`, which is what the Python client's ES-shaped callers
 /// already expect from a bulk write without `refresh`.
@@ -17100,9 +17146,7 @@ fn delete_in(
             .filter(|e| {
                 // Prune segments whose manifest time bounds or cached footer
                 // column stats cannot overlap the delete filter (#702).
-                let bounds_ok = e.time_bounds.is_none_or(|b| {
-                    kosha_core::manifest_entry_may_match_range(filter, time_field, b)
-                });
+                let bounds_ok = kosha_core::manifest_entry_may_match(filter, time_field, e);
                 let footer_ok = manifest
                     .segment_footer(&e.segment_id)
                     .is_none_or(|f| kosha_core::footer_stats_may_match(filter, f));
@@ -17906,6 +17950,14 @@ fn search_post_in(
                 result.knn_degraded_segments.unwrap_or(0),
             );
             state.metrics.record_topk_segments(&phases);
+            record_filter_field_stats(
+                state,
+                &ns,
+                manifest,
+                search_query,
+                &phases,
+                result.total_hits,
+            );
             if state.pinned_pool {
                 state.pinning.qps.record(&ns.0);
             }
@@ -18237,6 +18289,7 @@ fn search_plan(
         })),
         "filter": query.filter.is_some().then(|| serde_json::json!({
             "segments_pruned_by_range": phases.segments_pruned_by_range,
+            "segments_opened_no_filter_match": phases.segments_opened_no_filter_match,
         })),
         "segments_opened": phases.open_cold + phases.open_cached,
         "unindexed_docs_scored": result.exhaustive_search_count,
@@ -18836,6 +18889,7 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
                 result.knn_degraded_segments.unwrap_or(0),
             );
             state.metrics.record_topk_segments(&phases);
+            record_filter_field_stats(state, &ns, manifest, &query, &phases, result.total_hits);
             state.record_search_access(&ns, manifest, &query, &phases, &hydration);
             state.record_cache_reads(&ns, manifest, &query, &phases, cache_read_at);
             #[cfg(feature = "s3")]
@@ -19245,6 +19299,43 @@ fn handle_put_schema_with_ns(
     }))
 }
 
+/// One served search's filter evidence for learned clustering keys (G3):
+/// per-field counters in [`kosha_query::filter_field_stats`] (in memory,
+/// bounded) and the pod-wide `kosha_search_filtered_segments_*` counters.
+/// Searches without a filter record nothing.
+fn record_filter_field_stats(
+    state: &AppState,
+    ns: &NamespaceId,
+    manifest: &kosha_core::Manifest,
+    query: &SearchQuery,
+    phases: &kosha_query::SearchPhaseStats,
+    total_hits: usize,
+) {
+    // Every search (filtered or sorted) is learner evidence; inert with
+    // KOSHA_LAYOUT_COMPACTION off.
+    layout_learner::observe(state, ns, manifest, query, phases, total_hits);
+    if !query.has_prunable_filter() {
+        return;
+    }
+    let outcome = kosha_query::filter_field_stats::SearchFilterOutcome {
+        segments_opened: (phases.open_cold + phases.open_cached) as u64,
+        wasted_opens: phases.segments_opened_no_filter_match as u64,
+        segments_pruned: phases.segments_pruned_by_range as u64,
+        docs_matched: total_hits as u64,
+        docs_total: manifest
+            .segments
+            .iter()
+            .map(|e| u64::from(e.doc_count))
+            .sum(),
+    };
+    state.metrics.record_filtered_search(
+        outcome.segments_opened,
+        outcome.wasted_opens,
+        outcome.segments_pruned,
+    );
+    kosha_query::filter_field_stats::record(&ns.0, query, outcome);
+}
+
 /// Set `schema` on every shard of sharded root `ns` and publish the shards
 /// it changed. `Err` carries a ready-to-send error response.
 fn propagate_schema_to_shards(
@@ -19618,6 +19709,20 @@ fn parse_pinning(body: &serde_json::Value) -> Result<Option<kosha_core::Pinning>
     Ok((replicas > 0).then_some(kosha_core::Pinning {
         replicas: replicas as u32,
     }))
+}
+
+/// `GET /v1/namespaces/{ns}/layout` (G2/G3 phase B): current clustering
+/// key and provenance, level shape, learned-key evidence, the last
+/// evaluation with its predicted saving, measured costs.
+fn handle_get_layout_with_ns(namespace: &str, tenant: &str, state: &AppState) -> String {
+    let ns = NamespaceId(tenant_namespace(tenant, namespace));
+    if let Err(e) = state.ensure_query_manifest_fresh(&ns, Some(Duration::ZERO)) {
+        return search_error_response(&e);
+    }
+    match layout_learner::explain(state, &ns) {
+        Some(body) => json_ok(&body),
+        None => namespace_not_found(&ns.0),
+    }
 }
 
 fn handle_get_schema_with_ns(namespace: &str, tenant: &str, state: &AppState) -> String {
@@ -22054,10 +22159,11 @@ fn handle_segment_gc(body: &[u8], state: &AppState) -> String {
         .grace_seconds
         .map(Duration::from_secs)
         .unwrap_or(state.gc_settings.grace);
-    let orphan_grace = req
-        .orphan_grace_seconds
-        .map(Duration::from_secs)
-        .unwrap_or(state.gc_settings.orphan_grace);
+    let orphan_grace = merge_streams::gc_orphan_grace(
+        req.orphan_grace_seconds
+            .map(Duration::from_secs)
+            .unwrap_or(state.gc_settings.orphan_grace),
+    );
     let config = kosha_core::gc::GcConfig {
         dry_run: req.dry_run,
         grace_ms: grace.as_millis() as u64,
@@ -22408,8 +22514,10 @@ fn handle_compaction_status(state: &AppState) -> String {
         .into_iter()
         .filter_map(|ns| {
             let manifest = state.indexer.manifest_cloned(&ns)?;
-            let needs = kosha_write::needs_compaction(&manifest, state.indexer.compaction_policy())
-                || state.indexer.has_expired_versioned_tombstones(&manifest);
+            let needs = kosha_write::needs_compaction(
+                &manifest,
+                &state.indexer.compaction_policy().scoped(&ns.0),
+            ) || state.indexer.has_expired_versioned_tombstones(&manifest);
             Some((
                 compaction_sched::Candidate {
                     namespace: ns,
@@ -22448,6 +22556,58 @@ fn compact_mode_name(mode: kosha_write::CompactMode) -> &'static str {
 /// `KOSHA_COMPACT_MAX_SEGMENTS_PER_MERGE`) < request body. `0` for
 /// `max_segment_bytes` disables the byte cap (the legacy all-to-one full
 /// merge; opt back in explicitly if that's really wanted).
+/// G2 phase B layout knobs of `ns`'s next pass: scratch bytes (the
+/// indexer's `KOSHA_CACHE_MAX_BYTES` disk cache, where merges hydrate and
+/// write), the pod's compaction concurrency, and the rewrite budget left
+/// by the throttle. Nothing changes with the switch off, nor for a
+/// namespace outside `KOSHA_LAYOUT_COMPACTION_NAMESPACES` (phase D: the
+/// switch is turned off in this policy, so it plans like main).
+fn layout_policy_for(
+    state: &AppState,
+    ns: &NamespaceId,
+    policy: &mut kosha_write::CompactionPolicy,
+) {
+    policy.layout.scope_to(&ns.0);
+    if !policy.layout.enabled {
+        return;
+    }
+    policy.layout.scratch_bytes = std::env::var("KOSHA_CACHE_MAX_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse().ok());
+    policy.layout.concurrency = state.compaction.config().max_concurrent.max(1);
+    policy.layout.rewrite_budget = Some(layout_learner::rewrite_budget(
+        state,
+        ns,
+        policy.max_merged_segment_bytes,
+    ));
+}
+
+/// G2/G3 phase F (`KOSHA_LAYOUT_COMPACTION=bulk` only): record `manifest`'s
+/// version in the namespace's cold clock, refresh its gauges and count newly
+/// seen flush bytes, and set the policy's `cold_before_version` (every flush
+/// under it is older than `KOSHA_LAYOUT_BULK_COLD_MS`). Inert otherwise.
+fn bulk_observe(
+    ns: &NamespaceId,
+    manifest: &kosha_core::Manifest,
+    policy: &mut kosha_write::CompactionPolicy,
+) {
+    if !policy.layout.bulk_mode() || kosha_write::layout_compaction::layout_disabled(manifest) {
+        return;
+    }
+    policy.layout.bulk.cold_before_version =
+        kosha_write::layout_bulk::observe(&ns.0, manifest, &policy.layout.bulk, Instant::now());
+}
+
+fn sizes_now(
+    cached: &Option<HashMap<kosha_core::SegmentId, u64>>,
+) -> &HashMap<kosha_core::SegmentId, u64> {
+    static EMPTY: std::sync::OnceLock<HashMap<kosha_core::SegmentId, u64>> =
+        std::sync::OnceLock::new();
+    cached
+        .as_ref()
+        .unwrap_or_else(|| EMPTY.get_or_init(HashMap::new))
+}
+
 fn compact_options(
     state: &AppState,
     mode: kosha_write::CompactMode,
@@ -22852,9 +23012,12 @@ fn compaction_pass_with(
     state: &AppState,
     storage: &dyn CompactionStorage,
     ns: &NamespaceId,
-    opts: kosha_write::CompactOptions,
+    mut opts: kosha_write::CompactOptions,
     mut on_group: impl FnMut(&compaction_sched::PassOutcome),
 ) -> Result<compaction_sched::PassOutcome, PassError> {
+    // G2 phase B: scratch, concurrency and the rewrite throttle (inert with
+    // KOSHA_LAYOUT_COMPACTION off).
+    layout_policy_for(state, ns, &mut opts.policy);
     // An indexer plans on the latest committed manifest (#254); its
     // publish still rebases onto anything committed during the merge.
     if state.role == role::Role::Indexer {
@@ -22862,12 +23025,42 @@ fn compaction_pass_with(
             .indexer_follow_namespace(ns)
             .map_err(|e| format!("cannot read the committed manifest: {e}"))?;
     }
-    let segments_before = state
+    let manifest_before = state
         .indexer
         .manifest_cloned(ns)
-        .ok_or_else(|| format!("namespace '{}' not found", ns.0))?
-        .segments
-        .len();
+        .ok_or_else(|| format!("namespace '{}' not found", ns.0))?;
+    let segments_before = manifest_before.segments.len();
+    // Phase D: `layout.disabled` is the per-namespace kill switch: no
+    // rewrite reservation and no learner accounting either (main's pass).
+    if kosha_write::layout_compaction::layout_disabled(&manifest_before) {
+        opts.policy.layout.enabled = false;
+    }
+    // G2/G3 phase F: date this manifest for the bulk cold trigger.
+    bulk_observe(ns, &manifest_before, &mut opts.policy);
+    // Phase G: streamed bulk jobs are bounded by time, not scratch.
+    merge_streams::bulk_policy(state, ns, &mut opts.policy);
+    // G2/G3 phase C: reserve this pass's rewrite bytes from the
+    // cluster-wide bucket before planning (settled when the pass ends, on
+    // every path). No legacy segment, no round trip.
+    let mut rewrite = None;
+    if opts.policy.layout.enabled {
+        if let Some(smallest) = layout_learner::smallest_legacy(&manifest_before) {
+            let shape =
+                kosha_write::layout_compaction::LevelShape::of(&manifest_before, &opts.policy);
+            let r = layout_learner::reserve(
+                state,
+                ns,
+                smallest.min(shape.job_max),
+                shape.job_max,
+                opts.policy.max_merged_segment_bytes,
+            );
+            opts.policy.layout.rewrite_budget = Some(r.remaining());
+            rewrite = Some(r);
+        } else {
+            opts.policy.layout.rewrite_budget = Some(0);
+        }
+    }
+    drop(manifest_before);
     let ns_dir = state.data_dir.join(&ns.0);
     let mut outcome = compaction_sched::PassOutcome {
         merged: false,
@@ -22950,10 +23143,20 @@ fn compaction_pass_with(
         // A branch's inherited inputs live under their home namespace's
         // prefix (#208). An input with no live document is dropped without
         // being read, so it is not hydrated.
+        // A trivial move (G2 phase B) only relabels manifest entries: it
+        // reads no input, so nothing is hydrated.
+        let relabel = plan
+            .layout
+            .as_ref()
+            .is_some_and(|l| l.kind == kosha_write::layout_compaction::PlanKind::Move);
+        // Phase G: an input a bulk job streams is read by range, not
+        // hydrated.
         let paths: Vec<PathBuf> = plan
             .inputs
             .iter()
+            .filter(|_| !relabel)
             .filter(|e| !kosha_write::is_fully_deleted(e, manifest.tombstones.get(&e.segment_id)))
+            .filter(|e| !merge_streams::streamed(state, &opts.policy, &manifest, &plan, e))
             .map(|e| manifest.segment_dir(&state.data_dir, ns, &e.segment_id))
             .collect();
         drop(manifest);
@@ -22978,10 +23181,25 @@ fn compaction_pass_with(
             }
         }
 
-        let result = state
-            .indexer
-            .compact_planned(ns, &plan)
-            .map_err(|e| format!("compaction error: {e}"))?;
+        let merge_started = Instant::now();
+        // Phase G: a streamed job that fails has uploaded orphans; the
+        // namespace backs off to hydrated jobs (review S3).
+        let streamed_plan = merge_streams::plan_streams(&plan);
+        let result = match state.indexer.compact_planned(ns, &plan) {
+            Ok(result) => {
+                if streamed_plan && result.merged {
+                    merge_streams::job_succeeded(state, ns);
+                }
+                result
+            }
+            Err(e) => {
+                if streamed_plan {
+                    merge_streams::job_failed(state, ns);
+                }
+                return Err(format!("compaction error: {e}").into());
+            }
+        };
+        let merge_elapsed = merge_started.elapsed();
         if !result.merged {
             // Hydration failed for all but one input, or a concurrent
             // manifest change removed an input. Re-planning would pick the
@@ -23008,31 +23226,102 @@ fn compaction_pass_with(
         };
         publish.map_err(|e| format!("publication failed: {e}"))?;
 
-        let output_bytes = result
-            .output
+        // A clustered merge (G2 phase B) may write several outputs. One
+        // uploaded before the publish (phase G) is no longer local: its size
+        // is the one the job measured before the upload (the manifest's
+        // `size_bytes`). Its directory may exist again holding only a
+        // deletion vector the publication wrote for a carried delete, so
+        // the local size counts only for a whole segment (`footer.json`).
+        let mut published: Option<Option<kosha_core::Manifest>> = None;
+        let output_sizes: Vec<(kosha_core::SegmentId, u64)> = result
+            .outputs
+            .iter()
+            .map(|id| {
+                let dir = ns_dir.join(&id.0);
+                let local = dir
+                    .join("footer.json")
+                    .is_file()
+                    .then(|| local_dir_bytes(&dir))
+                    .flatten();
+                let bytes = local.or_else(|| {
+                    published
+                        .get_or_insert_with(|| state.indexer.manifest_cloned(ns))
+                        .as_ref()?
+                        .segments
+                        .iter()
+                        .find(|e| &e.segment_id == id)?
+                        .size_bytes
+                });
+                (id.clone(), bytes.unwrap_or(0))
+            })
+            .collect();
+        let output_bytes: u64 = output_sizes.iter().map(|(_, b)| *b).sum();
+        // G2/G3 phase F: one structured line per bulk-mode job, for the
+        // tester's WA / settle measurements.
+        if let Some((pl, job)) = plan
+            .layout
             .as_ref()
-            .and_then(|id| local_dir_bytes(&ns_dir.join(&id.0)))
-            .unwrap_or(0);
+            .and_then(|l| l.bulk.as_ref().map(|b| (l, b)))
+        {
+            let sizes = sizes_now(&cached_sizes);
+            let bytes_in: u64 = plan
+                .inputs
+                .iter()
+                .map(|e| {
+                    sizes
+                        .get(&e.segment_id)
+                        .copied()
+                        .or(e.size_bytes)
+                        .unwrap_or(0)
+                })
+                .sum();
+            println!(
+                "layout-compaction: ns={} mode=bulk kind={} trigger={} inputs={} outputs={} \
+                 level={} bytes_in={} bytes_out={} duration_ms={} unsorted_bytes={} \
+                 range_unsorted_bytes={} generations={}",
+                ns.0,
+                job.kind.name(),
+                job.trigger.name(),
+                plan.inputs.len(),
+                result.outputs.len(),
+                pl.target_level,
+                bytes_in,
+                output_bytes,
+                merge_elapsed.as_millis(),
+                job.unsorted_bytes,
+                job.range_unsorted_bytes,
+                job.generations,
+            );
+        }
+        if opts.policy.layout.enabled {
+            layout_learner::record_compaction(output_bytes, merge_elapsed);
+            let sizes = sizes_now(&cached_sizes);
+            let legacy = layout_learner::legacy_input_bytes(&plan, sizes);
+            layout_learner::record_ingest(state, ns, &plan, sizes);
+            layout_learner::record_rewrite(legacy);
+            // The pass's reservation shrinks by what this group rewrote
+            // (a full pass plans again with the rest).
+            if let Some(r) = rewrite.as_mut() {
+                r.used(legacy);
+                opts.policy.layout.rewrite_budget = Some(r.remaining());
+            }
+            layout_learner::record_job(layout_learner::job_kind(&plan, legacy), output_bytes);
+        }
         if let Some(ref mut known) = cached_sizes {
             for id in &result.merged_inputs {
                 known.remove(id);
                 known_unknown.remove(id);
             }
-            if let Some(ref output_id) = result.output {
-                if output_bytes > 0 {
-                    known.insert(output_id.clone(), output_bytes);
+            for (id, bytes) in &output_sizes {
+                if *bytes > 0 {
+                    known.insert(id.clone(), *bytes);
                 }
             }
         }
-        state.update_compaction_size_cache(
-            ns,
-            &result.merged_inputs,
-            result
-                .output
-                .as_ref()
-                .filter(|_| output_bytes > 0)
-                .map(|id| (id, output_bytes)),
-        );
+        state.update_compaction_size_cache(ns, &result.merged_inputs, None);
+        for (id, bytes) in &output_sizes {
+            state.update_compaction_size_cache(ns, &[], Some((id, *bytes)));
+        }
         outcome.peak_local_bytes = outcome
             .peak_local_bytes
             .max(local_inputs.saturating_add(output_bytes));
@@ -23043,9 +23332,16 @@ fn compaction_pass_with(
             // An indexer pod never serves reads; once a merged output segment
             // is durably uploaded and published to object storage, keeping its
             // local copy only fills the scratch volume across consecutive
-            // merge groups (ENOSPC).
+            // merge groups (ENOSPC). Exception (G2 phase B, RC2): an output
+            // of an upper clustered level is the next job's input, so its
+            // copy stays in the LRU-bounded cache instead of being downloaded
+            // again; the cache's own byte cap still evicts it under pressure.
             if state.role == role::Role::Indexer {
-                if let Some(ref output_id) = result.output {
+                for output_id in result
+                    .outputs
+                    .iter()
+                    .filter(|id| !result.keep_local.contains(id))
+                {
                     let key = format!("{}/{}", ns.0, output_id.0);
                     match state.cache.evict_dir_unless_pinned(&key) {
                         Ok(Some(bytes)) => outcome.bytes_evicted += bytes,
@@ -23201,13 +23497,19 @@ fn run_compaction_scheduler_tick(state: &Arc<AppState>, now: Instant) -> Vec<Nam
     if state.role == role::Role::Indexer {
         state.indexer_follow_all();
     }
-    let policy = state.indexer.compaction_policy().clone();
+    let base_policy = state.indexer.compaction_policy().clone();
     let candidates: Vec<compaction_sched::Candidate> = state
         .indexer
         .namespaces()
         .into_iter()
         .filter_map(|ns| {
             let manifest = state.indexer.manifest_cloned(&ns)?;
+            let mut policy = base_policy.clone();
+            layout_policy_for(state, &ns, &mut policy);
+            bulk_observe(&ns, &manifest, &mut policy);
+            // Phase G: the pass's job bound, or a runs-merge that fits only
+            // when streamed would never be scheduled.
+            merge_streams::bulk_policy(state, &ns, &mut policy);
             Some(compaction_sched::Candidate {
                 needs_compaction: kosha_write::needs_compaction(&manifest, &policy)
                     || state.indexer.has_expired_versioned_tombstones(&manifest),
@@ -23299,6 +23601,9 @@ fn manifest_from_footers(footers: Vec<kosha_core::Footer>) -> kosha_core::Manife
             size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
+            key_bounds: None,
+            arrival: None,
+            level: None,
         });
         segment_footers.insert(footer.segment_id.clone(), std::sync::Arc::new(footer));
     }
@@ -23531,6 +23836,42 @@ fn segment_search_hydration(
     }
 }
 
+/// What a search does with a segment before reading its footer, judged
+/// from its manifest entry alone.
+#[cfg(feature = "s3")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ManifestPrune {
+    /// Not ruled out.
+    Keep,
+    /// Ruled out by its clustering-key bounds (G3) while the query scores
+    /// with namespace BM25 statistics: never scored, but its footer (and
+    /// postings, where they may hold a query term) are read for `N`,
+    /// `avgdl` and `df`, exactly as without key bounds.
+    StatsOnly,
+    /// Ruled out and not needed at all: by its `time_bounds` (#702, whose
+    /// rule drops namespace statistics), or by its key bounds when the
+    /// query needs no namespace statistics.
+    Skip,
+}
+
+/// The [`ManifestPrune`] of `entry` for `query`.
+#[cfg(feature = "s3")]
+fn manifest_prune(
+    query: &SearchQuery,
+    time_field: &str,
+    entry: &kosha_core::ManifestEntry,
+) -> ManifestPrune {
+    if !query.has_prunable_filter() || !query.manifest_entry_pruned_by_range(time_field, entry) {
+        ManifestPrune::Keep
+    } else if !query.manifest_entry_pruned_by_time_bounds(time_field, entry)
+        && kosha_query::key_pruned_segments_feed_stats(query)
+    {
+        ManifestPrune::StatsOnly
+    } else {
+        ManifestPrune::Skip
+    }
+}
+
 /// The segments a search for `query` reads beyond their footers, as
 /// [`segment_search_hydration`] decides each from its footer: the ones it
 /// scores (whose files later phases also read: page doc stores, vector
@@ -23542,19 +23883,39 @@ fn search_segment_sets<'f>(
     query: &SearchQuery,
     analysis: &kosha_query::QueryAnalysis,
     stats_terms: Option<&[String]>,
-    segments: impl IntoIterator<Item = (PathBuf, Option<&'f kosha_core::Footer>)>,
+    segments: impl IntoIterator<Item = (PathBuf, Option<&'f kosha_core::Footer>, bool)>,
 ) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let term_prune = kosha_query::term_bloom_prune_mode(query);
     let needs_bloom_check = query.has_prunable_filter() || term_prune.is_some();
     let (mut scoring, mut stats_only) = (Vec::new(), Vec::new());
-    for (seg_path, footer) in segments {
-        match segment_search_hydration(
+    for (seg_path, footer, key_pruned) in segments {
+        let hydration = segment_search_hydration(
             query,
             needs_bloom_check,
             term_prune.map(|mode| (analysis, mode)),
             stats_terms,
             footer,
-        ) {
+        );
+        // A segment its manifest key bounds ruled out (G3) is never scored;
+        // it is read only where today's footer verdict would read it for
+        // namespace `df`, so rankings do not change.
+        let hydration = match hydration {
+            SegmentHydration::Scoring if key_pruned => match (stats_terms, footer) {
+                (Some(terms), Some(footer))
+                    if segment_may_contain_terms(
+                        terms,
+                        TermBloomMode::Or,
+                        footer.term_bloom.as_ref(),
+                    ) =>
+                {
+                    SegmentHydration::StatsOnly
+                }
+                (Some(_), None) => SegmentHydration::StatsOnly,
+                _ => SegmentHydration::Skip,
+            },
+            other => other,
+        };
+        match hydration {
             SegmentHydration::Scoring => scoring.push(seg_path),
             SegmentHydration::StatsOnly => stats_only.push(seg_path),
             SegmentHydration::Skip => {}
@@ -24204,6 +24565,12 @@ fn search_timing_line(
         knn_rescore.push_str(&format!(
             " segments_pruned_by_range={}",
             phases.segments_pruned_by_range
+        ));
+    }
+    if phases.segments_opened_no_filter_match > 0 {
+        knn_rescore.push_str(&format!(
+            " segments_opened_no_filter_match={}",
+            phases.segments_opened_no_filter_match
         ));
     }
     let agg = phases.aggregations;
@@ -27145,6 +27512,9 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -27303,10 +27673,12 @@ mod tests {
             assert!(response.starts_with("HTTP/1.1 409"), "{line}: {response}");
             (json_body(&response), response.contains("\r\nretry-after:"))
         };
-        // A batch at the flush threshold (`KOSHA_FLUSH_THRESHOLD`, 1,000 by
-        // default) is flushed and published inside the write, after its
-        // WAL append.
-        let ids: Vec<String> = (0..1000).map(|i| format!("d{i}")).collect();
+        // A batch at the flush threshold (`KOSHA_FLUSH_THRESHOLD`,
+        // `DEFAULT_FLUSH_THRESHOLD` by default) is flushed and published
+        // inside the write, after its WAL append.
+        let ids: Vec<String> = (0..DEFAULT_FLUSH_THRESHOLD)
+            .map(|i| format!("d{i}"))
+            .collect();
         let docs: Vec<serde_json::Value> = ids
             .iter()
             .map(|id| {
@@ -31818,6 +32190,9 @@ mod tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    key_bounds: None,
+                    arrival: None,
+                    level: None,
                 },
                 kosha_core::ManifestEntry {
                     segment_id: kosha_core::SegmentId("seg-2".into()),
@@ -31825,6 +32200,9 @@ mod tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    key_bounds: None,
+                    arrival: None,
+                    level: None,
                 },
                 kosha_core::ManifestEntry {
                     segment_id: kosha_core::SegmentId("seg-3".into()),
@@ -31832,6 +32210,9 @@ mod tests {
                     size_bytes: None,
                     time_bounds: None,
                     inverted_prefix_index: false,
+                    key_bounds: None,
+                    arrival: None,
+                    level: None,
                 },
             ],
             segment_footers: Default::default(),
@@ -34986,6 +35367,9 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             segment_footers: HashMap::new(),
             footer_crc32: Default::default(),
@@ -35414,6 +35798,9 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             segment_footers: HashMap::new(),
             footer_crc32: Default::default(),
@@ -35476,6 +35863,9 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
+                arrival: None,
+                level: None,
             }],
             segment_footers: HashMap::new(),
             footer_crc32: Default::default(),
@@ -38159,6 +38549,7 @@ mod tests {
         // Merge all three, then pin a file of one superseded input.
         let plan = kosha_write::MergePlan {
             inputs: state.indexer.manifest_cloned(&ns).unwrap().segments,
+            layout: None,
         };
         assert!(state.indexer.compact_planned(&ns, &plan).unwrap().merged);
         let pinned_key = format!("{}/{}/doc_store.bin", ns.0, ids[1].0);
@@ -38622,11 +39013,12 @@ mod tests {
     fn auto_flush_during_index_persists_manifest() {
         let _legacy = auth::override_legacy_policy(true, "");
         // Regression: index_documents auto-flushes when the buffer hits the
-        // flush threshold (1000) — that manifest update was never persisted.
+        // flush threshold (`DEFAULT_FLUSH_THRESHOLD`) — that manifest update
+        // was never persisted.
         let state = test_state();
         let ns = "test-ns-autoflush";
 
-        let docs: Vec<Document> = (0..1000)
+        let docs: Vec<Document> = (0..DEFAULT_FLUSH_THRESHOLD)
             .map(|i| Document {
                 id: DocumentId(format!("doc{i}")),
                 fields: vec![Field::text("title", format!("document number {i}"))],
@@ -38654,7 +39046,7 @@ mod tests {
             .expect("auto-flush must persist the manifest to the control store");
         // A single auto-flush round no longer means a single segment: with
         // parallel flush writers (see kosha-write's run_one_flush_pass), a
-        // 1000-doc buffer that crosses the default
+        // threshold-sized buffer that crosses the default
         // min_docs_per_flush_writer (250) threshold is split across
         // multiple concurrently-written segments instead of one. The
         // regression this test actually guards against -- that auto-flush
@@ -38662,7 +39054,7 @@ mod tests {
         // that every buffered document survived, not how many segments it
         // landed in.
         let total_docs: u32 = m.segments.iter().map(|e| e.doc_count).sum();
-        assert_eq!(total_docs, 1000);
+        assert_eq!(total_docs as usize, DEFAULT_FLUSH_THRESHOLD);
         assert!(!m.segments.is_empty());
     }
 
@@ -46691,5 +47083,103 @@ mod internal_tls_tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// G3: a segment ruled out by its manifest key bounds is never scored, and
+/// is read for namespace BM25 statistics exactly where today's footer
+/// verdict would read it, so key bounds never change a ranking.
+#[cfg(all(test, feature = "s3"))]
+mod key_bounds_hydration_tests {
+    use super::*;
+
+    fn entry(key_bounds: bool, time_bounds: Option<[i64; 2]>) -> kosha_core::ManifestEntry {
+        let mut e: kosha_core::ManifestEntry = serde_json::from_value(serde_json::json!({
+            "segment_id": "s", "doc_count": 3,
+            "ck": [{"n": "m", "k": "string", "lo": "a", "hi": "c"}]}))
+        .unwrap();
+        if !key_bounds {
+            e.key_bounds = None;
+        }
+        e.time_bounds = time_bounds;
+        e
+    }
+
+    fn query(json: serde_json::Value) -> SearchQuery {
+        serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn manifest_prune_keeps_key_pruned_segments_for_namespace_stats() {
+        let lexical =
+            query(serde_json::json!({"query_text": "alpha", "filter": {"term": {"m": "z"}}}));
+        let filter_only =
+            query(serde_json::json!({"query_text": "", "filter": {"term": {"m": "z"}}}));
+        let segment_stats = query(serde_json::json!({"query_text": "alpha",
+            "bm25_params": {"stats": "segment"}, "filter": {"term": {"m": "z"}}}));
+        let admits =
+            query(serde_json::json!({"query_text": "alpha", "filter": {"term": {"m": "b"}}}));
+        let tf = "@timestamp";
+        assert_eq!(
+            manifest_prune(&lexical, tf, &entry(true, None)),
+            ManifestPrune::StatsOnly
+        );
+        // Filter-only hits carry a score from namespace N/avgdl too.
+        assert_eq!(
+            manifest_prune(&filter_only, tf, &entry(true, None)),
+            ManifestPrune::StatsOnly
+        );
+        assert_eq!(
+            manifest_prune(&segment_stats, tf, &entry(true, None)),
+            ManifestPrune::Skip
+        );
+        assert_eq!(
+            manifest_prune(&admits, tf, &entry(true, None)),
+            ManifestPrune::Keep
+        );
+        assert_eq!(
+            manifest_prune(&lexical, tf, &entry(false, None)),
+            ManifestPrune::Keep
+        );
+        // Time bounds keep the #702 rule: skipped outright.
+        let timed = query(
+            serde_json::json!({"query_text": "alpha", "filter": {"bool": {"must": [
+            {"term": {"m": "z"}}, {"range": {"@timestamp": {"gte": "2030-01-01T00:00:00Z"}}}]}}}),
+        );
+        assert_eq!(
+            manifest_prune(&timed, tf, &entry(true, Some([0, 1_000]))),
+            ManifestPrune::Skip
+        );
+    }
+
+    #[test]
+    fn a_key_pruned_segment_is_never_scored() {
+        let footer: kosha_core::Footer = serde_json::from_value(serde_json::json!({
+            "segment_id": "s", "doc_count": 3, "total_field_length": 0,
+            "avg_field_length": 0.0, "bm25_params": {"k1": 1.2, "b": 0.75},
+            "created_at": ""}))
+        .unwrap();
+        let q = query(serde_json::json!({"query_text": "alpha", "filter": {"term": {"m": "z"}}}));
+        let analysis = kosha_query::QueryAnalysis::new(&q);
+        let terms = vec!["alpha".to_string()];
+        let path = PathBuf::from("/x/s");
+        // No footer blooms: today's verdict would score it.
+        let (scoring, stats) = search_segment_sets(
+            &q,
+            &analysis,
+            Some(&terms),
+            [(path.clone(), Some(&footer), false)],
+        );
+        assert_eq!((scoring.len(), stats.len()), (1, 0));
+        let (scoring, stats) = search_segment_sets(
+            &q,
+            &analysis,
+            Some(&terms),
+            [(path.clone(), Some(&footer), true)],
+        );
+        assert_eq!((scoring.len(), stats.len()), (0, 1), "read for df only");
+        let (scoring, stats) =
+            search_segment_sets(&q, &analysis, None, [(path, Some(&footer), true)]);
+        assert_eq!((scoring.len(), stats.len()), (0, 0));
     }
 }

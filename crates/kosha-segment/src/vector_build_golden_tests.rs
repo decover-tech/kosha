@@ -124,6 +124,7 @@ fn encode(
     let (offsets, build) = SegmentWriter::encode_vector_column(
         column,
         seeds,
+        None,
         quantization,
         write_version,
         DistanceMetric::Cosine,
@@ -171,7 +172,19 @@ fn encode_vector_column_writes_the_golden_bytes() {
                 let mut hash = FNV_BASIS;
                 fnv(&mut hash, &idx);
                 fnv(&mut hash, &offsets);
-                fnv(&mut hash, format!("{build:?}").as_bytes());
+                // Phase E's additive signals (`start_centroids`, 0 on these
+                // paths; `cohesion`, a log-only proxy) are left out so the
+                // golden pins the pre-phase-E bytes and signals.
+                assert_eq!(build.start_centroids, 0);
+                let debug = format!(
+                    "{:?}",
+                    VectorIndexBuild {
+                        cohesion: 0.0,
+                        ..build
+                    }
+                )
+                .replace(", start_centroids: 0, cohesion: 0.0", "");
+                fnv(&mut hash, debug.as_bytes());
                 got.push(format!(
                     "{write_version} {quantization:?} {path} {hash:016x}"
                 ));
