@@ -677,7 +677,7 @@ where
         total = total.saturating_add(bytes);
         inputs.push(entry.clone());
     }
-    Some(MergePlan { inputs })
+    Some(MergePlan::new(inputs))
 }
 
 /// [`select_merge_inputs`] over the segments that still hold a live
@@ -1636,6 +1636,9 @@ mod tests {
             size_bytes: None,
             time_bounds: Some([base + h * hour, base + h * hour + 60_000]),
             inverted_prefix_index: false,
+            key_bounds: None,
+            arrival: None,
+            level: None,
         };
         let mut m = manifest(vec![
             timed("h0-old", 0),

@@ -193,6 +193,9 @@ fn build_with_versions(
             size_bytes: None,
             time_bounds: None,
             inverted_prefix_index: false,
+            key_bounds: None,
+            arrival: None,
+            level: None,
         });
         manifest.remember_segment_footer(footer);
     }
@@ -864,6 +867,9 @@ fn nested_aggregation_refuses_values_that_are_not_objects() {
         size_bytes: None,
         time_bounds: None,
         inverted_prefix_index: false,
+        key_bounds: None,
+        arrival: None,
+        level: None,
     });
     manifest.remember_segment_footer(footer);
     segments.clear();
