@@ -236,6 +236,59 @@ fn exact_filtered_knn_reads_sparse_candidates_by_range_with_identical_hits() {
     exact_is_identical_without_the_whole_file(3_000, 64, 11);
 }
 
+#[test]
+fn split_exact_windows_preserve_cached_gaps_and_fail_on_missing_ranges() {
+    let seg = temp_dir("split");
+    write(&seg, 1000, 64, VectorQuantizationConfig::default());
+    let node = node_copy(&seg, "split-node", true);
+    let ids = [0, 300, 600, 900];
+    let query = vector(23, 64);
+    let want = SegmentReader::open(seg.clone())
+        .unwrap()
+        .knn_exact_filtered("emb", &query, 2, &ids)
+        .unwrap()
+        .unwrap();
+    let reader = SegmentReader::open(node.clone()).unwrap();
+    let remote = std::fs::read(seg.join(DOC_VECTORS_FILE)).unwrap();
+    let plan = reader
+        .plan_exact_vectors("emb", &ids, 0)
+        .unwrap()
+        .1
+        .unwrap();
+    assert_eq!(plan.missing().len(), 4);
+    for i in [1, 3] {
+        let (lo, hi) = plan.missing()[i];
+        put_span(&node, lo, &remote[lo as usize..hi as usize]);
+    }
+    let plan = reader
+        .plan_exact_vectors("emb", &ids, 0)
+        .unwrap()
+        .1
+        .unwrap();
+    assert_eq!(plan.missing().len(), 2);
+    let held = std::sync::Arc::new(AtomicU64::new(0));
+    let part = |i| {
+        let (lo, hi) = plan.missing()[i];
+        assert!(plan.score(i..i + 1, &query, 2).is_err());
+        let _hold = span_cache::PendingSpan::register_held(
+            &node,
+            DOC_VECTORS_FILE,
+            lo,
+            remote[lo as usize..hi as usize].to_vec(),
+            held.clone(),
+        );
+        plan.score(i..i + 1, &query, 2).unwrap()
+    };
+    let mut result = part(0usize);
+    assert_eq!(held.load(Ordering::Relaxed), 0);
+    result.merge_sidecar(part(1), 2);
+    assert_eq!(result.vectors_scored, ids.len());
+    assert_eq!(bits(&result.hits), bits(&want.hits));
+    for dir in [seg, node] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 /// Every document passes (a one-matter segment): one dense run per
 /// `MAX_RUN_BYTES`, not one read the size of the file.
 #[test]

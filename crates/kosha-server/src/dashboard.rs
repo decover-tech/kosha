@@ -81,6 +81,11 @@ pub struct SearchTimings {
     /// Candidate probing and global rescoring, including vector hydration.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub knn_rescore_ms: Option<f64>,
+    /// Exact window hydration and local scoring, both included in score_ms.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub knn_exact_fetch_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub knn_exact_local_ms: Option<f64>,
     /// Bytes this search pulled from S3. Same figure as `s3_bytes` on the
     /// `search timing:` log line.
     pub s3_bytes: u64,

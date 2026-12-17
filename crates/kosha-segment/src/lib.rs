@@ -6368,7 +6368,7 @@ pub struct PageSpans {
 
 /// Which sidecar vectors a visit reads, in which runs: see
 /// [`DocVectors::visit_field_vectors`].
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct VectorRuns {
     /// Entry indices of the wanted vectors, ascending.
     wanted: Vec<usize>,
@@ -6533,7 +6533,7 @@ impl DocVectors {
             return Ok(0);
         }
         let mut file = fs::File::open(self.segment_dir.join(DOC_VECTORS_FILE))?;
-        self.visit_runs(&plan, visit, |start, end, buf| {
+        self.visit_runs(&plan, 0..plan.runs.len(), visit, |start, end, buf| {
             buf.resize((end - start) as usize, 0);
             file.seek(SeekFrom::Start(start))?;
             file.read_exact(buf)?;
@@ -6561,7 +6561,58 @@ impl DocVectors {
         visit: impl FnMut(u32, &[f32]),
     ) -> Result<usize, KoshaError> {
         let plan = self.field_vector_runs(field, doc_seqs);
-        self.visit_runs(&plan, visit, |start, end, buf| {
+        self.visit_cached_runs(spans, &plan, 0..plan.runs.len(), visit)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn score_cached_runs(
+        &self,
+        spans: &span_cache::SpanIndex,
+        plan: &VectorRuns,
+        runs: std::ops::Range<usize>,
+        metric: DistanceMetric,
+        query: &[f32],
+        k: usize,
+    ) -> Result<ExactKnnResult, KoshaError> {
+        let unit_q = (metric == DistanceMetric::Cosine)
+            .then(|| unit_query_vector(query))
+            .flatten();
+        let mut scored: Vec<(u32, f64)> = Vec::new();
+        // A stray vector of another dimension was never indexed (see
+        // `SegmentWriter::unindexed_vectors`), so it is not a candidate on
+        // the probe path either.
+        let score = |doc_seq: u32, v: &[f32]| {
+            if v.len() == query.len() {
+                let s = match metric {
+                    DistanceMetric::Cosine => match unit_q.as_deref() {
+                        Some(uq) => cosine_against_unit_query(uq, v),
+                        None => 0.0,
+                    },
+                    DistanceMetric::EuclideanSquared => {
+                        -(kosha_vector_spfresh::l2_squared(query, v) as f64)
+                    }
+                    DistanceMetric::DotProduct => kosha_vector_spfresh::dot(query, v) as f64,
+                };
+                scored.push((doc_seq, s));
+            }
+        };
+        self.visit_cached_runs(spans, plan, runs, score)?;
+        Ok(ExactKnnResult {
+            vectors_scored: scored.len(),
+            hits: top_k_by_score_then_id(scored, k),
+            postings_hydrated: 0,
+            source: ExactKnnSource::Sidecar,
+        })
+    }
+
+    fn visit_cached_runs(
+        &self,
+        spans: &span_cache::SpanIndex,
+        plan: &VectorRuns,
+        runs: std::ops::Range<usize>,
+        visit: impl FnMut(u32, &[f32]),
+    ) -> Result<usize, KoshaError> {
+        self.visit_runs(plan, runs, visit, |start, end, buf| {
             // Promotion publishes the complete immutable file before retiring
             // its spans. A listing taken before that rename can now miss.
             *buf = spans
@@ -6829,12 +6880,17 @@ impl DocVectors {
     fn visit_runs(
         &self,
         plan: &VectorRuns,
+        runs: std::ops::Range<usize>,
         mut visit: impl FnMut(u32, &[f32]),
         mut read: impl FnMut(u64, u64, &mut Vec<u8>) -> Result<(), KoshaError>,
     ) -> Result<usize, KoshaError> {
         let mut buf: Vec<u8> = Vec::new();
         let mut vector: Vec<f32> = Vec::new();
-        for (&(run_start, run_end), &(span_start, span_end)) in plan.runs.iter().zip(&plan.ranges) {
+        let mut visited = 0;
+        for (&(run_start, run_end), &(span_start, span_end)) in
+            plan.runs[runs.clone()].iter().zip(&plan.ranges[runs])
+        {
+            visited += run_end - run_start;
             read(span_start, span_end, &mut buf)?;
             for &i in &plan.wanted[run_start..run_end] {
                 let at = (self.offsets[i] - span_start) as usize;
@@ -6850,7 +6906,7 @@ impl DocVectors {
                 visit(self.entries[i].0, &vector);
             }
         }
-        Ok(plan.wanted.len())
+        Ok(visited)
     }
 
     /// Largest gap between two wanted vectors that
@@ -11151,7 +11207,67 @@ pub enum KnnRefill {
     BudgetedSegments,
 }
 
-/// Cold ranges for one segment's first probe, with exclusive end offsets.
+/// An immutable selection of exact vectors. Each missing read ends at
+/// a run boundary, so successive windows can release their bytes immediately.
+#[derive(Debug)]
+pub struct ExactVectorPlan {
+    dv: Arc<DocVectors>,
+    runs: VectorRuns,
+    metric: DistanceMetric,
+    reads: Vec<(u64, u64)>,
+}
+
+impl ExactVectorPlan {
+    pub fn missing(&self) -> &[(u64, u64)] {
+        &self.reads
+    }
+
+    pub fn read(&self, indices: std::ops::Range<usize>) -> KnnPostingRead {
+        KnnPostingRead {
+            segment_dir: self.dv.segment_dir.clone(),
+            file: DOC_VECTORS_FILE.into(),
+            ranges: self.reads[indices].to_vec(),
+        }
+    }
+
+    /// Include cached runs between successive missing ranges. The last
+    /// window consumes the cached tail, including a fully warm selection.
+    pub fn score(
+        &self,
+        indices: std::ops::Range<usize>,
+        query: &[f32],
+        k: usize,
+    ) -> Result<ExactKnnResult, KoshaError> {
+        let boundary = |i: usize| {
+            if i == 0 {
+                0
+            } else {
+                let end = self.reads[i - 1].1;
+                self.runs.ranges.partition_point(|&(_, e)| e <= end)
+            }
+        };
+        let start = boundary(indices.start);
+        let end = if indices.end == self.reads.len() {
+            self.runs.ranges.len()
+        } else {
+            boundary(indices.end)
+        };
+        let spans = span_cache::SpanIndex::load(&self.dv.segment_dir, DOC_VECTORS_FILE);
+        self.dv
+            .score_cached_runs(&spans, &self.runs, start..end, self.metric, query, k)
+    }
+}
+
+impl ExactKnnResult {
+    /// The union of disjoint windows' local top-k contains the segment top-k.
+    pub fn merge_sidecar(&mut self, other: Self, k: usize) {
+        self.vectors_scored += other.vectors_scored;
+        self.hits.extend(other.hits);
+        self.hits = top_k_by_score_then_id(std::mem::take(&mut self.hits), k);
+    }
+}
+
+/// Cold ranges for one segment's first probe or exact window, with exclusive end offsets.
 pub struct KnnPostingRead {
     pub segment_dir: PathBuf,
     pub file: String,
@@ -13953,6 +14069,18 @@ impl SegmentReader {
         candidates: &[u32],
         gap: u64,
     ) -> Option<(u64, usize)> {
+        self.plan_exact_vectors(field, candidates, gap)
+            .map(|(cost, _)| cost)
+    }
+
+    /// Whole files keep their optimized local scoring path. Sparse files
+    /// retain only offsets and the shared immutable header until execution.
+    pub fn plan_exact_vectors(
+        &self,
+        field: &str,
+        candidates: &[u32],
+        gap: u64,
+    ) -> Option<((u64, usize), Option<ExactVectorPlan>)> {
         let dv = self.local_doc_vectors()?;
         if !dv.has_field(field) {
             return None;
@@ -13960,13 +14088,30 @@ impl SegmentReader {
         if fs::metadata(self.segment_dir.join(DOC_VECTORS_FILE))
             .is_ok_and(|m| m.is_file() && m.len() == dv.file_len())
         {
-            return Some((0, 0));
+            return Some(((0, 0), None));
         }
         let local = span_cache::SpanIndex::load(&self.segment_dir, DOC_VECTORS_FILE);
-        let mut ranges = dv.field_vector_ranges(field, candidates);
-        ranges.retain(|&(s, e)| !local.covers(s, e));
+        let runs = dv.field_vector_runs(field, candidates);
+        let ranges = runs
+            .ranges
+            .iter()
+            .copied()
+            .filter(|&(s, e)| !local.covers(s, e))
+            .collect();
         let reads = span_cache::coalesce_capped(ranges, gap, 16 << 20);
-        Some((reads.iter().map(|(s, e)| e - s).sum(), reads.len()))
+        let cost = (reads.iter().map(|(s, e)| e - s).sum(), reads.len());
+        let metric = self
+            .vector_field_metric(field)
+            .unwrap_or(DistanceMetric::Cosine);
+        Some((
+            cost,
+            Some(ExactVectorPlan {
+                dv,
+                runs,
+                metric,
+                reads,
+            }),
+        ))
     }
 
     /// Bytes of `field`'s `vector.idx` a probe of `postings` (indexes into
@@ -14915,32 +15060,11 @@ impl SegmentReader {
                 }
             };
         }
-        let unit_q = (metric == DistanceMetric::Cosine)
-            .then(|| unit_query_vector(query))
-            .flatten();
-        let mut scored: Vec<(u32, f64)> = Vec::with_capacity(candidates.len());
-        // A stray vector of another dimension was never indexed (see
-        // `SegmentWriter::unindexed_vectors`), so it is not a candidate on
-        // the probe path either.
-        let score = |doc_seq: u32, v: &[f32]| {
-            if v.len() == query.len() {
-                let s = match metric {
-                    DistanceMetric::Cosine => match unit_q.as_deref() {
-                        Some(uq) => cosine_against_unit_query(uq, v),
-                        None => 0.0,
-                    },
-                    DistanceMetric::EuclideanSquared => {
-                        -(kosha_vector_spfresh::l2_squared(query, v) as f64)
-                    }
-                    DistanceMetric::DotProduct => kosha_vector_spfresh::dot(query, v) as f64,
-                };
-                scored.push((doc_seq, s));
-            }
-        };
-        let ranges = dv.field_vector_ranges(field, candidates);
+        let plan = dv.field_vector_runs(field, candidates);
         let mut spans = span_cache::SpanIndex::load(&self.segment_dir, DOC_VECTORS_FILE);
         let _held = if let Some(fetch) = fetch {
-            let missing: Vec<(u64, u64)> = ranges
+            let missing: Vec<(u64, u64)> = plan
+                .ranges
                 .iter()
                 .copied()
                 .filter(|&(start, end)| !spans.covers(start, end))
@@ -14957,17 +15081,8 @@ impl SegmentReader {
         } else {
             None
         };
-        let visited = dv.visit_field_vectors_cached(&spans, field, candidates, score);
-        match visited {
-            Ok(_) => {
-                let vectors_scored = scored.len();
-                Some(ExactKnnResult {
-                    hits: top_k_by_score_then_id(scored, k),
-                    vectors_scored,
-                    postings_hydrated: 0,
-                    source: ExactKnnSource::Sidecar,
-                })
-            }
+        match dv.score_cached_runs(&spans, &plan, 0..plan.runs.len(), metric, query, k) {
+            Ok(result) => Some(result),
             Err(e) => {
                 eprintln!(
                     "WARN: exact kNN could not read {DOC_VECTORS_FILE} of {} (cached ranges): {e}",
