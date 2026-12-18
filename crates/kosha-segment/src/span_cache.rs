@@ -96,6 +96,12 @@ impl SpanHolds {
         self.0.len()
     }
 
+    /// Individual physical ranges, for sharing a completed read within an
+    /// admitted batch. Cloning a hold preserves its normal memory charge.
+    pub fn spans(&self) -> &[Arc<PendingSpan>] {
+        &self.0
+    }
+
     /// Bytes held.
     pub fn bytes(&self) -> u64 {
         self.0.iter().map(|p| p.bytes.len() as u64).sum()

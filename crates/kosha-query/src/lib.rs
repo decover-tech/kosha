@@ -13,6 +13,8 @@ mod agg_plan;
 mod agg_summary;
 mod exact_windows;
 mod hll;
+mod msearch_records;
+pub use msearch_records::MsearchRecords;
 #[cfg(test)]
 mod id_order_tests;
 mod quantile;
@@ -152,6 +154,8 @@ pub type KnnBatchFetch<'a> =
 
 #[derive(Clone, Copy, Default)]
 pub struct KnnHydration<'a> {
+    /// Optional record reuse scoped to one msearch snapshot.
+    pub records: Option<&'a MsearchRecords>,
     pub offsets: Option<KnnOffsetsHydrator<'a>>,
     pub postings: Option<KnnBatchFetch<'a>>,
     pub exact: Option<KnnBatchFetch<'a>>,
@@ -16441,6 +16445,7 @@ impl Searcher {
             query,
             synonyms,
             doc_store_hydrator,
+            knn_hydration.records,
             &mut stats,
         )?;
         if !query.aggs.is_empty() {
@@ -16553,6 +16558,7 @@ impl Searcher {
             &fetch_query,
             synonyms,
             doc_store_hydrator,
+            None,
             stats,
         )?;
         let mut out = HashMap::with_capacity(indices.len());
@@ -17337,7 +17343,14 @@ impl Searcher {
 
         let t_score = Instant::now();
         if let (Some(fetch), Some(knn)) = (knn_hydration.exact, &query.knn) {
-            exact_windows::score(&mut knn_plan, knn, fetch, permit, &mut phase_stats)?;
+            exact_windows::score(
+                &mut knn_plan,
+                knn,
+                fetch,
+                permit,
+                knn_hydration.records,
+                &mut phase_stats,
+            )?;
         }
         let local_count_only;
         let effective_count_only = match count_only_segments {
@@ -17805,6 +17818,7 @@ impl Searcher {
         query: &SearchQuery,
         synonyms: &ResolvedSynonyms,
         doc_store_hydrator: DocStoreHydrator<'_>,
+        records: Option<&MsearchRecords>,
         phase_stats: &mut SearchPhaseStats,
     ) -> Result<Vec<ScoredDocument>, KoshaError> {
         // An ids-only page (`source_includes: []`, no highlight) returns no
@@ -17902,11 +17916,23 @@ impl Searcher {
             };
             page_idx.push(i);
         }
+        // Look up records before planning remote reads. An append-only cache
+        // keeps every hit available for the final materialization pass.
+        let cached = records.map(|cache| {
+            candidates
+                .iter()
+                .zip(&page_idx)
+                .map(|(cand, &i)| cache.get(&cand.reader, cand.doc_seq, page_readers[i].1))
+                .collect::<Vec<_>>()
+        });
         // Page segments handed to the hydrator.
         let mut hydrated: Vec<usize> = Vec::new();
         if let Some(ensure_doc_store) = doc_store_hydrator {
             let mut page_segs: Vec<(usize, Vec<u32>)> = Vec::new();
-            for (cand, &i) in candidates.iter().zip(&page_idx) {
+            for (pos, (cand, &i)) in candidates.iter().zip(&page_idx).enumerate() {
+                if cached.as_ref().is_some_and(|hits| hits[pos].is_some()) {
+                    continue;
+                }
                 let (reader, vectors, spans) = &mut page_readers[i];
                 if reader.page_doc_is_local(cand.doc_seq, *vectors, spans) {
                     continue;
@@ -17951,22 +17977,37 @@ impl Searcher {
         // Every page document is now local — whole file or cached span —
         // so reading it needs no further S3 round trip.
         let mut page = Vec::with_capacity(candidates.len());
-        for (cand, &i) in candidates.iter().zip(&page_idx) {
+        for (pos, (cand, &i)) in candidates.iter().zip(&page_idx).enumerate() {
             let (reader, vectors, spans) = &mut page_readers[i];
             // A hit's `doc_seq` came from this segment's own postings or
             // vectors, so a record that is not there is a damaged segment,
             // not a hit to leave off the page.
-            let Some(doc_rec) = reader.page_doc_record(cand.doc_seq, *vectors, spans)? else {
-                return Err(KoshaError::CorruptSegment(format!(
-                    "{}: hit doc_seq {} has no stored record",
-                    cand.reader.segment_dir().display(),
-                    cand.doc_seq
-                )));
+            // A sibling can finish while this page is hydrating. Check once
+            // more before seeking and decoding. Scores, projections and
+            // highlights always belong to the individual query.
+            let fields = if let Some(shared) = cached
+                .as_ref()
+                .and_then(|hits| hits[pos].clone())
+                .or_else(|| records.and_then(|cache| cache.get(reader, cand.doc_seq, *vectors)))
+            {
+                shared.to_vec()
+            } else {
+                let Some(doc_rec) = reader.page_doc_record(cand.doc_seq, *vectors, spans)? else {
+                    return Err(KoshaError::CorruptSegment(format!(
+                        "{}: hit doc_seq {} has no stored record",
+                        cand.reader.segment_dir().display(),
+                        cand.doc_seq
+                    )));
+                };
+                if let Some(cache) = records {
+                    cache.insert(reader, cand.doc_seq, *vectors, &doc_rec.fields);
+                }
+                doc_rec.fields
             };
             let mut doc = ScoredDocument {
                 doc_id: cand.doc_id.clone(),
                 score: cand.score,
-                fields: doc_rec.fields,
+                fields,
                 highlights: None,
                 highlight: None,
                 rank_details: cand.rank_details.clone(),
@@ -32190,6 +32231,47 @@ mod tests {
         q.query_text = "text".into();
         assert!(!can_batch_exact_knn(&q));
         assert!(!can_defer_knn_metadata(&q));
+    }
+
+    #[test]
+    fn msearch_records_are_bounded_and_scoped_to_the_immutable_reader() {
+        let (dir, manifest) = knn_circle_corpus_with_parity("kosha-test-msearch-records");
+        let searcher = Searcher::new(dir.clone());
+        let ns = NamespaceId("test".into());
+        let q = mk_knn_circle_query(3, None);
+        let open = || {
+            searcher.search(&ns, &manifest, &q, None).unwrap();
+            searcher.cached_segment_reader("test", "s1").unwrap()
+        };
+        let reader = open();
+        let cache = MsearchRecords::default();
+        let fields = [Field::text("body", "content")];
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    cache.insert(&reader, 0, false, &fields);
+                    assert_eq!(cache.get(&reader, 0, false).unwrap()[0].value, "content");
+                });
+            }
+        });
+        assert_eq!(cache.stats().1, 1);
+        assert!(cache.get(&reader, 0, true).is_none());
+        assert!(cache.get(&reader, 1, false).is_none());
+        let oversized = [Field::text("body", "x".repeat(5 << 20))];
+        cache.insert(&reader, 1, false, &oversized);
+        assert_eq!(cache.stats().1, 1);
+        let payload = [Field::text("body", "x".repeat(512 << 10))];
+        for seq in 1..20 {
+            cache.insert(&reader, seq, false, &payload);
+        }
+        let (_, entries, bytes) = cache.stats();
+        assert!(entries > 1 && entries < 20);
+        assert!(bytes <= 4 << 20);
+        searcher.forget_segment(&ns, &SegmentId("s1".into()));
+        drop(reader);
+        let reopened = open();
+        assert!(cache.get(&reopened, 0, false).is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -318,7 +318,10 @@ Read once in `crates/kosha-query/src/lib.rs`.
 
 ## kNN / vector search
 
-Read once in `crates/kosha-query/src/lib.rs`.
+Send sibling embeddings together in a [native vector msearch](research/vector-msearch.md)
+to share eligible reads, decoded records and document norms. Norm reuse requires
+[batched exact windows](research/exact-vector-windows.md). Separate HTTP searches
+use independent batch state.
 
 | Variable | Purpose | Default | Units |
 | --- | --- | --- | --- |
