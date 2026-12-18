@@ -197,6 +197,10 @@ impl Drop for Charge {
 // Only this typed handle can access an owner's range in the erased index.
 pub(super) struct Store<T> {
     marker: std::marker::PhantomData<T>,
+    // Negative filter for wide scans. An unset bit proves this store
+    // never published that bucket. Evictions leave false positives,
+    // never false negatives. Reader retirement discards the filter.
+    published: AtomicU64,
     pool: Arc<ObjectPool>,
     owner: u64,
     scope: u64,
@@ -223,6 +227,7 @@ impl<T: Any + Send + Sync> Store<T> {
         };
         Some(Self {
             marker: std::marker::PhantomData,
+            published: AtomicU64::new(0),
             pool,
             owner,
             scope,
@@ -243,6 +248,9 @@ impl<T: Any + Send + Sync> Store<T> {
             .sum()
     }
     pub(super) fn get(&self, i: usize) -> Option<Arc<T>> {
+        if self.published.load(Relaxed) & (1 << (i & 63)) == 0 {
+            return None;
+        }
         let st = self.pool.state.read().unwrap();
         let e = st.entries.get(&(self.owner, i))?;
         e.referenced.store(true, Relaxed);
@@ -353,6 +361,7 @@ impl<T: Any + Send + Sync> Store<T> {
         let mut st = pool.state.write().unwrap();
         *st.scopes.entry(self.scope).or_default() += bytes;
         *st.tenants.entry(self.tenant.clone()).or_default() += bytes;
+        self.published.fetch_or(1 << (i & 63), Relaxed);
         st.entries.insert(
             (self.owner, i),
             Entry {
@@ -560,6 +569,22 @@ mod tests {
         assert_eq!(pool.bypasses(), 2);
         assert!(s.contains(1));
         assert_eq!(pool.live_bytes(), before);
+    }
+
+    #[test]
+    fn negative_filter_collisions_and_eviction_preserve_exact_lookup() {
+        let pool = Arc::new(ObjectPool::new(4096));
+        let s = store(&pool, "a");
+        assert!(s.get(63).is_none());
+        let first = put(&s, 63);
+        assert!(s.get(127).is_none());
+        let other = put(&s, 127);
+        assert!(Arc::ptr_eq(&first, &s.get(63).unwrap()));
+        assert!(Arc::ptr_eq(&other, &s.get(127).unwrap()));
+        drop(first);
+        pool.reclaim(u64::MAX, None);
+        assert!(s.get(63).is_none());
+        assert!(Arc::ptr_eq(&other, &s.get(127).unwrap()));
     }
 
     #[test]
