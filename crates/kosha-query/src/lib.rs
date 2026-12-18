@@ -157,10 +157,10 @@ pub struct KnnHydration<'a> {
     pub exact: Option<KnnBatchFetch<'a>>,
 }
 
-/// Only plain vector ranking can postpone the ID tie break until global
-/// reduction. Check both filters: IDs need offsets and token predicates
-/// need the inverted index. Keep all other query shapes on the full path.
-pub fn can_defer_knn_metadata(query: &SearchQuery) -> bool {
+/// Exact windows reuse the planner's live filter bitmaps. Token filters
+/// have their inverted index hydrated before planning, so they can batch
+/// vector reads even when the ID tie break cannot be postponed.
+fn can_batch_exact_knn(query: &SearchQuery) -> bool {
     let Some(knn) = &query.knn else { return false };
     query.is_pure_knn()
         && !knn.is_late_interaction()
@@ -175,9 +175,23 @@ pub fn can_defer_knn_metadata(query: &SearchQuery) -> bool {
         && query.collapse.is_none()
         && query.highlight.is_none()
         && query.search_after.is_none()
-        && query.filter.iter().chain(&knn.filter).all(|clause| {
-            !filter_clause_reads_inverted(clause) && !filter_clause_reads_doc_offsets(clause)
-        })
+        && query
+            .filter
+            .iter()
+            .chain(&knn.filter)
+            .all(|clause| !filter_clause_reads_doc_offsets(clause))
+}
+
+/// Postponing metadata also requires that neither filter reads the
+/// inverted index. Keep token filters on the eager hydration path.
+pub fn can_defer_knn_metadata(query: &SearchQuery) -> bool {
+    let Some(knn) = &query.knn else { return false };
+    can_batch_exact_knn(query)
+        && query
+            .filter
+            .iter()
+            .chain(&knn.filter)
+            .all(|clause| !filter_clause_reads_inverted(clause))
 }
 
 /// Default number of parsed segments kept resident in memory (see
@@ -17199,7 +17213,7 @@ impl Searcher {
                         &open_stats,
                         knn_hydration.exact.is_some()
                             && fused_shortlist.is_none()
-                            && can_defer_knn_metadata(query)
+                            && can_batch_exact_knn(query)
                             && !matches!(
                                 knn.scoring,
                                 Some(KnnScoring::EuclideanSquared | KnnScoring::DotProduct)
@@ -32143,14 +32157,18 @@ mod tests {
             serde_json::json!({"bool":{"must_not":[{"contains_tokens":{"field":"text","tokens":["x"]}}]}}),
         ] {
             let f: FilterClause = serde_json::from_value(clause).unwrap();
+            let can_batch = !matches!(&f, FilterClause::Ids { .. });
             q.filter = Some(f.clone());
+            assert_eq!(can_batch_exact_knn(&q), can_batch);
             assert!(!can_defer_knn_metadata(&q));
             q.filter = None;
             q.knn.as_mut().unwrap().filter = Some(f);
+            assert_eq!(can_batch_exact_knn(&q), can_batch);
             assert!(!can_defer_knn_metadata(&q));
             q.knn.as_mut().unwrap().filter = None;
         }
         q.query_text = "text".into();
+        assert!(!can_batch_exact_knn(&q));
         assert!(!can_defer_knn_metadata(&q));
     }
 
