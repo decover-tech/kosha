@@ -7479,6 +7479,7 @@ impl AppState {
         }
         let _purpose = instr_obs::s3_purpose(instr_obs::S3Purpose::Sidecar);
         let (files, bytes) = self.ensure_files_local(&wanted, "doc_store.offsets", request);
+        instr_metrics::record_sidecar_refetch(wanted.len(), bytes);
         eprintln!(
             "doc store: re-fetched doc_store.offsets of {files}/{} segment(s) whose cached \
              reader lost it to a disk-cache eviction ({bytes} bytes){}",

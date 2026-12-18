@@ -75,6 +75,19 @@ pub(crate) fn record_shed_access(registered: bool) {
     SHED_ACCESS[usize::from(!registered)].fetch_add(1, Ordering::Relaxed);
 }
 
+// ─── OS2 evicted doc-store sidecars ─────────────────────────────────────────
+
+/// `[re-fetch passes, segments wanted, bytes fetched]`.
+static SIDECAR_REFETCH: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// One `ensure_doc_index_sidecars_local` pass that found `wanted` cached
+/// readers whose `doc_store.offsets` the disk cache had evicted.
+pub(crate) fn record_sidecar_refetch(wanted: usize, bytes: u64) {
+    SIDECAR_REFETCH[0].fetch_add(1, Ordering::Relaxed);
+    SIDECAR_REFETCH[1].fetch_add(wanted as u64, Ordering::Relaxed);
+    SIDECAR_REFETCH[2].fetch_add(bytes, Ordering::Relaxed);
+}
+
 // ─── (c) ledger gauges ──────────────────────────────────────────────────────
 
 static LEDGER: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -352,6 +365,33 @@ impl Collector for InstrCollector {
         )?;
 
         let load_shed = |a: &[AtomicU64; 2], i: usize| a[i].load(Ordering::Relaxed);
+        let refetch = |i: usize| SIDECAR_REFETCH[i].load(Ordering::Relaxed);
+        counter(
+            &mut e,
+            "kosha_doc_sidecar_refetches",
+            "instr: hydration passes that re-fetched doc_store.offsets a cached reader lost to a \
+             disk-cache eviction (OS2).",
+            refetch(0),
+        )?;
+        counter(
+            &mut e,
+            "kosha_doc_sidecar_refetched_segments",
+            "instr: segments whose evicted doc_store.offsets those passes re-fetched.",
+            refetch(1),
+        )?;
+        counter(
+            &mut e,
+            "kosha_doc_sidecar_refetched_bytes",
+            "instr: bytes those re-fetches downloaded.",
+            refetch(2),
+        )?;
+        counter(
+            &mut e,
+            "kosha_doc_span_read_failures",
+            "instr: record-span reads of a doc_store.offsets sidecar that failed (OS2; the page \
+             falls back or the request answers 503).",
+            kosha_segment::doc_span_read_failures(),
+        )?;
         labelled_counter(
             &mut e,
             "kosha_search_hydration_sheds",
@@ -473,6 +513,19 @@ impl Collector for InstrCollector {
             "instr: re-reserves that hit the admission deadline (the re-opened bytes then count as \
              live, unreserved).",
             q.repin_timeouts,
+        )?;
+        counter(
+            &mut e,
+            "kosha_query_segment_vector_upgrades",
+            "instr: kNN opens that enabled vectors on a cached lexical reader instead of opening the \
+             segment again (OS1).",
+            q.vector_upgrades,
+        )?;
+        counter(
+            &mut e,
+            "kosha_query_segment_vector_upgrade_bytes",
+            "instr: vector bytes those upgrades charged to the ledger.",
+            q.vector_upgrade_bytes,
         )?;
         counter(
             &mut e,
@@ -600,6 +653,8 @@ mod tests {
             "kosha_compaction_rebase_carried_deletes_total",
             "kosha_segment_open_charged_bytes_total",
             "kosha_search_hydration_sheds_total",
+            "kosha_doc_sidecar_refetches_total",
+            "kosha_doc_span_read_failures_total",
             "kosha_shed_namespace_registrations_total",
             "kosha_query_ledger_reserved_bytes",
             "kosha_query_ledger_lone_admits_total",
@@ -607,6 +662,7 @@ mod tests {
             "kosha_query_ledger_lone_admits_unpinned_total",
             "kosha_query_ledger_repin_timeouts_total",
             "kosha_query_segment_lazy_load_charged_bytes_total",
+            "kosha_query_segment_vector_upgrades_total",
             "kosha_strong_read_publication_outcomes_total",
             "kosha_strong_read_publication_wait_seconds_count",
         ] {

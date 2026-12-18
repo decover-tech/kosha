@@ -388,6 +388,9 @@ Registered by `instr_metrics::InstrCollector`; not on main. No labels beyond the
 | `kosha_compaction_rebase_carried_deletes_total` | counter | Remote deletes carried that way |
 | `kosha_search_hydration_sheds_total{reason}` | counter | Hydration-shed 429s: `search_hydration_limit` (retryable) / `query_exceeds_hydration_ceiling` (not) (RC7) |
 | `kosha_shed_namespace_registrations_total{outcome}` | counter | Shed searches offered as warm demand: `registered` / `deduped` (RC7) |
+| `kosha_doc_sidecar_refetches_total` | counter | Hydration passes that re-fetched a `doc_store.offsets` a cached reader lost to eviction (OS2) |
+| `kosha_doc_sidecar_refetched_segments_total` / `_refetched_bytes_total` | counter | Segments / bytes those passes re-fetched |
+| `kosha_doc_span_read_failures_total` | counter | Failed record-span reads of a sidecar (OS2) |
 | `kosha_segment_opens_total` | counter | Cold parsed-segment opens charged to the memory ledger |
 | `kosha_segment_open_charged_bytes_total{component}` | counter | Bytes `approx_segment_bytes` charged at open: `footer`, `inverted`, `tier_metadata`, `doc_store`, `filters`, `vectors` |
 | `kosha_query_ledger_live_bytes` | gauge | Ledger live bytes at scrape |
@@ -399,6 +402,8 @@ Registered by `instr_metrics::InstrCollector`; not on main. No labels beyond the
 | `kosha_query_ledger_lone_admit_bytes_total` | counter | Sum of lone-admit estimates |
 | `kosha_query_segment_lazy_loads_total{file}` | counter | `inverted` / `doc_store` loaded on a cache hit after being skipped at open |
 | `kosha_query_segment_lazy_load_charged_bytes_total` | counter | Bytes those cache-hit lazy loads added to the ledger (RC4 recharge) |
+| `kosha_query_segment_vector_upgrades_total` | counter | kNN opens that enabled vectors on a cached lexical reader instead of reopening (OS1) |
+| `kosha_query_segment_vector_upgrade_bytes_total` | counter | Vector bytes those upgrades charged |
 | `kosha_query_ledger_lone_admits_unpinned_total` | counter | Over-watermark lone admits that pinned nothing (RC4) |
 | `kosha_query_ledger_lone_admits_unpinned_readers_total` | counter | Cached readers those admits left evictable |
 | `kosha_query_ledger_repins_total` | counter | Searches admitted after a wait that re-pinned their readers (RC4) |

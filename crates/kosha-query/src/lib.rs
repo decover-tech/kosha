@@ -11566,7 +11566,11 @@ impl Searcher {
                     grown += lazy;
                 }
                 if load_vectors {
-                    grown += cached.enable_vectors_charged(&seg_dir);
+                    let vectors = cached.enable_vectors_charged(&seg_dir);
+                    if vectors > 0 {
+                        instr::record_vector_upgrade(vectors);
+                    }
+                    grown += vectors;
                 }
                 if grown > 0 {
                     if let Some(permit) = permit {

@@ -16,6 +16,8 @@ static LONE_ADMITS_OVER: AtomicU64 = AtomicU64::new(0);
 /// `[inverted, doc_store]`.
 static LAZY_LOADS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static LAZY_LOAD_CHARGED: AtomicU64 = AtomicU64::new(0);
+static VECTOR_UPGRADES: AtomicU64 = AtomicU64::new(0);
+static VECTOR_UPGRADE_BYTES: AtomicU64 = AtomicU64::new(0);
 static LONE_UNPINNED: AtomicU64 = AtomicU64::new(0);
 static LONE_UNPINNED_READERS: AtomicU64 = AtomicU64::new(0);
 static REPINS: AtomicU64 = AtomicU64::new(0);
@@ -51,6 +53,13 @@ pub(crate) fn record_lazy_load(inverted: bool) {
 /// RC4: bytes a cache-hit lazy load added to the ledger (`TrackedSegment::recharge`).
 pub(crate) fn record_lazy_load_charged(bytes: u64) {
     LAZY_LOAD_CHARGED.fetch_add(bytes, Ordering::Relaxed);
+}
+
+/// OS1: a kNN enabled vectors on a cached lexical reader instead of opening
+/// the segment again, charging `bytes` (the vector part only).
+pub(crate) fn record_vector_upgrade(bytes: u64) {
+    VECTOR_UPGRADES.fetch_add(1, Ordering::Relaxed);
+    VECTOR_UPGRADE_BYTES.fetch_add(bytes, Ordering::Relaxed);
 }
 
 /// RC4: a search admitted alone past the watermark kept no pins; `readers`
@@ -236,6 +245,9 @@ pub struct QueryInstrStats {
     /// `[inverted, doc_store]`.
     pub lazy_loads: [u64; 2],
     pub lazy_load_charged_bytes: u64,
+    /// OS1: cached lexical readers upgraded with vectors, and bytes charged.
+    pub vector_upgrades: u64,
+    pub vector_upgrade_bytes: u64,
     /// Over-watermark lone admits that pinned nothing (RC4).
     pub lone_admits_unpinned: u64,
     pub lone_admits_unpinned_readers: u64,
@@ -256,6 +268,8 @@ pub fn stats() -> QueryInstrStats {
         lone_admits_over: load(&LONE_ADMITS_OVER),
         lazy_loads: std::array::from_fn(|i| load(&LAZY_LOADS[i])),
         lazy_load_charged_bytes: load(&LAZY_LOAD_CHARGED),
+        vector_upgrades: load(&VECTOR_UPGRADES),
+        vector_upgrade_bytes: load(&VECTOR_UPGRADE_BYTES),
         lone_admits_unpinned: load(&LONE_UNPINNED),
         lone_admits_unpinned_readers: load(&LONE_UNPINNED_READERS),
         repins: load(&REPINS),
