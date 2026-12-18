@@ -106,6 +106,10 @@ fn main() {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
+                arrival: None,
+                level: None,
+                row_ids: None,
             });
         }
         std::fs::write(file, serde_json::to_vec(&m).unwrap()).unwrap();
@@ -231,7 +235,7 @@ fn compact(
             bytes <= cap && docs <= u64::from(u32::MAX),
             "merge group exceeds configured cap"
         );
-        plans.push(kosha_write::MergePlan { inputs });
+        plans.push(kosha_write::MergePlan::new(inputs));
     }
     let docs = |m: &Manifest| {
         m.segments
