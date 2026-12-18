@@ -110,6 +110,7 @@ mod memory;
 mod metrics;
 #[cfg(feature = "migrate")]
 mod migrate;
+mod msearch_cache;
 mod namespace_deletion;
 #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
 mod namespace_migrate;
@@ -17370,7 +17371,7 @@ fn handle_search_post(body: &[u8], state: &AppState) -> String {
 }
 
 fn search_post(body: &[u8], state: &AppState, obs: &SearchObservation) -> String {
-    search_post_in(body, state, obs, None)
+    search_post_in(body, state, obs, None, None)
 }
 
 /// [`search_post`], over `pinned` when a batch search (#730) already took
@@ -17380,6 +17381,7 @@ fn search_post_in(
     state: &AppState,
     obs: &SearchObservation,
     pinned: Option<&unindexed::SearchView>,
+    batch: Option<&msearch_cache::Batch>,
 ) -> String {
     let t_request = Instant::now();
     // Parse the full JSON body that includes namespace alongside SearchQuery fields.
@@ -17957,18 +17959,24 @@ fn search_post_in(
     let deadline = admission.expires_at();
     #[cfg(feature = "s3")]
     let fetch_batch = |reads: &[kosha_segment::KnnPostingRead]| {
-        let (stats, held) = state.hydrate_span_files(
-            reads.iter().map(|r| {
-                (
-                    r.segment_dir.as_path(),
-                    r.file.as_str(),
-                    r.ranges.as_slice(),
-                )
-            }),
-            &hydration_request,
-            &rid,
-            deadline,
-        );
+        let fetch = |reads: &[kosha_segment::KnnPostingRead]| {
+            state.hydrate_span_files(
+                reads.iter().map(|r| {
+                    (
+                        r.segment_dir.as_path(),
+                        r.file.as_str(),
+                        r.ranges.as_slice(),
+                    )
+                }),
+                &hydration_request,
+                &rid,
+                deadline,
+            )
+        };
+        let (stats, held) = match batch {
+            Some(batch) => batch.exact.fetch(reads, &hydration_request, fetch),
+            None => fetch(reads),
+        };
         let mut totals = vector_fetch_stats.lock().unwrap();
         // The windows run sequentially, unlike the parallel single-file probes.
         let rounds = totals.rounds + stats.rounds;
@@ -18032,8 +18040,12 @@ fn search_post_in(
         let doc_store_hydrator: DocStoreHydrator<'_> = Some(&ensure_doc_store);
         #[cfg(not(feature = "s3"))]
         let doc_store_hydrator: DocStoreHydrator<'_> = None;
+        let records = batch
+            .filter(|_| effective_query.knn.is_some())
+            .map(|b| &b.records);
         #[cfg(feature = "s3")]
         let knn_hydration = kosha_query::KnnHydration {
+            records,
             offsets: defer_knn_metadata
                 .then_some(&fetch_offsets as kosha_query::KnnOffsetsHydrator<'_>),
             exact: (state.batch_exact_reads && state.s3_storage.is_some())
@@ -18042,7 +18054,10 @@ fn search_post_in(
                 .then_some(&fetch_batch as kosha_query::KnnBatchFetch<'_>),
         };
         #[cfg(not(feature = "s3"))]
-        let knn_hydration = kosha_query::KnnHydration::default();
+        let knn_hydration = kosha_query::KnnHydration {
+            records,
+            ..Default::default()
+        };
         state
             .searcher
             .search_admitted_with_knn_hydration(
@@ -20053,9 +20068,28 @@ pub(crate) fn handle_msearch_with_ns(
         queries.len(),
         ViewTiming::of(&view, Some(t_view.elapsed())),
     );
+    let batch = queries
+        .iter()
+        .filter(|q| q.get("knn").is_some_and(|v| v.is_object()))
+        .nth(1)
+        .map(|_| msearch_cache::Batch::default());
     let responses = msearch_fan_out(queries, |query| {
-        msearch_one(query, &scoped_ns, state, &view)
+        msearch_one(query, &scoped_ns, state, &view, batch.as_ref())
     });
+    if let Some(batch) = batch {
+        let (hits, retained, bytes) = batch.records.stats();
+        if search_timing_logged(
+            t_view.elapsed().as_secs_f64() * 1e3,
+            0.0,
+            slow_search_log_ms(),
+        ) {
+            println!(
+                "msearch records: hits={hits} retained={retained} bytes={bytes} norm_hits={}{}",
+                batch.records.norms.hits(),
+                request_id()
+            );
+        }
+    }
     json_ok(&serde_json::json!({ "responses": responses }))
 }
 
@@ -20136,21 +20170,23 @@ fn msearch_one(
     scoped_ns: &str,
     state: &AppState,
     view: &unindexed::SearchView,
+    batch: Option<&msearch_cache::Batch>,
 ) -> serde_json::Value {
-    let response = if query.get("consistency").is_some()
-        || query.get("max_staleness_seconds").is_some()
-    {
-        api_error(
-            ErrorCode::InvalidArgument,
-            "set 'consistency' and 'max_staleness_seconds' on the msearch body: \
+    let response =
+        if query.get("consistency").is_some() || query.get("max_staleness_seconds").is_some() {
+            api_error(
+                ErrorCode::InvalidArgument,
+                "set 'consistency' and 'max_staleness_seconds' on the msearch body: \
              every query of a batch reads one snapshot",
-        )
-    } else {
-        match scope_body_to_namespace(query.clone(), scoped_ns) {
-            Ok(body) => observe_search(state, |obs| search_post_in(&body, state, obs, Some(view))),
-            Err(response) => response,
-        }
-    };
+            )
+        } else {
+            match scope_body_to_namespace(query.clone(), scoped_ns) {
+                Ok(body) => observe_search(state, |obs| {
+                    search_post_in(&body, state, obs, Some(view), batch)
+                }),
+                Err(response) => response,
+            }
+        };
     let status = response
         .split(' ')
         .nth(1)
@@ -35557,6 +35593,30 @@ mod tests {
                 assert_eq!(repeat["results"], result["results"]);
                 assert_eq!(repeat["timings"]["vector_dispatches"], 0);
                 assert_eq!(s3.gets_ending_with("/vector.idx").len(), vector_gets);
+                if exact && segments <= 64 {
+                    // Two different embeddings use the same pinned sidecar
+                    // entries. All document norms should be reused even
+                    // though the second embedding changes the winning page.
+                    let view = state
+                        .search_view(&NamespaceId(ns.into()), state.default_consistency(), None)
+                        .unwrap()
+                        .unwrap();
+                    let shared = msearch_cache::Batch::default();
+                    let sibling = |q: &serde_json::Value| {
+                        let mut q = q.clone();
+                        q.as_object_mut().unwrap().remove("namespace");
+                        let response = msearch_one(&q, ns, &state, &view, Some(&shared));
+                        assert_eq!(response["status"], 200, "{response}");
+                        response["result"]["results"].clone()
+                    };
+                    assert_eq!(sibling(&body), result["results"]);
+                    let mut other = body.clone();
+                    other["knn"]["vector"][1] = 0.5.into();
+                    let second = sibling(&other);
+                    assert_ne!(second, result["results"]);
+                    assert_eq!(second, deferred_knn_page(&state, &other)["results"]);
+                    assert_eq!(shared.records.norms.hits(), vectors as u64);
+                }
                 if exact {
                     let mut none = body.clone();
                     none["knn"]["filter"]["term"]["scope"] = "absent".into();
@@ -44798,6 +44858,70 @@ mod tests {
             serde_json::json!({"queries": [{"query_text": "x"}]}),
         );
         assert_eq!(status_of(&missing), 404, "{missing}");
+    }
+
+    #[test]
+    fn msearch_vector_records_keep_sibling_filters_scores_and_fields_independent() {
+        let state = test_state();
+        let row = |id: &str, vector: &str| {
+            serde_json::json!({"id": id, "fields": [
+                {"name": "emb", "field_type": "Vector", "value": vector},
+                {"name": "group", "field_type": "Keyword", "value": id},
+                {"name": "body", "field_type": "Text", "value": format!("body {id}")},
+            ]})
+        };
+        shard_v1(
+            &state,
+            "POST /v1/namespaces/msvec/documents",
+            serde_json::json!({"documents":[row("a", "[1,0]"),row("b", "[0,1]")]}),
+        );
+        shard_v1(
+            &state,
+            "POST /v1/namespaces/msvec/flush",
+            serde_json::json!({}),
+        );
+        let query = |vector: [f32; 2], field: &str| {
+            serde_json::json!({
+                "knn":{"field":"emb","vector":vector,"k":2,"num_candidates":10},
+                "query_text":"","source_includes":[field],"max_results":2,"no_cache":true
+            })
+        };
+        let a = query([1., 0.], "body");
+        let mut b = query([0., 1.], "group");
+        b["knn"]["filter"] = serde_json::json!({"term":{"group":"a"}});
+        let c = query([0., 1.], "emb");
+        let scoped = tenant_namespace("acme", "msvec");
+        let ns = NamespaceId(scoped.clone());
+        let view = state
+            .search_view(&ns, state.default_consistency(), None)
+            .unwrap()
+            .unwrap();
+        let cache = msearch_cache::Batch::default();
+        let single =
+            |q: &serde_json::Value| shard_v1(&state, "POST /v1/namespaces/msvec/search", q.clone());
+        let sibling = |q: &serde_json::Value| msearch_one(q, &scoped, &state, &view, Some(&cache));
+        // Run once in sequence to prove reuse independent of thread scheduling.
+        for q in [&a, &b] {
+            let item = sibling(q);
+            assert_eq!(item["status"], 200, "{item}");
+            assert_eq!(item["result"]["results"], single(q)["results"]);
+        }
+        let (hits, retained, _) = cache.records.stats();
+        assert_eq!((hits, retained), (1, 2));
+        assert_eq!(sibling(&c)["result"]["results"], single(&c)["results"]);
+        // Exercise real concurrent fanout, including a malformed item.
+        let batch = shard_v1(
+            &state,
+            "POST /v1/namespaces/msvec/msearch",
+            serde_json::json!({"queries":[a,b,c,"invalid"]}),
+        );
+        for (i, q) in [&a, &b, &c].into_iter().enumerate() {
+            assert_eq!(
+                batch["responses"][i]["result"]["results"],
+                single(q)["results"]
+            );
+        }
+        assert_eq!(batch["responses"][3]["status"], 400);
     }
 
     /// #730: a batch of N searches takes N qps tokens.

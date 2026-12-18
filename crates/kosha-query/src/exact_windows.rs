@@ -12,6 +12,7 @@ pub(super) fn score(
     knn: &KnnQuery,
     fetch: KnnBatchFetch<'_>,
     permit: &AdmissionPermit,
+    batch: Option<&super::MsearchRecords>,
     stats: &mut SearchPhaseStats,
 ) -> Result<(), KoshaError> {
     let selections = std::mem::take(&mut plan.exact_reads);
@@ -71,7 +72,7 @@ pub(super) fn score(
                 Ok((
                     id,
                     selection
-                        .score(indices, &knn.vector, knn.k)
+                        .score_in_batch(indices, &knn.vector, knn.k, batch.map(|b| &b.norms))
                         .map_err(|e| e.to_string()),
                 ))
             })

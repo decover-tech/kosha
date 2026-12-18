@@ -1,4 +1,6 @@
 pub mod analysis;
+mod batch_norms;
+pub use batch_norms::BatchNorms;
 pub mod bitpack;
 pub mod doc_store_zstd;
 pub mod filter_columns;
@@ -6978,6 +6980,12 @@ fn unit_query_vector(query: &[f32]) -> Option<Vec<f32>> {
 /// vector and a raw document vector (#986).
 fn cosine_against_unit_query(unit_q: &[f32], v: &[f32]) -> f64 {
     debug_assert_eq!(unit_q.len(), v.len());
+    let (dot, norm) = dot_and_norm(unit_q, v);
+    cosine_from_dot(dot, norm)
+}
+
+#[inline]
+fn dot_and_norm(unit_q: &[f32], v: &[f32]) -> (f32, f32) {
     let mut dot_acc = [0.0f32; 8];
     let mut norm_acc = [0.0f32; 8];
     let (cq, rq) = unit_q.as_chunks::<8>();
@@ -6996,7 +7004,11 @@ fn cosine_against_unit_query(unit_q: &[f32], v: &[f32]) -> f64 {
         d += x * y;
         nv2 += y * y;
     }
-    let nv = nv2.sqrt();
+    (d, nv2.sqrt())
+}
+
+#[inline]
+fn cosine_from_dot(d: f32, nv: f32) -> f64 {
     if nv == 0.0 {
         return 0.0;
     }
@@ -11232,6 +11244,18 @@ impl ExactVectorPlan {
         query: &[f32],
         k: usize,
     ) -> Result<ExactKnnResult, KoshaError> {
+        let spans = span_cache::SpanIndex::load(&self.dv.segment_dir, DOC_VECTORS_FILE);
+        self.dv.score_cached_runs(
+            &spans,
+            &self.runs,
+            self.window(indices),
+            self.metric,
+            query,
+            k,
+        )
+    }
+
+    fn window(&self, indices: std::ops::Range<usize>) -> std::ops::Range<usize> {
         let boundary = |i: usize| {
             if i == 0 {
                 0
@@ -11246,9 +11270,7 @@ impl ExactVectorPlan {
         } else {
             boundary(indices.end)
         };
-        let spans = span_cache::SpanIndex::load(&self.dv.segment_dir, DOC_VECTORS_FILE);
-        self.dv
-            .score_cached_runs(&spans, &self.runs, start..end, self.metric, query, k)
+        start..end
     }
 }
 
