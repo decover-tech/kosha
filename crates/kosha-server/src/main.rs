@@ -24472,12 +24472,14 @@ fn search_timing_line(
     // decode and dot, each summed across scoring threads.
     if phases.knn_mode.is_some() {
         knn_rescore.push_str(&format!(
-            " knn_read_ms={:.1} knn_decode_ms={:.1} knn_dot_ms={:.1} knn_rank_ms={:.2} knn_postings_cached={}",
-            phases.knn_read_ms, phases.knn_decode_ms, phases.knn_dot_ms, phases.knn_rank_ms, phases.knn_postings_cached,
+            " knn_read_ms={:.1} knn_decode_ms={:.1} knn_dot_ms={:.1} knn_rank_ms={:.2} knn_postings_cached={} knn_compact_scans={} knn_compact_builds={}",
+            phases.knn_read_ms, phases.knn_decode_ms, phases.knn_dot_ms, phases.knn_rank_ms, phases.knn_postings_cached, phases.knn_compact_scans, phases.knn_compact_builds,
         ));
     }
-    // Only while the experimental #384 bound stop is on.
-    if phases.knn_mode.is_some() && kosha_segment::knn_bound_stop_alpha().is_some() {
+    // Include certified skips even with the experimental #384 stop off.
+    if phases.knn_mode.is_some()
+        && (phases.knn_bound_skips != 0 || kosha_segment::knn_bound_stop_alpha().is_some())
+    {
         knn_rescore.push_str(&format!(" knn_bound_skips={}", phases.knn_bound_skips));
     }
     if phases.knn_segments_pruned > 0 {
@@ -31878,6 +31880,34 @@ mod tests {
         let all = parse_slow_search_log_ms(Some("0")).unwrap();
         assert!(search_timing_logged(0.0, 0.0, all));
         assert!(search_timing_logged(0.3, 0.4, all));
+    }
+
+    #[test]
+    fn search_timing_line_reports_vector_skips_and_compact_scans() {
+        let phases = kosha_query::SearchPhaseStats {
+            knn_mode: Some(kosha_query::KnnMode::Ann),
+            knn_bound_skips: 48,
+            knn_compact_scans: 12,
+            knn_compact_builds: 3,
+            ..Default::default()
+        };
+        let line = search_timing_line(
+            &NamespaceId("ns".into()),
+            &HydrationOutcome::default(),
+            ViewTiming::default(),
+            0.0,
+            0.0,
+            &phases,
+            3,
+            None,
+            1.0,
+            1.0,
+        );
+        assert!(line.contains(" knn_bound_skips=48"), "{line}");
+        assert!(
+            line.contains(" knn_compact_scans=12 knn_compact_builds=3"),
+            "{line}"
+        );
     }
 
     /// The top-k floor's segment counts (#248) ride at the end of the

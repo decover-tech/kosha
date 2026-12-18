@@ -1,7 +1,10 @@
+mod adaptive_probes;
 pub mod analysis;
 mod batch_norms;
 pub use batch_norms::BatchNorms;
 pub mod bitpack;
+mod compact_vectors;
+pub use compact_vectors::CompactVectors;
 pub mod doc_store_zstd;
 pub mod filter_columns;
 pub mod filter_eval;
@@ -3786,6 +3789,7 @@ fn decode_posting_entries(mut cursor: &[u8], dim: u32, version: u32) -> VectorPo
             scales,
             norm_sqs,
             codes,
+            envelope: Default::default(),
         };
     }
     if is_rabitq_vector_index_version(version) {
@@ -3822,7 +3826,12 @@ fn decode_posting_entries(mut cursor: &[u8], dim: u32, version: u32) -> VectorPo
     } else {
         decode_f32_entries_into(cursor, dim, &mut ids, &mut vectors);
     }
-    VectorPosting::F32 { dim, ids, vectors }
+    VectorPosting::F32 {
+        dim,
+        ids,
+        vectors,
+        envelope: Default::default(),
+    }
 }
 
 /// [`decode_f32_entries_into`] for binary16 entries (`[doc_seq: u32][dim ×
@@ -3963,6 +3972,7 @@ enum VectorPosting {
         dim: usize,
         ids: Vec<u32>,
         vectors: Vec<f32>,
+        envelope: adaptive_probes::Envelope,
     },
     /// Entry `i` is `ids[i]`, scale `scales[i]`, optional exact squared norm
     /// `norm_sqs[i]` (version 12 raw i8), codes `codes[i * dim..(i + 1) * dim]`.
@@ -3972,6 +3982,7 @@ enum VectorPosting {
         scales: Vec<f32>,
         norm_sqs: Option<Vec<f32>>,
         codes: Vec<i8>,
+        envelope: adaptive_probes::Envelope,
     },
     /// RaBitQ codes (versions 5, 8, 13). Entry `i` is `ids[i]`, `codes[i]`,
     /// optional centroid projection `centroid_projs[i]` (version 13 raw RaBitQ),
@@ -4279,7 +4290,9 @@ impl VectorPosting {
         mut emit: impl FnMut(u32, f32, f32),
     ) {
         match self {
-            VectorPosting::F32 { dim, ids, vectors } => {
+            VectorPosting::F32 {
+                dim, ids, vectors, ..
+            } => {
                 for_each_f32_similarity(ids, vectors, *dim, accept, f32_similarity, emit);
             }
             VectorPosting::I8 {
@@ -4288,6 +4301,7 @@ impl VectorPosting {
                 scales,
                 norm_sqs,
                 codes,
+                ..
             } => {
                 for (i, (&id, &scale)) in ids.iter().zip(scales).enumerate() {
                     if accept.is_some_and(|accept| !accept(id)) {
@@ -4377,7 +4391,9 @@ impl VectorPosting {
             VectorPosting::RaBitQ { ids, .. } => {
                 ids.into_iter().map(|id| (id, Vec::new())).collect()
             }
-            VectorPosting::F32 { dim, ids, vectors } => ids
+            VectorPosting::F32 {
+                dim, ids, vectors, ..
+            } => ids
                 .into_iter()
                 .enumerate()
                 .map(|(i, id)| (id, vectors[i * dim..(i + 1) * dim].to_vec()))
@@ -11602,7 +11618,7 @@ pub struct KnnScanStats {
     /// (in place from the read buffer on little-endian targets), without
     /// building a posting.
     pub postings_scanned: usize,
-    /// Budgeted postings `KOSHA_KNN_BOUND_STOP_ALPHA` skipped (#384).
+    /// Budgeted postings skipped by an adaptive certificate or #384.
     pub bound_skips: usize,
     /// Quantized candidates rescored exactly from `doc_vectors.bin`.
     pub rescored: usize,
@@ -11660,6 +11676,8 @@ struct PostingScan<'a> {
     ids: Vec<u32>,
     vectors: Vec<f32>,
     stats: KnnScanStats,
+    // A fixed, certified candidate cutoff shared by all suffix workers.
+    adaptive_floor: Option<f64>,
     /// Inside a [`with_knn_scan_stats`] scope: time the phases.
     timed: bool,
 }
@@ -11693,6 +11711,7 @@ impl<'a> PostingScan<'a> {
             ids: Vec::new(),
             vectors: Vec::new(),
             stats: KnnScanStats::default(),
+            adaptive_floor: None,
             timed,
         }
     }
@@ -13372,6 +13391,23 @@ impl SegmentReader {
             None => self.vector_cache.get(key),
         };
         if let Some(hit) = hit {
+            if let Some(floor) = scan.adaptive_floor {
+                let radius = vi.radii[range_idx];
+                if (0.0..0.5).contains(&radius)
+                    && adaptive_probes::below_floor(
+                        &hit,
+                        centroid,
+                        radius,
+                        f32_similarity(centroid),
+                        scan.probe.i8_error_per_scale,
+                        floor,
+                    )
+                {
+                    scan.stats.bound_skips += 1;
+                    scan.stats.score_nanos += lap_nanos(&mut clock);
+                    return Ok(());
+                }
+            }
             hit.for_each_similarity(scan.accept, f32_similarity, scan.probe, centroid, emit);
             scan.stats.postings_cached += 1;
             scan.stats.score_nanos += lap_nanos(&mut clock);
@@ -13531,6 +13567,7 @@ impl SegmentReader {
         use rayon::iter::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
         let (vi, probe, accept, timed) = (scan.vi, scan.probe, scan.accept, scan.timed);
         let empty = sink.empty_like();
+        let adaptive_floor = scan.adaptive_floor;
         let admissions = self.second_touch_admissions(vi, held, postings);
         // While this thread waits for the runs it may run other rayon jobs
         // (a run of this probe, another segment, another query). Those
@@ -13543,8 +13580,9 @@ impl SegmentReader {
             .with_min_len(KNN_PARALLEL_MIN_POSTINGS)
             .fold(
                 || {
-                    let scan =
+                    let mut scan =
                         PostingScan::with_timing(&self.segment_dir, vi, probe, accept, timed);
+                    scan.adaptive_floor = adaptive_floor;
                     (scan, empty.empty_like(), None::<KoshaError>)
                 },
                 |(mut scan, mut sink, mut failed), (&range_idx, &admission)| {
@@ -14355,6 +14393,7 @@ impl SegmentReader {
             refill,
             fetch,
             Some(ranking),
+            false,
         ) {
             Ok(probed) => probed,
             Err(e) => return Some(Err(e)),
@@ -14369,10 +14408,11 @@ impl SegmentReader {
     /// The candidates half of a kNN probe over `field`'s column, for
     /// global bound-driven rescoring (#381, `KOSHA_KNN_GLOBAL_RESCORE`).
     ///
-    /// Probes exactly as [`Self::knn_search_within_filtered_fetching`]
-    /// (or [`Self::knn_search_filtered_fetching`] for
-    /// [`KnnProbeBudget::Nprobe`]) does, but neither cuts to a fixed
-    /// shortlist nor rescores. Instead:
+    /// Uses the same posting budget and refill rules as
+    /// [`Self::knn_search_within_filtered_fetching`] (or
+    /// [`Self::knn_search_filtered_fetching`] for [`KnnProbeBudget::Nprobe`]).
+    /// On a warm probe a cached posting may be skipped when every member
+    /// is provably below the current candidate cutoff. Returns:
     ///
     /// * an f32 column's scores are exact: its best `k`, each with error
     ///   `0`, and [`KnnCandidates::exact`] set;
@@ -14401,7 +14441,7 @@ impl SegmentReader {
         if let Err(e) = Self::check_query_dim(vi, field, query) {
             return Some(Err(e));
         }
-        let probed = match self.probe_candidates(vi, query, k, budget, accept, fetch) {
+        let probed = match self.probe_candidates(vi, query, k, budget, accept, fetch, true) {
             Ok(probed) => probed,
             Err(e) => return Some(Err(e)),
         };
@@ -14446,6 +14486,7 @@ impl SegmentReader {
         }))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn probe_candidates(
         &self,
         vi: &LazyVectorIndex,
@@ -14454,6 +14495,7 @@ impl SegmentReader {
         budget: KnnProbeBudget<'_>,
         accept: Option<KnnAccept<'_>>,
         fetch: Option<VectorSpanFetch<'_>>,
+        global_candidates: bool,
     ) -> Result<ProbedCandidates, KoshaError> {
         match budget {
             KnnProbeBudget::Within {
@@ -14470,6 +14512,7 @@ impl SegmentReader {
                 refill,
                 fetch,
                 None,
+                global_candidates,
             ),
             KnnProbeBudget::Planned { ranking, refill } => self.probe_within_lazy(
                 vi,
@@ -14481,6 +14524,7 @@ impl SegmentReader {
                 refill,
                 fetch,
                 Some(ranking),
+                global_candidates,
             ),
             KnnProbeBudget::Nprobe(nprobe) => {
                 let mut unit = query.to_vec();
@@ -14513,7 +14557,7 @@ impl SegmentReader {
         let vi = index.lazy.as_ref()?;
         Some((|| {
             Self::check_query_dim(vi, field, query)?;
-            let probed = self.probe_candidates(vi, query, k, budget, accept, fetch)?;
+            let probed = self.probe_candidates(vi, query, k, budget, accept, fetch, false)?;
             self.rescore_probed_shortlist(
                 field,
                 query,
@@ -15150,6 +15194,7 @@ impl SegmentReader {
             refill,
             fetch,
             None,
+            false,
         )?;
         let postings = probed.postings;
         Ok((self.finish_probe(vi, query, probed, k, fetch)?, postings))
@@ -15175,6 +15220,7 @@ impl SegmentReader {
         refill: KnnRefill,
         fetch: Option<VectorSpanFetch<'_>>,
         planned: Option<&KnnSegmentRanking>,
+        global_candidates: bool,
     ) -> Result<ProbedCandidates, KoshaError> {
         // This segment's postings inside the budget, nearest-first (by
         // rank score, not raw centroid distance — see
@@ -15256,14 +15302,21 @@ impl SegmentReader {
             }
             probes
         } else {
-            self.scan_budgeted_postings(
-                &mut scan,
-                &held,
-                &mut sink,
-                &ranking.budgeted,
-                &similarity,
-            )?;
-            budgeted
+            // Only the global candidate API discards every candidate
+            // strictly below the kth lower bound. Local shortlist expansion
+            // may still need those estimates, even for a strict i8 bound.
+            let mut remaining = ranking.budgeted.as_slice();
+            if global_candidates
+                && adaptive_probes::eligible(vi, &held, remaining, k, unit.as_deref())
+            {
+                let (prefix, tail) = remaining.split_at(KNN_PARALLEL_MIN_POSTINGS);
+                self.scan_budgeted_postings(&mut scan, &held, &mut sink, prefix, &similarity)?;
+                scan.adaptive_floor = adaptive_probes::floor(&sink);
+                remaining = tail;
+            }
+            self.scan_budgeted_postings(&mut scan, &held, &mut sink, remaining, &similarity)?;
+            scan.adaptive_floor = None;
+            budgeted - scan.stats.bound_skips
         };
         // Past the budget. Without a restriction this is where the probe
         // ends. With one, keep going only while the page is still short
@@ -23923,7 +23976,7 @@ mod global_rescore_tests {
         let index = reader.vector_field("emb").unwrap().unwrap();
         let vi = index.lazy.as_ref().unwrap();
         let probed = reader
-            .probe_candidates(vi, &query, k, ALL, None, None)
+            .probe_candidates(vi, &query, k, ALL, None, None, false)
             .unwrap();
         let expanded_len = exact_shortlist_len(&probed.scored, &probed.errors, k, k, true);
         let mut expanded: Vec<_> = top_k_by_score(probed.scored, expanded_len)
