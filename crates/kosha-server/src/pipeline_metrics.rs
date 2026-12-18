@@ -31,6 +31,7 @@ pub(crate) fn server_metrics(
     let mut metrics = Metrics::from_env();
     metrics.register_collector(Box::new(crate::instr_metrics::InstrCollector));
     metrics.register_collector(Box::new(crate::instr_obs::ObsCollector));
+    metrics.register_collector(Box::new(crate::instr_attr::AttrCollector));
     #[cfg(feature = "s3")]
     metrics.register_collector(Box::new(crate::s3_metrics::S3Collector {
         role: role.as_str(),

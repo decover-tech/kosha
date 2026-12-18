@@ -1011,8 +1011,9 @@ Observability only: none of these changes what the server does. See the test-bra
 | --- | --- | --- | --- |
 | `KOSHA_INSTR_OPEN_STATE_LOG_SECS` | Interval of the `instr: event=segment_open_state` log line (ledger, RSS, top 5 namespaces by resident segment-cache bytes); `0` turns it off | `60` | s |
 | `KOSHA_INSTR_PEAK_SAMPLE_MS` | Interval of the memory peak sampler behind `kosha_instr_memory_peak_bytes` / `kosha_instr_memory_high_water_bytes`; `0` turns the sampler off (the gauges then hold only the value read at each scrape) | `250` | ms |
-| `KOSHA_INSTR_NAMESPACE_PREFIX` | Namespaces whose internal `tenant/namespace` id starts with this get namespace-labelled layout gauges (`kosha_instr_namespace_*`). Unset or empty: no namespace-labelled series | unset | string |
+| `KOSHA_INSTR_NAMESPACE_PREFIX` | Namespaces whose internal `tenant/namespace` id starts with this get namespace-labelled layout gauges (`kosha_instr_namespace_*`) and per-namespace flushed / compaction byte counters (`kosha_instr_namespace_bytes_total`, at most 64 namespaces). Unset or empty: no namespace-labelled series | unset | string |
 | `KOSHA_INSTR_NAMESPACE_MAX` | At most this many namespaces (largest by segment count) under the prefix get those series | `20` | count |
+| `KOSHA_QUERY_TRACE_MS` | A search whose wall time or phase sum reaches this logs one `instr: event=query_trace {json}` line (stage timings, segment paths, prune sources, fetches; `metrics.md`, "Attribution instrumentation"). `0` logs every search. Unset or unparseable: no line. Read once | unset | ms |
 
 ## Roles
 

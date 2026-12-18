@@ -493,6 +493,71 @@ fetched_vector_bytes, rss_start/end/peak_bytes). The `search timing:` line gains
 `id_order_segments=`, `id_lookup_segments=`, `page_segments=` and the work in progress at log time
 (`wip_flushes`, `wip_merges`, `wip_rewrites`, `wip_g4_builds`, `wip_publishes`).
 
+## Attribution instrumentation (`instr_attr`, `perf/latency-instrumentation` only)
+
+Registered by `instr_attr::AttrCollector`; not on main. Goal: every latency, recall or write-amplification
+difference between two builds is attributable to a mechanism from `/metrics` deltas and the trace log. Every
+label has a fixed value set except `namespace` (only `kosha_instr_namespace_*`, only for namespaces under
+`KOSHA_INSTR_NAMESPACE_PREFIX`, at most 64). Nothing here changes a result, a default or a code path.
+
+| Metric | Type | Labels | Meaning |
+| --- | --- | --- | --- |
+| `kosha_instr_query_stage_seconds` | histogram | `kind`, `stage` | Every scored search (both `POST` and `GET` search paths that log `search timing:`), whatever `KOSHA_SLOW_SEARCH_LOG_MS` says. `kind`: `keyword`, `filter_only`, `knn`, `hybrid`, `id_page`, `get`, `other`. Wall-clock, disjoint `stage`s: `wall` (handler start to built response), `view` (search view: freshness check / strong tail), `publication_wait` (part of `view`), `queue` (scoring slot), `query_pool_wait`, `admit` (memory ledger), `hydrate` (pre-scoring S3 fetch), `bm25_stats`, `knn_plan` (these two overlap on hybrid), `score`, `materialize` (page build, incl. page fetches), `knn_rescore` (global rescore). Summed over scoring threads (inside `score`, compare per search, not with `wall`): `segment_open_cold` (parse + charge, = `open_total_ms`), `segment_open_cached` (cache hits that lazily loaded `inverted` / `doc_store`, recharged or upgraded vectors), `segment_cache_lookup` (cache mutex + tenant ledger), `filter_eval` (filter-set cache lookup, evaluation on a miss, and the copy that removes the request's deletes), `lexical` (each segment's lexical step, filter-only scans included), `knn` (each segment's kNN step) |
+| `kosha_instr_query_segment_paths_total` | counter | `path` | How segments answered filter-only and count searches: `filter_count` (size 0: popcount of the filter set), `filter_scan` (every match visited and inserted into the score map: cost ~ matches), `filter_column_topk`, `filter_id_topk`, `lexical_count_bitset` (OR / wildcard count). How the filter set was resolved: `filter_set_cached`, `filter_set_evaluated` (miss), `filter_set_live_copy` (cached set copied to remove this request's deletes: one bitset of the segment's size per segment with deletes) |
+| `kosha_instr_query_key_prunes_total` | counter | `source` | Segments pruned on clustering-key bounds (`kosha_instr_search_segments_total{outcome="pruned_by_key"}` split): `manifest_key_bounds` (G3 layout, before any footer read) / `footer_stats` (footer column min/max) |
+| `kosha_instr_query_lazy_loads_total` | counter | none | Segment-cache hits that loaded a part the cold open skipped (by file: `kosha_query_segment_lazy_loads_total`) |
+| `kosha_instr_query_fetch_bytes_total` / `kosha_instr_query_fetch_requests_total` | counter | `what`, `how` | Bytes / GETs searches pulled from object storage. `what`: `hydrate` (pre-scoring whole files), `postings`, `vectors`, `page`; `how`: `ranged` (spans) / `whole` (whole files, the doc-store promoter). Disk-cache reads are the complement: `kosha_segment_open_charged_bytes_total` (parsed at open) and the cache hit counters |
+| `kosha_instr_query_searches_total` | counter | `kind`, `storage` | Searches by kind that fetched nothing (`warm`) or something (`fetched`) from object storage |
+| `kosha_instr_query_traces_total` | counter | none | `query_trace` lines written |
+| `kosha_instr_knn_global_rescore_total` | counter | `outcome` | kNN searches: `taken` (global rescore decided >= 1 segment), `off` (`KOSHA_KNN_GLOBAL_RESCORE` / `_FILTERED_` not applicable), `shape` (on, but late interaction / non-cosine / `limit_per` / fused shortlist), `empty` (ran; every segment exact or pruned) |
+| `kosha_instr_knn_widen_total` | counter | `outcome` | Filtered-kNN selectivity decisions (`KOSHA_KNN_PRUNED_SELECTIVITY_MAX_WIDEN`, #252): `off` (max_widen <= 1, main's rule), `widened` (selectivity below the probed-only one: the budget grew), `not_widened` |
+| `kosha_instr_vector_builds_total` | counter | `origin`, `path`, `reason` | Vector column index builds. `origin`: `flush` / `merge` (a compaction output). `path`/`reason`: `centroids`/`seeded`; `lire`/`membership_seeds`; `rebuild`/`tombstones`, `radius_inflation`, `npa_violations` (seeded build discarded); `scratch`/`centroids_undercovered` (start centroids offered, under half the column covered), `seeds_unusable`, `no_seeds`. `merge,scratch,no_seeds` with `KOSHA_VECTOR_COMPACTION=centroids` on is the 2ba932bc seed-gate defect shape |
+| `kosha_instr_doc_index_parses_total`, `kosha_instr_doc_index_parse_bytes_total`, `kosha_instr_doc_index_parse_seconds_total` | counter | `mode` | `doc_store.offsets` parses by backing: `mapped` (G1, `KOSHA_DOC_IDS_MMAP=1`), `file` (ids on the heap, spans by pread), `heap` |
+| `kosha_instr_process_page_faults_total` | counter | `kind` | `minor` / `major` page faults of the process (`/proc/self/stat`; Linux only, absent on macOS). Mapped doc ids fault here |
+| `kosha_instr_compaction_mode_groups_total`, `kosha_instr_compaction_mode_input_segments_total`, `kosha_instr_compaction_mode_input_bytes_total`, `kosha_instr_compaction_mode_output_segments_total`, `kosha_instr_compaction_mode_output_bytes_total`, `kosha_instr_compaction_mode_admission_wait_microseconds_total`, `kosha_instr_compaction_mode_memory_reserved_bytes_total`, `kosha_instr_compaction_mode_hydrate_microseconds_total`, `kosha_instr_compaction_mode_merge_microseconds_total`, `kosha_instr_compaction_mode_publish_microseconds_total`, `kosha_instr_compaction_mode_failed_groups_total` | counter | `mode` | Published compaction groups by mode: `plain` (no layout plan: main's levelled compaction), `arrival`, `clustered` (layout merge), `bulk` (layout merge planned by the bulk sort-once selector), `move`. `memory_reserved` is the C3 reservation (estimated peak); peak process memory is `kosha_instr_memory_peak_bytes{what="compaction_reserved"}` |
+| `kosha_instr_compaction_mode_duration_seconds` | histogram | `mode` | Merge wall time per published group |
+| `kosha_instr_namespace_bytes_total` | counter | `namespace`, `what` | Prefix-matched namespaces: `flushed` (segment bytes flushed on this pod), `compaction_input`, `compaction_output` |
+| `kosha_instr_namespace_write_amplification` | gauge | `namespace` | `(flushed + compaction_output) / flushed` where one pod did both (standalone). With split roles compute it from the ingest pod's `flushed` and the indexer's `compaction_output` (`metrics_diff.py` does) |
+
+Also: the `instr: event=compaction_job` line gains a trailing `mode=` field (same values).
+
+**Already exported, used by the attribution (not duplicated):** W-TinyLFU vs LRU — `kosha_cache_hits_total` /
+`_misses_total` / `_evictions_total{cache="segment"}` count for both policies, `kosha_instr_segment_cache_policy_info`
+says which ran, `kosha_instr_segment_cache_admissions_total{outcome}` the W-TinyLFU window verdicts; G5 skips —
+`kosha_instr_search_segments_total{outcome="skipped_topk"|"skipped_unopened"}`; live segments —
+`kosha_segments`, `kosha_namespace_segments_max` (gauges; the harness samples them every 10 s for the peak),
+`kosha_instr_layout_l0_segments(_max)`; write locks — `kosha_write_lock_wait_seconds` / `_hold_seconds` /
+`kosha_write_fetch_seconds` / `kosha_write_fetches_under_lock_total` (Writes); ack -> searchable —
+`kosha_instr_time_to_searchable_seconds{path}`.
+
+### Query trace (`KOSHA_QUERY_TRACE_MS`)
+
+Unset (default): no line. A number: every search whose wall time or phase sum is at least that many ms prints one
+line `instr: event=query_trace {json}` on stdout (`0` = every search). JSON keys: `ns`, `kind`, `request_id`,
+`hits`, `total_ms`, `stages` (`<stage>_ms` for every stage above), `searcher` (the same object as the explain
+plan's `instr`, below), `fetch` (`hydrate_files`, `hydrate_bytes`, `postings` / `vectors` / `page` as
+`[ranged_gets, ranged_bytes, whole_files, whole_bytes]`, `s3_rounds`, `s3_bytes`), `knn` (mode, segments and
+postings probed, vectors scored, exact vectors, filtered candidates, rescore candidates / rescored), `wand` (docs
+scored, segments considered / scored, ceiling opens), `memory` (`rss`, `allocated`). A sequential client maps lines
+1:1 to requests, as with `search timing:`.
+
+### Explain
+
+`"explain": true` adds `plan.instr`: `admit_ms`, `query_pool_wait_ms`, `bm25_stats_ms`, `knn_plan_ms`,
+`score_ms`, `materialize_ms`, `knn_rescore_ms`, `segment_open_cold_ms`, `segment_open_cached_ms`,
+`segment_cache_lookup_ms`, `filter_eval_ms`, `lexical_ms`, `knn_ms`, `opens_cold`, `opens_cached`, `lazy_loads`,
+`segment_paths` (non-zero paths only), `pruned_by_time`, `pruned_by_manifest_key`, `pruned_by_footer_stats`,
+`pruned_by_bloom`, `pruned_knn`, `skipped_topk`, `skipped_unopened`, `no_filter_match`, `knn_global_rescore`.
+
+### Overhead (measured 12-18, release, same host, criterion / medians)
+
+Searcher side: a handful of `Instant::now()` reads per segment (filter, lexical, kNN step; lookup and cached-open
+only for a search's collector) and relaxed atomic adds. `search_latency` (criterion `--baseline` against
+b61f7409): all nine cases "no change" or "within noise" (-0.55 % .. +0.76 %). `filtered_broad_query` (32 segments
+x 20K docs, 2 runs each): 2.885/2.913 ms vs 2.908/2.900 ms (filters v1), 3.240/3.228 vs 3.268/3.204 ms (v2).
+Server side per search: 18 fixed-bucket histogram observes and < 20 atomic adds after the response is built; the
+trace line only when `KOSHA_QUERY_TRACE_MS` is set and crossed.
+
 ## Overhead
 
 Recording is atomic adds only, with no locks on the search path (unless namespace labels are

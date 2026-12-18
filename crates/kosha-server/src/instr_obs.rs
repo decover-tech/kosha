@@ -482,6 +482,10 @@ pub(crate) struct CompactionGroup<'a> {
     pub kind: &'a str,
     pub level: Option<u8>,
     pub layout_mode: &'a str,
+    /// One of [`COMPACTION_MODES`]: `plain` (no layout plan: main's
+    /// levelled compaction), `arrival`, `clustered` (layout merge),
+    /// `bulk` (layout merge planned by the bulk sort-once selector), `move`.
+    pub mode: &'a str,
     pub planned_inputs: usize,
     pub inputs: usize,
     pub input_bytes: u64,
@@ -503,7 +507,7 @@ impl CompactionGroup<'_> {
             "instr: event=compaction_job ns={} job={} kind={} level={} layout_mode={} outcome={} \
              planned_inputs={} inputs={} input_bytes={} outputs={} output_bytes={} legacy_bytes={} \
              memory_reserved={} memory_budget={} admission_wait_ms={:.1} hydrate_ms={:.1} \
-             merge_ms={:.1} publish_ms={:.1} write_amp_group={:.3}",
+             merge_ms={:.1} publish_ms={:.1} write_amp_group={:.3} mode={}",
             self.namespace,
             self.job,
             self.kind,
@@ -528,6 +532,7 @@ impl CompactionGroup<'_> {
             } else {
                 self.output_bytes as f64 / self.input_bytes as f64
             },
+            self.mode,
         )
     }
 
@@ -575,9 +580,52 @@ pub(crate) fn compaction_job() -> String {
     })
 }
 
+/// Compaction modes (`CompactionGroup::mode`).
+pub(crate) const COMPACTION_MODES: [&str; 5] = ["plain", "arrival", "clustered", "bulk", "move"];
+
+/// Per mode: `[groups, input segments, input bytes, output segments,
+/// output bytes, admission wait us, memory reserved bytes, hydrate us,
+/// merge us, publish us, failed]`.
+static MODE_FIGURES: [[AtomicU64; 11]; 5] = [const { [const { AtomicU64::new(0) }; 11] }; 5];
+static MODE_DURATION: LazyLock<[AtomicHistogram; 5]> =
+    LazyLock::new(|| std::array::from_fn(|_| AtomicHistogram::default()));
+
+fn record_compaction_mode(g: &CompactionGroup<'_>) {
+    let m = COMPACTION_MODES
+        .iter()
+        .position(|x| *x == g.mode)
+        .unwrap_or(0);
+    let f = &MODE_FIGURES[m];
+    if g.outcome != "ok" {
+        f[10].fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let us = |ms: f64| (ms.max(0.0) * 1e3) as u64;
+    for (i, v) in [
+        1,
+        g.inputs as u64,
+        g.input_bytes,
+        g.outputs as u64,
+        g.output_bytes,
+        us(g.admission_wait_ms),
+        g.memory_reserved,
+        us(g.hydrate_ms),
+        us(g.merge_ms),
+        us(g.publish_ms),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        f[i].fetch_add(v, Ordering::Relaxed);
+    }
+    MODE_DURATION[m].observe_ms(g.merge_ms);
+    kosha_write::instr::record_namespace_compaction(g.namespace, g.input_bytes, g.output_bytes);
+}
+
 /// Record one finished compaction group and print its line (and a
 /// `layout_rewrite` line when it rewrote legacy segments).
 pub(crate) fn record_compaction_group(g: &CompactionGroup<'_>) {
+    record_compaction_mode(g);
     let k = kind_index(g.kind);
     if g.outcome == "ok" {
         COMPACTION.groups[k].fetch_add(1, Ordering::Relaxed);
@@ -851,6 +899,11 @@ pub(crate) fn take_current_search() -> Option<(SearchKind, bool)> {
 
 fn current_search() -> Option<(SearchKind, bool)> {
     CURRENT.with(|c| c.get())
+}
+
+/// The kind of the search this thread serves (instr_attr's stage label).
+pub(crate) fn current_search_kind() -> Option<SearchKind> {
+    current_search().map(|(k, _)| k)
 }
 
 /// `[kind][eventual, strong]`; searches never classified (errors before
@@ -1473,6 +1526,41 @@ impl Collector for ObsCollector {
                 ("error", load(&COMPACTION.jobs[1])),
             ],
         )?;
+        {
+            let names = [
+                ("kosha_instr_compaction_mode_groups", "instr: compaction groups published, by mode (plain, arrival, clustered, bulk, move)."),
+                ("kosha_instr_compaction_mode_input_segments", "instr: input segments (runs) of published groups, by mode."),
+                ("kosha_instr_compaction_mode_input_bytes", "instr: input bytes of published groups, by mode."),
+                ("kosha_instr_compaction_mode_output_segments", "instr: output segments of published groups, by mode."),
+                ("kosha_instr_compaction_mode_output_bytes", "instr: output bytes of published groups, by mode."),
+                ("kosha_instr_compaction_mode_admission_wait_microseconds", "instr: C3 memory admission wait of published groups, by mode."),
+                ("kosha_instr_compaction_mode_memory_reserved_bytes", "instr: sum of C3 reservations (estimated peak) of published groups, by mode."),
+                ("kosha_instr_compaction_mode_hydrate_microseconds", "instr: input hydration time of published groups, by mode."),
+                ("kosha_instr_compaction_mode_merge_microseconds", "instr: merge time of published groups, by mode."),
+                ("kosha_instr_compaction_mode_publish_microseconds", "instr: publish time of published groups, by mode."),
+                ("kosha_instr_compaction_mode_failed_groups", "instr: groups that failed or merged nothing, by mode."),
+            ];
+            for (i, (name, help)) in names.iter().enumerate() {
+                let values: Vec<(&str, u64)> = COMPACTION_MODES
+                    .iter()
+                    .zip(&MODE_FIGURES)
+                    .map(|(m, f)| (*m, load(&f[i])))
+                    .collect();
+                counters(&mut e, name, help, "mode", &values)?;
+            }
+            let hs: Vec<(&str, &AtomicHistogram)> = COMPACTION_MODES
+                .iter()
+                .copied()
+                .zip(MODE_DURATION.iter())
+                .collect();
+            histograms(
+                &mut e,
+                "kosha_instr_compaction_mode_duration_seconds",
+                "instr: merge wall time per published group, by mode.",
+                "mode",
+                &hs,
+            )?;
+        }
         let (flushing, flushed_segments, flushed_bytes) = kosha_write::instr::flush_figures();
         counter(
             &mut e,

@@ -106,6 +106,7 @@ mod hydration_budget;
 #[cfg(all(test, feature = "s3"))]
 mod id_index_fetch_tests;
 mod ingest_stats;
+mod instr_attr;
 mod instr_metrics;
 mod instr_obs;
 mod internal_tls;
@@ -19896,6 +19897,8 @@ fn search_plan(
         })),
         "segments_opened": phases.open_cold + phases.open_cached,
         "unindexed_docs_scored": result.exhaustive_search_count,
+        // instr (perf branch): searcher stages, segment paths, prune sources.
+        "instr": instr_attr::plan_json(phases),
     })
 }
 
@@ -24923,6 +24926,17 @@ fn compaction_pass_with(
                     Some(kosha_write::layout_compaction::PlanKind::Merge) => "levelled",
                     Some(kosha_write::layout_compaction::PlanKind::Move) => "move",
                 },
+                mode: match plan.layout.as_ref() {
+                    None => "plain",
+                    Some(l) => match l.kind {
+                        kosha_write::layout_compaction::PlanKind::Arrival => "arrival",
+                        kosha_write::layout_compaction::PlanKind::Move => "move",
+                        kosha_write::layout_compaction::PlanKind::Merge if l.bulk.is_some() => {
+                            "bulk"
+                        }
+                        kosha_write::layout_compaction::PlanKind::Merge => "clustered",
+                    },
+                },
                 planned_inputs,
                 inputs: plan.inputs.len(),
                 input_bytes: instr_input_bytes,
@@ -26317,6 +26331,43 @@ fn log_search_timing(
             request_id()
         );
     }
+    // instr: stage histograms, path / fetch counters and the opt-in
+    // `query_trace` line (KOSHA_QUERY_TRACE_MS), for every search.
+    instr_attr::record_query(&instr_attr::QueryRecord {
+        ns: &ns.0,
+        view_ms: view.view_ms,
+        publication_wait_ms: view.publication_wait_ms,
+        hydrate_ms,
+        queue_ms,
+        phases,
+        total_hits,
+        wall_ms,
+        total_ms,
+        fetch: instr_attr::QueryFetch {
+            hydrate_files: hydration.files_fetched as u64,
+            hydrate_bytes: hydration.bytes_fetched,
+            postings: instr_attr::QueryFetch::split(
+                hydration.postings.ranged_gets,
+                hydration.postings.ranged_bytes,
+                hydration.postings.whole_files,
+                hydration.postings.whole_bytes,
+            ),
+            vectors: instr_attr::QueryFetch::split(
+                hydration.vectors.ranged_gets,
+                hydration.vectors.ranged_bytes,
+                hydration.vectors.whole_files,
+                hydration.vectors.whole_bytes,
+            ),
+            page: instr_attr::QueryFetch::split(
+                hydration.page.ranged_gets,
+                hydration.page.ranged_bytes,
+                hydration.page.whole_files,
+                hydration.page.whole_bytes,
+            ),
+            s3_rounds: hydration.s3_rounds(),
+            s3_bytes: hydration.s3_bytes(),
+        },
+    });
     // Decided before any of the line is formatted: a fast search allocates
     // nothing here.
     if !search_timing_logged(total_ms, wall_ms, slow_search_log_ms()) {
