@@ -1617,6 +1617,83 @@ fn a_probe_of_more_postings_than_the_text_ring_is_admitted_on_its_second_run() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Reproduce the two matter orders without allocating GiBs of payloads.
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn mixed_namespace_admission_is_independent_of_resident_mean() {
+    for large_first in [true, false] {
+        let cache = PostingsCache::<usize, ()>::new(4 << 30, None, &TEST_POSTINGS_COUNTERS);
+        let seed = || {
+            for key in 20_000..20_775 {
+                cache.insert(key, (), 326_608);
+            }
+        };
+        if large_first {
+            seed();
+        }
+        for pass in 0..6 {
+            if pass == 2 && !large_first {
+                seed();
+            }
+            let mut hits = 0;
+            for key in 0..20_000 {
+                let bytes = (160 + 40 * (key % 2)) << 10;
+                if cache.get(key).is_some() {
+                    hits += 1;
+                } else if cache.admit_vector_miss(key, bytes) {
+                    assert_eq!(pass, 1);
+                    cache.insert(key, (), bytes);
+                }
+            }
+            assert_eq!(hits, if pass < 2 { 0 } else { 20_000 });
+        }
+        let st = cache.state.read().unwrap();
+        assert_eq!(st.entries.len(), 20_775);
+        assert_eq!(st.total_bytes, 775 * 326_608 + 20_000 * (180 << 10));
+        assert_eq!(st.miss_bytes, 0);
+    }
+}
+
+#[test]
+fn miss_history_charges_only_live_keys_and_ignores_oversized_postings() {
+    let cache = PostingsCache::<usize, ()>::new(10, None, &TEST_POSTINGS_COUNTERS);
+    let miss = |key, bytes| cache.admit_on_miss_within(key, bytes, 3);
+    assert!(!miss(0, 6));
+    assert!(!miss(1, 4));
+    assert!(!miss(2, 11));
+    assert!(miss(0, 6));
+    assert!(!miss(0, 6));
+    assert!(!miss(2, 3)); // evict 1, skipping 0's stale FIFO position
+    assert!(miss(0, 6));
+    assert!(!miss(1, 1));
+    assert!(!miss(3, 1));
+    assert!(!miss(4, 1)); // key limit evicts 2
+    let st = cache.state.read().unwrap();
+    assert_eq!(st.miss_bytes, 3);
+    assert_eq!(st.misses.len(), 3);
+    assert!(!st.misses.contains_key(&2));
+}
+
+#[test]
+fn admission_cost_matches_decoded_postings() {
+    for version in [
+        UNIT_NORM_VECTOR_INDEX_VERSION,
+        F16_VECTOR_INDEX_VERSION,
+        RAW_F16_QUANTILE_VECTOR_INDEX_VERSION,
+        I8_VECTOR_INDEX_VERSION,
+        RAW_I8_QUANTILE_VECTOR_INDEX_VERSION,
+        RABITQ_VECTOR_INDEX_VERSION,
+        RAW_RABITQ_QUANTILE_VECTOR_INDEX_VERSION,
+    ] {
+        let bytes = vec![0; 7 * vector_entry_size(128, version)];
+        assert_eq!(
+            posting_resident_bytes(bytes.len(), 128, version),
+            decode_posting_entries(&bytes, 128, version).resident_bytes(),
+            "version {version}"
+        );
+    }
+}
+
 /// One query that probes more postings than the cache can hold, repeated,
 /// would only churn an LRU (each posting evicted before its reuse): the
 /// second-touch window is the cache's reach, so it is not admitted and
@@ -1664,14 +1741,16 @@ fn vector_postings_of_all_segments_stay_under_one_budget() {
     let dirs: Vec<PathBuf> = (0..4)
         .map(|i| write_vector_segment(&format!("bound{i}"), 3_000, 8))
         .collect();
-    let largest = dirs
+    let budget = dirs
         .iter()
         .map(|dir| {
             let reader = SegmentReader::open_with_options(dir.clone(), true).unwrap();
             let index = reader.vector_field(FIELD).unwrap().unwrap();
             let vi = index.lazy.as_ref().unwrap();
-            let l = vi.ranges.iter().map(|&(_, l)| l as usize).max().unwrap();
-            f32_posting_resident_bytes(l / (4 + 32), 8)
+            vi.ranges
+                .iter()
+                .map(|&(_, l)| posting_resident_bytes(l as usize, vi.dim, vi.version))
+                .sum::<usize>()
         })
         .max()
         .unwrap();
@@ -1682,9 +1761,7 @@ fn vector_postings_of_all_segments_stay_under_one_budget() {
         assert!(Arc::ptr_eq(&a.vector_cache, &b.vector_cache));
         assert_ne!(a.vector_cache_owner, b.vector_cache_owner);
     }
-    // …here a private one, about one segment's worth: four segments'
-    // working sets cannot all fit.
-    let budget = largest * 60;
+    // …here a private one with room for one complete segment.
     let cache = Arc::new(PostingsCache::new(budget, None, &TEST_POSTINGS_COUNTERS));
     let accounts: Vec<Arc<CountingAccount>> = (0..dirs.len()).map(|_| Arc::default()).collect();
     let mut readers: Vec<SegmentReader> = dirs
@@ -1709,10 +1786,15 @@ fn vector_postings_of_all_segments_stay_under_one_budget() {
     for round in 0..4 {
         for (i, reader) in readers.iter().enumerate() {
             let query: Vec<f32> = (0..8).map(|d| ((round + i + d) % 5) as f32 - 2.0).collect();
-            reader
-                .knn_search_within(&query, 10, f32::INFINITY, usize::MAX)
-                .unwrap()
-                .unwrap();
+            // Repeat within the byte budget so each segment gets admitted
+            // and displaces the previous segment instead of aging out.
+            for _ in 0..2 {
+                reader
+                    .knn_search_within(&query, 10, f32::INFINITY, usize::MAX)
+                    .unwrap()
+                    .unwrap();
+            }
+            assert!(reader.vector_cache_resident_bytes() > 0);
             let resident = total(&readers);
             assert!(resident <= budget, "{resident} > {budget}");
             peak = peak.max(resident);
@@ -1722,10 +1804,10 @@ fn vector_postings_of_all_segments_stay_under_one_budget() {
     for (reader, account) in readers.iter().zip(&accounts) {
         assert_eq!(account.live(), reader.vector_cache_resident_bytes() as i64);
     }
-    let gone = readers.remove(0);
+    let gone = readers.pop().unwrap();
     drop(gone);
     assert_eq!(
-        accounts[0].live(),
+        accounts.last().unwrap().live(),
         0,
         "a dropped segment releases its bytes"
     );
