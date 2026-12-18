@@ -1,5 +1,12 @@
+mod adaptive_probes;
+mod object_cache;
+pub use object_cache::ObjectPool;
 pub mod analysis;
+mod batch_norms;
+pub use batch_norms::BatchNorms;
 pub mod bitpack;
+mod compact_vectors;
+pub use compact_vectors::CompactVectors;
 pub mod doc_store_zstd;
 pub mod filter_columns;
 pub mod filter_eval;
@@ -2247,6 +2254,7 @@ impl SegmentWriter {
             vector_fields: Some(vector_fields),
             multi_vectors,
             doc_store_compression: self.doc_store_compression_meta.clone(),
+            unindexed_fields: self.unindexed_fields.clone(),
             time_bounds: (!self.time_unparsed)
                 .then(|| {
                     self.time_min_ms
@@ -3952,6 +3960,7 @@ fn decode_posting_entries(mut cursor: &[u8], dim: u32, version: u32) -> VectorPo
             scales,
             norm_sqs,
             codes,
+            envelope: Default::default(),
         };
     }
     if is_rabitq_vector_index_version(version) {
@@ -3988,7 +3997,12 @@ fn decode_posting_entries(mut cursor: &[u8], dim: u32, version: u32) -> VectorPo
     } else {
         decode_f32_entries_into(cursor, dim, &mut ids, &mut vectors);
     }
-    VectorPosting::F32 { dim, ids, vectors }
+    VectorPosting::F32 {
+        dim,
+        ids,
+        vectors,
+        envelope: Default::default(),
+    }
 }
 
 /// [`decode_f32_entries_into`] for binary16 entries (`[doc_seq: u32][dim ×
@@ -4107,6 +4121,16 @@ fn f32_posting_resident_bytes(count: usize, dim: usize) -> usize {
     std::mem::size_of::<VectorPosting>() + count * 4 + count * dim * 4
 }
 
+/// Cost of a complete vector range before decoding. Only f16 expands on
+/// decode. Quantized postings retain their codes and per-entry metadata.
+fn posting_resident_bytes(length: usize, dim: usize, version: u32) -> usize {
+    if is_f16_vector_index_version(version) {
+        f32_posting_resident_bytes(length / vector_entry_size(dim as u32, version), dim)
+    } else {
+        std::mem::size_of::<VectorPosting>() + length
+    }
+}
+
 /// One vector posting's decoded live entries, in the encoding its
 /// `vector.idx` stores (#210). Cached as-is, so an i8 column's posting
 /// cache holds ~4x more postings in the same bytes.
@@ -4119,6 +4143,7 @@ enum VectorPosting {
         dim: usize,
         ids: Vec<u32>,
         vectors: Vec<f32>,
+        envelope: adaptive_probes::Envelope,
     },
     /// Entry `i` is `ids[i]`, scale `scales[i]`, optional exact squared norm
     /// `norm_sqs[i]` (version 12 raw i8), codes `codes[i * dim..(i + 1) * dim]`.
@@ -4128,6 +4153,7 @@ enum VectorPosting {
         scales: Vec<f32>,
         norm_sqs: Option<Vec<f32>>,
         codes: Vec<i8>,
+        envelope: adaptive_probes::Envelope,
     },
     /// RaBitQ codes (versions 5, 8, 13). Entry `i` is `ids[i]`, `codes[i]`,
     /// optional centroid projection `centroid_projs[i]` (version 13 raw RaBitQ),
@@ -4157,6 +4183,19 @@ struct ProbeQuery<'q> {
     i8_error_per_scale: f32,
 }
 
+fn probabilistic_i8_bounds() -> bool {
+    static PROBABILISTIC: OnceLock<bool> = OnceLock::new();
+    *PROBABILISTIC.get_or_init(|| {
+        matches!(
+            std::env::var("KOSHA_KNN_I8_BOUND")
+                .ok()
+                .as_deref()
+                .map(str::trim),
+            Some("probabilistic")
+        )
+    })
+}
+
 /// How an i8 entry's error bound is derived (#381, global rescoring only;
 /// `KOSHA_KNN_I8_BOUND`).
 ///
@@ -4170,20 +4209,10 @@ struct ProbeQuery<'q> {
 ///   `scale * ||q||_2 / sqrt(12)`; the bound is `RABITQ_EPSILON0` of those
 ///   (the same confidence the RaBitQ bound uses). Not a guarantee.
 fn i8_error_per_scale(unit_query: &[f32]) -> f32 {
-    static PROBABILISTIC: OnceLock<bool> = OnceLock::new();
-    let probabilistic = *PROBABILISTIC.get_or_init(|| {
-        matches!(
-            std::env::var("KOSHA_KNN_I8_BOUND")
-                .ok()
-                .as_deref()
-                .map(str::trim),
-            Some("probabilistic")
-        )
-    });
     // Slack for f32 accumulation in `dot_i8` and in the exact cosine the
     // bound is compared against.
     const SLACK: f32 = 1e-4;
-    if probabilistic {
+    if probabilistic_i8_bounds() {
         let l2 = unit_query.iter().map(|x| x * x).sum::<f32>().sqrt();
         kosha_vector_spfresh::RABITQ_EPSILON0 * l2 / 12f32.sqrt() + SLACK
     } else {
@@ -4432,7 +4461,9 @@ impl VectorPosting {
         mut emit: impl FnMut(u32, f32, f32),
     ) {
         match self {
-            VectorPosting::F32 { dim, ids, vectors } => {
+            VectorPosting::F32 {
+                dim, ids, vectors, ..
+            } => {
                 for_each_f32_similarity(ids, vectors, *dim, accept, f32_similarity, emit);
             }
             VectorPosting::I8 {
@@ -4441,6 +4472,7 @@ impl VectorPosting {
                 scales,
                 norm_sqs,
                 codes,
+                ..
             } => {
                 for (i, (&id, &scale)) in ids.iter().zip(scales).enumerate() {
                     if accept.is_some_and(|accept| !accept(id)) {
@@ -4530,7 +4562,9 @@ impl VectorPosting {
             VectorPosting::RaBitQ { ids, .. } => {
                 ids.into_iter().map(|id| (id, Vec::new())).collect()
             }
-            VectorPosting::F32 { dim, ids, vectors } => ids
+            VectorPosting::F32 {
+                dim, ids, vectors, ..
+            } => ids
                 .into_iter()
                 .enumerate()
                 .map(|(i, id)| (id, vectors[i * dim..(i + 1) * dim].to_vec()))
@@ -6567,7 +6601,7 @@ pub struct PageSpans {
 
 /// Which sidecar vectors a visit reads, in which runs: see
 /// [`DocVectors::visit_field_vectors`].
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct VectorRuns {
     /// Entry indices of the wanted vectors, ascending.
     wanted: Vec<usize>,
@@ -6732,7 +6766,7 @@ impl DocVectors {
             return Ok(0);
         }
         let mut file = fs::File::open(self.segment_dir.join(DOC_VECTORS_FILE))?;
-        self.visit_runs(&plan, visit, |start, end, buf| {
+        self.visit_runs(&plan, 0..plan.runs.len(), visit, |start, end, buf| {
             buf.resize((end - start) as usize, 0);
             file.seek(SeekFrom::Start(start))?;
             file.read_exact(buf)?;
@@ -6767,9 +6801,60 @@ impl DocVectors {
         visit: impl FnMut(u32, &[f32]),
     ) -> Result<usize, KoshaError> {
         let plan = self.field_vector_runs(field, doc_seqs);
+        self.visit_cached_runs(spans, &plan, 0..plan.runs.len(), visit)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn score_cached_runs(
+        &self,
+        spans: &span_cache::SpanIndex,
+        plan: &VectorRuns,
+        runs: std::ops::Range<usize>,
+        metric: DistanceMetric,
+        query: &[f32],
+        k: usize,
+    ) -> Result<ExactKnnResult, KoshaError> {
+        let unit_q = (metric == DistanceMetric::Cosine)
+            .then(|| unit_query_vector(query))
+            .flatten();
+        let mut scored: Vec<(u32, f64)> = Vec::new();
+        // A stray vector of another dimension was never indexed (see
+        // `SegmentWriter::unindexed_vectors`), so it is not a candidate on
+        // the probe path either.
+        let score = |doc_seq: u32, v: &[f32]| {
+            if v.len() == query.len() {
+                let s = match metric {
+                    DistanceMetric::Cosine => match unit_q.as_deref() {
+                        Some(uq) => cosine_against_unit_query(uq, v),
+                        None => 0.0,
+                    },
+                    DistanceMetric::EuclideanSquared => {
+                        -(kosha_vector_spfresh::l2_squared(query, v) as f64)
+                    }
+                    DistanceMetric::DotProduct => kosha_vector_spfresh::dot(query, v) as f64,
+                };
+                scored.push((doc_seq, s));
+            }
+        };
+        self.visit_cached_runs(spans, plan, runs, score)?;
+        Ok(ExactKnnResult {
+            vectors_scored: scored.len(),
+            hits: top_k_by_score_then_id(scored, k),
+            postings_hydrated: 0,
+            source: ExactKnnSource::Sidecar,
+        })
+    }
+
+    fn visit_cached_runs(
+        &self,
+        spans: &span_cache::SpanIndex,
+        plan: &VectorRuns,
+        runs: std::ops::Range<usize>,
+        visit: impl FnMut(u32, &[f32]),
+    ) -> Result<usize, KoshaError> {
         // Listed at most once for all the runs that miss, not per run.
         let mut fresh: Option<span_cache::SpanIndex> = None;
-        self.visit_runs(&plan, visit, |start, end, buf| {
+        self.visit_runs(plan, runs, visit, |start, end, buf| {
             *buf = match spans.read(start, end) {
                 Some(bytes) => bytes,
                 None => span_cache::read_local_range_reusing(
@@ -7035,12 +7120,17 @@ impl DocVectors {
     fn visit_runs(
         &self,
         plan: &VectorRuns,
+        runs: std::ops::Range<usize>,
         mut visit: impl FnMut(u32, &[f32]),
         mut read: impl FnMut(u64, u64, &mut Vec<u8>) -> Result<(), KoshaError>,
     ) -> Result<usize, KoshaError> {
         let mut buf: Vec<u8> = Vec::new();
         let mut vector: Vec<f32> = Vec::new();
-        for (&(run_start, run_end), &(span_start, span_end)) in plan.runs.iter().zip(&plan.ranges) {
+        let mut visited = 0;
+        for (&(run_start, run_end), &(span_start, span_end)) in
+            plan.runs[runs.clone()].iter().zip(&plan.ranges[runs])
+        {
+            visited += run_end - run_start;
             read(span_start, span_end, &mut buf)?;
             for &i in &plan.wanted[run_start..run_end] {
                 let at = (self.offsets[i] - span_start) as usize;
@@ -7056,7 +7146,7 @@ impl DocVectors {
                 visit(self.entries[i].0, &vector);
             }
         }
-        Ok(plan.wanted.len())
+        Ok(visited)
     }
 
     /// Largest gap between two wanted vectors that
@@ -7111,6 +7201,12 @@ fn unit_query_vector(query: &[f32]) -> Option<Vec<f32>> {
 /// vector and a raw document vector (#986).
 fn cosine_against_unit_query(unit_q: &[f32], v: &[f32]) -> f64 {
     debug_assert_eq!(unit_q.len(), v.len());
+    let (dot, norm) = dot_and_norm(unit_q, v);
+    cosine_from_dot(dot, norm)
+}
+
+#[inline]
+fn dot_and_norm(unit_q: &[f32], v: &[f32]) -> (f32, f32) {
     let mut dot_acc = [0.0f32; 8];
     let mut norm_acc = [0.0f32; 8];
     let (cq, rq) = unit_q.as_chunks::<8>();
@@ -7129,7 +7225,11 @@ fn cosine_against_unit_query(unit_q: &[f32], v: &[f32]) -> f64 {
         d += x * y;
         nv2 += y * y;
     }
-    let nv = nv2.sqrt();
+    (d, nv2.sqrt())
+}
+
+#[inline]
+fn cosine_from_dot(d: f32, nv: f32) -> f64 {
     if nv == 0.0 {
         return 0.0;
     }
@@ -7763,7 +7863,7 @@ pub struct SplitInvertedIndex {
     /// scoring/positions bytes, block-decoded on demand) — cached
     /// separately from full decodes because the WAND read path never
     /// materializes `Vec<Posting>` at all. Same admission/LRU policy.
-    scoring_cache: PostingsCache<usize, Arc<BlockedTermPostings>>,
+    scoring_cache: object_cache::TextCache<BlockedTermPostings>,
     /// Set when a term the TOC *contains* could not be served because its
     /// posting-blob shard or dictionary block failed to read or decode (evicted
     /// from the disk cache, truncated, corrupt). Distinguishes "term absent"
@@ -7990,6 +8090,14 @@ fn late_interaction_postings_cache_max_bytes() -> usize {
 /// its own accounting atomically. `Send + Sync` so an `Arc<dyn …>` can
 /// thread through `InvertedAccess` and into rayon-scored segments.
 pub trait PostingsMemoryAccount: Send + Sync {
+    /// Optional shared retention and trusted tenant identity.
+    fn object_pool(&self) -> Option<(Arc<ObjectPool>, Arc<str>)> {
+        None
+    }
+    /// Charge a retained value without waiting for query admission.
+    fn try_retain(&self, _bytes: u64) -> bool {
+        false
+    }
     fn add_postings(&self, bytes: u64);
     fn release_postings(&self, bytes: u64);
 }
@@ -8105,6 +8213,11 @@ struct CacheEntry<V> {
     account: Option<SharedAccount>,
 }
 
+struct PostingMiss {
+    stamp: u64,
+    bytes: usize,
+}
+
 struct PostingsCacheState<K, V> {
     entries: HashMap<K, CacheEntry<V>>,
     recency: StampedFifo<K>,
@@ -8112,7 +8225,8 @@ struct PostingsCacheState<K, V> {
     /// Keys missed recently and not yet admitted, with their stamp in
     /// `miss_order` — the second-touch history ("ghost list"), see
     /// [`PostingsCache::admit_on_miss_within`].
-    misses: HashMap<K, u64>,
+    misses: HashMap<K, PostingMiss>,
+    miss_bytes: usize,
     miss_order: StampedFifo<K>,
 }
 
@@ -8169,9 +8283,7 @@ impl<K: Copy> StampedFifo<K> {
 /// nothing.
 const POSTINGS_CACHE_MISS_RING: usize = 256;
 
-/// Upper bound on the vector cache's second-touch history (see
-/// [`PostingsCache::vector_miss_window`]): 2^18 keys, ~20 MiB of map and
-/// queue at the worst case of tiny postings and a large budget.
+/// Also bound ghost metadata when the vector budget holds many tiny postings.
 const VECTOR_MISS_WINDOW_MAX: usize = 1 << 18;
 
 impl<K: Copy + Eq + std::hash::Hash, V: Clone> PostingsCache<K, V> {
@@ -8187,6 +8299,7 @@ impl<K: Copy + Eq + std::hash::Hash, V: Clone> PostingsCache<K, V> {
                 recency: StampedFifo::new(),
                 total_bytes: 0,
                 misses: HashMap::new(),
+                miss_bytes: 0,
                 miss_order: StampedFifo::new(),
             })),
             account,
@@ -8214,81 +8327,52 @@ impl<K: Copy + Eq + std::hash::Hash, V: Clone> PostingsCache<K, V> {
     /// Whether `key` is cached, without touching its recency. Keeps
     /// nothing alive: a caller that skips reading `key` elsewhere because
     /// it is cached must pin it with [`Self::get`] instead (finding 31).
-    #[cfg_attr(not(test), allow(dead_code))]
     fn contains(&self, key: K) -> bool {
         self.max_bytes != 0 && self.state.read().unwrap().entries.contains_key(&key)
     }
 
-    /// Second-touch admission for the text caches: see
-    /// [`Self::admit_on_miss_within`], with a history of
-    /// [`POSTINGS_CACHE_MISS_RING`] keys.
+    /// Text caches use a fixed number of keys, independent of entry size.
     fn admit_on_miss(&self, key: K) -> bool {
-        self.admit_on_miss_within(key, POSTINGS_CACHE_MISS_RING)
+        self.admit_on_miss_within(key, 0, POSTINGS_CACHE_MISS_RING)
     }
 
-    /// Second-touch admission, recorded on a cache miss: returns whether
-    /// `key` was *already* missed within the last `window` distinct missed
-    /// keys (→ the caller should cache the decode), and remembers the miss
-    /// either way. O(1) amortized.
-    ///
-    /// Why not cache every decode: a wildcard query expanding to thousands
-    /// of terms, or a kNN probe of a namespace scanned once, would write
-    /// its entire one-shot working set through the cache each time —
-    /// evicting the genuinely hot entries and paying insert/evict churn
-    /// for entries that are never reused. Requiring a second miss within
-    /// the window filters exactly that traffic: recurring keys get
-    /// admitted on their second lookup; one-shot ones age out of the
-    /// history without disturbing anything.
-    fn admit_on_miss_within(&self, key: K, window: usize) -> bool {
+    /// Remember one cache budget of recently missed postings. Using the
+    /// resident mean here lets a few large postings in one namespace prevent
+    /// a whole working set of smaller postings in another from getting in.
+    fn admit_vector_miss(&self, key: K, bytes: usize) -> bool {
+        self.admit_on_miss_within(key, bytes, VECTOR_MISS_WINDOW_MAX)
+    }
+
+    /// A second miss consumes its history entry and admits the decode.
+    /// A scan larger than the budget ages out its own keys before reuse.
+    fn admit_on_miss_within(&self, key: K, bytes: usize, max_keys: usize) -> bool {
         self.counters.misses.fetch_add(1, Ordering::Relaxed);
+        if bytes > self.max_bytes {
+            return false;
+        }
         let mut guard = self.state.write().unwrap();
         let st = &mut *guard;
-        if st.misses.remove(&key).is_some() {
-            return true;
-        }
-        let stamp = st.miss_order.stamp(key);
-        st.misses.insert(key, stamp);
-        while st.misses.len() > window {
-            let misses = &st.misses;
-            match st.miss_order.pop_oldest(|k| misses.get(k).copied()) {
-                Some(oldest) => {
-                    st.misses.remove(&oldest);
-                }
-                None => break,
+        let admit = if let Some(previous) = st.misses.remove(&key) {
+            st.miss_bytes -= previous.bytes;
+            true
+        } else {
+            while st.misses.len() >= max_keys || st.miss_bytes > self.max_bytes - bytes {
+                let misses = &st.misses;
+                let oldest = st
+                    .miss_order
+                    .pop_oldest(|k| misses.get(k).map(|m| m.stamp))
+                    .expect("each live miss has a FIFO stamp");
+                st.miss_bytes -= st.misses.remove(&oldest).unwrap().bytes;
             }
-        }
+            let stamp = st.miss_order.stamp(key);
+            st.misses.insert(key, PostingMiss { stamp, bytes });
+            st.miss_bytes += bytes;
+            false
+        };
         let misses = &st.misses;
         st.miss_order
-            .compact(misses.len(), |k| misses.get(k).copied());
-        false
-    }
-
-    /// The vector cache's second-touch window: as many keys as the budget
-    /// holds entries of the current mean size (`estimate` bytes while the
-    /// cache is empty), between [`POSTINGS_CACHE_MISS_RING`] and
-    /// [`VECTOR_MISS_WINDOW_MAX`].
-    ///
-    /// This is a 2Q-style ghost list sized to the cache's own reach. A
-    /// posting missed again before that many other postings were missed
-    /// would also have stayed resident had it been cached, so it is
-    /// admitted — however many postings one query probes, and however
-    /// many segments share the cache. A posting that recurs only after
-    /// more misses than the cache can hold would be evicted before its
-    /// reuse anyway (one query probing more than the budget holds, run
-    /// again: the LRU loop), so it is not admitted and does not churn.
-    /// A fixed 256-key window admitted nothing once one query probed more
-    /// than 256 postings (1,610 per segment on staging), and every warm
-    /// query re-read and re-decoded ~700 MB.
-    fn vector_miss_window(&self, estimate: usize) -> usize {
-        let mean = {
-            let st = self.state.read().unwrap();
-            if st.entries.is_empty() {
-                estimate
-            } else {
-                st.total_bytes / st.entries.len()
-            }
-        };
-        (self.max_bytes / mean.max(1)).clamp(POSTINGS_CACHE_MISS_RING, VECTOR_MISS_WINDOW_MAX)
+            .compact(misses.len(), |k| misses.get(k).map(|m| m.stamp));
+        admit
     }
 
     /// Whether [`Self::insert`] would keep an entry of `bytes` at all.
@@ -8844,6 +8928,7 @@ pub struct BlockedTermPostings<S = Arc<Vec<u8>>> {
     scoring_base: u32,
     positions_base: u32,
     version: u32,
+    charge: Option<object_cache::Charge>,
 }
 
 impl<S> BlockedTermPostings<S>
@@ -8887,6 +8972,7 @@ where
             doc_count,
             blocks,
             scoring_base: u32::try_from(scoring_base).ok()?,
+            charge: None,
             positions_base: u32::try_from(positions_base).ok()?,
             span,
             version,
@@ -9117,10 +9203,10 @@ impl SplitInvertedIndex {
                 account.clone(),
                 &TEXT_POSTINGS_COUNTERS,
             ),
-            scoring_cache: PostingsCache::new(
+            scoring_cache: object_cache::TextCache::new(
                 postings_cache_max_bytes(),
                 account,
-                &TEXT_POSTINGS_COUNTERS,
+                object_cache::Kind::Scoring,
             ),
             blob_read_failure: std::sync::atomic::AtomicBool::new(false),
             posting_spans: false,
@@ -9283,10 +9369,10 @@ impl SplitInvertedIndex {
                 account.clone(),
                 &TEXT_POSTINGS_COUNTERS,
             ),
-            scoring_cache: PostingsCache::new(
+            scoring_cache: object_cache::TextCache::new(
                 postings_cache_max_bytes(),
                 account,
-                &TEXT_POSTINGS_COUNTERS,
+                object_cache::Kind::Scoring,
             ),
             blob_read_failure: std::sync::atomic::AtomicBool::new(false),
             posting_spans: false,
@@ -9750,11 +9836,10 @@ impl SplitInvertedIndex {
                     self.note_blob_read_failure();
                     continue;
                 };
-                let arc = Arc::new(parsed);
-                if admit {
-                    let bytes = arc.approx_bytes();
-                    self.scoring_cache.insert(i, Arc::clone(&arc), bytes);
-                }
+                let bytes = parsed.approx_bytes();
+                let arc = self
+                    .scoring_cache
+                    .publish(i, parsed, bytes, admit, |v, c| v.charge = Some(c));
                 slots[slot] = Some((term, arc));
             }
         }
@@ -10965,7 +11050,14 @@ impl LazyFilters {
 
 /// A vector posting's decoded live entries, shared between the per-segment
 /// cache and in-flight queries (a cache hit is a pointer clone).
-type SharedVectorPosting = Arc<VectorPosting>;
+type SharedVectorPosting = Arc<CachedVector>;
+struct CachedVector(VectorPosting, Option<object_cache::Charge>);
+impl std::ops::Deref for CachedVector {
+    type Target = VectorPosting;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
 
 /// Resident state for a v2 (posting-based) vector column: centroids are
 /// always in memory (small — a segment's posting count tops out in the
@@ -11602,6 +11694,15 @@ impl VectorFieldIndex {
     pub fn is_quantized(&self) -> bool {
         self.lazy.as_ref().is_some_and(|vi| vi.quantized)
     }
+    /// Whether the posting scores have deterministic bounds in cosine
+    /// score space. RaBitQ and the experimental statistical i8 bound do not.
+    pub fn has_strict_cosine_bounds(&self) -> bool {
+        self.metric == DistanceMetric::Cosine
+            && self
+                .lazy
+                .as_ref()
+                .is_some_and(|vi| !vi.quantized || (!vi.rabitq && !probabilistic_i8_bounds()))
+    }
     /// Legacy / missing-sidecar vectors, served by exact flat scan. Empty
     /// when [`Self::has_lazy_index`].
     pub fn flat(&self) -> &VectorStore {
@@ -11687,6 +11788,83 @@ pub enum KnnRefill {
     /// deletes, instead of being probed for `k` hits just because it holds
     /// a tombstone.
     BudgetedSegments,
+}
+
+/// An immutable selection of exact vectors. Each missing read ends at
+/// a run boundary, so successive windows can release their bytes immediately.
+#[derive(Debug)]
+pub struct ExactVectorPlan {
+    dv: Arc<DocVectors>,
+    runs: VectorRuns,
+    metric: DistanceMetric,
+    reads: Vec<(u64, u64)>,
+}
+
+impl ExactVectorPlan {
+    pub fn missing(&self) -> &[(u64, u64)] {
+        &self.reads
+    }
+
+    pub fn read(&self, indices: std::ops::Range<usize>) -> KnnPostingRead {
+        KnnPostingRead {
+            segment_dir: self.dv.segment_dir.clone(),
+            file: DOC_VECTORS_FILE.into(),
+            ranges: self.reads[indices].to_vec(),
+        }
+    }
+
+    /// Include cached runs between successive missing ranges. The last
+    /// window consumes the cached tail, including a fully warm selection.
+    pub fn score(
+        &self,
+        indices: std::ops::Range<usize>,
+        query: &[f32],
+        k: usize,
+    ) -> Result<ExactKnnResult, KoshaError> {
+        let spans = span_cache::SpanIndex::load(&self.dv.segment_dir, DOC_VECTORS_FILE);
+        self.dv.score_cached_runs(
+            &spans,
+            &self.runs,
+            self.window(indices),
+            self.metric,
+            query,
+            k,
+        )
+    }
+
+    fn window(&self, indices: std::ops::Range<usize>) -> std::ops::Range<usize> {
+        let boundary = |i: usize| {
+            if i == 0 {
+                0
+            } else {
+                let end = self.reads[i - 1].1;
+                self.runs.ranges.partition_point(|&(_, e)| e <= end)
+            }
+        };
+        let start = boundary(indices.start);
+        let end = if indices.end == self.reads.len() {
+            self.runs.ranges.len()
+        } else {
+            boundary(indices.end)
+        };
+        start..end
+    }
+}
+
+impl ExactKnnResult {
+    /// The union of disjoint windows' local top-k contains the segment top-k.
+    pub fn merge_sidecar(&mut self, other: Self, k: usize) {
+        self.vectors_scored += other.vectors_scored;
+        self.hits.extend(other.hits);
+        self.hits = top_k_by_score_then_id(std::mem::take(&mut self.hits), k);
+    }
+}
+
+/// Cold ranges for one segment's first probe or exact window, with exclusive end offsets.
+pub struct KnnPostingRead {
+    pub segment_dir: PathBuf,
+    pub file: String,
+    pub ranges: Vec<(u64, u64)>,
 }
 
 /// How much of a column a kNN probe reads (#381, see
@@ -12001,7 +12179,7 @@ pub struct KnnScanStats {
     /// (in place from the read buffer on little-endian targets), without
     /// building a posting.
     pub postings_scanned: usize,
-    /// Budgeted postings `KOSHA_KNN_BOUND_STOP_ALPHA` skipped (#384).
+    /// Budgeted postings skipped by an adaptive certificate or #384.
     pub bound_skips: usize,
     /// Quantized candidates rescored exactly from `doc_vectors.bin`.
     pub rescored: usize,
@@ -12064,6 +12242,8 @@ struct PostingScan<'a> {
     ids: Vec<u32>,
     vectors: Vec<f32>,
     stats: KnnScanStats,
+    // A fixed, certified candidate cutoff shared by all suffix workers.
+    adaptive_floor: Option<f64>,
     /// Inside a [`with_knn_scan_stats`] scope: time the phases.
     timed: bool,
 }
@@ -12097,6 +12277,7 @@ impl<'a> PostingScan<'a> {
             ids: Vec::new(),
             vectors: Vec::new(),
             stats: KnnScanStats::default(),
+            adaptive_floor: None,
             timed,
         }
     }
@@ -12631,6 +12812,7 @@ pub struct SegmentReader {
     /// `postings_account`, the same live-bytes account as text postings.
     /// This segment's entries leave the cache when it drops.
     vector_cache: Arc<VectorPostingsCache>,
+    vector_store: Option<object_cache::Store<CachedVector>>,
     /// This reader's part of the vector cache's key, unique per process.
     vector_cache_owner: u64,
     /// Live-bytes account this segment's vector cache entries report to.
@@ -12736,7 +12918,7 @@ impl Drop for SegmentReader {
         // The shared cache outlives this reader: take its entries (and
         // their live bytes) out with it. O(entries), so skipped for the
         // (many) readers opened without vectors, which never insert.
-        if self.vector_slots().is_empty() {
+        if self.vector_store.is_some() || self.vector_slots().is_empty() {
             return;
         }
         let owner = self.vector_cache_owner;
@@ -12858,6 +13040,10 @@ impl SegmentReader {
             filters,
             vector_slots,
             vector_cache: shared_vector_cache(),
+            vector_store: object_cache::Store::new(
+                postings_account.as_ref(),
+                object_cache::Kind::Vector,
+            ),
             vector_cache_owner: next_vector_cache_owner(),
             postings_account: postings_account.clone(),
             doc_vectors: Mutex::new(None),
@@ -13039,7 +13225,10 @@ impl SegmentReader {
     /// measurement; also what it reports to the live-bytes account).
     pub fn vector_cache_resident_bytes(&self) -> usize {
         let owner = self.vector_cache_owner;
-        self.vector_cache.resident_bytes_where(|(o, _)| *o == owner)
+        self.vector_store.as_ref().map_or_else(
+            || self.vector_cache.resident_bytes_where(|(o, _)| *o == owner),
+            object_cache::Store::bytes,
+        )
     }
 
     /// Override the byte budget of the decoded late-interaction posting
@@ -13818,9 +14007,26 @@ impl SegmentReader {
         // The prefetch's pin first: the cache may have evicted it since.
         let hit = match held.pinned(range_idx) {
             Some(pinned) => Some(Arc::clone(pinned)),
-            None => self.vector_cache.get(key),
+            None => self.cached_vector(key),
         };
         if let Some(hit) = hit {
+            if let Some(floor) = scan.adaptive_floor {
+                let radius = vi.radii[range_idx];
+                if (0.0..0.5).contains(&radius)
+                    && adaptive_probes::below_floor(
+                        &hit,
+                        centroid,
+                        radius,
+                        f32_similarity(centroid),
+                        scan.probe.i8_error_per_scale,
+                        floor,
+                    )
+                {
+                    scan.stats.bound_skips += 1;
+                    scan.stats.score_nanos += lap_nanos(&mut clock);
+                    return Ok(());
+                }
+            }
             hit.for_each_similarity(scan.accept, f32_similarity, scan.probe, centroid, emit);
             scan.stats.postings_cached += 1;
             scan.stats.score_nanos += lap_nanos(&mut clock);
@@ -13856,67 +14062,57 @@ impl SegmentReader {
             }
         };
         scan.stats.read_nanos += lap_nanos(&mut clock);
-        // Second-touch admission, as for text postings, over a history as
-        // long as the cache's reach (see `vector_miss_window`): one-shot
-        // probes (a cold namespace scanned once) pass through without
-        // evicting a hot working set; probes that recur across queries get
-        // cached on their second hydration, however many one query makes.
-        let admit = match admission {
-            Some(admit) => admit,
-            None => self.admit_vector_miss(key, bytes.len()),
-        };
-        if !vi.quantized {
-            let count = bytes.len() / vector_entry_size(vi.dim as u32, vi.version);
-            let keep = admit
-                && self
-                    .vector_cache
-                    .accepts(f32_posting_resident_bytes(count, vi.dim));
-            if !keep {
-                // f16 entries are never f32 words: decoded below.
-                let in_place = (!is_f16_vector_index_version(vi.version))
-                    .then(|| f32_entries_in_place(bytes, vi.dim))
-                    .flatten();
-                if let Some(words) = in_place {
-                    for_each_f32_similarity_in_place(
-                        words,
-                        vi.dim,
-                        scan.accept,
-                        f32_similarity,
-                        emit,
-                    );
-                    scan.stats.postings_scanned += 1;
-                    scan.stats.score_nanos += lap_nanos(&mut clock);
-                    return Ok(());
-                }
-                if is_f16_vector_index_version(vi.version) {
-                    decode_f16_entries_into(bytes, vi.dim, &mut scan.ids, &mut scan.vectors);
-                } else {
-                    decode_f32_entries_into(bytes, vi.dim, &mut scan.ids, &mut scan.vectors);
-                }
-                scan.stats.decode_nanos += lap_nanos(&mut clock);
-                for_each_f32_similarity(
-                    &scan.ids,
-                    &scan.vectors,
-                    vi.dim,
-                    scan.accept,
-                    f32_similarity,
-                    emit,
-                );
+        let admit = admission.unwrap_or_else(|| self.admit_vector_miss(vi, key, bytes.len()));
+        if !vi.quantized && !admit {
+            // f16 entries are never f32 words: decoded below.
+            let in_place = (!is_f16_vector_index_version(vi.version))
+                .then(|| f32_entries_in_place(bytes, vi.dim))
+                .flatten();
+            if let Some(words) = in_place {
+                for_each_f32_similarity_in_place(words, vi.dim, scan.accept, f32_similarity, emit);
                 scan.stats.postings_scanned += 1;
                 scan.stats.score_nanos += lap_nanos(&mut clock);
                 return Ok(());
             }
-        }
-        let decoded = Arc::new(decode_posting_entries(bytes, vi.dim as u32, vi.version));
-        if admit {
-            let bytes = decoded.resident_bytes();
-            self.vector_cache.insert_for(
-                key,
-                Arc::clone(&decoded),
-                bytes,
-                self.postings_account.as_ref(),
+            if is_f16_vector_index_version(vi.version) {
+                decode_f16_entries_into(bytes, vi.dim, &mut scan.ids, &mut scan.vectors);
+            } else {
+                decode_f32_entries_into(bytes, vi.dim, &mut scan.ids, &mut scan.vectors);
+            }
+            scan.stats.decode_nanos += lap_nanos(&mut clock);
+            for_each_f32_similarity(
+                &scan.ids,
+                &scan.vectors,
+                vi.dim,
+                scan.accept,
+                f32_similarity,
+                emit,
             );
+            scan.stats.postings_scanned += 1;
+            scan.stats.score_nanos += lap_nanos(&mut clock);
+            return Ok(());
         }
+        let decoded = CachedVector(
+            decode_posting_entries(bytes, vi.dim as u32, vi.version),
+            None,
+        );
+        let decoded = if admit {
+            let bytes = decoded.resident_bytes();
+            if let Some(store) = &self.vector_store {
+                store.publish(key.1, decoded, bytes, |v, c| v.1 = Some(c))
+            } else {
+                let decoded = Arc::new(decoded);
+                self.vector_cache.insert_for(
+                    key,
+                    decoded.clone(),
+                    bytes,
+                    self.postings_account.as_ref(),
+                );
+                decoded
+            }
+        } else {
+            Arc::new(decoded)
+        };
         scan.stats.decode_nanos += lap_nanos(&mut clock);
         decoded.for_each_similarity(scan.accept, f32_similarity, scan.probe, centroid, emit);
         scan.stats.postings_decoded += 1;
@@ -13924,11 +14120,25 @@ impl SegmentReader {
         Ok(())
     }
 
-    /// Second-touch admission of a missed vector posting of `length`
-    /// bytes (see [`PostingsCache::vector_miss_window`]).
-    fn admit_vector_miss(&self, key: (u64, usize), length: usize) -> bool {
-        let window = self.vector_cache.vector_miss_window(length);
-        self.vector_cache.admit_on_miss_within(key, window)
+    /// Serial and parallel probes charge the same decoded size.
+    fn admit_vector_miss(&self, vi: &LazyVectorIndex, key: (u64, usize), length: usize) -> bool {
+        let bytes = posting_resident_bytes(length, vi.dim, vi.version);
+        match &self.vector_store {
+            Some(s) => s.vector_miss(key.1, bytes),
+            None => self.vector_cache.admit_vector_miss(key, bytes),
+        }
+    }
+    fn cached_vector(&self, key: (u64, usize)) -> Option<SharedVectorPosting> {
+        match &self.vector_store {
+            Some(s) => s.get(key.1),
+            None => self.vector_cache.get(key),
+        }
+    }
+    fn contains_vector(&self, key: (u64, usize)) -> bool {
+        match &self.vector_store {
+            Some(s) => s.contains(key.1),
+            None => self.vector_cache.contains(key),
+        }
     }
 
     /// The second-touch decision for each of `postings`, taken in their
@@ -13953,8 +14163,8 @@ impl SegmentReader {
             .map(|&range_idx| {
                 let range_idx = range_idx as usize;
                 let key = self.vector_cache_key(vi.slot, range_idx);
-                (held.pinned(range_idx).is_none() && !self.vector_cache.contains(key))
-                    .then(|| self.admit_vector_miss(key, vi.ranges[range_idx].1 as usize))
+                (held.pinned(range_idx).is_none() && !self.contains_vector(key))
+                    .then(|| self.admit_vector_miss(vi, key, vi.ranges[range_idx].1 as usize))
             })
             .collect()
     }
@@ -14002,6 +14212,7 @@ impl SegmentReader {
         use rayon::iter::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
         let (vi, probe, accept, timed) = (scan.vi, scan.probe, scan.accept, scan.timed);
         let empty = sink.empty_like();
+        let adaptive_floor = scan.adaptive_floor;
         let admissions = self.second_touch_admissions(vi, held, postings);
         // While this thread waits for the runs it may run other rayon jobs
         // (a run of this probe, another segment, another query). Those
@@ -14014,8 +14225,9 @@ impl SegmentReader {
             .with_min_len(KNN_PARALLEL_MIN_POSTINGS)
             .fold(
                 || {
-                    let scan =
+                    let mut scan =
                         PostingScan::with_timing(&self.segment_dir, vi, probe, accept, timed);
+                    scan.adaptive_floor = adaptive_floor;
                     (scan, empty.empty_like(), None::<KoshaError>)
                 },
                 |(mut scan, mut sink, mut failed), (&range_idx, &admission)| {
@@ -14122,6 +14334,77 @@ impl SegmentReader {
         let Some(fetch) = fetch else {
             return holds;
         };
+        let missing = self.missing_vector_postings(vi, range_idxs, Some(&mut holds.decoded));
+        if !missing.is_empty() {
+            holds.spans = fetch(&self.segment_dir, &vi.idx_file, &missing);
+        }
+        holds
+    }
+
+    /// Plan only reads the probe will issue unconditionally. For a filtered
+    /// segment with no budget, the first refill is mandatory. When all its
+    /// postings fit that refill we know the set without ranking them again.
+    /// Later refills and large probes stay on the normal streaming path.
+    pub fn initial_knn_read(
+        &self,
+        field: &str,
+        budget: KnnProbeBudget<'_>,
+        restricted: bool,
+    ) -> Option<KnnPostingRead> {
+        let index = self.vector_field(field).ok()??;
+        let vi = index.lazy.as_ref()?;
+        let count = vi.ranges.len();
+        let indices: Vec<usize> = match budget {
+            KnnProbeBudget::Planned { ranking, .. }
+                if ranking.postings == count && !ranking.budgeted.is_empty() =>
+            {
+                if ranking.budgeted.len() > VECTOR_PREFETCH_CHUNK {
+                    return None;
+                }
+                ranking.budgeted.iter().map(|&i| i as usize).collect()
+            }
+            KnnProbeBudget::Planned {
+                ranking,
+                refill: KnnRefill::Always,
+            } if restricted && ranking.postings == count && count <= VECTOR_PREFETCH_CHUNK => {
+                (0..count).collect()
+            }
+            KnnProbeBudget::Within {
+                refill: KnnRefill::Always,
+                ..
+            } if restricted && count == 1 => vec![0],
+            KnnProbeBudget::Nprobe(n) if count <= n && count <= VECTOR_PREFETCH_CHUNK => {
+                (0..count).collect()
+            }
+            _ => return None,
+        };
+        // Bound even a fully gap-coalesced GET. A 64-segment window can
+        // therefore hold at most 64 MiB of new range data.
+        let mut start = u64::MAX;
+        let mut end = 0;
+        for &i in &indices {
+            let &(offset, len) = vi.ranges.get(i)?;
+            start = start.min(offset);
+            end = end.max(offset.checked_add(len as u64)?);
+        }
+        if end.saturating_sub(start) > 1 << 20 {
+            return None;
+        }
+        // The probe rechecks local coverage and pins decoded hits itself.
+        let ranges = self.missing_vector_postings(vi, indices, None);
+        (!ranges.is_empty()).then(|| KnnPostingRead {
+            segment_dir: self.segment_dir.clone(),
+            file: vi.idx_file.clone(),
+            ranges,
+        })
+    }
+
+    fn missing_vector_postings(
+        &self,
+        vi: &LazyVectorIndex,
+        range_idxs: impl IntoIterator<Item = usize>,
+        mut decoded: Option<&mut HashMap<usize, SharedVectorPosting>>,
+    ) -> Vec<(u64, u64)> {
         let whole_len = fs::metadata(&vi.vector_idx_path)
             .ok()
             .filter(|m| m.is_file())
@@ -14136,8 +14419,14 @@ impl SegmentReader {
             if length == 0 || whole_len >= end {
                 continue;
             }
-            if let Some(hit) = self.vector_cache.get(self.vector_cache_key(vi.slot, i)) {
-                holds.decoded.insert(i, hit);
+            let key = self.vector_cache_key(vi.slot, i);
+            if let Some(pins) = decoded.as_deref_mut() {
+                if let Some(hit) = self.cached_vector(key) {
+                    pins.insert(i, hit);
+                    continue;
+                }
+            } else if self.contains_vector(key) {
+                // Planning alone must not change recency or count a hit.
                 continue;
             }
             let spans = spans.get_or_insert_with(|| {
@@ -14147,10 +14436,7 @@ impl SegmentReader {
                 missing.push((offset, end));
             }
         }
-        if !missing.is_empty() {
-            holds.spans = fetch(&self.segment_dir, &vi.idx_file, &missing);
-        }
-        holds
+        missing
     }
 
     /// A query vector must have its column's dimension: scoring vectors of
@@ -14464,6 +14750,61 @@ impl SegmentReader {
         })
     }
 
+    /// Missing physical sidecar bytes and GETs for an exact scan, using
+    /// the same run boundaries and span cache as the scoring pass. Does
+    /// not fetch a header or any vectors. None means we cannot safely
+    /// select an exact scan on the strength of this estimate.
+    pub fn exact_vector_read_cost(
+        &self,
+        field: &str,
+        candidates: &[u32],
+        gap: u64,
+    ) -> Option<(u64, usize)> {
+        self.plan_exact_vectors(field, candidates, gap)
+            .map(|(cost, _)| cost)
+    }
+
+    /// Whole files keep their optimized local scoring path. Sparse files
+    /// retain only offsets and the shared immutable header until execution.
+    pub fn plan_exact_vectors(
+        &self,
+        field: &str,
+        candidates: &[u32],
+        gap: u64,
+    ) -> Option<((u64, usize), Option<ExactVectorPlan>)> {
+        let dv = self.local_doc_vectors()?;
+        if !dv.has_field(field) {
+            return None;
+        }
+        if fs::metadata(self.segment_dir.join(DOC_VECTORS_FILE))
+            .is_ok_and(|m| m.is_file() && m.len() == dv.file_len())
+        {
+            return Some(((0, 0), None));
+        }
+        let local = span_cache::SpanIndex::load(&self.segment_dir, DOC_VECTORS_FILE);
+        let runs = dv.field_vector_runs(field, candidates);
+        let ranges = runs
+            .ranges
+            .iter()
+            .copied()
+            .filter(|&(s, e)| !local.covers(s, e))
+            .collect();
+        let reads = span_cache::coalesce_capped(ranges, gap, 16 << 20);
+        let cost = (reads.iter().map(|(s, e)| e - s).sum(), reads.len());
+        let metric = self
+            .vector_field_metric(field)
+            .unwrap_or(DistanceMetric::Cosine);
+        Some((
+            cost,
+            Some(ExactVectorPlan {
+                dv,
+                runs,
+                metric,
+                reads,
+            }),
+        ))
+    }
+
     /// Bytes of `field`'s `vector.idx` a probe of `postings` (indexes into
     /// the column, as [`KnnSegmentRanking::budgeted`] lists them) reads;
     /// `None` exactly when [`Self::knn_centroid_count`] is `None`. An index
@@ -14697,6 +15038,7 @@ impl SegmentReader {
             refill,
             fetch,
             Some(ranking),
+            false,
         ) {
             Ok(probed) => probed,
             Err(e) => return Some(Err(e)),
@@ -14711,10 +15053,11 @@ impl SegmentReader {
     /// The candidates half of a kNN probe over `field`'s column, for
     /// global bound-driven rescoring (#381, `KOSHA_KNN_GLOBAL_RESCORE`).
     ///
-    /// Probes exactly as [`Self::knn_search_within_filtered_fetching`]
-    /// (or [`Self::knn_search_filtered_fetching`] for
-    /// [`KnnProbeBudget::Nprobe`]) does, but neither cuts to a fixed
-    /// shortlist nor rescores. Instead:
+    /// Uses the same posting budget and refill rules as
+    /// [`Self::knn_search_within_filtered_fetching`] (or
+    /// [`Self::knn_search_filtered_fetching`] for [`KnnProbeBudget::Nprobe`]).
+    /// On a warm probe a cached posting may be skipped when every member
+    /// is provably below the current candidate cutoff. Returns:
     ///
     /// * an f32 column's scores are exact: its best `k`, each with error
     ///   `0`, and [`KnnCandidates::exact`] set;
@@ -14743,7 +15086,7 @@ impl SegmentReader {
         if let Err(e) = Self::check_query_dim(vi, field, query) {
             return Some(Err(e));
         }
-        let probed = match self.probe_candidates(vi, query, k, budget, accept, fetch) {
+        let probed = match self.probe_candidates(vi, query, k, budget, accept, fetch, true) {
             Ok(probed) => probed,
             Err(e) => return Some(Err(e)),
         };
@@ -14788,6 +15131,7 @@ impl SegmentReader {
         }))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn probe_candidates(
         &self,
         vi: &LazyVectorIndex,
@@ -14796,6 +15140,7 @@ impl SegmentReader {
         budget: KnnProbeBudget<'_>,
         accept: Option<KnnAccept<'_>>,
         fetch: Option<VectorSpanFetch<'_>>,
+        global_candidates: bool,
     ) -> Result<ProbedCandidates, KoshaError> {
         match budget {
             KnnProbeBudget::Within {
@@ -14812,6 +15157,7 @@ impl SegmentReader {
                 refill,
                 fetch,
                 None,
+                global_candidates,
             ),
             KnnProbeBudget::Planned { ranking, refill } => self.probe_within_lazy(
                 vi,
@@ -14823,6 +15169,7 @@ impl SegmentReader {
                 refill,
                 fetch,
                 Some(ranking),
+                global_candidates,
             ),
             KnnProbeBudget::Nprobe(nprobe) => {
                 let mut unit = query.to_vec();
@@ -14855,7 +15202,7 @@ impl SegmentReader {
         let vi = index.lazy.as_ref()?;
         Some((|| {
             Self::check_query_dim(vi, field, query)?;
-            let probed = self.probe_candidates(vi, query, k, budget, accept, fetch)?;
+            let probed = self.probe_candidates(vi, query, k, budget, accept, fetch, false)?;
             self.rescore_probed_shortlist(
                 field,
                 query,
@@ -15268,6 +15615,20 @@ impl SegmentReader {
         candidates: &[u32],
         fetch: Option<VectorSpanFetch<'_>>,
     ) -> Option<Result<ExactKnnResult, KoshaError>> {
+        self.knn_exact_filtered_with_fallback(field, query, k, candidates, fetch, true)
+    }
+
+    /// An adaptive plan priced only selected sidecar runs. If one becomes
+    /// unavailable, fail the segment instead of hydrating the entire index.
+    pub fn knn_exact_filtered_with_fallback(
+        &self,
+        field: &str,
+        query: &[f32],
+        k: usize,
+        candidates: &[u32],
+        fetch: Option<VectorSpanFetch<'_>>,
+        allow_posting_scan: bool,
+    ) -> Option<Result<ExactKnnResult, KoshaError>> {
         let index = match self.vector_field(field) {
             Ok(index) => index?,
             Err(e) => return Some(Err(e)),
@@ -15288,6 +15649,12 @@ impl SegmentReader {
             self.knn_exact_from_sidecar(field, query, k, candidates, vi.quantized, fetch)
         {
             return Some(Ok(result));
+        }
+        if !allow_posting_scan {
+            return Some(Err(KoshaError::NotFound(format!(
+                "exact sidecar vectors unavailable for '{field}' in {}",
+                self.segment_dir.display()
+            ))));
         }
         // No usable sidecar: every posting, filtered while it is scored.
         let held = self.prefetch_vector_postings(vi, 0..vi.ranges.len(), fetch);
@@ -15354,7 +15721,7 @@ impl SegmentReader {
                 Ok(dv) => dv,
                 Err(e) => {
                     eprintln!(
-                        "WARN: exact kNN could not open {DOC_VECTORS_FILE} of {}: {e} — scoring from vector postings instead",
+                        "WARN: exact kNN could not open {DOC_VECTORS_FILE} of {}: {e}",
                         self.segment_dir.display()
                     );
                     return None;
@@ -15384,14 +15751,8 @@ impl SegmentReader {
                     // or a caller without hydration.
                     eprintln!(
                         "WARN: exact kNN on '{field}' in {}: {DOC_VECTORS_FILE} header not local \
-                         (not hydrated, or its fetch failed) — scoring all {} vector postings \
-                         instead of {} candidate vectors",
+                         (not hydrated, or its fetch failed) for {} candidate vectors",
                         self.segment_dir.display(),
-                        self.vector_field(field)
-                            .ok()
-                            .flatten()
-                            .and_then(|index| index.lazy.as_ref().map(|vi| vi.ranges.len()))
-                            .unwrap_or(0),
                         candidates.len()
                     );
                     return None;
@@ -15416,39 +15777,18 @@ impl SegmentReader {
                 }),
                 Err(e) => {
                     eprintln!(
-                        "WARN: exact kNN could not read {DOC_VECTORS_FILE} of {} (whole file): {e} — scoring from vector postings instead",
+                        "WARN: exact kNN could not read {DOC_VECTORS_FILE} of {} (whole file): {e}",
                         self.segment_dir.display(),
                     );
                     None
                 }
             };
         }
-        let unit_q = (metric == DistanceMetric::Cosine)
-            .then(|| unit_query_vector(query))
-            .flatten();
-        let mut scored: Vec<(u32, f64)> = Vec::with_capacity(candidates.len());
-        // A stray vector of another dimension was never indexed (see
-        // `SegmentWriter::unindexed_vectors`), so it is not a candidate on
-        // the probe path either.
-        let score = |doc_seq: u32, v: &[f32]| {
-            if v.len() == query.len() {
-                let s = match metric {
-                    DistanceMetric::Cosine => match unit_q.as_deref() {
-                        Some(uq) => cosine_against_unit_query(uq, v),
-                        None => 0.0,
-                    },
-                    DistanceMetric::EuclideanSquared => {
-                        -(kosha_vector_spfresh::l2_squared(query, v) as f64)
-                    }
-                    DistanceMetric::DotProduct => kosha_vector_spfresh::dot(query, v) as f64,
-                };
-                scored.push((doc_seq, s));
-            }
-        };
-        let ranges = dv.field_vector_ranges(field, candidates);
+        let plan = dv.field_vector_runs(field, candidates);
         let mut spans = span_cache::SpanIndex::load(&self.segment_dir, DOC_VECTORS_FILE);
         let _held = if let Some(fetch) = fetch {
-            let missing: Vec<(u64, u64)> = ranges
+            let missing: Vec<(u64, u64)> = plan
+                .ranges
                 .iter()
                 .copied()
                 .filter(|&(start, end)| !spans.covers(start, end))
@@ -15465,20 +15805,11 @@ impl SegmentReader {
         } else {
             None
         };
-        let visited = dv.visit_field_vectors_cached(&spans, field, candidates, score);
-        match visited {
-            Ok(_) => {
-                let vectors_scored = scored.len();
-                Some(ExactKnnResult {
-                    hits: top_k_by_score_then_id(scored, k),
-                    vectors_scored,
-                    postings_hydrated: 0,
-                    source: ExactKnnSource::Sidecar,
-                })
-            }
+        match dv.score_cached_runs(&spans, &plan, 0..plan.runs.len(), metric, query, k) {
+            Ok(result) => Some(result),
             Err(e) => {
                 eprintln!(
-                    "WARN: exact kNN could not read {DOC_VECTORS_FILE} of {} (cached ranges): {e} — scoring from vector postings instead",
+                    "WARN: exact kNN could not read {DOC_VECTORS_FILE} of {} (cached ranges): {e}",
                     self.segment_dir.display(),
                 );
                 None
@@ -15508,6 +15839,7 @@ impl SegmentReader {
             refill,
             fetch,
             None,
+            false,
         )?;
         let postings = probed.postings;
         Ok((self.finish_probe(vi, query, probed, k, fetch)?, postings))
@@ -15533,6 +15865,7 @@ impl SegmentReader {
         refill: KnnRefill,
         fetch: Option<VectorSpanFetch<'_>>,
         planned: Option<&KnnSegmentRanking>,
+        global_candidates: bool,
     ) -> Result<ProbedCandidates, KoshaError> {
         // This segment's postings inside the budget, nearest-first (by
         // rank score, not raw centroid distance — see
@@ -15614,14 +15947,21 @@ impl SegmentReader {
             }
             probes
         } else {
-            self.scan_budgeted_postings(
-                &mut scan,
-                &held,
-                &mut sink,
-                &ranking.budgeted,
-                &similarity,
-            )?;
-            budgeted
+            // Only the global candidate API discards every candidate
+            // strictly below the kth lower bound. Local shortlist expansion
+            // may still need those estimates, even for a strict i8 bound.
+            let mut remaining = ranking.budgeted.as_slice();
+            if global_candidates
+                && adaptive_probes::eligible(vi, &held, remaining, k, unit.as_deref())
+            {
+                let (prefix, tail) = remaining.split_at(KNN_PARALLEL_MIN_POSTINGS);
+                self.scan_budgeted_postings(&mut scan, &held, &mut sink, prefix, &similarity)?;
+                scan.adaptive_floor = adaptive_probes::floor(&sink);
+                remaining = tail;
+            }
+            self.scan_budgeted_postings(&mut scan, &held, &mut sink, remaining, &similarity)?;
+            scan.adaptive_floor = None;
+            budgeted - scan.stats.bound_skips
         };
         // Past the budget. Without a restriction this is where the probe
         // ends. With one, keep going only while the page is still short
@@ -24160,6 +24500,51 @@ mod global_rescore_tests {
     const ALL: KnnProbeBudget = KnnProbeBudget::Nprobe(1_000_000);
 
     #[test]
+    fn initial_knn_read_respects_rank_limit_refill_and_local_coverage() {
+        let (dir, _) = segment("batch-probe", VectorQuantization::I8);
+        let reader = SegmentReader::open(dir.clone()).unwrap();
+        let index = reader.vector_field("emb").unwrap().unwrap();
+        let vi = index.lazy.as_ref().unwrap();
+        let count = vi.ranges.len();
+        let planned = KnnSegmentRanking::new(vec![0.0; count], 1.0, 1);
+        let budget = KnnProbeBudget::Planned {
+            ranking: &planned,
+            refill: KnnRefill::Always,
+        };
+        assert!(reader.initial_knn_read("emb", budget, true).is_none());
+        fs::remove_file(&vi.vector_idx_path).unwrap();
+        let read = reader.initial_knn_read("emb", budget, true).unwrap();
+        let (offset, len) = vi.ranges[0];
+        assert_eq!(read.ranges, vec![(offset, offset + len as u64)]);
+        let empty = KnnSegmentRanking::new(vec![2.0; count], 1.0, 1);
+        let refill = |refill, restricted| {
+            reader.initial_knn_read(
+                "emb",
+                KnnProbeBudget::Planned {
+                    ranking: &empty,
+                    refill,
+                },
+                restricted,
+            )
+        };
+        assert!(refill(KnnRefill::Always, false).is_none());
+        assert!(refill(KnnRefill::BudgetedSegments, true).is_none());
+        assert_eq!(
+            refill(KnnRefill::Always, true).is_some(),
+            count <= VECTOR_PREFETCH_CHUNK
+        );
+        let _queued = span_cache::PendingSpan::register(
+            &dir,
+            &read.file,
+            offset,
+            vec![0; len as usize],
+            true,
+        );
+        assert!(reader.initial_knn_read("emb", budget, true).is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn i8_bounds_hold_and_bound_driven_rescoring_is_exact() {
         let (dir, vectors) = segment("i8", VectorQuantization::I8);
         let reader = SegmentReader::open(dir.clone()).unwrap();
@@ -24316,6 +24701,39 @@ mod global_rescore_tests {
     }
 
     #[test]
+    fn cached_vectors_recover_after_whole_file_promotion() {
+        let dir = scratch("vector-promotion");
+        let mut writer = SegmentWriter::new(SegmentId("s".into()), dir.clone())
+            .with_vector_store_mode(VectorStoreMode::Sidecar);
+        let v = vector(1);
+        writer.add_document(
+            DocumentId("d".into()),
+            vec![Field::vector("emb", v.clone())],
+        );
+        writer.finalize(Bm25Params::default()).unwrap();
+        let path = dir.join(DOC_VECTORS_FILE);
+        let dv = DocVectors::open(path.clone()).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        let spans = span_cache::spans_dir(&dir, DOC_VECTORS_FILE);
+        fs::create_dir_all(&spans).unwrap();
+        let span = spans.join(span_cache::span_file_name(0, bytes.len() as u64));
+        fs::write(&span, &bytes).unwrap();
+        let stale = span_cache::SpanIndex::load(&dir, DOC_VECTORS_FILE);
+        assert!(stale.covers(0, bytes.len() as u64));
+        fs::rename(span, &path).unwrap();
+        let n = dv
+            .visit_field_vectors_cached(&stale, "emb", &[0], |_, got| assert_eq!(got, v))
+            .unwrap();
+        assert_eq!(n, 1);
+        fs::remove_file(path).unwrap();
+        assert!(dv
+            .visit_field_vectors_cached(&stale, "emb", &[0], |_, _| {})
+            .is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn ranged_shortlist_fetches_the_full_rescore_window() {
         let dir = scratch("bound-filter");
         let mut writer = SegmentWriter::new(SegmentId("s".into()), dir.clone())
@@ -24427,7 +24845,7 @@ mod global_rescore_tests {
         let index = reader.vector_field("emb").unwrap().unwrap();
         let vi = index.lazy.as_ref().unwrap();
         let probed = reader
-            .probe_candidates(vi, &query, k, ALL, None, None)
+            .probe_candidates(vi, &query, k, ALL, None, None, false)
             .unwrap();
         let expanded_len = exact_shortlist_len(&probed.scored, &probed.errors, k, k, true);
         let mut expanded: Vec<_> = top_k_by_score(probed.scored, expanded_len)

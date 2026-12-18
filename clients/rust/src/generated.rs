@@ -188,6 +188,18 @@ pub struct KoshaServiceReadDocumentBody {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct KoshaServiceReindexBody {
+    /// Default true: answer 202 once the pass has started. False: answer 200
+    /// when it is done.
+    #[serde(rename = "async", default, skip_serializing_if = "Option::is_none")]
+    pub r#async: Option<bool>,
+    /// Only these fields: when none of them is pending, nothing runs. Omitted:
+    /// every pending field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct KoshaServiceReplaceDocumentsBody {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub condition: Option<V1WriteCondition>,
@@ -846,6 +858,13 @@ pub struct V1GetStatsResponse {
     /// With the dashboard on (#214).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recent_queries: Option<Vec<serde_json::Value>>,
+    /// Segments per field that still hold the field store-only after its
+    /// indexing was enabled; searches naming it answer 409
+    /// `field_reindex_pending` until compaction (or
+    /// `POST /v1/namespaces/{namespace}/reindex`) rewrites them. Absent when
+    /// none is pending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reindex_pending: Option<BTreeMap<String, i64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub segments: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1356,6 +1375,52 @@ pub struct V1ReadToken {
     pub wal_sequence: Option<i64>,
 }
 
+/// One compaction pass started for the reindex (one per shard of a sharded
+/// namespace).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct V1ReindexPass {
+    /// The compaction job (`job_id`), when this call started one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    /// A synchronous pass: segments merged and the segment counts around it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segments_after: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segments_before: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segments_merged: Option<i64>,
+    /// Segments pending on this shard before the pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segments_pending: Option<i64>,
+    /// The shard, for a sharded namespace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shard: Option<i64>,
+    /// "running" (async), "already_running" (another pass holds the shard and
+    /// rewrites the pending segments first), or absent once a synchronous pass
+    /// is done.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct V1ReindexResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passes: Option<Vec<V1ReindexPass>>,
+    /// Pending segments per field before the call (only `fields`, when given).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reindex_pending: Option<BTreeMap<String, i64>>,
+    /// Distinct pending segments before the call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segments_pending: Option<i64>,
+    /// Where to follow progress: the namespace's stats.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_url: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct V1ReplaceDocumentsResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1824,6 +1889,7 @@ pub const V1_ERROR_RESPONSE_CODE_REQUEST_TIMEOUT: &str = "request_timeout";
 pub const V1_ERROR_RESPONSE_CODE_ALREADY_EXISTS: &str = "already_exists";
 pub const V1_ERROR_RESPONSE_CODE_CONFLICT: &str = "conflict";
 pub const V1_ERROR_RESPONSE_CODE_WRITE_CONFLICT: &str = "write_conflict";
+pub const V1_ERROR_RESPONSE_CODE_FIELD_REINDEX_PENDING: &str = "field_reindex_pending";
 pub const V1_ERROR_RESPONSE_CODE_LEGACY_ROUTE_DISABLED: &str = "legacy_route_disabled";
 pub const V1_ERROR_RESPONSE_CODE_PAYLOAD_TOO_LARGE: &str = "payload_too_large";
 pub const V1_ERROR_RESPONSE_CODE_TENANT_QPS_EXCEEDED: &str = "tenant_qps_exceeded";

@@ -373,6 +373,8 @@ pub(crate) struct Scrape {
     pub segment_checksum_failures: u64,
     /// Per-tenant bytes, hits, misses and evictions of every cache (#342).
     pub cache_tenants: Vec<CacheTenantSample>,
+    /// Estimated live bytes and bypass count of the optional object pool.
+    pub object_cache: Option<(usize, u64)>,
     /// Totals of each of [`DECODED_CACHES`], in that order.
     pub decoded_caches: [kosha_segment::PostingsCacheStats; 2],
     /// The background span writer's totals (`span_writes`).
@@ -404,6 +406,8 @@ struct ScrapeCollector {
     span_held_bytes: AtomicU64,
     memory: Mutex<crate::memory::MemoryStats>,
     cache_tenants: Mutex<Vec<CacheTenantSample>>,
+    object_bytes: AtomicU64,
+    object_bypasses: AtomicU64,
     /// Bytes, evictions, hits and misses of each of [`DECODED_CACHES`].
     decoded_caches: [[AtomicU64; 4]; 2],
     /// Label the `kosha_cache_*` families by tenant (#342).
@@ -439,6 +443,9 @@ impl ScrapeCollector {
             .fetch_max(s.nvme_evictions, Ordering::Relaxed);
         self.checksum_failures
             .fetch_max(s.segment_checksum_failures, Ordering::Relaxed);
+        let (bytes, bypasses) = s.object_cache.unwrap_or_default();
+        self.object_bytes.store(bytes as u64, Ordering::Relaxed);
+        self.object_bypasses.fetch_max(bypasses, Ordering::Relaxed);
         for (figures, stats) in self.decoded_caches.iter().zip(&s.decoded_caches) {
             figures[0].store(stats.bytes, Ordering::Relaxed);
             for (counter, value) in
@@ -555,6 +562,20 @@ impl Collector for ScrapeCollector {
             }
         }
 
+        let bytes = ConstGauge::new(load(&self.object_bytes));
+        bytes.encode(encoder.encode_descriptor(
+            "kosha_object_cache_live_bytes",
+            "Estimated bytes charged to the shared object cache, including retired leases.",
+            None,
+            bytes.metric_type(),
+        )?)?;
+        let bypasses = ConstCounter::new(load(&self.object_bypasses));
+        bypasses.encode(encoder.encode_descriptor(
+            "kosha_object_cache_bypasses",
+            "Optional object fills bypassed due to contention or memory limits.",
+            None,
+            bypasses.metric_type(),
+        )?)?;
         let failures = ConstCounter::new(load(&self.checksum_failures));
         failures.encode(encoder.encode_descriptor(
             "kosha_segment_checksum_failures",
@@ -1754,6 +1775,7 @@ pub(crate) mod tests {
                 cache_sample("posting_blob_presence", "acme", 0, 6, 2, 0),
                 cache_sample("posting_blob_presence", "beta", 0, 3, 1, 0),
             ],
+            object_cache: Some((123, 7)),
             decoded_caches: [
                 kosha_segment::PostingsCacheStats {
                     hits: 11,
@@ -1883,6 +1905,8 @@ pub(crate) mod tests {
         assert_eq!(get(&samples, "kosha_cache_hits_total", &postings), 11.0);
         assert_eq!(get(&samples, "kosha_cache_misses_total", &postings), 3.0);
         assert_eq!(get(&samples, "kosha_cache_evictions_total", &postings), 2.0);
+        assert_eq!(get(&samples, "kosha_object_cache_live_bytes", &[]), 123.0);
+        assert_eq!(get(&samples, "kosha_object_cache_bypasses_total", &[]), 7.0);
         assert_eq!(get(&samples, "kosha_cache_bytes", &postings), 512.0);
         let vectors = [("cache", "vector_postings")];
         assert_eq!(get(&samples, "kosha_cache_hits_total", &vectors), 6.0);

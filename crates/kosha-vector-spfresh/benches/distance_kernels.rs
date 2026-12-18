@@ -1,7 +1,8 @@
 //! Distance-kernel microbenchmarks for #382: the f32 dot (a serial sum,
 //! the current 8-lane [`dot`], and wider accumulators) and the RaBitQ
 //! estimator (the per-byte lookup table vs 4-bit-query AND + popcount),
-//! at the 1024-dim shape of the MSMarco bench corpus.
+//! at the 1024-dim shape of the MSMarco bench corpus. Also measure i8
+//! posting scores and exact f32 scores at common retrieval dimensions.
 //!
 //! Each case scores one query against a posting-sized batch of
 //! [`POSTING`] entries, the unit of work in `for_each_similarity`, so the
@@ -17,8 +18,8 @@
 
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use kosha_vector_spfresh::{
-    dot, dot_lanes, encode_rabitq, l2_squared, l2_squared_lanes, normalize_in_place,
-    DeterministicRng, RaBitQCode, RaBitQEstimator, RaBitQQuery, RaBitQRotation,
+    dot, dot_i8, dot_lanes, encode_rabitq, l2_squared, l2_squared_lanes, normalize_in_place,
+    quantize_i8, DeterministicRng, RaBitQCode, RaBitQEstimator, RaBitQQuery, RaBitQRotation,
 };
 
 const DIM: usize = 1024;
@@ -96,6 +97,52 @@ fn bench_dot(c: &mut Criterion) {
     l2_group.finish();
 }
 
+/// Run this same harness on both versions of the library. Quantize once
+/// outside the measured loop, as when scanning cached posting lists.
+fn bench_postings(c: &mut Criterion) {
+    let mut rng = DeterministicRng::new(21);
+    let mut group = c.benchmark_group("posting_scores");
+    group.throughput(Throughput::Elements(POSTING as u64));
+    for dim in [64, 384, 1024, 1536, 3072] {
+        let q = unit(&mut rng, dim);
+        let rows: Vec<f32> = (0..POSTING).flat_map(|_| unit(&mut rng, dim)).collect();
+        let mut codes = Vec::with_capacity(rows.len());
+        let mut scratch = Vec::with_capacity(dim);
+        let mut scales = Vec::with_capacity(POSTING);
+        for row in rows.chunks_exact(dim) {
+            scales.push(quantize_i8(row, &mut scratch));
+            codes.extend_from_slice(&scratch);
+        }
+        group.bench_function(BenchmarkId::new("dot_i8", dim), |b| {
+            b.iter(|| {
+                let query = black_box(&q);
+                let mut score = 0.0;
+                for (row, scale) in codes.chunks_exact(dim).zip(&scales) {
+                    score += dot_i8(query, row, *scale);
+                }
+                score
+            })
+        });
+        group.bench_function(BenchmarkId::new("dot_f32", dim), |b| {
+            b.iter(|| {
+                let query = black_box(&q);
+                rows.chunks_exact(dim)
+                    .map(|row| dot(query, row))
+                    .sum::<f32>()
+            })
+        });
+        group.bench_function(BenchmarkId::new("l2_f32", dim), |b| {
+            b.iter(|| {
+                let query = black_box(&q);
+                rows.chunks_exact(dim)
+                    .map(|row| l2_squared(query, row))
+                    .sum::<f32>()
+            })
+        });
+    }
+    group.finish();
+}
+
 fn bench_rabitq(c: &mut Criterion) {
     let mut rng = DeterministicRng::new(2);
     let rot = RaBitQRotation::new(DIM);
@@ -149,5 +196,5 @@ fn bench_rabitq(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_dot, bench_rabitq);
+criterion_group!(benches, bench_dot, bench_postings, bench_rabitq);
 criterion_main!(benches);

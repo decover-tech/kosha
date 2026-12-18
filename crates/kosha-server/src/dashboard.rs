@@ -66,12 +66,26 @@ pub struct SearchTimings {
     pub bm25_stats_ms: f64,
     pub score_ms: f64,
     pub materialize_ms: f64,
+    /// Breakdown of score and materialization, omitted for non-aggregation reads.
+    #[serde(skip_serializing_if = "kosha_query::AggregationTimings::is_empty")]
+    pub aggregations: kosha_query::AggregationTimings,
     /// Served from the whole-response result cache: no phase ran.
     pub cached: bool,
     /// Sequential S3 round trips this search made (scoring scaffolding,
     /// postings, kNN postings, page documents). Same figure as `s3_rounds`
     /// on the `search timing:` log line.
     pub s3_rounds: u64,
+    /// Bounded range-fetch calls for vector data, each issuing one or more GETs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vector_dispatches: Option<u64>,
+    /// Candidate probing and global rescoring, including vector hydration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub knn_rescore_ms: Option<f64>,
+    /// Exact window hydration and local scoring, both included in score_ms.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub knn_exact_fetch_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub knn_exact_local_ms: Option<f64>,
     /// Bytes this search pulled from S3. Same figure as `s3_bytes` on the
     /// `search timing:` log line.
     pub s3_bytes: u64,

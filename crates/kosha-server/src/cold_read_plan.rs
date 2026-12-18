@@ -90,6 +90,12 @@ impl RangeReadPlan {
         &self.reads
     }
 
+    /// Keep only physical reads that this caller owns. Invalid logical
+    /// requests still produce the same errors in execute.
+    pub fn retain_reads(&mut self, keep: impl FnMut(&PlannedRange) -> bool) {
+        self.reads.retain(keep);
+    }
+
     /// Uses the caller's existing bounded transport and query byte budget.
     /// Errors retain their original type; one physical failure fans out via
     /// `consumers` without cloning or downgrading overload/storage errors.

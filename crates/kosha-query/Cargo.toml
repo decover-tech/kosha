@@ -9,6 +9,7 @@ license.workspace = true
 workspace = true
 
 [features]
+shard-replay = []
 default = []
 cjk = ["kosha-core/cjk", "kosha-segment/cjk"]
 
@@ -119,3 +120,11 @@ harness = false
 [[bench]]
 name = "field_wand_1m"
 harness = false
+
+[[bench]]
+name = "matter_facets"
+harness = false
+
+[[example]]
+name = "shard_worker"
+required-features = ["shard-replay"]

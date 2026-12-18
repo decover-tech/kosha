@@ -47,6 +47,7 @@
 //! transfer: 27 of 29 budget-wait 429s of staging run 7 (1.8M matter)
 //! overlapped one such fetch.
 
+use crate::OverCeiling;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -630,16 +631,6 @@ impl Drop for BudgetPermit {
     }
 }
 
-/// An object a request needed that is larger than its whole hydration
-/// ceiling ([`RequestHydration::over_ceiling`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct OverCeiling {
-    /// The object's (or range's) size.
-    pub bytes: u64,
-    /// The request's ceiling (`KOSHA_HYDRATE_REQUEST_MAX_BYTES`).
-    pub ceiling: u64,
-}
-
 /// One request's hydration accounting: how much it has pulled, how long it
 /// spent blocked on the process-wide budget, and whether it blew its
 /// ceiling and must be shed.
@@ -766,7 +757,11 @@ impl RequestHydration {
     /// segments, which only make later reads cheaper — no search waits on
     /// them.
     pub fn background() -> Arc<Self> {
-        let mut req = Self::new(u64::MAX);
+        Self::background_with_ceiling(u64::MAX)
+    }
+
+    pub fn background_with_ceiling(ceiling: u64) -> Arc<Self> {
+        let mut req = Self::new(ceiling);
         req.background = true;
         Arc::new(req)
     }

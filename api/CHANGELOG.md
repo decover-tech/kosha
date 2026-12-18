@@ -7,7 +7,24 @@ independent of the server's crate version; see `docs/api/versioning.md`.
 
 Sections: Added, Changed, Deprecated, Removed.
 
-## [1.19.0]
+## [1.20.0]
+
+### Added
+
+- `POST /v1/namespaces/{namespace}/reindex` (admin scope): rewrite now the
+  segments written before a field's indexing was enabled (`indexed: false`
+  cleared, or a store-only field removed from the schema). Optional body
+  `{"fields": [...], "async": true}`; 202 when a pass started in the
+  background, 200 otherwise.
+- Error code `field_reindex_pending` (409, not retryable): a search, count,
+  sort, aggregation, collapse, kNN filter or delete-by-query names a field
+  that some segments still hold store-only, so the answer would leave their
+  documents out. `details.field` and `details.segments_pending` say which and
+  how many. Before, such a request answered 200 with those documents
+  silently missing.
+- `reindex_pending` (pending segments per field) in
+  `GET /v1/namespaces/{namespace}/stats`, absent when none is pending.
+
 
 ### Changed
 

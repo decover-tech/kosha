@@ -535,6 +535,34 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/namespaces/{namespace}/reindex": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Rewrite now the segments that still hold a field store-only after its
+         *     indexing was enabled (`indexed: false` cleared, or a store-only field
+         *     removed from the schema). Until they are rewritten, a search, count,
+         *     sort, aggregation, collapse or delete naming the field answers 409
+         *     `field_reindex_pending`; compaction rewrites them first anyway, this
+         *     starts it at once. `fields` limits the call to those fields (nothing
+         *     runs when none of them is pending); a pass rewrites every pending
+         *     segment. Progress shows in `GET /v1/namespaces/{namespace}/stats`
+         *     (`reindex_pending`, absent once none is left). 202 when a pass started
+         *     in the background, else 200.
+         */
+        post: operations["KoshaService_Reindex"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/namespaces/{namespace}/replace": {
         parameters: {
             query?: never;
@@ -916,6 +944,18 @@ export interface components {
             path?: string;
             /** @description The field `path` is matched on (default "path"). */
             path_field?: string;
+        };
+        KoshaServiceReindexBody: {
+            /**
+             * @description Default true: answer 202 once the pass has started. False: answer 200
+             *     when it is done.
+             */
+            async?: boolean;
+            /**
+             * @description Only these fields: when none of them is pending, nothing runs. Omitted:
+             *     every pending field.
+             */
+            fields?: string[];
         };
         KoshaServiceReplaceDocumentsBody: {
             condition?: components["schemas"]["v1WriteCondition"];
@@ -1322,7 +1362,7 @@ export interface components {
              *     `retryable`: codes are added without a new API version.
              * @enum {string}
              */
-            code?: "invalid_argument" | "invalid_query" | "unauthenticated" | "payment_required" | "permission_denied" | "private_network_required" | "ip_not_allowed" | "namespace_quota_exceeded" | "doc_quota_exceeded" | "vector_dims_exceeded" | "not_found" | "namespace_not_found" | "method_not_allowed" | "request_timeout" | "already_exists" | "conflict" | "write_conflict" | "legacy_route_disabled" | "payload_too_large" | "tenant_qps_exceeded" | "tenant_concurrency_exceeded" | "tenant_write_rate_exceeded" | "tenant_queue_full" | "overloaded" | "internal" | "not_implemented" | "upstream_error" | "unavailable";
+            code?: "invalid_argument" | "invalid_query" | "unauthenticated" | "payment_required" | "permission_denied" | "private_network_required" | "ip_not_allowed" | "namespace_quota_exceeded" | "doc_quota_exceeded" | "vector_dims_exceeded" | "not_found" | "namespace_not_found" | "method_not_allowed" | "request_timeout" | "already_exists" | "conflict" | "write_conflict" | "field_reindex_pending" | "legacy_route_disabled" | "payload_too_large" | "tenant_qps_exceeded" | "tenant_concurrency_exceeded" | "tenant_write_rate_exceeded" | "tenant_queue_full" | "overloaded" | "internal" | "not_implemented" | "upstream_error" | "unavailable";
             /** @description Code-specific detail. Keys are only ever added. */
             details?: Record<string, unknown>;
             /** @description Human-readable. Not stable: never parse it. */
@@ -1493,6 +1533,16 @@ export interface components {
             pinning?: components["schemas"]["v1NamespacePinning"];
             /** @description With the dashboard on (#214). */
             recent_queries?: Record<string, unknown>[];
+            /**
+             * @description Segments per field that still hold the field store-only after its
+             *     indexing was enabled; searches naming it answer 409
+             *     `field_reindex_pending` until compaction (or
+             *     `POST /v1/namespaces/{namespace}/reindex`) rewrites them. Absent when
+             *     none is pending.
+             */
+            reindex_pending?: {
+                [key: string]: number;
+            };
             /** Format: int64 */
             segments?: number;
             shard_stats?: components["schemas"]["v1ShardStats"][];
@@ -1940,6 +1990,53 @@ export interface components {
             wal_origin?: string;
             /** Format: uint64 */
             wal_sequence?: number;
+        };
+        /**
+         * @description One compaction pass started for the reindex (one per shard of a sharded
+         *     namespace).
+         */
+        v1ReindexPass: {
+            /** @description The compaction job (`job_id`), when this call started one. */
+            job_id?: string;
+            /** @description A synchronous pass: segments merged and the segment counts around it. */
+            merged?: boolean;
+            /** Format: int64 */
+            segments_after?: number;
+            /** Format: int64 */
+            segments_before?: number;
+            /** Format: int64 */
+            segments_merged?: number;
+            /**
+             * Format: int64
+             * @description Segments pending on this shard before the pass.
+             */
+            segments_pending?: number;
+            /**
+             * Format: int64
+             * @description The shard, for a sharded namespace.
+             */
+            shard?: number;
+            /**
+             * @description "running" (async), "already_running" (another pass holds the shard and
+             *     rewrites the pending segments first), or absent once a synchronous pass
+             *     is done.
+             */
+            state?: string;
+        };
+        v1ReindexResponse: {
+            namespace?: string;
+            passes?: components["schemas"]["v1ReindexPass"][];
+            /** @description Pending segments per field before the call (only `fields`, when given). */
+            reindex_pending?: {
+                [key: string]: number;
+            };
+            /**
+             * Format: int64
+             * @description Distinct pending segments before the call.
+             */
+            segments_pending?: number;
+            /** @description Where to follow progress: the namespace's stats. */
+            status_url?: string;
         };
         v1ReplaceDocumentsResponse: {
             /** Format: int64 */
@@ -2430,7 +2527,7 @@ export interface operations {
                     "application/json": components["schemas"]["v1ErrorResponse"];
                 };
             };
-            /** @description already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds */
+            /** @description already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds */
             409: {
                 headers: {
                     /** @description Seconds to wait before retrying; sent with write_conflict only. */
@@ -2591,7 +2688,7 @@ export interface operations {
                     "application/json": components["schemas"]["v1ErrorResponse"];
                 };
             };
-            /** @description already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds */
+            /** @description already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds */
             409: {
                 headers: {
                     /** @description Seconds to wait before retrying; sent with write_conflict only. */
@@ -2752,7 +2849,7 @@ export interface operations {
                     "application/json": components["schemas"]["v1ErrorResponse"];
                 };
             };
-            /** @description already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds */
+            /** @description already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds */
             409: {
                 headers: {
                     /** @description Seconds to wait before retrying; sent with write_conflict only. */
@@ -2913,7 +3010,7 @@ export interface operations {
                     "application/json": components["schemas"]["v1ErrorResponse"];
                 };
             };
-            /** @description already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds */
+            /** @description already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds */
             409: {
                 headers: {
                     /** @description Seconds to wait before retrying; sent with write_conflict only. */
@@ -3069,7 +3166,7 @@ export interface operations {
                     "application/json": components["schemas"]["v1ErrorResponse"];
                 };
             };
-            /** @description already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds */
+            /** @description already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds */
             409: {
                 headers: {
                     /** @description Seconds to wait before retrying; sent with write_conflict only. */
@@ -3230,7 +3327,7 @@ export interface operations {
                     "application/json": components["schemas"]["v1ErrorResponse"];
                 };
             };
-            /** @description already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds */
+            /** @description already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds */
             409: {
                 headers: {
                     /** @description Seconds to wait before retrying; sent with write_conflict only. */
@@ -3391,7 +3488,7 @@ export interface operations {
                     "application/json": components["schemas"]["v1ErrorResponse"];
                 };
             };
-            /** @description already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds */
+            /** @description already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds */
             409: {
                 headers: {
                     /** @description Seconds to wait before retrying; sent with write_conflict only. */
@@ -3552,7 +3649,7 @@ export interface operations {
                     "application/json": components["schemas"]["v1ErrorResponse"];
                 };
             };
-            /** @description already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds */
+            /** @description already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds */
             409: {
                 headers: {
                     /** @description Seconds to wait before retrying; sent with write_conflict only. */
@@ -3708,7 +3805,7 @@ export interface operations {
                     "application/json": components["schemas"]["v1ErrorResponse"];
                 };
             };
-            /** @description already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds */
+            /** @description already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds */
             409: {
                 headers: {
                     /** @description Seconds to wait before retrying; sent with write_conflict only. */
@@ -3864,7 +3961,7 @@ export interface operations {
                     "application/json": components["schemas"]["v1ErrorResponse"];
                 };
             };
-            /** @description already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds */
+            /** @description already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds */
             409: {
                 headers: {
                     /** @description Seconds to wait before retrying; sent with write_conflict only. */
@@ -4020,7 +4117,7 @@ export interface operations {
                     "application/json": components["schemas"]["v1ErrorResponse"];
                 };
             };
-            /** @description already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds */
+            /** @description already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds */
             409: {
                 headers: {
                     /** @description Seconds to wait before retrying; sent with write_conflict only. */
@@ -4180,7 +4277,7 @@ export interface operations {
                     "application/json": components["schemas"]["v1ErrorResponse"];
                 };
             };
-            /** @description already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds */
+            /** @description already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds */
             409: {
                 headers: {
                     /** @description Seconds to wait before retrying; sent with write_conflict only. */
@@ -4338,7 +4435,7 @@ export interface operations {
                     "application/json": components["schemas"]["v1ErrorResponse"];
                 };
             };
-            /** @description already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds */
+            /** @description already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds */
             409: {
                 headers: {
                     /** @description Seconds to wait before retrying; sent with write_conflict only. */
@@ -4500,7 +4597,7 @@ export interface operations {
                     "application/json": components["schemas"]["v1ErrorResponse"];
                 };
             };
-            /** @description already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds */
+            /** @description already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds */
             409: {
                 headers: {
                     /** @description Seconds to wait before retrying; sent with write_conflict only. */
@@ -4663,7 +4760,7 @@ export interface operations {
                     "application/json": components["schemas"]["v1ErrorResponse"];
                 };
             };
-            /** @description already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds */
+            /** @description already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds */
             409: {
                 headers: {
                     /** @description Seconds to wait before retrying; sent with write_conflict only. */
@@ -4821,7 +4918,7 @@ export interface operations {
                     "application/json": components["schemas"]["v1ErrorResponse"];
                 };
             };
-            /** @description already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds */
+            /** @description already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds */
             409: {
                 headers: {
                     /** @description Seconds to wait before retrying; sent with write_conflict only. */
@@ -4979,7 +5076,7 @@ export interface operations {
                     "application/json": components["schemas"]["v1ErrorResponse"];
                 };
             };
-            /** @description already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds */
+            /** @description already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds */
             409: {
                 headers: {
                     /** @description Seconds to wait before retrying; sent with write_conflict only. */
@@ -5141,7 +5238,7 @@ export interface operations {
                     "application/json": components["schemas"]["v1ErrorResponse"];
                 };
             };
-            /** @description already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds */
+            /** @description already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds */
             409: {
                 headers: {
                     /** @description Seconds to wait before retrying; sent with write_conflict only. */
@@ -5303,7 +5400,7 @@ export interface operations {
                     "application/json": components["schemas"]["v1ErrorResponse"];
                 };
             };
-            /** @description already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds */
+            /** @description already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds */
             409: {
                 headers: {
                     /** @description Seconds to wait before retrying; sent with write_conflict only. */
@@ -5465,7 +5562,7 @@ export interface operations {
                     "application/json": components["schemas"]["v1ErrorResponse"];
                 };
             };
-            /** @description already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds */
+            /** @description already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds */
             409: {
                 headers: {
                     /** @description Seconds to wait before retrying; sent with write_conflict only. */
@@ -5627,7 +5724,7 @@ export interface operations {
                     "application/json": components["schemas"]["v1ErrorResponse"];
                 };
             };
-            /** @description already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds */
+            /** @description already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds */
             409: {
                 headers: {
                     /** @description Seconds to wait before retrying; sent with write_conflict only. */
@@ -5790,7 +5887,7 @@ export interface operations {
                     "application/json": components["schemas"]["v1ErrorResponse"];
                 };
             };
-            /** @description already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds */
+            /** @description already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds */
             409: {
                 headers: {
                     /** @description Seconds to wait before retrying; sent with write_conflict only. */
@@ -5953,7 +6050,7 @@ export interface operations {
                     "application/json": components["schemas"]["v1ErrorResponse"];
                 };
             };
-            /** @description already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds */
+            /** @description already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds */
             409: {
                 headers: {
                     /** @description Seconds to wait before retrying; sent with write_conflict only. */
@@ -6112,7 +6209,7 @@ export interface operations {
                     "application/json": components["schemas"]["v1ErrorResponse"];
                 };
             };
-            /** @description already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds */
+            /** @description already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds */
             409: {
                 headers: {
                     /** @description Seconds to wait before retrying; sent with write_conflict only. */
@@ -6271,7 +6368,7 @@ export interface operations {
                     "application/json": components["schemas"]["v1ErrorResponse"];
                 };
             };
-            /** @description already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds */
+            /** @description already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds */
             409: {
                 headers: {
                     /** @description Seconds to wait before retrying; sent with write_conflict only. */
@@ -6433,7 +6530,7 @@ export interface operations {
                     "application/json": components["schemas"]["v1ErrorResponse"];
                 };
             };
-            /** @description already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds */
+            /** @description already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds */
             409: {
                 headers: {
                     /** @description Seconds to wait before retrying; sent with write_conflict only. */
@@ -6595,7 +6692,7 @@ export interface operations {
                     "application/json": components["schemas"]["v1ErrorResponse"];
                 };
             };
-            /** @description already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds */
+            /** @description already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds */
             409: {
                 headers: {
                     /** @description Seconds to wait before retrying; sent with write_conflict only. */
@@ -6757,7 +6854,7 @@ export interface operations {
                     "application/json": components["schemas"]["v1ErrorResponse"];
                 };
             };
-            /** @description already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds */
+            /** @description already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds */
             409: {
                 headers: {
                     /** @description Seconds to wait before retrying; sent with write_conflict only. */
@@ -6915,7 +7012,7 @@ export interface operations {
                     "application/json": components["schemas"]["v1ErrorResponse"];
                 };
             };
-            /** @description already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds */
+            /** @description already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds */
             409: {
                 headers: {
                     /** @description Seconds to wait before retrying; sent with write_conflict only. */
@@ -7077,7 +7174,7 @@ export interface operations {
                     "application/json": components["schemas"]["v1ErrorResponse"];
                 };
             };
-            /** @description already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds */
+            /** @description already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds */
             409: {
                 headers: {
                     /** @description Seconds to wait before retrying; sent with write_conflict only. */
@@ -7239,7 +7336,7 @@ export interface operations {
                     "application/json": components["schemas"]["v1ErrorResponse"];
                 };
             };
-            /** @description already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds */
+            /** @description already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds */
             409: {
                 headers: {
                     /** @description Seconds to wait before retrying; sent with write_conflict only. */
@@ -7401,7 +7498,7 @@ export interface operations {
                     "application/json": components["schemas"]["v1ErrorResponse"];
                 };
             };
-            /** @description already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds */
+            /** @description already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds */
             409: {
                 headers: {
                     /** @description Seconds to wait before retrying; sent with write_conflict only. */
@@ -7563,7 +7660,169 @@ export interface operations {
                     "application/json": components["schemas"]["v1ErrorResponse"];
                 };
             };
-            /** @description already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds */
+            /** @description already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds */
+            409: {
+                headers: {
+                    /** @description Seconds to wait before retrying; sent with write_conflict only. */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description payload_too_large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description overloaded and tenant rate limits; retry after `Retry-After` seconds */
+            429: {
+                headers: {
+                    /** @description Seconds to wait before retrying. */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description internal */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description not_implemented: this server was built or configured without the feature (an embedding provider, s3, postgres); not retryable */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description upstream_error: a provider the server called (embedding) failed; retry after `Retry-After` seconds */
+            502: {
+                headers: {
+                    /** @description Seconds to wait before retrying. */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description unavailable; retry after `Retry-After` seconds */
+            503: {
+                headers: {
+                    /** @description Seconds to wait before retrying. */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+        };
+    };
+    KoshaService_Reindex: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                namespace: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["KoshaServiceReindexBody"];
+            };
+        };
+        responses: {
+            /** @description A successful response. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ReindexResponse"];
+                };
+            };
+            /** @description invalid_argument, invalid_query */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description unauthenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description payment_required (billing refuses the operation for the account's standing) */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description permission_denied and quota codes */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description not_found, namespace_not_found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description method_not_allowed; the `Allow` header lists the methods the path takes */
+            405: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description request_timeout: the request body did not arrive in time; retry after `Retry-After` seconds */
+            408: {
+                headers: {
+                    /** @description Seconds to wait before retrying. */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds */
             409: {
                 headers: {
                     /** @description Seconds to wait before retrying; sent with write_conflict only. */
@@ -7725,7 +7984,7 @@ export interface operations {
                     "application/json": components["schemas"]["v1ErrorResponse"];
                 };
             };
-            /** @description already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds */
+            /** @description already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds */
             409: {
                 headers: {
                     /** @description Seconds to wait before retrying; sent with write_conflict only. */
@@ -7883,7 +8142,7 @@ export interface operations {
                     "application/json": components["schemas"]["v1ErrorResponse"];
                 };
             };
-            /** @description already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds */
+            /** @description already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds */
             409: {
                 headers: {
                     /** @description Seconds to wait before retrying; sent with write_conflict only. */
@@ -8049,7 +8308,7 @@ export interface operations {
                     "application/json": components["schemas"]["v1ErrorResponse"];
                 };
             };
-            /** @description already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds */
+            /** @description already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds */
             409: {
                 headers: {
                     /** @description Seconds to wait before retrying; sent with write_conflict only. */
@@ -8211,7 +8470,7 @@ export interface operations {
                     "application/json": components["schemas"]["v1ErrorResponse"];
                 };
             };
-            /** @description already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds */
+            /** @description already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds */
             409: {
                 headers: {
                     /** @description Seconds to wait before retrying; sent with write_conflict only. */
@@ -8373,7 +8632,7 @@ export interface operations {
                     "application/json": components["schemas"]["v1ErrorResponse"];
                 };
             };
-            /** @description already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds */
+            /** @description already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds */
             409: {
                 headers: {
                     /** @description Seconds to wait before retrying; sent with write_conflict only. */
@@ -8531,7 +8790,7 @@ export interface operations {
                     "application/json": components["schemas"]["v1ErrorResponse"];
                 };
             };
-            /** @description already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds */
+            /** @description already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds */
             409: {
                 headers: {
                     /** @description Seconds to wait before retrying; sent with write_conflict only. */
@@ -8693,7 +8952,7 @@ export interface operations {
                     "application/json": components["schemas"]["v1ErrorResponse"];
                 };
             };
-            /** @description already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds */
+            /** @description already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds */
             409: {
                 headers: {
                     /** @description Seconds to wait before retrying; sent with write_conflict only. */
@@ -8859,7 +9118,7 @@ export interface operations {
                     "application/json": components["schemas"]["v1ErrorResponse"];
                 };
             };
-            /** @description already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds */
+            /** @description already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds */
             409: {
                 headers: {
                     /** @description Seconds to wait before retrying; sent with write_conflict only. */
@@ -9017,7 +9276,7 @@ export interface operations {
                     "application/json": components["schemas"]["v1ErrorResponse"];
                 };
             };
-            /** @description already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds */
+            /** @description already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds */
             409: {
                 headers: {
                     /** @description Seconds to wait before retrying; sent with write_conflict only. */
@@ -9180,7 +9439,7 @@ export interface operations {
                     "application/json": components["schemas"]["v1ErrorResponse"];
                 };
             };
-            /** @description already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds */
+            /** @description already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds */
             409: {
                 headers: {
                     /** @description Seconds to wait before retrying; sent with write_conflict only. */
@@ -9499,7 +9758,7 @@ export interface operations {
                     "application/json": components["schemas"]["v1ErrorResponse"];
                 };
             };
-            /** @description already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds */
+            /** @description already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds */
             409: {
                 headers: {
                     /** @description Seconds to wait before retrying; sent with write_conflict only. */
@@ -9655,7 +9914,7 @@ export interface operations {
                     "application/json": components["schemas"]["v1ErrorResponse"];
                 };
             };
-            /** @description already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds */
+            /** @description already_exists, conflict, write_conflict, field_reindex_pending; write_conflict is retryable after `Retry-After` seconds */
             409: {
                 headers: {
                     /** @description Seconds to wait before retrying; sent with write_conflict only. */

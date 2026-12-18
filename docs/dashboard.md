@@ -83,6 +83,61 @@ API output is unchanged by default:
 
 `GET /v1/namespaces` itself is always available.
 
+## Aggregation timings
+
+When a search executes aggregations, `timings.aggregations` breaks down work
+already included in `score_ms` and `materialize_ms`. Do not add these values to
+the total. Cached responses omit this breakdown.
+
+| Field | What it measures |
+| --- | --- |
+| `collect_total_ms` | Sum of worker times spent collecting segment partials. Parallel execution can make this larger than elapsed time. |
+| `merge_ms` | Elapsed time combining segment partials, including distinct counters. |
+| `replay_ms` | Time evaluating children of globally selected terms buckets when the planner defers them. |
+| `render_ms` | Time finishing buckets, planning hit sources and filling results. Excludes page fetches and HTTP serialization. |
+| `top_hits_fetch_ms` | Time materializing stored hit sources and applying source filters. |
+| `top_hits_fetched` | Number of stored hit sources requested. Nested hits already carry their elements and need no page fetch. |
+| `summary_hits` | Segments answered from a previously computed overview without collecting matching rows again. |
+| `summary_builds` | Segments that computed and retained a new summary. |
+| `summary_bypasses` | Eligible segment computations returned directly because replay was deferred or a memory limit was reached. |
+
+Slow search logs prefix timing and summary fields with `agg_` and preserve the
+two `top_hits_` names. To compare the same distinct-document metric at the
+root, under a filter, in a terms bucket and in a multi-facet overview, run
+`cargo bench -p kosha-query --bench matter_facets -- --cardinality`.
+This in-process benchmark uses synthetic data. It prints the actual and
+reported totals because counts above the precision threshold use HyperLogLog.
+
+The comparison uses the production v2 column layout and checks the whole
+response against explicit count ordering, which bypasses overview summaries.
+Run the benchmark without `--cardinality` to include nested Bates edges.
+
+### Incremental overview summaries
+
+For filtered, zero-hit searches with a root distinct count and grouped counts,
+each reader can store one mergeable aggregation tree. The first request learns
+the definition and builds missing summaries. Searches spanning multiple
+segments still merge all bucket keys before choosing winners. Distinct IDs
+are deduplicated across segments with the requested precision threshold.
+Only nested hit projections are eligible. Root hit fetches, scored queries
+and deferred terms use the ordinary query path.
+
+A matching definition and the same live document bitmap are both required.
+The background rewarmer for hot namespaces uses the last learned definition
+on new segments, compaction outputs and segments with changed deletions.
+It uses the available warm disk budget and at most 256 MiB of background
+hydration per namespace per pass. A query repairs missed work on demand.
+Unchanged readers survive manifest version changes. A process restart,
+reader eviction or different overview can require a fresh build. No summary
+files are written to storage.
+
+Summary charges are capped at 8 MiB per reader and the smaller of 512 MiB
+or one eighth of the searcher's live memory limit in total. Each reader's
+high-water charge remains until eviction. The warmer remembers up to 128
+namespace definitions. To verify reuse, bypass the response cache and
+repeat the same overview on one replica. Expect hits for every eligible
+nonempty segment and no builds on an unchanged second request.
+
 ## Local try-out
 
     KOSHA_DASHBOARD=on KOSHA_DATA_DIR=$(mktemp -d) KOSHA_API_KEY=sk-dev cargo run -p kosha-server

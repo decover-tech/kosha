@@ -134,10 +134,19 @@ fn exact_is_identical_without_the_whole_file(n: usize, dim: usize, every: u32) {
         kosha_segment::span_cache::SpanHolds::new()
     };
     let reader = SegmentReader::open(node.clone()).unwrap();
+    let (cold_bytes, requests) = reader
+        .exact_vector_read_cost("emb", &candidates, 0)
+        .unwrap();
+    assert!(requests > 0);
     let got = reader
         .knn_exact_filtered_fetching("emb", &query, 10, &candidates, Some(&fetch))
         .unwrap()
         .unwrap();
+    assert_eq!(cold_bytes, fetched.load(Ordering::Relaxed));
+    assert_eq!(
+        reader.exact_vector_read_cost("emb", &candidates, 0),
+        Some((0, 0))
+    );
     assert!(!node.join(DOC_VECTORS_FILE).exists(), "never fetched whole");
     assert_eq!(got.source, ExactKnnSource::Sidecar, "not the posting scan");
     assert_eq!(got.postings_hydrated, 0);
@@ -227,6 +236,59 @@ fn exact_filtered_knn_reads_sparse_candidates_by_range_with_identical_hits() {
     exact_is_identical_without_the_whole_file(3_000, 64, 11);
 }
 
+#[test]
+fn split_exact_windows_preserve_cached_gaps_and_fail_on_missing_ranges() {
+    let seg = temp_dir("split");
+    write(&seg, 1000, 64, VectorQuantizationConfig::default());
+    let node = node_copy(&seg, "split-node", true);
+    let ids = [0, 300, 600, 900];
+    let query = vector(23, 64);
+    let want = SegmentReader::open(seg.clone())
+        .unwrap()
+        .knn_exact_filtered("emb", &query, 2, &ids)
+        .unwrap()
+        .unwrap();
+    let reader = SegmentReader::open(node.clone()).unwrap();
+    let remote = std::fs::read(seg.join(DOC_VECTORS_FILE)).unwrap();
+    let plan = reader
+        .plan_exact_vectors("emb", &ids, 0)
+        .unwrap()
+        .1
+        .unwrap();
+    assert_eq!(plan.missing().len(), 4);
+    for i in [1, 3] {
+        let (lo, hi) = plan.missing()[i];
+        put_span(&node, lo, &remote[lo as usize..hi as usize]);
+    }
+    let plan = reader
+        .plan_exact_vectors("emb", &ids, 0)
+        .unwrap()
+        .1
+        .unwrap();
+    assert_eq!(plan.missing().len(), 2);
+    let held = std::sync::Arc::new(AtomicU64::new(0));
+    let part = |i| {
+        let (lo, hi) = plan.missing()[i];
+        assert!(plan.score(i..i + 1, &query, 2).is_err());
+        let _hold = span_cache::PendingSpan::register_held(
+            &node,
+            DOC_VECTORS_FILE,
+            lo,
+            remote[lo as usize..hi as usize].to_vec(),
+            held.clone(),
+        );
+        plan.score(i..i + 1, &query, 2).unwrap()
+    };
+    let mut result = part(0usize);
+    assert_eq!(held.load(Ordering::Relaxed), 0);
+    result.merge_sidecar(part(1), 2);
+    assert_eq!(result.vectors_scored, ids.len());
+    assert_eq!(bits(&result.hits), bits(&want.hits));
+    for dir in [seg, node] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 /// Every document passes (a one-matter segment): one dense run per
 /// `MAX_RUN_BYTES`, not one read the size of the file.
 #[test]
@@ -245,6 +307,12 @@ fn exact_filtered_knn_without_the_header_scores_postings() {
     let candidates: Vec<u32> = (0..600).filter(|i| i % 7 == 0).collect();
     let query = vector(99, 32);
     let reader = SegmentReader::open(node.clone()).unwrap();
+    assert_eq!(reader.exact_vector_read_cost("emb", &candidates, 0), None);
+    let no_fetch = |_: &Path, _: &str, _: &[(u64, u64)]| panic!("unexpected posting scan");
+    assert!(reader
+        .knn_exact_filtered_with_fallback("emb", &query, 5, &candidates, Some(&no_fetch), false)
+        .unwrap()
+        .is_err());
     let got = reader
         .knn_exact_filtered("emb", &query, 5, &candidates)
         .unwrap()
@@ -262,6 +330,34 @@ fn exact_filtered_knn_without_the_header_scores_postings() {
     );
     for dir in [seg, node] {
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn rescore_recovers_when_promotion_replaces_ranges_during_fetch() {
+    let seg = temp_dir("promote");
+    write(
+        &seg,
+        600,
+        32,
+        VectorQuantizationConfig::all(VectorQuantization::I8),
+    );
+    let node = node_copy(&seg, "promote-node", true);
+    let reader = SegmentReader::open(node.clone()).unwrap();
+    let query = vector(99, 32);
+    let candidates = [1, 30, 599];
+    let promote = |dir: &Path, file: &str, _: &[(u64, u64)]| {
+        assert_eq!(file, DOC_VECTORS_FILE);
+        std::fs::copy(seg.join(file), dir.join(file)).unwrap();
+        std::fs::remove_dir_all(span_cache::spans_dir(dir, file)).unwrap();
+        span_cache::SpanHolds::new()
+    };
+    let result = reader.knn_exact_scores_fetching("emb", &query, &candidates, Some(&promote));
+    assert_eq!(result.unavailable, 0);
+    assert_eq!(result.scores.len(), candidates.len());
+    assert!(result.ranged_spans > 0);
+    for dir in [seg, node] {
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
 

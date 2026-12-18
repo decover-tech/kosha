@@ -126,6 +126,8 @@ pub(crate) struct QueryReads {
     pub segment_posting_files: Vec<Option<Vec<String>>>,
     /// Segment directories whose doc store served the returned page.
     pub page_segments: Vec<String>,
+    /// Sidecars used outside page materialization. File-granular, including spans.
+    pub exact_sidecars: Vec<String>,
 }
 
 impl QueryReads {
@@ -159,6 +161,12 @@ impl QueryReads {
                 });
             }
         }
+        for dir in &self.exact_sidecars {
+            hints.push(ReadHint::File {
+                dir,
+                file: kosha_segment::DOC_VECTORS_FILE,
+            });
+        }
         for dir in &self.page_segments {
             hints.push(ReadHint::Class {
                 dir,
@@ -187,6 +195,7 @@ impl QueryReads {
             "classes": classes,
             "postings": self.posting_files,
             "pages": self.page_segments,
+            "exact_sidecars": self.exact_sidecars,
         })
         .to_string()
     }
@@ -263,7 +272,7 @@ impl AppState {
                     .map(|dir| (dir, own_files(e)))
             })
             .unzip();
-        let page_segments = phases
+        let page_segments: Vec<_> = phases
             .page_segments
             .iter()
             .filter(|dir| {
@@ -273,7 +282,16 @@ impl AppState {
             })
             .filter_map(|dir| rel(dir))
             .collect();
+        let mut exact_sidecars: Vec<_> = phases
+            .exact_sidecars
+            .iter()
+            .filter_map(|dir| rel(dir))
+            .filter(|dir| !page_segments.contains(dir))
+            .collect();
+        exact_sidecars.sort_unstable();
+        exact_sidecars.dedup();
         QueryReads {
+            exact_sidecars,
             segments,
             segment_posting_files,
             postings,
@@ -359,10 +377,18 @@ mod tests {
             posting_files: Some(vec!["postings-01.bin".into()]),
             segment_posting_files: Vec::new(),
             page_segments: vec!["ns/b".into()],
+            exact_sidecars: vec!["ns/a".into()],
         };
         let hints = reads.hints();
-        // Per segment: scoring class + one shard; plus one page doc store.
-        assert_eq!(hints.len(), 5);
+        // Scoring class and posting per segment, one page and one exact sidecar.
+        assert_eq!(hints.len(), 6);
+        assert!(hints.iter().any(|h| matches!(
+            h,
+            ReadHint::File {
+                dir: "ns/a",
+                file: "doc_vectors.bin"
+            }
+        )));
         assert!(hints.iter().any(|h| matches!(
             h,
             ReadHint::File {
@@ -376,6 +402,7 @@ mod tests {
         assert_eq!(line["classes"][1], "postings");
         assert_eq!(line["postings"][0], "postings-01.bin");
         assert_eq!(line["pages"][0], "ns/b");
+        assert_eq!(line["exact_sidecars"][0], "ns/a");
     }
 
     /// End to end through the server: a tenant-scoped search

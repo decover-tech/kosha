@@ -22,14 +22,56 @@ A `v*` tag publishes `decoverai/kosha:X.Y.Z`, `:X.Y` and `:latest`
   line, `outcome="alone"`), and can still be OOM-killed; lower
   `KOSHA_COMPACT_MAX_SEGMENT_BYTES` or raise the pod limit if it appears.
 
-### Added
+## [0.10.1] - 2026-12-16
 
-- `Uint` and stored-only `Bytes` field types, and non-negative integer
-  document ids on every route that takes ids (#825). See `api/CHANGELOG.md`
-  1.17.0. `Bytes` is written to the WAL and doc store under a new field type
-  code, which servers older than this release cannot read (WAL replay fails;
-  the doc store reads the field back as `Text`): upgrade every pod before
-  writing `Bytes` fields, and do not roll back past this release afterwards.
+- Added native filter, nested top hits and reverse-nested aggregations for document overviews (#1051).
+- Searches using fields newly enabled for indexing return HTTP 409 until the remaining segments are reindexed (#1052).
+- Repeated filtered overviews reuse per-segment summaries. Hot namespaces precompute changes after appends, deletions and compaction. The first search after a restart may need to rebuild summaries (#1053).
+
+## [0.10.0] - 2026-12-16
+
+Everything merged to `main` since `0.9.0` (`#999`–`#1047`, superseding patch tags `0.9.1`–`0.9.6`). Highlights include: major query and ingest memory reductions (single-entry lexical+kNN segment cache, encoded-size filter columns, paged doc-store record spans, elimination of columnar row stores and full-state write clones, live-memory admission ahead of scoring slots), strong-read correctness & explicit read snapshots (`return_read_token` / `read_after`), `Uint` / `Bytes` field types and numeric document IDs, unified cold-read planning, O(page) `_id`-ordered paging, and production warmup/cache/compaction hardening.
+
+### Upgrade notes
+
+- **Rolling upgrade order for strong-read version-alias protection (`#1035`)**: upgrade **ingest pods before query pods**. `UnindexedTail` adds an additive `base_published` field; an older query pod treats the new writer's `stale` answer as a normal fallback, whereas an older ingest pod does not send `base_published` yet.
+- **`Bytes` field type (`#825`, `#1000`, API `1.17.0`)**: `Bytes` is written to the WAL and doc store under a new field type code that servers older than `0.10.0` cannot read (WAL replay fails; the doc store reads the field back as `Text`). Upgrade every pod before writing `Bytes` fields, and do not roll back past `0.10.0` afterwards.
+- **API contract `1.17.0` → `1.19.0`**:
+  - `1.17.0`: `Uint` and stored-only `Bytes` field types, plus non-negative integer document IDs on every route that takes IDs (`#825`, `#1000`).
+  - `1.18.0`: opt-in `return_read_token` on writes and `read_after` on `POST` search for explicit read-snapshot coverage (`#1008`).
+  - `1.19.0`: non-retryable `429` (`details.reason = "query_exceeds_hydration_ceiling"`, `retryable: false`, no `Retry-After`) when a single segment file or range exceeds `KOSHA_HYDRATE_REQUEST_MAX_BYTES`, distinct from transient `"search_hydration_limit"` sheds (`#1019` / `#1047`).
+- **No new Postgres migrations** since `0.9.0`.
+
+### Memory, segment cache & admission
+
+- **Single segment-cache entry per segment (`#1025` / `#1045`, OS1)**: key `SegmentCache` by `(namespace, segment)` instead of `(namespace, segment, load_vectors)` and lazily enable vectors on existing lexical readers via `SegmentReader::enable_vectors()`, avoiding duplicate lexical readers and kNN/keyword eviction churn.
+- **Paged doc-store record spans (`#1026`, OS2)**: keep `doc_store.offsets` record spans on disk via positional reads rather than resident in every open reader, releasing handles on disk-cache eviction.
+- **Encoded-size decoded filter columns (`#1021` / `#1047`, OS3)**: keep decoded filter columns packed (`ColumnDocs` / `ColumnOrds` views) close to their on-disk size (~5–7× heap reduction per column).
+- **No retained row-shaped filter store on columnar segments (`#1028`, `#1039` / `#1045`, OS5)**: `rank_by` builds candidate-only rows from shared decoded columns; admin `rebuild-filter-blooms` reads one string column at a time (115 MB → 6 MB peak).
+- **Complete live-memory ledger accounting & slot-free waiting (`#1020` / `#1045`, `#1024` / `#1047`, RC4 & RC5)**: charge cache-hit lazy loads, decoded field lengths, queued span writes, sparse kNN, and `/complete`; pin resident readers counted by admission; reserve live memory ahead of taking a scoring slot (`memory_wait_timeout` / `kosha_search_memory_wait_rejections_total`).
+- **Segment-coherent disk eviction & streaming offsets rebuild (`#1037`)**: never evict `doc_store.offsets` / `vector.offsets` sidecars while their data file is tracked; stream `doc_store.bin` when rebuilding missing offsets.
+- **Prod query watermark tuning (`#1032`)**: lower `kosha-query` live-bytes watermark (`40 -> 32 GiB`) and segment cache (`32 -> 28 GiB`).
+
+### Write path, strong reads & compaction
+
+- **Eliminate O(namespace) clones on writes (`#1034`, `#1042` / `#1045`)**: materialized upserts, partial replacements, delete-by-ID, and replacement size estimates no longer deep-copy the `IdIndex` or clone the entire `NamespaceState` under the state lock.
+- **Strong-read base identity & publication-wait observability (`#1035`, `#1034` / `#1045`)**: reject remote tails whose unpublished local version aliases a compaction's published version number and kick publication; time `view_ms` and `publication_wait_ms` on `search timing:` lines and export `kosha_strong_publication_wait_seconds`, `kosha_strong_read_fallbacks_total`, and `kosha_strong_read_unavailable_total`.
+- **Compaction rebase carries remote deletes (`#1018`, RC3)**: carry ingest deletes onto an unpublished merge output on rebase instead of aborting publication, with bounded doc-seq maps.
+- **Ingest isolation & S3 resilience (`#1004`, `#1015`, `#1017` / `#1023` / `#1041` / `#1046`)**: resolve tenant KMS SSE outside Tokio `block_on` and harden flush workers; target condition hydration; exempt `/metrics` from global in-flight cap; key `KOSHA_HTTP_MAX_INFLIGHT_PER_NAMESPACE` by tenant and normalized target namespace across native and OpenSearch routes without verifying JWTs on the async side.
+- **Manifest entry sizes & batched S3 GC (`#1001`, `#1009`)**: batch S3 segment GC deletes (1,000 keys/call) and persist `size_bytes` on `ManifestEntry`.
+
+### Search, kNN, cold reads & warmup
+
+- **Unified cold-read planning & mega-matter hydration (`#1006`, `#1012`, `#1019` / `#1047`)**: unify cold-read planning across postings, vectors, filters, and doc stores; eliminate mega-matter ceiling livelock and add columnar filter backfill; distinguish non-retryable hydration-ceiling sheds and register shed namespaces for warmup.
+- **kNN recall, routing & latency (`#1010`, `#1013`, `#1014`, `#1027`, `#1030` / `#1047`)**: enable namespace vector routing, global bound-driven rescoring for filtered kNN, global tie-cap & sparse-vector selectivity, `vector_field_count` + global byte cap for exact kNN, and cap filter-widened f32 probe budgets at `KOSHA_KNN_BUDGET_MAX_CAP`.
+- **Query CPU & paging performance (`#1005`, `#1007`, `#1038`)**: bound shared search worker pools, batch BM25 scoring, and serve `_id`-ordered filter-only paging in O(page) instead of O(rows after cursor).
+- **Warmup resilience (`#1036`)**: skip incomplete local segments instead of full-opening them, back off corrupt-open failures, and return evicted bytes to the warm budget.
+
+### Features, observability, operations & CI
+
+- **New field types & explicit read snapshots (`#1000`, `#1008`)**: `Uint` and stored-only `Bytes` field types, numeric document IDs, and `return_read_token` / `read_after` explicit read snapshots.
+- **Observability (`#1043`, `#1029` / `#1031` / `#1046`)**: report top-k segment skips (`wand_segments_*`, `wand_ceiling_opens` + Prometheus counters), caller `User-Agent`, and process `rss_mb` / `rss_anon_mb` / `heap_allocated_mb` on slow `search timing:` lines.
+- **Deploy, ops & CI (`#999`, `#1003`, `#1011`, `#1016` / `#1017` / `#1046`, `#1022` / `#1047`)**: dedicated `kosha-query` prod node pool, nightly benchmark Slack reporting, 4PC `deploy-eks` image-tag override and amd64/no-surge/dry-run-GC overlay fixes, `configuration_doc` & conformance window-cap fixes, and unique `tempfile`/PID scratch directories across all test suites.
 
 ## [0.9.0] - 2026-12-10
 

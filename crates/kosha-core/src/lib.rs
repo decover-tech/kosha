@@ -9,6 +9,7 @@ pub mod gc;
 pub mod geo;
 pub mod prefix;
 pub mod rank;
+pub mod reindex;
 pub mod row_ids;
 pub mod schema_evolution;
 pub mod snapshot;
@@ -783,7 +784,7 @@ pub fn initial_manifest_version(retired: Option<u64>) -> u64 {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct NamespaceId(pub String);
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct SegmentId(pub String);
 /// A document id. On the wire it may also be a non-negative integer
 /// (#825), stored as its decimal string, so `1` and `"1"` are the same
@@ -1722,6 +1723,20 @@ impl FilterClause {
             Some(field) => Err(unindexed_field_error(&field)),
             None => Ok(()),
         }
+    }
+
+    /// Reject a clause naming a field some of `manifest`'s segments still
+    /// hold store-only ([`Manifest::reindex_pending`]): those segments have
+    /// no column or postings for it, so it would silently match nothing
+    /// there.
+    pub fn check_reindex_pending(&self, manifest: &Manifest) -> Result<(), KoshaError> {
+        if manifest.reindex_pending.is_empty() {
+            return Ok(());
+        }
+        let mut names = Vec::new();
+        self.for_each_field(&mut |field: &str| names.push(field.to_string()));
+        self.for_each_token_field(&mut |field: &str| names.push(field.to_string()));
+        reindex_pending_error(manifest, names.iter().map(String::as_str))
     }
 
     /// Whether this clause (recursively) holds a `contains_tokens` or
@@ -3211,10 +3226,417 @@ pub enum Aggregation {
         aggs: Option<std::collections::HashMap<String, Aggregation>>,
     },
     /// Inside a `nested` aggregation: how many root documents the
-    /// elements (of the enclosing bucket) belong to (#717).
+    /// elements (of the enclosing bucket) belong to (#717), and `aggs`
+    /// run over those root documents.
     ReverseNested {
         reverse_nested: AggReverseNested,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        aggs: Option<std::collections::HashMap<String, Aggregation>>,
     },
+    /// One bucket: the documents (of the enclosing bucket) the filter
+    /// matches, with `aggs` run over them (ES `filter`).
+    Filter {
+        filter: FilterClause,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        aggs: Option<std::collections::HashMap<String, Aggregation>>,
+    },
+    /// The best documents of the enclosing bucket by `sort`, with their
+    /// `_source` (ES `top_hits`).
+    TopHits {
+        top_hits: AggTopHits,
+    },
+}
+
+/// Most documents one `top_hits` aggregation returns per bucket
+/// (`from + size`), as OpenSearch's default `index.max_inner_result_window`.
+pub const MAX_TOP_HITS_WINDOW: usize = 100;
+
+/// Body of a `top_hits` aggregation. Serialized in its wire form, so a
+/// query round-trips (shard fan-out, cache keys).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AggTopHits {
+    pub from: usize,
+    pub size: usize,
+    /// Empty: by score, best first (documents of a filter-only search all
+    /// score alike, so index order).
+    pub sort: Vec<TopHitsSort>,
+    pub source: SourceFilter,
+}
+
+/// One `top_hits` sort key.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TopHitsSort {
+    /// A field, `_score` or `_doc` (index order).
+    pub field: String,
+    pub descending: bool,
+    /// Where documents without a value go. Unset: last, as in OpenSearch.
+    pub missing_first: bool,
+    /// OpenSearch `unmapped_type`: a field the namespace does not know
+    /// sorts every document as missing instead of failing the request.
+    pub unmapped_type: Option<String>,
+}
+
+/// Which parts of a document's `_source` a hit returns (OpenSearch
+/// `_source`: `false`, `true`, a pattern, a list, or `{includes, excludes}`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SourceFilter {
+    /// `false`: no `_source` at all.
+    pub enabled: bool,
+    /// Empty: everything (but `excludes`).
+    pub includes: Vec<String>,
+    pub excludes: Vec<String>,
+}
+
+impl SourceFilter {
+    pub fn all() -> Self {
+        Self {
+            enabled: true,
+            includes: Vec::new(),
+            excludes: Vec::new(),
+        }
+    }
+
+    fn from_json(value: &serde_json::Value) -> Result<Self, String> {
+        let patterns = |v: &serde_json::Value, what: &str| -> Result<Vec<String>, String> {
+            match v {
+                serde_json::Value::Null => Ok(Vec::new()),
+                serde_json::Value::String(s) => Ok(vec![s.clone()]),
+                serde_json::Value::Array(items) => items
+                    .iter()
+                    .map(|item| {
+                        item.as_str()
+                            .map(str::to_string)
+                            .ok_or_else(|| format!("`_source.{what}` must hold strings"))
+                    })
+                    .collect(),
+                other => Err(format!(
+                    "`_source.{what}` must be a string or a list of strings, got {other}"
+                )),
+            }
+        };
+        match value {
+            serde_json::Value::Null => Ok(Self::all()),
+            serde_json::Value::Bool(enabled) => Ok(Self {
+                enabled: *enabled,
+                ..Self::all()
+            }),
+            serde_json::Value::String(_) | serde_json::Value::Array(_) => Ok(Self {
+                includes: patterns(value, "includes")?,
+                ..Self::all()
+            }),
+            serde_json::Value::Object(obj) => {
+                if let Some(extra) = obj
+                    .keys()
+                    .find(|k| !matches!(k.as_str(), "includes" | "excludes"))
+                {
+                    return Err(format!("unknown `_source` option `{extra}`"));
+                }
+                Ok(Self {
+                    enabled: true,
+                    includes: patterns(
+                        obj.get("includes").unwrap_or(&serde_json::Value::Null),
+                        "includes",
+                    )?,
+                    excludes: patterns(
+                        obj.get("excludes").unwrap_or(&serde_json::Value::Null),
+                        "excludes",
+                    )?,
+                })
+            }
+            other => Err(format!(
+                "`_source` must be a boolean, a string, a list or an object, got {other}"
+            )),
+        }
+    }
+
+    /// The parts of `source` this filter keeps: a pattern names a dotted
+    /// path (`a.b` keeps `{"a": {"b": ..}}`), `*` matches within a path,
+    /// and an object or array is kept whole when its own path is
+    /// included. Arrays of objects are filtered element by element.
+    pub fn apply(
+        &self,
+        source: serde_json::Map<String, serde_json::Value>,
+    ) -> Option<serde_json::Map<String, serde_json::Value>> {
+        self.apply_at(source, "")
+    }
+
+    /// [`Self::apply`] to an object found at dotted path `prefix` (a nested
+    /// element): patterns name full paths (`authors.name`), and the kept
+    /// keys stay relative (`{"name": ..}`), as OpenSearch returns a
+    /// nested hit's `_source`.
+    pub fn apply_at(
+        &self,
+        source: serde_json::Map<String, serde_json::Value>,
+        prefix: &str,
+    ) -> Option<serde_json::Map<String, serde_json::Value>> {
+        if !self.enabled {
+            return None;
+        }
+        if self.includes.is_empty() && self.excludes.is_empty() {
+            return Some(source);
+        }
+        Some(filter_source_object(
+            source,
+            prefix,
+            &self.includes,
+            &self.excludes,
+        ))
+    }
+}
+
+fn source_path_included(path: &str, includes: &[String]) -> bool {
+    includes.is_empty() || includes.iter().any(|p| field_pattern_matches(p, path))
+}
+
+/// Whether some include pattern could match a path below `path`.
+fn source_path_may_contain(path: &str, includes: &[String]) -> bool {
+    includes.is_empty()
+        || includes.iter().any(|p| {
+            let prefix = format!("{path}.");
+            p.starts_with(&prefix)
+                || p.split('*')
+                    .next()
+                    .is_some_and(|lit| prefix.starts_with(lit) || lit.starts_with(&prefix))
+        })
+}
+
+fn filter_source_value(
+    value: serde_json::Value,
+    path: &str,
+    includes: &[String],
+    excludes: &[String],
+    included: bool,
+) -> Option<serde_json::Value> {
+    if excludes.iter().any(|p| field_pattern_matches(p, path)) {
+        return None;
+    }
+    let included = included || source_path_included(path, includes);
+    match value {
+        serde_json::Value::Object(map) => {
+            if !included && !source_path_may_contain(path, includes) {
+                return None;
+            }
+            let inner = if included {
+                filter_source_object(map, path, &[], excludes)
+            } else {
+                filter_source_object(map, path, includes, excludes)
+            };
+            (included || !inner.is_empty()).then_some(serde_json::Value::Object(inner))
+        }
+        serde_json::Value::Array(items) => {
+            if !included && !source_path_may_contain(path, includes) {
+                return None;
+            }
+            let kept: Vec<serde_json::Value> = items
+                .into_iter()
+                .filter_map(|item| match item {
+                    serde_json::Value::Object(_) | serde_json::Value::Array(_) => {
+                        filter_source_value(item, path, includes, excludes, included)
+                    }
+                    scalar => included.then_some(scalar),
+                })
+                .collect();
+            (included || !kept.is_empty()).then_some(serde_json::Value::Array(kept))
+        }
+        scalar => included.then_some(scalar),
+    }
+}
+
+fn filter_source_object(
+    map: serde_json::Map<String, serde_json::Value>,
+    prefix: &str,
+    includes: &[String],
+    excludes: &[String],
+) -> serde_json::Map<String, serde_json::Value> {
+    map.into_iter()
+        .filter_map(|(key, value)| {
+            let path = if prefix.is_empty() {
+                key.clone()
+            } else {
+                format!("{prefix}.{key}")
+            };
+            filter_source_value(value, &path, includes, excludes, false).map(|v| (key, v))
+        })
+        .collect()
+}
+
+impl Serialize for AggTopHits {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_json().serialize(serializer)
+    }
+}
+
+impl AggTopHits {
+    /// The wire form [`AggTopHits::from_json`] reads back.
+    pub fn to_json(&self) -> serde_json::Value {
+        let sort: Vec<serde_json::Value> = self
+            .sort
+            .iter()
+            .map(|s| {
+                let mut opts = serde_json::Map::new();
+                opts.insert(
+                    "order".into(),
+                    (if s.descending { "desc" } else { "asc" }).into(),
+                );
+                if s.field != "_score" && s.field != "_doc" {
+                    opts.insert(
+                        "missing".into(),
+                        (if s.missing_first { "_first" } else { "_last" }).into(),
+                    );
+                }
+                if let Some(t) = &s.unmapped_type {
+                    opts.insert("unmapped_type".into(), t.clone().into());
+                }
+                serde_json::json!({ s.field.clone(): opts })
+            })
+            .collect();
+        let source = if self.source.enabled {
+            serde_json::json!({"includes": self.source.includes, "excludes": self.source.excludes})
+        } else {
+            serde_json::Value::Bool(false)
+        };
+        serde_json::json!({"from": self.from, "size": self.size, "sort": sort, "_source": source})
+    }
+
+    pub fn from_json(value: serde_json::Value) -> Result<Self, String> {
+        let obj = match value {
+            serde_json::Value::Null => serde_json::Map::new(),
+            serde_json::Value::Object(obj) => obj,
+            other => return Err(format!("body must be an object, got {other}")),
+        };
+        let mut out = Self {
+            from: 0,
+            size: 3,
+            sort: Vec::new(),
+            source: SourceFilter::all(),
+        };
+        for (key, v) in &obj {
+            match key.as_str() {
+                "from" | "size" => {
+                    let n = v
+                        .as_u64()
+                        .ok_or_else(|| format!("`{key}` must be a non-negative integer"))?
+                        as usize;
+                    if key == "from" {
+                        out.from = n;
+                    } else {
+                        out.size = n;
+                    }
+                }
+                "sort" => out.sort = parse_top_hits_sort(v)?,
+                "_source" => out.source = SourceFilter::from_json(v)?,
+                "track_scores"
+                | "version"
+                | "seq_no_primary_term"
+                | "explain"
+                | "stored_fields"
+                | "docvalue_fields"
+                | "script_fields"
+                | "highlight" => return Err(format!("`{key}` is not supported yet")),
+                other => return Err(format!("unknown option `{other}`")),
+            }
+        }
+        out.validate()?;
+        Ok(out)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.from.saturating_add(self.size) > MAX_TOP_HITS_WINDOW {
+            return Err(format!(
+                "`from` + `size` ({}) exceeds the maximum of {MAX_TOP_HITS_WINDOW}",
+                self.from.saturating_add(self.size)
+            ));
+        }
+        Ok(())
+    }
+
+    /// Documents each segment and the merge keep per bucket.
+    pub fn window(&self) -> usize {
+        self.from.saturating_add(self.size)
+    }
+
+    /// Whether the hits are ordered by score (no sort, or a leading
+    /// `_score`), so a hit carries its score as OpenSearch reports it.
+    pub fn by_score(&self) -> bool {
+        self.sort.is_empty() || self.sort.iter().any(|s| s.field == "_score")
+    }
+}
+
+fn parse_top_hits_sort(value: &serde_json::Value) -> Result<Vec<TopHitsSort>, String> {
+    let entries: Vec<&serde_json::Value> = match value {
+        serde_json::Value::Array(items) => items.iter().collect(),
+        other => vec![other],
+    };
+    let mut out = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let (field, spec) = match entry {
+            serde_json::Value::String(field) => (field.clone(), None),
+            serde_json::Value::Object(obj) if obj.len() == 1 => {
+                let (field, spec) = obj.iter().next().expect("one key");
+                (field.clone(), Some(spec))
+            }
+            other => {
+                return Err(format!(
+                    "`sort` entries are a field name or `{{field: order}}`, got {other}"
+                ))
+            }
+        };
+        if field.is_empty() {
+            return Err("`sort` names an empty field".into());
+        }
+        let default_desc = field == "_score";
+        let mut sort = TopHitsSort {
+            field,
+            descending: default_desc,
+            missing_first: false,
+            unmapped_type: None,
+        };
+        let order = |v: &serde_json::Value| -> Result<bool, String> {
+            match v.as_str() {
+                Some("asc") => Ok(false),
+                Some("desc") => Ok(true),
+                _ => Err(format!("`order` must be \"asc\" or \"desc\", got {v}")),
+            }
+        };
+        match spec {
+            None => {}
+            Some(v @ serde_json::Value::String(_)) => sort.descending = order(v)?,
+            Some(serde_json::Value::Object(opts)) => {
+                for (key, v) in opts {
+                    match key.as_str() {
+                        "order" => sort.descending = order(v)?,
+                        "missing" => {
+                            sort.missing_first = match v.as_str() {
+                                Some("_first") => true,
+                                Some("_last") => false,
+                                _ => {
+                                    return Err(format!(
+                                        "`missing` must be \"_first\" or \"_last\", got {v}"
+                                    ))
+                                }
+                            }
+                        }
+                        "unmapped_type" => {
+                            sort.unmapped_type = Some(
+                                v.as_str()
+                                    .ok_or("`unmapped_type` must be a string")?
+                                    .to_string(),
+                            )
+                        }
+                        other => return Err(format!("unknown sort option `{other}`")),
+                    }
+                }
+            }
+            Some(other) => return Err(format!("sort order {other} must be a string or object")),
+        }
+        if (sort.field == "_score" || sort.field == "_doc")
+            && (sort.missing_first || sort.unmapped_type.is_some())
+        {
+            return Err(format!("`{}` takes only `order`", sort.field));
+        }
+        out.push(sort);
+    }
+    Ok(out)
 }
 
 /// Body of a `nested` aggregation.
@@ -3424,10 +3846,12 @@ pub fn max_knn_num_candidates_cap() -> usize {
 }
 
 /// Aggregation type keys `Aggregation` accepts, as reported in parse errors.
-const AGGREGATION_KEYS: [&str; 16] = [
+const AGGREGATION_KEYS: [&str; 18] = [
     "terms",
     "nested",
     "reverse_nested",
+    "filter",
+    "top_hits",
     "cardinality",
     "composite",
     "histogram",
@@ -3474,8 +3898,21 @@ impl Aggregation {
                 | Aggregation::Histogram { .. }
                 | Aggregation::DateHistogram { .. }
                 | Aggregation::Filters { .. }
+                | Aggregation::Filter { .. }
                 | Aggregation::Composite { .. }
         )
+    }
+
+    /// Whether, as a sub-aggregation, this needs the list of its bucket's
+    /// documents rather than a per-document partial folded into the
+    /// bucket: bucket aggregations, `top_hits` (which documents) and
+    /// `reverse_nested` (whose root documents).
+    pub fn needs_bucket_docs(&self) -> bool {
+        self.is_bucket()
+            || matches!(
+                self,
+                Aggregation::TopHits { .. } | Aggregation::ReverseNested { .. }
+            )
     }
 
     /// The type key this aggregation is written under.
@@ -3489,6 +3926,8 @@ impl Aggregation {
             Aggregation::Filters { .. } => "filters",
             Aggregation::Nested { .. } => "nested",
             Aggregation::ReverseNested { .. } => "reverse_nested",
+            Aggregation::Filter { .. } => "filter",
+            Aggregation::TopHits { .. } => "top_hits",
             other => other.metric().map(|(kind, _)| kind.name()).unwrap_or(""),
         }
     }
@@ -3501,6 +3940,8 @@ impl Aggregation {
             | Aggregation::Histogram { aggs, .. }
             | Aggregation::DateHistogram { aggs, .. }
             | Aggregation::Filters { aggs, .. }
+            | Aggregation::Filter { aggs, .. }
+            | Aggregation::ReverseNested { aggs, .. }
             | Aggregation::Nested { aggs, .. } => aggs.as_ref(),
             _ => None,
         }
@@ -3512,14 +3953,18 @@ impl Aggregation {
     }
 
     /// Whether `sub` may sit directly under this aggregation (#706): anything
-    /// under `nested`; metrics, `cardinality`, nested bucket aggs (`terms`,
-    /// `histogram`, `date_histogram`, `filters`, `composite`) up to
-    /// [`MAX_AGG_DEPTH`], or (inside `nested`) `reverse_nested`.
+    /// under `nested`; metrics, `cardinality`, `top_hits`, nested bucket
+    /// aggs (`terms`, `histogram`, `date_histogram`, `filters`, `filter`,
+    /// `composite`) up to [`MAX_AGG_DEPTH`], or (inside `nested`)
+    /// `reverse_nested`.
     fn allows_sub(&self, sub: &Aggregation, in_nested: bool) -> bool {
         matches!(self, Aggregation::Nested { .. })
             || sub.metric().is_some()
             || sub.is_bucket()
-            || matches!(sub, Aggregation::Cardinality { .. })
+            || matches!(
+                sub,
+                Aggregation::Cardinality { .. } | Aggregation::TopHits { .. }
+            )
             || (in_nested && matches!(sub, Aggregation::ReverseNested { .. }))
     }
 
@@ -3541,7 +3986,12 @@ impl Aggregation {
                 return Err(in_agg("`nested` needs a non-empty `path`".into()));
             }
         }
-        let in_nested = in_nested || matches!(self, Aggregation::Nested { .. });
+        // `reverse_nested`'s own aggregations run over the root documents.
+        let in_nested = match self {
+            Aggregation::Nested { .. } => true,
+            Aggregation::ReverseNested { .. } => false,
+            _ => in_nested,
+        };
         let max_buckets = max_agg_buckets_cap();
         match self {
             Aggregation::Terms { terms, .. } => {
@@ -3565,6 +4015,7 @@ impl Aggregation {
                 date_histogram.validate().map_err(in_agg)?
             }
             Aggregation::Percentiles { percentiles } => percentiles.validate().map_err(in_agg)?,
+            Aggregation::TopHits { top_hits } => top_hits.validate().map_err(in_agg)?,
             Aggregation::ExtendedStats { extended_stats } => {
                 if let Some(sigma) = extended_stats.sigma {
                     if !sigma.is_finite() || sigma < 0.0 {
@@ -3588,14 +4039,17 @@ impl Aggregation {
     }
 }
 
-/// Aggregation types that produce buckets and so may carry `aggs`.
-const BUCKET_AGGREGATION_KEYS: [&str; 6] = [
+/// Aggregation types that may carry `aggs`: the bucket aggregations,
+/// `nested`, and `reverse_nested` (over the root documents).
+const BUCKET_AGGREGATION_KEYS: [&str; 8] = [
     "terms",
     "composite",
     "histogram",
     "date_histogram",
     "filters",
+    "filter",
     "nested",
+    "reverse_nested",
 ];
 
 /// Elasticsearch histogram options Kosha does not implement yet. They get
@@ -3719,7 +4173,9 @@ impl<'de> Deserialize<'de> for Aggregation {
                         || sub.is_bucket()
                         || matches!(
                             sub,
-                            Aggregation::Cardinality { .. } | Aggregation::ReverseNested { .. }
+                            Aggregation::Cardinality { .. }
+                                | Aggregation::ReverseNested { .. }
+                                | Aggregation::TopHits { .. }
                         );
                     if !allowed {
                         return Err(D::Error::custom(nested_bucket_error(
@@ -3764,8 +4220,22 @@ impl<'de> Deserialize<'de> for Aggregation {
                 };
                 Ok(Aggregation::ReverseNested {
                     reverse_nested: body(&key, inner)?,
+                    aggs: subs,
                 })
             }
+            "filter" => {
+                if inner.is_null() {
+                    return Err(D::Error::custom("`filter` aggregation needs a filter"));
+                }
+                Ok(Aggregation::Filter {
+                    filter: body(&key, inner)?,
+                    aggs: subs,
+                })
+            }
+            "top_hits" => Ok(Aggregation::TopHits {
+                top_hits: AggTopHits::from_json(inner)
+                    .map_err(|e| D::Error::custom(format!("in `top_hits` aggregation: {e}")))?,
+            }),
             "composite" => Ok(Aggregation::Composite {
                 composite: body(&key, inner)?,
                 aggs: subs,
@@ -3838,9 +4308,7 @@ impl<'de> Deserialize<'de> for Aggregation {
                     "percentile_ranks"
                     | "auto_date_histogram"
                     | "variable_width_histogram"
-                    | "range"
-                    | "top_hits"
-                    | "filter" => " (not supported yet)",
+                    | "range" => " (not supported yet)",
                     "count" => " — use `value_count`, or `total_hits` for the number of matches",
                     "average" | "mean" => " — did you mean `avg`?",
                     "minimum" => " — did you mean `min`?",
@@ -4484,6 +4952,15 @@ pub struct Footer {
     /// columnar filters are enabled and populates `ManifestEntry::time_bounds`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_bounds: Option<SegmentTimeBounds>,
+    /// Fields this segment stored without indexing them (`indexed: false`,
+    /// #727) because the schema said so when it was written. Empty —
+    /// segments without store-only fields, and every segment written
+    /// before this was recorded — serializes nothing, so such footers stay
+    /// byte-identical. Read when the segment is published, to list it as
+    /// [`Manifest::reindex_pending`] for a field whose indexing was enabled
+    /// while it was being written (see [`reindex`]).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub unindexed_fields: std::collections::BTreeSet<String>,
 }
 
 /// Per-segment chronological bounds for one time field (#702).
@@ -5206,6 +5683,26 @@ fn base64_byte(text: &[u8], index: usize) -> Option<u8> {
         .iter()
         .try_fold(0u32, |n, &c| Some((n << 6) | val(c)?))?;
     Some((n >> (16 - 8 * position)) as u8)
+}
+
+/// [`KoshaError::ReindexPending`] for the first of `names` that reads a
+/// field `manifest` still lists segments as pending for.
+fn reindex_pending_error<'a>(
+    manifest: &Manifest,
+    names: impl IntoIterator<Item = &'a str>,
+) -> Result<(), KoshaError> {
+    for name in names {
+        if name.is_empty() {
+            continue;
+        }
+        if let Some((field, segments)) = manifest.reindex_pending_for(name) {
+            return Err(KoshaError::ReindexPending {
+                field: field.to_string(),
+                segments,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Whether a segment with the given footer blooms might satisfy `filter`.
@@ -6198,7 +6695,7 @@ impl ManifestEntry {
 /// P1-6). Any manifest whose `min_reader_version` exceeds this constant is
 /// refused on deserialization so an older binary never silently ignores new
 /// persisted manifest fields.
-pub const MANIFEST_READER_VERSION: u32 = 1;
+pub const MANIFEST_READER_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(try_from = "RawManifest")]
@@ -6279,6 +6776,14 @@ pub struct Manifest {
     /// written before it existed still parse and older binaries ignore it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub retired: Vec<gc::RetiredObject>,
+    /// Fields whose indexing was enabled after some of this manifest's
+    /// segments were written, with the segments that still hold them
+    /// store-only (see [`reindex`]). Searches and deletes naming such a
+    /// field are refused until compaction rewrites those segments. Omitted
+    /// when empty; a manifest that carries one requires
+    /// [`reindex::REINDEX_PENDING_READER_VERSION`].
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub reindex_pending: reindex::ReindexPending,
     /// Fixed shard count (#207), set once when the namespace is created
     /// sharded. `Some(n)` with `n > 1` marks a *root* manifest: it lists no
     /// segments itself; documents live in the shard namespaces
@@ -6353,6 +6858,8 @@ struct RawManifest {
     #[serde(default)]
     retired: Vec<gc::RetiredObject>,
     #[serde(default)]
+    reindex_pending: reindex::ReindexPending,
+    #[serde(default)]
     shards: Option<u32>,
     #[serde(default)]
     branch: Option<branch::BranchInfo>,
@@ -6391,6 +6898,7 @@ impl TryFrom<RawManifest> for Manifest {
             deletion_snapshot: raw.deletion_snapshot,
             schema: raw.schema,
             retired: raw.retired,
+            reindex_pending: raw.reindex_pending,
             shards: raw.shards,
             branch: raw.branch,
             min_reader_version: raw.min_reader_version,
@@ -6496,6 +7004,7 @@ impl Manifest {
             deletion_snapshot: None,
             schema: None,
             retired: Default::default(),
+            reindex_pending: Default::default(),
             shards: None,
             branch: None,
             min_reader_version: None,
@@ -8317,6 +8826,16 @@ impl SearchQuery {
                         }
                     }
                 },
+                Aggregation::Filter { filter, .. } => filter.for_each_field(add),
+                // The sort keys are read from columns; `_source` comes from
+                // the stored document, so a store-only field may be returned.
+                Aggregation::TopHits { top_hits } => {
+                    for sort in &top_hits.sort {
+                        if sort.field != "_score" && sort.field != "_doc" {
+                            add(&sort.field);
+                        }
+                    }
+                }
                 Aggregation::Nested { nested, .. } => {
                     for (container, _) in nested::container_splits(&nested.path) {
                         add(container);
@@ -8350,6 +8869,45 @@ impl SearchQuery {
         if analysis.unindexed.is_empty() {
             return Ok(());
         }
+        if let Some(field) = self
+            .searched_fields()
+            .iter()
+            .find(|name| !name.is_empty() && !analysis.is_indexed(name))
+        {
+            return Err(unindexed_field_error(field));
+        }
+        if let Some(subqueries) = self.rrf_subqueries() {
+            for subquery in subqueries {
+                subquery.check_indexed(analysis)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reject a query that filters, sorts, aggregates or searches on a
+    /// field some of `manifest`'s segments still hold store-only
+    /// ([`Manifest::reindex_pending`], see [`reindex`]): those segments
+    /// have no postings or column for it, so the answer would silently
+    /// leave out their documents. An `Err` is
+    /// [`KoshaError::ReindexPending`] (HTTP 409).
+    pub fn check_reindex_pending(&self, manifest: &Manifest) -> Result<(), KoshaError> {
+        if manifest.reindex_pending.is_empty() {
+            return Ok(());
+        }
+        let names = self.searched_fields();
+        reindex_pending_error(manifest, names.iter().map(String::as_str))?;
+        if let Some(subqueries) = self.rrf_subqueries() {
+            for subquery in subqueries {
+                subquery.check_reindex_pending(manifest)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Every field this query (not its RRF subqueries) reads postings,
+    /// columns or vectors of: what [`Self::check_indexed`] and
+    /// [`Self::check_reindex_pending`] check.
+    fn searched_fields(&self) -> Vec<String> {
         let mut names: Vec<String> = self.filter_column_fields().into_iter().collect();
         let mut add = |field: &str| names.push(field.to_string());
         for filter in self
@@ -8383,18 +8941,7 @@ impl SearchQuery {
                 filter.for_each_token_field(&mut add);
             }
         }
-        if let Some(field) = names
-            .iter()
-            .find(|name| !name.is_empty() && !analysis.is_indexed(name))
-        {
-            return Err(unindexed_field_error(field));
-        }
-        if let Some(subqueries) = self.rrf_subqueries() {
-            for subquery in subqueries {
-                subquery.check_indexed(analysis)?;
-            }
-        }
-        Ok(())
+        names
     }
 
     /// Whether `field` should be returned with a hit, per
@@ -8442,7 +8989,16 @@ pub fn field_is_excluded(field: &str, excluded: &[String]) -> bool {
     })
 }
 
-fn agg_references_excluded_field<'a>(agg: &'a Aggregation, excluded: &[String]) -> Option<&'a str> {
+fn agg_references_excluded_field(agg: &Aggregation, excluded: &[String]) -> Option<String> {
+    let filter_fields = |clause: &FilterClause| -> Option<String> {
+        let mut hit = None;
+        clause.for_each_field(&mut |f: &str| {
+            if hit.is_none() && field_is_excluded(f, excluded) {
+                hit = Some(f.to_string());
+            }
+        });
+        hit
+    };
     let direct: Vec<&str> = match agg {
         Aggregation::Terms { terms, .. } => vec![terms.field.as_str()],
         Aggregation::Cardinality { cardinality } => vec![cardinality.field.as_str()],
@@ -8462,10 +9018,32 @@ fn agg_references_excluded_field<'a>(agg: &'a Aggregation, excluded: &[String]) 
         Aggregation::Histogram { histogram, .. } => vec![histogram.field.as_str()],
         Aggregation::DateHistogram { date_histogram, .. } => vec![date_histogram.field.as_str()],
         Aggregation::Nested { nested, .. } => vec![nested.path.as_str()],
-        Aggregation::Filters { .. } | Aggregation::ReverseNested { .. } => Vec::new(),
+        Aggregation::Filter { filter, .. } => {
+            if let Some(hit) = filter_fields(filter) {
+                return Some(hit);
+            }
+            Vec::new()
+        }
+        Aggregation::Filters { filters, .. } => {
+            let clauses: Vec<&FilterClause> = match &filters.filters {
+                AggFiltersSpec::Keyed(map) => map.values().collect(),
+                AggFiltersSpec::Anonymous(list) => list.iter().collect(),
+            };
+            if let Some(hit) = clauses.into_iter().find_map(filter_fields) {
+                return Some(hit);
+            }
+            Vec::new()
+        }
+        Aggregation::TopHits { top_hits } => top_hits
+            .sort
+            .iter()
+            .map(|s| s.field.as_str())
+            .filter(|f| *f != "_score" && *f != "_doc")
+            .collect(),
+        Aggregation::ReverseNested { .. } => Vec::new(),
     };
     if let Some(hit) = direct.into_iter().find(|f| field_is_excluded(f, excluded)) {
-        return Some(hit);
+        return Some(hit.to_string());
     }
     if let Some(subs) = agg.sub_aggregations() {
         for sub in subs.values() {
@@ -8591,6 +9169,34 @@ impl SearchQuery {
                         ));
                     }
                 }
+            }
+            // `top_hits` returns stored documents too: they hide the same
+            // fields a hit's `_source` does.
+            fn hide_in_top_hits(agg: &mut Aggregation, excluded: &[String]) {
+                if let Aggregation::TopHits { top_hits } = agg {
+                    for field in excluded {
+                        if !top_hits.source.excludes.iter().any(|e| e == field) {
+                            top_hits.source.excludes.push(field.clone());
+                        }
+                    }
+                }
+                let subs = match agg {
+                    Aggregation::Terms { aggs, .. }
+                    | Aggregation::Composite { aggs, .. }
+                    | Aggregation::Histogram { aggs, .. }
+                    | Aggregation::DateHistogram { aggs, .. }
+                    | Aggregation::Filters { aggs, .. }
+                    | Aggregation::Filter { aggs, .. }
+                    | Aggregation::ReverseNested { aggs, .. }
+                    | Aggregation::Nested { aggs, .. } => aggs.as_mut(),
+                    _ => None,
+                };
+                for sub in subs.into_iter().flat_map(|s| s.values_mut()) {
+                    hide_in_top_hits(sub, excluded);
+                }
+            }
+            for agg in self.aggs.values_mut() {
+                hide_in_top_hits(agg, excluded);
             }
             let target = self.source_excludes.get_or_insert_with(Vec::new);
             for field in excluded {
@@ -9278,6 +9884,18 @@ pub enum KoshaError {
     /// `cjk` for Lindera Chinese/Japanese/Korean tokenizers, #814) that is not
     /// enabled in this binary. Surfaces loudly (HTTP 501 `not_implemented`).
     UnsupportedFeature(String),
+    /// The request filters, sorts, aggregates or searches on a field whose
+    /// indexing was enabled after some of the namespace's segments were
+    /// written, and `segments` of them still hold it store-only
+    /// ([`Manifest::reindex_pending`]): answering would silently leave out
+    /// their documents. Clears once compaction has rewritten them (`POST
+    /// /v1/namespaces/{ns}/reindex` starts that now). Maps to HTTP 409
+    /// `field_reindex_pending`, not retryable: the wait is minutes to
+    /// hours, not a backoff.
+    ReindexPending {
+        field: String,
+        segments: usize,
+    },
 }
 
 impl std::fmt::Display for KoshaError {
@@ -9319,6 +9937,13 @@ impl std::fmt::Display for KoshaError {
                 write!(f, "object store unavailable: {message}")
             }
             Self::UnsupportedFeature(msg) => write!(f, "unsupported feature: {msg}"),
+            Self::ReindexPending { field, segments } => write!(
+                f,
+                "field {field:?} is not yet indexed in {segments} segment(s) written before its \
+                 indexing was enabled; they are rewritten by compaction (POST \
+                 /v1/namespaces/{{ns}}/reindex starts it now), and until then searches on it \
+                 would leave out their documents"
+            ),
         }
     }
 }
@@ -10117,6 +10742,7 @@ mod tests {
             multi_vectors: Vec::new(),
             doc_store_compression: None,
             time_bounds: None,
+            unindexed_fields: Default::default(),
         }
     }
 

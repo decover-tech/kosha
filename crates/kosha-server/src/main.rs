@@ -119,6 +119,7 @@ mod memory;
 mod metrics;
 #[cfg(feature = "migrate")]
 mod migrate;
+mod msearch_cache;
 mod namespace_deletion;
 mod namespace_ivf;
 #[cfg(test)]
@@ -155,6 +156,7 @@ mod schema_rules;
 mod scripted_update;
 #[cfg(test)]
 mod shard_backlog_precheck_tests;
+mod shared_vector_reads;
 #[cfg(all(test, feature = "s3"))]
 mod storage_unavailable_tests;
 #[cfg(all(test, feature = "s3"))]
@@ -213,7 +215,7 @@ use http_routes::{
     internal_segment_response, legacy_route_disabled, route, with_legacy_deprecation,
 };
 #[cfg(feature = "s3")]
-use hydration_budget::{HydrationBudget, OverCeiling, RequestHydration};
+use hydration_budget::{HydrationBudget, RequestHydration};
 use kosha_cache::Cache;
 #[cfg(test)]
 use kosha_core::IndexRequest;
@@ -496,6 +498,14 @@ struct AppState {
     /// `kosha-span-writer` thread so no request (or rayon scoring task)
     /// writes to disk. See [`span_writes`].
     span_writes: Arc<span_writes::SpanWriteQueue>,
+    #[cfg(feature = "s3")]
+    shared_vector_reads: Option<shared_vector_reads::SharedVectorReads>,
+    #[cfg(feature = "s3")]
+    defer_knn_metadata: bool,
+    #[cfg(feature = "s3")]
+    batch_knn_reads: bool,
+    #[cfg(feature = "s3")]
+    batch_exact_reads: bool,
     /// Namespaces waiting for a background flush and publication (#785),
     /// drained by `KOSHA_FLUSH_WORKERS` threads.
     flush_queue: bg_flush::FlushQueue,
@@ -959,6 +969,22 @@ impl Drop for SemaphorePermit<'_> {
     }
 }
 
+struct KnnOffsetStats {
+    segments: usize,
+    bytes: u64,
+    ms: f64,
+}
+
+/// An object a request needed that is larger than its whole hydration
+/// ceiling. The response path also compiles in a local-only build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OverCeiling {
+    /// The object's (or range's) size.
+    pub bytes: u64,
+    /// The request's ceiling (`KOSHA_HYDRATE_REQUEST_MAX_BYTES`).
+    pub ceiling: u64,
+}
+
 /// What one hydration pass actually did: which segments are still
 /// incomplete, and how much this request pulled from S3. Bytes/files count
 /// only this caller's owned fetches — segments another in-flight request
@@ -967,6 +993,8 @@ impl Drop for SemaphorePermit<'_> {
 /// zeroed hydration fields through the same code path.
 #[derive(Default)]
 struct HydrationOutcome {
+    /// Late kNN offset fetches. Bytes are included in bytes_fetched.
+    knn_offsets: Option<KnnOffsetStats>,
     missing: Vec<String>,
     files_fetched: usize,
     bytes_fetched: u64,
@@ -2265,6 +2293,7 @@ pub(crate) fn server_error(context: &str, error: &KoshaError) -> String {
     match error {
         KoshaError::StorageUnavailable { .. } => storage_unavailable(context, error),
         KoshaError::ControlPlane(_) => control_store_unavailable(&format!("{context}: {error}")),
+        KoshaError::ReindexPending { .. } => reindex_pending_response(error),
         KoshaError::Io(io) if fd_limit::is_fd_exhausted(io) => {
             ApiError::new(ErrorCode::Unavailable, format!("{context}: {error}"))
                 .redact(format!(
@@ -3418,6 +3447,12 @@ impl AppState {
         let span_writes = span_writes::SpanWriteQueue::new(
             span_writes::queue_bytes_from_env(),
             span_writes::SPAN_HELD_BYTES,
+        )
+        .with_vector_wait(
+            std::env::var("KOSHA_VECTOR_WRITE_WAIT_MS")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or_default(),
         );
         span_writes.set_ledger(searcher.ledger_account());
         let mut result_cache = ResultCache::new(result_cache_budget());
@@ -3564,6 +3599,29 @@ impl AppState {
             #[cfg(feature = "s3")]
             dict_promotions: doc_spans::PromotionQueue::default(),
             span_writes: Arc::new(span_writes),
+            #[cfg(feature = "s3")]
+            shared_vector_reads: shared_vector_reads::SharedVectorReads::from_env(),
+            #[cfg(feature = "s3")]
+            defer_knn_metadata: matches!(
+                std::env::var("KOSHA_KNN_DEFER_METADATA")
+                    .as_deref()
+                    .map(str::trim),
+                Ok("1" | "true" | "on")
+            ),
+            #[cfg(feature = "s3")]
+            batch_knn_reads: matches!(
+                std::env::var("KOSHA_KNN_BATCH_READS")
+                    .as_deref()
+                    .map(str::trim),
+                Ok("1" | "true" | "on")
+            ),
+            #[cfg(feature = "s3")]
+            batch_exact_reads: matches!(
+                std::env::var("KOSHA_KNN_BATCH_EXACT_READS")
+                    .as_deref()
+                    .map(str::trim),
+                Ok("1" | "true" | "on")
+            ),
             flush_queue: bg_flush::FlushQueue::default(),
             publication_lag: publish_lag::PublicationLag::new(publish_lag::max_lag_from_env()),
             consistency_fallbacks: publish_lag::ThrottledWarn::new(
@@ -8421,7 +8479,16 @@ impl AppState {
         // `None` for warm-up, which reads nothing afterwards.
         search: Option<(&mut SegmentPins<'_>, &kosha_core::Manifest)>,
     ) -> HydrationOutcome {
-        self.hydrate_search_scoring_set(ns, manifest, query, request, search, false, false)
+        self.hydrate_search_scoring_set(
+            ns,
+            manifest,
+            query,
+            request,
+            search,
+            false,
+            false,
+            ScoringNeeds::for_query(query),
+        )
     }
 
     #[cfg(feature = "s3")]
@@ -8438,6 +8505,7 @@ impl AppState {
         // `HydrationOutcome::deferred`, so segments the top-k floor may skip
         // unopened can be left unfetched here.
         lazy_capable: bool,
+        scoring_needs: ScoringNeeds,
     ) -> HydrationOutcome {
         // The query is analyzed per segment with the chains its footer
         // records (#220), layered with any namespace `search_analyzer` /
@@ -8459,7 +8527,6 @@ impl AppState {
         // vector column at all.
         let knn_field = single_vector_knn_field(query);
         let filter_fields = query_filter_fields(query);
-        let scoring_needs = ScoringNeeds::for_query(query);
         let all_seg_paths: Vec<PathBuf> = manifest
             .segments
             .iter()
@@ -10698,63 +10765,102 @@ impl AppState {
         request: &Arc<RequestHydration>,
         rid: &str,
     ) -> (posting_spans::PostingFetchStats, SpanHolds) {
-        let mut stats = posting_spans::PostingFetchStats::default();
+        self.hydrate_span_files([(seg, file, ranges)], request, rid, None)
+    }
+
+    #[cfg(feature = "s3")]
+    fn hydrate_span_files<'a>(
+        &self,
+        reads: impl IntoIterator<Item = (&'a Path, &'a str, &'a [(u64, u64)])>,
+        request: &Arc<RequestHydration>,
+        rid: &str,
+        deadline: Option<Instant>,
+    ) -> (posting_spans::PostingFetchStats, SpanHolds) {
+        let mut total = posting_spans::PostingFetchStats::default();
+        let mut held = SpanHolds::new();
         let Some(ref s3) = self.s3_storage else {
-            return (stats, SpanHolds::new());
+            return (total, held);
         };
-        let Some(rel) = seg
-            .strip_prefix(&self.data_dir)
-            .ok()
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-        else {
-            return (stats, SpanHolds::new());
-        };
+        let files: Vec<_> = reads
+            .into_iter()
+            .filter_map(|(segment_dir, file, ranges)| {
+                let rel = segment_dir
+                    .strip_prefix(&self.data_dir)
+                    .ok()?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                Some(posting_spans::FileSpans {
+                    rel,
+                    segment_dir,
+                    file,
+                    ranges,
+                })
+            })
+            .collect();
         let fetcher = doc_spans::S3RangeFetcher {
             s3,
             concurrency: self.ranged_get_concurrency,
             budget: &self.hydration_budget,
             request,
         };
-        let o = doc_spans::fetch_query_file_spans(
-            &rel,
-            seg,
-            file,
-            ranges,
+        let (outcomes, dispatches) = doc_spans::fetch_query_file_spans(
+            &files,
             self.posting_span_hydrator.coalesce_gap(),
             &fetcher,
             &self.span_writes,
+            self.shared_vector_reads.as_ref().filter(|_| {
+                files
+                    .iter()
+                    .all(|f| f.file != kosha_segment::TIER_TAIL_FILE)
+            }),
+            deadline,
         );
-        stats.rounds = u64::from(o.gets > 0);
-        stats.ranged_gets = o.gets;
-        stats.ranged_bytes = o.bytes;
-        // A failed range of `doc_vectors.bin` (only global rescoring, #381,
-        // asks for those) is NOT retried as the whole file: that is the
-        // full-precision sidecar the codes-only tier exists to keep remote,
-        // as large as the f32 vector index itself (1.9-2.7 GB per compacted
-        // segment on staging). The pass reports the vectors it could not
-        // read as unavailable (and the segment degraded) instead.
-        let error = o.error.as_deref().unwrap_or_default();
-        if o.failed && file == kosha_segment::TIER_TAIL_FILE {
-            eprintln!(
-                "WARN: ranged read of {}/{file} failed ({error}){rid}",
-                seg.display()
-            );
-        } else if o.failed && file != kosha_segment::DOC_VECTORS_FILE {
-            request.note_range_fallback();
-            let (files, bytes) = self.ensure_files_local(&[seg.to_path_buf()], file, request);
-            stats.rounds += 1;
-            stats.whole_files = files as u64;
-            stats.whole_bytes = bytes;
-            log_ranged_fallback(seg, file, 1, error, bytes, rid);
-        } else if o.failed {
-            eprintln!(
-                "WARN: ranged read of {}/{file} failed ({error}); not fetching the whole \
+        total.dispatches = dispatches;
+        for (f, o) in files.into_iter().zip(outcomes) {
+            let seg = f.segment_dir;
+            let file = f.file;
+            // The physical GET counts once. The cold bytes must still fit
+            // every participating request's hydration ceiling.
+            let mut stats = posting_spans::PostingFetchStats {
+                shared_shed: o.shared_bytes > 0 && !request.charge(o.shared_bytes),
+                shared_gets: o.shared_gets,
+                shared_bytes: o.shared_bytes,
+                rounds: u64::from(o.gets > 0),
+                ranged_gets: o.gets,
+                ranged_bytes: o.bytes,
+                ..Default::default()
+            };
+            // A failed range of `doc_vectors.bin` (only global rescoring, #381,
+            // asks for those) is NOT retried as the whole file: that is the
+            // full-precision sidecar the codes-only tier exists to keep remote,
+            // as large as the f32 vector index itself (1.9-2.7 GB per compacted
+            // segment on staging). The pass reports the vectors it could not
+            // read as unavailable (and the segment degraded) instead.
+            let error = o.error.as_deref().unwrap_or_default();
+            if o.failed && file == kosha_segment::TIER_TAIL_FILE {
+                eprintln!(
+                    "WARN: ranged read of {}/{file} failed ({error}){rid}",
+                    seg.display()
+                );
+            } else if o.failed && file != kosha_segment::DOC_VECTORS_FILE {
+                request.note_range_fallback();
+                let (files, bytes) = self.ensure_files_local(&[seg.to_path_buf()], file, request);
+                stats.rounds += 1;
+                stats.whole_files = files as u64;
+                stats.whole_bytes = bytes;
+                log_ranged_fallback(seg, file, 1, error, bytes, rid);
+            } else if o.failed {
+                eprintln!(
+                    "WARN: ranged read of {}/{file} failed ({error}); not fetching the whole \
                  file, its vectors are reported unavailable{rid}",
-                seg.display()
-            );
+                    seg.display()
+                );
+            }
+            total.add(&stats);
+            held.extend([o.held]);
         }
-        self.posting_reads.record(&stats);
-        (stats, o.held)
+        self.posting_reads.record(&total);
+        (total, held)
     }
 
     /// Start the worker threads that write fetched spans into the span cache
@@ -12961,6 +13067,7 @@ fn handle_metrics(state: &AppState, headers: &HashMap<String, String>) -> String
         nvme_evictions: state.cache.eviction_generation(),
         segment_checksum_failures,
         cache_tenants: cache_tenant_samples(state),
+        object_cache: state.searcher.object_cache_stats(),
         decoded_caches: [
             kosha_segment::text_postings_cache_stats(),
             kosha_segment::vector_postings_cache_stats(),
@@ -18099,6 +18206,9 @@ fn delete_in(
                 write_failure(state, ns, "delete error", &e, WriteStage::Append)
                     .render(WriteMode::PLAIN)
             }
+            // A filter on a field some segments still hold store-only
+            // would leave their matching documents undeleted.
+            KoshaError::ReindexPending { .. } => reindex_pending_response(&e),
             e => server_error("delete error", &e),
         })?;
     if let Some(meter) = state.usage.as_ref() {
@@ -18243,7 +18353,7 @@ fn handle_search_post(body: &[u8], state: &AppState) -> String {
 }
 
 fn search_post(body: &[u8], state: &AppState, obs: &SearchObservation) -> String {
-    search_post_in(body, state, obs, None)
+    search_post_in(body, state, obs, None, None)
 }
 
 /// [`search_post`], over `pinned` when a batch search (#730) already took
@@ -18253,6 +18363,7 @@ fn search_post_in(
     state: &AppState,
     obs: &SearchObservation,
     pinned: Option<&unindexed::SearchView>,
+    batch: Option<&msearch_cache::Batch>,
 ) -> String {
     let t_request = Instant::now();
     // Parse the full JSON body that includes namespace alongside SearchQuery fields.
@@ -18586,7 +18697,11 @@ fn search_post_in(
     // Footer-first hydrate: bloom-prune before downloading full segments.
     let t_hydrate = Instant::now();
     #[cfg(feature = "s3")]
-    let mut hydrate = |search_query: &SearchQuery, fused| {
+    let defer_knn_metadata = state.defer_knn_metadata
+        && state.s3_storage.is_some()
+        && kosha_query::can_defer_knn_metadata(search_query);
+    #[cfg(feature = "s3")]
+    let mut hydrate = |search_query: &SearchQuery, fused: bool| {
         // Namespace-level cached hydration verdict (Tier 1 O2): skip
         // `hydrate_segments_for_search` entirely when we've already
         // confirmed — for this `(namespace, manifest_version)` pair — that
@@ -18605,7 +18720,16 @@ fn search_post_in(
         // need one of them; `covers` enforces that per-file-class check
         // instead of trusting a flat "namespace hydrated" bool.
         let needs_filters = query_filter_fields(search_query);
-        let scoring_needs = ScoringNeeds::for_query(search_query);
+        // Token filters need their dictionary and postings before planning.
+        // Loading offsets for one page cannot certify namespace-wide coverage.
+        let scoring_needs = if defer_knn_metadata && !fused {
+            ScoringNeeds {
+                inverted: kosha_query::deferred_knn_reads_inverted(search_query),
+                doc_access: false,
+            }
+        } else {
+            ScoringNeeds::for_query(search_query)
+        };
         let exact_quantized_vectors = fused
             && state.s3_storage.is_some()
             && search_query
@@ -18653,6 +18777,7 @@ fn search_post_in(
                 exact_quantized_vectors,
                 // RRF legs (`fused`) are searched without a segment hydrator.
                 !fused,
+                scoring_needs,
             );
             // Cache what this pass verified: the static scoring set is
             // local for this manifest version, so future warm queries with
@@ -18859,13 +18984,109 @@ fn search_post_in(
     #[cfg(not(feature = "s3"))]
     let vector_fetch: Option<kosha_query::VectorSpanFetch<'_>> = None;
 
+    #[cfg(feature = "s3")]
+    let deadline = admission.expires_at();
+    #[cfg(feature = "s3")]
+    let fetch_batch = |reads: &[kosha_segment::KnnPostingRead]| {
+        let fetch = |reads: &[kosha_segment::KnnPostingRead]| {
+            state.hydrate_span_files(
+                reads.iter().map(|r| {
+                    (
+                        r.segment_dir.as_path(),
+                        r.file.as_str(),
+                        r.ranges.as_slice(),
+                    )
+                }),
+                &hydration_request,
+                &rid,
+                deadline,
+            )
+        };
+        let (stats, held) = match batch {
+            Some(batch) => batch.exact.fetch(reads, &hydration_request, fetch),
+            None => fetch(reads),
+        };
+        let mut totals = vector_fetch_stats.lock().unwrap();
+        // The windows run sequentially, unlike the parallel single-file probes.
+        let rounds = totals.rounds + stats.rounds;
+        totals.add(&stats);
+        totals.rounds = rounds;
+        held
+    };
+
+    // Deferred kNN IDs reuse the regular single-flight fetch, including
+    // offsets validation, legacy full-store fallback and request accounting.
+    #[cfg(feature = "s3")]
+    let offset_fetch = std::sync::OnceLock::new();
+    #[cfg(feature = "s3")]
+    let fetch_offsets = |readers: &[&SegmentReader]| {
+        let started = Instant::now();
+        let paths: Vec<_> = readers
+            .iter()
+            .map(|r| r.segment_dir().to_path_buf())
+            .collect();
+        let footers = paths
+            .iter()
+            .cloned()
+            .zip(readers.iter().map(|r| r.footer()))
+            .collect();
+        let mut outcome = state.ensure_scoring_files_local_inner(
+            &paths,
+            None,
+            &HashMap::new(),
+            &footers,
+            &Default::default(),
+            &hydration_request,
+            true,
+            false,
+            ScoringNeeds {
+                inverted: false,
+                doc_access: true,
+            },
+        );
+        outcome.set_shed(&hydration_request);
+        let failed = outcome.shed || !outcome.missing.is_empty();
+        outcome.knn_offsets = Some(KnnOffsetStats {
+            segments: paths.len(),
+            bytes: outcome.bytes_fetched,
+            ms: started.elapsed().as_secs_f64() * 1e3,
+        });
+        let _ = offset_fetch.set(outcome);
+        if failed {
+            return Err(KoshaError::NotFound(
+                "kNN document offsets unavailable".into(),
+            ));
+        }
+        Ok(())
+    };
+
     // Admission and initial hydration happen on the caller. Only admitted
     // searches enter a lane; queued requests must not park scoring workers.
+    let submitted = Instant::now();
     let scored = query_pool::run_search(|| {
+        let query_pool_wait_ms = submitted.elapsed().as_secs_f64() * 1e3;
         #[cfg(feature = "s3")]
         let doc_store_hydrator: DocStoreHydrator<'_> = Some(&ensure_doc_store);
         #[cfg(not(feature = "s3"))]
         let doc_store_hydrator: DocStoreHydrator<'_> = None;
+        let records = batch
+            .filter(|_| effective_query.knn.is_some())
+            .map(|b| &b.records);
+        #[cfg(feature = "s3")]
+        let knn_hydration = kosha_query::KnnHydration {
+            records,
+            offsets: defer_knn_metadata
+                .then_some(&fetch_offsets as kosha_query::KnnOffsetsHydrator<'_>),
+            exact: (state.batch_exact_reads && state.s3_storage.is_some())
+                .then_some(&fetch_batch as kosha_query::KnnBatchFetch<'_>),
+            postings: (state.batch_knn_reads && state.s3_storage.is_some())
+                .then_some(&fetch_batch as kosha_query::KnnBatchFetch<'_>),
+        };
+        #[cfg(not(feature = "s3"))]
+        let knn_hydration = kosha_query::KnnHydration {
+            records,
+            ..Default::default()
+        };
         #[cfg(feature = "s3")]
         let segment_hydrator: kosha_query::SegmentHydrator<'_> = if deferred.is_some() {
             Some(&hydrate_deferred)
@@ -18874,20 +19095,45 @@ fn search_post_in(
         };
         #[cfg(not(feature = "s3"))]
         let segment_hydrator: kosha_query::SegmentHydrator<'_> = None;
-        state.searcher.search_admitted_with_lazy_segments(
-            &ns,
-            searched,
-            effective_query,
-            tombstones,
-            doc_store_hydrator,
-            vector_fetch,
-            hydration.knn_pruned.as_ref(),
-            (!hydration.count_only_segments.is_empty()).then_some(&hydration.count_only_segments),
-            &resolved_synonyms,
-            admission,
-            segment_hydrator,
-        )
+        state
+            .searcher
+            .search_admitted_with_knn_hydration(
+                &ns,
+                searched,
+                effective_query,
+                tombstones,
+                doc_store_hydrator,
+                vector_fetch,
+                hydration.knn_pruned.as_ref(),
+                (!hydration.count_only_segments.is_empty())
+                    .then_some(&hydration.count_only_segments),
+                &resolved_synonyms,
+                admission,
+                knn_hydration,
+                segment_hydrator,
+            )
+            .map(|(result, mut phases)| {
+                phases.query_pool_wait_ms = query_pool_wait_ms;
+                (result, phases)
+            })
     });
+    #[cfg(feature = "s3")]
+    let hydration = if let Some(late) = offset_fetch.into_inner() {
+        if let Some(response) = hydration_error_response(&late) {
+            state.forget_hydration_verdict(&ns, manifest.version);
+            state.record_shed_search_access(&ns, search_query, &late);
+            return response;
+        }
+        HydrationOutcome {
+            files_fetched: hydration.files_fetched + late.files_fetched,
+            bytes_fetched: hydration.bytes_fetched + late.bytes_fetched,
+            rounds: hydration.rounds + late.rounds,
+            knn_offsets: late.knn_offsets,
+            ..hydration
+        }
+    } else {
+        hydration
+    };
     match scored {
         Ok((mut result, phases)) => {
             // Scoring is done; a reranker round trip must not hold a
@@ -19011,16 +19257,18 @@ fn search_post_in(
             };
             // Before a rerank replaces `result`.
             let knn_degraded = result.knn_degraded_segments.unwrap_or(0);
-            if let Some(response) = knn_shed_response(knn_degraded, shed).or_else(|| {
-                knn_failed_response(
-                    state,
-                    &ns,
-                    manifest.version,
-                    &phases.knn_failed_segments,
-                    &phases.knn_corrupt_segments,
-                    knn_degraded,
-                )
-            }) {
+            if let Some(response) =
+                knn_shed_response(knn_degraded, hydration.vectors.shared_shed, shed).or_else(|| {
+                    knn_failed_response(
+                        state,
+                        &ns,
+                        manifest.version,
+                        &phases.knn_failed_segments,
+                        &phases.knn_corrupt_segments,
+                        knn_degraded,
+                    )
+                })
+            {
                 log_timing(result.total_hits, result.knn_degraded_segments);
                 #[cfg(feature = "s3")]
                 {
@@ -19048,8 +19296,15 @@ fn search_post_in(
                 bm25_stats_ms: phases.bm25_stats_ms,
                 score_ms: phases.score_wall_ms,
                 materialize_ms: phases.materialize_wall_ms,
+                aggregations: phases.aggregations,
                 cached: false,
                 s3_rounds: hydration.s3_rounds(),
+                vector_dispatches: phases.knn_mode.map(|_| hydration.vectors.dispatches),
+                knn_exact_fetch_ms: (phases.knn_exact_local_ms > 0.)
+                    .then_some(phases.knn_exact_fetch_ms),
+                knn_exact_local_ms: (phases.knn_exact_local_ms > 0.)
+                    .then_some(phases.knn_exact_local_ms),
+                knn_rescore_ms: phases.knn_global_rescore.then_some(phases.knn_rescore_ms),
                 s3_bytes: hydration.s3_bytes(),
                 fully_cached: search_fully_cached(&hydration, &phases, knn_degraded),
                 knn_postings: phases.knn_mode.map(|_| phases.knn_postings_probed),
@@ -19949,7 +20204,7 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
             // A kNN shed (429) or failure (503) is logged too, like the
             // search it answers.
             let degraded = result.knn_degraded_segments.unwrap_or(0);
-            let resp = knn_shed_response(degraded, shed)
+            let resp = knn_shed_response(degraded, hydration.vectors.shared_shed, shed)
                 .or_else(|| {
                     knn_failed_response(
                         state,
@@ -20987,9 +21242,28 @@ pub(crate) fn handle_msearch_with_ns(
         queries.len(),
         ViewTiming::of(&view, Some(t_view.elapsed())),
     );
+    let batch = queries
+        .iter()
+        .filter(|q| q.get("knn").is_some_and(|v| v.is_object()))
+        .nth(1)
+        .map(|_| msearch_cache::Batch::default());
     let responses = msearch_fan_out(queries, |query| {
-        msearch_one(query, &scoped_ns, state, &view)
+        msearch_one(query, &scoped_ns, state, &view, batch.as_ref())
     });
+    if let Some(batch) = batch {
+        let (hits, retained, bytes) = batch.records.stats();
+        if search_timing_logged(
+            t_view.elapsed().as_secs_f64() * 1e3,
+            0.0,
+            slow_search_log_ms(),
+        ) {
+            println!(
+                "msearch records: hits={hits} retained={retained} bytes={bytes} norm_hits={}{}",
+                batch.records.norms.hits(),
+                request_id()
+            );
+        }
+    }
     json_ok(&serde_json::json!({ "responses": responses }))
 }
 
@@ -21070,21 +21344,23 @@ fn msearch_one(
     scoped_ns: &str,
     state: &AppState,
     view: &unindexed::SearchView,
+    batch: Option<&msearch_cache::Batch>,
 ) -> serde_json::Value {
-    let response = if query.get("consistency").is_some()
-        || query.get("max_staleness_seconds").is_some()
-    {
-        api_error(
-            ErrorCode::InvalidArgument,
-            "set 'consistency' and 'max_staleness_seconds' on the msearch body: \
+    let response =
+        if query.get("consistency").is_some() || query.get("max_staleness_seconds").is_some() {
+            api_error(
+                ErrorCode::InvalidArgument,
+                "set 'consistency' and 'max_staleness_seconds' on the msearch body: \
              every query of a batch reads one snapshot",
-        )
-    } else {
-        match scope_body_to_namespace(query.clone(), scoped_ns) {
-            Ok(body) => observe_search(state, |obs| search_post_in(&body, state, obs, Some(view))),
-            Err(response) => response,
-        }
-    };
+            )
+        } else {
+            match scope_body_to_namespace(query.clone(), scoped_ns) {
+                Ok(body) => observe_search(state, |obs| {
+                    search_post_in(&body, state, obs, Some(view), batch)
+                }),
+                Err(response) => response,
+            }
+        };
     let status = response
         .split(' ')
         .nth(1)
@@ -21467,6 +21743,159 @@ fn recall_at(ann: &[String], exact: &[String]) -> Option<f64> {
     Some(hits as f64 / exact.len() as f64)
 }
 
+/// `POST /v1/namespaces/{ns}/reindex`: rewrite now the segments that still
+/// hold a field store-only after its indexing was enabled
+/// ([`kosha_core::reindex`]). Searches, sorts, aggregations and deletes on
+/// such a field answer 409 `field_reindex_pending` until none is left; the
+/// compaction scheduler rewrites them first anyway, this starts it at once.
+///
+/// Body (optional): `{"fields": ["meta"], "async": true}`. `fields` limits
+/// the call to those fields: when none of them is pending nothing runs. A
+/// pass rewrites every pending segment, whichever field it is pending for
+/// (one rewrite re-derives all of them). `async` (default `true`; a rewrite
+/// of a large namespace takes as long as compacting it) answers `202` at
+/// once; `false` blocks until the pass is done. Progress shows in
+/// `GET /v1/namespaces/{ns}/stats` (`reindex_pending`, absent once none is
+/// left). A pass runs per shard of a sharded namespace; a shard already
+/// being compacted is reported `already_running` (that pass rewrites the
+/// pending segments first). The answer lists the pending segments per
+/// field before the pass (`reindex_pending`, `segments_pending`).
+fn handle_reindex_with_ns(namespace: &str, tenant: &str, body: &[u8], state: &AppState) -> String {
+    let req: serde_json::Value = if body.iter().all(u8::is_ascii_whitespace) {
+        serde_json::json!({})
+    } else {
+        match serde_json::from_slice(body) {
+            Ok(v @ serde_json::Value::Object(_)) => v,
+            Ok(_) => {
+                return api_error(ErrorCode::InvalidArgument, "the body must be a JSON object")
+            }
+            Err(e) => return api_error(ErrorCode::InvalidArgument, &format!("invalid JSON: {e}")),
+        }
+    };
+    let fields: Option<std::collections::BTreeSet<String>> = match req.get("fields") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::Array(items)) => {
+            let mut fields = std::collections::BTreeSet::new();
+            for item in items {
+                match item.as_str() {
+                    Some(name) if !name.is_empty() => {
+                        fields.insert(name.to_string());
+                    }
+                    _ => {
+                        return ApiError::new(
+                            ErrorCode::InvalidArgument,
+                            "'fields' must be a list of field names",
+                        )
+                        .detail("field", "fields")
+                        .into_raw()
+                    }
+                }
+            }
+            Some(fields)
+        }
+        Some(_) => {
+            return ApiError::new(
+                ErrorCode::InvalidArgument,
+                "'fields' must be a list of field names",
+            )
+            .detail("field", "fields")
+            .into_raw()
+        }
+    };
+    let run_async = match req.get("async") {
+        None | Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(_) => {
+            return ApiError::new(ErrorCode::InvalidArgument, "'async' must be a boolean")
+                .detail("field", "async")
+                .into_raw()
+        }
+    };
+    if state.role == role::Role::Indexer {
+        state.indexer_follow_all();
+    }
+    let root = NamespaceId(tenant_namespace(tenant, namespace));
+    if state.indexer.manifest_version(&root).is_none() {
+        return namespace_not_found(namespace);
+    }
+    let targets: Vec<NamespaceId> = match state.indexer.shard_count(&root) {
+        Some(shards) => kosha_core::sharding::shard_namespaces(&root, shards),
+        None => vec![root.clone()],
+    };
+    let mut pending_by_field: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut segments_pending = 0usize;
+    let mut passes = Vec::new();
+    let mut started = false;
+    for (shard, target) in targets.iter().enumerate() {
+        let Some(manifest) = state.indexer.manifest_cloned(target) else {
+            continue;
+        };
+        let counts: std::collections::BTreeMap<String, usize> = manifest
+            .reindex_pending_counts()
+            .into_iter()
+            .filter(|(field, _)| fields.as_ref().is_none_or(|f| f.contains(field)))
+            .collect();
+        if counts.is_empty() {
+            continue;
+        }
+        for (field, count) in &counts {
+            *pending_by_field.entry(field.clone()).or_default() += count;
+        }
+        let pending = manifest.reindex_pending_segments().len();
+        segments_pending += pending;
+        drop(manifest);
+        let opts = compact_options(state, kosha_write::CompactMode::Tiered, None, None);
+        let mut pass = match compact_one(
+            state,
+            target,
+            kosha_write::CompactMode::Tiered,
+            opts,
+            run_async,
+        ) {
+            Ok(pass) => {
+                started = true;
+                pass
+            }
+            // Another pass holds the namespace (a scheduled one, or a
+            // compaction on another pod): it takes the pending segments
+            // first, so there is nothing to add.
+            Err(response) if response.starts_with("HTTP/1.1 409") => {
+                serde_json::json!({ "state": "already_running" })
+            }
+            Err(response) => return response,
+        };
+        // The job itself is polled on the admin surface; a tenant follows
+        // the namespace's stats instead.
+        if let Some(pass) = pass.as_object_mut() {
+            pass.remove("namespace");
+            pass.remove("status_url");
+        }
+        pass["segments_pending"] = serde_json::json!(pending);
+        if targets.len() > 1 {
+            pass["shard"] = serde_json::json!(shard);
+        }
+        passes.push(pass);
+    }
+    println!(
+        "reindex: ns={} segments_pending={segments_pending} fields={:?} passes={} async={run_async}",
+        root.0,
+        pending_by_field,
+        passes.len()
+    );
+    let body = serde_json::json!({
+        "namespace": namespace,
+        "reindex_pending": pending_by_field,
+        "segments_pending": segments_pending,
+        "passes": passes,
+        "status_url": format!("/v1/namespaces/{namespace}/stats"),
+    });
+    if run_async && started {
+        json_accepted(&body)
+    } else {
+        json_ok(&body)
+    }
+}
+
 fn handle_hint_cache_warm(namespace: &str, tenant: &str, state: &AppState) -> String {
     let ns = NamespaceId(tenant_namespace(tenant, namespace));
     let status = match state.hint_cache_warm(&ns) {
@@ -21589,6 +22018,13 @@ fn handle_namespace_stats(namespace: &str, tenant: &str, state: &AppState) -> St
         "version": manifest.version,
         "manifest_version": manifest.version,
     });
+    // Segments still holding a field store-only after its indexing was
+    // enabled (`kosha_core::reindex`): searches on it answer 409 until
+    // compaction has rewritten them. Absent when there are none.
+    let reindex_pending = manifest.reindex_pending_counts();
+    if !reindex_pending.is_empty() {
+        body["reindex_pending"] = serde_json::json!(reindex_pending);
+    }
     if let Some(manifest) = state.indexer.manifest_shared(&root_id) {
         body["pinning"] = pinning_json(
             &root_id,
@@ -24093,6 +24529,10 @@ fn compaction_pass_with(
         // A group of segments with no live document only drops them: it
         // reads nothing, and a tiered pass goes on to its live group.
         let drops_only = plan.drops_only(&manifest);
+        // A group of reindex-pending segments (`kosha_core::reindex`): the
+        // pass goes on until none is left, whatever its mode, since
+        // searches on their pending fields are refused until then.
+        let rewrites_pending = plan.rewrites_pending(&manifest);
         // Reserve the group's estimated peak memory before hydrating it, in
         // arrival order: wait for other groups, trim a group larger than the
         // budget, or run an oversized group's smallest merge with no other
@@ -24450,6 +24890,7 @@ fn compaction_pass_with(
         on_group(&outcome);
 
         if !drops_only
+            && !rewrites_pending
             && (opts.mode != kosha_write::CompactMode::Full
                 || opts.policy.max_merged_segment_bytes == 0)
         {
@@ -25302,8 +25743,12 @@ fn post_scoring_shed_response(request: &RequestHydration, error: &KoshaError) ->
 /// would serve the partial page as complete, and neither the backend nor the
 /// Python client reads `knn_degraded_segments`. Other skips (a segment of
 /// another embedding model) stay a 200 that reports them.
-fn knn_shed_response(degraded: u32, shed: Option<(String, Option<OverCeiling>)>) -> Option<String> {
-    let (reason, over_ceiling) = shed.filter(|_| degraded > 0)?;
+fn knn_shed_response(
+    degraded: u32,
+    shared_shed: bool,
+    shed: Option<(String, Option<OverCeiling>)>,
+) -> Option<String> {
+    let (reason, over_ceiling) = shed.filter(|_| degraded > 0 || shared_shed)?;
     eprintln!(
         "WARN: search shed: kNN skipped {degraded} segment(s): {reason}{}",
         request_id()
@@ -25547,7 +25992,9 @@ fn log_search_timing(
         + hydrate_ms
         + queue_ms
         + phases.admit_wall_ms
-        + phases.bm25_stats_ms
+        + phases.query_pool_wait_ms
+        // Hybrid requests run planning and corpus stats concurrently.
+        + phases.bm25_stats_ms.max(phases.knn_plan_ms)
         + phases.score_wall_ms
         + phases.materialize_wall_ms
         + phases.knn_rescore_ms;
@@ -25617,6 +26064,26 @@ fn search_timing_line(
     } else {
         String::new()
     };
+    if phases.knn_exact_local_ms > 0. {
+        knn_rescore.push_str(&format!(
+            " knn_exact_candidate_worker_us={} knn_exact_range_worker_us={} knn_exact_windows={} knn_exact_ranges={} knn_exact_fetch_ms={:.1} knn_exact_local_ms={:.1}",
+            phases.knn_exact_candidate_us, phases.knn_exact_range_us,
+            phases.knn_exact_windows, phases.knn_exact_ranges, phases.knn_exact_fetch_ms, phases.knn_exact_local_ms
+        ));
+    }
+    if let Some(offsets) = &hydration.knn_offsets {
+        knn_rescore.push_str(&format!(
+            " knn_offset_segments={} knn_offset_bytes={} knn_offset_ms={:.1}",
+            offsets.segments, offsets.bytes, offsets.ms
+        ));
+    }
+    if hydration.vectors.shared_gets > 0 {
+        knn_rescore.push_str(&format!(
+            " vector_shared_gets={} vector_shared_kb={:.1}",
+            hydration.vectors.shared_gets,
+            hydration.vectors.shared_bytes as f64 / 1024.0
+        ));
+    }
     // Per-segment path counters (#381, `KOSHA_KNN_RESCORE_STATS`, or with
     // the flag above): quantized segments probed there, and how many of
     // them returned unrescored estimates.
@@ -25633,13 +26100,15 @@ fn search_timing_line(
     // decode and dot, each summed across scoring threads.
     if phases.knn_mode.is_some() {
         knn_rescore.push_str(&format!(
-            " knn_read_ms={:.1} knn_decode_ms={:.1} knn_dot_ms={:.1} knn_rank_ms={:.2} knn_postings_cached={} knn_vectors={}",
+            " knn_read_ms={:.1} knn_decode_ms={:.1} knn_dot_ms={:.1} knn_rank_ms={:.2} knn_postings_cached={} knn_vectors={} knn_compact_scans={} knn_compact_builds={}",
             phases.knn_read_ms, phases.knn_decode_ms, phases.knn_dot_ms, phases.knn_rank_ms, phases.knn_postings_cached,
-            phases.knn_vectors_scored,
+            phases.knn_vectors_scored, phases.knn_compact_scans, phases.knn_compact_builds,
         ));
     }
-    // Only while the experimental #384 bound stop is on.
-    if phases.knn_mode.is_some() && kosha_segment::knn_bound_stop_alpha().is_some() {
+    // Include certified skips even with the experimental #384 stop off.
+    if phases.knn_mode.is_some()
+        && (phases.knn_bound_skips != 0 || kosha_segment::knn_bound_stop_alpha().is_some())
+    {
         knn_rescore.push_str(&format!(" knn_bound_skips={}", phases.knn_bound_skips));
     }
     if phases.knn_segments_pruned > 0 {
@@ -25660,6 +26129,19 @@ fn search_timing_line(
             phases.segments_opened_no_filter_match
         ));
     }
+    let agg = phases.aggregations;
+    if !agg.is_empty() {
+        knn_rescore.push_str(&format!(
+            " agg_collect_total_ms={:.2} agg_merge_ms={:.2} agg_replay_ms={:.2} \
+             agg_render_ms={:.2} top_hits_fetch_ms={:.2} top_hits_fetched={} agg_summary_hits={} agg_summary_builds={} agg_summary_bypasses={}",
+            agg.collect_total_ms,
+            agg.merge_ms,
+            agg.replay_ms,
+            agg.render_ms,
+            agg.top_hits_fetch_ms,
+            agg.top_hits_fetched, agg.summary_hits, agg.summary_builds, agg.summary_bypasses
+        ));
+    }
     if view.shared {
         knn_rescore.push_str(" view=shared");
     }
@@ -25668,13 +26150,13 @@ fn search_timing_line(
     format!(
         "search timing: ns={} total_ms={:.1} wall_ms={:.1} view_ms={:.1} \
          publication_wait_ms={:.1} hydrate_ms={:.1} hydrate_files={} \
-         hydrate_mb={:.1} queue_ms={:.1} admit_ms={:.1} bm25_stats={} bm25_stats_ms={:.2} \
+         hydrate_mb={:.1} queue_ms={:.1} query_pool_wait_ms={:.1} admit_ms={:.1} bm25_stats={} bm25_stats_ms={:.2} \
          score_ms={:.1} materialize_ms={:.1} opens_cold={} opens_cached={} \
          open_total_ms={:.1} knn_postings={} knn_segments={} knn_centroids={} knn_plan_ms={:.1} knn_plan_exact_centroids={} knn_mode={} knn_exact_vectors={} \
          knn_filtered={} knn_degraded={} hits={} page_gets={} \
          page_ranged_kb={:.1} page_whole_files={} page_whole_mb={:.1} s3_rounds={} \
          s3_bytes={} postings_gets={} postings_ranged_kb={:.1} postings_whole_files={} \
-         postings_whole_mb={:.1} vector_gets={} vector_ranged_kb={:.1} \
+         postings_whole_mb={:.1} vector_gets={} vector_dispatches={} vector_ranged_kb={:.1} \
          vector_whole_files={} wand_segments_considered={} wand_segments_scored={} \
          wand_segments_skipped={} wand_segments_no_terms={} wand_ceiling_opens={}{}{}{}{}{}",
         ns.0,
@@ -25686,6 +26168,7 @@ fn search_timing_line(
         hydration.files_fetched,
         hydration.bytes_fetched as f64 / (1024.0 * 1024.0),
         queue_ms,
+        phases.query_pool_wait_ms,
         phases.admit_wall_ms,
         phases.bm25_stats.as_str(),
         phases.bm25_stats_ms,
@@ -25717,6 +26200,7 @@ fn search_timing_line(
         hydration.postings.whole_files,
         hydration.postings.whole_bytes as f64 / (1024.0 * 1024.0),
         hydration.vectors.ranged_gets,
+        hydration.vectors.dispatches,
         hydration.vectors.ranged_bytes as f64 / 1024.0,
         hydration.vectors.whole_files,
         // The namespace-wide top-k floor (#248): segments it was used
@@ -25777,6 +26261,20 @@ fn log_rerank(ns: &NamespaceId, call: &kosha_query::rerank::RerankCall) {
     );
 }
 
+/// The 409 `field_reindex_pending` for [`KoshaError::ReindexPending`]: a
+/// request naming a field some segments still hold store-only
+/// (`kosha_core::reindex`). `details.field` and `details.segments_pending`
+/// say which and how many are left.
+fn reindex_pending_response(e: &KoshaError) -> String {
+    let mut error = ApiError::new(ErrorCode::FieldReindexPending, e.to_string());
+    if let KoshaError::ReindexPending { field, segments } = e {
+        error = error
+            .detail("field", field.as_str())
+            .detail("segments_pending", *segments as u64);
+    }
+    error.into_raw()
+}
+
 /// Map a search failure onto its error code, every `KoshaError` variant
 /// explicitly (#350): load-shedding (`KoshaError::Overloaded`, see
 /// `kosha_query::MemoryLedger`) is a retryable 429; a control-store outage
@@ -25821,6 +26319,7 @@ fn search_error_response(e: &KoshaError) -> String {
         }
         KoshaError::NotFound(_) => api_error(ErrorCode::NotFound, &e.to_string()),
         KoshaError::UnsupportedFeature(_) => api_error(ErrorCode::NotImplemented, &e.to_string()),
+        KoshaError::ReindexPending { .. } => reindex_pending_response(e),
         // Internal I/O, serde and segment text (local paths among it) goes
         // to the log keyed by request id, never to the caller (ADR-350 §b).
         KoshaError::SegmentNotFound(_)
@@ -29704,7 +30203,7 @@ mod tests {
             serde_json::json!({"buckets": [
                 {"key": "read", "doc_count": 4, "p": {"values": {"50.0": 25.0}}},
                 {"key": "write", "doc_count": 2, "p": {"values": {"50.0": 200.0}}},
-            ]}),
+            ], "doc_count_error_upper_bound": 0, "sum_other_doc_count": 0}),
             "{v}"
         );
 
@@ -31137,6 +31636,7 @@ mod tests {
             doc_store_compression: None,
             time_bounds: None,
             inverted_prefix_index: false,
+            unindexed_fields: Default::default(),
         };
         let mut query: SearchQuery = serde_json::from_str(
             r#"{"query_text": "contract breach", "filter": {"term": {"matter": "m1"}}}"#,
@@ -33025,12 +33525,45 @@ mod tests {
         assert!(search_timing_logged(0.3, 0.4, all));
     }
 
+    #[test]
+    fn search_timing_line_reports_vector_skips_and_compact_scans() {
+        let phases = kosha_query::SearchPhaseStats {
+            knn_mode: Some(kosha_query::KnnMode::Ann),
+            knn_bound_skips: 48,
+            knn_compact_scans: 12,
+            knn_compact_builds: 3,
+            ..Default::default()
+        };
+        let line = search_timing_line(
+            &NamespaceId("ns".into()),
+            &HydrationOutcome::default(),
+            ViewTiming::default(),
+            0.0,
+            0.0,
+            &phases,
+            3,
+            None,
+            1.0,
+            1.0,
+        );
+        assert!(line.contains(" knn_bound_skips=48"), "{line}");
+        assert!(
+            line.contains(" knn_compact_scans=12 knn_compact_builds=3"),
+            "{line}"
+        );
+    }
+
     /// The top-k floor's segment counts (#248) ride at the end of the
     /// fixed part of the `search timing:` line, after the fields it
     /// already had, so a parser of the old line still reads it.
     #[test]
     fn search_timing_line_reports_topk_segment_counts() {
         let phases = kosha_query::SearchPhaseStats {
+            aggregations: kosha_query::AggregationTimings {
+                collect_total_ms: 7.25,
+                merge_ms: 3.5,
+                ..Default::default()
+            },
             wand_segments_considered: 41,
             wand_segments_scored: 1,
             wand_segments_skipped: 38,
@@ -33054,6 +33587,8 @@ mod tests {
             line.starts_with("search timing: ns=ns total_ms=1.0 "),
             "{line}"
         );
+        assert!(line.contains("agg_collect_total_ms=7.25 agg_merge_ms=3.50"));
+        assert!(line.contains("top_hits_fetch_ms=0.00 top_hits_fetched=0"));
         let tail = " vector_whole_files=0 wand_segments_considered=41 wand_segments_scored=1 \
                     wand_segments_skipped=38 wand_segments_no_terms=2 wand_ceiling_opens=7";
         assert!(line.contains(tail), "{line}");
@@ -34001,6 +34536,7 @@ mod tests {
             doc_store_compression: None,
             time_bounds: None,
             inverted_prefix_index: false,
+            unindexed_fields: Default::default(),
         }
     }
 
@@ -34512,9 +35048,13 @@ mod tests {
     /// 429; a skip without a shed stays a 200.
     #[test]
     fn knn_answer_skipping_a_segment_after_a_shed_is_a_429() {
-        assert!(knn_shed_response(0, Some(("x".into(), None))).is_none());
-        assert!(knn_shed_response(2, None).is_none());
-        let shed = knn_shed_response(1, Some(("waited".into(), None))).unwrap();
+        assert!(knn_shed_response(0, false, Some(("x".into(), None))).is_none());
+        // A peer can publish all needed spans even if our own charge
+        // failed. Do not serve the page over budget.
+        let shared = knn_shed_response(0, true, Some(("shared".into(), None))).unwrap();
+        assert!(shared.starts_with("HTTP/1.1 429"));
+        assert!(knn_shed_response(2, false, None).is_none());
+        let shed = knn_shed_response(1, false, Some(("waited".into(), None))).unwrap();
         assert!(shed.starts_with("HTTP/1.1 429"), "{shed}");
         assert_eq!(
             body_of(&shed)["details"]["reason"],
@@ -34524,7 +35064,7 @@ mod tests {
             bytes: 2,
             ceiling: 1,
         };
-        let refused = knn_shed_response(1, Some(("over".into(), Some(over)))).unwrap();
+        let refused = knn_shed_response(1, false, Some(("over".into(), Some(over)))).unwrap();
         assert_eq!(
             body_of(&refused)["details"]["reason"],
             "query_exceeds_hydration_ceiling"
@@ -36377,6 +36917,584 @@ mod tests {
     // segments it actually needed, understating counts by up to 80% until
     // the pod was restarted (which drops the in-memory cache — the only
     // reason it ever "recovered").
+
+    #[cfg(feature = "s3")]
+    fn deferred_knn_body(ns: &str) -> serde_json::Value {
+        serde_json::json!({
+            "namespace": ns, "query_text": "", "max_results": 1, "no_cache": true,
+            "source_includes": ["text"],
+            "knn": {"field":"emb", "vector":[1.0, 0.0], "k":1, "num_candidates":100,
+                "filter":{"term":{"scope":"live"}}}
+        })
+    }
+
+    #[cfg(feature = "s3")]
+    fn deferred_knn_page(state: &AppState, body: &serde_json::Value) -> serde_json::Value {
+        let response = handle_search_post(body.to_string().as_bytes(), state);
+        assert_eq!(status_of(&response), 200, "{response}");
+        let result: serde_json::Value =
+            serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(result["knn_degraded_segments"].as_u64().unwrap_or(0), 0);
+        result
+    }
+
+    #[cfg(feature = "s3")]
+    #[test]
+    fn deferred_knn_offsets_only_load_winners_and_do_not_certify_lexical_files() {
+        let seq = std::cell::Cell::new(0);
+        let ns = "late-ids";
+        let (s3, mut state, manifest, _) = single_flight_node(
+            ns,
+            |w| w,
+            |i| {
+                let batch = seq.get() / 6;
+                seq.set(seq.get() + 1);
+                vec![
+                    Field::keyword("scope", "live"),
+                    Field::text("text", "contract"),
+                    Field::vector("emb", vec![1.0, (10 * batch + i) as f32]),
+                ]
+            },
+        );
+        state.defer_knn_metadata = true;
+        let mut body = deferred_knn_body(ns);
+        // An unfiltered search can populate a namespace-wide verdict.
+        body["knn"].as_object_mut().unwrap().remove("filter");
+        let result = deferred_knn_page(&state, &body);
+        assert_eq!(result["results"][0]["doc_id"], "d0-0");
+        let gets = s3.gets.lock().unwrap().clone();
+        assert!(!gets.iter().any(|k| k.contains("/inverted.")), "{gets:?}");
+        assert_eq!(
+            gets.iter()
+                .filter(|k| k.ends_with("doc_store.offsets"))
+                .count(),
+            1,
+            "{gets:?}"
+        );
+        assert!(!gets
+            .iter()
+            .any(|k| k.contains(&manifest.segments[1].segment_id.0) && k.contains("doc_store.")));
+        let verdicts = state.completed_hydrations.lock().unwrap();
+        let verdict = &verdicts[&(ns.into(), manifest.version)];
+        assert!(!verdict.doc_access_verified && !verdict.inverted_verified);
+        drop(verdicts);
+        let again = deferred_knn_page(&state, &body);
+        assert_eq!(again["results"], result["results"]);
+        assert_eq!(
+            s3.gets
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|k| k.ends_with("doc_store.offsets"))
+                .count(),
+            1
+        );
+        // Reverse the ranking on the warm scoring set. The missing second
+        // sidecar is still charged against the original request limit.
+        let mut reverse = body.clone();
+        reverse["knn"]["vector"] = serde_json::json!([-1.0, 1.0]);
+        let limit = state.hydrate_request_max_bytes;
+        state.hydrate_request_max_bytes = 1;
+        let shed = handle_search_post(reverse.to_string().as_bytes(), &state);
+        assert_eq!(status_of(&shed), 429, "{shed}");
+        state.hydrate_request_max_bytes = limit;
+        assert_eq!(
+            deferred_knn_page(&state, &reverse)["results"][0]["doc_id"],
+            "d1-5"
+        );
+        let lexical = serde_json::json!({"namespace": ns, "query_text":"contract", "max_results": 20, "no_cache":true});
+        assert_eq!(
+            deferred_knn_page(&state, &lexical)["results"]
+                .as_array()
+                .unwrap()
+                .len(),
+            12
+        );
+    }
+
+    #[cfg(feature = "s3")]
+    #[test]
+    fn deferred_knn_page_fetches_only_competitive_ids_and_preserves_totals() {
+        let ns = "late-page-depth";
+        let seq = std::cell::Cell::new(0);
+        let (s3, mut state, _, _) = single_flight_node(
+            ns,
+            |w| w,
+            |_| {
+                let i = seq.get();
+                seq.set(i + 1);
+                vec![
+                    Field::keyword("scope", "live"),
+                    Field::text("text", "contract"),
+                    Field::vector("emb", vec![1.0, i as f32]),
+                ]
+            },
+        );
+        state.defer_knn_metadata = true;
+        let mut body = deferred_knn_body(ns);
+        body["knn"]["k"] = serde_json::json!(10);
+        body["from"] = serde_json::json!(10);
+        let empty = deferred_knn_page(&state, &body);
+        assert_eq!(empty["total_hits"], 10);
+        assert_eq!(empty["results"], serde_json::json!([]));
+        assert!(!s3
+            .gets
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|key| key.ends_with("doc_store.offsets")));
+        body["from"] = serde_json::json!(1);
+        let page = deferred_knn_page(&state, &body);
+        assert_eq!(page["total_hits"], 10);
+        assert_eq!(page["results"][0]["doc_id"], "d0-1");
+        assert_eq!(
+            s3.gets
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|key| key.ends_with("doc_store.offsets"))
+                .count(),
+            1
+        );
+        body["from"] = serde_json::json!(7);
+        let later = deferred_knn_page(&state, &body);
+        assert_eq!(later["results"][0]["doc_id"], "d1-1");
+        assert_eq!(later["total_hits"], 10);
+    }
+
+    #[cfg(feature = "s3")]
+    #[test]
+    fn deferred_knn_offsets_keep_boundary_ties_and_fall_back_on_missing_sidecars() {
+        let ns = "late-ids-ties";
+        let (s3, mut state, manifest, _) = single_flight_node(
+            ns,
+            |w| w,
+            |i| {
+                vec![
+                    Field::keyword("scope", "live"),
+                    Field::vector("emb", vec![1.0, i as f32]),
+                ]
+            },
+        );
+        state.defer_knn_metadata = true;
+        let path = manifest.segment_dir(
+            &s3.root,
+            &NamespaceId(ns.into()),
+            &manifest.segments[0].segment_id,
+        );
+        fs::remove_file(path.join("doc_store.offsets")).unwrap();
+        let body = deferred_knn_body(ns);
+        let result = deferred_knn_page(&state, &body);
+        assert_eq!(result["results"][0]["doc_id"], "d0-0");
+        assert_eq!(
+            s3.gets
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|k| k.ends_with("doc_store.offsets"))
+                .count(),
+            2
+        );
+        fs::remove_file(path.join("doc_store.bin")).unwrap();
+        let mut cold = crate::doc_store_fallback_tests::cold_node(&s3, ns, manifest);
+        cold.defer_knn_metadata = true;
+        let error = handle_search_post(body.to_string().as_bytes(), &cold);
+        assert_eq!(status_of(&error), 503, "{error}");
+    }
+
+    /// Cold control versus deferred metadata. Keep the vectors sparse in
+    /// every segment, so a filter bloom alone cannot avoid any segment.
+    #[cfg(feature = "s3")]
+    #[test]
+    fn deferred_knn_cold_bytes_and_page_match() {
+        compare_cold_knn(32, 4, 32, 2, false);
+    }
+
+    #[cfg(feature = "s3")]
+    #[test]
+    #[ignore = "large synthetic cold object-store benchmark"]
+    fn bench_deferred_knn_many_segments() {
+        // Use 1536 to match the original vector payload, or 2 for the
+        // small fixture used by the deferred-metadata benchmark.
+        let dim = std::env::var("KOSHA_BENCH_VECTOR_DIM")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(2);
+        assert!((2..=1536).contains(&dim));
+        compare_cold_knn(776, 60, 41_452, dim, false);
+    }
+
+    #[cfg(feature = "s3")]
+    #[test]
+    fn exact_batch_matches_cold_held_and_warm_pages() {
+        compare_cold_knn(12, 4, 384, 768, true);
+    }
+
+    #[cfg(feature = "s3")]
+    #[test]
+    fn deferred_knn_token_filter_loads_postings_and_only_winning_offsets() {
+        let ns = "late-ids-tokens";
+        let seq = std::cell::Cell::new(0);
+        let (s3, mut state, manifest, _) = single_flight_node(
+            ns,
+            |w| w,
+            |i| {
+                let batch = seq.get() / 6;
+                seq.set(seq.get() + 1);
+                vec![
+                    Field::keyword("scope", "live"),
+                    Field::text("text", if i == 1 { "contract" } else { "other" }),
+                    Field::vector("emb", vec![1.0, (10 * batch + i) as f32]),
+                ]
+            },
+        );
+        let mut body = deferred_knn_body(ns);
+        let token = serde_json::json!({"contains_tokens":{"field":"text","tokens":["contract"]}});
+        body["filter"] = token.clone();
+        let mut eager = crate::doc_store_fallback_tests::cold_node(&s3, ns, manifest.clone());
+        for node in [&mut eager, &mut state] {
+            node.searcher = Searcher::new(node.data_dir.clone())
+                .with_knn_exact_policy(0, 1.0)
+                .with_knn_exact_cost_model(false)
+                .with_knn_filtered_global_rescore(true);
+        }
+        eager.defer_knn_metadata = false;
+        let control = deferred_knn_page(&eager, &body);
+        assert_eq!(control["results"][0]["doc_id"], "d0-1");
+        s3.gets.lock().unwrap().clear();
+
+        state.defer_knn_metadata = true;
+        let result = deferred_knn_page(&state, &body);
+        assert_eq!(result["knn_mode"], "ann");
+        assert_eq!(result["results"], control["results"]);
+        assert!(s3
+            .gets
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|k| k.contains("/inverted.")));
+        assert_eq!(s3.gets_ending_with("/doc_store.offsets").len(), 1);
+
+        // The warm token-filter pass must not certify the losing segment's
+        // offsets. An ID inside the same filter requires them before scoring.
+        body["filter"] = serde_json::json!({"bool":{"must":[
+            token, {"ids":{"values":["d1-1"]}}
+        ]}});
+        let by_id = deferred_knn_page(&state, &body);
+        assert_eq!(by_id["results"][0]["doc_id"], "d1-1");
+        assert_eq!(s3.gets_ending_with("/doc_store.offsets").len(), 2);
+    }
+
+    #[cfg(feature = "s3")]
+    #[test]
+    #[ignore = "95-segment synthetic filtered kNN comparison"]
+    fn exact_batch_comparison() {
+        for candidates in [12_834, 7_277] {
+            compare_cold_knn(95, 60, candidates, 768, true);
+        }
+    }
+
+    #[cfg(feature = "s3")]
+    fn compare_cold_knn(segments: usize, k: usize, vectors: usize, dim: usize, exact: bool) {
+        use crate::doc_store_fallback_tests::{cold_node, temp_dir, FakeS3};
+        let sparse = exact && segments > 64 && std::env::var_os("KOSHA_BENCH_SPARSE").is_some();
+        let ns = "late-ids-compare";
+        let bucket = temp_dir(ns);
+        let mut manifest = kosha_core::Manifest::empty(1);
+        for batch in 0..segments {
+            let id = kosha_core::SegmentId(format!("s{batch:03}"));
+            let mut w = kosha_segment::SegmentWriter::new(id.clone(), bucket.join(ns).join(&id.0))
+                .with_filters_write_version(2)
+                .with_vector_store_mode(kosha_segment::VectorStoreMode::Sidecar);
+            for i in 0..256 {
+                let rank = i * segments + batch;
+                let mut fields = vec![
+                    Field::text("text", format!("document {batch} entry {i}")),
+                    Field::keyword("scope", if rank < vectors { "live" } else { "other" }),
+                ];
+                if exact && segments <= 64 {
+                    fields.push(Field::keyword(
+                        "subset",
+                        if batch % 2 == 0 || i < 24 {
+                            "yes"
+                        } else {
+                            "no"
+                        },
+                    ));
+                }
+                if rank < vectors {
+                    let mut embedding = vec![0.001; dim];
+                    embedding[0] = 1.0;
+                    // Exercise equal scores across segments as well.
+                    let score_rank = if exact && segments <= 64 {
+                        rank / 2
+                    } else {
+                        rank
+                    };
+                    embedding[1] = score_rank as f32 * 0.02;
+                    fields.push(Field::vector("emb", embedding));
+                }
+                w.add_document(DocumentId(format!("{batch:016x}-{i:016x}")), fields);
+                // More than 64 KiB of rejected vectors between groups defeats
+                // run coalescing, creating thousands of reads across 95 segments.
+                if sparse && rank < vectors && (i + 1) % (if vectors > 10_000 { 4 } else { 3 }) == 0
+                {
+                    for gap in 0..=(64 << 10) / (dim * 4) {
+                        w.add_document(
+                            DocumentId(format!("skip-{batch}-{i}-{gap}")),
+                            vec![
+                                Field::keyword("scope", "other"),
+                                Field::vector("emb", vec![0.1; dim]),
+                            ],
+                        );
+                    }
+                }
+            }
+            let footer = w.finalize(Default::default()).unwrap();
+            manifest.segments.push(kosha_core::ManifestEntry {
+                segment_id: id.clone(),
+                doc_count: footer.doc_count,
+                size_bytes: None,
+                time_bounds: None,
+                inverted_prefix_index: footer.inverted_prefix_index,
+                key_bounds: None,
+                arrival: None,
+                level: None,
+                row_ids: None,
+            });
+            manifest.segment_footers.insert(id, Arc::new(footer));
+        }
+        let s3 = FakeS3::start(bucket);
+        if segments > 64 {
+            let ms = std::env::var("KOSHA_BENCH_S3_LATENCY_MS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            *s3.latency.lock().unwrap() = Duration::from_millis(ms);
+        }
+        let mut body = deferred_knn_body(ns);
+        let mut query = vec![0.0; dim];
+        query[0] = 1.0;
+        body["knn"]["vector"] = query.into();
+        body["max_results"] = (k - 1).into();
+        body["knn"]["k"] = k.into();
+        body["knn"]["num_candidates"] = (10 * k).into();
+        body["from"] = 1.into();
+        body["timings"] = true.into();
+        if sparse {
+            let group = |batch: bool| {
+                let mut state = cold_node(&s3, ns, manifest.clone());
+                state.dashboard = dashboard::Dashboard::new(true);
+                state.batch_exact_reads = batch;
+                state.shared_vector_reads = Some(Default::default());
+                state.defer_knn_metadata = true;
+                state.searcher = Searcher::new(state.data_dir.clone())
+                    .with_knn_exact_policy(20_000, 1.0)
+                    .with_knn_exact_max_bytes(1)
+                    .with_knn_adaptive_exact_max_bytes(96 << 20)
+                    .with_knn_exact_cost_model(false)
+                    .with_rrf_shortlist_hydration_limit(1 << 30, 64 << 10);
+                s3.gets.lock().unwrap().clear();
+                let phrasings = if vectors > 10_000 { 2 } else { 3 };
+                let start = Instant::now();
+                let pages = std::thread::scope(|scope| {
+                    let tasks: Vec<_> = (0..phrasings)
+                        .map(|i| {
+                            let mut q = body.clone();
+                            q["knn"]["vector"][1] = (0.1 * i as f64).into();
+                            let state = &state;
+                            scope.spawn(move || deferred_knn_page(state, &q))
+                        })
+                        .collect();
+                    tasks
+                        .into_iter()
+                        .map(|t| t.join().unwrap())
+                        .collect::<Vec<_>>()
+                });
+                let elapsed = start.elapsed();
+                let gets = s3.gets_ending_with("/doc_vectors.bin").len();
+                let dispatches: Vec<_> = pages
+                    .iter()
+                    .map(|p| p["timings"]["vector_dispatches"].as_u64().unwrap())
+                    .collect();
+                eprintln!("sparse candidates={vectors} phrasings={phrasings} batch={batch} sidecar_gets={gets} dispatches={dispatches:?} elapsed_ms={}",elapsed.as_millis());
+                for page in &pages {
+                    assert_eq!(page["knn_mode"], "exact");
+                    assert_eq!(page["timings"]["knn_exact_local_ms"].is_number(), batch);
+                }
+                let _ = std::fs::remove_dir_all(&state.data_dir);
+                pages
+                    .into_iter()
+                    .map(|mut p| p["results"].take())
+                    .collect::<Vec<_>>()
+            };
+            let control = group(false);
+            assert_eq!(control, group(true));
+            let _ = std::fs::remove_dir_all(&s3.root);
+            return;
+        }
+        let run = |defer: bool, batch: bool| {
+            let mut state = cold_node(&s3, ns, manifest.clone());
+            state.batch_knn_reads = batch && !exact;
+            state.batch_exact_reads = batch && exact;
+            if batch && !defer {
+                state.span_writes = Arc::new(span_writes::SpanWriteQueue::new(0, 1 << 24));
+                state.shared_vector_reads = Some(Default::default());
+            }
+            state.defer_knn_metadata = defer;
+            state.dashboard = dashboard::Dashboard::new(true);
+            state.searcher = Searcher::new(state.data_dir.clone())
+                .with_knn_exact_policy(if exact { 20_000 } else { 0 }, 1.0)
+                .with_knn_exact_max_bytes(0)
+                .with_knn_exact_cost_model(false)
+                .with_rrf_shortlist_hydration_limit(1 << 30, 64 << 10)
+                .with_knn_filtered_global_rescore(true);
+            s3.gets.lock().unwrap().clear();
+            let result = deferred_knn_page(&state, &body);
+            let bytes = result["timings"]["s3_bytes"].as_u64().unwrap();
+            let offsets = s3.gets_ending_with("/doc_store.offsets").len();
+            let gets = s3.gets.lock().unwrap().len();
+            let vector_gets = s3.gets_ending_with("/vector.idx").len();
+            let dispatches = result["timings"]["vector_dispatches"].as_u64().unwrap() as usize;
+            eprintln!("defer={defer} batch={batch} segments={segments} dim={dim} bytes={bytes} gets={gets} offsets={offsets} vector_gets={vector_gets} dispatches={dispatches} rescore_ms={} ms={}", result["timings"]["knn_rescore_ms"], result["timings"]["total_ms"]);
+            if exact {
+                let sidecar = s3.gets_ending_with("/doc_vectors.bin").len();
+                eprintln!("exact candidates={vectors} sidecar_gets={sidecar} score_ms={} fetch_ms={} local_ms={}", result["timings"]["score_ms"],result["timings"]["knn_exact_fetch_ms"],result["timings"]["knn_exact_local_ms"]);
+                assert_eq!(vector_gets, 0);
+                assert!(sidecar >= segments);
+                assert_eq!(result["timings"]["knn_exact_local_ms"].is_number(), batch);
+            } else {
+                assert_eq!(vector_gets, segments);
+            }
+            assert_eq!(
+                dispatches,
+                if batch && exact {
+                    let per_window = (32 << 20) / (vectors.div_ceil(segments) * dim * 4);
+                    segments.div_ceil(per_window.min(256))
+                } else if batch {
+                    segments.div_ceil(64)
+                } else {
+                    segments
+                }
+            );
+            if !exact {
+                assert_eq!(offsets, if defer { k } else { segments });
+            }
+            assert_eq!(result["total_hits"], k);
+            assert_eq!(result["results"].as_array().unwrap().len(), k - 1);
+            if batch && defer {
+                let repeat = deferred_knn_page(&state, &body);
+                assert_eq!(repeat["results"], result["results"]);
+                assert_eq!(repeat["timings"]["vector_dispatches"], 0);
+                assert_eq!(s3.gets_ending_with("/vector.idx").len(), vector_gets);
+                if exact && segments <= 64 {
+                    // Two different embeddings use the same pinned sidecar
+                    // entries. All document norms should be reused even
+                    // though the second embedding changes the winning page.
+                    let view = state
+                        .search_view(&NamespaceId(ns.into()), state.default_consistency(), None)
+                        .unwrap()
+                        .unwrap();
+                    let shared = msearch_cache::Batch::default();
+                    let sibling = |q: &serde_json::Value| {
+                        let mut q = q.clone();
+                        q.as_object_mut().unwrap().remove("namespace");
+                        let response = msearch_one(&q, ns, &state, &view, Some(&shared));
+                        assert_eq!(response["status"], 200, "{response}");
+                        response["result"]["results"].clone()
+                    };
+                    assert_eq!(sibling(&body), result["results"]);
+                    let mut other = body.clone();
+                    other["knn"]["vector"][1] = 0.5.into();
+                    let second = sibling(&other);
+                    assert_ne!(second, result["results"]);
+                    assert_eq!(second, deferred_knn_page(&state, &other)["results"]);
+                    assert_eq!(shared.records.norms.hits(), vectors as u64);
+                }
+                if exact {
+                    let mut none = body.clone();
+                    none["knn"]["filter"]["term"]["scope"] = "absent".into();
+                    let empty = deferred_knn_page(&state, &none);
+                    assert_eq!(empty["total_hits"], 0);
+                    assert_eq!(empty["timings"]["vector_dispatches"], 0);
+                }
+            }
+            let _ = std::fs::remove_dir_all(&state.data_dir);
+            (result["results"].clone(), bytes)
+        };
+        if exact && segments <= 64 {
+            let mixed = |batch| {
+                let mut state = cold_node(&s3, ns, manifest.clone());
+                state.dashboard = dashboard::Dashboard::new(true);
+                state.batch_exact_reads = batch;
+                state.batch_knn_reads = true;
+                state.defer_knn_metadata = true;
+                state.searcher = Searcher::new(state.data_dir.clone())
+                    .with_knn_exact_policy(24, 1.0)
+                    .with_knn_exact_max_bytes(0)
+                    .with_knn_exact_cost_model(false)
+                    .with_knn_filtered_global_rescore(true);
+                let mut q = body.clone();
+                q["filter"] = serde_json::json!({"term":{"subset":"yes"}});
+                let result = deferred_knn_page(&state, &q);
+                assert_eq!(result["knn_mode"], "mixed");
+                assert_eq!(result["timings"]["knn_exact_local_ms"].is_number(), batch);
+                let _ = std::fs::remove_dir_all(&state.data_dir);
+                result["results"].clone()
+            };
+            assert_eq!(mixed(false), mixed(true));
+
+            // Phrase filters need the inverted index up front. They must
+            // still batch sparse sidecar ranges after candidate selection.
+            let phrase = |batch: bool, defer: bool| {
+                let mut state = cold_node(&s3, ns, manifest.clone());
+                state.dashboard = dashboard::Dashboard::new(true);
+                state.batch_exact_reads = batch;
+                state.defer_knn_metadata = defer;
+                state.searcher = Searcher::new(state.data_dir.clone())
+                    .with_knn_exact_policy(20_000, 1.0)
+                    .with_knn_exact_max_bytes(0)
+                    .with_knn_exact_cost_model(false);
+                let mut q = body.clone();
+                // Pick a slot beyond the range cached with the sidecar header.
+                q["knn"]["filter"] = serde_json::json!({"bool":{"must":[
+                    {"term":{"scope":"live"}},
+                    {"contains_token_sequence":{"field":"text","tokens":["entry","30"]}}
+                ]}});
+                s3.gets.lock().unwrap().clear();
+                let page = deferred_knn_page(&state, &q);
+                assert_eq!(page["knn_mode"], "exact");
+                assert_eq!(page["total_hits"], k);
+                assert_eq!(page["timings"]["knn_exact_local_ms"].is_number(), batch);
+                assert_eq!(
+                    page["timings"]["vector_dispatches"],
+                    if batch { 1 } else { segments }
+                );
+                let expected = if defer { k } else { segments };
+                assert_eq!(s3.gets_ending_with("/doc_store.offsets").len(), expected);
+                assert_eq!(deferred_knn_page(&state, &q)["results"], page["results"]);
+                assert_eq!(s3.gets_ending_with("/doc_store.offsets").len(), expected);
+                let _ = std::fs::remove_dir_all(&state.data_dir);
+                page["results"].clone()
+            };
+            let eager = phrase(false, false);
+            assert_eq!(phrase(false, true), eager);
+            assert_eq!(phrase(true, true), eager);
+        }
+        let (control, before) = run(false, false);
+        let (deferred, after) = run(true, false);
+        let (batched, batched_bytes) = run(true, true);
+        assert_eq!(control, deferred);
+        assert_eq!(batched, deferred);
+        assert_eq!(batched_bytes, after);
+        if segments <= 64 {
+            let (held_page, held_bytes) = run(false, true);
+            assert_eq!(held_page, control);
+            assert_eq!(held_bytes, before);
+        }
+        assert!(after < before, "{after} >= {before}");
+        let _ = std::fs::remove_dir_all(&s3.root);
+    }
 
     #[cfg(feature = "s3")]
     #[test]
@@ -41054,6 +42172,7 @@ mod tests {
             doc_store_compression: None,
             time_bounds: None,
             inverted_prefix_index: false,
+            unindexed_fields: Default::default(),
         };
         // Deliberately unsorted input: S3 listing order must not leak into
         // the rebuilt manifest.
@@ -43425,6 +44544,48 @@ mod tests {
         );
     }
 
+    #[test]
+    fn rewarm_precomputes_the_new_segments_overview() {
+        let _legacy = auth::override_legacy_policy(true, "");
+        let shared = shared_store();
+        let ingest = warm_ingest(&shared, &["hot"]);
+        let ns = seed_segments(&ingest, "hot", 2);
+        let mut pod = warm_query_replica(&shared);
+        pod.warmup_namespaces = vec![ns.0.clone()];
+        let storage = MirrorStorage::new(&ingest.data_dir, &pod.data_dir, &scratch_dir("overview"));
+        copy_tree(&ingest.data_dir.join("test"), &pod.data_dir.join("test"));
+        assert!(search_hits(&pod, &ns.0).contains("\"total_hits\":2"));
+        assert!(pod.run_rewarm_tick(&storage).is_none());
+        let q: SearchQuery = serde_json::from_value(serde_json::json!({
+            "query_text":"", "filter":{"match_all":{}}, "max_results":0,
+            "aggs":{
+                "documents":{"cardinality":{"field":"title"}},
+                "types":{"terms":{"field":"title"},"aggs":{"docs":{"cardinality":{"field":"title"}}}}
+            }
+        })).unwrap();
+        let run = || {
+            let m = pod.indexer.manifest_shared(&ns).unwrap();
+            pod.searcher.search_with_stats(&ns, &m, &q, None).unwrap()
+        };
+        assert_eq!(run().1.aggregations.summary_builds, 2);
+        index_one(&ingest, &ns.0, "late");
+        route(
+            "POST /flush HTTP/1.1\r\n",
+            &HashMap::new(),
+            br#"{"namespace":"hot"}"#,
+            "test",
+            &ingest,
+        );
+        // The mirror only knows scoring files. Supply the new filter file
+        // locally, as the S3 background hydration step would.
+        copy_tree(&ingest.data_dir.join("test"), &pod.data_dir.join("test"));
+        pod.run_rewarm_tick(&storage).expect("manifest grew");
+        let (result, stats) = run();
+        assert_eq!(result.total_hits, 3);
+        assert_eq!(stats.aggregations.summary_hits, 3);
+        assert_eq!(stats.aggregations.summary_builds, 0);
+    }
+
     /// Acceptance (a): after a compaction publishes, the re-warm poll on a
     /// query pod installs the new manifest and makes the merged segment's
     /// files local — for a namespace that is hot from traffic, with no
@@ -45447,6 +46608,456 @@ mod tests {
         assert_eq!(status_of(&resp), 400, "{resp}");
     }
 
+    /// A document whose `meta` keyword holds a JSON array of objects (a
+    /// container `nested` aggregations and `meta.*` filters read).
+    fn meta_doc(id: &str, meta: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({"documents": [{"id": id, "fields": [
+            {"name": "body", "field_type": "Text", "value": "report"},
+            {"name": "meta", "field_type": "Keyword", "value": meta.to_string()},
+        ]}]})
+    }
+
+    /// The searches that read `meta`, each refused while some segment
+    /// holds it store-only: a nested aggregation, a filter on a leaf, a
+    /// sort and a terms aggregation on the container.
+    fn meta_searches() -> Vec<serde_json::Value> {
+        vec![
+            serde_json::json!({"query_text": "", "filter": {"match_all": {}}, "aggs": {"m": {
+                "nested": {"path": "meta"},
+                "aggs": {"tags": {"terms": {"field": "meta.tag"}}}}}}),
+            serde_json::json!({"query_text": "", "filter": {"term": {"meta.tag": "b"}}}),
+            serde_json::json!({"query_text": "report", "sort": [{"meta": {"order": "asc"}}]}),
+            serde_json::json!({"query_text": "", "filter": {"match_all": {}},
+                "aggs": {"t": {"terms": {"field": "meta"}}}}),
+        ]
+    }
+
+    /// The exact answer over d1-d3 once nothing is pending: four elements,
+    /// tags a and b twice each, n summing to 11; `meta.tag: b` matches d1
+    /// and d3.
+    fn assert_meta_aggs_exact(state: &AppState, ns: &str) {
+        let resp = v1(
+            state,
+            "acme",
+            &format!("POST /v1/namespaces/{ns}/search"),
+            serde_json::json!({"query_text": "", "filter": {"match_all": {}}, "aggs": {"m": {
+                "nested": {"path": "meta"},
+                "aggs": {"tags": {"terms": {"field": "meta.tag"}},
+                         "n": {"sum": {"field": "meta.n"}}}}}}),
+        );
+        assert_eq!(status_of(&resp), 200, "{resp}");
+        let aggs = &body_of(&resp)["aggregations"]["m"];
+        assert_eq!(aggs["doc_count"], 4, "{aggs}");
+        assert_eq!(aggs["n"]["value"], 11.0, "{aggs}");
+        let mut tags: Vec<(String, u64)> = aggs["tags"]["buckets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| {
+                (
+                    b["key"].as_str().unwrap().to_string(),
+                    b["doc_count"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        tags.sort();
+        assert_eq!(tags, vec![("a".into(), 2), ("b".into(), 2)], "{aggs}");
+        let resp = v1(
+            state,
+            "acme",
+            &format!("POST /v1/namespaces/{ns}/search"),
+            serde_json::json!({"query_text": "", "filter": {"term": {"meta.tag": "b"}}}),
+        );
+        assert_eq!(status_of(&resp), 200, "{resp}");
+        assert_eq!(body_of(&resp)["total_hits"], 2, "{resp}");
+    }
+
+    /// Writes d1 and d2 (one flush each) with `meta` store-only, then
+    /// enables indexing on it: both segments are reindex-pending.
+    fn flip_meta_to_indexed(state: &AppState, ns: &str) {
+        let ok = |resp: String| {
+            assert_eq!(status_of(&resp), 200, "{resp}");
+            body_of(&resp)
+        };
+        let at = |action: &str| format!("POST /v1/namespaces/{ns}/{action}");
+        ok(v1(
+            state,
+            "acme",
+            &at("schema"),
+            serde_json::json!({"fields": {"meta": {"indexed": false}}}),
+        ));
+        ok(v1(
+            state,
+            "acme",
+            &at("documents"),
+            meta_doc(
+                "d1",
+                serde_json::json!([{"tag": "a", "n": 1}, {"tag": "b", "n": 2}]),
+            ),
+        ));
+        ok(v1(state, "acme", &at("flush"), serde_json::json!({})));
+        ok(v1(
+            state,
+            "acme",
+            &at("documents"),
+            meta_doc("d2", serde_json::json!([{"tag": "a", "n": 3}])),
+        ));
+        ok(v1(state, "acme", &at("flush"), serde_json::json!({})));
+        let flipped = ok(v1(
+            state,
+            "acme",
+            &at("schema"),
+            serde_json::json!({"fields": {"meta": {"indexed": true}}}),
+        ));
+        let changes = flipped["changes"].to_string();
+        assert!(changes.contains("indexing_changed"), "{flipped}");
+        assert!(changes.contains("reindex"), "{flipped}");
+    }
+
+    /// Enabling indexing on a store-only JSON container: until the segments
+    /// written before are rewritten, every search, batch search and delete
+    /// naming it is a 409 `field_reindex_pending` (not a silent undercount);
+    /// documents written afterwards are indexed; `POST .../reindex`
+    /// rewrites the old segments, after which the nested aggregation and
+    /// the leaf filter are exact and stats show nothing pending.
+    #[test]
+    fn enabling_indexing_refuses_queries_until_reindexed() {
+        let state = test_state();
+        flip_meta_to_indexed(&state, "re");
+        let search =
+            |body: serde_json::Value| v1(&state, "acme", "POST /v1/namespaces/re/search", body);
+        for body in meta_searches() {
+            let resp = search(body.clone());
+            assert_eq!(status_of(&resp), 409, "{body}: {resp}");
+            let err = body_of(&resp);
+            assert_eq!(err["code"], "field_reindex_pending", "{resp}");
+            assert_eq!(err["retryable"], false, "{resp}");
+            assert_eq!(err["details"]["field"], "meta", "{resp}");
+            assert_eq!(err["details"]["segments_pending"], 2, "{resp}");
+        }
+        // A search that does not name the field is answered.
+        let resp = search(serde_json::json!({"query_text": "report"}));
+        assert_eq!(status_of(&resp), 200, "{resp}");
+        assert_eq!(body_of(&resp)["total_hits"], 2, "{resp}");
+        // Batch search: per query.
+        let resp = v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/re/msearch",
+            serde_json::json!({"queries": [
+                {"query_text": "report"},
+                {"query_text": "", "filter": {"term": {"meta.tag": "a"}}},
+            ]}),
+        );
+        assert_eq!(status_of(&resp), 200, "{resp}");
+        let items = body_of(&resp)["responses"].clone();
+        assert_eq!(items[0]["status"], 200, "{items}");
+        assert_eq!(items[1]["status"], 409, "{items}");
+        assert_eq!(
+            items[1]["error"]["code"], "field_reindex_pending",
+            "{items}"
+        );
+        // Delete by query: refused, nothing deleted.
+        let resp = v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/re/delete",
+            serde_json::json!({"filter": {"term": {"meta.tag": "a"}}}),
+        );
+        assert_eq!(status_of(&resp), 409, "{resp}");
+        assert_eq!(body_of(&resp)["code"], "field_reindex_pending", "{resp}");
+
+        let stats = v1(
+            &state,
+            "acme",
+            "GET /v1/namespaces/re/stats",
+            serde_json::Value::Null,
+        );
+        assert_eq!(
+            body_of(&stats)["reindex_pending"],
+            serde_json::json!({"meta": 2})
+        );
+
+        // Written after the flip: indexed, not pending.
+        v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/re/documents",
+            meta_doc("d3", serde_json::json!([{"tag": "b", "n": 5}])),
+        );
+        v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/re/flush",
+            serde_json::json!({}),
+        );
+        let manifest = state
+            .indexer
+            .manifest_cloned(&NamespaceId("acme/re".into()))
+            .unwrap();
+        assert_eq!(manifest.segments.len(), 3);
+        assert_eq!(manifest.reindex_pending_counts().get("meta"), Some(&2));
+
+        // `fields` naming nothing pending: nothing runs.
+        let resp = v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/re/reindex",
+            serde_json::json!({"fields": ["body"], "async": false}),
+        );
+        assert_eq!(status_of(&resp), 200, "{resp}");
+        assert_eq!(body_of(&resp)["passes"], serde_json::json!([]), "{resp}");
+        assert_eq!(body_of(&resp)["segments_pending"], 0, "{resp}");
+        for bad in [
+            serde_json::json!({"fields": "meta"}),
+            serde_json::json!({"fields": [1]}),
+            serde_json::json!({"async": "no"}),
+            serde_json::json!([]),
+        ] {
+            let resp = v1(
+                &state,
+                "acme",
+                "POST /v1/namespaces/re/reindex",
+                bad.clone(),
+            );
+            assert_eq!(status_of(&resp), 400, "{bad}: {resp}");
+        }
+        let resp = v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/missing/reindex",
+            serde_json::Value::Null,
+        );
+        assert_eq!(status_of(&resp), 404, "{resp}");
+
+        let resp = v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/re/reindex",
+            serde_json::json!({"fields": ["meta"], "async": false}),
+        );
+        assert_eq!(status_of(&resp), 200, "{resp}");
+        let body = body_of(&resp);
+        assert_eq!(
+            body["reindex_pending"],
+            serde_json::json!({"meta": 2}),
+            "{body}"
+        );
+        assert_eq!(body["segments_pending"], 2, "{body}");
+        assert_eq!(body["passes"][0]["merged"], true, "{body}");
+
+        let manifest = state
+            .indexer
+            .manifest_cloned(&NamespaceId("acme/re".into()))
+            .unwrap();
+        assert!(
+            manifest.reindex_pending.is_empty(),
+            "{:?}",
+            manifest.reindex_pending
+        );
+        assert_eq!(manifest.min_reader_version, None);
+        let stats = v1(
+            &state,
+            "acme",
+            "GET /v1/namespaces/re/stats",
+            serde_json::Value::Null,
+        );
+        assert!(body_of(&stats).get("reindex_pending").is_none(), "{stats}");
+        assert_meta_aggs_exact(&state, "re");
+        for body in meta_searches() {
+            let resp = search(body.clone());
+            assert_eq!(status_of(&resp), 200, "{body}: {resp}");
+        }
+        // Nothing pending: a reindex runs nothing.
+        let resp = v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/re/reindex",
+            serde_json::Value::Null,
+        );
+        assert_eq!(status_of(&resp), 200, "{resp}");
+        assert_eq!(body_of(&resp)["passes"], serde_json::json!([]), "{resp}");
+    }
+
+    /// A scheduled tiered compaction pass rewrites pending segments first,
+    /// and goes on until none is left, even where its ordinary trigger
+    /// would merge nothing.
+    #[test]
+    fn a_tiered_pass_rewrites_every_pending_segment() {
+        let state = test_state();
+        flip_meta_to_indexed(&state, "tp");
+        v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/tp/documents",
+            meta_doc("d3", serde_json::json!([{"tag": "b", "n": 5}])),
+        );
+        v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/tp/flush",
+            serde_json::json!({}),
+        );
+        let ns = NamespaceId("acme/tp".into());
+        let policy = kosha_write::CompactionPolicy {
+            max_segments_per_merge: 1,
+            ..state.indexer.compaction_policy().clone()
+        };
+        assert!(kosha_write::needs_compaction(
+            &state.indexer.manifest_cloned(&ns).unwrap(),
+            &policy
+        ));
+        let opts = kosha_write::CompactOptions::tiered(policy.clone());
+        let outcome = compaction_pass(&state, &ns, opts, "test-job").unwrap();
+        // One pending segment per group (the cap is 1): two groups.
+        assert_eq!(outcome.groups, 2, "{outcome:?}");
+        let manifest = state.indexer.manifest_cloned(&ns).unwrap();
+        assert!(manifest.reindex_pending.is_empty());
+        assert_eq!(manifest.segments.len(), 3);
+        assert!(!kosha_write::needs_compaction(&manifest, &policy));
+        assert_meta_aggs_exact(&state, "tp");
+    }
+
+    /// The same on a sharded namespace: each shard lists its own segments,
+    /// the 409 counts them over all shards, and a reindex runs a pass per
+    /// shard.
+    #[test]
+    fn reindex_pending_on_a_sharded_namespace() {
+        let state = test_state();
+        shard_v1(
+            &state,
+            "POST /v1/namespaces/sh/shards",
+            serde_json::json!({"shards": 2}),
+        );
+        flip_meta_to_indexed(&state, "sh");
+        v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/sh/documents",
+            meta_doc("d3", serde_json::json!([{"tag": "b", "n": 5}])),
+        );
+        v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/sh/flush",
+            serde_json::json!({}),
+        );
+        let root = NamespaceId("acme/sh".into());
+        let shards = kosha_core::sharding::shard_namespaces(&root, 2);
+        let pending: usize = shards
+            .iter()
+            .map(|shard| {
+                state
+                    .indexer
+                    .manifest_cloned(shard)
+                    .unwrap()
+                    .reindex_pending_counts()
+                    .get("meta")
+                    .copied()
+                    .unwrap_or(0)
+            })
+            .sum();
+        assert!(pending >= 1, "d1 and d2 were written before the flip");
+        let resp = v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/sh/search",
+            serde_json::json!({"query_text": "", "filter": {"term": {"meta.tag": "a"}}}),
+        );
+        assert_eq!(status_of(&resp), 409, "{resp}");
+        assert_eq!(
+            body_of(&resp)["details"]["segments_pending"],
+            pending,
+            "{resp}"
+        );
+        let stats = v1(
+            &state,
+            "acme",
+            "GET /v1/namespaces/sh/stats",
+            serde_json::Value::Null,
+        );
+        assert_eq!(
+            body_of(&stats)["reindex_pending"],
+            serde_json::json!({"meta": pending}),
+            "{stats}"
+        );
+
+        let resp = v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/sh/reindex",
+            serde_json::json!({"async": false}),
+        );
+        assert_eq!(status_of(&resp), 200, "{resp}");
+        let body = body_of(&resp);
+        assert_eq!(body["segments_pending"], pending, "{body}");
+        for pass in body["passes"].as_array().unwrap() {
+            assert!(pass["shard"].is_u64(), "{body}");
+        }
+        for shard in &shards {
+            assert!(state
+                .indexer
+                .manifest_cloned(shard)
+                .unwrap()
+                .reindex_pending
+                .is_empty());
+        }
+        assert_meta_aggs_exact(&state, "sh");
+    }
+
+    /// store-only -> indexed -> store-only leaves nothing pending: the
+    /// field is a 400 store-only again, and the manifest carries no list
+    /// and no raised reader version.
+    #[test]
+    fn flipping_back_to_store_only_leaves_nothing_pending() {
+        let state = test_state();
+        flip_meta_to_indexed(&state, "fb");
+        let resp = v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/fb/schema",
+            serde_json::json!({"fields": {"meta": {"indexed": false}}}),
+        );
+        assert_eq!(status_of(&resp), 200, "{resp}");
+        let manifest = state
+            .indexer
+            .manifest_cloned(&NamespaceId("acme/fb".into()))
+            .unwrap();
+        assert!(manifest.reindex_pending.is_empty());
+        assert_eq!(manifest.min_reader_version, None);
+        let stats = v1(
+            &state,
+            "acme",
+            "GET /v1/namespaces/fb/stats",
+            serde_json::Value::Null,
+        );
+        assert!(body_of(&stats).get("reindex_pending").is_none(), "{stats}");
+        let resp = v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/fb/search",
+            serde_json::json!({"query_text": "", "filter": {"term": {"meta.tag": "a"}}}),
+        );
+        assert_eq!(status_of(&resp), 400, "{resp}");
+        assert!(resp.contains("store-only"), "{resp}");
+        // Removing the store-only field from the schema enables indexing
+        // too: pending again.
+        let resp = v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/fb/schema",
+            serde_json::json!({"fields": {}}),
+        );
+        assert_eq!(status_of(&resp), 200, "{resp}");
+        let resp = v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/fb/search",
+            serde_json::json!({"query_text": "", "filter": {"term": {"meta.tag": "a"}}}),
+        );
+        assert_eq!(status_of(&resp), 409, "{resp}");
+    }
+
     /// #730: a batch search answers in input order with per-query errors
     /// and matches the single searches.
     #[test]
@@ -45518,6 +47129,70 @@ mod tests {
             serde_json::json!({"queries": [{"query_text": "x"}]}),
         );
         assert_eq!(status_of(&missing), 404, "{missing}");
+    }
+
+    #[test]
+    fn msearch_vector_records_keep_sibling_filters_scores_and_fields_independent() {
+        let state = test_state();
+        let row = |id: &str, vector: &str| {
+            serde_json::json!({"id": id, "fields": [
+                {"name": "emb", "field_type": "Vector", "value": vector},
+                {"name": "group", "field_type": "Keyword", "value": id},
+                {"name": "body", "field_type": "Text", "value": format!("body {id}")},
+            ]})
+        };
+        shard_v1(
+            &state,
+            "POST /v1/namespaces/msvec/documents",
+            serde_json::json!({"documents":[row("a", "[1,0]"),row("b", "[0,1]")]}),
+        );
+        shard_v1(
+            &state,
+            "POST /v1/namespaces/msvec/flush",
+            serde_json::json!({}),
+        );
+        let query = |vector: [f32; 2], field: &str| {
+            serde_json::json!({
+                "knn":{"field":"emb","vector":vector,"k":2,"num_candidates":10},
+                "query_text":"","source_includes":[field],"max_results":2,"no_cache":true
+            })
+        };
+        let a = query([1., 0.], "body");
+        let mut b = query([0., 1.], "group");
+        b["knn"]["filter"] = serde_json::json!({"term":{"group":"a"}});
+        let c = query([0., 1.], "emb");
+        let scoped = tenant_namespace("acme", "msvec");
+        let ns = NamespaceId(scoped.clone());
+        let view = state
+            .search_view(&ns, state.default_consistency(), None)
+            .unwrap()
+            .unwrap();
+        let cache = msearch_cache::Batch::default();
+        let single =
+            |q: &serde_json::Value| shard_v1(&state, "POST /v1/namespaces/msvec/search", q.clone());
+        let sibling = |q: &serde_json::Value| msearch_one(q, &scoped, &state, &view, Some(&cache));
+        // Run once in sequence to prove reuse independent of thread scheduling.
+        for q in [&a, &b] {
+            let item = sibling(q);
+            assert_eq!(item["status"], 200, "{item}");
+            assert_eq!(item["result"]["results"], single(q)["results"]);
+        }
+        let (hits, retained, _) = cache.records.stats();
+        assert_eq!((hits, retained), (1, 2));
+        assert_eq!(sibling(&c)["result"]["results"], single(&c)["results"]);
+        // Exercise real concurrent fanout, including a malformed item.
+        let batch = shard_v1(
+            &state,
+            "POST /v1/namespaces/msvec/msearch",
+            serde_json::json!({"queries":[a,b,c,"invalid"]}),
+        );
+        for (i, q) in [&a, &b, &c].into_iter().enumerate() {
+            assert_eq!(
+                batch["responses"][i]["result"]["results"],
+                single(q)["results"]
+            );
+        }
+        assert_eq!(batch["responses"][3]["status"], 400);
     }
 
     /// #730: a batch of N searches takes N qps tokens.
@@ -46262,6 +47937,7 @@ mod tests {
                 ranged_bytes: 20,
                 whole_files: 1,
                 whole_bytes: 300,
+                ..Default::default()
             },
             page: doc_spans::PageFetchStats {
                 rounds: 1,

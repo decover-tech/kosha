@@ -31,7 +31,9 @@
 //!    span's write is dropped and counted, and the span stays readable only
 //!    while the fetching request holds it (the returned hold). It never
 //!    counts as cached, so no other request skips a fetch because of it; a
-//!    later request fetches it again.
+//!    later request fetches it again. If that exact range overflows again,
+//!    a writer can rescue the second hold when capacity opens. These
+//!    spans count as cached only once the file lands.
 //! 3. **Inline**: with both full the span is written on the calling thread,
 //!    as before this module. That is backpressure at a point where the disk
 //!    is far behind; it keeps memory bounded by the two caps, and avoids a
@@ -51,7 +53,7 @@ use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, RwLockReadGuard, Weak};
 use std::time::{Duration, Instant};
 
 use kosha_cache::Cache;
@@ -122,11 +124,54 @@ pub struct SpanWrite {
     charged: u64,
 }
 
+/// Only allocated after overflow. Fingerprints affect priority alone.
+/// An aliased slot can forget a repeat, never substitute another span.
+const DROP_HISTORY_SLOTS: usize = 1 << 16;
+const MAX_RETRIES: usize = 4096;
+
+struct Retry {
+    span: Weak<PendingSpan>,
+    key: String,
+    len: u64,
+}
+
 #[derive(Default)]
 struct Queue {
     writes: VecDeque<SpanWrite>,
     /// Bytes queued plus the bytes of the write in progress.
     bytes: u64,
+    drops: Vec<u64>,
+    retries: VecDeque<Retry>,
+    last_rescued: bool,
+    // Bytes that overflowed more than once, by backing file.
+    repeat_drop_bytes: [u64; 4],
+    repeat_requeued_bytes: u64,
+}
+
+impl Queue {
+    /// Only track exact file and range repeats. The weak reference leaves
+    /// the request in control of the payload until a writer has space.
+    fn remember_drop(&mut self, key: String, span: &Arc<PendingSpan>, len: u64) -> bool {
+        if self.drops.is_empty() {
+            self.drops.resize(DROP_HISTORY_SLOTS, 0);
+        }
+        let mut hash = std::hash::DefaultHasher::new();
+        key.hash(&mut hash);
+        let tag = hash.finish().max(1);
+        let slot = &mut self.drops[tag as usize % DROP_HISTORY_SLOTS];
+        if std::mem::replace(slot, tag) != tag {
+            return false;
+        }
+        if self.retries.len() == MAX_RETRIES {
+            self.retries.pop_front();
+        }
+        self.retries.push_back(Retry {
+            span: Arc::downgrade(span),
+            key,
+            len,
+        });
+        true
+    }
 }
 
 #[derive(Default)]
@@ -141,6 +186,11 @@ struct DropLog {
 pub struct SpanWriteQueue {
     cap: u64,
     held_cap: u64,
+    vector_wait: Duration,
+    space: Condvar,
+    waits: AtomicU64,
+    wait_us: AtomicU64,
+    recovered_bytes: AtomicU64,
     queue: Mutex<Queue>,
     cv: Condvar,
     held: Arc<AtomicU64>,
@@ -191,6 +241,11 @@ impl SpanWriteQueue {
         Self {
             cap,
             held_cap,
+            vector_wait: Duration::ZERO,
+            space: Condvar::new(),
+            waits: AtomicU64::new(0),
+            wait_us: AtomicU64::new(0),
+            recovered_bytes: AtomicU64::new(0),
             queue: Mutex::new(Queue::default()),
             cv: Condvar::new(),
             held: Arc::new(AtomicU64::new(0)),
@@ -205,6 +260,17 @@ impl SpanWriteQueue {
             ledger: OnceLock::new(),
             dir_gates: std::array::from_fn(|_| RwLock::new(())),
         }
+    }
+
+    pub fn with_vector_wait(mut self, ms: u64) -> Self {
+        self.vector_wait = Duration::from_millis(ms.min(5));
+        self
+    }
+
+    /// One cumulative sleep allowance for the whole vector dispatch,
+    /// shared by all its files, ranges and retries.
+    pub fn vector_wait_budget(&self) -> Duration {
+        self.vector_wait
     }
 
     /// Charge queued span bytes to `ledger` from now on (see
@@ -271,7 +337,8 @@ impl SpanWriteQueue {
         start: u64,
         bytes: Vec<u8>,
     ) -> Option<Arc<PendingSpan>> {
-        self.persist_with(segment_dir, rel, file, start, bytes, false)
+        let mut wait = Duration::ZERO;
+        self.persist_with(segment_dir, rel, file, start, bytes, Some(&mut wait))
     }
 
     /// [`Self::persist`] for a span that is never dropped: queued even past
@@ -284,18 +351,20 @@ impl SpanWriteQueue {
         start: u64,
         bytes: Vec<u8>,
     ) {
-        let none = self.persist_with(segment_dir, rel, file, start, bytes, true);
+        let none = self.persist_with(segment_dir, rel, file, start, bytes, None);
         debug_assert!(none.is_none());
     }
 
-    fn persist_with(
+    /// None is a required write. Optional writes may spend at most the
+    /// dispatch's remaining budget before falling back to a request hold.
+    pub(super) fn persist_with(
         &self,
         segment_dir: &Path,
         rel: &str,
         file: &str,
         start: u64,
         bytes: Vec<u8>,
-        required: bool,
+        remaining: Option<&mut Duration>,
     ) -> Option<Arc<PendingSpan>> {
         let len = bytes.len() as u64;
         if len == 0 {
@@ -308,37 +377,51 @@ impl SpanWriteQueue {
         }
         let key = format!("{rel}/{file}{}/{name}", span_cache::SPANS_SUFFIX);
         let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let required = remaining.is_none();
+        if let Some(budget) = remaining {
+            if !budget.is_zero() && len <= self.cap && queue.bytes.saturating_add(len) > self.cap {
+                let start = Instant::now();
+                self.waits.fetch_add(1, Ordering::Relaxed);
+                // A dedicated condition variable keeps writer wakeups separate.
+                // Never hold the queue lock while waiting for space.
+                queue = self
+                    .space
+                    .wait_timeout_while(queue, *budget, |q| q.bytes.saturating_add(len) > self.cap)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+                let elapsed = start.elapsed();
+                *budget = budget.saturating_sub(elapsed);
+                self.wait_us
+                    .fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+                if queue.bytes.saturating_add(len) <= self.cap {
+                    self.recovered_bytes.fetch_add(len, Ordering::Relaxed);
+                }
+            }
+        }
         if required || queue.bytes.saturating_add(len) <= self.cap {
             let span = PendingSpan::register(segment_dir, file, start, bytes, true);
-            queue.bytes += len;
-            let charged = match self.ledger.get() {
-                Some(ledger) => {
-                    ledger.add(len);
-                    len
-                }
-                None => 0,
-            };
-            queue.writes.push_back(SpanWrite {
-                span: Some(span),
-                key,
-                queued: len,
-                charged,
-            });
+            self.enqueue(&mut queue, span, key, len);
             drop(queue);
             self.cv.notify_one();
             return None;
         }
-        drop(queue);
         if self.held.load(Ordering::Acquire).saturating_add(len) <= self.held_cap {
+            let span =
+                PendingSpan::register_held(segment_dir, file, start, bytes, Arc::clone(&self.held));
+            if len <= self.cap && queue.remember_drop(key, &span, len) {
+                let kind = match file {
+                    kosha_segment::VECTOR_IDX_FILE => 0,
+                    kosha_segment::DOC_VECTORS_FILE => 1,
+                    kosha_segment::DOC_STORE_FILE => 2,
+                    _ => 3,
+                };
+                queue.repeat_drop_bytes[kind] += len;
+            }
+            drop(queue);
             self.note_drop(len, false);
-            return Some(PendingSpan::register_held(
-                segment_dir,
-                file,
-                start,
-                bytes,
-                Arc::clone(&self.held),
-            ));
+            return Some(span);
         }
+        drop(queue);
         // Both full: write here, as before this queue existed; the writer
         // thread accounts it (it holds the cache).
         self.note_drop(len, true);
@@ -364,6 +447,59 @@ impl SpanWriteQueue {
             self.cv.notify_one();
         }
         None
+    }
+
+    fn enqueue(&self, queue: &mut Queue, span: Arc<PendingSpan>, key: String, len: u64) {
+        queue.bytes += len;
+        let charged = match self.ledger.get() {
+            Some(ledger) => {
+                ledger.add(len);
+                len
+            }
+            None => 0,
+        };
+        queue.writes.push_back(SpanWrite {
+            span: Some(span),
+            key,
+            queued: len,
+            charged,
+        });
+    }
+
+    /// Give live, repeatedly dropped spans first claim on freed bytes.
+    /// Leave alternate completions to fresh traffic when backlogged.
+    /// Accepted jobs still drain FIFO, including required writes. The
+    /// original hold remains conservatively counted until its last reference
+    /// drops, and never advertises coverage before the rename.
+    fn requeue_repeats(&self, queue: &mut Queue, released: u64) -> usize {
+        if released == 0 {
+            return 0;
+        }
+        if queue.last_rescued && queue.bytes != 0 {
+            queue.last_rescued = false;
+            return 0;
+        }
+        let mut count = 0;
+        let mut bytes = 0;
+        // One large vector write can free space for many small page reads.
+        // Bound the batch to avoid monopolizing the admission lock.
+        while count < 64 && bytes < released {
+            let Some(retry) = queue.retries.front() else {
+                break;
+            };
+            if retry.len > self.cap.saturating_sub(queue.bytes) && retry.span.strong_count() > 0 {
+                break;
+            }
+            let retry = queue.retries.pop_front().unwrap();
+            if let Some(span) = retry.span.upgrade() {
+                self.enqueue(queue, span, retry.key, retry.len);
+                bytes += retry.len;
+                count += 1;
+            }
+        }
+        queue.repeat_requeued_bytes += bytes;
+        queue.last_rescued = count > 0;
+        count
     }
 
     /// The next queued job, waiting up to `timeout` for one.
@@ -395,9 +531,18 @@ impl SpanWriteQueue {
                 }
                 let mut queue = self.q.queue.lock().unwrap_or_else(|e| e.into_inner());
                 queue.bytes = queue.bytes.saturating_sub(self.bytes);
-                drop(queue);
                 if let Some(ledger) = self.q.ledger.get() {
                     ledger.release(self.charged);
+                }
+                let rescued = self.q.requeue_repeats(&mut queue, self.bytes);
+                drop(queue);
+                if rescued == 1 {
+                    self.q.cv.notify_one();
+                } else if rescued > 1 {
+                    self.q.cv.notify_all();
+                }
+                if !self.q.vector_wait.is_zero() && self.bytes > 0 {
+                    self.q.space.notify_all();
                 }
             }
         }
@@ -528,7 +673,7 @@ impl SpanWriteQueue {
         eprintln!(
             "WARN: span write queue full ({} MiB queued for the cache disk): since the last \
              report dropped {} span write(s), {:.1} MiB (held by the requests that fetched \
-             them, {} MiB held now; later requests fetch them again), and wrote {} inline \
+             them, {} MiB held now, repeat writes may be retried), and wrote {} inline \
              because the held cap ({} MiB) was reached",
             self.cap >> 20,
             log.writes,
@@ -560,8 +705,16 @@ impl SpanWriteQueue {
     /// Process-lifetime totals for `GET /stats`.
     pub fn to_json(&self) -> serde_json::Value {
         let s = self.stats();
+        let (repeated, requeued) = {
+            let queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            (queue.repeat_drop_bytes, queue.repeat_requeued_bytes)
+        };
         serde_json::json!({
             "queue_cap_bytes": self.cap,
+            "vector_wait_budget_ms": self.vector_wait.as_millis() as u64,
+            "vector_waits": self.waits.load(Ordering::Relaxed),
+            "vector_wait_us": self.wait_us.load(Ordering::Relaxed),
+            "vector_admitted_after_wait_bytes": self.recovered_bytes.load(Ordering::Relaxed),
             "held_cap_bytes": self.held_cap,
             "queued_bytes": s.queued_bytes,
             "held_bytes": s.held_bytes,
@@ -570,6 +723,14 @@ impl SpanWriteQueue {
             "skipped": self.skipped.load(Ordering::Relaxed),
             "dropped": s.dropped,
             "dropped_bytes": s.dropped_bytes,
+            "repeat_drop_bytes": repeated.iter().sum::<u64>(),
+            "repeat_drop_bytes_by_file": {
+                "vector.idx": repeated[0],
+                "doc_vectors.bin": repeated[1],
+                "doc_store.bin": repeated[2],
+                "other": repeated[3],
+            },
+            "repeat_requeued_bytes": requeued,
             "inline": s.inline,
             "failed": s.failed,
             "writeback_advice_skipped": crate::writeback::skipped(),
@@ -1118,3 +1279,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 }
+
+#[cfg(test)]
+#[path = "span_pressure_tests.rs"]
+mod pressure_tests;

@@ -744,55 +744,71 @@ pub fn fetch_doc_vectors_headers_probing(
 /// any span from 0 as the header, so an unvalidated short one would stop
 /// every later header fetch for the segment.
 pub fn fetch_query_file_spans(
-    rel: &str,
-    segment_dir: &Path,
-    file: &str,
-    ranges: &[(u64, u64)],
+    files: &[crate::posting_spans::FileSpans<'_>],
     coalesce_gap: u64,
     fetcher: &dyn RangeFetcher,
     writes: &SpanWriteQueue,
-) -> crate::posting_spans::FileSpanOutcome {
-    let fetch_spans = |ranges: &[(u64, u64)]| {
-        crate::posting_spans::fetch_file_spans(
-            rel,
-            segment_dir,
-            file,
-            ranges,
-            coalesce_gap,
-            fetcher,
-            writes,
-        )
-    };
-    let probe = ranges
-        .iter()
-        .filter(|&&(start, end)| start == 0 && end > 0)
-        .map(|&(_, end)| end)
-        .max();
-    let Some(probe) = probe.filter(|_| file == DOC_VECTORS_FILE) else {
-        return fetch_spans(ranges);
-    };
-    let rest: Vec<(u64, u64)> = ranges.iter().copied().filter(|r| r.0 != 0).collect();
-    let mut out = if rest.is_empty() {
-        crate::posting_spans::FileSpanOutcome::default()
-    } else {
-        fetch_spans(&rest)
-    };
-    let header =
-        fetch_doc_vectors_headers_probing(&[(segment_dir, rel)], |_| probe, fetcher, writes);
-    let fetched = &header.segments[0];
-    out.gets += fetched.gets;
-    out.bytes += fetched.bytes;
-    match fetched.status {
-        HeaderStatus::Cached => {}
-        HeaderStatus::Shed => out.shed = true,
-        HeaderStatus::Failed => {
-            out.failed = true;
-            out.error.get_or_insert_with(|| {
-                format!("{DOC_VECTORS_FILE} header missing, short or corrupt")
-            });
+    shared: Option<&crate::shared_vector_reads::SharedVectorReads>,
+    deadline: Option<std::time::Instant>,
+) -> (Vec<crate::posting_spans::FileSpanOutcome>, u64) {
+    use crate::posting_spans::{fetch_file_spans, FileSpans};
+    let mut targets = Vec::new();
+    let mut probes = Vec::new();
+    for (idx, f) in files.iter().enumerate() {
+        if f.file == DOC_VECTORS_FILE {
+            if let Some(end) = f
+                .ranges
+                .iter()
+                .filter(|&&(s, e)| s == 0 && e > 0)
+                .map(|&(_, e)| e)
+                .max()
+            {
+                targets.push((f.segment_dir, f.rel.as_str()));
+                probes.push((idx, end));
+            }
         }
     }
-    out
+    if targets.is_empty() {
+        return fetch_file_spans(files, coalesce_gap, fetcher, writes, shared, deadline);
+    }
+
+    // Keep the original file order so the two batches share outcome indices.
+    let mut ranges: Vec<_> = files
+        .iter()
+        .map(|f| std::borrow::Cow::Borrowed(f.ranges))
+        .collect();
+    for &(idx, _) in &probes {
+        ranges[idx].to_mut().retain(|r| r.0 != 0);
+    }
+    let rest: Vec<_> = files
+        .iter()
+        .zip(&ranges)
+        .map(|(f, ranges)| FileSpans {
+            rel: f.rel.clone(),
+            segment_dir: f.segment_dir,
+            file: f.file,
+            ranges,
+        })
+        .collect();
+    let (mut outcomes, dispatches) =
+        fetch_file_spans(&rest, coalesce_gap, fetcher, writes, shared, deadline);
+    let headers = fetch_doc_vectors_headers_probing(&targets, |i| probes[i].1, fetcher, writes);
+    for ((idx, _), fetched) in probes.into_iter().zip(headers.segments) {
+        let out = &mut outcomes[idx];
+        out.gets += fetched.gets;
+        out.bytes += fetched.bytes;
+        match fetched.status {
+            HeaderStatus::Cached => {}
+            HeaderStatus::Shed => out.shed = true,
+            HeaderStatus::Failed => {
+                out.failed = true;
+                out.error.get_or_insert_with(|| {
+                    format!("{DOC_VECTORS_FILE} header missing, short or corrupt")
+                });
+            }
+        }
+    }
+    (outcomes, dispatches + headers.rounds)
 }
 
 /// Segments waiting for a background whole-file promotion. FIFO; the
@@ -1068,17 +1084,21 @@ mod tests {
             crate::span_writes::SPAN_WRITE_QUEUE_BYTES,
             crate::span_writes::SPAN_HELD_BYTES,
         );
-        let o = fetch_query_file_spans(
-            rel,
-            seg,
-            DOC_VECTORS_FILE,
-            ranges,
+        let (mut outcomes, _) = fetch_query_file_spans(
+            &[crate::posting_spans::FileSpans {
+                rel: rel.into(),
+                segment_dir: seg,
+                file: DOC_VECTORS_FILE,
+                ranges,
+            }],
             64 * 1024,
             store,
             &writes,
+            None,
+            None,
         );
         writes.drain(cache);
-        o
+        outcomes.remove(0)
     }
 
     /// Every span from offset 0 of `seg`'s `doc_vectors.bin` parses as a
@@ -1137,6 +1157,40 @@ mod tests {
         let cache = Cache::new(f.data.clone());
         let o = query_spans_now(&seg, &rel, &[(0, DOC_VECTORS_HEADER_PROBE)], &store, &cache);
         assert!(!o.failed && !o.shed, "{:?}", o.error);
+        assert!(every_header_span_is_complete(&seg));
+    }
+
+    #[test]
+    fn on_demand_header_fetch_preserves_mixed_batch_order() {
+        use crate::posting_spans::FileSpans;
+        let f = fixture("hdr-mixed", 1, 5, true, |_| false);
+        let rel = format!("{}/s0", f.ns.0);
+        let seg = f.data.join(&rel);
+        let store = CountingStore::new(f.remote.clone());
+        let writes = SpanWriteQueue::new(
+            crate::span_writes::SPAN_WRITE_QUEUE_BYTES,
+            crate::span_writes::SPAN_HELD_BYTES,
+        );
+        let files = [
+            FileSpans {
+                rel: rel.clone(),
+                segment_dir: &seg,
+                file: "missing.idx",
+                ranges: &[(0, 32)],
+            },
+            FileSpans {
+                rel,
+                segment_dir: &seg,
+                file: DOC_VECTORS_FILE,
+                ranges: &[(0, DOC_VECTORS_HEADER_PROBE)],
+            },
+        ];
+        let (out, dispatches) = fetch_query_file_spans(&files, 0, &store, &writes, None, None);
+        writes.drain(&Cache::new(f.data.clone()));
+        assert_eq!(dispatches, 2);
+        assert!(out[0].failed);
+        assert!(!out[1].failed && !out[1].shed);
+        assert_eq!(out[1].gets, 1);
         assert!(every_header_span_is_complete(&seg));
     }
 
