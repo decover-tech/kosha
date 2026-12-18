@@ -14017,7 +14017,15 @@ impl Searcher {
                     // G5b: the segment's term-maxima sidecar answers for
                     // every candidate without opening it. Its bounds are
                     // as cacheable as the opened ones (immutable segment).
-                    if self.term_maxima_plan {
+                    // The sidecar summarises the combined index only: a
+                    // per-field key (field-weighted WAND shapes) would read
+                    // back `Unknown` (+∞, cached), so those keep the open
+                    // path and its finite per-field ceilings.
+                    if self.term_maxima_plan
+                        && !candidates
+                            .iter()
+                            .any(|term| kosha_core::fields::is_field_key(term))
+                    {
                         if let Some(summary) = self.segment_term_maxima(namespace, entry, &dir) {
                             for term in &candidates {
                                 if let Some(slot) = missing.iter().position(|t| t == term) {
