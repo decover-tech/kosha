@@ -1,4 +1,6 @@
 mod adaptive_probes;
+mod object_cache;
+pub use object_cache::ObjectPool;
 pub mod analysis;
 mod batch_norms;
 pub use batch_norms::BatchNorms;
@@ -7645,7 +7647,7 @@ pub struct SplitInvertedIndex {
     /// scoring/positions bytes, block-decoded on demand) — cached
     /// separately from full decodes because the WAND read path never
     /// materializes `Vec<Posting>` at all. Same admission/LRU policy.
-    scoring_cache: PostingsCache<usize, Arc<BlockedTermPostings>>,
+    scoring_cache: object_cache::TextCache<BlockedTermPostings>,
     /// Set when a term the TOC *contains* could not be served because its
     /// posting-blob shard or dictionary block failed to read or decode (evicted
     /// from the disk cache, truncated, corrupt). Distinguishes "term absent"
@@ -7872,6 +7874,14 @@ fn late_interaction_postings_cache_max_bytes() -> usize {
 /// its own accounting atomically. `Send + Sync` so an `Arc<dyn …>` can
 /// thread through `InvertedAccess` and into rayon-scored segments.
 pub trait PostingsMemoryAccount: Send + Sync {
+    /// Optional shared retention and trusted tenant identity.
+    fn object_pool(&self) -> Option<(Arc<ObjectPool>, Arc<str>)> {
+        None
+    }
+    /// Charge a retained value without waiting for query admission.
+    fn try_retain(&self, _bytes: u64) -> bool {
+        false
+    }
     fn add_postings(&self, bytes: u64);
     fn release_postings(&self, bytes: u64);
 }
@@ -8702,6 +8712,7 @@ pub struct BlockedTermPostings<S = Arc<Vec<u8>>> {
     scoring_base: u32,
     positions_base: u32,
     version: u32,
+    charge: Option<object_cache::Charge>,
 }
 
 impl<S> BlockedTermPostings<S>
@@ -8745,6 +8756,7 @@ where
             doc_count,
             blocks,
             scoring_base: u32::try_from(scoring_base).ok()?,
+            charge: None,
             positions_base: u32::try_from(positions_base).ok()?,
             span,
             version,
@@ -8975,10 +8987,10 @@ impl SplitInvertedIndex {
                 account.clone(),
                 &TEXT_POSTINGS_COUNTERS,
             ),
-            scoring_cache: PostingsCache::new(
+            scoring_cache: object_cache::TextCache::new(
                 postings_cache_max_bytes(),
                 account,
-                &TEXT_POSTINGS_COUNTERS,
+                object_cache::Kind::Scoring,
             ),
             blob_read_failure: std::sync::atomic::AtomicBool::new(false),
             posting_spans: false,
@@ -9141,10 +9153,10 @@ impl SplitInvertedIndex {
                 account.clone(),
                 &TEXT_POSTINGS_COUNTERS,
             ),
-            scoring_cache: PostingsCache::new(
+            scoring_cache: object_cache::TextCache::new(
                 postings_cache_max_bytes(),
                 account,
-                &TEXT_POSTINGS_COUNTERS,
+                object_cache::Kind::Scoring,
             ),
             blob_read_failure: std::sync::atomic::AtomicBool::new(false),
             posting_spans: false,
@@ -9608,11 +9620,10 @@ impl SplitInvertedIndex {
                     self.note_blob_read_failure();
                     continue;
                 };
-                let arc = Arc::new(parsed);
-                if admit {
-                    let bytes = arc.approx_bytes();
-                    self.scoring_cache.insert(i, Arc::clone(&arc), bytes);
-                }
+                let bytes = parsed.approx_bytes();
+                let arc = self
+                    .scoring_cache
+                    .publish(i, parsed, bytes, admit, |v, c| v.charge = Some(c));
                 slots[slot] = Some((term, arc));
             }
         }
@@ -10496,7 +10507,14 @@ impl LazyFilters {
 
 /// A vector posting's decoded live entries, shared between the per-segment
 /// cache and in-flight queries (a cache hit is a pointer clone).
-type SharedVectorPosting = Arc<VectorPosting>;
+type SharedVectorPosting = Arc<CachedVector>;
+struct CachedVector(VectorPosting, Option<object_cache::Charge>);
+impl std::ops::Deref for CachedVector {
+    type Target = VectorPosting;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
 
 /// Resident state for a v2 (posting-based) vector column: centroids are
 /// always in memory (small — a segment's posting count tops out in the
@@ -12246,6 +12264,7 @@ pub struct SegmentReader {
     /// `postings_account`, the same live-bytes account as text postings.
     /// This segment's entries leave the cache when it drops.
     vector_cache: Arc<VectorPostingsCache>,
+    vector_store: Option<object_cache::Store<CachedVector>>,
     /// This reader's part of the vector cache's key, unique per process.
     vector_cache_owner: u64,
     /// Live-bytes account this segment's vector cache entries report to.
@@ -12351,7 +12370,7 @@ impl Drop for SegmentReader {
         // The shared cache outlives this reader: take its entries (and
         // their live bytes) out with it. O(entries), so skipped for the
         // (many) readers opened without vectors, which never insert.
-        if self.vector_slots().is_empty() {
+        if self.vector_store.is_some() || self.vector_slots().is_empty() {
             return;
         }
         let owner = self.vector_cache_owner;
@@ -12473,6 +12492,10 @@ impl SegmentReader {
             filters,
             vector_slots,
             vector_cache: shared_vector_cache(),
+            vector_store: object_cache::Store::new(
+                postings_account.as_ref(),
+                object_cache::Kind::Vector,
+            ),
             vector_cache_owner: next_vector_cache_owner(),
             postings_account: postings_account.clone(),
             doc_vectors: Mutex::new(None),
@@ -12654,7 +12677,10 @@ impl SegmentReader {
     /// measurement; also what it reports to the live-bytes account).
     pub fn vector_cache_resident_bytes(&self) -> usize {
         let owner = self.vector_cache_owner;
-        self.vector_cache.resident_bytes_where(|(o, _)| *o == owner)
+        self.vector_store.as_ref().map_or_else(
+            || self.vector_cache.resident_bytes_where(|(o, _)| *o == owner),
+            object_cache::Store::bytes,
+        )
     }
 
     /// Override the byte budget of the decoded late-interaction posting
@@ -13388,7 +13414,7 @@ impl SegmentReader {
         // The prefetch's pin first: the cache may have evicted it since.
         let hit = match held.pinned(range_idx) {
             Some(pinned) => Some(Arc::clone(pinned)),
-            None => self.vector_cache.get(key),
+            None => self.cached_vector(key),
         };
         if let Some(hit) = hit {
             if let Some(floor) = scan.adaptive_floor {
@@ -13473,16 +13499,27 @@ impl SegmentReader {
             scan.stats.score_nanos += lap_nanos(&mut clock);
             return Ok(());
         }
-        let decoded = Arc::new(decode_posting_entries(bytes, vi.dim as u32, vi.version));
-        if admit {
+        let decoded = CachedVector(
+            decode_posting_entries(bytes, vi.dim as u32, vi.version),
+            None,
+        );
+        let decoded = if admit {
             let bytes = decoded.resident_bytes();
-            self.vector_cache.insert_for(
-                key,
-                Arc::clone(&decoded),
-                bytes,
-                self.postings_account.as_ref(),
-            );
-        }
+            if let Some(store) = &self.vector_store {
+                store.publish(key.1, decoded, bytes, |v, c| v.1 = Some(c))
+            } else {
+                let decoded = Arc::new(decoded);
+                self.vector_cache.insert_for(
+                    key,
+                    decoded.clone(),
+                    bytes,
+                    self.postings_account.as_ref(),
+                );
+                decoded
+            }
+        } else {
+            Arc::new(decoded)
+        };
         scan.stats.decode_nanos += lap_nanos(&mut clock);
         decoded.for_each_similarity(scan.accept, f32_similarity, scan.probe, centroid, emit);
         scan.stats.postings_decoded += 1;
@@ -13492,8 +13529,23 @@ impl SegmentReader {
 
     /// Serial and parallel probes charge the same decoded size.
     fn admit_vector_miss(&self, vi: &LazyVectorIndex, key: (u64, usize), length: usize) -> bool {
-        self.vector_cache
-            .admit_vector_miss(key, posting_resident_bytes(length, vi.dim, vi.version))
+        let bytes = posting_resident_bytes(length, vi.dim, vi.version);
+        match &self.vector_store {
+            Some(s) => s.vector_miss(key.1, bytes),
+            None => self.vector_cache.admit_vector_miss(key, bytes),
+        }
+    }
+    fn cached_vector(&self, key: (u64, usize)) -> Option<SharedVectorPosting> {
+        match &self.vector_store {
+            Some(s) => s.get(key.1),
+            None => self.vector_cache.get(key),
+        }
+    }
+    fn contains_vector(&self, key: (u64, usize)) -> bool {
+        match &self.vector_store {
+            Some(s) => s.contains(key.1),
+            None => self.vector_cache.contains(key),
+        }
     }
 
     /// The second-touch decision for each of `postings`, taken in their
@@ -13518,7 +13570,7 @@ impl SegmentReader {
             .map(|&range_idx| {
                 let range_idx = range_idx as usize;
                 let key = self.vector_cache_key(vi.slot, range_idx);
-                (held.pinned(range_idx).is_none() && !self.vector_cache.contains(key))
+                (held.pinned(range_idx).is_none() && !self.contains_vector(key))
                     .then(|| self.admit_vector_miss(vi, key, vi.ranges[range_idx].1 as usize))
             })
             .collect()
@@ -13776,11 +13828,11 @@ impl SegmentReader {
             }
             let key = self.vector_cache_key(vi.slot, i);
             if let Some(pins) = decoded.as_deref_mut() {
-                if let Some(hit) = self.vector_cache.get(key) {
+                if let Some(hit) = self.cached_vector(key) {
                     pins.insert(i, hit);
                     continue;
                 }
-            } else if self.vector_cache.contains(key) {
+            } else if self.contains_vector(key) {
                 // Planning alone must not change recency or count a hit.
                 continue;
             }

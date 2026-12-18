@@ -34,11 +34,10 @@ use kosha_core::KoshaError;
 use crate::span_cache;
 use crate::{
     is_split_inverted_version, maybe_compress_inverted, posting_blob_file_for_id, put_var_u32,
-    read_inverted_payload, take_var_u32, valid_posting_blob_shards, PostingsCache,
-    PostingsMemoryAccount, SplitPostingsEncoding, TermSpan, TierTerm,
-    BITPACKED_SKIP_SPLIT_INVERTED_VERSION, FIXED_SPLIT_INVERTED_VERSION,
-    INVERTED_COMPRESSION_LEVEL, INVERTED_MAGIC, PACKED_POSITIONS_INVERTED_VERSION,
-    SKIP_SPLIT_INVERTED_VERSION, SPLIT_INVERTED_VERSION, TEXT_POSTINGS_COUNTERS,
+    read_inverted_payload, take_var_u32, valid_posting_blob_shards, PostingsMemoryAccount,
+    SplitPostingsEncoding, TermSpan, TierTerm, BITPACKED_SKIP_SPLIT_INVERTED_VERSION,
+    FIXED_SPLIT_INVERTED_VERSION, INVERTED_COMPRESSION_LEVEL, INVERTED_MAGIC,
+    PACKED_POSITIONS_INVERTED_VERSION, SKIP_SPLIT_INVERTED_VERSION, SPLIT_INVERTED_VERSION,
     TIERED_SPLIT_INVERTED_VERSION,
 };
 
@@ -465,6 +464,7 @@ pub(crate) struct DecodedDictBlock {
     terms_pool: String,
     entries: Vec<DictBlockEntry>,
     tier_terms: Option<Vec<TierTerm>>,
+    charge: Option<crate::object_cache::Charge>,
 }
 
 impl DecodedDictBlock {
@@ -618,6 +618,7 @@ impl DecodedDictBlock {
             terms_pool,
             entries,
             tier_terms,
+            charge: None,
         })
     }
 
@@ -691,7 +692,7 @@ impl FullTermArena {
 pub(crate) struct BlockedToc {
     prefix: InvertedPrefixIndex,
     segment_dir: PathBuf,
-    block_cache: PostingsCache<usize, Arc<DecodedDictBlock>>,
+    block_cache: crate::object_cache::TextCache<DecodedDictBlock>,
     /// Lazily materialized only if `all_terms()` / `term_dictionary()` is
     /// called (wildcard / fuzzy). Populated via `OnceLock::set` ONLY once all
     /// blocks are successfully read, so a transient miss never caches an empty
@@ -708,10 +709,10 @@ impl BlockedToc {
         Self {
             prefix,
             segment_dir,
-            block_cache: PostingsCache::new(
+            block_cache: crate::object_cache::TextCache::new(
                 dict_block_cache_max_bytes(),
                 account,
-                &TEXT_POSTINGS_COUNTERS,
+                crate::object_cache::Kind::Dictionary,
             ),
             full_terms: OnceLock::new(),
         }
@@ -928,12 +929,11 @@ impl BlockedToc {
         )
         .ok()?;
         let approx = block.approx_bytes();
-        let arc = Arc::new(block);
         let admit = self.block_cache.admit_on_miss(block_idx);
-        if admit {
-            self.block_cache.insert(block_idx, Arc::clone(&arc), approx);
-        }
-        Some(arc)
+        Some(
+            self.block_cache
+                .publish(block_idx, block, approx, admit, |v, c| v.charge = Some(c)),
+        )
     }
 
     fn read_block_bytes(&self, offset: u64, len: u64) -> Option<Vec<u8>> {
