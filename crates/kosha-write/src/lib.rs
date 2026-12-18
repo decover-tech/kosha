@@ -1014,6 +1014,9 @@ const ID_READ_BATCH_SEGMENTS: usize = 32;
 struct DeleteCandidate {
     segment_id: SegmentId,
     time_bounds: Option<[i64; 2]>,
+    /// G3: the declared clustering-key bounds (`ManifestEntry::key_bounds`),
+    /// which rule a segment out before its footer is read.
+    key_bounds: Option<Vec<kosha_core::KeyColumnBounds>>,
     dir: PathBuf,
     footer: Option<Arc<kosha_core::Footer>>,
     /// How many tombstones the segment had at the snapshot (a scan result
@@ -2177,6 +2180,7 @@ impl Indexer {
                     .map(|entry| DeleteCandidate {
                         segment_id: entry.segment_id.clone(),
                         time_bounds: entry.time_bounds,
+                        key_bounds: entry.key_bounds.clone(),
                         dir: state.manifest.segment_dir(
                             &self.data_dir,
                             namespace,
@@ -3668,6 +3672,14 @@ impl Indexer {
             if !kosha_core::manifest_entry_may_match_range(filter, time_field, bounds) {
                 return Ok(pruned);
             }
+        }
+        // G3: the same manifest-level pruning as `manifest_entry_may_match`.
+        if candidate
+            .key_bounds
+            .as_deref()
+            .is_some_and(|bounds| !kosha_core::key_bounds_may_match(filter, bounds))
+        {
+            return Ok(pruned);
         }
         let seg_dir = candidate.dir;
         // A segment whose column stats rule the filter out is never
