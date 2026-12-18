@@ -80,6 +80,31 @@ spec:
               value: "34359738368"
             - name: KOSHA_VECTOR_POSTINGS_CACHE_MAX_BYTES
               value: "4294967296"
+            # Production filtered vector reads. Keep the backend's routing
+            # and candidate counts independent of these query-node settings.
+            - name: KOSHA_KNN_FILTERED_GLOBAL_RESCORE
+              value: "1"
+            - name: KOSHA_KNN_I8_BOUND
+              value: "strict"
+            - name: KOSHA_KNN_ADAPTIVE_EXACT_MAX_BYTES
+              value: "100663296" # 96 MiB per query
+            - name: KOSHA_KNN_DEFER_METADATA
+              value: "1"
+            - name: KOSHA_KNN_SHARED_READS
+              value: "1"
+            - name: KOSHA_KNN_BATCH_READS
+              value: "1"
+            - name: KOSHA_KNN_BATCH_EXACT_READS
+              value: "1"
+            # File-level sidecar hints were beneficial with S3-FIFO.
+            # Disable the hints too if reverting the eviction policy.
+            - name: KOSHA_CACHE_POLICY
+              value: "s3fifo"
+            - name: KOSHA_CACHE_HINT_EXACT_SIDECARS
+              value: "1"
+            # Cumulative queue wait per vector dispatch, including retries.
+            - name: KOSHA_VECTOR_WRITE_WAIT_MS
+              value: "5"
             # No KOSHA_WARMUP_NAMESPACES on purpose: Decover keeps every
             # matter in one namespace, so naming it would load every
             # customer's data before /readyz. The usage warm set warms what
