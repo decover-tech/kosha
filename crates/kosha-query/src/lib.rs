@@ -2354,6 +2354,7 @@ mod execution_batch_tests {
 /// documents still count, as they do in each segment's own `df` (and in
 /// Lucene) until compaction drops them.
 #[derive(Debug, Clone, Default, PartialEq)]
+#[cfg_attr(feature = "shard-replay", derive(serde::Serialize, serde::Deserialize))]
 pub struct CorpusStats {
     pub num_docs: u64,
     pub total_field_length: u64,
@@ -2368,6 +2369,7 @@ pub struct CorpusStats {
 /// Namespace-level statistics of one field (#249): the sum of
 /// [`kosha_core::FieldStats`] over the segments that record it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "shard-replay", derive(serde::Serialize, serde::Deserialize))]
 pub struct FieldTotals {
     /// Documents with at least one token in the field.
     pub num_docs: u64,
@@ -16101,6 +16103,8 @@ impl Searcher {
             synonyms,
             None,
             KnnHydration::default(),
+            #[cfg(feature = "shard-replay")]
+            None,
         )
     }
 
@@ -16341,6 +16345,8 @@ impl Searcher {
             synonyms,
             Some(admission),
             knn_hydration,
+            #[cfg(feature = "shard-replay")]
+            None,
         )
     }
 
@@ -16359,6 +16365,7 @@ impl Searcher {
         synonyms: &ResolvedSynonyms,
         admission: Option<SearchAdmission>,
         knn_hydration: KnnHydration<'_>,
+        #[cfg(feature = "shard-replay")] replay_stats: Option<Arc<CorpusStats>>,
     ) -> Result<(SearchResult, SearchPhaseStats), KoshaError> {
         let _execution = SearchExecution::enter();
         // Out-of-range BM25 parameters are a client error, not something
@@ -16423,6 +16430,8 @@ impl Searcher {
             Some(&mut raw_aggs),
             synonyms,
             knn_hydration,
+            #[cfg(feature = "shard-replay")]
+            replay_stats,
         )?;
         stats.admit_wall_ms = admit_wall_ms;
         let started = Instant::now();
@@ -16789,6 +16798,7 @@ impl Searcher {
         out_aggs: Option<&mut HashMap<String, AggregationState>>,
         synonyms: &ResolvedSynonyms,
         knn_hydration: KnnHydration<'_>,
+        #[cfg(feature = "shard-replay")] replay_stats: Option<Arc<CorpusStats>>,
     ) -> Result<(Vec<HitCandidate>, SearchResult, SearchPhaseStats), KoshaError> {
         if let Some(subqueries) = query.rrf_subqueries() {
             let rrf = query
@@ -16827,6 +16837,8 @@ impl Searcher {
                             None,
                             synonyms,
                             KnnHydration::default(),
+                            #[cfg(feature = "shard-replay")]
+                            None,
                         )
                     })
                     .collect::<Result<Vec<_>, _>>()?
@@ -16847,6 +16859,8 @@ impl Searcher {
                             None,
                             synonyms,
                             KnnHydration::default(),
+                            #[cfg(feature = "shard-replay")]
+                            None,
                         )
                     })
                     .collect::<Result<Vec<_>, _>>()?
@@ -17223,14 +17237,20 @@ impl Searcher {
                 }
                 (None, true) => {
                     let t = Instant::now();
-                    let corpus = self.namespace_corpus_stats(
-                        namespace,
-                        manifest,
-                        query,
-                        &query_analysis,
-                        permit,
-                        &stats_open_stats,
-                    );
+                    let collect = || {
+                        self.namespace_corpus_stats(
+                            namespace,
+                            manifest,
+                            query,
+                            &query_analysis,
+                            permit,
+                            &stats_open_stats,
+                        )
+                    };
+                    #[cfg(feature = "shard-replay")]
+                    let corpus = replay_stats.or_else(collect);
+                    #[cfg(not(feature = "shard-replay"))]
+                    let corpus = collect();
                     (
                         (Ok(KnnPlan::default()), 0.0),
                         (corpus, t.elapsed().as_secs_f64() * 1e3),
@@ -50558,5 +50578,58 @@ mod unseen_bm25_pruning_tests {
             budgeted_of(&pruned),
             "pruned tie capping must match unpruned bit-for-bit"
         );
+    }
+}
+
+// Only the offline shard worker example enables these experimental methods.
+#[cfg(feature = "shard-replay")]
+impl Searcher {
+    /// Gather this shard’s contribution to BM25 statistics for offline replay.
+    pub fn affinity_collect(
+        &self,
+        ns: &NamespaceId,
+        m: &Manifest,
+        q: &SearchQuery,
+    ) -> Result<CorpusStats, KoshaError> {
+        let admission = self.admit_search_ahead(ns, m, q, Some(&m.tombstones), None)?;
+        let permit = admission
+            .permit
+            .as_ref()
+            .ok_or_else(|| KoshaError::InvalidQuery("missing admission".into()))?;
+        self.namespace_corpus_stats(
+            ns,
+            m,
+            q,
+            &QueryAnalysis::new(q),
+            permit,
+            &OpenStatsCollector::default(),
+        )
+        .map(|s| (*s).clone())
+        .ok_or_else(|| KoshaError::InvalidQuery("missing shard statistics".into()))
+    }
+
+    /// Score one lexical request with the statistics for its entire frozen snapshot.
+    pub fn affinity_score(
+        &self,
+        ns: &NamespaceId,
+        m: &Manifest,
+        q: &SearchQuery,
+        global: CorpusStats,
+    ) -> Result<(SearchResult, SearchPhaseStats), KoshaError> {
+        self.search_inner_admitted(
+            ns,
+            m,
+            q,
+            Some(&m.tombstones),
+            None,
+            None,
+            None,
+            None,
+            None,
+            &ResolvedSynonyms::new(),
+            None,
+            KnnHydration::default(),
+            Some(Arc::new(global)),
+        )
     }
 }
