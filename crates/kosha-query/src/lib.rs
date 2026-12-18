@@ -10358,7 +10358,7 @@ impl Searcher {
         instr::top_namespaces(
             entries
                 .iter()
-                .map(|((ns, _, _), (_, bytes))| (ns.as_str(), *bytes)),
+                .map(|((ns, _), (_, bytes))| (ns.as_str(), *bytes)),
             n,
         )
     }
@@ -32081,6 +32081,10 @@ mod tests {
                 size_bytes: None,
                 time_bounds: None,
                 inverted_prefix_index: false,
+                key_bounds: None,
+                arrival: None,
+                level: None,
+                row_ids: None,
             });
         }
         let manifest = Manifest {
