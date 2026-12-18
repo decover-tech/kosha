@@ -56,7 +56,7 @@ pub fn dot_i8(q: &[f32], codes: &[i8], scale: f32) -> f32 {
             acc[l] += xq[l] * xc[l] as f32;
         }
     }
-    let mut s = ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
+    let mut s = crate::point::reduce8(acc);
     for (x, &c) in rq.iter().zip(rc.iter()) {
         s += x * c as f32;
     }

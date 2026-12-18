@@ -24,6 +24,17 @@ impl DistanceMetric {
     }
 }
 
+/// Keep the pairwise reduction separate from the x86-64 accumulation
+/// loops. Inlining it makes LLVM shuffle each input into lane pairs in
+/// the hot loop, even with AVX2. Outlining lets the compiler accumulate
+/// contiguous groups of eight and shuffle only once per vector. Preserve
+/// the exact reduction tree for ranking, pruning and stored centroids.
+#[cfg_attr(target_arch = "x86_64", inline(never))]
+#[cfg_attr(not(target_arch = "x86_64"), inline(always))]
+pub(crate) fn reduce8(acc: [f32; 8]) -> f32 {
+    ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]))
+}
+
 /// Dot product with 8 independent accumulator lanes. A plain
 /// `.zip().map().sum()` compiles to a serial dependency chain (rustc won't
 /// reassociate f32 addition), leaving SIMD units idle in the hottest loop
@@ -38,7 +49,7 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
             acc[l] += xa[l] * xb[l];
         }
     }
-    let mut s = ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
+    let mut s = reduce8(acc);
     for (x, y) in ra.iter().zip(rb.iter()) {
         s += x * y;
     }
@@ -122,7 +133,7 @@ pub fn l2_squared(a: &[f32], b: &[f32]) -> f32 {
             acc[l] += d * d;
         }
     }
-    let mut s = ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
+    let mut s = reduce8(acc);
     for (x, y) in ra.iter().zip(rb.iter()) {
         let d = x - y;
         s += d * d;
@@ -267,6 +278,65 @@ pub fn maxsim<Q: AsRef<[f32]>, D: AsRef<[f32]>>(query: &[Q], doc: &[D]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Original evaluation order, expressed one term at a time. The
+    /// remainder is added *after* the eight-lane reduction, and the i8
+    /// scale is applied last, both of which can affect the low bits.
+    fn reference_sum(terms: &[f32]) -> f32 {
+        let end = terms.len() / 8 * 8;
+        let mut sums = [0.0; 8];
+        for (i, term) in terms[..end].iter().enumerate() {
+            sums[i % 8] += term;
+        }
+        let [a, b, c, d, e, f, g, h] = sums;
+        let mut total = ((a + b) + (c + d)) + ((e + f) + (g + h));
+        for term in &terms[end..] {
+            total += term;
+        }
+        total
+    }
+
+    #[test]
+    fn posting_kernels_preserve_score_bits_for_unaligned_rows_and_tails() {
+        let mut rng = crate::DeterministicRng::new(923);
+        let mut vector = || {
+            (0..4104)
+                .map(|_| rng.next_f32_range(-1.0, 1.0))
+                .collect::<Vec<_>>()
+        };
+        let a = vector();
+        let b = vector();
+        let codes: Vec<_> = b.iter().map(|x| (x * 127.0).round() as i8).collect();
+        for dim in (0..=33).chain([63, 64, 127, 128, 384, 768, 1024, 1536, 3072, 4096]) {
+            let q = &a[1..1 + dim];
+            let row = &b[3..3 + dim];
+            let codes = &codes[5..5 + dim];
+            let product: Vec<_> = q.iter().zip(row).map(|(x, y)| x * y).collect();
+            let squared: Vec<_> = q.iter().zip(row).map(|(x, y)| (x - y) * (x - y)).collect();
+            let coded: Vec<_> = q
+                .iter()
+                .zip(codes)
+                .map(|(x, y)| x * f32::from(*y))
+                .collect();
+            assert_eq!(
+                dot(q, row).to_bits(),
+                reference_sum(&product).to_bits(),
+                "dot {dim}"
+            );
+            assert_eq!(
+                l2_squared(q, row).to_bits(),
+                reference_sum(&squared).to_bits(),
+                "L2 {dim}"
+            );
+            for scale in [0.0, 0.00035, 1.0] {
+                assert_eq!(
+                    crate::dot_i8(q, codes, scale).to_bits(),
+                    (reference_sum(&coded) * scale).to_bits(),
+                    "i8 {dim}, scale {scale}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn dot_lanes_matches_dot_up_to_rounding() {
