@@ -162,9 +162,8 @@ pub struct KnnHydration<'a> {
     pub exact: Option<KnnBatchFetch<'a>>,
 }
 
-/// Exact windows reuse the planner's live filter bitmaps. Token filters
-/// have their inverted index hydrated before planning, so they can batch
-/// vector reads even when the ID tie break cannot be postponed.
+/// Exact windows reuse the planner's live filter bitmaps. Both filters
+/// must be evaluable without resolving document IDs.
 fn can_batch_exact_knn(query: &SearchQuery) -> bool {
     let Some(knn) = &query.knn else { return false };
     query.is_pure_knn()
@@ -187,16 +186,20 @@ fn can_batch_exact_knn(query: &SearchQuery) -> bool {
             .all(|clause| !filter_clause_reads_doc_offsets(clause))
 }
 
-/// Postponing metadata also requires that neither filter reads the
-/// inverted index. Keep token filters on the eager hydration path.
+/// Plain vector ranking can postpone the ID tie break until global
+/// reduction whenever neither filter needs document offsets.
 pub fn can_defer_knn_metadata(query: &SearchQuery) -> bool {
-    let Some(knn) = &query.knn else { return false };
     can_batch_exact_knn(query)
-        && query
-            .filter
-            .iter()
-            .chain(&knn.filter)
-            .all(|clause| !filter_clause_reads_inverted(clause))
+}
+
+/// For a query eligible for [`can_defer_knn_metadata`], only its filters
+/// can need postings. Hydration and lazy reader opens must agree on this.
+pub fn deferred_knn_reads_inverted(query: &SearchQuery) -> bool {
+    query
+        .filter
+        .iter()
+        .chain(query.knn.iter().filter_map(|knn| knn.filter.as_ref()))
+        .any(filter_clause_reads_inverted)
 }
 
 /// Default number of parsed segments kept resident in memory (see
@@ -10551,7 +10554,7 @@ impl Searcher {
                     &entry.segment_id.0,
                     seg_dir,
                     true,
-                    !filter_keys.defer_knn_metadata,
+                    filter_keys.need_inverted,
                     !filter_keys.defer_knn_metadata,
                     manifest.segment_footer_arc(&entry.segment_id),
                     Some(permit),
@@ -11029,7 +11032,7 @@ impl Searcher {
                         &entry.segment_id.0,
                         seg_dir,
                         true,
-                        !filter_keys.defer_knn_metadata,
+                        filter_keys.need_inverted,
                         !filter_keys.defer_knn_metadata,
                         manifest.segment_footer_arc(&entry.segment_id),
                         Some(permit),
@@ -12328,7 +12331,7 @@ impl Searcher {
         // need no vector columns (see `query_reads_vector_columns`).
         // Filter/agg-only queries (#701) likewise skip `inverted.idx` and (for
         // zero-hit or count-only sorted segments) `doc_store.offsets`.
-        let need_inverted = !filter_keys.defer_knn_metadata && query_reads_inverted(query);
+        let need_inverted = filter_keys.need_inverted;
         let need_doc_store = !filter_keys.defer_knn_metadata
             && !count_only_segment
             && query_reads_doc_offsets(query);
@@ -17193,7 +17196,10 @@ impl Searcher {
         let offsets = knn_hydration
             .offsets
             .filter(|_| can_defer_knn_metadata(query));
-        filter_keys.defer_knn_metadata = offsets.is_some();
+        if offsets.is_some() {
+            filter_keys.defer_knn_metadata = true;
+            filter_keys.need_inverted = deferred_knn_reads_inverted(query);
+        }
 
         // ── global kNN probe budget ────────────────────────────────────
         // `num_candidates` is a whole-query budget. Applied per segment
@@ -17711,8 +17717,19 @@ impl Searcher {
         // instead applies after rescoring.
         let (total_hits, total_hits_relation) =
             if let Some(knn) = query.knn.as_ref().filter(|_| query.is_pure_knn()) {
+                // A deferred, score-only kNN page cannot reorder after this
+                // cut. Resolve only rows that can reach the requested page.
+                // Preserve k-limited totals independently of the page size.
+                let mut deferred_total = None;
                 if let Some(fetch) = offsets {
-                    self.resolve_knn_ids(namespace, &mut candidates, knn.k, fetch, permit)?;
+                    let total = knn.k.min(candidates.len());
+                    deferred_total = Some(total);
+                    if query.max_results == 0 || query.from >= total {
+                        candidates.clear();
+                    } else {
+                        let depth = total.min(query.from.saturating_add(query.max_results));
+                        self.resolve_knn_ids(namespace, &mut candidates, depth, fetch, permit)?;
+                    }
                 }
                 if let Some(cap) = group_cap.filter(|_| rank_by.is_none()) {
                     candidates.sort_by(by_score_then_id);
@@ -17735,7 +17752,10 @@ impl Searcher {
                         &mut phase_stats.aggregations,
                     )?;
                 }
-                (candidates.len(), TotalHitsRelation::Eq)
+                (
+                    deferred_total.unwrap_or(candidates.len()),
+                    TotalHitsRelation::Eq,
+                )
             } else {
                 // Lexical totals may be capped, with relation `gte` if
                 // counting stopped early or the match count exceeded the cap.
@@ -20637,9 +20657,11 @@ impl GroupCap {
 /// request here instead of once per segment.
 #[derive(Debug, Default)]
 struct FilterKeys {
-    /// Both filters can be evaluated without IDs or text, and the caller
-    /// can fetch the winning segments' offsets after scoring.
+    /// Both filters can be evaluated without IDs, and the caller can
+    /// fetch the winning segments' offsets after scoring.
     defer_knn_metadata: bool,
+    /// Token filters still need postings when offsets are deferred.
+    need_inverted: bool,
     summary: Option<Arc<str>>,
     /// `SearchQuery::filter`.
     query: Option<String>,
@@ -20654,6 +20676,7 @@ impl FilterKeys {
         let key = |clause: &FilterClause| serde_json::to_string(clause).ok();
         Self {
             defer_knn_metadata: false,
+            need_inverted: query_reads_inverted(query),
             summary: agg_summary::key(query),
             query: query.filter.as_ref().and_then(key),
             knn: query
@@ -32259,21 +32282,33 @@ mod tests {
     fn deferred_knn_metadata_checks_both_filters_and_excludes_hybrid_queries() {
         let mut q = mk_knn_circle_query(5, None);
         assert!(can_defer_knn_metadata(&q));
-        for clause in [
-            serde_json::json!({"ids":{"values":["d1"]}}),
-            serde_json::json!({"bool":{"must_not":[{"contains_tokens":{"field":"text","tokens":["x"]}}]}}),
+        assert!(!deferred_knn_reads_inverted(&q));
+        let ids = serde_json::json!({"ids":{"values":["d1"]}});
+        let token = serde_json::json!({"contains_tokens":{"field":"text","tokens":["x"]}});
+        let phrase =
+            serde_json::json!({"contains_token_sequence":{"field":"text","tokens":["x","y"]}});
+        for (clause, defer, inverted) in [
+            (serde_json::json!({"term":{"scope":"live"}}), true, false),
+            (ids.clone(), false, false),
+            (serde_json::json!({"bool":{"must_not":[token]}}), true, true),
+            (phrase.clone(), true, true),
+            (
+                serde_json::json!({"bool":{"must":[phrase],"should":[ids]}}),
+                false,
+                true,
+            ),
         ] {
             let f: FilterClause = serde_json::from_value(clause).unwrap();
-            let can_batch = !matches!(&f, FilterClause::Ids { .. });
-            q.filter = Some(f.clone());
-            assert_eq!(can_batch_exact_knn(&q), can_batch);
-            assert!(!can_defer_knn_metadata(&q));
-            q.filter = None;
-            q.knn.as_mut().unwrap().filter = Some(f);
-            assert_eq!(can_batch_exact_knn(&q), can_batch);
-            assert!(!can_defer_knn_metadata(&q));
-            q.knn.as_mut().unwrap().filter = None;
+            for top_level in [false, true] {
+                q.filter = top_level.then(|| f.clone());
+                q.knn.as_mut().unwrap().filter = (!top_level).then(|| f.clone());
+                assert_eq!(can_batch_exact_knn(&q), defer);
+                assert_eq!(can_defer_knn_metadata(&q), defer);
+                assert_eq!(deferred_knn_reads_inverted(&q), inverted);
+            }
         }
+        q.filter = None;
+        q.knn.as_mut().unwrap().filter = None;
         q.query_text = "text".into();
         assert!(!can_batch_exact_knn(&q));
         assert!(!can_defer_knn_metadata(&q));
