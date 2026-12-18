@@ -709,11 +709,29 @@ impl LedgerAccount {
 /// made per opened segment, so its deltas are charged to the segment's
 /// tenant (#342).
 struct TenantPostingsAccount {
+    pool: std::sync::Weak<kosha_segment::ObjectPool>,
     ledger: Arc<MemoryLedger>,
     tenant: String,
 }
 
 impl PostingsMemoryAccount for TenantPostingsAccount {
+    fn object_pool(&self) -> Option<(Arc<kosha_segment::ObjectPool>, Arc<str>)> {
+        Some((self.pool.upgrade()?, Arc::from(self.tenant.as_str())))
+    }
+    fn try_retain(&self, bytes: u64) -> bool {
+        let mut st = self.ledger.state.lock().unwrap();
+        if bytes
+            > self
+                .ledger
+                .max_live_bytes
+                .saturating_sub(st.live.saturating_add(st.reserved))
+        {
+            return false;
+        }
+        st.live += bytes;
+        st.tenant(&self.tenant, |t| t.live += bytes);
+        true
+    }
     fn add_postings(&self, bytes: u64) {
         if bytes > 0 {
             self.ledger.add_live(&self.tenant, bytes);
@@ -9084,6 +9102,7 @@ struct OpenStatsCollector {
 }
 
 pub struct Searcher {
+    object_pool: Option<Arc<kosha_segment::ObjectPool>>,
     data_dir: PathBuf,
     segment_cache: SegmentCache,
     ledger: Arc<MemoryLedger>,
@@ -9323,6 +9342,9 @@ impl Searcher {
         };
         set(&self.segment_cache.shares);
         set(&self.ledger.shares);
+        if let Some(pool) = &self.object_pool {
+            pool.set_shares(shares.clone());
+        }
         set(&self.corpus_stats.shares);
         set(&self.ceilings.shares);
     }
@@ -9351,6 +9373,13 @@ impl Searcher {
     /// [`LedgerAccount`] charged (admission reservations not included).
     pub fn ledger_live_bytes(&self) -> u64 {
         self.ledger.state.lock().unwrap().live
+    }
+
+    /// Retained object bytes (including retired leases) and optional fill bypasses.
+    pub fn object_cache_stats(&self) -> Option<(usize, u64)> {
+        self.object_pool
+            .as_ref()
+            .map(|p| (p.live_bytes(), p.bypasses()))
     }
 
     pub fn new(data_dir: PathBuf) -> Self {
@@ -9397,6 +9426,10 @@ impl Searcher {
             data_dir,
             segment_cache: SegmentCache::new(capacity, max_bytes),
             ledger: Arc::new(MemoryLedger::new(max_live_bytes, admission_timeout)),
+            object_pool: std::env::var("KOSHA_OBJECT_CACHE_MAX_BYTES")
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .map(|limit| Arc::new(kosha_segment::ObjectPool::new(limit))),
             corpus_stats: CorpusStatsCache::default(),
             global_wand: std::sync::atomic::AtomicBool::new(true),
             two_tier_exact: std::env::var("KOSHA_TWO_TIER_QUERY").as_deref() == Ok("exact"),
@@ -10040,6 +10073,11 @@ impl Searcher {
         let tenant = tenant_of_namespace(namespace);
         let postings_account: Arc<dyn PostingsMemoryAccount + Send + Sync> =
             Arc::new(TenantPostingsAccount {
+                pool: self
+                    .object_pool
+                    .as_ref()
+                    .map(Arc::downgrade)
+                    .unwrap_or_default(),
                 ledger: Arc::clone(&self.ledger),
                 tenant: tenant.to_string(),
             });
@@ -10103,6 +10141,17 @@ impl Searcher {
         needed: u64,
         what: AdmissionEvict,
     ) {
+        let tenant = tenant_of_namespace(&namespace.0);
+        let needed = if let Some(pool) = &self.object_pool {
+            needed.saturating_sub(
+                pool.reclaim(needed, (what != AdmissionEvict::Room).then_some(tenant)),
+            )
+        } else {
+            needed
+        };
+        if needed == 0 {
+            return;
+        }
         let segments: HashSet<&str> = manifest
             .segments
             .iter()
@@ -27320,6 +27369,8 @@ mod tests {
             .admit("gamma", 2 * budget - live - unit / 2, |_, _| {})
             .unwrap();
 
+        let acme_live = || searcher.ledger.state.lock().unwrap().tenants["acme"].live;
+        let before = acme_live();
         let beta = tenant_cache_stats(&searcher, "beta");
         let acme = tenant_cache_stats(&searcher, "acme");
         let result = searcher
@@ -27337,7 +27388,16 @@ mod tests {
             1,
             "only the new segment is a miss"
         );
-        assert!(acme_after.evictions > acme.evictions);
+        // The pool can satisfy the entire shortfall from acme's
+        // postings without closing any of its segment readers.
+        if searcher.object_pool.is_some() {
+            assert!(
+                acme_live() < before,
+                "the over-share tenant supplied the bytes"
+            );
+        } else {
+            assert!(acme_after.evictions > acme.evictions);
+        }
 
         drop(outstanding);
         let _ = std::fs::remove_dir_all(&dir);
@@ -33378,6 +33438,37 @@ mod tests {
             });
         }
         manifest
+    }
+
+    #[test]
+    fn object_pool_retains_and_reclaims_real_scoring_views() {
+        use kosha_segment::SKIP_SPLIT_INVERTED_VERSION as V5;
+        let dir = tempfile::tempdir().unwrap();
+        let ns = NamespaceId("objects".into());
+        let manifest = mk_versioned_namespace(dir.path(), &ns.0, [V5, V5]);
+        let mut searcher = Searcher::new(dir.path().to_path_buf());
+        let pool = Arc::new(kosha_segment::ObjectPool::new(1 << 20));
+        searcher.object_pool = Some(pool.clone());
+        let q = mk_query_or("solar lunar eclipse", 20);
+        let run = || searcher.search(&ns, &manifest, &q, None).unwrap();
+        let cold = run();
+        assert!(cold.total_hits > 0);
+        for _ in 0..3 {
+            let warm = run();
+            assert_eq!(page_ids(&warm), page_ids(&cold));
+            for (a, b) in cold.results.iter().zip(warm.results.iter()) {
+                assert_eq!(a.score.to_bits(), b.score.to_bits());
+            }
+        }
+        let bytes = pool.live_bytes() as u64;
+        assert!(bytes > 0);
+        let live = searcher.ledger_live_bytes();
+        let readers = searcher.segment_cache_bytes();
+        searcher.evict_for_admission(&ns, &manifest, 0, bytes, AdmissionEvict::Room);
+        assert_eq!(pool.live_bytes(), 0);
+        assert_eq!(searcher.ledger_live_bytes(), live - bytes);
+        assert_eq!(searcher.segment_cache_bytes(), readers);
+        assert_eq!(page_ids(&run()), page_ids(&cold));
     }
 
     /// Mixed v5/v6/v7 namespace (#386): a namespace whose segments differ only

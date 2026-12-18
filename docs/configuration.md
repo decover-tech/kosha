@@ -156,6 +156,7 @@ See `k8s/README.md` ("Encryption at rest") for an IAM policy and a StorageClass 
 | `KOSHA_SEGMENT_CACHE_CAPACITY` | Parsed segments kept in memory across queries | `4096` (`kosha_query::DEFAULT_SEGMENT_CACHE_CAPACITY`) | segments |
 | `KOSHA_SEGMENT_CACHE_MAX_BYTES` | Approximate memory budget for those cached parsed segments | `4294967296` (4 GiB) | bytes |
 | `KOSHA_RESULT_CACHE_MAX_BYTES` | Whole-response cache for `POST /search`; `0` disables (`result_cache_budget`) | `67108864` (64 MiB) | bytes |
+| `KOSHA_OBJECT_CACHE_MAX_BYTES` | Experimental [shared object cache](object-cache.md) for dictionary blocks, scoring views and vector postings per Searcher. Explicit class limits still apply. Zero bypasses enrolled caches | unset (original caches) | bytes |
 | `KOSHA_POSTINGS_CACHE_MAX_BYTES` | Decoded text-postings LRU, **per open segment**; `0` disables (`kosha-segment`) | `4194304` (4 MiB) | bytes |
 | `KOSHA_DICT_BLOCK_CACHE_MAX_BYTES` | Decoded v9 blocked-dictionary block LRU, **per open segment**; `0` disables (`kosha-segment`) | `4194304` (4 MiB) | bytes |
 | `KOSHA_VECTOR_POSTINGS_CACHE_MAX_BYTES` | Decoded vector-postings LRU, **one budget for the whole process** (every open segment's postings in one LRU); also counted in `KOSHA_SEGMENT_LIVE_MAX_BYTES`. A second miss admits a posting if its key is still in the history. That history records up to one budget of estimated decoded sizes and at most 262,144 keys. It stores no vector payloads. `0` disables the cache | `536870912` (512 MiB) | bytes |
