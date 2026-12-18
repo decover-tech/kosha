@@ -35589,6 +35589,38 @@ mod tests {
                 result["results"].clone()
             };
             assert_eq!(mixed(false), mixed(true));
+
+            // Phrase filters need the inverted index up front. They must
+            // still batch sparse sidecar ranges after candidate selection.
+            let phrase = |batch: bool| {
+                let mut state = cold_node(&s3, ns, manifest.clone());
+                state.dashboard = dashboard::Dashboard::new(true);
+                state.batch_exact_reads = batch;
+                state.defer_knn_metadata = true;
+                state.searcher = Searcher::new(state.data_dir.clone())
+                    .with_knn_exact_policy(20_000, 1.0)
+                    .with_knn_exact_max_bytes(0)
+                    .with_knn_exact_cost_model(false);
+                let mut q = body.clone();
+                // Pick a slot beyond the range cached with the sidecar header.
+                q["knn"]["filter"] = serde_json::json!({"bool":{"must":[
+                    {"term":{"scope":"live"}},
+                    {"contains_token_sequence":{"field":"text","tokens":["entry","30"]}}
+                ]}});
+                s3.gets.lock().unwrap().clear();
+                let page = deferred_knn_page(&state, &q);
+                assert_eq!(page["knn_mode"], "exact");
+                assert_eq!(page["total_hits"], k);
+                assert_eq!(page["timings"]["knn_exact_local_ms"].is_number(), batch);
+                assert_eq!(
+                    page["timings"]["vector_dispatches"],
+                    if batch { 1 } else { segments }
+                );
+                assert_eq!(s3.gets_ending_with("/doc_store.offsets").len(), segments);
+                let _ = std::fs::remove_dir_all(&state.data_dir);
+                page["results"].clone()
+            };
+            assert_eq!(phrase(false), phrase(true));
         }
         let (control, before) = run(false, false);
         let (deferred, after) = run(true, false);

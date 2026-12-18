@@ -4,6 +4,8 @@ Enable `KOSHA_KNN_BATCH_EXACT_READS=1` on an isolated S3 query replica. The defa
 
 The planner still chooses the search mode. On eligible plain filtered queries, exact segments keep the sorted, live candidate selection as vector run offsets. Adaptive plans reuse their cost calculation. Ordinary exact and mixed plans also prepare runs when the selected subset fits 100,000 candidates and 96 MiB of raw vectors. Whole local files, explicit full scans, unavailable headers, model mismatches and unsupported query shapes keep their existing paths.
 
+Token and phrase filters load the inverted index up front. Once their candidate sets are available, exact reads can use the same windows as term filters. ID filters and hybrid rankings still use the original path.
+
 A window contains up to 256 missing coalesced ranges, at most 32 MiB, with existing request and process hydration limits still enforced. A segment can span windows. Each window holds any unqueued spans until scoring finishes. Per-segment reduction uses the existing exact score and document sequence ordering. A failed prepared read marks the segment lost, including previously scored windows. Deadline checks run between windows and at shared-read waits. They cannot interrupt an in-progress object-store request.
 
 ## Measurements
