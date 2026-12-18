@@ -11,6 +11,7 @@ mod agg_hits;
 mod agg_hits_tests;
 mod agg_plan;
 mod agg_summary;
+mod compact_index;
 mod exact_windows;
 mod hll;
 #[cfg(test)]
@@ -411,6 +412,8 @@ enum AdmissionEvict {
 }
 
 pub struct MemoryLedger {
+    compact_limit: u64,
+    compact_bytes: AtomicU64,
     summary_bytes: AtomicU64,
     state: Mutex<LedgerState>,
     cv: Condvar,
@@ -426,6 +429,8 @@ pub struct MemoryLedger {
 impl MemoryLedger {
     fn new(max_live_bytes: u64, admission_timeout: Duration) -> Self {
         Self {
+            compact_limit: compact_index::limit(max_live_bytes),
+            compact_bytes: AtomicU64::new(0),
             summary_bytes: AtomicU64::new(0),
             state: Mutex::new(LedgerState {
                 live: 0,
@@ -742,6 +747,7 @@ pub struct TrackedSegment {
     filter_sets: Mutex<HashMap<String, Arc<DocSet>>>,
     agg_cache: Mutex<agg_plan::SegmentCache>,
     summary: agg_summary::Cache,
+    compact: compact_index::Index,
     /// Field → whether its string column holds exactly each document's own
     /// `_id`. See [`Self::id_column`].
     id_columns: Mutex<HashMap<String, bool>>,
@@ -847,6 +853,7 @@ impl TrackedSegment {
             filter_sets: Mutex::new(HashMap::new()),
             agg_cache: Mutex::default(),
             summary: Default::default(),
+            compact: Default::default(),
             id_columns: Mutex::new(HashMap::new()),
         }
     }
@@ -1070,6 +1077,7 @@ impl TrackedSegment {
 impl Drop for TrackedSegment {
     fn drop(&mut self) {
         self.summary.release(&self.ledger);
+        self.compact.release(&self.ledger);
         self.ledger
             .release_live(&self.tenant, *self.bytes.get_mut());
     }
@@ -8785,8 +8793,11 @@ pub struct SearchPhaseStats {
     /// Of the postings scanned, how many came from a decoded-posting
     /// cache.
     pub knn_postings_cached: usize,
-    /// Budgeted postings the experimental `KOSHA_KNN_BOUND_STOP_ALPHA`
-    /// skipped (#384). Zero with it off.
+    /// Immutable compact vector partitions searched and built this request.
+    pub knn_compact_scans: usize,
+    pub knn_compact_builds: usize,
+    /// Budgeted postings skipped by a certified warm bound or the
+    /// experimental `KOSHA_KNN_BOUND_STOP_ALPHA` (#384).
     pub knn_bound_skips: usize,
     /// Wall time of `knn_plan` (segment opens plus the centroid scan and
     /// budget cutoff), the part of a kNN query that is paid per segment
@@ -9029,6 +9040,8 @@ struct OpenStatsCollector {
     knn_decode_nanos: AtomicU64,
     knn_dot_nanos: AtomicU64,
     knn_rank_nanos: AtomicU64,
+    compact_scans: AtomicUsize,
+    compact_builds: AtomicUsize,
     knn_postings_cached: AtomicUsize,
     knn_bound_skips: AtomicUsize,
     /// See [`SearchPhaseStats::wand_docs_scored`].
@@ -10610,6 +10623,26 @@ impl Searcher {
             let restricted = dead.is_some() || filter_set.is_some() || knn_filter_set.is_some();
             let accept_dyn: Option<kosha_segment::KnnAccept<'_>> =
                 if restricted { Some(&accept) } else { None };
+            let budget = budget_for(id);
+            if filtered && fetch_k > 0 {
+                if let Some(index) = reader
+                    .compact
+                    .for_probe(&reader, &knn.field, budget, restricted, open_stats)
+                {
+                    let start = Instant::now();
+                    if let Some(found) = index.candidates(&knn.vector, fetch_k, budget, accept_dyn)
+                    {
+                        open_stats.compact_scans.fetch_add(1, Ordering::Relaxed);
+                        open_stats
+                            .knn_postings
+                            .fetch_add(found.postings, Ordering::Relaxed);
+                        open_stats
+                            .knn_dot_nanos
+                            .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        return Some((id, reader, found));
+                    }
+                }
+            }
             let (found, scan) = kosha_segment::with_knn_scan_stats(|| {
                 reader.knn_candidates_fetching(
                     &knn.field,
@@ -10646,9 +10679,20 @@ impl Searcher {
                     .filter_map(|input| {
                         let restricted =
                             input.filter_set.is_some() || input.knn_filter_set.is_some();
+                        let budget = budget_for(input.id);
+                        if filtered
+                            && fetch_k > 0
+                            && input
+                                .reader
+                                .compact
+                                .get(&knn.field)
+                                .is_some_and(|index| index.covers(budget, restricted))
+                        {
+                            return None;
+                        }
                         input
                             .reader
-                            .initial_knn_read(&knn.field, budget_for(input.id), restricted)
+                            .initial_knn_read(&knn.field, budget, restricted)
                     })
                     .collect();
                 permit.check_deadline("after planning kNN posting batch")?;
@@ -17527,6 +17571,8 @@ impl Searcher {
             open_stats.knn_decode_nanos.load(Ordering::Relaxed) as f64 / 1e6;
         phase_stats.knn_dot_ms = open_stats.knn_dot_nanos.load(Ordering::Relaxed) as f64 / 1e6;
         phase_stats.knn_rank_ms = open_stats.knn_rank_nanos.load(Ordering::Relaxed) as f64 / 1e6;
+        phase_stats.knn_compact_scans = open_stats.compact_scans.load(Ordering::Relaxed);
+        phase_stats.knn_compact_builds = open_stats.compact_builds.load(Ordering::Relaxed);
         phase_stats.knn_postings_cached = open_stats.knn_postings_cached.load(Ordering::Relaxed);
         phase_stats.knn_bound_skips = open_stats.knn_bound_skips.load(Ordering::Relaxed);
         phase_stats.knn_exact_vectors = open_stats.knn_exact_vectors.load(Ordering::Relaxed);
