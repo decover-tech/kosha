@@ -6,8 +6,10 @@
 //! observer must be cheap (atomic adds, a short map update). Without an
 //! observer the cost is one `OnceLock` load per stage.
 
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::cell::{Cell, RefCell};
+use std::ops::{Deref, DerefMut};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 use kosha_core::NamespaceId;
 
@@ -70,6 +72,264 @@ pub trait WriteObserver: Send + Sync {
     fn stage(&self, _namespace: &NamespaceId, _stage: WriteStage, _elapsed: Duration) {}
     fn wal_group(&self, _group: &WalGroup) {}
     fn flush_pass(&self, _namespace: &NamespaceId, _pass: &FlushPass) {}
+    /// One write request finished ([`WriteTrace`]): its namespace write
+    /// locks and its fetches from storage.
+    fn write_request(&self, _namespace: &NamespaceId, _kind: WriteKind, _trace: &WriteTrace) {}
+}
+
+/// The kind of write request a [`WriteTrace`] describes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WriteKind {
+    Upsert,
+    ConditionalUpsert,
+    /// A partial replacement (`/replace`, a merge upsert), conditional or
+    /// not.
+    Patch,
+    /// A delete by ids, versioned or not.
+    Delete,
+    DeleteByFilter,
+}
+
+impl WriteKind {
+    pub const ALL: [WriteKind; 5] = [
+        Self::Upsert,
+        Self::ConditionalUpsert,
+        Self::Patch,
+        Self::Delete,
+        Self::DeleteByFilter,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Upsert => "upsert",
+            Self::ConditionalUpsert => "conditional_upsert",
+            Self::Patch => "patch",
+            Self::Delete => "delete",
+            Self::DeleteByFilter => "delete_by_filter",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|k| *k == self).unwrap_or(0)
+    }
+}
+
+/// What one write request spent on its namespace's write locks (`writes`,
+/// `compact`, `mutation`, and the server's conditional-write mutex) and on
+/// fetching from storage. Collected on the request's thread between
+/// [`TraceScope::begin`] and the scope's drop.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WriteTrace {
+    /// The whole request, from the outermost scope's start to its end.
+    pub elapsed: Duration,
+    /// Time spent waiting to acquire namespace write locks.
+    pub lock_wait: Duration,
+    /// Time at least one namespace write lock was held.
+    pub lock_hold: Duration,
+    /// Fetches that moved bytes with no namespace write lock held.
+    pub fetch_unlocked: Duration,
+    pub fetch_unlocked_bytes: u64,
+    /// Fetches that moved bytes under a namespace write lock. Every other
+    /// write to the namespace waits for these: they should stay at zero.
+    pub fetch_locked: Duration,
+    pub fetch_locked_bytes: u64,
+    pub fetches_locked: u32,
+    /// Segments some of whose bytes were fetched (locked or not).
+    pub segments_hydrated: u32,
+    /// Times the request let go of its locks to fetch what moved (a flush,
+    /// compaction or rebase between its lookup and its locks) and resolved
+    /// again.
+    pub resolve_retries: u32,
+}
+
+impl WriteTrace {
+    pub fn fetch(&self) -> Duration {
+        self.fetch_unlocked + self.fetch_locked
+    }
+
+    pub fn fetch_bytes(&self) -> u64 {
+        self.fetch_unlocked_bytes + self.fetch_locked_bytes
+    }
+}
+
+thread_local! {
+    /// The trace of the write request running on this thread, if any.
+    static TRACE: RefCell<Option<WriteTrace>> = const { RefCell::new(None) };
+    /// Namespace write locks this thread holds ([`lock_timed`]).
+    static LOCK_DEPTH: Cell<u32> = const { Cell::new(0) };
+    /// When the first of them was taken.
+    static HOLD_SINCE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// Collects a [`WriteTrace`] for the write request on this thread until
+/// dropped, then reports it to the observer. Nested scopes (a server
+/// request calling into the indexer) add to the outermost one, whose kind
+/// wins.
+#[must_use]
+pub struct TraceScope {
+    owner: Option<ScopeOwner>,
+}
+
+struct ScopeOwner {
+    observer: Option<Arc<dyn WriteObserver>>,
+    namespace: NamespaceId,
+    kind: WriteKind,
+    started: Instant,
+}
+
+impl TraceScope {
+    pub fn begin(
+        observer: Option<Arc<dyn WriteObserver>>,
+        namespace: &NamespaceId,
+        kind: WriteKind,
+    ) -> Self {
+        let outermost = TRACE.with(|t| {
+            let mut t = t.borrow_mut();
+            if t.is_some() {
+                return false;
+            }
+            *t = Some(WriteTrace::default());
+            true
+        });
+        Self {
+            owner: outermost.then(|| ScopeOwner {
+                observer,
+                namespace: namespace.clone(),
+                kind,
+                started: Instant::now(),
+            }),
+        }
+    }
+}
+
+impl Drop for TraceScope {
+    fn drop(&mut self) {
+        let Some(owner) = self.owner.take() else {
+            return;
+        };
+        let Some(mut trace) = TRACE.with(|t| t.borrow_mut().take()) else {
+            return;
+        };
+        trace.elapsed = owner.started.elapsed();
+        if let Some(observer) = owner.observer {
+            observer.write_request(&owner.namespace, owner.kind, &trace);
+        }
+    }
+}
+
+fn with_trace(f: impl FnOnce(&mut WriteTrace)) {
+    TRACE.with(|t| {
+        if let Some(trace) = t.borrow_mut().as_mut() {
+            f(trace);
+        }
+    });
+}
+
+/// Whether this thread holds a namespace write lock ([`lock_timed`]).
+pub fn holds_write_lock() -> bool {
+    LOCK_DEPTH.with(Cell::get) > 0
+}
+
+/// Record a fetch from storage of `bytes` over `segments` segments that took
+/// `elapsed`, on the current write request's trace (nothing without one):
+/// under a namespace write lock or not, as this thread holds one now. A
+/// fetch that found everything local (`bytes` 0) is not a fetch.
+pub fn note_fetch(bytes: u64, segments: usize, elapsed: Duration) {
+    if bytes == 0 {
+        return;
+    }
+    let locked = holds_write_lock();
+    with_trace(|trace| {
+        if locked {
+            trace.fetch_locked += elapsed;
+            trace.fetch_locked_bytes += bytes;
+            trace.fetches_locked += 1;
+        } else {
+            trace.fetch_unlocked += elapsed;
+            trace.fetch_unlocked_bytes += bytes;
+        }
+        trace.segments_hydrated = trace
+            .segments_hydrated
+            .saturating_add(u32::try_from(segments).unwrap_or(u32::MAX));
+    });
+}
+
+/// Record that the current write request let go of its locks to fetch what
+/// moved and resolved again.
+pub fn note_resolve_retry() {
+    with_trace(|trace| trace.resolve_retries += 1);
+}
+
+/// A namespace write lock taken through [`lock_timed`]: the wait was added
+/// to this thread's trace, and the hold (from the first such lock this
+/// thread took to the last it releases) is when it drops.
+pub struct TimedGuard<'a, T> {
+    guard: MutexGuard<'a, T>,
+}
+
+/// Lock `mutex`, a namespace write lock, timing the wait and the hold on
+/// the current write request's [`WriteTrace`], and counting it for
+/// [`holds_write_lock`] (which says whether a fetch happened under one).
+/// Panics if the mutex is poisoned, as `lock().unwrap()`.
+pub fn lock_timed<T>(mutex: &Mutex<T>) -> TimedGuard<'_, T> {
+    let waited = Instant::now();
+    let guard = mutex.lock().unwrap();
+    timed(guard, waited)
+}
+
+/// [`lock_timed`], taking a poisoned mutex as it is.
+pub fn lock_timed_poisoned_ok<T>(mutex: &Mutex<T>) -> TimedGuard<'_, T> {
+    let waited = Instant::now();
+    let guard = mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    timed(guard, waited)
+}
+
+/// Time `guard`, taken (with whatever else the caller waited for) since
+/// `waited`, as [`lock_timed`] does.
+pub fn timed_since<T>(guard: MutexGuard<'_, T>, waited: Instant) -> TimedGuard<'_, T> {
+    timed(guard, waited)
+}
+
+fn timed<T>(guard: MutexGuard<'_, T>, waited: Instant) -> TimedGuard<'_, T> {
+    let now = Instant::now();
+    with_trace(|trace| trace.lock_wait += now - waited);
+    LOCK_DEPTH.with(|depth| {
+        if depth.get() == 0 {
+            HOLD_SINCE.with(|since| since.set(Some(now)));
+        }
+        depth.set(depth.get() + 1);
+    });
+    TimedGuard { guard }
+}
+
+impl<T> Deref for TimedGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.guard
+    }
+}
+
+impl<T> DerefMut for TimedGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.guard
+    }
+}
+
+impl<T> Drop for TimedGuard<'_, T> {
+    fn drop(&mut self) {
+        LOCK_DEPTH.with(|depth| {
+            let left = depth.get().saturating_sub(1);
+            depth.set(left);
+            if left == 0 {
+                if let Some(since) = HOLD_SINCE.with(Cell::take) {
+                    let held = since.elapsed();
+                    with_trace(|trace| trace.lock_hold += held);
+                }
+            }
+        });
+    }
 }
 
 /// An observer slot, set at most once.

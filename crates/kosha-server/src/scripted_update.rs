@@ -229,6 +229,7 @@ fn latest_documents_in(
     target: &NamespaceId,
     is_shard: bool,
     ids: &[DocumentId],
+    held: Option<&kosha_write::HeldDocuments>,
 ) -> Result<HashMap<DocumentId, Vec<Field>>, String> {
     if is_shard && state.indexer.manifest_version(target).is_none() {
         return Ok(HashMap::new());
@@ -240,7 +241,7 @@ fn latest_documents_in(
     let existing: Vec<DocumentId> = existing.into_iter().collect();
     state
         .indexer
-        .latest_fields_for(target, &existing, None)
+        .latest_fields_for_held(target, &existing, None, held)
         .map_err(|e| {
             crate::write_error(
                 state,
@@ -278,10 +279,13 @@ fn apply_update_target(
         None => None,
     };
     let script = script.as_ref();
-    let lock = crate::conditional_write_mutex(target);
-    let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+    let _trace = state
+        .indexer
+        .trace_write(target, kosha_write::write_stats::WriteKind::Patch);
     let ids: Vec<DocumentId> = indexed_ids.iter().map(|(_, id)| id.clone()).collect();
-    let latest = latest_documents_in(state, target, is_shard, &ids)?;
+    let lock = crate::conditional_write_mutex(target);
+    let guard = crate::lock_conditional_write(state, target, &lock, &ids, true);
+    let latest = latest_documents_in(state, target, is_shard, &ids, guard.held())?;
 
     let mut results = Vec::with_capacity(indexed_ids.len());
     let mut documents: Vec<Document> = Vec::new();

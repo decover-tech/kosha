@@ -410,6 +410,13 @@ fn a_streaming_delete_leaves_the_namespace_readable() {
         "the namespace's manifest / stats answered only {probes} time(s) during a delete \
          of {took:?} (slowest {slowest:?}): they waited behind it"
     );
+    // Its segments were fetched with no namespace write lock held: every
+    // other write to the namespace waits on those.
+    let deletes = traces_of(&state.ingest_stats.take_traces(), WriteKind::DeleteByFilter);
+    assert_eq!(deletes.len(), 1, "{deletes:?}");
+    assert!(deletes[0].fetch_unlocked_bytes > 0, "{deletes:?}");
+    assert_eq!(deletes[0].fetches_locked, 0, "{deletes:?}");
+    assert!(deletes[0].lock_hold < SLOW, "{deletes:?}");
 }
 
 /// A conditional upsert (`condition: {field: "tag", op: "lt"}`) of
@@ -688,4 +695,248 @@ fn up_front_batches_share_one_budget_of_half_the_cache() {
     let a = unbounded.reserve_prefetch(&manifest.segments);
     let b = unbounded.reserve_prefetch(&manifest.segments);
     assert!(a.is_some() && b.is_some());
+}
+
+/// Traces of `kind` among `traces`.
+fn traces_of(
+    traces: &[(NamespaceId, WriteKind, kosha_write::write_stats::WriteTrace)],
+    kind: WriteKind,
+) -> Vec<kosha_write::write_stats::WriteTrace> {
+    traces
+        .iter()
+        .filter(|(n, k, _)| *n == ns() && *k == kind)
+        .map(|(_, _, t)| t.clone())
+        .collect()
+}
+
+/// Plain upserts of new ids, one request each, `every` apart until `done`;
+/// how many ran.
+fn upserts_until(state: &AppState, done: &AtomicBool, every: Duration, from: usize) -> usize {
+    let mut k = from;
+    while !done.load(Ordering::SeqCst) {
+        upsert_one(state, k);
+        k += 1;
+        std::thread::sleep(every);
+    }
+    k - from
+}
+
+/// One plain upsert of the new id `u{k}`.
+fn upsert_one(state: &AppState, k: usize) {
+    let body = serde_json::json!({
+        "namespace": NS,
+        "documents": [{
+            "id": format!("u{k}"),
+            "fields": [{"name": "tag", "field_type": "Keyword", "value": "plain"}],
+        }],
+    });
+    let (status, answer) = status_and_body(&handle_index(body.to_string().as_bytes(), state));
+    assert_eq!(status, 200, "{answer}");
+}
+
+/// The big-test regression (`test-big-main-vs-fixes.md` §2): a `/replace`
+/// patch whose bases are in cold segments fetched them under the
+/// namespace's write locks, and every plain upsert to the namespace waited
+/// for the fetch (upsert p99 1.8 s -> 13.7 s). Now the bases' records are
+/// fetched before the locks: upserts running alongside the patch wait for
+/// the locks no longer than with no patch at all, the patch fetched
+/// nothing under a lock, and it still merged onto every stored copy.
+#[test]
+fn a_patch_over_cold_segments_does_not_stall_concurrent_upserts() {
+    const SLOW: Duration = Duration::from_millis(400);
+    let (s3, manifest, _, _) = uploaded();
+    let state = ingest(&s3, &manifest, None);
+    let stats = Arc::clone(&state.ingest_stats);
+    // Warm: the id index and the vector dims are built.
+    upsert_one(&state, 0);
+    let baseline_done = AtomicBool::new(false);
+    let ran = std::thread::scope(|scope| {
+        let upserts =
+            scope.spawn(|| upserts_until(&state, &baseline_done, Duration::from_millis(10), 1_000));
+        std::thread::sleep(Duration::from_millis(400));
+        baseline_done.store(true, Ordering::SeqCst);
+        upserts.join().unwrap()
+    });
+    assert!(ran >= 5, "test setup: {ran} baseline upserts");
+    let baseline = traces_of(&stats.take_traces(), WriteKind::Upsert);
+    let baseline_wait = baseline.iter().map(|t| t.lock_wait).max().unwrap();
+
+    // Every segment's records are slow to fetch from now on.
+    for entry in &manifest.segments {
+        for file in ["doc_store.bin", "doc_store.offsets"] {
+            let slow = format!("{}/{file}", entry.segment_id.0);
+            s3.slow.lock().unwrap().push((slow, SLOW));
+        }
+    }
+    let patch_done = AtomicBool::new(false);
+    let ((status, body), during) = std::thread::scope(|scope| {
+        let upserts =
+            scope.spawn(|| upserts_until(&state, &patch_done, Duration::from_millis(10), 2_000));
+        let answer = replace_one_per_segment(&state);
+        patch_done.store(true, Ordering::SeqCst);
+        (answer, upserts.join().unwrap())
+    });
+    assert_eq!(status, 200, "{body}");
+    let traces = stats.take_traces();
+    let patches = traces_of(&traces, WriteKind::Patch);
+    assert_eq!(patches.len(), 1, "{patches:?}");
+    let patch = &patches[0];
+    assert!(
+        patch.elapsed >= SLOW,
+        "test setup: the patch fetched its cold bases ({patch:?})"
+    );
+    assert!(patch.fetch_unlocked_bytes > 0, "{patch:?}");
+    assert_eq!(patch.fetches_locked, 0, "fetched under a lock: {patch:?}");
+    assert_eq!(patch.fetch_locked_bytes, 0, "{patch:?}");
+    assert!(patch.segments_hydrated as usize >= SEGMENTS, "{patch:?}");
+    // The patch's locks are held only for the local merge, never a fetch.
+    assert!(
+        patch.lock_hold < SLOW,
+        "the patch held its write locks {:?} (fetch {:?})",
+        patch.lock_hold,
+        patch.fetch()
+    );
+    let upserts = traces_of(&traces, WriteKind::Upsert);
+    assert!(
+        during >= 5 && upserts.len() == during,
+        "test setup: {during} upserts during the patch, {} traced",
+        upserts.len()
+    );
+    let worst = upserts.iter().map(|t| t.lock_wait).max().unwrap();
+    eprintln!(
+        "patch: total {:?}, fetch {:?} unlocked ({} B) / {:?} locked, lock hold {:?}, \
+         {} retries; {} upserts alongside, worst lock wait {worst:?} (no patch: {baseline_wait:?})",
+        patch.elapsed,
+        patch.fetch_unlocked,
+        patch.fetch_unlocked_bytes,
+        patch.fetch_locked,
+        patch.lock_hold,
+        patch.resolve_retries,
+        upserts.len()
+    );
+    // Behind a fetch under the locks, an upsert waited up to the whole
+    // fetch (>= SLOW); free of it, no longer than with no patch running
+    // plus the patch's own (fetch-free) hold.
+    assert!(
+        worst < baseline_wait + patch.lock_hold + Duration::from_millis(150),
+        "an upsert waited {worst:?} for the namespace's write locks during the patch \
+         (no patch: {baseline_wait:?}; patch fetch {:?})",
+        patch.fetch()
+    );
+    // The patch merged onto each stored copy.
+    let ids: Vec<DocumentId> = (0..SEGMENTS)
+        .flat_map(|s| REPLACED.map(|i| DocumentId(format!("s{s}-{i}"))))
+        .collect();
+    s3.slow.lock().unwrap().clear();
+    let latest = state.indexer.latest_fields_for(&ns(), &ids, None).unwrap();
+    for id in &ids {
+        let field = |name: &str| {
+            latest[id]
+                .iter()
+                .find(|f| f.name == name)
+                .map(|f| f.value.clone())
+        };
+        assert_eq!(field("tag").as_deref(), Some("new"), "{}", id.0);
+        assert_eq!(field("parity").as_deref(), Some("odd"), "{}", id.0);
+        assert!(field("text").is_some(), "{} lost text", id.0);
+    }
+}
+
+/// The conditional-write lock's counterpart: a conditional upsert whose
+/// lookup reads cold segments fetched them under the namespace's
+/// conditional-write lock, which every delete by ids (and every other
+/// conditional write or replace) to the namespace waits for. Now the
+/// records are fetched before the lock: deletes by ids running alongside
+/// wait no longer than with no conditional write running, and the
+/// condition is still decided on each stored value.
+#[test]
+fn a_conditional_upsert_over_cold_segments_does_not_stall_deletes_by_id() {
+    const SLOW: Duration = Duration::from_millis(400);
+    let (s3, manifest, _, _) = uploaded();
+    let state = ingest(&s3, &manifest, None);
+    let stats = Arc::clone(&state.ingest_stats);
+    let delete = |k: usize| {
+        let body = serde_json::json!({"namespace": NS, "ids": [format!("absent-{k}")]});
+        let (status, answer) = status_and_body(&handle_delete(body.to_string().as_bytes(), &state));
+        assert_eq!(status, 200, "{answer}");
+    };
+    let deletes_until = |done: &AtomicBool, from: usize| {
+        let mut k = from;
+        while !done.load(Ordering::SeqCst) {
+            delete(k);
+            k += 1;
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        k - from
+    };
+    // Warm, then the baseline with no conditional write running.
+    delete(0);
+    let baseline_done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let deletes = scope.spawn(|| deletes_until(&baseline_done, 1));
+        std::thread::sleep(Duration::from_millis(300));
+        baseline_done.store(true, Ordering::SeqCst);
+        deletes.join().unwrap();
+    });
+    let baseline = traces_of(&stats.take_traces(), WriteKind::Delete);
+    assert!(
+        baseline.len() >= 5,
+        "test setup: {} baseline deletes",
+        baseline.len()
+    );
+    let baseline_wait = baseline.iter().map(|t| t.lock_wait).max().unwrap();
+
+    for entry in &manifest.segments {
+        for file in ["doc_store.bin", "doc_store.offsets"] {
+            let slow = format!("{}/{file}", entry.segment_id.0);
+            s3.slow.lock().unwrap().push((slow, SLOW));
+        }
+    }
+    let write_done = AtomicBool::new(false);
+    let ((status, body), during) = std::thread::scope(|scope| {
+        let deletes = scope.spawn(|| deletes_until(&write_done, 1_000));
+        let answer = conditional_upsert_every_segment(&state);
+        write_done.store(true, Ordering::SeqCst);
+        (answer, deletes.join().unwrap())
+    });
+    assert_eq!(status, 200, "{body}");
+    let traces = stats.take_traces();
+    let writes = traces_of(&traces, WriteKind::ConditionalUpsert);
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    let write = &writes[0];
+    assert!(write.elapsed >= SLOW, "test setup: cold lookup ({write:?})");
+    assert!(write.fetch_unlocked_bytes > 0, "{write:?}");
+    assert_eq!(write.fetches_locked, 0, "fetched under a lock: {write:?}");
+    let deletes = traces_of(&traces, WriteKind::Delete);
+    assert!(during >= 5, "test setup: {during} deletes during the write");
+    let worst = deletes.iter().map(|t| t.lock_wait).max().unwrap();
+    eprintln!(
+        "conditional upsert: total {:?}, fetch {:?} unlocked ({} B) / {:?} locked, lock hold \
+         {:?}; {} deletes alongside, worst lock wait {worst:?} (none running: {baseline_wait:?})",
+        write.elapsed,
+        write.fetch_unlocked,
+        write.fetch_unlocked_bytes,
+        write.fetch_locked,
+        write.lock_hold,
+        deletes.len()
+    );
+    // A delete waits at most for what the conditional write held its lock
+    // for, which is its own write and publication, no fetch (asserted
+    // above); behind a fetch under the lock it waited for the whole fetch.
+    assert!(
+        worst < baseline_wait + write.lock_hold + Duration::from_millis(150),
+        "a delete by id waited {worst:?} for the namespace's write locks during the \
+         conditional upsert (none running: {baseline_wait:?}; its fetch {:?}, its hold {:?})",
+        write.fetch(),
+        write.lock_hold
+    );
+    // Odd ids applied, even ones skipped: decided on the stored `tag`.
+    let results = body["results"].as_array().unwrap();
+    assert_eq!(results.len(), CONDITIONED.len() * SEGMENTS);
+    for result in results {
+        let id = result["id"].as_str().unwrap();
+        let i: u32 = id[id.find('-').unwrap() + 1..].parse().unwrap();
+        let expected = if i % 2 == 1 { "applied" } else { "skipped" };
+        assert_eq!(result["status"], expected, "{id}");
+    }
 }

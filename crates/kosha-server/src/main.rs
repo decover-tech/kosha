@@ -230,6 +230,7 @@ use kosha_query::Searcher;
 #[cfg(feature = "s3")]
 use kosha_segment::span_cache::SpanHolds;
 use kosha_segment::SegmentReader;
+use kosha_write::write_stats::WriteKind;
 use kosha_write::Indexer;
 
 /// Longest the boot warm-up waits for its writes to reach the cache disk
@@ -7064,17 +7065,8 @@ impl AppState {
     /// not be fetched.
     #[cfg(feature = "s3")]
     fn hold_segment_local(self: &Arc<Self>, seg_path: &Path) -> Result<SegmentPin, KoshaError> {
-        let key = seg_path
-            .strip_prefix(&self.data_dir)
-            .map(|rel| rel.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| seg_path.to_string_lossy().into_owned());
-        self.cache.pin(&key);
         // Already-local files count as used now (see `WritePins::hold`).
-        self.cache.touch_tree(&key);
-        let pin = SegmentPin {
-            state: Arc::clone(self),
-            key,
-        };
+        let pin = self.pin_segment_dir(seg_path);
         // Room for this segment first, without waiting: every caller holds
         // the namespace's write locks (replace, delete, conditional lookup),
         // and a wait here, repeated per segment, held them that much longer
@@ -7085,7 +7077,9 @@ impl AppState {
         // and each released hold runs another (`SegmentPin`'s drop), so the
         // overshoot is the segments currently held, not a backlog.
         evict_if_over_budget(&self.cache);
+        let started = Instant::now();
         let outcome = self.ensure_segments_local(&[seg_path.to_path_buf()], false);
+        kosha_write::write_stats::note_fetch(outcome.bytes_fetched, 1, started.elapsed());
         if outcome.missing.is_empty() {
             Ok(pin)
         } else {
@@ -7094,6 +7088,157 @@ impl AppState {
                 maybe_applied: false,
             })
         }
+    }
+
+    /// Pin `seg_path` in the disk cache (and touch what of it is local),
+    /// fetching nothing; unpinned when the returned pin drops.
+    #[cfg(feature = "s3")]
+    fn pin_segment_dir(self: &Arc<Self>, seg_path: &Path) -> SegmentPin {
+        let key = seg_path
+            .strip_prefix(&self.data_dir)
+            .map(|rel| rel.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| seg_path.to_string_lossy().into_owned());
+        self.cache.pin(&key);
+        self.cache.touch_tree(&key);
+        SegmentPin {
+            state: Arc::clone(self),
+            key,
+        }
+    }
+
+    /// [`kosha_write::SegmentFetcher::hold_segment_if_local`]: pin
+    /// `seg_path` and keep the pin only if a delete by filter can read it
+    /// without a fetch (what [`Self::hold_segment_local`] would make local
+    /// is all there). Local stats only; never fetches.
+    #[cfg(feature = "s3")]
+    fn hold_segment_if_local(self: &Arc<Self>, seg_path: &Path) -> Option<SegmentPin> {
+        // Pinned before the check, so nothing it saw is evicted after.
+        let pin = self.pin_segment_dir(seg_path);
+        Self::segment_is_complete(seg_path, false).then_some(pin)
+    }
+
+    /// Make the stored records of `doc_seqs` (vectors included) in each
+    /// listed segment readable locally and keep them so until the returned
+    /// guard drops: the merge bases of a partial replacement
+    /// ([`kosha_write::SegmentFetcher::hold_documents`]). The writer calls
+    /// it with no namespace lock held.
+    ///
+    /// Fetches what a search's page fetches for the same documents, not
+    /// the segment: the id files (`footer.json`, `doc_store.offsets`), then
+    /// the records' byte ranges (and, for a segment with a vector sidecar,
+    /// its header and the documents' vectors) into the span cache
+    /// ([`Self::hydrate_page_docs`], whole files in `whole` mode or for a
+    /// legacy segment). A 50-id patch over 50 cold segments fetched 50
+    /// whole segments (doc store, postings, filter index) before.
+    ///
+    /// The directories are pinned before the fetch (spans and sidecars
+    /// live under them) and the spans still only in memory are held by the
+    /// request kept in the guard. `Err` (`StorageUnavailable`, nothing
+    /// applied) when a record is still not local after the fetch.
+    #[cfg(feature = "s3")]
+    fn hold_documents_local(
+        self: &Arc<Self>,
+        segments: &[(PathBuf, Vec<u32>)],
+    ) -> Result<DocumentsHold, KoshaError> {
+        let pins: Vec<SegmentPin> = segments
+            .iter()
+            .map(|(dir, _)| self.pin_segment_dir(dir))
+            .collect();
+        let request = RequestHydration::unlimited();
+        let hold = DocumentsHold {
+            _pins: pins,
+            _request: Arc::clone(&request),
+        };
+        // Room first, without waiting (see `hold_segment_local`).
+        evict_if_over_budget(&self.cache);
+        let started = Instant::now();
+        let mut fetched_bytes = 0u64;
+        let mut fetched_segments = 0usize;
+        // Recorded on every way out, the failed ones included.
+        let note = |bytes: u64, segments: usize| {
+            kosha_write::write_stats::note_fetch(bytes, segments, started.elapsed());
+        };
+        let dirs: Vec<PathBuf> = segments.iter().map(|(dir, _)| dir.clone()).collect();
+        let unavailable = |missing: &[String]| KoshaError::StorageUnavailable {
+            message: hydration_failed_message(missing),
+            maybe_applied: false,
+        };
+        let rel = |dir: &Path| {
+            dir.strip_prefix(&self.data_dir)
+                .unwrap_or(dir)
+                .to_string_lossy()
+                .into_owned()
+        };
+        let without_ids: Vec<PathBuf> = dirs
+            .iter()
+            .filter(|dir| !kosha_segment::doc_ids_readable(dir))
+            .cloned()
+            .collect();
+        if !without_ids.is_empty() {
+            let ids = self.ensure_doc_ids_local(&without_ids);
+            fetched_bytes += ids.bytes_fetched;
+            fetched_segments += without_ids.len();
+            if !ids.missing.is_empty() {
+                note(fetched_bytes, fetched_segments);
+                return Err(unavailable(&ids.missing));
+            }
+        }
+        let readers = dirs
+            .iter()
+            .map(|dir| {
+                SegmentReader::open_with_arc_footer_lazy(
+                    dir.clone(),
+                    false,
+                    None,
+                    None,
+                    false,
+                    true,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut pages = Vec::new();
+        for ((dir, seqs), reader) in segments.iter().zip(&readers) {
+            let vectors = reader.uses_doc_vectors();
+            let mut spans = kosha_segment::PageSpans::default();
+            let doc_seqs: Vec<u32> = seqs
+                .iter()
+                .copied()
+                .filter(|&seq| !reader.page_doc_is_local(seq, vectors, &mut spans))
+                .collect();
+            if !doc_seqs.is_empty() {
+                pages.push(PageSegment {
+                    segment_dir: dir,
+                    reader,
+                    doc_seqs,
+                    vectors,
+                });
+            }
+        }
+        if pages.is_empty() {
+            note(fetched_bytes, fetched_segments);
+            return Ok(hold);
+        }
+        let stats = self.hydrate_page_docs(&pages, &request, &request_id(), self.doc_read_mode);
+        fetched_bytes += stats.ranged_bytes + stats.whole_bytes;
+        // A segment counted once, whether its id files, its records or both
+        // were fetched.
+        fetched_segments = fetched_segments.max(pages.len());
+        note(fetched_bytes, fetched_segments);
+        let missing: Vec<String> = pages
+            .iter()
+            .filter(|page| {
+                let mut spans = kosha_segment::PageSpans::default();
+                !page
+                    .doc_seqs
+                    .iter()
+                    .all(|&seq| page.reader.page_doc_is_local(seq, page.vectors, &mut spans))
+            })
+            .map(|page| rel(page.segment_dir))
+            .collect();
+        if !missing.is_empty() {
+            return Err(unavailable(&missing));
+        }
+        Ok(hold)
     }
 
     /// Reserve room for a write to make every one of `entries` local up
@@ -11250,7 +11395,13 @@ impl kosha_write::DocIdFetcher for WriteDocIdFetcher {
         if let Some(state) = self.0.upgrade() {
             // What is still missing afterwards fails the id read with
             // `SegmentNotFound`, which the write path turns into a retry.
-            state.ensure_doc_ids_local(segment_dirs);
+            let started = Instant::now();
+            let outcome = state.ensure_doc_ids_local(segment_dirs);
+            kosha_write::write_stats::note_fetch(
+                outcome.bytes_fetched,
+                segment_dirs.len(),
+                started.elapsed(),
+            );
         }
         Ok(())
     }
@@ -11334,6 +11485,39 @@ impl kosha_write::SegmentFetcher for WriteSegmentFetcher {
             .hold_segment_local(segment_dir)
             .map(|pin| Box::new(pin) as kosha_write::SegmentHold)
     }
+
+    fn hold_documents(
+        &self,
+        _namespace: &NamespaceId,
+        segments: &[(PathBuf, Vec<u32>)],
+    ) -> Result<kosha_write::SegmentHold, KoshaError> {
+        let Some(state) = self.0.upgrade() else {
+            return Ok(Box::new(()));
+        };
+        state
+            .hold_documents_local(segments)
+            .map(|hold| Box::new(hold) as kosha_write::SegmentHold)
+    }
+
+    fn hold_segment_if_local(
+        &self,
+        _namespace: &NamespaceId,
+        segment_dir: &Path,
+    ) -> Option<kosha_write::SegmentHold> {
+        let state = self.0.upgrade()?;
+        state
+            .hold_segment_if_local(segment_dir)
+            .map(|pin| Box::new(pin) as kosha_write::SegmentHold)
+    }
+}
+
+/// What [`AppState::hold_documents_local`] holds: its segment directories'
+/// pins, and the request whose span holds keep the fetched ranges that are
+/// only in memory readable (`span_cache::PendingSpan`).
+#[cfg(feature = "s3")]
+struct DocumentsHold {
+    _pins: Vec<SegmentPin>,
+    _request: Arc<RequestHydration>,
 }
 
 /// One eviction pass on the caller's thread when the disk cache is over its
@@ -15114,10 +15298,22 @@ fn index_documents_with_token(
             results: Some(results),
         });
     }
+    let _trace = state.indexer.trace_write(
+        &ns,
+        if condition.is_some() {
+            WriteKind::ConditionalUpsert
+        } else {
+            WriteKind::Upsert
+        },
+    );
     let conditional_mu = condition.as_ref().map(|_| conditional_write_mutex(&ns));
-    let _conditional = conditional_mu
+    let conditional = conditional_mu
         .as_ref()
-        .map(|m| m.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+        .zip(condition.as_ref())
+        .map(|(m, c)| {
+            let ids: Vec<kosha_core::DocumentId> = documents.iter().map(|d| d.id.clone()).collect();
+            lock_conditional_write(state, &ns, m, &ids, !c.not_exists)
+        });
     let results = match condition {
         Some(ref condition) => Some(apply_condition(
             state,
@@ -15125,6 +15321,7 @@ fn index_documents_with_token(
             condition,
             false,
             &mut documents,
+            conditional.as_ref().and_then(ConditionalWriteGuard::held),
         )?),
         None => None,
     };
@@ -15853,6 +16050,7 @@ fn index_into_with(
     mode: WriteMode,
 ) -> Result<usize, WriteFailure> {
     let started = Instant::now();
+    let _trace = state.indexer.trace_write(ns, WriteKind::Upsert);
     let write_metrics = state.ingest_stats.metrics();
     let ns = ns.clone();
     // Only the namespace's writer-lease holder accepts writes (#254).
@@ -16243,6 +16441,7 @@ pub(crate) fn apply_condition_in(
     condition: &kosha_core::WriteCondition,
     replace: bool,
     documents: &mut Vec<kosha_core::Document>,
+    held: Option<&kosha_write::HeldDocuments>,
 ) -> Result<Vec<kosha_core::WriteItemResult>, String> {
     let mut latest: HashMap<kosha_core::DocumentId, Vec<kosha_core::Field>> = HashMap::new();
     let mut full_latest: HashMap<kosha_core::DocumentId, Vec<kosha_core::Field>> = HashMap::new();
@@ -16263,7 +16462,7 @@ pub(crate) fn apply_condition_in(
                 let _held = hydrate_segments_for_condition_lookup(state, target, &existing_ids)?;
                 let found = state
                     .indexer
-                    .latest_fields_for(target, &existing_ids, condition.field.as_deref())
+                    .latest_fields_for_held(target, &existing_ids, condition.field.as_deref(), held)
                     .map_err(|e| {
                         write_error(
                             state,
@@ -16314,7 +16513,7 @@ pub(crate) fn apply_condition_in(
                         if !need_full.is_empty() {
                             let full = state
                                 .indexer
-                                .latest_fields_for(target, &need_full, None)
+                                .latest_fields_for_held(target, &need_full, None, held)
                                 .map_err(|e| {
                                     write_error(
                                         state,
@@ -16429,10 +16628,26 @@ fn write_conditional_sharded(
                 count, paired,
             ));
         }
+        let _trace = state.indexer.trace_write(
+            &shard_ns,
+            if replace {
+                WriteKind::Patch
+            } else {
+                WriteKind::ConditionalUpsert
+            },
+        );
         let lock = conditional_write_mutex(&shard_ns);
-        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let item_results =
-            apply_condition_in(state, &shard_ns, true, condition, replace, &mut shard_docs)?;
+        let ids: Vec<kosha_core::DocumentId> = shard_docs.iter().map(|d| d.id.clone()).collect();
+        let guard = lock_conditional_write(state, &shard_ns, &lock, &ids, !condition.not_exists);
+        let item_results = apply_condition_in(
+            state,
+            &shard_ns,
+            true,
+            condition,
+            replace,
+            &mut shard_docs,
+            guard.held(),
+        )?;
         let count = if shard_docs.is_empty() {
             0
         } else {
@@ -16484,11 +16699,12 @@ fn apply_condition(
     condition: &kosha_core::WriteCondition,
     replace: bool,
     documents: &mut Vec<kosha_core::Document>,
+    held: Option<&kosha_write::HeldDocuments>,
 ) -> Result<Vec<kosha_core::WriteItemResult>, String> {
     condition
         .validate()
         .map_err(|e| api_error(ErrorCode::InvalidArgument, &e))?;
-    apply_condition_in(state, namespace, false, condition, replace, documents)
+    apply_condition_in(state, namespace, false, condition, replace, documents, held)
 }
 
 fn existing_ids_in(
@@ -16610,38 +16826,100 @@ fn hydrate_matched_segments_once<'a>(
     if paths.is_empty() {
         return Ok(None);
     }
-    let streams = state.indexer.fetches_segments();
-    let mut reservation = None;
-    if streams {
-        let Some(manifest) = state.indexer.manifest_shared(namespace) else {
-            return Ok(None);
-        };
-        let wanted: std::collections::HashSet<&Path> = paths.iter().map(PathBuf::as_path).collect();
-        let entries = manifest.segments.iter().filter(|entry| {
-            wanted.contains(
-                manifest
-                    .segment_dir(&state.data_dir, namespace, &entry.segment_id)
-                    .as_path(),
-            )
-        });
-        let Some(reserved) = state.reserve_prefetch(entries) else {
-            return Ok(None);
-        };
-        reservation = Some(reserved);
+    if state.indexer.fetches_segments() {
+        // The lookup reads the records the conditional write fetched and
+        // holds before its lock ([`lock_conditional_write`]), and fetches
+        // whatever moved since itself: a whole-segment batch here ran
+        // under the conditional-write lock, and every conditional write,
+        // replace and delete by ids to the namespace waited for it.
+        return Ok(None);
     }
     // Pinned before the fetch: the files already local and the ones fetched
     // alike stay until the caller's last read.
-    let mut pins = WritePins::hold(&state.cache, &state.data_dir, &paths);
-    if let Some(reserved) = reservation {
-        pins = pins.reserved(reserved);
-    }
+    let pins = WritePins::hold(&state.cache, &state.data_dir, &paths);
+    let started = Instant::now();
     let outcome = state.ensure_segments_local(&paths, false);
-    if !streams {
-        if let Some(error) = hydration_error_response(&outcome) {
-            return Err((!outcome.shed && !outcome.missing.is_empty(), error));
-        }
+    kosha_write::write_stats::note_fetch(outcome.bytes_fetched, paths.len(), started.elapsed());
+    if let Some(error) = hydration_error_response(&outcome) {
+        return Err((!outcome.shed && !outcome.missing.is_empty(), error));
     }
     Ok(Some(pins))
+}
+
+/// Attempts [`lock_conditional_write`] makes to find every record the
+/// lookup reads held when it has the lock. Past them it keeps the lock and
+/// the lookup fetches what moved itself, as before (correct, and counted
+/// as a fetch under a lock).
+const CONDITIONAL_HOLD_ATTEMPTS: u32 = 3;
+
+/// The [`conditional_write_mutex`] of a conditional write, with the stored
+/// records its lookup reads fetched and held
+/// ([`kosha_write::Indexer::hold_latest_documents`]). The lock is released
+/// before the records.
+pub(crate) struct ConditionalWriteGuard<'a> {
+    _lock: kosha_write::write_stats::TimedGuard<'a, ()>,
+    held: kosha_write::HeldDocuments,
+}
+
+impl ConditionalWriteGuard<'_> {
+    pub(crate) fn held(&self) -> Option<&kosha_write::HeldDocuments> {
+        Some(&self.held)
+    }
+}
+
+/// Take `mutex` ([`conditional_write_mutex`] of `namespace`) for a
+/// conditional write of `ids`, fetching what its lookup reads first, with
+/// no lock held: fetched under the lock, a cold lookup stalled every other
+/// conditional write, replace and delete by ids to the namespace for as
+/// long as its fetch took. The newest flushed copy of each id is resolved,
+/// its stored record (not its segment) fetched and held, then the lock
+/// taken and the resolution checked again; a copy that moved meanwhile (a
+/// flush, compaction or rebase) is fetched with the lock let go, up to
+/// [`CONDITIONAL_HOLD_ATTEMPTS`] times. A failed fetch is not fatal here:
+/// the lookup fetches what is still missing under the lock and fails as it
+/// did.
+///
+/// `records` false (the write checks existence only: `not_exists`, a
+/// delete by ids) brings just the id index up to date before the lock.
+pub(crate) fn lock_conditional_write<'a>(
+    state: &AppState,
+    namespace: &NamespaceId,
+    mutex: &'a Mutex<()>,
+    ids: &[kosha_core::DocumentId],
+    records: bool,
+) -> ConditionalWriteGuard<'a> {
+    let mut held = kosha_write::HeldDocuments::default();
+    // Nothing flushed (a new namespace or an empty shard): nothing to fetch.
+    if state.indexer.manifest_version(namespace).is_none() {
+        return ConditionalWriteGuard {
+            _lock: kosha_write::write_stats::lock_timed_poisoned_ok(mutex),
+            held,
+        };
+    }
+    if !records {
+        let _ = state.indexer.existing_ids(namespace, ids);
+        return ConditionalWriteGuard {
+            _lock: kosha_write::write_stats::lock_timed_poisoned_ok(mutex),
+            held,
+        };
+    }
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let prefetched = state
+            .indexer
+            .hold_latest_documents(namespace, ids, &mut held)
+            .is_ok();
+        let lock = kosha_write::write_stats::lock_timed_poisoned_ok(mutex);
+        if !prefetched
+            || attempt >= CONDITIONAL_HOLD_ATTEMPTS
+            || state.indexer.latest_documents_held(namespace, ids, &held)
+        {
+            return ConditionalWriteGuard { _lock: lock, held };
+        }
+        drop(lock);
+        kosha_write::write_stats::note_resolve_retry();
+    }
 }
 
 /// Segment directories (or files) a write pinned in the disk cache before
@@ -16859,10 +17137,12 @@ pub(crate) fn apply_replace_in_target(
     if let Some(response) = read_only_rejection(state, root) {
         return Err(response);
     }
+    let _trace = state.indexer.trace_write(target, WriteKind::Patch);
     let cond_mu = condition.map(|_| conditional_write_mutex(target));
-    let _cond_guard = cond_mu
-        .as_ref()
-        .map(|m| m.lock().unwrap_or_else(|p| p.into_inner()));
+    let cond_guard = cond_mu.as_ref().zip(condition).map(|(m, c)| {
+        let ids: Vec<kosha_core::DocumentId> = items.iter().map(|(d, _)| d.id.clone()).collect();
+        lock_conditional_write(state, target, m, &ids, !c.not_exists)
+    });
 
     let mut cond_results: Option<Vec<kosha_core::WriteItemResult>> = None;
     let mut kept_indices: Vec<usize> = (0..items.len()).collect();
@@ -16872,7 +17152,15 @@ pub(crate) fn apply_replace_in_target(
             .map_err(|e| api_error(ErrorCode::InvalidArgument, &e))?;
         let mut docs_only: Vec<kosha_core::Document> =
             items.iter().map(|(d, _)| d.clone()).collect();
-        let mut results = apply_condition_in(state, target, is_shard, cond, true, &mut docs_only)?;
+        let mut results = apply_condition_in(
+            state,
+            target,
+            is_shard,
+            cond,
+            true,
+            &mut docs_only,
+            cond_guard.as_ref().and_then(ConditionalWriteGuard::held),
+        )?;
         let mut kept_items = Vec::with_capacity(docs_only.len());
         let mut next_indices = Vec::with_capacity(docs_only.len());
         for (idx, (res, item)) in results.iter_mut().zip(items).enumerate() {
@@ -17110,16 +17398,28 @@ fn handle_replace(body: &[u8], state: &AppState) -> String {
             Err(error) => error.into_response(),
         };
     }
+    let _trace = state.indexer.trace_write(&namespace, WriteKind::Patch);
     let conditional_mu = parsed
         .condition
         .as_ref()
         .map(|_| conditional_write_mutex(&namespace));
-    let _conditional = conditional_mu
+    let conditional = conditional_mu
         .as_ref()
-        .map(|m| m.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+        .zip(parsed.condition.as_ref())
+        .map(|(m, c)| {
+            let ids: Vec<kosha_core::DocumentId> = documents.iter().map(|d| d.id.clone()).collect();
+            lock_conditional_write(state, &namespace, m, &ids, !c.not_exists)
+        });
     let results = match parsed.condition {
         Some(ref condition) => {
-            match apply_condition(state, &namespace, condition, true, &mut documents) {
+            match apply_condition(
+                state,
+                &namespace,
+                condition,
+                true,
+                &mut documents,
+                conditional.as_ref().and_then(ConditionalWriteGuard::held),
+            ) {
                 Ok(results) => Some(results),
                 Err(response) => return response,
             }
@@ -17177,6 +17477,7 @@ fn replace_into_with_options(
     if_exists: bool,
     mode: WriteMode,
 ) -> Result<(usize, Vec<kosha_core::WriteItemResult>), WriteFailure> {
+    let _trace = state.indexer.trace_write(namespace, WriteKind::Patch);
     let namespace = namespace.clone();
     let _gate = state.ensure_writable_within(&namespace, mode.entered)?;
     if let Some(response) = state
@@ -17225,6 +17526,7 @@ fn replace_into(
     documents: Vec<kosha_core::Document>,
     mode: WriteMode,
 ) -> Result<usize, WriteFailure> {
+    let _trace = state.indexer.trace_write(namespace, WriteKind::Patch);
     let namespace = namespace.clone();
     let _gate = state.ensure_writable_within(&namespace, mode.entered)?;
     if let Some(response) = state
@@ -17266,25 +17568,21 @@ fn replace_into(
 fn hydrate_replacement_segments(state: &AppState, ns: &NamespaceId) -> Result<(), String> {
     #[cfg(feature = "s3")]
     if let Some(manifest) = state.indexer.manifest_shared(ns) {
-        // As in `delete_in`: the writer holds each segment it reads local
-        // while it reads it, so the whole manifest is made local first only
-        // when it fits the disk cache, and what that misses is not fatal.
-        let streams = state.indexer.fetches_segments();
-        // Reserved only while the batch lands: nothing is pinned after it.
-        let reserved = streams
-            .then(|| state.reserve_prefetch(&manifest.segments))
-            .flatten();
-        if !streams || reserved.is_some() {
+        // With a segment fetcher the writer fetches just the documents it
+        // merges onto, before its locks
+        // (`kosha_write::SegmentFetcher::hold_documents`): making the whole
+        // manifest local first fetched every segment of the namespace for
+        // a patch of a few documents. Without one, everything must be
+        // local, as before.
+        if !state.indexer.fetches_segments() {
             let paths: Vec<_> = manifest
                 .segments
                 .iter()
                 .map(|entry| manifest.segment_dir(&state.data_dir, ns, &entry.segment_id))
                 .collect();
             let outcome = state.ensure_segments_local(&paths, true);
-            if !streams {
-                if let Some(error) = hydration_error_response(&outcome) {
-                    return Err(error);
-                }
+            if let Some(error) = hydration_error_response(&outcome) {
+                return Err(error);
             }
         }
     }
@@ -17934,8 +18232,9 @@ pub(crate) fn delete_ids_in(
             Err(namespace_not_found(&ns.0))
         };
     }
+    let _trace = state.indexer.trace_write(ns, WriteKind::Delete);
     let lock = conditional_write_mutex(ns);
-    let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = lock_conditional_write(state, ns, &lock, ids, false);
     let _ = existing_ids_in(state, ns, ids)?;
     let outcome = state
         .indexer
@@ -17975,10 +18274,11 @@ pub(crate) fn delete_versioned_in(
     if is_shard {
         shard_forward::seed_shard_schema_from_root(state, metered_as, ns);
     }
-    let lock = conditional_write_mutex(ns);
-    let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-
+    let _trace = state.indexer.trace_write(ns, WriteKind::Delete);
     let ids: Vec<kosha_core::DocumentId> = items.iter().map(|it| it.id.clone()).collect();
+    let lock = conditional_write_mutex(ns);
+    let guard = lock_conditional_write(state, ns, &lock, &ids, true);
+
     let mut latest: HashMap<kosha_core::DocumentId, Vec<kosha_core::Field>> = HashMap::new();
     let mut tombstones = state.indexer.versioned_tombstones_for(ns, &ids);
     let skip_lookup =
@@ -17987,10 +18287,10 @@ pub(crate) fn delete_versioned_in(
         let existing = existing_ids_in(state, ns, &ids)?;
         if !existing.is_empty() {
             let existing_ids: Vec<kosha_core::DocumentId> = existing.into_iter().collect();
-            hydrate_segments_for_condition_lookup(state, ns, &existing_ids)?;
+            let _held = hydrate_segments_for_condition_lookup(state, ns, &existing_ids)?;
             let found = state
                 .indexer
-                .latest_fields_for(ns, &existing_ids, condition.field.as_deref())
+                .latest_fields_for_held(ns, &existing_ids, condition.field.as_deref(), guard.held())
                 .map_err(|e| {
                     write_error(
                         state,
@@ -18149,6 +18449,7 @@ fn delete_in(
     filter: &kosha_core::FilterClause,
     entered: Option<delete_gate::Entered>,
 ) -> Result<(usize, u64), String> {
+    let _trace = state.indexer.trace_write(ns, WriteKind::DeleteByFilter);
     let _gate = state.ensure_writable_within(ns, entered)?;
     #[cfg(feature = "s3")]
     if let Some(manifest) = state.indexer.manifest_cloned(ns) {
@@ -18180,7 +18481,13 @@ fn delete_in(
                 .iter()
                 .map(|e| manifest.segment_dir(&state.data_dir, ns, &e.segment_id))
                 .collect();
+            let started = Instant::now();
             let outcome = state.ensure_segments_local(&paths, false);
+            kosha_write::write_stats::note_fetch(
+                outcome.bytes_fetched,
+                paths.len(),
+                started.elapsed(),
+            );
             if !streams {
                 if let Some(error) = hydration_error_response(&outcome) {
                     return Err(error);

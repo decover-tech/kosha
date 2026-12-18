@@ -21,7 +21,7 @@ pub use compaction::{
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use kosha_core::gc::CommittedRefs;
@@ -997,10 +997,66 @@ pub trait SegmentFetcher: Send + Sync {
         namespace: &NamespaceId,
         segment_dir: &Path,
     ) -> Result<SegmentHold, KoshaError>;
+
+    /// Make the stored records (vectors included) of `doc_seqs` in each
+    /// listed segment readable and keep them in place until the returned
+    /// guard is dropped: what a partial replacement merges onto. Called
+    /// with no namespace lock held, so a fetch here stalls no other write.
+    /// The default holds each whole segment ([`Self::hold_segment`]); the
+    /// server fetches only the documents' byte ranges.
+    fn hold_documents(
+        &self,
+        namespace: &NamespaceId,
+        segments: &[(PathBuf, Vec<u32>)],
+    ) -> Result<SegmentHold, KoshaError> {
+        let held = segments
+            .iter()
+            .map(|(dir, _)| self.hold_segment(namespace, dir))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Box::new(held))
+    }
+
+    /// Hold `segment_dir` in place, but only if every file a delete by
+    /// filter reads is already local: never fetches. `None` when it is not
+    /// (the caller then fetches it with no namespace lock held). The
+    /// default says not local, which is always safe.
+    fn hold_segment_if_local(
+        &self,
+        _namespace: &NamespaceId,
+        _segment_dir: &Path,
+    ) -> Option<SegmentHold> {
+        None
+    }
 }
 
-/// Snapshots a delete by filter takes before it gives up (retryably) on
-/// compactions that keep removing the segments it scanned
+/// Attempts a partial replacement makes to find each document it merges
+/// onto already held when it takes the namespace's write locks
+/// ([`Indexer::prefetch_merge_bases`]). Each attempt fetches, unlocked,
+/// what the last one found moved (a concurrent flush, compaction or rebase
+/// between the lookup and the locks); past this many it gives up with a
+/// retryable `SegmentNotFound` rather than fetch under the locks.
+const MERGE_BASE_ATTEMPTS: u32 = 4;
+
+/// The merge bases a partial replacement fetched and holds, with no
+/// namespace lock held ([`Indexer::prefetch_merge_bases`]): each
+/// `(segment dir, doc_seq)` it covers stays readable until this drops.
+#[derive(Default)]
+struct HeldBases {
+    covered: HashSet<(PathBuf, u32)>,
+    _holds: Vec<SegmentHold>,
+}
+
+/// The stored records of documents a conditional write fetched and holds
+/// before its lock ([`Indexer::hold_latest_documents`]), readable until
+/// this drops.
+#[derive(Default)]
+pub struct HeldDocuments(HeldBases);
+
+/// Attempts a delete by filter makes, under `writes` + `mutation`, to find
+/// every segment of the namespace scanned before it gives up (retryably,
+/// `SegmentNotFound`). An attempt fails when a compaction or rebase
+/// retired a segment it was reading, or brought a segment that is not
+/// local, which it scans after letting go of the locks
 /// ([`Indexer::delete_by_query_measured`]).
 const DELETE_SCAN_ATTEMPTS: u32 = 3;
 
@@ -1019,31 +1075,35 @@ struct DeleteCandidate {
     key_bounds: Option<Vec<kosha_core::KeyColumnBounds>>,
     dir: PathBuf,
     footer: Option<Arc<kosha_core::Footer>>,
-    /// How many tombstones the segment had at the snapshot (a scan result
-    /// stays valid only while that is unchanged: see the locks it holds).
-    dead_len: usize,
 }
 
 /// A delete by filter's result for one segment
-/// ([`Indexer::delete_by_query_measured`]), kept across its rescans while
-/// the segment and its tombstones are unchanged.
+/// ([`Indexer::delete_by_query_measured`]), kept across its attempts while
+/// the segment is in the manifest. A segment's documents never change, so
+/// neither does the result: it lists every match, dead or alive, and the
+/// apply drops those tombstoned by then (under `state`). Scanned with no
+/// namespace lock held, a result was otherwise stale as soon as a
+/// concurrent write tombstoned anything in the segment.
 struct SegmentScan {
-    /// How many tombstones the segment had when it was scanned. Its
-    /// tombstones only grow (compaction moves them to its output with the
-    /// segment, retiring this one), so an unchanged count is an unchanged
-    /// set. Not the set itself: one copy per scanned segment, held to the
-    /// apply, was a copy of every tombstone of the namespace.
-    dead_len: usize,
     /// `None` when the segment's time bounds or column stats rule the
     /// filter out (pruned, never opened).
     result: Option<SegmentMatches>,
 }
 
-/// The live documents of one segment a delete by filter matches.
+/// Every document of one segment a delete by filter matches, tombstoned
+/// or not: `(doc_seq, id, stored bytes)`.
 struct SegmentMatches {
-    matching: Vec<u32>,
-    ids: Vec<DocumentId>,
-    stored_bytes: u64,
+    docs: Vec<(u32, DocumentId, u64)>,
+}
+
+/// How [`Indexer::scan_delete_candidate`] gets the segment's files.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScanFetch {
+    /// Fetch what is not local (no namespace lock held).
+    Fetch,
+    /// Read only if already local ([`SegmentFetcher::hold_segment_if_local`]);
+    /// under the namespace's write locks.
+    LocalOnly,
 }
 
 /// What [`SegmentFetcher::hold_segment`] returns: the segment stays local
@@ -1780,7 +1840,11 @@ impl Indexer {
     /// after the appends already queued have landed in the buffer (#785).
     /// Holding `writes` stops new ones from being queued, so this waits at
     /// most one group commit.
-    fn lock_writes(handle: &NamespaceHandle) -> MutexGuard<'_, ()> {
+    /// `writes`, once the writes in flight have applied. Timed on the
+    /// current write request's trace ([`write_stats::lock_timed`]): the
+    /// wait for the in-flight writes counts as lock wait.
+    fn lock_writes(handle: &NamespaceHandle) -> write_stats::TimedGuard<'_, ()> {
+        let waited = Instant::now();
         let writes = handle.writes.lock().unwrap();
         let state = handle.state.lock().unwrap();
         drop(
@@ -1789,7 +1853,18 @@ impl Indexer {
                 .wait_while(state, |state| !state.inflight.is_empty())
                 .unwrap(),
         );
-        writes
+        write_stats::timed_since(writes, waited)
+    }
+
+    /// Start the [`write_stats::WriteTrace`] of a write request on this
+    /// thread (or join the one already running), reported to the write
+    /// observer when the returned scope drops.
+    pub fn trace_write(
+        &self,
+        namespace: &NamespaceId,
+        kind: write_stats::WriteKind,
+    ) -> write_stats::TraceScope {
+        write_stats::TraceScope::begin(self.observer.get().cloned(), namespace, kind)
     }
 
     /// Enable buffered upserts (Phase V.1): ID-colliding writes stay in the
@@ -2125,42 +2200,74 @@ impl Indexer {
         // Segments that still hold a filtered field store-only would keep
         // documents the filter should delete (`kosha_core::reindex`).
         filter.check_reindex_pending(manifest)?;
+        let _trace = self.trace_write(namespace, write_stats::WriteKind::DeleteByFilter);
         let handle = self.ns_handle(namespace);
-        let _writes = Self::lock_writes(&handle);
-        if self.needs_recovery_hydration(namespace) {
-            self.flush_namespace(namespace)?;
-        }
-        if handle.state.lock().unwrap().buffered_upserts_pending {
-            // The flush below resolves them against the id index: build
-            // it first, through the fetcher, not under `state`.
-            self.ensure_id_index(namespace, &handle)?;
-        }
-        // `mutation` (with `writes`) keeps the tombstones this writer adds
-        // as they are until the delete applies: no flush, retention expiry
-        // or other delete or upsert runs meanwhile. `state` itself is held
-        // only to snapshot and to apply, not while the segments are read:
-        // reading a segment may fetch it from remote storage first
-        // ([`SegmentFetcher`]), and a delete across hundreds of remote
-        // segments held `state` for minutes, stalling the namespace's
-        // publication, stats and reads behind it.
+        // Locks: `mutation` (with `writes`) keeps the tombstones this writer
+        // adds as they are from the locked snapshot below to the apply: no
+        // flush, retention expiry or other delete or upsert runs meanwhile.
+        // `state` is held only to snapshot and to apply.
         //
-        // Neither `compact` nor anything else stops the two operations
-        // that change the segment set without `mutation`: a compaction
-        // commit (so a delete by filter still lands while a compaction
-        // merges, minutes on a large group; the commit carries it onto the
-        // output) and a rebase onto a remote manifest (`rebase_onto` takes
-        // `compact` and `state`). Either can retire a segment this scan
-        // read, or (a rebase) bring a remote segment's tombstones. A
-        // segment is therefore taken as scanned only while it is still in
-        // the manifest with the tombstones it was scanned under; at the
-        // apply (under `state`, held from the check to the end) every other
-        // segment is scanned again, and only those: a scan's per-segment
-        // result stays valid while its segment and tombstones are unchanged.
-        let _mutation = handle.mutation.lock().unwrap();
+        // No segment is fetched under `writes`/`mutation`: every write to
+        // the namespace queues on `writes`, and a delete across cold
+        // segments held it for as long as their fetches took. With a
+        // [`SegmentFetcher`] the segments are scanned first, with no
+        // namespace lock held (fetching what is not local); the locked
+        // attempt scans only segments that arrived since and are local
+        // (this writer's flushes). One that is not local (a rebase brought
+        // it) makes the attempt let go of the locks, scan it unlocked and
+        // try again.
+        //
+        // A segment's result stays valid for as long as the segment is in
+        // the manifest (its documents never change); the apply drops the
+        // matches tombstoned by then. Neither `compact` nor anything else
+        // stops the two operations that change the segment set without
+        // `mutation`: a compaction commit (so a delete by filter still
+        // lands while a compaction merges, minutes on a large group; the
+        // commit carries it onto the output) and a rebase onto a remote
+        // manifest (`rebase_onto` takes `compact` and `state`). Either can
+        // retire a scanned segment and add one that is not scanned; the
+        // apply (under `state`, held from the check to the end) requires a
+        // result for every segment in the manifest and uses only those.
         let mut scanned: HashMap<SegmentId, SegmentScan> = HashMap::new();
+        if self.segment_fetcher.get().is_some() {
+            let (time_field, candidates) = {
+                let state = handle.state.lock().unwrap();
+                (
+                    state.manifest.effective_time_field().to_string(),
+                    self.delete_candidates_in(&state, namespace),
+                )
+            };
+            self.scan_delete_candidates_unlocked(
+                namespace,
+                &handle,
+                filter,
+                &time_field,
+                candidates,
+                &mut scanned,
+            )?;
+        }
         let mut attempt = 0;
-        let (mut state, changes, deleted_ids, stored_bytes, segments_pruned) = loop {
+        let (_writes, _mutation, mut state, changes, deleted_ids, stored_bytes, segments_pruned) = loop {
             attempt += 1;
+            if attempt > 1 {
+                write_stats::note_resolve_retry();
+            }
+            // The flush below resolves buffered upserts against the id
+            // index: build it first, through the fetcher, before `writes`
+            // (a fetch under it stalls every write to the namespace). Again
+            // under it in the rare case a manifest change set it aside
+            // meanwhile.
+            if handle.state.lock().unwrap().buffered_upserts_pending {
+                self.ensure_id_index(namespace, &handle)?;
+            }
+            let writes = Self::lock_writes(&handle);
+            if self.needs_recovery_hydration(namespace) {
+                self.flush_namespace(namespace)?;
+            }
+            if handle.state.lock().unwrap().buffered_upserts_pending {
+                self.ensure_id_index(namespace, &handle)?;
+            }
+            let mutation = write_stats::lock_timed(&handle.mutation);
             let (time_field, candidates) = {
                 let mut state = handle.state.lock().unwrap();
                 // Include buffered documents in the deletion's snapshot.
@@ -2173,81 +2280,63 @@ impl Indexer {
                     self.segment_format_defaults.as_ref(),
                     &self.compaction_policy.layout,
                 )?;
-                let candidates: Vec<DeleteCandidate> = state
-                    .manifest
-                    .segments
-                    .iter()
-                    .map(|entry| DeleteCandidate {
-                        segment_id: entry.segment_id.clone(),
-                        time_bounds: entry.time_bounds,
-                        key_bounds: entry.key_bounds.clone(),
-                        dir: state.manifest.segment_dir(
-                            &self.data_dir,
-                            namespace,
-                            &entry.segment_id,
-                        ),
-                        footer: state.manifest.segment_footer_arc(&entry.segment_id),
-                        dead_len: state
-                            .tombstones
-                            .get(&entry.segment_id)
-                            .map_or(0, HashSet::len),
-                    })
-                    .collect();
                 (
                     state.manifest.effective_time_field().to_string(),
-                    candidates,
+                    self.delete_candidates_in(&state, namespace),
                 )
             };
-            // Results of segments no longer in the snapshot, or whose
-            // tombstones changed since they were scanned, are dropped.
-            scanned.retain(|segment, scan| {
-                candidates
-                    .iter()
-                    .any(|c| &c.segment_id == segment && c.dead_len == scan.dead_len)
-            });
+            // Results of segments no longer in the snapshot are dropped.
+            scanned.retain(|segment, _| candidates.iter().any(|c| &c.segment_id == segment));
             // First compute every match; read failure must not leave a
             // partial deletion in memory that the caller was told failed.
             let mut failed = None;
+            let mut not_local = Vec::new();
             for candidate in candidates {
                 if scanned.contains_key(&candidate.segment_id) {
                     continue;
                 }
-                let segment_id = candidate.segment_id.clone();
                 match self.scan_delete_candidate(
                     namespace,
-                    &handle.state,
                     filter,
                     &time_field,
-                    candidate,
+                    &candidate,
+                    ScanFetch::LocalOnly,
                 ) {
-                    Ok(scan) => {
-                        scanned.insert(segment_id, scan);
+                    Ok(Some(scan)) => {
+                        scanned.insert(candidate.segment_id, scan);
                     }
+                    Ok(None) => not_local.push(candidate),
                     Err(error) => {
-                        failed = Some((segment_id, error));
+                        failed = Some((candidate.segment_id, error));
                         break;
                     }
                 }
             }
+            if !not_local.is_empty() && failed.is_none() {
+                // Fetched and scanned with the locks released, never under
+                // them; the next attempt takes them again.
+                drop((mutation, writes));
+                if attempt >= DELETE_SCAN_ATTEMPTS {
+                    return Err(KoshaError::SegmentNotFound(
+                        not_local.swap_remove(0).segment_id,
+                    ));
+                }
+                self.scan_delete_candidates_unlocked(
+                    namespace,
+                    &handle,
+                    filter,
+                    &time_field,
+                    not_local,
+                    &mut scanned,
+                )?;
+                continue;
+            }
             let state = handle.state.lock().unwrap();
-            let current = |segment: &SegmentId, dead_len: usize| {
-                state
-                    .manifest
-                    .segments
-                    .iter()
-                    .any(|e| &e.segment_id == segment)
-                    && state.tombstones.get(segment).map_or(0, HashSet::len) == dead_len
-            };
             if let Some((segment, error)) = failed {
                 // A segment that could not be read because a compaction or
                 // rebase retired it meanwhile: scan what changed again.
                 // Anything else fails the delete.
-                if state
-                    .manifest
-                    .segments
-                    .iter()
-                    .any(|e| e.segment_id == segment)
-                {
+                if Self::in_manifest(&state, &segment) {
                     return Err(error);
                 }
                 if attempt < DELETE_SCAN_ATTEMPTS {
@@ -2255,36 +2344,56 @@ impl Indexer {
                 }
                 return Err(KoshaError::SegmentNotFound(segment));
             }
-            // Refuse (retryably) rather than apply to a segment that is gone
-            // or whose tombstones moved: scan those again.
-            if let Some(stale) = scanned
+            // Every live segment needs a result: one a compaction or rebase
+            // added while the locked scan read is scanned again.
+            if let Some(unscanned) = state
+                .manifest
+                .segments
                 .iter()
-                .find(|(segment, scan)| !current(segment, scan.dead_len))
-                .map(|(segment, _)| segment.clone())
+                .find(|e| !scanned.contains_key(&e.segment_id))
+                .map(|e| e.segment_id.clone())
             {
                 if attempt < DELETE_SCAN_ATTEMPTS {
                     continue;
                 }
-                return Err(KoshaError::SegmentNotFound(stale));
+                return Err(KoshaError::SegmentNotFound(unscanned));
             }
-            // Every live segment has a result (the snapshot was taken under
-            // `mutation`, and anything added since came from a compaction or
-            // rebase of scanned segments, which the check above caught).
             let mut changes = Vec::new();
             let mut deleted_ids = HashSet::new();
             let mut stored_bytes = 0u64;
             let mut segments_pruned = 0usize;
             for (segment, scan) in scanned.drain() {
-                match scan.result {
-                    None => segments_pruned += 1,
-                    Some(found) => {
-                        stored_bytes = stored_bytes.saturating_add(found.stored_bytes);
-                        deleted_ids.extend(found.ids);
-                        changes.push((segment, found.matching));
-                    }
+                // Retired since the check above could not be (`state` is
+                // held); retired before it, its documents are in a segment
+                // that has a result of its own.
+                if !Self::in_manifest(&state, &segment) {
+                    continue;
                 }
+                let Some(found) = scan.result else {
+                    segments_pruned += 1;
+                    continue;
+                };
+                let dead = state.tombstones.get(&segment);
+                let mut matching = Vec::new();
+                for (seq, id, bytes) in found.docs {
+                    if dead.is_some_and(|dead| dead.contains(&seq)) {
+                        continue;
+                    }
+                    matching.push(seq);
+                    stored_bytes = stored_bytes.saturating_add(bytes);
+                    deleted_ids.insert(id);
+                }
+                changes.push((segment, matching));
             }
-            break (state, changes, deleted_ids, stored_bytes, segments_pruned);
+            break (
+                writes,
+                mutation,
+                state,
+                changes,
+                deleted_ids,
+                stored_bytes,
+                segments_pruned,
+            );
         };
         let total = changes.iter().map(|(_, ids)| ids.len()).sum();
         // Crash-point seam (#257): the matches are known, nothing of the
@@ -2341,6 +2450,7 @@ impl Indexer {
             .cloned()
             .chain(versioned.iter().map(|(id, _)| id.clone()))
             .collect();
+        let _trace = self.trace_write(namespace, write_stats::WriteKind::Delete);
         let handle = self.ns_handle(namespace);
         let (_writes, _compact, _mutation, lookups) = loop {
             self.ensure_id_index(namespace, &handle)?;
@@ -2349,8 +2459,8 @@ impl Indexer {
             if self.needs_recovery_hydration(namespace) {
                 self.flush_namespace(namespace)?;
             }
-            let compact = handle.compact.lock().unwrap();
-            let mutation = handle.mutation.lock().unwrap();
+            let compact = write_stats::lock_timed(&handle.compact);
+            let mutation = write_stats::lock_timed(&handle.mutation);
             let state = handle.state.lock().unwrap();
             if state.id_index.is_some() {
                 // The deleted ids' buffered copies and flushed locations,
@@ -2766,6 +2876,63 @@ impl Indexer {
         ids: &[DocumentId],
         needed_field: Option<&str>,
     ) -> Result<HashMap<DocumentId, Vec<kosha_core::Field>>, KoshaError> {
+        self.latest_fields_for_held(namespace, ids, needed_field, None)
+    }
+
+    /// Fetch and hold, with no lock held, the stored records of the newest
+    /// flushed copy of each of `ids` ([`SegmentFetcher::hold_documents`]),
+    /// adding to `held` what it does not cover yet: what a conditional
+    /// write's lookup ([`Self::latest_fields_for_held`]) reads under the
+    /// server's conditional-write lock. Nothing without a
+    /// [`SegmentFetcher`] (segments are local).
+    pub fn hold_latest_documents(
+        &self,
+        namespace: &NamespaceId,
+        ids: &[DocumentId],
+        held: &mut HeldDocuments,
+    ) -> Result<(), KoshaError> {
+        if self.segment_fetcher.get().is_none() || ids.is_empty() {
+            return Ok(());
+        }
+        self.ensure_deletes(namespace);
+        let handle = self.ns_handle(namespace);
+        self.ensure_id_index(namespace, &handle)?;
+        let wanted = self.flushed_base_locations(&handle, namespace, ids);
+        self.prefetch_merge_bases(namespace, wanted, &mut held.0)
+    }
+
+    /// Whether `held` covers the newest flushed copy of every one of `ids`
+    /// as the namespace is now: `false` when a flush, compaction or rebase
+    /// moved one after [`Self::hold_latest_documents`]. Brief `state` lock
+    /// only. Always `true` without a [`SegmentFetcher`].
+    pub fn latest_documents_held(
+        &self,
+        namespace: &NamespaceId,
+        ids: &[DocumentId],
+        held: &HeldDocuments,
+    ) -> bool {
+        if self.segment_fetcher.get().is_none() {
+            return true;
+        }
+        let handle = self.ns_handle(namespace);
+        self.flushed_base_locations(&handle, namespace, ids)
+            .iter()
+            .all(|location| held.0.covered.contains(location))
+    }
+
+    /// [`Self::latest_fields_for`] reading, for a segment that is not
+    /// wholly local, the records `held` covers
+    /// ([`Self::hold_latest_documents`]) instead of fetching the segment:
+    /// the caller holds a lock other writes wait on. A segment neither
+    /// local nor covered (a copy moved after the hold) is still fetched
+    /// whole, never read wrong.
+    pub fn latest_fields_for_held(
+        &self,
+        namespace: &NamespaceId,
+        ids: &[DocumentId],
+        needed_field: Option<&str>,
+        held: Option<&HeldDocuments>,
+    ) -> Result<HashMap<DocumentId, Vec<kosha_core::Field>>, KoshaError> {
         self.ensure_deletes(namespace);
         let mut found: HashMap<DocumentId, Vec<kosha_core::Field>> = HashMap::new();
         if ids.is_empty() {
@@ -2827,7 +2994,7 @@ impl Indexer {
                 // As in `existing_ids`.
                 drop(state);
                 self.ensure_id_index(namespace, &handle)?;
-                return self.latest_fields_for(namespace, ids, needed_field);
+                return self.latest_fields_for_held(namespace, ids, needed_field, held);
             }
             let mut seen = HashSet::new();
             for id in ids {
@@ -2854,12 +3021,31 @@ impl Indexer {
         // Condition field lookups read filter columns / doc_store only and
         // never touch inverted postings.
         for (_seg_id, (path, targets)) in by_segment {
-            let _held = self.hold_segment(namespace, &path)?;
+            // Wholly local: read in place, columns and all. Not local but
+            // every target's record held by the caller: read those records
+            // only (the column read and the record read agree, see
+            // `latest_fields_for_columnar_matches_doc_record_full`).
+            // Otherwise fetched whole and held while read.
+            let covered = |held: &HeldDocuments| {
+                targets
+                    .iter()
+                    .all(|(_, seq)| held.0.covered.contains(&(path.clone(), *seq)))
+            };
+            let (_held, columns) = match self.segment_fetcher.get() {
+                None => (None, true),
+                Some(fetcher) => match fetcher.hold_segment_if_local(namespace, &path) {
+                    Some(hold) => (Some(hold), true),
+                    None if held.is_some_and(covered) => (None, false),
+                    None => (Some(fetcher.hold_segment(namespace, &path)?), true),
+                },
+            };
             let reader = kosha_segment::SegmentReader::open_with_arc_footer_lazy(
                 path, false, None, None, false, true,
             )?;
             let mut fallback_indices: Vec<usize> = Vec::new();
-            if let Some(field_name) = needed_field {
+            if !columns {
+                fallback_indices.extend(0..targets.len());
+            } else if let Some(field_name) = needed_field {
                 let seqs: Vec<u32> = targets.iter().map(|(_, seq)| *seq).collect();
                 if let Some(values) = reader.condition_field_values(field_name, &seqs)? {
                     for (idx, val) in values.into_iter().enumerate() {
@@ -3652,25 +3838,124 @@ impl Indexer {
         self.segment_fetcher.get().is_some()
     }
 
+    /// Where the newest live flushed copy of each of `ids` is stored, read
+    /// under a brief `state` lock and no other lock: what a partial
+    /// replacement merges onto unless a flush, compaction or rebase moves
+    /// it before the write takes its locks (it checks again under them).
+    /// Buffered ids are left out: their base is in memory. Empty without a
+    /// [`SegmentFetcher`] (segments are local) or an id index.
+    fn flushed_base_locations<'a>(
+        &self,
+        handle: &NamespaceHandle,
+        namespace: &NamespaceId,
+        ids: impl IntoIterator<Item = &'a DocumentId>,
+    ) -> Vec<(PathBuf, u32)> {
+        if self.segment_fetcher.get().is_none() {
+            return Vec::new();
+        }
+        let state = handle.state.lock().unwrap();
+        if state.id_index.is_none() {
+            return Vec::new();
+        }
+        let buffered = state.buffer.as_ref().map(|buffer| &buffer.doc_ids);
+        let mut seen = HashSet::new();
+        let mut locations = Vec::new();
+        for id in ids {
+            if !seen.insert(id) || buffered.is_some_and(|ids| ids.contains(id)) {
+                continue;
+            }
+            if let Some((seg, seq)) = Self::live_upsert_locations(&state, id).next_back() {
+                locations.push((
+                    state.manifest.segment_dir(&self.data_dir, namespace, seg),
+                    seq,
+                ));
+            }
+        }
+        locations
+    }
+
+    /// Fetch and hold the stored copies at `locations` that `held` does not
+    /// cover yet ([`SegmentFetcher::hold_documents`]). Call with no
+    /// namespace lock held: this is where a partial replacement waits on
+    /// remote storage, instead of under `writes`/`compact`/`mutation`,
+    /// where the fetch of a cold segment stalled every other write to the
+    /// namespace for as long as it took.
+    fn prefetch_merge_bases(
+        &self,
+        namespace: &NamespaceId,
+        locations: Vec<(PathBuf, u32)>,
+        held: &mut HeldBases,
+    ) -> Result<(), KoshaError> {
+        let Some(fetcher) = self.segment_fetcher.get() else {
+            return Ok(());
+        };
+        let mut by_segment: HashMap<PathBuf, Vec<u32>> = HashMap::new();
+        for (dir, seq) in locations {
+            if !held.covered.contains(&(dir.clone(), seq)) {
+                let seqs = by_segment.entry(dir).or_default();
+                if !seqs.contains(&seq) {
+                    seqs.push(seq);
+                }
+            }
+        }
+        if by_segment.is_empty() {
+            return Ok(());
+        }
+        let segments: Vec<(PathBuf, Vec<u32>)> = by_segment.into_iter().collect();
+        let hold = fetcher.hold_documents(namespace, &segments)?;
+        held._holds.push(hold);
+        for (dir, seqs) in segments {
+            for seq in seqs {
+                held.covered.insert((dir.clone(), seq));
+            }
+        }
+        Ok(())
+    }
+
+    /// A flushed base among `bases` that `held` does not cover, which the
+    /// write would have to fetch under its locks; `None` when every one is
+    /// covered, or without a [`SegmentFetcher`] (segments are local).
+    fn uncovered_base<'a>(
+        &self,
+        held: &HeldBases,
+        bases: impl IntoIterator<Item = &'a MergeBase>,
+    ) -> Option<PathBuf> {
+        self.segment_fetcher.get()?;
+        bases.into_iter().find_map(|base| match base {
+            MergeBase::Flushed(dir, seq) if !held.covered.contains(&(dir.clone(), *seq)) => {
+                Some(dir.clone())
+            }
+            _ => None,
+        })
+    }
+
+    /// The retryable error of a partial replacement whose bases kept moving
+    /// for [`MERGE_BASE_ATTEMPTS`] attempts (409 `segment_retired`).
+    fn merge_bases_moved(dir: &Path) -> KoshaError {
+        KoshaError::SegmentNotFound(SegmentId(
+            dir.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        ))
+    }
+
     /// One segment of a delete by filter: pruned by its time bounds or
-    /// column stats, or held local ([`Self::hold_segment`]) while the
-    /// filter is evaluated on it and its matches' ids and stored sizes are
-    /// read, then released.
+    /// column stats, or held local while the filter is evaluated on it and
+    /// its matches' ids and stored sizes are read, then released.
+    /// `Ok(None)` with [`ScanFetch::LocalOnly`] when the segment is not
+    /// local: nothing was read or fetched.
     fn scan_delete_candidate(
         &self,
         namespace: &NamespaceId,
-        state: &Mutex<NamespaceState>,
         filter: &FilterClause,
         time_field: &str,
-        candidate: DeleteCandidate,
-    ) -> Result<SegmentScan, KoshaError> {
-        let pruned = SegmentScan {
-            dead_len: candidate.dead_len,
-            result: None,
-        };
+        candidate: &DeleteCandidate,
+        fetch: ScanFetch,
+    ) -> Result<Option<SegmentScan>, KoshaError> {
+        let pruned = SegmentScan { result: None };
         if let Some(bounds) = candidate.time_bounds {
             if !kosha_core::manifest_entry_may_match_range(filter, time_field, bounds) {
-                return Ok(pruned);
+                return Ok(Some(pruned));
             }
         }
         // G3: the same manifest-level pruning as `manifest_entry_may_match`.
@@ -3679,70 +3964,121 @@ impl Indexer {
             .as_deref()
             .is_some_and(|bounds| !kosha_core::key_bounds_may_match(filter, bounds))
         {
-            return Ok(pruned);
+            return Ok(Some(pruned));
         }
-        let seg_dir = candidate.dir;
+        let seg_dir = &candidate.dir;
         // A segment whose column stats rule the filter out is never
         // opened. A missing or unreadable footer keeps the segment.
-        let footer = candidate.footer.or_else(|| {
-            kosha_segment::SegmentReader::read_footer(&seg_dir)
+        let footer = candidate.footer.clone().or_else(|| {
+            kosha_segment::SegmentReader::read_footer(seg_dir)
                 .ok()
                 .map(Arc::new)
         });
         if footer.is_some_and(|footer| !kosha_core::footer_stats_may_match(filter, &footer)) {
-            return Ok(pruned);
+            return Ok(Some(pruned));
         }
         // One segment local at a time, released before the next: the
         // segments a delete reads need not fit the disk cache together.
-        let _held = self.hold_segment(namespace, &seg_dir)?;
-        let reader = kosha_segment::SegmentReader::open(seg_dir)?;
+        let _held = match (fetch, self.segment_fetcher.get()) {
+            (_, None) => None,
+            (ScanFetch::Fetch, Some(fetcher)) => Some(fetcher.hold_segment(namespace, seg_dir)?),
+            (ScanFetch::LocalOnly, Some(fetcher)) => {
+                match fetcher.hold_segment_if_local(namespace, seg_dir) {
+                    Some(hold) => Some(hold),
+                    None => return Ok(None),
+                }
+            }
+        };
+        let reader = kosha_segment::SegmentReader::open(seg_dir.clone())?;
         // The search path's evaluator (columnar or `filters.bin`), so a
         // delete matches exactly the documents a search would.
-        let mut matching_set = reader.evaluate_filter(filter)?;
-        // The segment's tombstones read in place, under `state` for just
-        // this, and the count they had recorded with the result.
-        let dead_len = {
-            let state = state.lock().unwrap();
-            let dead = state.tombstones.get(&candidate.segment_id);
-            if let Some(dead) = dead {
-                matching_set.remove_all(dead);
-            }
-            dead.map_or(0, HashSet::len)
-        };
-        let matching: Vec<u32> = matching_set.iter().collect();
-        let mut ids = Vec::with_capacity(matching.len());
-        let mut stored_bytes = 0u64;
-        for seq in &matching {
+        let matching = reader.evaluate_filter(filter)?;
+        let mut docs = Vec::new();
+        for seq in matching.iter() {
             let meta = reader
-                .doc_meta(*seq)
+                .doc_meta(seq)
                 .ok_or_else(|| KoshaError::NotFound("delete doc metadata missing".into()))?;
-            ids.push(DocumentId(meta.doc_id.to_owned()));
             // `None` for a legacy segment without `doc_store.offsets`.
-            if let Some((_, length)) = reader.try_doc_span(*seq)? {
-                stored_bytes = stored_bytes.saturating_add(u64::from(length));
-            }
+            let stored = reader
+                .try_doc_span(seq)?
+                .map_or(0, |(_, length)| u64::from(length));
+            docs.push((seq, DocumentId(meta.doc_id.to_owned()), stored));
         }
-        Ok(SegmentScan {
-            dead_len,
-            result: Some(SegmentMatches {
-                matching,
-                ids,
-                stored_bytes,
-            }),
-        })
+        Ok(Some(SegmentScan {
+            result: Some(SegmentMatches { docs }),
+        }))
     }
 
-    /// Make `segment_dir` local and keep it so while the returned guard
-    /// lives; `None` (nothing to hold) without a [`SegmentFetcher`].
-    fn hold_segment(
+    /// Scan `candidates` with no namespace lock held, fetching each one
+    /// that is not local ([`ScanFetch::Fetch`]) into `scanned`. A segment
+    /// that could not be read because a compaction or rebase retired it
+    /// meanwhile is skipped (its documents are in the segment that
+    /// replaced it, which the locked attempt finds unscanned); any other
+    /// failure fails the delete.
+    fn scan_delete_candidates_unlocked(
         &self,
         namespace: &NamespaceId,
-        segment_dir: &Path,
-    ) -> Result<Option<SegmentHold>, KoshaError> {
-        self.segment_fetcher
-            .get()
-            .map(|fetcher| fetcher.hold_segment(namespace, segment_dir))
-            .transpose()
+        handle: &NamespaceHandle,
+        filter: &FilterClause,
+        time_field: &str,
+        candidates: Vec<DeleteCandidate>,
+        scanned: &mut HashMap<SegmentId, SegmentScan>,
+    ) -> Result<(), KoshaError> {
+        for candidate in candidates {
+            if scanned.contains_key(&candidate.segment_id) {
+                continue;
+            }
+            match self.scan_delete_candidate(
+                namespace,
+                filter,
+                time_field,
+                &candidate,
+                ScanFetch::Fetch,
+            ) {
+                Ok(Some(scan)) => {
+                    scanned.insert(candidate.segment_id, scan);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    let state = handle.state.lock().unwrap();
+                    if Self::in_manifest(&state, &candidate.segment_id) {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The segments of `state`'s manifest, as a delete by filter scans
+    /// them.
+    fn delete_candidates_in(
+        &self,
+        state: &NamespaceState,
+        namespace: &NamespaceId,
+    ) -> Vec<DeleteCandidate> {
+        state
+            .manifest
+            .segments
+            .iter()
+            .map(|entry| DeleteCandidate {
+                segment_id: entry.segment_id.clone(),
+                time_bounds: entry.time_bounds,
+                key_bounds: entry.key_bounds.clone(),
+                dir: state
+                    .manifest
+                    .segment_dir(&self.data_dir, namespace, &entry.segment_id),
+                footer: state.manifest.segment_footer_arc(&entry.segment_id),
+            })
+            .collect()
+    }
+
+    fn in_manifest(state: &NamespaceState, segment: &SegmentId) -> bool {
+        state
+            .manifest
+            .segments
+            .iter()
+            .any(|e| &e.segment_id == segment)
     }
 
     /// Whether an id index build fetches the id files of segments that are
@@ -3857,6 +4193,7 @@ impl Indexer {
         } else {
             documents.iter().map(|doc| doc.id.clone()).collect()
         };
+        let _trace = self.trace_write(&namespace, write_stats::WriteKind::Upsert);
         let handle = self.ns_handle(&namespace);
         let wal = self.wal.stripe_for(&namespace);
         // Encode (and compress) the WAL record before taking any lock: it
@@ -3885,7 +4222,7 @@ impl Indexer {
                 }
             }
             let waited = Instant::now();
-            let writes = handle.writes.lock().unwrap();
+            let writes = write_stats::lock_timed(&handle.writes);
             lock_wait += waited.elapsed();
             Self::refuse_sharded_root(&handle, &namespace)?;
             if self.needs_recovery_hydration(&namespace) {
@@ -4170,16 +4507,25 @@ impl Indexer {
             return Ok((0, Vec::new()));
         }
 
+        let _trace = self.trace_write(&namespace, write_stats::WriteKind::Patch);
         let handle = self.ns_handle(&namespace);
+        // The stored copies this write merges onto, fetched and held before
+        // the write locks (see `prefetch_merge_bases`); held to the end.
+        let mut held = HeldBases::default();
+        let mut attempt = 0;
         let (_writes, _compact, _mutation, lookups) = loop {
+            attempt += 1;
             self.ensure_id_index(&namespace, &handle)?;
+            let wanted =
+                self.flushed_base_locations(&handle, &namespace, items.iter().map(|(d, _)| &d.id));
+            self.prefetch_merge_bases(&namespace, wanted, &mut held)?;
             let writes = Self::lock_writes(&handle);
             Self::refuse_sharded_root(&handle, &namespace)?;
             if self.needs_recovery_hydration(&namespace) {
                 self.flush_namespace(&namespace)?;
             }
-            let compact = handle.compact.lock().unwrap();
-            let mutation = handle.mutation.lock().unwrap();
+            let compact = write_stats::lock_timed(&handle.compact);
+            let mutation = write_stats::lock_timed(&handle.mutation);
             let state = handle.state.lock().unwrap();
             if state.id_index.is_some() {
                 // Old locations and merge bases of each distinct id, read
@@ -4209,6 +4555,17 @@ impl Indexer {
                 }
                 drop(buffered);
                 drop(state);
+                // A base that moved since the prefetch (a flush, compaction
+                // or rebase in between) is not fetched here, under the
+                // locks: let go of them and fetch it first.
+                if let Some(moved) = self.uncovered_base(&held, bases.values()) {
+                    drop((mutation, compact, writes));
+                    if attempt >= MERGE_BASE_ATTEMPTS {
+                        return Err(Self::merge_bases_moved(&moved));
+                    }
+                    write_stats::note_resolve_retry();
+                    continue;
+                }
                 break (writes, compact, mutation, (params, locations, bases));
             }
         };
@@ -4393,33 +4750,52 @@ impl Indexer {
         items: Vec<(Document, Vec<String>)>,
         if_exists: bool,
     ) -> Result<u64, KoshaError> {
+        let _trace = self.trace_write(namespace, write_stats::WriteKind::Patch);
         let handle = self.ns_handle(namespace);
-        self.ensure_id_index(namespace, &handle)?;
-        let _compact = handle.compact.lock().unwrap();
-        let _mutation = handle.mutation.lock().unwrap();
-        self.ensure_id_index(namespace, &handle)?;
-        // What each item merges onto, read under the state lock (not a copy
-        // of the whole state: its buffer alone can be a flush round of
-        // documents); the segment reads below run unlocked.
-        let bases: Vec<Option<MergeBase>> = {
-            let state = handle.state.lock().unwrap();
-            let buffered =
-                Self::newest_buffered(state.buffer.as_ref(), items.iter().map(|(d, _)| &d.id));
-            items
-                .iter()
-                .map(|(doc, _)| {
-                    let latest = Self::live_upsert_locations(&state, &doc.id)
-                        .next_back()
-                        .filter(|_| !state.recovered_deletes.contains_key(&doc.id));
-                    let buffered = buffered.get(&doc.id).copied();
-                    if if_exists && buffered.is_none() && latest.is_none() {
-                        return None;
-                    }
-                    Some(self.merge_base_in(&state, namespace, buffered, latest))
-                })
-                .collect()
+        // As in `replace_documents_with_options`: the bases are fetched and
+        // held before `compact`/`mutation`, never under them.
+        let mut held = HeldBases::default();
+        let mut attempt = 0;
+        let (_compact, _mutation, mut bases) = loop {
+            attempt += 1;
+            self.ensure_id_index(namespace, &handle)?;
+            let wanted =
+                self.flushed_base_locations(&handle, namespace, items.iter().map(|(d, _)| &d.id));
+            self.prefetch_merge_bases(namespace, wanted, &mut held)?;
+            let compact = write_stats::lock_timed(&handle.compact);
+            let mutation = write_stats::lock_timed(&handle.mutation);
+            self.ensure_id_index(namespace, &handle)?;
+            // What each item merges onto, read under the state lock (not a
+            // copy of the whole state: its buffer alone can be a flush round
+            // of documents).
+            let bases: Vec<Option<MergeBase>> = {
+                let state = handle.state.lock().unwrap();
+                let buffered =
+                    Self::newest_buffered(state.buffer.as_ref(), items.iter().map(|(d, _)| &d.id));
+                items
+                    .iter()
+                    .map(|(doc, _)| {
+                        let latest = Self::live_upsert_locations(&state, &doc.id)
+                            .next_back()
+                            .filter(|_| !state.recovered_deletes.contains_key(&doc.id));
+                        let buffered = buffered.get(&doc.id).copied();
+                        if if_exists && buffered.is_none() && latest.is_none() {
+                            return None;
+                        }
+                        Some(self.merge_base_in(&state, namespace, buffered, latest))
+                    })
+                    .collect()
+            };
+            if let Some(moved) = self.uncovered_base(&held, bases.iter().flatten()) {
+                drop((mutation, compact));
+                if attempt >= MERGE_BASE_ATTEMPTS {
+                    return Err(Self::merge_bases_moved(&moved));
+                }
+                write_stats::note_resolve_retry();
+                continue;
+            }
+            break (compact, mutation, bases);
         };
-        let mut bases = bases;
         self.read_flushed_bases(namespace, bases.iter_mut().flatten())?;
         items
             .into_iter()
@@ -4501,14 +4877,15 @@ impl Indexer {
     }
 
     /// Read every [`MergeBase::Flushed`] of `bases` into
-    /// [`MergeBase::Buffered`]: each segment once, held local
-    /// ([`SegmentFetcher`]) from before its fetch until its last read, and
-    /// released before the next. Holding a segment per document instead
-    /// released it after every document, and at a full disk cache each
-    /// release could evict the segment the next document needed.
+    /// [`MergeBase::Buffered`], each segment opened once. Reads local bytes
+    /// only: with a [`SegmentFetcher`] the caller fetched and holds every
+    /// base ([`Self::prefetch_merge_bases`], checked under its locks by
+    /// [`Self::uncovered_base`]); without one, segments are local. Opens
+    /// just the doc store (`doc_store.offsets` + the records), which is all
+    /// a fetch of the documents' byte ranges makes local.
     fn read_flushed_bases<'a>(
         &self,
-        namespace: &NamespaceId,
+        _namespace: &NamespaceId,
         bases: impl IntoIterator<Item = &'a mut MergeBase>,
     ) -> Result<(), KoshaError> {
         let mut by_segment: HashMap<PathBuf, Vec<&'a mut MergeBase>> = HashMap::new();
@@ -4518,8 +4895,7 @@ impl Indexer {
             }
         }
         for (path, bases) in by_segment {
-            let _held = self.hold_segment(namespace, &path)?;
-            let reader = kosha_segment::SegmentReader::open_with_options(path, false)?;
+            let reader = Self::open_doc_store_reader(path)?;
             for base in bases {
                 if let MergeBase::Flushed(_, seq) = *base {
                     let fields = reader
@@ -4536,11 +4912,26 @@ impl Indexer {
     /// The fields of a flushed copy, read from its segment (a base
     /// [`Self::read_flushed_bases`] has not read).
     fn flushed_fields(path: PathBuf, seq: u32) -> Result<Vec<kosha_core::Field>, KoshaError> {
-        let reader = kosha_segment::SegmentReader::open_with_options(path, false)?;
+        let reader = Self::open_doc_store_reader(path)?;
         Ok(reader
             .doc_record_full(seq)?
             .ok_or_else(|| KoshaError::NotFound("replacement document missing".into()))?
             .fields)
+    }
+
+    /// A reader of `segment_dir` that opens only its doc store: neither
+    /// `inverted.idx` nor vector files, which a merge base never reads.
+    fn open_doc_store_reader(
+        segment_dir: PathBuf,
+    ) -> Result<kosha_segment::SegmentReader, KoshaError> {
+        kosha_segment::SegmentReader::open_with_arc_footer_lazy(
+            segment_dir,
+            false,
+            None,
+            None,
+            false,
+            true,
+        )
     }
 
     fn merge_replacement_with_removals(
@@ -4620,12 +5011,33 @@ impl Indexer {
 
         let documents = dedupe_documents_last_wins(documents);
         let count = documents.len();
+        let _trace = self.trace_write(
+            &namespace,
+            if merge {
+                write_stats::WriteKind::Patch
+            } else {
+                write_stats::WriteKind::Upsert
+            },
+        );
         let handle = self.ns_handle(&namespace);
         // Catch the id index up before taking `writes` (see
         // `index_documents_deferred`); `compact` then keeps a rebase from
         // setting it aside again, so only a restore can, and that retries.
+        // A merge's bases are fetched and held before the write locks (see
+        // `prefetch_merge_bases`); held to the end.
+        let mut held = HeldBases::default();
+        let mut attempt = 0;
         let (_writes, _compact, _mutation, lookups) = loop {
+            attempt += 1;
             self.ensure_id_index(&namespace, &handle)?;
+            if merge {
+                let wanted = self.flushed_base_locations(
+                    &handle,
+                    &namespace,
+                    documents.iter().map(|d| &d.id),
+                );
+                self.prefetch_merge_bases(&namespace, wanted, &mut held)?;
+            }
             let writes = Self::lock_writes(&handle);
             Self::refuse_sharded_root(&handle, &namespace)?;
             // Recovery must be resolved before assigning a new operation order.
@@ -4634,8 +5046,8 @@ impl Indexer {
             }
             self.check_vector_dims(&namespace, &handle, &documents)?;
             self.check_total_fields_limit(&namespace, &handle, &documents)?;
-            let compact = handle.compact.lock().unwrap();
-            let mutation = handle.mutation.lock().unwrap();
+            let compact = write_stats::lock_timed(&handle.compact);
+            let mutation = write_stats::lock_timed(&handle.mutation);
             let state = handle.state.lock().unwrap();
             if state.id_index.is_some() {
                 // Read what the write needs under this one lock hold, not a
@@ -4670,6 +5082,15 @@ impl Indexer {
                 }
                 drop(buffered);
                 drop(state);
+                // As in `replace_documents_with_options`.
+                if let Some(moved) = self.uncovered_base(&held, &bases) {
+                    drop((mutation, compact, writes));
+                    if attempt >= MERGE_BASE_ATTEMPTS {
+                        return Err(Self::merge_bases_moved(&moved));
+                    }
+                    write_stats::note_resolve_retry();
+                    continue;
+                }
                 break (writes, compact, mutation, (params, locations, bases));
             }
         };
@@ -16030,6 +16451,291 @@ mod tests {
         assert_eq!(live, vec!["a".to_string(), "c".to_string()]);
         let _ = std::fs::remove_dir_all(ingest_dir);
         let _ = std::fs::remove_dir_all(compactor_dir);
+    }
+
+    /// A [`SegmentFetcher`] that records every fetch, whether it ran under a
+    /// namespace write lock, and runs `on_fetch` (with the fetch's call
+    /// number) at each `hold_documents`, the way a concurrent write would
+    /// land between a partial replacement's lookup and its locks. Its
+    /// segments are local; `hold_segment_if_local` says they are not, so a
+    /// lookup that is not given held records would fetch.
+    struct MovingBases {
+        documents: Mutex<Vec<Vec<PathBuf>>>,
+        segments: Mutex<Vec<PathBuf>>,
+        under_lock: std::sync::atomic::AtomicU32,
+        on_fetch: Mutex<Option<FetchHook>>,
+    }
+
+    /// What [`MovingBases`] runs at each `hold_documents`.
+    type FetchHook = Box<dyn FnMut(usize) + Send>;
+
+    impl MovingBases {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                documents: Mutex::new(Vec::new()),
+                segments: Mutex::new(Vec::new()),
+                under_lock: std::sync::atomic::AtomicU32::new(0),
+                on_fetch: Mutex::new(None),
+            })
+        }
+
+        fn note_lock(&self) {
+            if write_stats::holds_write_lock() {
+                self.under_lock
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }
+
+    impl SegmentFetcher for MovingBases {
+        fn hold_segment(
+            &self,
+            _namespace: &NamespaceId,
+            segment_dir: &Path,
+        ) -> Result<SegmentHold, KoshaError> {
+            self.note_lock();
+            self.segments
+                .lock()
+                .unwrap()
+                .push(segment_dir.to_path_buf());
+            Ok(Box::new(()))
+        }
+
+        fn hold_documents(
+            &self,
+            _namespace: &NamespaceId,
+            segments: &[(PathBuf, Vec<u32>)],
+        ) -> Result<SegmentHold, KoshaError> {
+            self.note_lock();
+            let call = {
+                let mut documents = self.documents.lock().unwrap();
+                documents.push(segments.iter().map(|(dir, _)| dir.clone()).collect());
+                documents.len()
+            };
+            // Taken out while it runs: it writes through the indexer.
+            let hook = self.on_fetch.lock().unwrap().take();
+            if let Some(mut hook) = hook {
+                hook(call);
+                *self.on_fetch.lock().unwrap() = Some(hook);
+            }
+            Ok(Box::new(()))
+        }
+    }
+
+    /// Collects every write request's [`write_stats::WriteTrace`].
+    #[derive(Default)]
+    struct Traces(Mutex<Vec<(write_stats::WriteKind, write_stats::WriteTrace)>>);
+
+    impl write_stats::WriteObserver for Traces {
+        fn write_request(
+            &self,
+            _namespace: &NamespaceId,
+            kind: write_stats::WriteKind,
+            trace: &write_stats::WriteTrace,
+        ) {
+            self.0.lock().unwrap().push((kind, trace.clone()));
+        }
+    }
+
+    fn upsert_extra(idx: &Indexer, ns: &NamespaceId, id: &str, extra: &str) {
+        idx.index_documents(
+            ns.clone(),
+            vec![Document {
+                id: DocumentId(id.into()),
+                fields: vec![Field::keyword("id", id), Field::keyword("extra", extra)],
+            }],
+        )
+        .unwrap();
+        idx.flush_namespace(ns).unwrap();
+    }
+
+    fn patch_tag(id: &str) -> (Document, Vec<String>) {
+        (
+            Document {
+                id: DocumentId(id.into()),
+                fields: vec![Field::keyword("tag", "patched")],
+            },
+            Vec::new(),
+        )
+    }
+
+    fn field_of(fields: &[kosha_core::Field], name: &str) -> Option<String> {
+        fields
+            .iter()
+            .rev()
+            .find(|f| f.name == name)
+            .map(|f| f.value.clone())
+    }
+
+    /// A partial replacement fetches its merge bases with no namespace
+    /// lock held, then checks under the locks that they are still the
+    /// newest copies. A concurrent upsert that lands in between (here,
+    /// flushed to a new segment from inside the fetch) moves the base: the
+    /// patch lets go of the locks, fetches the new copy, and merges onto
+    /// it, keeping the concurrent upsert's fields. Nothing is fetched under
+    /// a lock, and the trace counts the one re-resolution.
+    #[test]
+    fn a_patch_base_that_moves_after_its_fetch_is_fetched_again_before_the_locks() {
+        let dir = rebase_dir("moving-base");
+        let ns = NamespaceId("ns".into());
+        let idx = Arc::new(Indexer::new(dir.clone()));
+        write_docs(&idx, &ns, &["a"]);
+        write_docs(&idx, &ns, &["b"]);
+        let fetcher = MovingBases::new();
+        let weak = Arc::downgrade(&idx);
+        let hook_ns = ns.clone();
+        *fetcher.on_fetch.lock().unwrap() = Some(Box::new(move |call| {
+            if call == 1 {
+                upsert_extra(&weak.upgrade().unwrap(), &hook_ns, "a", "concurrent");
+            }
+        }));
+        idx.set_segment_fetcher(fetcher.clone());
+        let traces = Arc::new(Traces::default());
+        idx.set_write_observer(traces.clone());
+        let before = idx.manifest(&ns).unwrap();
+
+        let (written, _) = idx
+            .replace_documents_with_options(ns.clone(), vec![patch_tag("a")], false)
+            .unwrap();
+        assert_eq!(written, 1);
+
+        let fetches = fetcher.documents.lock().unwrap().clone();
+        assert_eq!(
+            fetches.len(),
+            2,
+            "fetched again after the move: {fetches:?}"
+        );
+        let old_dir = before.segment_dir(&dir, &ns, &before.segments[0].segment_id);
+        assert_eq!(fetches[0], vec![old_dir.clone()]);
+        assert_ne!(
+            fetches[1],
+            vec![old_dir],
+            "the second fetch is the new copy"
+        );
+        assert_eq!(
+            fetcher.under_lock.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a fetch ran under a namespace write lock"
+        );
+        let latest = idx
+            .latest_fields_for(&ns, &[DocumentId("a".into())], None)
+            .unwrap();
+        let fields = &latest[&DocumentId("a".into())];
+        assert_eq!(field_of(fields, "tag").as_deref(), Some("patched"));
+        assert_eq!(
+            field_of(fields, "extra").as_deref(),
+            Some("concurrent"),
+            "merged onto the copy that landed between the fetch and the locks"
+        );
+        let traces = traces.0.lock().unwrap().clone();
+        let patch = traces
+            .iter()
+            .find(|(kind, _)| *kind == write_stats::WriteKind::Patch)
+            .map(|(_, trace)| trace.clone())
+            .unwrap();
+        assert_eq!(patch.resolve_retries, 1, "{patch:?}");
+        assert_eq!(patch.fetches_locked, 0, "{patch:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A partial replacement whose base moves at every attempt gives up
+    /// after [`MERGE_BASE_ATTEMPTS`] with a retryable `SegmentNotFound`
+    /// (409 `segment_retired`), applying nothing, rather than fetch under
+    /// its locks or merge onto a stale copy.
+    #[test]
+    fn a_patch_whose_base_keeps_moving_gives_up_retryably() {
+        let dir = rebase_dir("moving-base-forever");
+        let ns = NamespaceId("ns".into());
+        let idx = Arc::new(Indexer::new(dir.clone()));
+        write_docs(&idx, &ns, &["a"]);
+        let fetcher = MovingBases::new();
+        let weak = Arc::downgrade(&idx);
+        let hook_ns = ns.clone();
+        *fetcher.on_fetch.lock().unwrap() = Some(Box::new(move |call| {
+            upsert_extra(&weak.upgrade().unwrap(), &hook_ns, "a", &format!("v{call}"));
+        }));
+        idx.set_segment_fetcher(fetcher.clone());
+
+        let error = idx
+            .replace_documents_with_options(ns.clone(), vec![patch_tag("a")], false)
+            .unwrap_err();
+        assert!(matches!(error, KoshaError::SegmentNotFound(_)), "{error:?}");
+        assert_eq!(
+            fetcher.documents.lock().unwrap().len(),
+            MERGE_BASE_ATTEMPTS as usize
+        );
+        *fetcher.on_fetch.lock().unwrap() = None;
+        let latest = idx
+            .latest_fields_for(&ns, &[DocumentId("a".into())], None)
+            .unwrap();
+        let fields = &latest[&DocumentId("a".into())];
+        assert_eq!(field_of(fields, "tag"), None, "nothing applied");
+        assert_eq!(
+            field_of(fields, "extra"),
+            Some(format!("v{MERGE_BASE_ATTEMPTS}"))
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A conditional write's lookup reads the records the write fetched
+    /// and holds before its lock ([`Indexer::hold_latest_documents`]),
+    /// without fetching the segment ([`Indexer::latest_fields_for_held`]),
+    /// and returns what the plain lookup returns. A copy that moves after
+    /// the hold is detected ([`Indexer::latest_documents_held`]), and a
+    /// lookup over it fetches the segment rather than read a stale copy.
+    #[test]
+    fn a_conditional_lookup_reads_held_records_and_detects_a_moved_copy() {
+        let dir = rebase_dir("held-lookup");
+        let ns = NamespaceId("ns".into());
+        let idx = Arc::new(Indexer::new(dir.clone()));
+        write_docs(&idx, &ns, &["a", "b"]);
+        upsert_extra(&idx, &ns, "c", "x");
+        let ids: Vec<DocumentId> = ["a", "b", "c"]
+            .iter()
+            .map(|id| DocumentId((*id).into()))
+            .collect();
+        let expected = idx.latest_fields_for(&ns, &ids, Some("id")).unwrap();
+        let fetcher = MovingBases::new();
+        idx.set_segment_fetcher(fetcher.clone());
+
+        let mut held = HeldDocuments::default();
+        idx.hold_latest_documents(&ns, &ids, &mut held).unwrap();
+        assert_eq!(fetcher.documents.lock().unwrap().len(), 1);
+        assert!(idx.latest_documents_held(&ns, &ids, &held));
+        let got = idx
+            .latest_fields_for_held(&ns, &ids, Some("id"), Some(&held))
+            .unwrap();
+        let values = |found: &HashMap<DocumentId, Vec<kosha_core::Field>>| {
+            let mut values: Vec<(String, Option<String>)> = found
+                .iter()
+                .map(|(id, fields)| (id.0.clone(), field_of(fields, "id")))
+                .collect();
+            values.sort();
+            values
+        };
+        assert_eq!(values(&got), values(&expected));
+        assert_eq!(values(&got).len(), 3);
+        assert!(
+            fetcher.segments.lock().unwrap().is_empty(),
+            "the lookup fetched a segment it held the records of"
+        );
+
+        // A concurrent upsert moves "a": no longer held, and the lookup
+        // over it fetches (here: holds) its new segment.
+        upsert_extra(&idx, &ns, "a", "moved");
+        assert!(!idx.latest_documents_held(&ns, &ids, &held));
+        let got = idx
+            .latest_fields_for_held(&ns, &ids, Some("extra"), Some(&held))
+            .unwrap();
+        assert_eq!(
+            field_of(&got[&DocumentId("a".into())], "extra").as_deref(),
+            Some("moved")
+        );
+        assert_eq!(fetcher.segments.lock().unwrap().len(), 1);
+        // Holding again covers it.
+        idx.hold_latest_documents(&ns, &ids, &mut held).unwrap();
+        assert!(idx.latest_documents_held(&ns, &ids, &held));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// The rebase above when this writer holds only the id files of the

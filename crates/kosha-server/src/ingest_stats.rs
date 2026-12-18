@@ -13,7 +13,9 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use kosha_core::{KoshaError, NamespaceId};
-use kosha_write::write_stats::{FlushPass, WalGroup, WriteObserver, WriteStage};
+use kosha_write::write_stats::{
+    FlushPass, WalGroup, WriteKind, WriteObserver, WriteStage, WriteTrace,
+};
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
 use prometheus_client::registry::Registry;
@@ -58,6 +60,172 @@ pub(crate) struct WriteMetrics {
     flushed_documents: Counter,
     publish_phases: [AtomicHistogram; 4],
     manifest_cas: [AtomicHistogram; CasOutcome::ALL.len()],
+    requests: RequestMetrics,
+}
+
+/// Per write request, by [`WriteKind`] ([`WriteTrace`]): its namespace
+/// write locks and its fetches from storage.
+#[derive(Clone, Debug)]
+struct RequestMetrics {
+    total: [AtomicHistogram; WriteKind::ALL.len()],
+    lock_wait: [AtomicHistogram; WriteKind::ALL.len()],
+    lock_hold: [AtomicHistogram; WriteKind::ALL.len()],
+    /// `[kind][locked as usize]`.
+    fetch: [[AtomicHistogram; 2]; WriteKind::ALL.len()],
+    fetch_bytes: [[Counter; 2]; WriteKind::ALL.len()],
+    fetches_locked: [Counter; WriteKind::ALL.len()],
+    segments_hydrated: [Counter; WriteKind::ALL.len()],
+    resolve_retries: [Counter; WriteKind::ALL.len()],
+    /// A request whose total, lock wait, lock hold or fetch time reaches
+    /// this, or that fetched under a lock, is logged on one line
+    /// (`KOSHA_WRITE_TRACE_MS`, default 1000; `0` logs every request).
+    trace_threshold: Duration,
+}
+
+/// Default of `KOSHA_WRITE_TRACE_MS`.
+const DEFAULT_WRITE_TRACE_MS: u64 = 1000;
+
+impl RequestMetrics {
+    fn register(registry: &mut Registry) -> Self {
+        type Histograms = Family<Vec<(&'static str, String)>, AtomicHistogram>;
+        type Counters = Family<Vec<(&'static str, String)>, Counter>;
+        let histogram = |registry: &mut Registry, name: &str, help: &str| {
+            let family = Histograms::default();
+            registry.register(name, help, family.clone());
+            WriteKind::ALL.map(|k| family.get_or_create(&label("kind", k.as_str())).clone())
+        };
+        let counter = |registry: &mut Registry, name: &str, help: &str| {
+            let family = Counters::default();
+            registry.register(name, help, family.clone());
+            WriteKind::ALL.map(|k| family.get_or_create(&label("kind", k.as_str())).clone())
+        };
+        let total = histogram(
+            registry,
+            "kosha_write_request_seconds",
+            "Write requests by kind (upsert, conditional_upsert, patch, delete, \
+             delete_by_filter): the whole request as the write path saw it",
+        );
+        let lock_wait = histogram(
+            registry,
+            "kosha_write_lock_wait_seconds",
+            "Time a write request waited for its namespace's write locks (writes, compact, \
+             mutation, the conditional-write lock), by kind",
+        );
+        let lock_hold = histogram(
+            registry,
+            "kosha_write_lock_hold_seconds",
+            "Time a write request held at least one of its namespace's write locks, by kind",
+        );
+        let fetch_family = Histograms::default();
+        registry.register(
+            "kosha_write_fetch_seconds",
+            "Time a write request spent fetching from storage, by kind and by whether a \
+             namespace write lock was held (locked=\"true\" stalls every other write to the \
+             namespace; it should stay empty). Requests that fetched nothing are not observed",
+            fetch_family.clone(),
+        );
+        let bytes_family = Counters::default();
+        registry.register(
+            "kosha_write_fetch_bytes",
+            "Bytes write requests fetched from storage, by kind and locked",
+            bytes_family.clone(),
+        );
+        let locked_labels = |k: WriteKind, locked: bool| {
+            vec![
+                ("kind", k.as_str().to_string()),
+                ("locked", locked.to_string()),
+            ]
+        };
+        let fetch = WriteKind::ALL.map(|k| {
+            [false, true].map(|l| fetch_family.get_or_create(&locked_labels(k, l)).clone())
+        });
+        let fetch_bytes = WriteKind::ALL.map(|k| {
+            [false, true].map(|l| bytes_family.get_or_create(&locked_labels(k, l)).clone())
+        });
+        let fetches_locked = counter(
+            registry,
+            "kosha_write_fetches_under_lock",
+            "Fetches from storage a write request made while holding a namespace write lock, \
+             by kind (should stay 0)",
+        );
+        let segments_hydrated = counter(
+            registry,
+            "kosha_write_segments_hydrated",
+            "Segments some of whose bytes a write request fetched, by kind",
+        );
+        let resolve_retries = counter(
+            registry,
+            "kosha_write_resolve_retries",
+            "Times a write request let go of its locks to fetch what a flush, compaction or \
+             rebase moved since its lookup, and resolved again, by kind",
+        );
+        let trace_ms = std::env::var("KOSHA_WRITE_TRACE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_WRITE_TRACE_MS);
+        Self {
+            total,
+            lock_wait,
+            lock_hold,
+            fetch,
+            fetch_bytes,
+            fetches_locked,
+            segments_hydrated,
+            resolve_retries,
+            trace_threshold: Duration::from_millis(trace_ms),
+        }
+    }
+
+    fn record(&self, namespace: &NamespaceId, kind: WriteKind, trace: &WriteTrace) {
+        let k = kind.index();
+        self.total[k].observe_secs(trace.elapsed.as_secs_f64());
+        self.lock_wait[k].observe_secs(trace.lock_wait.as_secs_f64());
+        self.lock_hold[k].observe_secs(trace.lock_hold.as_secs_f64());
+        for (locked, time, bytes) in [
+            (false, trace.fetch_unlocked, trace.fetch_unlocked_bytes),
+            (true, trace.fetch_locked, trace.fetch_locked_bytes),
+        ] {
+            if bytes > 0 {
+                self.fetch[k][usize::from(locked)].observe_secs(time.as_secs_f64());
+                self.fetch_bytes[k][usize::from(locked)].inc_by(bytes);
+            }
+        }
+        self.fetches_locked[k].inc_by(u64::from(trace.fetches_locked));
+        self.segments_hydrated[k].inc_by(u64::from(trace.segments_hydrated));
+        self.resolve_retries[k].inc_by(u64::from(trace.resolve_retries));
+        let threshold = self.trace_threshold;
+        if trace.fetches_locked > 0
+            || trace.elapsed >= threshold
+            || trace.lock_wait >= threshold
+            || trace.lock_hold >= threshold
+            || trace.fetch() >= threshold
+        {
+            eprintln!("{}", trace_line(namespace, kind, trace));
+        }
+    }
+}
+
+/// The per-request line [`RequestMetrics::record`] logs.
+fn trace_line(namespace: &NamespaceId, kind: WriteKind, trace: &WriteTrace) -> String {
+    let ms = |d: Duration| d.as_millis();
+    format!(
+        "write-trace ns={} kind={} total_ms={} lock_wait_ms={} lock_hold_ms={} fetch_ms={} \
+         fetch_bytes={} fetch_locked_ms={} fetch_locked_bytes={} fetches_locked={} \
+         segments_hydrated={} resolve_retries={}{}",
+        namespace.0,
+        kind.as_str(),
+        ms(trace.elapsed),
+        ms(trace.lock_wait),
+        ms(trace.lock_hold),
+        ms(trace.fetch_unlocked),
+        trace.fetch_unlocked_bytes,
+        ms(trace.fetch_locked),
+        trace.fetch_locked_bytes,
+        trace.fetches_locked,
+        trace.segments_hydrated,
+        trace.resolve_retries,
+        crate::api_error::log_rid(),
+    )
 }
 
 fn label(name: &'static str, value: &str) -> Vec<(&'static str, String)> {
@@ -145,6 +313,7 @@ impl WriteMetrics {
         );
         let manifest_cas =
             CasOutcome::ALL.map(|o| cas.get_or_create(&label("outcome", o.as_str())).clone());
+        let requests = RequestMetrics::register(registry);
 
         Self {
             lib_stages,
@@ -158,6 +327,7 @@ impl WriteMetrics {
             flushed_documents,
             publish_phases,
             manifest_cas,
+            requests,
         }
     }
 
@@ -220,6 +390,9 @@ pub(crate) struct NamespaceIngest {
 pub(crate) struct IngestStats {
     metrics: WriteMetrics,
     namespaces: Mutex<HashMap<NamespaceId, NamespaceIngest>>,
+    /// Every write request's trace, for tests to assert on.
+    #[cfg(test)]
+    traces: Mutex<Vec<(NamespaceId, WriteKind, WriteTrace)>>,
 }
 
 impl IngestStats {
@@ -227,7 +400,15 @@ impl IngestStats {
         Self {
             metrics,
             namespaces: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            traces: Mutex::new(Vec::new()),
         }
+    }
+
+    /// The write requests traced since the last call.
+    #[cfg(test)]
+    pub(crate) fn take_traces(&self) -> Vec<(NamespaceId, WriteKind, WriteTrace)> {
+        std::mem::take(&mut *self.traces.lock().unwrap())
     }
 
     pub(crate) fn metrics(&self) -> &WriteMetrics {
@@ -325,6 +506,15 @@ impl WriteObserver for IngestStats {
             self.metrics.wal_records.inc_by(group.records as u64);
             self.metrics.wal_bytes.inc_by(group.bytes as u64);
         }
+    }
+
+    fn write_request(&self, namespace: &NamespaceId, kind: WriteKind, trace: &WriteTrace) {
+        self.metrics.requests.record(namespace, kind, trace);
+        #[cfg(test)]
+        self.traces
+            .lock()
+            .unwrap()
+            .push((namespace.clone(), kind, trace.clone()));
     }
 
     fn flush_pass(&self, namespace: &NamespaceId, pass: &FlushPass) {

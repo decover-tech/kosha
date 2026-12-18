@@ -818,8 +818,19 @@ pub(crate) fn handle_internal_shard_write(
                     if let Err(e) = cond.validate() {
                         return api_error(ErrorCode::InvalidArgument, &e);
                     }
+                    let _trace = state.indexer.trace_write(
+                        &shard,
+                        if replace {
+                            kosha_write::write_stats::WriteKind::Patch
+                        } else {
+                            kosha_write::write_stats::WriteKind::ConditionalUpsert
+                        },
+                    );
                     let lock = conditional_write_mutex(&shard);
-                    let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+                    let ids: Vec<kosha_core::DocumentId> =
+                        documents.iter().map(|d| d.id.clone()).collect();
+                    let guard =
+                        crate::lock_conditional_write(state, &shard, &lock, &ids, !cond.not_exists);
                     let results = match apply_condition_in(
                         state,
                         &shard,
@@ -827,6 +838,7 @@ pub(crate) fn handle_internal_shard_write(
                         &cond,
                         replace,
                         &mut documents,
+                        guard.held(),
                     ) {
                         Ok(r) => r,
                         Err(resp) => return resp,
