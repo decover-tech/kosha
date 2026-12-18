@@ -23,6 +23,28 @@ Medians of three runs on an Apple M3 Pro, debug build, local filesystem. Submit 
 
 The eight-writer change alone gave little benefit. Waiting for capacity admitted more bytes at the cost of submission time. Neither median reached the 90% reduction target. The configured sleep allowance is shared by a vector dispatch and its retries. Scheduling and lock reacquisition can take longer. Multiple dispatches in one request can accumulate waits. Required headers and lexical reads keep their current behavior.
 
+## Repeated ranges under pressure
+
+When a span overflows twice, the writer remembers a weak reference to the
+latest request hold. As a write finishes, the queue can admit live repeats
+before new traffic claims the freed space. Alternate completions allow fresh
+traffic through while the queue stays busy. Existing jobs retain FIFO order.
+A repeat becomes available for future fetch planning once the file lands.
+If the hold expires before admission, the writer discards its reference.
+
+The queue keeps at most 4,096 retry candidates and lazily allocates 65,536
+fingerprint slots (512 KiB) on overflow. The fingerprint covers the namespace,
+segment, file and exact byte range. Collisions can affect priority. Reads and
+writes always use the full key. Overlapping ranges with different boundaries
+will generally miss this optimization. The one-pass experiment above has no
+repeated ranges and measures only the wait policy.
+
+Run the two focused regressions with the same Cargo command above, replacing
+`vector_pressure --ignored --nocapture --test-threads=1` with
+`repeatedly_dropped_ranges` and then `repeat_overflow_stops_refetching`.
+The second uses a counting object store and checks that the third request
+makes zero GETs after the first two overflow and the writer drains.
+
 ## Eviction
 
 Use the real disk cache and eviction code with sparse files at scaled capacities. Touch 16 segments three times, insert 48 MiB from a second namespace and check which of 48 MiB of reused data would need refetching. A 4 MiB lexical file from another tenant stays cached in every run. The separate 128 MiB control fits the complete fixture and loses no data.

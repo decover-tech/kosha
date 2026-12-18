@@ -103,10 +103,17 @@ plus `+Inf`.
 | `kosha_namespace_loads_total` | counter | | Namespaces whose deletes were loaded after boot: the first use of one boot restored unloaded, or a namespace this process did not hold yet (#858) |
 | `kosha_hydration_lease_outcome_total` | counter | `outcome` | Cross-replica hydration lease claims (S3 and Postgres builds with `POD_IP` set). `won`: this replica fetches the file. `streamed_from_peer`: another replica held the lease and served the bytes. `timeout`: the holder did not serve the bytes within the peer-fetch budget (or the fetch failed), and the file was fetched from S3 instead |
 | `kosha_segment_checksum_failures_total` | counter | none | Hydrated segment files that failed their `_COMMIT` size or CRC check, refetch failures included. The same number as `segment_checksum_failures` in `GET /v1/stats` |
-| `kosha_span_writes_total` | counter | `outcome` | Fetched byte ranges (kNN postings, term postings, page documents, sidecar headers) by what became of their write into the span cache. `written`: written by the background span writer. `dropped`: the writer's queue (256 MiB) was full; the span was held in memory by the request that fetched it and not cached. `inline`: queue and held cap (1 GiB) both full; written on the fetching thread (a scoring thread for kNN), which brings back the disk stall this writer removes. Expected 0 at target load: **alert on any increase**, it means the cache disk is far behind the fetch rate. `failed`: a write that did not complete (it invalidates the posting presence cache). The same numbers as `span_writes` in `GET /v1/stats` |
+| `kosha_span_writes_total` | counter | `outcome` | Fetched byte ranges (kNN postings, term postings, page documents, sidecar headers) by what became of their write into the span cache. `written`: written by the background span writer. `dropped`: the queue was full at admission. A live hold that overflows again may later count as written. `inline`: queue and held cap (1 GiB) both full; written on the fetching thread (a scoring thread for kNN), which brings back the disk stall this writer removes. Expected 0 at target load: **alert on any increase**, it means the cache disk is far behind the fetch rate. `failed`: a write that did not complete (it invalidates the posting presence cache). The same numbers as `span_writes` in `GET /v1/stats` |
 | `kosha_span_writes_dropped_bytes_total` | counter | none | Bytes of the `dropped` span writes above |
-| `kosha_span_write_queue_bytes` | gauge | none | Span bytes queued for the background writer (at most 256 MiB, plus never-dropped header spans) |
-| `kosha_span_held_bytes` | gauge | none | Bytes of dropped span writes held in memory by in-flight requests (at most 1 GiB) |
+| `kosha_span_write_queue_bytes` | gauge | none | Span bytes queued for the background writer (default 512 MiB, plus never-dropped header spans) |
+| `kosha_span_held_bytes` | gauge | none | Bytes under request holds (default limit 1 GiB). A requeued hold also counts against the write queue until the write completes |
+
+In the `span_writes` section of the stats response, `repeat_drop_bytes` counts
+bytes held after another overflow of the same file range. The
+`repeat_drop_bytes_by_file` breakdown separates vector postings, full-precision
+vectors, document pages and other files. `repeat_requeued_bytes` counts bytes
+that subsequently obtained queue space. A requeue can still fail or find the
+file already present. Use actual object-store reads to measure savings.
 
 ### Process memory
 
