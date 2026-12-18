@@ -17732,11 +17732,11 @@ fn search_post_in(
         // need one of them; `covers` enforces that per-file-class check
         // instead of trusting a flat "namespace hydrated" bool.
         let needs_filters = query_filter_fields(search_query);
-        // A partial pass must never certify the offsets or dictionary of
-        // the whole namespace, even after a successful page fetch.
+        // Token filters need their dictionary and postings before planning.
+        // Loading offsets for one page cannot certify namespace-wide coverage.
         let scoring_needs = if defer_knn_metadata && !fused {
             ScoringNeeds {
-                inverted: false,
+                inverted: kosha_query::deferred_knn_reads_inverted(search_query),
                 doc_access: false,
             }
         } else {
@@ -35293,6 +35293,56 @@ mod tests {
 
     #[cfg(feature = "s3")]
     #[test]
+    fn deferred_knn_page_fetches_only_competitive_ids_and_preserves_totals() {
+        let ns = "late-page-depth";
+        let seq = std::cell::Cell::new(0);
+        let (s3, mut state, _, _) = single_flight_node(
+            ns,
+            |w| w,
+            |_| {
+                let i = seq.get();
+                seq.set(i + 1);
+                vec![
+                    Field::keyword("scope", "live"),
+                    Field::text("text", "contract"),
+                    Field::vector("emb", vec![1.0, i as f32]),
+                ]
+            },
+        );
+        state.defer_knn_metadata = true;
+        let mut body = deferred_knn_body(ns);
+        body["knn"]["k"] = serde_json::json!(10);
+        body["from"] = serde_json::json!(10);
+        let empty = deferred_knn_page(&state, &body);
+        assert_eq!(empty["total_hits"], 10);
+        assert_eq!(empty["results"], serde_json::json!([]));
+        assert!(!s3
+            .gets
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|key| key.ends_with("doc_store.offsets")));
+        body["from"] = serde_json::json!(1);
+        let page = deferred_knn_page(&state, &body);
+        assert_eq!(page["total_hits"], 10);
+        assert_eq!(page["results"][0]["doc_id"], "d0-1");
+        assert_eq!(
+            s3.gets
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|key| key.ends_with("doc_store.offsets"))
+                .count(),
+            1
+        );
+        body["from"] = serde_json::json!(7);
+        let later = deferred_knn_page(&state, &body);
+        assert_eq!(later["results"][0]["doc_id"], "d1-1");
+        assert_eq!(later["total_hits"], 10);
+    }
+
+    #[cfg(feature = "s3")]
+    #[test]
     fn deferred_knn_offsets_keep_boundary_ties_and_fall_back_on_missing_sidecars() {
         let ns = "late-ids-ties";
         let (s3, mut state, manifest, _) = single_flight_node(
@@ -35357,6 +35407,61 @@ mod tests {
     #[test]
     fn exact_batch_matches_cold_held_and_warm_pages() {
         compare_cold_knn(12, 4, 384, 768, true);
+    }
+
+    #[cfg(feature = "s3")]
+    #[test]
+    fn deferred_knn_token_filter_loads_postings_and_only_winning_offsets() {
+        let ns = "late-ids-tokens";
+        let seq = std::cell::Cell::new(0);
+        let (s3, mut state, manifest, _) = single_flight_node(
+            ns,
+            |w| w,
+            |i| {
+                let batch = seq.get() / 6;
+                seq.set(seq.get() + 1);
+                vec![
+                    Field::keyword("scope", "live"),
+                    Field::text("text", if i == 1 { "contract" } else { "other" }),
+                    Field::vector("emb", vec![1.0, (10 * batch + i) as f32]),
+                ]
+            },
+        );
+        let mut body = deferred_knn_body(ns);
+        let token = serde_json::json!({"contains_tokens":{"field":"text","tokens":["contract"]}});
+        body["filter"] = token.clone();
+        let mut eager = crate::doc_store_fallback_tests::cold_node(&s3, ns, manifest.clone());
+        for node in [&mut eager, &mut state] {
+            node.searcher = Searcher::new(node.data_dir.clone())
+                .with_knn_exact_policy(0, 1.0)
+                .with_knn_exact_cost_model(false)
+                .with_knn_filtered_global_rescore(true);
+        }
+        eager.defer_knn_metadata = false;
+        let control = deferred_knn_page(&eager, &body);
+        assert_eq!(control["results"][0]["doc_id"], "d0-1");
+        s3.gets.lock().unwrap().clear();
+
+        state.defer_knn_metadata = true;
+        let result = deferred_knn_page(&state, &body);
+        assert_eq!(result["knn_mode"], "ann");
+        assert_eq!(result["results"], control["results"]);
+        assert!(s3
+            .gets
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|k| k.contains("/inverted.")));
+        assert_eq!(s3.gets_ending_with("/doc_store.offsets").len(), 1);
+
+        // The warm token-filter pass must not certify the losing segment's
+        // offsets. An ID inside the same filter requires them before scoring.
+        body["filter"] = serde_json::json!({"bool":{"must":[
+            token, {"ids":{"values":["d1-1"]}}
+        ]}});
+        let by_id = deferred_knn_page(&state, &body);
+        assert_eq!(by_id["results"][0]["doc_id"], "d1-1");
+        assert_eq!(s3.gets_ending_with("/doc_store.offsets").len(), 2);
     }
 
     #[cfg(feature = "s3")]
@@ -35592,11 +35697,11 @@ mod tests {
 
             // Phrase filters need the inverted index up front. They must
             // still batch sparse sidecar ranges after candidate selection.
-            let phrase = |batch: bool| {
+            let phrase = |batch: bool, defer: bool| {
                 let mut state = cold_node(&s3, ns, manifest.clone());
                 state.dashboard = dashboard::Dashboard::new(true);
                 state.batch_exact_reads = batch;
-                state.defer_knn_metadata = true;
+                state.defer_knn_metadata = defer;
                 state.searcher = Searcher::new(state.data_dir.clone())
                     .with_knn_exact_policy(20_000, 1.0)
                     .with_knn_exact_max_bytes(0)
@@ -35616,11 +35721,16 @@ mod tests {
                     page["timings"]["vector_dispatches"],
                     if batch { 1 } else { segments }
                 );
-                assert_eq!(s3.gets_ending_with("/doc_store.offsets").len(), segments);
+                let expected = if defer { k } else { segments };
+                assert_eq!(s3.gets_ending_with("/doc_store.offsets").len(), expected);
+                assert_eq!(deferred_knn_page(&state, &q)["results"], page["results"]);
+                assert_eq!(s3.gets_ending_with("/doc_store.offsets").len(), expected);
                 let _ = std::fs::remove_dir_all(&state.data_dir);
                 page["results"].clone()
             };
-            assert_eq!(phrase(false), phrase(true));
+            let eager = phrase(false, false);
+            assert_eq!(phrase(false, true), eager);
+            assert_eq!(phrase(true, true), eager);
         }
         let (control, before) = run(false, false);
         let (deferred, after) = run(true, false);
