@@ -184,7 +184,7 @@ All **s3**. Read in `AppState::new` (`crates/kosha-server/src/main.rs`).
 | `KOSHA_DICT_SPAN_{COALESCE_GAP_BYTES,PROMOTE_GETS,PROMOTE_BYTES}` | The same three settings for ranged dictionary-block reads (the `KOSHA_DICT_SPAN` prefix) | `65536`, `64`, `8388608` (8 MiB) | bytes, GETs, bytes |
 | `KOSHA_VECTOR_WRITE_WAIT_MS` | Experimental cumulative wait for space in the span write queue per vector fetch dispatch (max 5 ms). On expiry use the usual request hold or inline write. Multiple dispatches can each incur the wait. Monitor `vector_wait_us`, `vector_admitted_after_wait_bytes` and `dropped_bytes` in span write stats. | `0` | ms |
 | `KOSHA_SPAN_WRITE_WORKERS` | Background worker threads persisting fetched ranged spans into `*.spans/` (`span_writes.rs`, clamped `1..=16`) | `4` | threads |
-| `KOSHA_SPAN_WRITE_QUEUE_BYTES` | In-memory byte cap for queued background span writes before newly fetched spans fall back to request-scoped holds. Accepts a `K`/`M`/`G`/`T` suffix (`span_writes.rs`) | `536870912` (512 MiB) | bytes |
+| `KOSHA_SPAN_WRITE_QUEUE_BYTES` | In-memory byte cap for queued background span writes before newly fetched spans fall back to request-scoped holds. Repeatedly dropped ranges get priority when space opens while a hold is live. Accepts a `K`/`M`/`G`/`T` suffix (`span_writes.rs`) | `536870912` (512 MiB) | bytes |
 
 Peers share cold segments through hydration leases when the binary has **s3** and
 **postgres**, `DATABASE_URL` is set and `POD_IP` is set (the pod's own address, with

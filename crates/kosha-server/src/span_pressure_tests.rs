@@ -72,6 +72,82 @@ fn a_completing_writer_releases_capacity_for_waiters() {
 }
 
 #[test]
+fn repeatedly_dropped_ranges_get_freed_capacity_before_fresh_writes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("ns/seg");
+    fs::create_dir_all(&dir).unwrap();
+    let cache = Cache::new(tmp.path().into());
+    let searcher = kosha_query::Searcher::new(tmp.path().join("query"));
+    let writes = SpanWriteQueue::new(16, 128);
+    writes.set_ledger(searcher.ledger_account());
+    let file = "vector.idx";
+    let fetch = |offset, len| writes.persist(&dir, "ns/seg", file, offset, vec![offset as u8; len]);
+    assert!(fetch(0, 8).is_none());
+    assert!(fetch(8, 8).is_none());
+    // The same offset alone does not establish a repeat.
+    let other = writes
+        .persist(&dir, "ns/seg", "doc_vectors.bin", 16, vec![9; 4])
+        .unwrap();
+    let once = fetch(16, 4).unwrap();
+    assert_eq!(writes.to_json()["repeat_drop_bytes"], 0);
+    drop(once);
+    for offset in [20, 24] {
+        drop(fetch(offset, 4).unwrap());
+    }
+    let holds = [16, 20, 24].map(|offset| fetch(offset, 4).unwrap());
+    assert_eq!(writes.to_json()["repeat_drop_bytes"], 12);
+    assert_eq!(
+        writes.to_json()["repeat_drop_bytes_by_file"]["vector.idx"],
+        12
+    );
+    assert_eq!(writes.stats().held_bytes, 16);
+    let complete = || writes.write(&cache, writes.pop_timeout(Duration::ZERO).unwrap());
+    complete();
+    assert_eq!(writes.to_json()["repeat_requeued_bytes"], 8);
+    assert_eq!(writes.queued_bytes(), 16);
+    assert_eq!(searcher.ledger_live_bytes(), 16);
+    assert!(!SpanIndex::load(&dir, file).covers(16, 20));
+    complete();
+    assert_eq!(writes.queued_bytes(), 8, "alternate completion leaves room");
+    assert!(fetch(28, 8).is_none());
+    complete();
+    assert_eq!(writes.to_json()["repeat_requeued_bytes"], 12);
+    drop((holds, other));
+    writes.drain(&cache);
+    assert_eq!(searcher.ledger_live_bytes(), 0);
+    assert_eq!(writes.stats().held_bytes, 0);
+    assert_eq!(writes.queued_bytes(), 0);
+    assert_eq!(writes.stats().inline, 0);
+    assert_eq!(cache.total_size(), 36);
+    let idx = SpanIndex::load(&dir, file);
+    for offset in [16, 20, 24] {
+        assert!(idx.covers(offset, offset + 4));
+        assert_eq!(idx.read(offset, offset + 4), Some(vec![offset as u8; 4]));
+    }
+    assert!(!SpanIndex::load(&dir, "doc_vectors.bin").covers(16, 20));
+}
+
+#[test]
+fn expired_repeat_holds_never_pin_payloads_or_claim_coverage() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("ns/seg");
+    fs::create_dir_all(&dir).unwrap();
+    let cache = Cache::new(tmp.path().into());
+    let writes = SpanWriteQueue::new(8, 8);
+    let file = "doc_store.bin";
+    writes.persist_required(&dir, "ns/seg", file, 0, vec![1; 8]);
+    for _ in 0..MAX_RETRIES + 2 {
+        drop(writes.persist(&dir, "ns/seg", file, 8, vec![2; 8]).unwrap());
+    }
+    assert_eq!(writes.stats().held_bytes, 0);
+    assert_eq!(writes.queue.lock().unwrap().retries.len(), MAX_RETRIES);
+    writes.drain(&cache);
+    assert_eq!(writes.stats().written, 1);
+    assert_eq!(writes.to_json()["repeat_requeued_bytes"], 0);
+    assert!(!SpanIndex::load(&dir, file).covers(8, 16));
+}
+
+#[test]
 #[ignore = "local disk throughput comparison, writes up to 3 GiB"]
 fn vector_pressure_writers() {
     use std::sync::atomic::AtomicBool;

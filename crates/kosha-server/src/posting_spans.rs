@@ -738,6 +738,41 @@ mod tests {
     }
 
     #[test]
+    fn repeat_overflow_stops_refetching_after_a_writer_frees_space() {
+        let tmp = tempfile::tempdir().unwrap();
+        let remote = tmp.path().join("remote");
+        let local = tmp.path().join("local");
+        let dir = local.join("ns/seg");
+        let file = "vector.idx";
+        std::fs::create_dir_all(remote.join("ns/seg")).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(remote.join("ns/seg").join(file), [7; 32]).unwrap();
+        let store = Store::new(remote);
+        let cache = Cache::new(local);
+        let writes = SpanWriteQueue::new(16, 32);
+        writes.persist_required(&dir, "ns/seg", file, 0, vec![7; 16]);
+        let files = [FileSpans {
+            rel: "ns/seg".into(),
+            segment_dir: &dir,
+            file,
+            ranges: &[(16, 32)],
+        }];
+        let fetch = || fetch_file_spans(&files, 0, &store, &writes, None, None);
+        // Both requests overflow. The first one finishes before the writer runs.
+        assert_eq!(fetch().1, 1);
+        let (live, dispatches) = fetch();
+        assert_eq!(dispatches, 1);
+        assert_eq!(store.snapshot(), (2, 2, 32));
+        assert!(live[0].held.covers(&dir, file, 16, 32));
+        writes.drain(&cache);
+        drop(live);
+        assert_eq!(writes.stats().held_bytes, 0);
+        assert_eq!(fetch().1, 0);
+        assert_eq!(store.snapshot(), (2, 2, 32));
+        assert_eq!(SpanIndex::load(&dir, file).read(16, 32), Some(vec![7; 16]));
+    }
+
+    #[test]
     fn vector_batch_routes_short_and_shed_reads_and_pins_only_successes() {
         struct Mixed;
         impl RangeFetcher for Mixed {
