@@ -1093,9 +1093,18 @@ impl TrackedSegment {
     /// Fails, and caches nothing, when the clause cannot apply to this
     /// segment's columns (see [`kosha_core::check_filter`]).
     fn filter_set(&self, key: &str, clause: &FilterClause) -> Result<Arc<DocSet>, KoshaError> {
+        self.filter_set_traced(key, clause).map(|(set, _)| set)
+    }
+
+    /// [`Self::filter_set`], plus whether the set was already cached (instr).
+    fn filter_set_traced(
+        &self,
+        key: &str,
+        clause: &FilterClause,
+    ) -> Result<(Arc<DocSet>, bool), KoshaError> {
         if let Some(set) = self.filter_sets.lock().unwrap().get(key) {
             instr::record_filter_set_hit();
-            return Ok(Arc::clone(set));
+            return Ok((Arc::clone(set), true));
         }
         // Evaluated outside the lock: two requests racing on a new filter
         // both compute it, and one result is dropped. That is cheaper than
@@ -1129,7 +1138,7 @@ impl TrackedSegment {
             // the other, so the resident figure counts it once.
             instr::record_filter_sets_dropped(1, bytes);
         }
-        Ok(set)
+        Ok((set, false))
     }
 }
 
@@ -8987,11 +8996,15 @@ fn filtered_knn_selectivity(
     }
     let s_probed = (passing as f64 / vectors as f64).min(1.0);
     if max_widen <= 1.0 {
+        instr::record_knn_widen(0);
         return s_probed;
     }
     let s_unpruned =
         (passing + unprobed.0.min(unprobed.1)) as f64 / vectors.saturating_add(unprobed.1) as f64;
-    s_probed.min(s_unpruned.max(s_probed / max_widen))
+    let s = s_probed.min(s_unpruned.max(s_probed / max_widen));
+    // instr: the budget grew past the probed-only selectivity's.
+    instr::record_knn_widen(if s < s_probed { 1 } else { 2 });
+    s
 }
 
 /// [`effective_knn_budget`] widened for a filter that passes `selectivity`
@@ -10199,6 +10212,9 @@ pub struct SearchPhaseStats {
     /// `max_expansions` (`match_bool_prefix` or `match_phrase` with
     /// `last_as_prefix: true`, #945).
     pub prefix_expansions_truncated: bool,
+    /// instr (perf/latency-instrumentation only): stage timings and path
+    /// counts the attribution metrics and the query trace read.
+    pub instr: instr::QueryInstr,
 }
 
 /// Which BM25 collection statistics a search actually scored with.
@@ -10324,6 +10340,9 @@ struct OpenStatsCollector {
     knn_seg_quantized: AtomicUsize,
     /// See [`SearchPhaseStats::knn_seg_unrescored`].
     knn_seg_unrescored: AtomicUsize,
+    /// instr: per-request stage clocks and path counts
+    /// ([`instr::QueryInstr`]).
+    instr: instr::QueryInstrCollector,
 }
 
 pub struct Searcher {
@@ -11532,7 +11551,14 @@ impl Searcher {
         stats: Option<&OpenStatsCollector>,
     ) -> Result<Arc<TrackedSegment>, KoshaError> {
         let key = (namespace.to_string(), segment_id.to_string());
-        if let Some(cached) = self.segment_cache.get(&key) {
+        // instr: lookup and cache-hit clocks, only for a search's collector.
+        let t_lookup = stats.map(|_| Instant::now());
+        let lookup = self.segment_cache.get(&key);
+        if let (Some(stats), Some(t)) = (stats, t_lookup) {
+            instr::QueryInstrCollector::add_nanos(&stats.instr.cache_lookup_nanos, t);
+        }
+        if let Some(cached) = lookup {
+            let t_cached = stats.map(|_| Instant::now());
             let footer_stale = footer.as_ref().is_some_and(|expected| {
                 cached.footer().vector_fields != expected.vector_fields
                     || cached.footer().filter_columns != expected.filter_columns
@@ -11580,6 +11606,12 @@ impl Searcher {
                 }
                 if let Some(stats) = stats {
                     stats.cached.fetch_add(1, Ordering::Relaxed);
+                    if lazy_inverted || lazy_doc_store {
+                        stats.instr.lazy_loads.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if let Some(t) = t_cached {
+                        instr::QueryInstrCollector::add_nanos(&stats.instr.cached_open_nanos, t);
+                    }
                 }
                 return Ok(cached);
             }
@@ -14265,6 +14297,10 @@ impl Searcher {
                         open_stats
                             .segments_pruned_by_key
                             .fetch_add(1, Ordering::Relaxed);
+                        open_stats
+                            .instr
+                            .pruned_by_footer_stats
+                            .fetch_add(1, Ordering::Relaxed);
                     } else {
                         open_stats
                             .segments_pruned_by_bloom
@@ -14436,11 +14472,22 @@ impl Searcher {
         // query could not take the block-max WAND path and paid to score
         // every match in the segment first.
         // An id lookup's set is already less the deletes.
+        let t_filter = Instant::now();
         let filter_set = if let Some(set) = ids_set {
             Some(set)
         } else {
             let filter_set: Option<Arc<DocSet>> = match (&query.filter, &filter_keys.query) {
-                (Some(clause), Some(key)) => Some(reader.filter_set(key, clause)?),
+                (Some(clause), Some(key)) => {
+                    // instr: cached or evaluated now (the reader's own
+                    // cache counters are process-wide; this is per request).
+                    let (set, cached) = reader.filter_set_traced(key, clause)?;
+                    open_stats.instr.path(if cached {
+                        instr::SegmentPath::FilterSetCached
+                    } else {
+                        instr::SegmentPath::FilterSetEvaluated
+                    });
+                    Some(set)
+                }
                 _ => None,
             };
             // The pre-filter: the filter's documents less this request's
@@ -14448,6 +14495,7 @@ impl Searcher {
             // The cached set is shared, so the deletes go into a copy.
             match (filter_set, segment_tombstones) {
                 (Some(set), Some(dead)) => {
+                    open_stats.instr.path(instr::SegmentPath::FilterSetLiveCopy);
                     let mut live = (*set).clone();
                     live.remove_all(dead);
                     Some(Arc::new(live))
@@ -14455,6 +14503,7 @@ impl Searcher {
                 (set, _) => set,
             }
         };
+        instr::QueryInstrCollector::add_nanos(&open_stats.instr.filter_eval_nanos, t_filter);
         if filter_set.as_ref().is_some_and(|set| set.is_empty()) {
             // The bloom said "maybe"; the real answer is no document here.
             open_stats
@@ -14776,6 +14825,9 @@ impl Searcher {
                     )?;
                 }
                 filter_only_count = Some(count);
+                open_stats
+                    .instr
+                    .path(instr::SegmentPath::LexicalCountBitset);
                 return Ok(LexicalStep::Scored {
                     seg_hits,
                     prefix_expansions_truncated,
@@ -16252,8 +16304,16 @@ impl Searcher {
                     // hits, so only their number (and aggregations, if any, read
                     // directly from `filter_set`) is needed. Deleted documents
                     // are already out of `filter_set`.
+                    open_stats.instr.path(instr::SegmentPath::FilterCount);
                     filter_only_count = Some(set.count());
                 } else if let Some(selected) = col_topk {
+                    open_stats.instr.path(
+                        if filter_keys.id_order.is_some() && self.id_order_paging {
+                            instr::SegmentPath::FilterIdTopk
+                        } else {
+                            instr::SegmentPath::FilterColumnTopk
+                        },
+                    );
                     // Bounded per-segment top-k (including all boundary ties) from
                     // the primary columnar sort field: avoids allocating millions
                     // of `DocScores`, `SortValue`, and `HitCandidate` entries on
@@ -16270,6 +16330,7 @@ impl Searcher {
                         }
                     }
                 } else {
+                    open_stats.instr.path(instr::SegmentPath::FilterScan);
                     for doc_seq in set.iter() {
                         if !accept(doc_seq) {
                             continue;
@@ -16812,6 +16873,19 @@ impl Searcher {
         // Hybrid RRF queries run BOTH lexical BM25 and vector kNN on the same
         // segment: overlap them with `rayon::join` so compacted single-segment
         // namespaces pay max(BM25, kNN) instead of BM25 + kNN (#987).
+        // instr: each step's time, summed per request.
+        let run_lexical = || {
+            let t = Instant::now();
+            let r = run_lexical();
+            instr::QueryInstrCollector::add_nanos(&open_stats.instr.lexical_nanos, t);
+            r
+        };
+        let run_knn = || {
+            let t = Instant::now();
+            let r = run_knn();
+            instr::QueryInstrCollector::add_nanos(&open_stats.instr.knn_nanos, t);
+            r
+        };
         let (lex_res, knn_res) = if rrf.is_some() && query.knn.is_some() {
             rayon::join(run_lexical, run_knn)
         } else {
@@ -19635,6 +19709,20 @@ impl Searcher {
             }
             _ => None,
         };
+        // instr: taken / off / shape / empty (see
+        // `instr::KNN_GLOBAL_RESCORE_OUTCOMES`).
+        if let Some(ref knn) = query.knn {
+            let enabled = self.knn_global_rescore
+                || (self.knn_filtered_global_rescore
+                    && !knn.exact
+                    && (query.filter.is_some() || knn.filter.is_some()));
+            phase_stats.instr.knn_global_rescore = Some(match &knn_global {
+                Some(o) if !o.segments.is_empty() => 0,
+                Some(_) => 3,
+                None if !enabled => 1,
+                None => 2,
+            });
+        }
 
         let corpus: Option<Arc<CorpusStats>> = if !run_ns_stats {
             phase_stats.bm25_stats = Bm25StatsUsed::Segment;
@@ -19851,6 +19939,7 @@ impl Searcher {
                 open_stats
                     .and_join_members_past_cap
                     .store(0, Ordering::Relaxed);
+                open_stats.instr.reset_paths();
             } else {
                 phase_stats.wand_segments_considered = outputs.len();
                 // Scored: entered the term-scoring branch, minus those the
@@ -19924,6 +20013,9 @@ impl Searcher {
         phase_stats.and_join_early_exits = open_stats.and_join_early_exits.load(Ordering::Relaxed);
         phase_stats.and_join_members_past_cap =
             open_stats.and_join_members_past_cap.load(Ordering::Relaxed);
+        for c in [&open_stats, &stats_open_stats, &bound_open_stats] {
+            c.instr.add_to(&mut phase_stats.instr);
+        }
         phase_stats.score_wall_ms = t_score.elapsed().as_secs_f64() * 1e3;
         // A segment the `df` pass or the ceiling pass opened cold, and the
         // scoring pass then found cached, is reported once, as cold; their

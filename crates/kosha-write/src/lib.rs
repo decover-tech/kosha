@@ -5781,6 +5781,15 @@ impl Indexer {
         let mut first_err: Option<KoshaError> = None;
         let mut succeeded: Vec<FlushedChunk> = Vec::new();
         let mut succeeded_seqs: Vec<Vec<u64>> = Vec::new();
+        // instr: per-namespace flushed bytes (prefix-gated, see
+        // `instr::record_namespace_flushed`).
+        instr::record_namespace_flushed(
+            &namespace.0,
+            results
+                .iter()
+                .filter_map(|(_, _, r)| r.as_ref().ok().and_then(|(_, b)| *b))
+                .sum(),
+        );
         for ((seg_id, docs, result), seqs) in results.into_iter().zip(chunk_seqs) {
             match result {
                 Ok((footer, size_bytes)) => {

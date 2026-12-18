@@ -118,6 +118,64 @@ pub fn flush_figures() -> (u64, u64, u64) {
     )
 }
 
+// ─── attribution: per-namespace write amplification ─────────────────────────
+
+/// `KOSHA_INSTR_NAMESPACE_PREFIX` (read once; unset or empty = off):
+/// namespaces it prefixes get per-namespace flush and compaction byte
+/// counters, at most [`NAMESPACE_BYTES_MAX`] namespaces.
+pub fn namespace_prefix() -> Option<&'static str> {
+    static P: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    P.get_or_init(|| {
+        std::env::var("KOSHA_INSTR_NAMESPACE_PREFIX")
+            .ok()
+            .filter(|p| !p.is_empty())
+    })
+    .as_deref()
+}
+
+pub const NAMESPACE_BYTES_MAX: usize = 64;
+
+/// Per namespace: `[flushed bytes, compaction input bytes, compaction
+/// output bytes]` (cumulative since start).
+static NAMESPACE_BYTES: std::sync::Mutex<Option<std::collections::BTreeMap<String, [u64; 3]>>> =
+    std::sync::Mutex::new(None);
+
+fn namespace_add(ns: &str, slot: usize, bytes: u64) {
+    let Some(prefix) = namespace_prefix() else {
+        return;
+    };
+    if bytes == 0 || !ns.starts_with(prefix) {
+        return;
+    }
+    let mut map = NAMESPACE_BYTES.lock().unwrap_or_else(|e| e.into_inner());
+    let map = map.get_or_insert_with(Default::default);
+    if !map.contains_key(ns) && map.len() >= NAMESPACE_BYTES_MAX {
+        return;
+    }
+    map.entry(ns.to_string()).or_default()[slot] += bytes;
+}
+
+/// One flush pass of `ns` finalized `bytes` of segments.
+pub(crate) fn record_namespace_flushed(ns: &str, bytes: u64) {
+    namespace_add(ns, 0, bytes);
+}
+
+/// One compaction group of `ns` published (server side).
+pub fn record_namespace_compaction(ns: &str, input_bytes: u64, output_bytes: u64) {
+    namespace_add(ns, 1, input_bytes);
+    namespace_add(ns, 2, output_bytes);
+}
+
+/// `(namespace, [flushed, compaction_in, compaction_out])`.
+pub fn namespace_bytes() -> Vec<(String, [u64; 3])> {
+    NAMESPACE_BYTES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|m| m.iter().map(|(k, v)| (k.clone(), *v)).collect())
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

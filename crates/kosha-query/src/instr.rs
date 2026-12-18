@@ -309,6 +309,153 @@ pub fn top_namespaces<'a>(
     out
 }
 
+// ─── attribution: per-request stage clocks and path counts ──────────────────
+
+/// How a segment that reached scoring answered a filter-only or count
+/// search (`kosha_instr_query_segment_paths_total{path}`). Only the paths
+/// that decide the cost of `filter_*` / `count_*` searches are counted;
+/// scored lexical and kNN segments are not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SegmentPath {
+    /// `size: 0` (or a count-only sorted segment): the match count is the
+    /// filter set's popcount; no document is visited.
+    FilterCount = 0,
+    /// Filter-only with hits and no columnar sort: every matching document
+    /// is visited and inserted into the score map (cost ~ matches).
+    FilterScan = 1,
+    /// Filter-only, bounded top-k from the leading columnar sort key.
+    FilterColumnTopk = 2,
+    /// Filter-only, `_id`-ordered k-bounded heap.
+    FilterIdTopk = 3,
+    /// Pure OR / wildcard count: posting doc ids unioned into a bitset.
+    LexicalCountBitset = 4,
+    /// The filter set was already cached on the reader.
+    FilterSetCached = 5,
+    /// The filter set was evaluated now (miss) and cached.
+    FilterSetEvaluated = 6,
+    /// The cached filter set was copied to remove this request's deletes.
+    FilterSetLiveCopy = 7,
+}
+
+pub const SEGMENT_PATHS: [&str; 8] = [
+    "filter_count",
+    "filter_scan",
+    "filter_column_topk",
+    "filter_id_topk",
+    "lexical_count_bitset",
+    "filter_set_cached",
+    "filter_set_evaluated",
+    "filter_set_live_copy",
+];
+
+/// What global kNN rescoring (#381) did for one kNN search.
+pub const KNN_GLOBAL_RESCORE_OUTCOMES: [&str; 4] = [
+    // ran and decided at least one segment
+    "taken",
+    // `KOSHA_KNN_GLOBAL_RESCORE` / `_FILTERED_` off (or filtered-only and
+    // the query is unfiltered / exact)
+    "off",
+    // on, but the query shape is not eligible (late interaction,
+    // euclidean / dot product, `limit_per`, fused shortlist)
+    "shape", // ran, every segment planned exact or pruned: nothing to decide
+    "empty",
+];
+
+/// Per-request attribution figures, carried in
+/// [`crate::SearchPhaseStats::instr`]. Times are summed across scoring
+/// threads (like `open_total_ms`), so compare them per request, not with
+/// the wall phases.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct QueryInstr {
+    /// Segment-cache lookups (the cache mutex and the tenant ledger).
+    pub cache_lookup_ms: f64,
+    /// Cache hits that were not free: lazy `inverted` / `doc_store` loads,
+    /// the RC4 recharge, OS1 vector upgrades, and the cache's `grow`.
+    pub cached_open_ms: f64,
+    /// Cache hits that loaded a part the open had skipped.
+    pub lazy_loads: usize,
+    /// `filter_set` resolution (cache lookup, or evaluation on a miss) plus
+    /// the copy that removes this request's deletes.
+    pub filter_eval_ms: f64,
+    /// Time in each segment's lexical step (filter-only scans included).
+    pub lexical_ms: f64,
+    /// Time in each segment's kNN step.
+    pub knn_ms: f64,
+    /// Per [`SEGMENT_PATHS`].
+    pub segment_paths: [usize; 8],
+    /// Of `segments_pruned_by_key`: pruned on footer column stats (min/max)
+    /// rather than on manifest (G3 layout) key bounds.
+    pub pruned_by_footer_stats: usize,
+    /// Index into [`KNN_GLOBAL_RESCORE_OUTCOMES`]; `None` for a non-kNN
+    /// search.
+    pub knn_global_rescore: Option<usize>,
+}
+
+/// The shared-atomic side of [`QueryInstr`], one per scoring pass.
+#[derive(Default)]
+pub(crate) struct QueryInstrCollector {
+    pub cache_lookup_nanos: AtomicU64,
+    pub cached_open_nanos: AtomicU64,
+    pub lazy_loads: AtomicU64,
+    pub filter_eval_nanos: AtomicU64,
+    pub lexical_nanos: AtomicU64,
+    pub knn_nanos: AtomicU64,
+    pub segment_paths: [AtomicU64; 8],
+    pub pruned_by_footer_stats: AtomicU64,
+}
+
+impl QueryInstrCollector {
+    #[inline]
+    pub(crate) fn path(&self, path: SegmentPath) {
+        self.segment_paths[path as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn add_nanos(counter: &AtomicU64, since: std::time::Instant) {
+        counter.fetch_add(since.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    /// The shared-floor rerun scores every segment again: its path counts
+    /// replace the first pass's (times keep accumulating: both passes ran).
+    pub(crate) fn reset_paths(&self) {
+        for c in &self.segment_paths {
+            c.store(0, Ordering::Relaxed);
+        }
+        self.pruned_by_footer_stats.store(0, Ordering::Relaxed);
+    }
+
+    /// Adds this collector's figures to `out` (several collectors feed one
+    /// search: the `df` and ceiling passes open segments too).
+    pub(crate) fn add_to(&self, out: &mut QueryInstr) {
+        let ms = |a: &AtomicU64| a.load(Ordering::Relaxed) as f64 / 1e6;
+        out.cache_lookup_ms += ms(&self.cache_lookup_nanos);
+        out.cached_open_ms += ms(&self.cached_open_nanos);
+        out.lazy_loads += self.lazy_loads.load(Ordering::Relaxed) as usize;
+        out.filter_eval_ms += ms(&self.filter_eval_nanos);
+        out.lexical_ms += ms(&self.lexical_nanos);
+        out.knn_ms += ms(&self.knn_nanos);
+        for (o, c) in out.segment_paths.iter_mut().zip(&self.segment_paths) {
+            *o += c.load(Ordering::Relaxed) as usize;
+        }
+        out.pruned_by_footer_stats += self.pruned_by_footer_stats.load(Ordering::Relaxed) as usize;
+    }
+}
+
+/// `KOSHA_KNN_PRUNED_SELECTIVITY_MAX_WIDEN` (#252) decisions:
+/// `[off (max_widen <= 1), widened, not_widened]`. `widened` = the
+/// selectivity used is below the probed-only one, so the budget grew.
+static KNN_WIDEN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+pub const KNN_WIDEN_OUTCOMES: [&str; 3] = ["off", "widened", "not_widened"];
+
+pub(crate) fn record_knn_widen(slot: usize) {
+    KNN_WIDEN[slot].fetch_add(1, Ordering::Relaxed);
+}
+
+/// `(outcome, count)` per [`KNN_WIDEN_OUTCOMES`].
+pub fn knn_widen_counts() -> [(&'static str, u64); 3] {
+    std::array::from_fn(|i| (KNN_WIDEN_OUTCOMES[i], KNN_WIDEN[i].load(Ordering::Relaxed)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

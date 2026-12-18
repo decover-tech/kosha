@@ -10,6 +10,7 @@ pub use compact_vectors::CompactVectors;
 pub mod doc_store_zstd;
 pub mod filter_columns;
 pub mod filter_eval;
+pub mod instr;
 pub mod inverted_prefix;
 pub mod multivec;
 pub mod namespace_ivf;
@@ -2074,6 +2075,9 @@ impl SegmentWriter {
         // Start centroids replace membership seeding when they cover at
         // least half the column; otherwise the membership seeds (if any)
         // or a from-scratch build, as without them.
+        // instr: what was offered, for the build-path reason.
+        let centroids_offered = centroid_seed.as_ref().is_some_and(|c| !c.start.is_empty());
+        let seeds_offered = seeds.is_some_and(|s| !s.is_empty());
         let centroid_seed = centroid_seed
             .filter(|c| !c.start.is_empty() && c.covered * 2 >= len)
             .map(|c| c.start);
@@ -2150,6 +2154,19 @@ impl SegmentWriter {
             }
         };
         build.postings = postings.len();
+        instr::record_vector_build(
+            measure_cohesion,
+            match (build.path(), build.rebuild) {
+                ("centroids", _) => 0,
+                ("lire", _) => 1,
+                (_, Some(VectorRebuildReason::Tombstones)) => 2,
+                (_, Some(VectorRebuildReason::RadiusInflation)) => 3,
+                (_, Some(VectorRebuildReason::NpaViolations)) => 4,
+                _ if centroids_offered => 5,
+                _ if seeds_offered => 6,
+                _ => 7,
+            },
+        );
         if measure_cohesion {
             build.cohesion = posting_cohesion(&postings);
         }
@@ -18760,6 +18777,7 @@ fn parse_doc_index(
     expected_doc_count: u32,
     backing: DocIndexBacking,
 ) -> Option<(DocIndex, Vec<u8>)> {
+    let t_parse = std::time::Instant::now();
     let mut cursor = data;
     if cursor.len() < 4 {
         eprintln!(
@@ -18849,6 +18867,15 @@ fn parse_doc_index(
     let complete_len = last_span
         .map(|(offset, length)| offset + u64::from(length))
         .unwrap_or(0);
+    instr::record_doc_index_parse(
+        match backing {
+            DocIndexBacking::Mapped(_) => 0,
+            DocIndexBacking::File(_) => 1,
+            DocIndexBacking::Bytes => 2,
+        },
+        data.len() as u64,
+        t_parse.elapsed().as_nanos() as u64,
+    );
     let (ids, spans) = match backing {
         DocIndexBacking::Mapped(map) => {
             register_mapped_sidecar(&map, 8 * u64::from(doc_count) + cursor.len() as u64);
