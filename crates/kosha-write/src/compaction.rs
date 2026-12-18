@@ -376,6 +376,27 @@ pub struct CompactResult {
     /// instead of evicting it, so the next job does not download them again
     /// (RC2). Always a subset of `outputs`.
     pub keep_local: Vec<SegmentId>,
+    /// How a clustered merge built its outputs' vector indexes (phase E);
+    /// `None` for every other merge.
+    pub vector_seeding: Option<VectorSeeding>,
+    /// How each vector column of the output was built
+    /// ([`kosha_segment::VectorIndexBuild::path`]: `centroids`, `lire`,
+    /// `rebuild` or `scratch`), one entry per column.
+    pub vector_build_paths: Vec<&'static str>,
+}
+
+/// Vector index builds of one clustered merge's outputs, one count per
+/// output column (phase E).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VectorSeeding {
+    /// Built from start centroids (the inputs' centroids, every vector at
+    /// its exact nearest, refined).
+    pub centroids: usize,
+    /// Clustered from scratch (inputs too small, or under half the column
+    /// covered by inputs large enough).
+    pub scratch: usize,
+    /// Any other build (LIRE, rebuild).
+    pub other: usize,
 }
 
 impl CompactResult {
@@ -390,6 +411,8 @@ impl CompactResult {
             output: None,
             outputs: Vec::new(),
             keep_local: Vec::new(),
+            vector_seeding: None,
+            vector_build_paths: Vec::new(),
         }
     }
 }
@@ -427,7 +450,7 @@ impl MergePlan {
     }
 }
 
-fn mergeable_by_docs(entry: &ManifestEntry, policy: &CompactionPolicy) -> bool {
+pub(crate) fn mergeable_by_docs(entry: &ManifestEntry, policy: &CompactionPolicy) -> bool {
     policy.max_mergeable_docs == 0 || entry.doc_count < policy.max_mergeable_docs
 }
 
@@ -685,7 +708,7 @@ where
     None
 }
 
-fn select_unbucketed_inputs<G>(
+pub(crate) fn select_unbucketed_inputs<G>(
     manifest: &Manifest,
     opts: &CompactOptions,
     mut candidates: Vec<ManifestEntry>,

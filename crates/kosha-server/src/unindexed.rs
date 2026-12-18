@@ -1386,7 +1386,6 @@ impl AppState {
                 Some(view)
             })
         };
-        let mut wait = crate::instr_metrics::StrongWait::start();
         let mut last_mismatch = None;
         let mut mismatch = Mismatch::Skew;
         let deadline = std::time::Instant::now() + publication_wait();
@@ -1400,9 +1399,7 @@ impl AppState {
                 std::thread::sleep(tail_retry_delay(attempt).min(deadline - now));
             }
             attempt += 1;
-            wait.attempts = attempt;
             let Some(base) = self.indexer.manifest_shared(namespace) else {
-                wait.ok();
                 return Ok(None);
             };
             if let Some(token) = required {
@@ -1413,7 +1410,6 @@ impl AppState {
                     ));
                 }
                 if ReadSnapshot::from_manifest(namespace.clone(), &base).covers(token) {
-                    wait.ok();
                     return stamp(Ok(plain(base)), waiting_since);
                 }
             }
@@ -1512,7 +1508,6 @@ impl AppState {
             if tail.not_modified {
                 match cached {
                     Some(cached) if cached.fingerprint == tail.fingerprint => {
-                        wait.ok();
                         return stamp(
                             self.view_with_tail(namespace, base, cached, snapshot),
                             waiting_since,
@@ -1526,12 +1521,10 @@ impl AppState {
                 self.drop_cached_tail(namespace);
                 let mut view = plain(base);
                 view.snapshots[0].coverage = snapshot;
-                wait.ok();
                 return stamp(Ok(view), waiting_since);
             }
             if allow_inline && tail.documents.len() <= inline_tail_scan_max_docs() {
                 let inline = self.install_inline_tail(namespace, tail);
-                wait.ok();
                 return stamp(
                     self.view_with_tail(namespace, base, inline, snapshot),
                     waiting_since,
@@ -1546,25 +1539,11 @@ impl AppState {
                     &e,
                 )
             })?;
-            wait.ok();
             return stamp(
                 self.view_with_tail(namespace, base, built, snapshot),
                 waiting_since,
             );
         }
-        let (gave_writer, gave_local) = last_mismatch.unwrap_or_default();
-        wait.set(crate::instr_metrics::StrongWaitOutcome::gave_up(
-            gave_writer,
-            gave_local,
-        ));
-        let instr_detail = format!(
-            "[instr: event=strong_read_gave_up namespace={} attempts={} waited_ms={} \
-             writer_version={gave_writer} local_version={gave_local} read_after={}]",
-            namespace.0,
-            wait.attempts,
-            wait.elapsed().as_millis(),
-            required.is_some()
-        );
         if required.is_some() {
             // The slowest strong read of all: it waited out the whole limit
             // and answers 503, so `namespace_view` (which records settled
@@ -1611,10 +1590,10 @@ impl AppState {
         };
         self.consistency_fallbacks
             .record(std::time::Instant::now(), || match &why {
-                Some(why) => format!("namespace {}: {why} {instr_detail}", namespace.0),
+                Some(why) => format!("namespace {}: {why}", namespace.0),
                 None => format!(
                     "namespace {}: the writer is at manifest version {writer}, this node at \
-                     {local} {instr_detail}",
+                     {local}",
                     namespace.0
                 ),
             });

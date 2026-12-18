@@ -57,6 +57,9 @@ mod layout_learner;
 #[cfg(test)]
 mod layout_learner_tests;
 mod local_crypto;
+mod merge_streams;
+#[cfg(all(test, feature = "s3"))]
+mod merge_streams_tests;
 mod opensearch_byquery;
 mod opensearch_docs;
 mod opensearch_indices;
@@ -103,8 +106,6 @@ mod hydration_budget;
 #[cfg(all(test, feature = "s3"))]
 mod id_index_fetch_tests;
 mod ingest_stats;
-mod instr_metrics;
-mod instr_obs;
 mod internal_tls;
 mod ip_allowlist;
 mod jwt_auth;
@@ -171,6 +172,8 @@ mod billing_stripe_tests;
 mod billing_tests;
 #[cfg(all(test, feature = "failpoints"))]
 mod crash_points_tests;
+#[cfg(all(test, feature = "s3"))]
+mod ingest_hydrate_tests;
 mod pipeline_metrics;
 #[cfg(any(feature = "s3", all(test, feature = "failpoints")))]
 #[cfg_attr(not(feature = "s3"), allow(dead_code))]
@@ -433,6 +436,11 @@ struct AppState {
     /// `SegmentFetch` instead of redundantly downloading the same files.
     #[cfg(feature = "s3")]
     in_flight_segments: Mutex<HashMap<PathBuf, Arc<SegmentFetch>>>,
+    /// Bytes (manifest `size_bytes`) of the up-front batches writes have
+    /// pinned in the disk cache and not released yet, across namespaces
+    /// ([`AppState::reserve_prefetch`]): at most half the cache's bound.
+    #[cfg(feature = "s3")]
+    prefetch_pinned_bytes: std::sync::atomic::AtomicU64,
     /// Server-wide ceiling on concurrent hydration *operations* (as
     /// distinct from `hydrate_concurrency`, which bounds the S3 GET
     /// fan-out *within* a single hydration operation). Without this,
@@ -2570,16 +2578,21 @@ impl AppState {
         );
         // `KOSHA_FLUSH_THRESHOLD`: docs buffered per namespace before an
         // auto-flush writes a new immutable segment (kosha-write's
-        // Indexer::index_documents). Default (1000) is tuned for steady-state
-        // production write volume, not bulk backfills — at that threshold a
-        // 10M-doc load produces ~10k segments before any compaction. Bulk
+        // Indexer::index_documents). Default 10,000 (G2/G3 phase F, user
+        // decision D7, was 1,000): every flush is a segment that searches
+        // open and compaction merges, and at 1,000 a 1M-doc load cut 1,000
+        // of them (10M: ~10k). Visibility is unchanged while the
+        // `KOSHA_FLUSH_MAX_AGE_MS` idle timer (1 s) fires first (at 10K
+        // docs/s, 10K docs is ~1 s), durability is the WAL's either way, and
+        // buffer memory stays capped by `KOSHA_FLUSH_BYTES` (64 MiB). Prod
+        // ingest sets 50,000 / 30 s (k8s/prod), so is unaffected. Bulk
         // loaders (and migrate.rs's offline --flush-docs, default 20000)
-        // should raise this so fewer, larger segments get created.
+        // may raise it further.
         let flush_threshold: usize = std::env::var("KOSHA_FLUSH_THRESHOLD")
             .ok()
             .and_then(|v| v.parse().ok())
             .filter(|n| *n > 0)
-            .unwrap_or(1000);
+            .unwrap_or(DEFAULT_FLUSH_THRESHOLD);
         // `KOSHA_FLUSH_BYTES` (#785): approximate buffered bytes per
         // namespace that also trigger that auto-flush, whatever the doc
         // count, so a bulk load of large vector documents cuts bounded
@@ -3514,6 +3527,8 @@ impl AppState {
             upload_gate: upload_gate::UploadGate::default(),
             #[cfg(feature = "s3")]
             in_flight_segments: Mutex::new(HashMap::new()),
+            #[cfg(feature = "s3")]
+            prefetch_pinned_bytes: std::sync::atomic::AtomicU64::new(0),
             // Each hydration operation can itself fan out up to
             // `hydrate_concurrency` (default 16) concurrent S3 GETs, so a
             // small operation-level ceiling still allows meaningful GET
@@ -3685,6 +3700,11 @@ impl AppState {
     fn wire_self_ref(&mut self, weak: &Weak<AppState>) {
         self.self_ref = weak.clone();
         Self::install_doc_id_fetcher_weak(&self.indexer, weak.clone());
+        #[cfg(feature = "s3")]
+        let has_s3 = self.s3_storage.is_some();
+        #[cfg(not(feature = "s3"))]
+        let has_s3 = false;
+        merge_streams::install(&self.indexer, self.role, has_s3, weak.clone());
         let weak_deletes = weak.clone();
         self.indexer.set_deletes_loader(Arc::new(
             move |ns: &NamespaceId, manifest: &mut kosha_core::Manifest| match weak_deletes
@@ -4503,15 +4523,21 @@ impl AppState {
                 );
             }
             // Nothing evictable (all pinned, or not yet durable): wait for
-            // searches to finish or uploads to land instead of spinning.
-            // Not on the pressure signal: every write over the bound sends
-            // one, and each would start another walk that finds nothing.
+            // a pin to be released (a search finishing, a write releasing a
+            // segment) or uploads to land instead of spinning. Not on the
+            // pressure signal: every write over the bound sends one, and
+            // each would start another walk that finds nothing.
             let progressed = pass.files > 0 || pass.freed_bytes > 0 || pass.forgotten > 0;
-            std::thread::sleep(if pass.stuck || !progressed {
-                CACHE_EVICTOR_IDLE
+            if pass.stuck || !progressed {
+                // At most one walk per `CACHE_EVICTOR_PAUSE` however often
+                // pins are released; at the latest after `CACHE_EVICTOR_IDLE`
+                // (uploads landing make bytes durable without an unpin).
+                std::thread::sleep(CACHE_EVICTOR_PAUSE);
+                self.cache
+                    .wait_for_unpin(CACHE_EVICTOR_IDLE.saturating_sub(CACHE_EVICTOR_PAUSE));
             } else {
-                CACHE_EVICTOR_PAUSE
-            });
+                std::thread::sleep(CACHE_EVICTOR_PAUSE);
+            }
         }
     }
 
@@ -5562,8 +5588,10 @@ impl AppState {
         ns: &NamespaceId,
         remote: kosha_core::Manifest,
     ) -> Result<kosha_write::RebaseOutcome, KoshaError> {
+        // Pinned before the fetch, released after `rebase_onto` read them
+        // (only id files are fetched: bounded by the merge).
         #[cfg(feature = "s3")]
-        {
+        let _held = {
             self.note_committed_objects(ns, &remote);
             // A remote compaction that removed a segment carrying this
             // writer's unpublished deletes: the rebase re-applies them by
@@ -5572,6 +5600,7 @@ impl AppState {
             // fetched: a writer that took the namespace over from id files
             // (#832) never had the removed segments' other files.
             let paths = self.indexer.rebase_reads(ns, &remote);
+            let held = WritePins::hold(&self.cache, &self.data_dir, &paths);
             if !paths.is_empty() {
                 // A segment still missing makes the rebase abort with a
                 // retryable conflict, as before.
@@ -5586,7 +5615,8 @@ impl AppState {
                     );
                 }
             }
-        }
+            held
+        };
         self.indexer.rebase_onto(ns, remote)
     }
 
@@ -6195,7 +6225,6 @@ impl AppState {
         upload: impl Fn(&kosha_core::Manifest) -> Result<(), KoshaError>,
     ) -> Result<(), KoshaError> {
         let mut rebases = 0;
-        let _instr_publishing = instr_obs::InProgress::start(instr_obs::Work::Publish);
         loop {
             let snapshot_at = Instant::now();
             let Some((expected_version, manifest)) = self.indexer.prepare_publication(ns)? else {
@@ -6266,7 +6295,6 @@ impl AppState {
                     // acknowledged locally (WAL not reclaimed).
                     fail::fail_point!("publish.after_cas_before_ack");
                     self.indexer.acknowledge_manifest(ns, &manifest)?;
-                    instr_obs::note_published(&ns.0, snapshot_at);
                     self.publication_lag
                         .published(ns, snapshot_at, self.publication_behind(ns));
                     self.maintain_namespace_centroids(ns, &manifest);
@@ -6296,12 +6324,6 @@ impl AppState {
                                 "a publication found no stored manifest",
                             );
                         }
-                        instr_metrics::rebase_abort(
-                            ns,
-                            fenced,
-                            rebases,
-                            kosha_write::instr::RebaseAbortReason::RemoteManifestMissing,
-                        );
                         return Err(conflict);
                     };
                     eprintln!(
@@ -6309,19 +6331,9 @@ impl AppState {
                          found {}): rebasing, attempt {rebases}/{MANIFEST_REBASE_ATTEMPTS}",
                         ns.0, remote.version
                     );
-                    let remote_version = remote.version;
-                    if self.rebase_write_manifest(ns, remote).inspect_err(|e| {
-                        eprintln!(
-                            "WARN: instr: event=rebase_refused namespace={} publisher={} \
-                                 attempt={rebases} max_attempts={MANIFEST_REBASE_ATTEMPTS} \
-                                 expected_version={expected_version} \
-                                 remote_version={remote_version} error={e}",
-                            ns.0,
-                            instr_metrics::publisher(fenced),
-                        )
-                    })? == kosha_write::RebaseOutcome::Adopted
+                    if self.rebase_write_manifest(ns, remote)?
+                        == kosha_write::RebaseOutcome::Adopted
                     {
-                        instr_obs::note_published(&ns.0, snapshot_at);
                         self.publication_lag.published(
                             ns,
                             snapshot_at,
@@ -6344,15 +6356,6 @@ impl AppState {
                         });
                     }
                     return Err(fenced);
-                }
-                Err(conflict @ KoshaError::ManifestConflict { .. }) => {
-                    instr_metrics::rebase_abort(
-                        ns,
-                        fenced,
-                        rebases,
-                        kosha_write::instr::RebaseAbortReason::AttemptsExhausted,
-                    );
-                    return Err(conflict);
                 }
                 Err(e) => return Err(e),
             }
@@ -6964,6 +6967,119 @@ impl AppState {
         outcome
     }
 
+    /// Make `seg_path` local in full (vector indexes excepted) and keep it
+    /// so until the returned pin drops: its directory is pinned in the disk
+    /// cache *before* the fetch, so neither the files already local nor the
+    /// ones fetched can be evicted while the caller reads them. A write
+    /// that reads its segments through this holds one segment at a time,
+    /// so the disk cache bounds it however many segments it reads.
+    /// `Err` (`StorageUnavailable`, nothing applied) when a core file could
+    /// not be fetched.
+    #[cfg(feature = "s3")]
+    fn hold_segment_local(self: &Arc<Self>, seg_path: &Path) -> Result<SegmentPin, KoshaError> {
+        let key = seg_path
+            .strip_prefix(&self.data_dir)
+            .map(|rel| rel.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| seg_path.to_string_lossy().into_owned());
+        self.cache.pin(&key);
+        // Already-local files count as used now (see `WritePins::hold`).
+        self.cache.touch_tree(&key);
+        let pin = SegmentPin {
+            state: Arc::clone(self),
+            key,
+        };
+        // Room for this segment first, without waiting: every caller holds
+        // the namespace's write locks (replace, delete, conditional lookup),
+        // and a wait here, repeated per segment, held them that much longer
+        // (100 ms per segment when the cache was over its bound only from
+        // bytes not yet uploaded, which no pass can free: 20 s for a patch
+        // whose bases span 200 segments). One pass on this thread, skipped
+        // while the background evictor runs one; that pass frees the room,
+        // and each released hold runs another (`SegmentPin`'s drop), so the
+        // overshoot is the segments currently held, not a backlog.
+        evict_if_over_budget(&self.cache);
+        let outcome = self.ensure_segments_local(&[seg_path.to_path_buf()], false);
+        if outcome.missing.is_empty() {
+            Ok(pin)
+        } else {
+            Err(KoshaError::StorageUnavailable {
+                message: hydration_failed_message(&outcome.missing),
+                maybe_applied: false,
+            })
+        }
+    }
+
+    /// Reserve room for a write to make every one of `entries` local up
+    /// front, in one fanned-out batch, pinned until the write's last read
+    /// of them; `None` when it does not fit. The batches of every write in
+    /// flight, across namespaces, share one budget of half the disk
+    /// cache's bound (always fits without a bound): a batch over it pushed
+    /// the cache past its bound and, once released, the cache evicted
+    /// parts of it before the write read them; and batches that each fit
+    /// alone added up without limit (`handle_flush` holds one per
+    /// namespace it recovers). Unknown segment sizes count as not fitting
+    /// under a bound. Without the batch, the writer holds each segment
+    /// local only while it reads it ([`Self::hold_segment_local`]).
+    #[cfg(feature = "s3")]
+    fn reserve_prefetch<'a>(
+        &self,
+        entries: impl IntoIterator<Item = &'a kosha_core::ManifestEntry>,
+    ) -> Option<PrefetchReservation<'_>> {
+        use std::sync::atomic::Ordering;
+        let Some(max) = self.cache.max_bytes() else {
+            return Some(PrefetchReservation {
+                pinned: &self.prefetch_pinned_bytes,
+                bytes: 0,
+            });
+        };
+        let budget = max / 2;
+        let mut total = 0u64;
+        for entry in entries {
+            total = total.saturating_add(entry.size_bytes?);
+            if total > budget {
+                return None;
+            }
+        }
+        let mut pinned = self.prefetch_pinned_bytes.load(Ordering::Acquire);
+        loop {
+            let after = pinned.checked_add(total).filter(|&after| after <= budget)?;
+            match self.prefetch_pinned_bytes.compare_exchange_weak(
+                pinned,
+                after,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => pinned = actual,
+            }
+        }
+        Some(PrefetchReservation {
+            pinned: &self.prefetch_pinned_bytes,
+            bytes: total,
+        })
+    }
+
+    /// [`Self::ensure_segments_local`] for a write that reads every segment
+    /// of `manifest` (`paths`, in its order) after this returns. When they
+    /// fit the disk cache together ([`Self::reserve_prefetch`]) their
+    /// directories are pinned before the fetch and stay pinned until the
+    /// returned guard drops, after the caller's last read: unpinned, the
+    /// evictor took them (the files already local first) before they were
+    /// read. When they do not fit, nothing is pinned, as before: pinning a
+    /// namespace larger than the cache would grow the disk to its size.
+    #[cfg(feature = "s3")]
+    fn ensure_manifest_segments_held(
+        &self,
+        manifest: &kosha_core::Manifest,
+        paths: &[PathBuf],
+        needs_vectors: bool,
+    ) -> (HydrationOutcome, Option<WritePins<'_>>) {
+        let held = self
+            .reserve_prefetch(&manifest.segments)
+            .map(|reserved| WritePins::hold(&self.cache, &self.data_dir, paths).reserved(reserved));
+        (self.ensure_segments_local(paths, needs_vectors), held)
+    }
+
     /// Make the document ids of `seg_paths` readable locally for a writer's
     /// id index ([`kosha_write::DocIdFetcher`]): just each segment's
     /// [`kosha_segment::DOC_ID_FILES`] (`footer.json` and
@@ -7059,7 +7175,10 @@ impl AppState {
 
     fn install_doc_id_fetcher_weak(indexer: &Indexer, state: Weak<AppState>) {
         #[cfg(feature = "s3")]
-        indexer.set_doc_id_fetcher(Arc::new(WriteDocIdFetcher(state)));
+        {
+            indexer.set_segment_fetcher(Arc::new(WriteSegmentFetcher(state.clone())));
+            indexer.set_doc_id_fetcher(Arc::new(WriteDocIdFetcher(state)));
+        }
         #[cfg(not(feature = "s3"))]
         let _ = (indexer, state);
     }
@@ -7109,7 +7228,6 @@ impl AppState {
             }
             let paths: Vec<String> = chunk.into_iter().map(|(path, _size)| path).collect();
             let t_chunk = Instant::now();
-            let _purpose = instr_obs::s3_purpose_if_unset(instr_obs::S3Purpose::Hydrate);
             let results = s3.read_many(&paths, concurrency, Some(&self.hydration_budget), request);
             // Aggregate per-file timing into the cold-read "next lever"
             // instrument (plan Tier 1 O13): rank-orders GET vs write vs
@@ -7242,7 +7360,6 @@ impl AppState {
         }
         let sidecars = doc_store_sidecars_missing(seg_paths, with_offsets);
         if !sidecars.is_empty() {
-            let _purpose = instr_obs::s3_purpose(instr_obs::S3Purpose::Sidecar);
             let (f, b) = self.ensure_files_local(&sidecars, "doc_store.offsets", request);
             files += f;
             bytes += b;
@@ -7271,9 +7388,7 @@ impl AppState {
         if wanted.is_empty() {
             return (0, 0);
         }
-        let _purpose = instr_obs::s3_purpose(instr_obs::S3Purpose::Sidecar);
         let (files, bytes) = self.ensure_files_local(&wanted, "doc_store.offsets", request);
-        instr_metrics::record_sidecar_refetch(wanted.len(), bytes);
         eprintln!(
             "doc store: re-fetched doc_store.offsets of {files}/{} segment(s) whose cached \
              reader lost it to a disk-cache eviction ({bytes} bytes){}",
@@ -8122,7 +8237,6 @@ impl AppState {
         let (mut files, mut bytes) = (0usize, 0u64);
         if !fetch.is_empty() {
             let keys: Vec<String> = fetch.iter().map(|(_, key)| key.clone()).collect();
-            let _purpose = instr_obs::s3_purpose(instr_obs::S3Purpose::TermMaxima);
             for (key, result) in s3.read_many(
                 &keys,
                 self.scoring_hydrate_concurrency,
@@ -9983,12 +10097,6 @@ impl AppState {
                 )
             };
             request.hold_spans(p.held);
-            instr_obs::record_s3(
-                false,
-                instr_obs::S3Purpose::PostingsSpan,
-                p.dict_gets + p.posting_gets,
-                p.dict_bytes + p.posting_bytes,
-            );
             outcome.rounds += p.dict_rounds + p.posting_rounds;
             outcome.bytes_fetched += p.dict_bytes + p.posting_bytes;
             outcome.missing.extend(p.dict_missing);
@@ -10568,7 +10676,7 @@ impl AppState {
             budget: &self.hydration_budget,
             request,
         };
-        let o = posting_spans::fetch_file_spans(
+        let o = doc_spans::fetch_query_file_spans(
             &rel,
             seg,
             file,
@@ -10999,6 +11107,119 @@ impl kosha_write::DocIdFetcher for WriteDocIdFetcher {
             state.ensure_doc_ids_local(segment_dirs);
         }
         Ok(())
+    }
+
+    fn hold_doc_ids(
+        &self,
+        namespace: &NamespaceId,
+        segment_dirs: &[PathBuf],
+    ) -> Result<kosha_write::SegmentHold, KoshaError> {
+        let Some(state) = self.0.upgrade() else {
+            return Ok(Box::new(()));
+        };
+        // Every segment directory of the batch is pinned before anything
+        // is checked or fetched: the id files already local, the ones
+        // fetched, and a legacy segment fetched whole (no usable
+        // `doc_store.offsets`) all stay until the read is done. Pinning
+        // adds no bytes; it only defers evicting what is there.
+        let keys: Vec<String> = segment_dirs
+            .iter()
+            .filter_map(|dir| dir.strip_prefix(&state.data_dir).ok())
+            .map(|rel| rel.to_string_lossy().into_owned())
+            .collect();
+        state.cache.pin_all(&keys);
+        for key in &keys {
+            state.cache.touch_tree(key);
+        }
+        let pins = CachePins {
+            state: Arc::clone(&state),
+            keys,
+        };
+        let remote: Vec<PathBuf> = segment_dirs
+            .iter()
+            .filter(|dir| !kosha_segment::doc_ids_readable(dir))
+            .cloned()
+            .collect();
+        if !remote.is_empty() {
+            self.fetch_doc_ids(namespace, &remote)?;
+        }
+        Ok(Box::new(pins))
+    }
+}
+
+/// Disk-cache keys pinned for [`WriteDocIdFetcher::hold_doc_ids`];
+/// unpinned on drop.
+#[cfg(feature = "s3")]
+struct CachePins {
+    state: Arc<AppState>,
+    keys: Vec<String>,
+}
+
+#[cfg(feature = "s3")]
+impl Drop for CachePins {
+    /// As [`SegmentPin`]'s drop: unpin, then bring the cache back within
+    /// its bound on this thread.
+    fn drop(&mut self) {
+        let cache = &self.state.cache;
+        cache.unpin_all(&self.keys);
+        evict_if_over_budget(cache);
+    }
+}
+
+/// The writer's [`kosha_write::SegmentFetcher`]: a write that reads flushed
+/// segments (delete by filter, replace, conditional field lookups) holds
+/// each one local only while it reads it ([`AppState::hold_segment_local`]),
+/// instead of the caller making every segment local first, which a
+/// namespace larger than the disk cache never finished.
+#[cfg(feature = "s3")]
+struct WriteSegmentFetcher(Weak<AppState>);
+
+#[cfg(feature = "s3")]
+impl kosha_write::SegmentFetcher for WriteSegmentFetcher {
+    fn hold_segment(
+        &self,
+        _namespace: &NamespaceId,
+        segment_dir: &Path,
+    ) -> Result<kosha_write::SegmentHold, KoshaError> {
+        let Some(state) = self.0.upgrade() else {
+            return Ok(Box::new(()));
+        };
+        state
+            .hold_segment_local(segment_dir)
+            .map(|pin| Box::new(pin) as kosha_write::SegmentHold)
+    }
+}
+
+/// One eviction pass on the caller's thread when the disk cache is over its
+/// bound, skipped (never waited for) while another pass runs, which does
+/// the work: the callers may hold a namespace's write locks.
+#[cfg(feature = "s3")]
+fn evict_if_over_budget(cache: &Cache) {
+    if cache.over_budget_bytes() > 0 {
+        cache.try_evict_over_budget(CACHE_EVICTOR_PASS_FILES);
+    }
+}
+
+/// A segment directory pinned in the disk cache
+/// ([`AppState::hold_segment_local`]); unpinned on drop.
+#[cfg(feature = "s3")]
+struct SegmentPin {
+    state: Arc<AppState>,
+    key: String,
+}
+
+#[cfg(feature = "s3")]
+impl Drop for SegmentPin {
+    /// Unpin, and bring the cache back within its bound before the write
+    /// holds its next segment. The background evictor cannot be relied on
+    /// for that: while the over-budget bytes were pinned its pass found
+    /// nothing to evict and it sleeps `CACHE_EVICTOR_IDLE` (not woken by
+    /// writes), long enough for a write to hold and fetch many more
+    /// segments, and the cache grew by one segment per hold until it woke.
+    fn drop(&mut self) {
+        let cache = &self.state.cache;
+        cache.unpin(&self.key);
+        evict_if_over_budget(cache);
     }
 }
 
@@ -11845,8 +12066,6 @@ fn main() {
     state.spawn_writer_lease_renewer();
     state.spawn_ingest_placement_loop();
     state.spawn_pinned_pool_loop();
-    instr_metrics::spawn_open_state_reporter(&state);
-    instr_obs::spawn_peak_sampler(&state);
     state.spawn_manifest_refresher();
     #[cfg(feature = "s3")]
     state.spawn_background_durability_sweep();
@@ -12236,6 +12455,7 @@ fn serve(listener: TcpListener, state: Arc<AppState>, io_timeout: Duration) {
 fn dispatch(state: &AppState, request: http::Request) -> http::Response {
     let request_id =
         api_error::begin_request(request.headers.get("x-request-id").map(String::as_str));
+    api_error::set_caller(request.headers.get("user-agent").map(String::as_str));
     dispatch_request(state, request)
         .with_header("x-request-id", &request_id)
         .with_header("kosha-api-version", api_error::API_VERSION)
@@ -12691,8 +12911,6 @@ fn handle_metrics(state: &AppState, headers: &HashMap<String, String>) -> String
         .load(std::sync::atomic::Ordering::Relaxed);
     #[cfg(not(feature = "s3"))]
     let segment_checksum_failures = 0u64;
-    instr_metrics::set_ledger(state.searcher.ledger_figures());
-    instr_obs::on_scrape(state);
     let body = state.metrics.render(&metrics::Scrape {
         search_queue_depth: state.search_semaphore.waiters() as u64,
         nvme_cache_bytes: state.cache.total_size(),
@@ -13289,19 +13507,12 @@ fn admit_search_memory(
         Err(e) => Err(search_error_response(&e)),
     }
 }
-
 /// Run one search handler and record its outcome and latency.
 fn observe_search(state: &AppState, run: impl FnOnce(&SearchObservation) -> String) -> String {
     let started = Instant::now();
     let observation = SearchObservation::default();
-    instr_obs::take_current_search();
     let response = run(&observation);
     let outcome = metrics::SearchOutcome::classify(&response, observation.shed.get());
-    if let (Some((kind, strong)), metrics::SearchOutcome::Ok) =
-        (instr_obs::take_current_search(), outcome)
-    {
-        instr_obs::record_search_latency(kind, strong, started.elapsed().as_secs_f64());
-    }
     // Usage (#348): only a search that answered is metered.
     if let (Some(meter), Some(ns), metrics::SearchOutcome::Ok) = (
         state.usage.as_ref(),
@@ -15535,6 +15746,9 @@ fn index_into_with(
     // never finished, so no write to it completed. Full hydration stays
     // the fallback for what still needs it (a WAL recovery that has to
     // tombstone flushed copies, a footer that stayed unreadable).
+    // Held until the write below has read the segments.
+    #[cfg(feature = "s3")]
+    let mut _held = None;
     #[cfg(feature = "s3")]
     if !mode.append_only && !state.indexer.append_ready(&ns) && !prepare_append(state, &ns)? {
         let manifest = {
@@ -15552,7 +15766,8 @@ fn index_into_with(
             // per-call signal here for whether vectors matter, so always
             // fetch them.
             let hydrating = Instant::now();
-            let outcome = state.ensure_segments_local(&paths, true);
+            let (outcome, held) = state.ensure_manifest_segments_held(&manifest, &paths, true);
+            _held = held;
             write_metrics.server_stage(ingest_stats::ServerStage::Hydrate, hydrating.elapsed());
             if let Some(error) = hydration_error_response(&outcome) {
                 return Err(error.into());
@@ -15682,7 +15897,6 @@ fn index_into_with(
     }
 
     write_metrics.server_stage(ingest_stats::ServerStage::Total, started.elapsed());
-    instr_obs::note_ack(&ns.0, false);
     Ok(count)
 }
 
@@ -15886,7 +16100,9 @@ pub(crate) fn apply_condition_in(
                 }
             } else {
                 let existing_ids: Vec<kosha_core::DocumentId> = existing.into_iter().collect();
-                hydrate_segments_for_condition_lookup(state, target, &existing_ids)?;
+                // Held to the end of this block: through both field lookups
+                // below, the last reads of the segments it made local.
+                let _held = hydrate_segments_for_condition_lookup(state, target, &existing_ids)?;
                 let found = state
                     .indexer
                     .latest_fields_for(target, &existing_ids, condition.field.as_deref())
@@ -16173,15 +16389,24 @@ fn lookup_existing_ids(
 /// conditional field lookup (`latest_fields_for`). Skips vector index files
 /// (`vector*.idx` / `vector*.offsets`) while keeping doc-store and filter
 /// columns local; retries once if a concurrent compaction retired a segment.
-fn hydrate_segments_for_condition_lookup(
-    state: &AppState,
+///
+/// The segments' directories are pinned in the disk cache before the fetch
+/// and stay pinned until the returned guard drops, which the caller does
+/// after its last lookup: pinned only for the fetch, as before, the evictor
+/// took them (the files already local first, as the least recently used)
+/// between the fetch and the completeness check or the read, and the write
+/// failed 503 `hydration_failed` with a working set far below the cache.
+/// `None` when nothing was made local up front: the writer then holds each
+/// segment local while it reads it ([`kosha_write::SegmentFetcher`]).
+fn hydrate_segments_for_condition_lookup<'a>(
+    state: &'a AppState,
     namespace: &NamespaceId,
     ids: &[kosha_core::DocumentId],
-) -> Result<(), String> {
+) -> Result<Option<WritePins<'a>>, String> {
     #[cfg(feature = "s3")]
     {
         if ids.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let version = state.indexer.published_version(namespace);
         let first = hydrate_matched_segments_once(state, namespace, ids);
@@ -16198,16 +16423,23 @@ fn hydrate_segments_for_condition_lookup(
     #[cfg(not(feature = "s3"))]
     {
         let _ = (state, namespace, ids);
-        Ok(())
+        Ok(None)
     }
 }
 
+/// One attempt of [`hydrate_segments_for_condition_lookup`]. The error
+/// says whether a missing segment can be retried on a newer manifest.
+///
+/// The up-front batch runs only when the segments fit the disk cache
+/// together ([`AppState::reserve_prefetch`]); otherwise, and for whatever the
+/// batch misses, the writer fetches and holds each segment as it reads it,
+/// so a miss here is fatal only without that fetcher.
 #[cfg(feature = "s3")]
-fn hydrate_matched_segments_once(
-    state: &AppState,
+fn hydrate_matched_segments_once<'a>(
+    state: &'a AppState,
     namespace: &NamespaceId,
     ids: &[kosha_core::DocumentId],
-) -> Result<(), (bool, String)> {
+) -> Result<Option<WritePins<'a>>, (bool, String)> {
     let paths = state
         .indexer
         .segment_paths_for_ids(namespace, ids)
@@ -16218,13 +16450,116 @@ fn hydrate_matched_segments_once(
             )
         })?;
     if paths.is_empty() {
-        return Ok(());
+        return Ok(None);
+    }
+    let streams = state.indexer.fetches_segments();
+    let mut reservation = None;
+    if streams {
+        let Some(manifest) = state.indexer.manifest_shared(namespace) else {
+            return Ok(None);
+        };
+        let wanted: std::collections::HashSet<&Path> = paths.iter().map(PathBuf::as_path).collect();
+        let entries = manifest.segments.iter().filter(|entry| {
+            wanted.contains(
+                manifest
+                    .segment_dir(&state.data_dir, namespace, &entry.segment_id)
+                    .as_path(),
+            )
+        });
+        let Some(reserved) = state.reserve_prefetch(entries) else {
+            return Ok(None);
+        };
+        reservation = Some(reserved);
+    }
+    // Pinned before the fetch: the files already local and the ones fetched
+    // alike stay until the caller's last read.
+    let mut pins = WritePins::hold(&state.cache, &state.data_dir, &paths);
+    if let Some(reserved) = reservation {
+        pins = pins.reserved(reserved);
     }
     let outcome = state.ensure_segments_local(&paths, false);
-    if let Some(error) = hydration_error_response(&outcome) {
-        return Err((!outcome.shed && !outcome.missing.is_empty(), error));
+    if !streams {
+        if let Some(error) = hydration_error_response(&outcome) {
+            return Err((!outcome.shed && !outcome.missing.is_empty(), error));
+        }
     }
-    Ok(())
+    Ok(Some(pins))
+}
+
+/// Segment directories (or files) a write pinned in the disk cache before
+/// fetching them, unpinned when dropped after its last read of them. Unlike
+/// a search's [`SegmentPins`], dropping it also brings the cache back
+/// within its bound on this thread, as [`SegmentPin`] does: the background
+/// evictor may be idle after a pass that found these bytes pinned.
+///
+/// Ordering with memory admission: no write path takes live-memory ledger
+/// admission (`kosha_query::MemoryLedger`) today. One that does must take
+/// that admission first and these disk pins after it, and drop them before
+/// any memory wait (RC4's order): disk pins never wait on the ledger and the
+/// ledger never waits on eviction, so holding pins across a memory wait
+/// adds no cycle, but it holds disk the evictor cannot reclaim for as long
+/// as the wait lasts.
+struct WritePins<'a> {
+    cache: &'a Cache,
+    keys: Vec<String>,
+    /// The batch budget these pins count against, released after them.
+    #[cfg(feature = "s3")]
+    reserved: Option<PrefetchReservation<'a>>,
+}
+
+/// Bytes of [`AppState::prefetch_pinned_bytes`] one up-front batch holds;
+/// given back on drop.
+#[cfg(feature = "s3")]
+struct PrefetchReservation<'a> {
+    pinned: &'a std::sync::atomic::AtomicU64,
+    bytes: u64,
+}
+
+#[cfg(feature = "s3")]
+impl Drop for PrefetchReservation<'_> {
+    fn drop(&mut self) {
+        self.pinned
+            .fetch_sub(self.bytes, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+impl<'a> WritePins<'a> {
+    /// Pin each of `paths` (relative to `data_dir`) until the guard drops.
+    fn hold(cache: &'a Cache, data_dir: &Path, paths: &[PathBuf]) -> Self {
+        let keys: Vec<String> = paths
+            .iter()
+            .filter_map(|path| path.strip_prefix(data_dir).ok())
+            .map(|rel| rel.to_string_lossy().into_owned())
+            .collect();
+        cache.pin_all(&keys);
+        // The files already local count as used now, as a fetch counts the
+        // files it lands: after the release, LRU eviction takes files older
+        // than the ones this write just read.
+        for key in &keys {
+            cache.touch_tree(key);
+        }
+        Self {
+            cache,
+            keys,
+            #[cfg(feature = "s3")]
+            reserved: None,
+        }
+    }
+
+    /// Count these pins against `reserved` until they are released.
+    #[cfg(feature = "s3")]
+    fn reserved(mut self, reserved: PrefetchReservation<'a>) -> Self {
+        self.reserved = Some(reserved);
+        self
+    }
+}
+
+impl Drop for WritePins<'_> {
+    fn drop(&mut self) {
+        self.cache.unpin_all(&self.keys);
+        #[cfg(feature = "s3")]
+        evict_if_over_budget(self.cache);
+    }
 }
 
 // ─── POST /replace ──────────────────────────────────────────────────────────
@@ -16773,13 +17108,26 @@ fn replace_into(
 fn hydrate_replacement_segments(state: &AppState, ns: &NamespaceId) -> Result<(), String> {
     #[cfg(feature = "s3")]
     if let Some(manifest) = state.indexer.manifest_shared(ns) {
-        let paths: Vec<_> = manifest
-            .segments
-            .iter()
-            .map(|entry| manifest.segment_dir(&state.data_dir, ns, &entry.segment_id))
-            .collect();
-        if let Some(error) = hydration_error_response(&state.ensure_segments_local(&paths, true)) {
-            return Err(error);
+        // As in `delete_in`: the writer holds each segment it reads local
+        // while it reads it, so the whole manifest is made local first only
+        // when it fits the disk cache, and what that misses is not fatal.
+        let streams = state.indexer.fetches_segments();
+        // Reserved only while the batch lands: nothing is pinned after it.
+        let reserved = streams
+            .then(|| state.reserve_prefetch(&manifest.segments))
+            .flatten();
+        if !streams || reserved.is_some() {
+            let paths: Vec<_> = manifest
+                .segments
+                .iter()
+                .map(|entry| manifest.segment_dir(&state.data_dir, ns, &entry.segment_id))
+                .collect();
+            let outcome = state.ensure_segments_local(&paths, true);
+            if !streams {
+                if let Some(error) = hydration_error_response(&outcome) {
+                    return Err(error);
+                }
+            }
         }
     }
     #[cfg(not(feature = "s3"))]
@@ -16865,6 +17213,9 @@ fn flush_local_only_single(state: &AppState, namespace: &NamespaceId) -> Result<
     // A WAL recovery resolves through the id index alone, built from the
     // segments' id files (`prepare_append`); every segment is made local
     // only when that cannot be done.
+    // Held until the flush below has read the segments.
+    #[cfg(feature = "s3")]
+    let mut _held = None;
     #[cfg(feature = "s3")]
     if state.indexer.needs_recovery_hydration(namespace)
         && !state
@@ -16878,7 +17229,8 @@ fn flush_local_only_single(state: &AppState, namespace: &NamespaceId) -> Result<
                 .iter()
                 .map(|e| manifest.segment_dir(&state.data_dir, namespace, &e.segment_id))
                 .collect();
-            let outcome = state.ensure_segments_local(&paths, true);
+            let (outcome, held) = state.ensure_manifest_segments_held(&manifest, &paths, true);
+            _held = held;
             if let Some(error) = hydration_error_response(&outcome) {
                 return Err(error);
             }
@@ -16920,6 +17272,9 @@ fn handle_flush(body: &[u8], state: &AppState) -> String {
         };
     }
 
+    // Held until `flush_all` below has read the segments.
+    #[cfg(feature = "s3")]
+    let mut _held = Vec::new();
     #[cfg(feature = "s3")]
     for namespace in state.indexer.namespaces() {
         if state.indexer.needs_recovery_hydration(&namespace) {
@@ -16935,7 +17290,8 @@ fn handle_flush(body: &[u8], state: &AppState) -> String {
                     .iter()
                     .map(|e| manifest.segment_dir(&state.data_dir, &namespace, &e.segment_id))
                     .collect();
-                let outcome = state.ensure_segments_local(&paths, true);
+                let (outcome, held) = state.ensure_manifest_segments_held(&manifest, &paths, true);
+                _held.extend(held);
                 if let Some(error) = hydration_error_response(&outcome) {
                     return error;
                 }
@@ -16957,6 +17313,10 @@ fn handle_flush(body: &[u8], state: &AppState) -> String {
     state.metrics.record_flush();
     json_ok(&serde_json::json!({"status": "flushed"}))
 }
+
+/// Default for `KOSHA_FLUSH_THRESHOLD` (documents per namespace buffer):
+/// the library's, so server and embedded `Indexer` agree (phase F, D7).
+const DEFAULT_FLUSH_THRESHOLD: usize = kosha_write::DEFAULT_FLUSH_THRESHOLD;
 
 /// Default for `KOSHA_FLUSH_MAX_AGE_MS` — Elasticsearch's default
 /// `refresh_interval`, which is what the Python client's ES-shaped callers
@@ -17635,7 +17995,7 @@ fn delete_in(
     #[cfg(feature = "s3")]
     if let Some(manifest) = state.indexer.manifest_cloned(ns) {
         let time_field = manifest.effective_time_field();
-        let paths: Vec<PathBuf> = manifest
+        let candidates: Vec<&kosha_core::ManifestEntry> = manifest
             .segments
             .iter()
             .filter(|e| {
@@ -17647,12 +18007,26 @@ fn delete_in(
                     .is_none_or(|f| kosha_core::footer_stats_may_match(filter, f));
                 bounds_ok && footer_ok
             })
-            .map(|e| manifest.segment_dir(&state.data_dir, ns, &e.segment_id))
             .collect();
-        if !paths.is_empty() {
+        // The writer holds each segment local while it evaluates the filter
+        // on it (`SegmentFetcher`). Making them all local first is only a
+        // faster start, taken when they fit the disk cache together, and a
+        // part of it evicted before the delete reads it is fetched again
+        // there rather than failing the delete.
+        let streams = state.indexer.fetches_segments();
+        let reserved = (streams && !candidates.is_empty())
+            .then(|| state.reserve_prefetch(candidates.iter().copied()))
+            .flatten();
+        if !candidates.is_empty() && (!streams || reserved.is_some()) {
+            let paths: Vec<PathBuf> = candidates
+                .iter()
+                .map(|e| manifest.segment_dir(&state.data_dir, ns, &e.segment_id))
+                .collect();
             let outcome = state.ensure_segments_local(&paths, false);
-            if let Some(error) = hydration_error_response(&outcome) {
-                return Err(error);
+            if !streams {
+                if let Some(error) = hydration_error_response(&outcome) {
+                    return Err(error);
+                }
             }
         }
     }
@@ -17668,6 +18042,13 @@ fn delete_in(
             // A filter the data cannot answer (e.g. `prefix` on a numeric
             // field) is the client's mistake, not a server fault.
             KoshaError::InvalidQuery(_) => api_error(ErrorCode::InvalidArgument, &e.to_string()),
+            // A segment the delete reads could not be fetched, the client
+            // went away, or a segment was retired meanwhile: retryable,
+            // nothing applied.
+            KoshaError::StorageUnavailable { .. } | KoshaError::SegmentNotFound(_) => {
+                write_failure(state, ns, "delete error", &e, WriteStage::Append)
+                    .render(WriteMode::PLAIN)
+            }
             e => server_error("delete error", &e),
         })?;
     if let Some(meter) = state.usage.as_ref() {
@@ -17921,10 +18302,6 @@ fn search_post_in(
     if let Err(e) = query.validate() {
         return search_error_response(&e);
     }
-    instr_obs::set_current_search(
-        instr_obs::classify(&query),
-        consistency == unindexed::Consistency::Strong,
-    );
     // Enforce document- and field-level security (#991) BEFORE result-cache
     // keying so restricted and unrestricted principals never share cache rows.
     if let Some(principal) = authz::current_principal() {
@@ -18443,7 +18820,7 @@ fn search_post_in(
         };
         #[cfg(not(feature = "s3"))]
         let segment_hydrator: kosha_query::SegmentHydrator<'_> = None;
-        state.searcher.search_admitted_lazy(
+        state.searcher.search_admitted_with_lazy_segments(
             &ns,
             searched,
             effective_query,
@@ -18526,8 +18903,6 @@ fn search_post_in(
                 phases.score_wall_ms,
                 result.knn_degraded_segments.unwrap_or(0),
             );
-            state.metrics.record_topk_segments(&phases);
-            instr_obs::record_search_segments(&phases);
             record_filter_field_stats(
                 state,
                 &ns,
@@ -18536,6 +18911,7 @@ fn search_post_in(
                 &phases,
                 result.total_hits,
             );
+            state.metrics.record_topk_segments(&phases);
             if state.pinned_pool {
                 state.pinning.qps.record(&ns.0);
             }
@@ -19278,10 +19654,6 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
         Ok(v) => v,
         Err(e) => return api_error(ErrorCode::InvalidArgument, &e),
     };
-    instr_obs::set_current_search(
-        instr_obs::classify(&query),
-        consistency == unindexed::Consistency::Strong,
-    );
     // Shared, not copied: see `Indexer::manifest_shared`. A sharded
     // namespace (#207) is searched through one merged view of its shards.
     // Under strong consistency `view.search` is the manifest plus the
@@ -19501,9 +19873,8 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
                 phases.score_wall_ms,
                 result.knn_degraded_segments.unwrap_or(0),
             );
-            state.metrics.record_topk_segments(&phases);
-            instr_obs::record_search_segments(&phases);
             record_filter_field_stats(state, &ns, manifest, &query, &phases, result.total_hits);
+            state.metrics.record_topk_segments(&phases);
             state.record_search_access(&ns, manifest, &query, &phases, &hydration);
             state.record_cache_reads(&ns, manifest, &query, &phases, cache_read_at);
             #[cfg(feature = "s3")]
@@ -21272,9 +21643,10 @@ fn handle_rebuild_filter_blooms(body: &[u8], tenant: &str, state: &AppState) -> 
         .iter()
         .map(|entry| manifest.segment_dir(&state.data_dir, &ns, &entry.segment_id))
         .collect();
-    #[cfg(feature = "s3")]
     // Admin routes rewrite or merge segments — must preserve vectors.
-    state.ensure_segments_local(&seg_paths, true);
+    // Held until the rebuild below has read the segments.
+    #[cfg(feature = "s3")]
+    let (_, _held) = state.ensure_manifest_segments_held(&manifest, &seg_paths, true);
 
     let mut new_footers = Vec::new();
     let mut rebuilt = 0usize;
@@ -21435,6 +21807,14 @@ fn handle_backfill_offset_tables(body: &[u8], tenant: &str, state: &AppState) ->
         let mut failed = 0usize;
         for (i, entry) in manifest.segments.iter().enumerate() {
             let seg_path = manifest.segment_dir(&state.data_dir, &ns, &entry.segment_id);
+            // Pinned before the fetches below, released at the end of this
+            // segment's iteration: unpinned between fetch and rewrite, the
+            // evictor could take the files the rewrite reads.
+            let _held = WritePins::hold(
+                &state.cache,
+                &state.data_dir,
+                std::slice::from_ref(&seg_path),
+            );
             // A branch never writes into its parent's prefix (#208).
             if manifest.is_inherited_segment(&ns, &entry.segment_id) {
                 skipped += 1;
@@ -21659,6 +22039,10 @@ fn handle_backfill_inverted_prefix(
                         }
                         let seg_path =
                             manifest.segment_dir(&state.data_dir, shard_ns, &entry.segment_id);
+                        // Pinned before the fetches below, released at the end of this
+                        // segment's iteration: unpinned between fetch and rewrite, the
+                        // evictor could take the files the rewrite reads.
+                        let _held = WritePins::hold(&state.cache, &state.data_dir, std::slice::from_ref(&seg_path));
 
                         #[cfg(feature = "s3")]
                         let already_in_s3 = state
@@ -21942,6 +22326,10 @@ fn handle_backfill_filter_columns(
                         }
                         let seg_path =
                             manifest.segment_dir(&state.data_dir, shard_ns, &entry.segment_id);
+                        // Pinned before the fetches below, released at the end of this
+                        // segment's iteration: unpinned between fetch and rewrite, the
+                        // evictor could take the files the rewrite reads.
+                        let _held = WritePins::hold(&state.cache, &state.data_dir, std::slice::from_ref(&seg_path));
 
                         #[cfg(feature = "s3")]
                         let already_in_s3 = state
@@ -22253,6 +22641,10 @@ fn handle_backfill_prune_placeholder_vectors(
                         }
                         let seg_path =
                             manifest.segment_dir(&state.data_dir, shard_ns, &entry.segment_id);
+                        // Pinned before the fetches below, released at the end of this
+                        // segment's iteration: unpinned between fetch and rewrite, the
+                        // evictor could take the files the rewrite reads.
+                        let _held = WritePins::hold(&state.cache, &state.data_dir, std::slice::from_ref(&seg_path));
                         #[cfg(feature = "s3")]
                         let rel = manifest.segment_rel_dir(shard_ns, &entry.segment_id);
 
@@ -22590,23 +22982,6 @@ fn handle_backfill_prune_placeholder_vectors(
 /// is left alone. Local copies are removed separately by each pod's local
 /// GC, once no search can still read them.
 fn handle_segment_gc(body: &[u8], state: &AppState) -> String {
-    let started = Instant::now();
-    let response = handle_segment_gc_inner(body, state);
-    let status = instr_metrics::status_of(&response);
-    let line = format!(
-        "instr: event=gc_http status={status} duration_ms={}",
-        started.elapsed().as_millis()
-    );
-    if status == "200" {
-        println!("{line}");
-    } else {
-        eprintln!("WARN: {line}");
-    }
-    response
-}
-
-fn handle_segment_gc_inner(body: &[u8], state: &AppState) -> String {
-    let started = Instant::now();
     let req: segment_gc::GcRequest = if body.iter().all(u8::is_ascii_whitespace) {
         match serde_json::from_str("{}") {
             Ok(r) => r,
@@ -22638,10 +23013,11 @@ fn handle_segment_gc_inner(body: &[u8], state: &AppState) -> String {
         .grace_seconds
         .map(Duration::from_secs)
         .unwrap_or(state.gc_settings.grace);
-    let orphan_grace = req
-        .orphan_grace_seconds
-        .map(Duration::from_secs)
-        .unwrap_or(state.gc_settings.orphan_grace);
+    let orphan_grace = merge_streams::gc_orphan_grace(
+        req.orphan_grace_seconds
+            .map(Duration::from_secs)
+            .unwrap_or(state.gc_settings.orphan_grace),
+    );
     let config = kosha_core::gc::GcConfig {
         dry_run: req.dry_run,
         grace_ms: grace.as_millis() as u64,
@@ -22657,30 +23033,6 @@ fn handle_segment_gc_inner(body: &[u8], state: &AppState) -> String {
     let deletion_vectors_deleted = sum(|r| r.deletion_vectors_deleted as u64);
     let bytes_reclaimed = sum(|r| r.bytes_reclaimed);
     let aborted_namespaces = reports.iter().filter(|r| r.aborted.is_some()).count();
-    {
-        let first_abort = reports.iter().find_map(|r| {
-            r.aborted
-                .as_deref()
-                .map(|m| format!("{}: {m}", r.namespace))
-        });
-        let line = format!(
-            "instr: event=gc_run dry_run={} namespaces_scanned={} candidates={total_candidates} \
-             reclaimable_bytes={reclaimable_bytes} segments_deleted={segments_deleted} \
-             deletion_vectors_deleted={deletion_vectors_deleted} \
-             bytes_reclaimed={bytes_reclaimed} aborted={aborted_namespaces} \
-             aborted_reasons={} duration_ms={} first_abort={:?}",
-            req.dry_run,
-            reports.len(),
-            instr_metrics::gc_abort_summary(reports.iter().filter_map(|r| r.aborted.as_deref())),
-            started.elapsed().as_millis(),
-            first_abort.unwrap_or_default(),
-        );
-        if aborted_namespaces > 0 {
-            eprintln!("WARN: {line}");
-        } else {
-            println!("{line}");
-        }
-    }
     if req.summary_only {
         for r in &mut reports {
             r.candidates.clear();
@@ -23084,6 +23436,22 @@ fn layout_policy_for(
     ));
 }
 
+/// G2/G3 phase F (`KOSHA_LAYOUT_COMPACTION=bulk` only): record `manifest`'s
+/// version in the namespace's cold clock, refresh its gauges and count newly
+/// seen flush bytes, and set the policy's `cold_before_version` (every flush
+/// under it is older than `KOSHA_LAYOUT_BULK_COLD_MS`). Inert otherwise.
+fn bulk_observe(
+    ns: &NamespaceId,
+    manifest: &kosha_core::Manifest,
+    policy: &mut kosha_write::CompactionPolicy,
+) {
+    if !policy.layout.bulk_mode() || kosha_write::layout_compaction::layout_disabled(manifest) {
+        return;
+    }
+    policy.layout.bulk.cold_before_version =
+        kosha_write::layout_bulk::observe(&ns.0, manifest, &policy.layout.bulk, Instant::now());
+}
+
 fn sizes_now(
     cached: &Option<HashMap<kosha_core::SegmentId, u64>>,
 ) -> &HashMap<kosha_core::SegmentId, u64> {
@@ -23176,7 +23544,6 @@ fn run_compaction_job(
     let outcome = compaction_pass(state, ns, opts, job_id);
     let version = state.indexer.manifest_version(ns).unwrap_or(0);
     let elapsed_ms = started.elapsed().as_millis();
-    instr_obs::record_compaction_job(started.elapsed(), outcome.is_ok());
     match &outcome {
         Ok(o) => println!(
             "compaction: job={job_id} ns={} mode={mode} merged={} segments {}→{} \
@@ -23490,7 +23857,6 @@ fn compaction_pass(
     opts: kosha_write::CompactOptions,
     job_id: &str,
 ) -> Result<compaction_sched::PassOutcome, PassError> {
-    instr_obs::set_compaction_job(job_id);
     compaction_pass_with(state, state, ns, opts, |progress| {
         state.compaction.progress(job_id, progress);
     })
@@ -23523,6 +23889,10 @@ fn compaction_pass_with(
     if kosha_write::layout_compaction::layout_disabled(&manifest_before) {
         opts.policy.layout.enabled = false;
     }
+    // G2/G3 phase F: date this manifest for the bulk cold trigger.
+    bulk_observe(ns, &manifest_before, &mut opts.policy);
+    // Phase G: streamed bulk jobs are bounded by time, not scratch.
+    merge_streams::bulk_policy(state, ns, &mut opts.policy);
     // G2/G3 phase C: reserve this pass's rewrite bytes from the
     // cluster-wide bucket before planning (settled when the pass ends, on
     // every path). No legacy segment, no round trip.
@@ -23626,7 +23996,6 @@ fn compaction_pass_with(
         // group beside it (`compaction_memory`).
         let mut plan = plan;
         let planned_inputs = plan.inputs.len();
-        let admit_started = Instant::now();
         let _memory = match state.compaction_memory.admit_group(
             &manifest,
             &mut plan,
@@ -23664,71 +24033,33 @@ fn compaction_pass_with(
             .layout
             .as_ref()
             .is_some_and(|l| l.kind == kosha_write::layout_compaction::PlanKind::Move);
+        // Phase G: an input a bulk job streams is read by range, not
+        // hydrated.
         let paths: Vec<PathBuf> = plan
             .inputs
             .iter()
             .filter(|_| !relabel)
             .filter(|e| !kosha_write::is_fully_deleted(e, manifest.tombstones.get(&e.segment_id)))
+            .filter(|e| !merge_streams::streamed(state, &opts.policy, &manifest, &plan, e))
             .map(|e| manifest.segment_dir(&state.data_dir, ns, &e.segment_id))
             .collect();
         drop(manifest);
-        // instr: one `compaction_job` line + counters per group.
-        let admission_wait_ms = admit_started.elapsed().as_secs_f64() * 1e3;
-        let instr_job = instr_obs::compaction_job();
-        let instr_legacy = layout_learner::legacy_input_bytes(&plan, sizes);
-        let instr_kind = layout_learner::job_kind(&plan, instr_legacy);
-        let instr_input_bytes: u64 = plan
-            .inputs
-            .iter()
-            .filter_map(|e| sizes.get(&e.segment_id))
-            .sum();
-        let instr_group = |outcome: &'static str,
-                           outputs: usize,
-                           output_bytes: u64,
-                           hydrate_ms: f64,
-                           merge_ms: f64,
-                           publish_ms: f64| {
-            instr_obs::record_compaction_group(&instr_obs::CompactionGroup {
-                namespace: &ns.0,
-                job: &instr_job,
-                kind: instr_kind,
-                level: plan.layout.as_ref().map(|l| l.target_level),
-                layout_mode: match plan.layout.as_ref().map(|l| l.kind) {
-                    None => "plain",
-                    Some(kosha_write::layout_compaction::PlanKind::Arrival) => "arrival",
-                    Some(kosha_write::layout_compaction::PlanKind::Merge) => "levelled",
-                    Some(kosha_write::layout_compaction::PlanKind::Move) => "move",
-                },
-                planned_inputs,
-                inputs: plan.inputs.len(),
-                input_bytes: instr_input_bytes,
-                outputs,
-                output_bytes,
-                legacy_bytes: instr_legacy,
-                memory_reserved: _memory.as_ref().map_or(0, |r| r.bytes()),
-                memory_budget: _memory.as_ref().map_or(0, |r| r.budget()),
-                admission_wait_ms,
-                hydrate_ms,
-                merge_ms,
-                publish_ms,
-                outcome,
-            })
-        };
-        let _instr_merging = instr_obs::InProgress::start(instr_obs::Work::Merge);
-        let _instr_rewriting =
-            (instr_legacy > 0).then(|| instr_obs::InProgress::start(instr_obs::Work::Rewrite));
 
         // Hydrate only this group, in one fanned-out batch (see
         // `ensure_segments_local`). Compaction rewrites segments, so it
         // must preserve vectors.
-        let hydrate_started = Instant::now();
         let local_before = group_bytes(&paths);
+        // The inputs stay pinned in the disk cache from before their fetch
+        // until the merge below has read them: unpinned once the fetch
+        // returned, as before, an evictor pass could take them first. The
+        // group is bounded by the plan (`KOSHA_COMPACT_MAX_SEGMENT_BYTES`).
+        // Released right after the merge: `evict_superseded_inputs` skips
+        // pinned directories.
+        let held = WritePins::hold(&state.cache, &state.data_dir, &paths);
         if !paths.is_empty() {
-            let _purpose = instr_obs::s3_purpose(instr_obs::S3Purpose::CompactionInput);
             storage.hydrate(&paths);
         }
         let local_inputs = group_bytes(&paths);
-        let hydrate_ms = hydrate_started.elapsed().as_secs_f64() * 1e3;
         outcome.bytes_hydrated += local_inputs.saturating_sub(local_before);
         for path in &paths {
             if !path.exists() {
@@ -23742,27 +24073,28 @@ fn compaction_pass_with(
         }
 
         let merge_started = Instant::now();
-        let result = state.indexer.compact_planned(ns, &plan).map_err(|e| {
-            instr_group(
-                "merge_error",
-                0,
-                0,
-                hydrate_ms,
-                merge_started.elapsed().as_secs_f64() * 1e3,
-                0.0,
-            );
-            format!("compaction error: {e}")
-        })?;
+        // Phase G: a streamed job that fails has uploaded orphans; the
+        // namespace backs off to hydrated jobs (review S3).
+        let streamed_plan = merge_streams::plan_streams(&plan);
+        let compacted = state.indexer.compact_planned(ns, &plan);
+        // Inputs are pinned only for the merge (write-path hydration pins).
+        drop(held);
+        let result = match compacted {
+            Ok(result) => {
+                if streamed_plan && result.merged {
+                    merge_streams::job_succeeded(state, ns);
+                }
+                result
+            }
+            Err(e) => {
+                if streamed_plan {
+                    merge_streams::job_failed(state, ns);
+                }
+                return Err(format!("compaction error: {e}").into());
+            }
+        };
         let merge_elapsed = merge_started.elapsed();
         if !result.merged {
-            instr_group(
-                "not_merged",
-                0,
-                0,
-                hydrate_ms,
-                merge_elapsed.as_secs_f64() * 1e3,
-                0.0,
-            );
             // Hydration failed for all but one input, or a concurrent
             // manifest change removed an input. Re-planning would pick the
             // same group again. Neither means there is nothing to merge, so
@@ -23781,48 +24113,80 @@ fn compaction_pass_with(
         // writer lease), while coordinating with peer indexers via its
         // per-namespace compaction lease (#254).
         fail::fail_point!("compaction.before_publish");
-        let publish_started = Instant::now();
-        let publish = {
-            let _purpose = instr_obs::s3_purpose(instr_obs::S3Purpose::CompactionOutput);
-            if state.role == role::Role::Indexer {
-                state.publish_namespace_unfenced(ns)
-            } else {
-                state.publish_namespace(ns)
-            }
+        let publish = if state.role == role::Role::Indexer {
+            state.publish_namespace_unfenced(ns)
+        } else {
+            state.publish_namespace(ns)
         };
-        let publish_ms = publish_started.elapsed().as_secs_f64() * 1e3;
-        publish.map_err(|e| {
-            instr_group(
-                "publish_error",
-                result.outputs.len(),
-                0,
-                hydrate_ms,
-                merge_elapsed.as_secs_f64() * 1e3,
-                publish_ms,
-            );
-            format!("publication failed: {e}")
-        })?;
+        publish.map_err(|e| format!("publication failed: {e}"))?;
 
-        // A clustered merge (G2 phase B) may write several outputs.
+        // A clustered merge (G2 phase B) may write several outputs. One
+        // uploaded before the publish (phase G) is no longer local: its size
+        // is the one the job measured before the upload (the manifest's
+        // `size_bytes`). Its directory may exist again holding only a
+        // deletion vector the publication wrote for a carried delete, so
+        // the local size counts only for a whole segment (`footer.json`).
+        let mut published: Option<Option<kosha_core::Manifest>> = None;
         let output_sizes: Vec<(kosha_core::SegmentId, u64)> = result
             .outputs
             .iter()
             .map(|id| {
-                (
-                    id.clone(),
-                    local_dir_bytes(&ns_dir.join(&id.0)).unwrap_or(0),
-                )
+                let dir = ns_dir.join(&id.0);
+                let local = dir
+                    .join("footer.json")
+                    .is_file()
+                    .then(|| local_dir_bytes(&dir))
+                    .flatten();
+                let bytes = local.or_else(|| {
+                    published
+                        .get_or_insert_with(|| state.indexer.manifest_cloned(ns))
+                        .as_ref()?
+                        .segments
+                        .iter()
+                        .find(|e| &e.segment_id == id)?
+                        .size_bytes
+                });
+                (id.clone(), bytes.unwrap_or(0))
             })
             .collect();
         let output_bytes: u64 = output_sizes.iter().map(|(_, b)| *b).sum();
-        instr_group(
-            "ok",
-            result.outputs.len(),
-            output_bytes,
-            hydrate_ms,
-            merge_elapsed.as_secs_f64() * 1e3,
-            publish_ms,
-        );
+        // G2/G3 phase F: one structured line per bulk-mode job, for the
+        // tester's WA / settle measurements.
+        if let Some((pl, job)) = plan
+            .layout
+            .as_ref()
+            .and_then(|l| l.bulk.as_ref().map(|b| (l, b)))
+        {
+            let sizes = sizes_now(&cached_sizes);
+            let bytes_in: u64 = plan
+                .inputs
+                .iter()
+                .map(|e| {
+                    sizes
+                        .get(&e.segment_id)
+                        .copied()
+                        .or(e.size_bytes)
+                        .unwrap_or(0)
+                })
+                .sum();
+            println!(
+                "layout-compaction: ns={} mode=bulk kind={} trigger={} inputs={} outputs={} \
+                 level={} bytes_in={} bytes_out={} duration_ms={} unsorted_bytes={} \
+                 range_unsorted_bytes={} generations={}",
+                ns.0,
+                job.kind.name(),
+                job.trigger.name(),
+                plan.inputs.len(),
+                result.outputs.len(),
+                pl.target_level,
+                bytes_in,
+                output_bytes,
+                merge_elapsed.as_millis(),
+                job.unsorted_bytes,
+                job.range_unsorted_bytes,
+                job.generations,
+            );
+        }
         if opts.policy.layout.enabled {
             layout_learner::record_compaction(output_bytes, merge_elapsed);
             let sizes = sizes_now(&cached_sizes);
@@ -24035,6 +24399,10 @@ fn run_compaction_scheduler_tick(state: &Arc<AppState>, now: Instant) -> Vec<Nam
             let manifest = state.indexer.manifest_cloned(&ns)?;
             let mut policy = base_policy.clone();
             layout_policy_for(state, &ns, &mut policy);
+            bulk_observe(&ns, &manifest, &mut policy);
+            // Phase G: the pass's job bound, or a runs-merge that fits only
+            // when streamed would never be scheduled.
+            merge_streams::bulk_policy(state, &ns, &mut policy);
             Some(compaction_sched::Candidate {
                 needs_compaction: kosha_write::needs_compaction(&manifest, &policy)
                     || state.indexer.has_expired_versioned_tombstones(&manifest),
@@ -24681,7 +25049,6 @@ fn hydration_error_response(outcome: &HydrationOutcome) -> Option<String> {
 /// ([`record_shed_search_access`]), and a retry needs less:
 /// `search_hydration_limit`, retryable after `Retry-After`.
 fn hydration_shed_response(over_ceiling: Option<OverCeiling>) -> String {
-    instr_metrics::record_hydration_shed(over_ceiling.is_some());
     let Some(over) = over_ceiling else {
         return overload_shed_response(
             "search_hydration_limit",
@@ -25104,8 +25471,6 @@ fn search_timing_line(
     if view.shared {
         knn_rescore.push_str(" view=shared");
     }
-    // instr: kind, consistency, segment outcomes and work in progress.
-    knn_rescore.push_str(&instr_obs::timing_suffix(phases));
     format!(
         "search timing: ns={} total_ms={:.1} wall_ms={:.1} view_ms={:.1} \
          publication_wait_ms={:.1} hydrate_ms={:.1} hydrate_files={} \
@@ -25117,7 +25482,7 @@ fn search_timing_line(
          s3_bytes={} postings_gets={} postings_ranged_kb={:.1} postings_whole_files={} \
          postings_whole_mb={:.1} vector_gets={} vector_ranged_kb={:.1} \
          vector_whole_files={} wand_segments_considered={} wand_segments_scored={} \
-         wand_segments_skipped={} wand_segments_no_terms={} wand_ceiling_opens={}{}{}{}",
+         wand_segments_skipped={} wand_segments_no_terms={} wand_ceiling_opens={}{}{}{}{}{}",
         ns.0,
         total_ms,
         wall_ms,
@@ -25179,7 +25544,24 @@ fn search_timing_line(
                 rule.as_str()
             )),
         knn_rescore,
+        api_error::log_caller(),
+        search_memory_fields(),
         request_id(),
+    )
+}
+
+/// Process memory at the moment a slow search logs (DEC-3398): RSS, its
+/// anonymous part (heap) and jemalloc's live bytes, so a RSS step on the
+/// kosha-query pod can be matched to the search that preceded it and to
+/// whether it is heap or file-mapped cache. Only built for logged searches.
+fn search_memory_fields() -> String {
+    const MB: f64 = 1024.0 * 1024.0;
+    let m = memory::stats();
+    format!(
+        " rss_mb={:.0} rss_anon_mb={:.0} heap_allocated_mb={:.0}",
+        m.process_resident as f64 / MB,
+        m.process_resident_anon as f64 / MB,
+        m.allocated as f64 / MB
     )
 }
 
@@ -28159,10 +28541,12 @@ mod tests {
             assert!(response.starts_with("HTTP/1.1 409"), "{line}: {response}");
             (json_body(&response), response.contains("\r\nretry-after:"))
         };
-        // A batch at the flush threshold (`KOSHA_FLUSH_THRESHOLD`, 1,000 by
-        // default) is flushed and published inside the write, after its
-        // WAL append.
-        let ids: Vec<String> = (0..1000).map(|i| format!("d{i}")).collect();
+        // A batch at the flush threshold (`KOSHA_FLUSH_THRESHOLD`,
+        // `DEFAULT_FLUSH_THRESHOLD` by default) is flushed and published
+        // inside the write, after its WAL append.
+        let ids: Vec<String> = (0..DEFAULT_FLUSH_THRESHOLD)
+            .map(|i| format!("d{i}"))
+            .collect();
         let docs: Vec<serde_json::Value> = ids
             .iter()
             .map(|id| {
@@ -32495,6 +32879,24 @@ mod tests {
     }
 
     #[test]
+    fn search_memory_fields_report_rss_anon_and_heap() {
+        let line = search_memory_fields();
+        for key in [" rss_mb=", " rss_anon_mb=", " heap_allocated_mb="] {
+            assert!(line.contains(key), "{key} missing from {line:?}");
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let rss: f64 = line
+                .split(" rss_mb=")
+                .nth(1)
+                .and_then(|r| r.split(' ').next())
+                .and_then(|v| v.parse().ok())
+                .expect("rss_mb parses");
+            assert!(rss > 0.0, "a running process has a resident set: {line:?}");
+        }
+    }
+
+    #[test]
     fn env_flag_default_on_semantics() {
         // Unset → on (the KOSHA_WARMUP_POSTING_BLOBS default).
         assert!(env_flag_default_on(None));
@@ -32512,8 +32914,11 @@ mod tests {
     #[cfg(feature = "s3")]
     #[test]
     fn segment_is_complete_requires_all_core_files_but_not_vector_idx() {
-        let dir = std::env::temp_dir().join("kosha-test-segment-complete");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-segment-complete-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         fs::create_dir_all(&dir).unwrap();
 
         assert!(
@@ -33231,8 +33636,11 @@ mod tests {
     #[cfg(feature = "s3")]
     #[test]
     fn cache_eviction_generation_bumps_only_on_real_removal() {
-        let dir = std::env::temp_dir().join("kosha-test-eviction-generation");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-eviction-generation-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         fs::create_dir_all(&dir).unwrap();
 
         let cache = Cache::new(dir.clone());
@@ -33778,8 +34186,11 @@ mod tests {
         // `doc_store.bin` (lexical), `vector.idx` is required only for kNN,
         // and a legacy segment without offsets still needs `doc_store.bin`
         // (its eager open parses it).
-        let dir = std::env::temp_dir().join("kosha-test-scoring-complete");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-scoring-complete-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         fs::create_dir_all(&dir).unwrap();
         let footer = test_footer("kosha-test-scoring-complete", 1, 2);
 
@@ -33843,8 +34254,11 @@ mod tests {
 
         // Legacy segment: no offsets sidecar → doc_store.bin carries
         // eligibility; remove it and scoring is no longer complete.
-        let legacy = std::env::temp_dir().join("kosha-test-scoring-complete-legacy");
-        let _ = fs::remove_dir_all(&legacy);
+        let legacy_guard = tempfile::Builder::new()
+            .prefix("kosha-test-scoring-complete-legacy-")
+            .tempdir()
+            .unwrap();
+        let legacy = legacy_guard.path().to_path_buf();
         fs::create_dir_all(&legacy).unwrap();
         for f in [
             "footer.json",
@@ -35563,6 +35977,91 @@ mod tests {
         assert!(
             state.warming.tracker.namespace(NS).is_some(),
             "a summed shed must register its namespace for warmup"
+        );
+    }
+
+    /// RC7 tester note: a search shed *after* scoring — the page's
+    /// doc-store reads cross the ceiling the scoring reads fit under —
+    /// returns from the search-error branch, past the success path's
+    /// access record, so it must register its namespace itself.
+    #[cfg(feature = "s3")]
+    #[test]
+    fn a_search_shed_after_scoring_registers_access_for_warmup() {
+        const NS: &str = "shed-after-scoring";
+        let query = serde_json::json!({
+            "query_text": "contract",
+            "max_results": 5,
+            "no_cache": true,
+        });
+        // Scoring files local; the query term's posting spans and the
+        // page's doc-store spans are read by range.
+        let node = || {
+            let (s3, mut state, _, seg_paths) = single_flight_node(
+                NS,
+                |w| w,
+                |i| {
+                    let filler: Vec<String> = (0..200).map(|j| format!("w{i}x{j}")).collect();
+                    vec![Field::text(
+                        "text",
+                        format!("contract clause {i} {}", filler.join(" ")),
+                    )]
+                },
+            );
+            state.posting_read_mode = doc_spans::ReadMode::Ranged;
+            let unlimited = Arc::new(RequestHydration::new(u64::MAX));
+            for file in ["inverted.idx", "doc_store.offsets"] {
+                state.ensure_files_local(&seg_paths, file, &unlimited);
+            }
+            s3.get_requests.lock().unwrap().clear();
+            (s3, state)
+        };
+        let search = |state: &AppState| {
+            let mut body = query.clone();
+            body["namespace"] = NS.into();
+            handle_search_post(body.to_string().as_bytes(), state)
+        };
+        // `bytes=a-b` is b - a + 1 bytes.
+        let span = |range: &str| {
+            let (a, b) = range
+                .strip_prefix("bytes=")
+                .unwrap()
+                .split_once('-')
+                .unwrap();
+            b.parse::<u64>().unwrap() - a.parse::<u64>().unwrap() + 1
+        };
+
+        // Control, unlimited: what scoring reads, then what the page reads.
+        let (s3, state) = node();
+        let resp = search(&state);
+        assert_eq!(status_of(&resp), 200, "{resp}");
+        let requests = s3.get_requests.lock().unwrap().clone();
+        let scoring: u64 = requests
+            .iter()
+            .filter(|(k, _)| k.contains("/postings-"))
+            .map(|(_, r)| span(r.as_deref().unwrap()))
+            .sum();
+        let page = requests
+            .iter()
+            .filter(|(k, _)| k.ends_with("/doc_store.bin"))
+            .map(|(_, r)| span(r.as_deref().unwrap()))
+            .min()
+            .expect("the page reads doc-store spans");
+        assert!(scoring > 0, "scoring reads posting spans: {requests:?}");
+
+        // Room for every scoring read, one byte short of the first page read
+        // (which alone still fits: this is a summed shed, not never-servable).
+        let (_s3, mut state) = node();
+        state.hydrate_request_max_bytes = scoring + page - 1;
+        let resp = search(&state);
+        assert_eq!(status_of(&resp), 429, "{resp}");
+        let body = body_of(&resp);
+        assert_eq!(
+            body["details"]["reason"], "search_hydration_limit",
+            "{body}"
+        );
+        assert!(
+            state.warming.tracker.namespace(NS).is_some(),
+            "a search shed after scoring must register its namespace"
         );
     }
 
@@ -39837,11 +40336,12 @@ mod tests {
     fn auto_flush_during_index_persists_manifest() {
         let _legacy = auth::override_legacy_policy(true, "");
         // Regression: index_documents auto-flushes when the buffer hits the
-        // flush threshold (1000) — that manifest update was never persisted.
+        // flush threshold (`DEFAULT_FLUSH_THRESHOLD`) — that manifest update
+        // was never persisted.
         let state = test_state();
         let ns = "test-ns-autoflush";
 
-        let docs: Vec<Document> = (0..1000)
+        let docs: Vec<Document> = (0..DEFAULT_FLUSH_THRESHOLD)
             .map(|i| Document {
                 id: DocumentId(format!("doc{i}")),
                 fields: vec![Field::text("title", format!("document number {i}"))],
@@ -39869,7 +40369,7 @@ mod tests {
             .expect("auto-flush must persist the manifest to the control store");
         // A single auto-flush round no longer means a single segment: with
         // parallel flush writers (see kosha-write's run_one_flush_pass), a
-        // 1000-doc buffer that crosses the default
+        // threshold-sized buffer that crosses the default
         // min_docs_per_flush_writer (250) threshold is split across
         // multiple concurrently-written segments instead of one. The
         // regression this test actually guards against -- that auto-flush
@@ -39877,7 +40377,7 @@ mod tests {
         // that every buffered document survived, not how many segments it
         // landed in.
         let total_docs: u32 = m.segments.iter().map(|e| e.doc_count).sum();
-        assert_eq!(total_docs, 1000);
+        assert_eq!(total_docs as usize, DEFAULT_FLUSH_THRESHOLD);
         assert!(!m.segments.is_empty());
     }
 
@@ -41144,93 +41644,6 @@ mod tests {
         assert!(published.get("consistency_fallback").is_none());
     }
 
-    /// The #690 publication wait is timed: a strong view that waited out
-    /// `KOSHA_STRONG_PUBLICATION_WAIT_MS` (200 ms under test) carries that
-    /// wait and counts a fallback; one whose versions agree at once carries
-    /// none. Both land in `/metrics`.
-    #[test]
-    fn strong_view_times_the_publication_wait() {
-        let store = outage_store();
-        let (ingest, query) = read_your_writes_pods(&store, |_, _| {});
-        let ns = "tenant/ryw-wait-timed";
-        let ns_id = NamespaceId(ns.into());
-        ryw_index(&ingest, ns, vec![ryw_doc("a", "timed words", "x")]);
-        flush_and_publish_namespace(&ingest, &ns_id).unwrap();
-        ryw_index(&ingest, ns, vec![ryw_doc("b", "timed words", "x")]);
-        let token = ingest.indexer.read_token(&ns_id).unwrap();
-        // Flushed locally, not published: the writer is a version ahead.
-        ingest.indexer.flush_namespace(&ns_id).unwrap();
-
-        let pending = query
-            .search_view(&ns_id, unindexed::Consistency::Strong, None)
-            .unwrap()
-            .unwrap();
-        assert!(pending.fallback.is_some());
-        assert!(
-            pending.publication_wait >= Duration::from_millis(100),
-            "waited {:?}",
-            pending.publication_wait
-        );
-        let eventual = query
-            .search_view(&ns_id, unindexed::Consistency::Eventual, None)
-            .unwrap()
-            .unwrap();
-        assert_eq!(eventual.publication_wait, Duration::ZERO);
-        // A read_after token that cannot be covered waits out the same
-        // limit and answers 503: that wait is observed too, and counted.
-        let Err(refused) = query.search_view_after(&ns_id, &token, None) else {
-            panic!("read_after past the wait must be refused");
-        };
-        assert!(refused.contains("read_snapshot_unavailable"), "{refused}");
-        let metrics = handle_metrics(&query, &HashMap::new());
-        assert!(
-            metrics.contains("kosha_strong_read_unavailable_total 1\n"),
-            "{metrics}"
-        );
-        assert!(
-            metrics.contains("kosha_strong_publication_wait_seconds_count 2\n"),
-            "{metrics}"
-        );
-        // Not under the 0.1 s bucket: it waited the 200 ms limit.
-        assert!(
-            metrics.contains("kosha_strong_publication_wait_seconds_bucket{le=\"0.1\"} 0\n"),
-            "{metrics}"
-        );
-
-        flush_and_publish_namespace(&ingest, &ns_id).unwrap();
-        let settled = query
-            .search_view(&ns_id, unindexed::Consistency::Strong, None)
-            .unwrap()
-            .unwrap();
-        assert!(settled.fallback.is_none());
-        // This node followed the publication within the view (one refresh,
-        // well inside the limit), so that much wait is recorded. Loose
-        // bound: only that it is not some unrelated, much longer interval.
-        assert!(
-            settled.publication_wait < Duration::from_secs(5),
-            "waited {:?}",
-            settled.publication_wait
-        );
-        let agreed = query
-            .search_view(&ns_id, unindexed::Consistency::Strong, None)
-            .unwrap()
-            .unwrap();
-        assert!(agreed.fallback.is_none());
-        assert_eq!(agreed.publication_wait, Duration::ZERO);
-
-        let metrics = handle_metrics(&query, &HashMap::new());
-        assert!(
-            metrics.contains("kosha_strong_read_fallbacks_total 1\n"),
-            "{metrics}"
-        );
-        // Four strong views observed, the refused read_after one included
-        // (the eventual one is not).
-        assert!(
-            metrics.contains("kosha_strong_publication_wait_seconds_count 4\n"),
-            "{metrics}"
-        );
-    }
-
     /// T4 (version aliasing): the ingest writer has a local, unpublished
     /// version V+1 (a flush, or a materialized upsert) while an indexer pod
     /// compacts the stored V and publishes its own, different V+1. A query
@@ -41787,6 +42200,93 @@ mod tests {
         assert!(
             reason.contains("this node's manifest version") && reason.contains("is unpublished"),
             "{strong}"
+        );
+    }
+
+    /// The #690 publication wait is timed: a strong view that waited out
+    /// `KOSHA_STRONG_PUBLICATION_WAIT_MS` (200 ms under test) carries that
+    /// wait and counts a fallback; one whose versions agree at once carries
+    /// none. Both land in `/metrics`.
+    #[test]
+    fn strong_view_times_the_publication_wait() {
+        let store = outage_store();
+        let (ingest, query) = read_your_writes_pods(&store, |_, _| {});
+        let ns = "tenant/ryw-wait-timed";
+        let ns_id = NamespaceId(ns.into());
+        ryw_index(&ingest, ns, vec![ryw_doc("a", "timed words", "x")]);
+        flush_and_publish_namespace(&ingest, &ns_id).unwrap();
+        ryw_index(&ingest, ns, vec![ryw_doc("b", "timed words", "x")]);
+        let token = ingest.indexer.read_token(&ns_id).unwrap();
+        // Flushed locally, not published: the writer is a version ahead.
+        ingest.indexer.flush_namespace(&ns_id).unwrap();
+
+        let pending = query
+            .search_view(&ns_id, unindexed::Consistency::Strong, None)
+            .unwrap()
+            .unwrap();
+        assert!(pending.fallback.is_some());
+        assert!(
+            pending.publication_wait >= Duration::from_millis(100),
+            "waited {:?}",
+            pending.publication_wait
+        );
+        let eventual = query
+            .search_view(&ns_id, unindexed::Consistency::Eventual, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(eventual.publication_wait, Duration::ZERO);
+        // A read_after token that cannot be covered waits out the same
+        // limit and answers 503: that wait is observed too, and counted.
+        let Err(refused) = query.search_view_after(&ns_id, &token, None) else {
+            panic!("read_after past the wait must be refused");
+        };
+        assert!(refused.contains("read_snapshot_unavailable"), "{refused}");
+        let metrics = handle_metrics(&query, &HashMap::new());
+        assert!(
+            metrics.contains("kosha_strong_read_unavailable_total 1\n"),
+            "{metrics}"
+        );
+        assert!(
+            metrics.contains("kosha_strong_publication_wait_seconds_count 2\n"),
+            "{metrics}"
+        );
+        // Not under the 0.1 s bucket: it waited the 200 ms limit.
+        assert!(
+            metrics.contains("kosha_strong_publication_wait_seconds_bucket{le=\"0.1\"} 0\n"),
+            "{metrics}"
+        );
+
+        flush_and_publish_namespace(&ingest, &ns_id).unwrap();
+        let settled = query
+            .search_view(&ns_id, unindexed::Consistency::Strong, None)
+            .unwrap()
+            .unwrap();
+        assert!(settled.fallback.is_none());
+        // This node followed the publication within the view (one refresh,
+        // well inside the limit), so that much wait is recorded. Loose
+        // bound: only that it is not some unrelated, much longer interval.
+        assert!(
+            settled.publication_wait < Duration::from_secs(5),
+            "waited {:?}",
+            settled.publication_wait
+        );
+        let agreed = query
+            .search_view(&ns_id, unindexed::Consistency::Strong, None)
+            .unwrap()
+            .unwrap();
+        assert!(agreed.fallback.is_none());
+        assert_eq!(agreed.publication_wait, Duration::ZERO);
+
+        let metrics = handle_metrics(&query, &HashMap::new());
+        assert!(
+            metrics.contains("kosha_strong_read_fallbacks_total 1\n"),
+            "{metrics}"
+        );
+        // Four strong views observed, the refused read_after one included
+        // (the eventual one is not).
+        assert!(
+            metrics.contains("kosha_strong_publication_wait_seconds_count 4\n"),
+            "{metrics}"
         );
     }
 

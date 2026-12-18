@@ -127,19 +127,13 @@ impl S3WalBackend {
             },
             sse: self.sse.clone(),
         };
-        let size = data.len() as u64;
-        let r = self.call("put", async move {
+        self.call("put", async move {
             store
                 .put_bytes(&full, data, opts)
                 .await
                 .map(|_| ())
                 .map_err(|e| e.into_wal_error(conditional))
-        });
-        if r.is_ok() {
-            let _p = crate::instr_obs::s3_purpose(crate::instr_obs::S3Purpose::Wal);
-            crate::instr_obs::record_s3(true, crate::instr_obs::S3Purpose::Wal, 1, size);
-        }
-        r
+        })
     }
 }
 
@@ -155,18 +149,13 @@ impl WalObjectBackend for S3WalBackend {
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>, KoshaError> {
         let full = self.key(key);
         let store = Arc::clone(&self.store);
-        let r = self.call("get", async move {
+        self.call("get", async move {
             match store.get_bytes(&full, GetOptions::default()).await {
                 Ok(out) => Ok(Some(out.bytes)),
                 Err(ObjectStoreError::NotFound(_)) => Ok(None),
                 Err(e) => Err(e.into_wal_error(false)),
             }
-        });
-        if let Ok(Some(b)) = &r {
-            let _p = crate::instr_obs::s3_purpose(crate::instr_obs::S3Purpose::Wal);
-            crate::instr_obs::record_s3(false, crate::instr_obs::S3Purpose::Wal, 1, b.len() as u64);
-        }
-        r
+        })
     }
 
     fn list(&self, prefix: &str) -> Result<Vec<String>, KoshaError> {

@@ -55,9 +55,15 @@ plus `+Inf`.
 | `kosha_search_topk_ceiling_opens_total` | counter | none | Segment opens the ceiling pass made to read block summaries for query terms not yet in the per-manifest-version ceiling cache (`wand_ceiling_opens`). Near 0 once a namespace's common terms are cached; a steady rate means new terms or frequent manifest changes. Also counted for a search whose floor was poisoned and re-run without it, which records 0 in the four series above |
 | `kosha_knn_recall_samples_total` | counter | none | kNN searches re-run exactly in the background to measure recall (#805), at `KOSHA_RECALL_SAMPLE_RATE` (default 0, off) |
 | `kosha_ivf_builds_total` | counter | `outcome` | Namespace vector index builds (G4 step 1, `KOSHA_NAMESPACE_IVF`), `ok` or `error` |
-| `kosha_ivf_shadow_queries_total` | counter | `outcome` | kNN searches replayed on the namespace vector index in the background: `ok`, `error`, `dropped` (queue full) |
-| `kosha_ivf_shadow_hits_total` | counter | none | Served kNN hits the shadow probe also returned; `/ kosha_ivf_shadow_served_total` = shadow recall vs served |
-| `kosha_ivf_shadow_served_total` | counter | none | Served kNN hits compared by shadow probes |
+| `kosha_ivf_shadow_queries_total` | counter | `outcome` | kNN searches replayed on the namespace vector index in the background: `ok`, `error`, `dropped` (queue full, or a search was waiting for a scoring slot), `skipped` (over an I/O budget: nothing ran, see `kosha_ivf_shadow_skips_total`), `unsampled` (not picked by `KOSHA_IVF_SHADOW_SAMPLE_RATE`) |
+| `kosha_ivf_shadow_skips_total` | counter | `reason` | Shadow samples skipped whole. `index_too_large`: index bytes > `KOSHA_IVF_SHADOW_DISK_BYTES`. `query_budget`: the probe's missing cell files exceed the sample's fetch budget (transient: it warms, and the budget holds any one cell). `share`: the `KOSHA_IVF_SHADOW_IO_SHARE` wait after earlier samples has not passed (by time, not by query: unbiased). `disk`: the files do not fit beside current indexes' and pinned files. `not_local`: exact scoring needs segment vectors that are not whole on local disk |
+| `kosha_ivf_shadow_exact_queries_total` | counter | none | Shadow samples whose filter matched fewer documents than the probe would read in bytes (`matched x 4d <= entries x (12 + d) + rescored x 4d`), scored exactly from local vectors instead of probing |
+| `kosha_ivf_shadow_warmed_bytes_total` | counter | none | Index bytes fetched after a skipped probe (within both budgets), so later probes of the same cells fit |
+| `kosha_ivf_shadow_evicted_bytes_total` | counter | none | Local shadow index bytes deleted to make room. Only unpinned files of superseded index generations |
+| `kosha_ivf_shadow_hits_total` | counter | none | Served kNN hits the shadow index probe also returned, **probe samples only**; `/ kosha_ivf_shadow_served_total` = the index's recall vs served |
+| `kosha_ivf_shadow_exact_hits_total` | counter | none | Served kNN hits the exact-scored shadow samples also returned (selective filters; ~1 by construction, kept apart from the probe recall) |
+| `kosha_ivf_shadow_exact_served_total` | counter | none | Served kNN hits compared by exact-scored shadow samples |
+| `kosha_ivf_shadow_served_total` | counter | none | Served kNN hits compared by shadow index probes (probe samples only) |
 | `kosha_ivf_shadow_entries_scanned_total` | counter | none | Index entries shadow probes scanned |
 | `kosha_ivf_shadow_bytes_scanned_total` | counter | none | Index bytes shadow probes read (i8 entries + f32 rescore) |
 | `kosha_ivf_shadow_clusters_probed_total` | counter | none | Fine clusters shadow probes scanned |
@@ -333,114 +339,6 @@ caches regardless and only read per scrape.
 | `kosha_retention_bytes_expired_total` | counter | Approximate segment bytes expired by whole-segment retention policies |
 | `kosha_retention_oldest_retained_timestamp_seconds` | gauge | Oldest retained segment timestamp (epoch seconds) across namespaces with a retention policy |
 
-## Test-branch instrumentation (`perf/latency-instrumentation` only)
-
-Registered by `instr_metrics::InstrCollector`; not on main. No labels beyond the fixed sets shown.
-
-| Metric | Type | Description |
-| --- | --- | --- |
-| `kosha_compaction_rebase_aborts_total{reason}` | counter | Publishes that gave up rebasing: `remote_delete_in_compacted_segment`, `compacted_both_sides`, `retarget_failed`, `remote_older`, `attempts_exhausted`, `remote_manifest_missing` |
-| `kosha_compaction_rebase_carries_total` | counter | Rebases that carried remote deletes on locally compacted segments onto merge outputs (rc3) |
-| `kosha_compaction_rebase_carried_deletes_total` | counter | Remote deletes carried that way |
-| `kosha_search_hydration_sheds_total{reason}` | counter | Hydration-shed 429s: `search_hydration_limit` (retryable) / `query_exceeds_hydration_ceiling` (not) (RC7) |
-| `kosha_shed_namespace_registrations_total{outcome}` | counter | Shed searches offered as warm demand: `registered` / `deduped` (RC7) |
-| `kosha_doc_sidecar_refetches_total` | counter | Hydration passes that re-fetched a `doc_store.offsets` a cached reader lost to eviction (OS2) |
-| `kosha_doc_sidecar_refetched_segments_total` / `_refetched_bytes_total` | counter | Segments / bytes those passes re-fetched |
-| `kosha_doc_span_read_failures_total` | counter | Failed record-span reads of a sidecar (OS2) |
-| `kosha_segment_opens_total` | counter | Cold parsed-segment opens charged to the memory ledger |
-| `kosha_segment_open_charged_bytes_total{component}` | counter | Bytes `approx_segment_bytes` charged at open: `footer`, `inverted`, `tier_metadata`, `doc_store`, `filters`, `vectors` |
-| `kosha_query_ledger_live_bytes` | gauge | Ledger live bytes at scrape |
-| `kosha_query_ledger_reserved_bytes` | gauge | Ledger reserved bytes at scrape (compare with `kosha_process_resident_anon_bytes`) |
-| `kosha_query_ledger_active_searches` | gauge | Searches holding an admission permit |
-| `kosha_query_ledger_max_bytes` | gauge | Ledger watermark |
-| `kosha_query_ledger_lone_admits_total` | counter | Anti-starvation admits (alone, after eviction) |
-| `kosha_query_ledger_lone_admits_over_watermark_total` | counter | Lone admits that did not fit under the watermark |
-| `kosha_query_ledger_lone_admit_bytes_total` | counter | Sum of lone-admit estimates |
-| `kosha_query_segment_lazy_loads_total{file}` | counter | `inverted` / `doc_store` loaded on a cache hit after being skipped at open |
-| `kosha_query_segment_lazy_load_charged_bytes_total` | counter | Bytes those cache-hit lazy loads added to the ledger (RC4 recharge) |
-| `kosha_query_segment_vector_upgrades_total` | counter | kNN opens that enabled vectors on a cached lexical reader instead of reopening (OS1) |
-| `kosha_query_segment_vector_upgrade_bytes_total` | counter | Vector bytes those upgrades charged |
-| `kosha_query_ledger_lone_admits_unpinned_total` | counter | Over-watermark lone admits that pinned nothing (RC4) |
-| `kosha_query_ledger_lone_admits_unpinned_readers_total` | counter | Cached readers those admits left evictable |
-| `kosha_query_ledger_repins_total` | counter | Searches admitted after a wait that re-pinned their readers (RC4) |
-| `kosha_query_ledger_repin_rereserved_bytes_total` | counter | Bytes of readers evicted during the wait that were re-reserved |
-| `kosha_query_ledger_repin_timeouts_total` | counter | Re-reserves that hit the deadline (bytes then live, unreserved) |
-| `kosha_strong_read_publication_outcomes_total{outcome}` | counter | `immediate`, `caught_up`, `gave_up_writer_ahead`, `gave_up_writer_behind`, `gave_up_other`, `error` |
-| `kosha_strong_read_publication_wait_seconds` | histogram | Time a strong read spent resolving its view |
-
-Log lines (all prefixed `instr: event=`): `rebase_abort`, `rebase_refused`, `ledger_lone_admit`
-(over-watermark only), `segment_open_state` (every `KOSHA_INSTR_OPEN_STATE_LOG_SECS`, default 60,
-0 = off; top 5 namespaces by resident segment-cache bytes), `gc_run`, `gc_http`,
-`strong_read_gave_up` (inside the throttled consistency_fallback WARN).
-
-## Staging observability (`instr_obs`, `perf/latency-instrumentation` only)
-
-Registered by `instr_obs::ObsCollector`; not on main. Every label has a fixed value set, except
-`namespace`, which appears only on the three `kosha_instr_namespace_*` gauges and only for
-namespaces under `KOSHA_INSTR_NAMESPACE_PREFIX` (at most `KOSHA_INSTR_NAMESPACE_MAX`, default 20).
-No metric has a per-segment label.
-
-| Metric | Type | Labels | Meaning |
-| --- | --- | --- | --- |
-| `kosha_instr_memory_peak_bytes` | gauge | `what` | Highest value sampled (every `KOSHA_INSTR_PEAK_SAMPLE_MS`, default 250 ms) since the previous scrape. `what`: `process_resident`, `process_resident_anon`, `allocator_allocated`, `allocator_resident`, `ledger_live`, `ledger_reserved`, `ledger_live_plus_reserved`, `segment_cache`, `ledger_pinned_uncached` (ledger live minus segment cache: readers held only by running searches), `compaction_reserved`. Each scrape starts a new window, so with two scrapers each sees part of the peaks |
-| `kosha_instr_memory_high_water_bytes` | gauge | `what` | The same, since the process started |
-| `kosha_instr_memory_peak_samples_total` | counter | none | Samples taken |
-| `kosha_instr_segment_cache_entries` | gauge | none | Parsed segments in the segment cache |
-| `kosha_instr_segment_cache_policy_info` | gauge | `policy` | `lru` or `wtinylfu` (value 1) |
-| `kosha_instr_segment_cache_admissions_total` | counter | `outcome` | W-TinyLFU window candidates `admitted` / `rejected` (0 under LRU) |
-| `kosha_instr_segment_cache_rejected_in_use` / `kosha_instr_segment_cache_rejected_in_use_bytes` | gauge | none | Rejected candidates still read by a search, kept outside the budget, and their bytes |
-| `kosha_instr_filter_set_cache_lookups_total` | counter | `result` | Per-segment filter-set cache (`TrackedSegment::filter_sets`, ids/terms `DocSet` per clause): `hit` / `miss` |
-| `kosha_instr_filter_set_cache_inserted_bytes_total` | counter | none | Bytes inserted (bit words + key; ~1.5 MB per entry at 12.4M docs) |
-| `kosha_instr_filter_set_cache_clears_total` | counter | none | Whole-map clears at the 64-entry cap |
-| `kosha_instr_filter_set_cache_evicted_entries_total` / `kosha_instr_filter_set_cache_evicted_bytes_total` | counter | none | Entries and bytes those clears dropped |
-| `kosha_instr_filter_set_cache_bytes` / `kosha_instr_filter_set_cache_entries` | gauge | none | Held by open readers now (not charged to the memory ledger) |
-| `kosha_instr_term_maxima_cache_lookups_total` | counter | `result` | Term-maxima sidecar cache: `hit`, `miss` (read from local disk), `absent` (no usable local sidecar) |
-| `kosha_instr_term_maxima_cache_evictions_total` / `kosha_instr_term_maxima_cache_evicted_bytes_total` | counter | none | Evictions to stay within `KOSHA_TERM_MAXIMA_CACHE_BYTES` |
-| `kosha_instr_term_maxima_cache_rejected_too_large_total` | counter | none | Sidecars larger than the budget, not cached |
-| `kosha_instr_term_maxima_cache_bytes` / `kosha_instr_term_maxima_cache_entries` / `kosha_instr_term_maxima_cache_max_bytes` | gauge | none | Held now, and the budget |
-| `kosha_instr_warm_segments_total` | counter | `outcome` | Segment-cache warm-up: `opened`, `already_cached`, `incomplete`, `failed`, `backed_off` |
-| `kosha_instr_warm_segment_bytes_total` | counter | none | Bytes charged by warm-up opens |
-| `kosha_instr_warm_passes_total` | counter | none | File warm-up passes (boot, re-warm) |
-| `kosha_instr_warm_items_total` / `kosha_instr_warm_item_bytes_total` | counter | `outcome` | Planned items `warmed` (in budget) / `skipped` (over it), and bytes |
-| `kosha_instr_warm_fetched_files_total` / `kosha_instr_warm_fetched_bytes_total` | counter | none | Files warm-up downloaded |
-| `kosha_instr_layout_namespaces` | gauge | none | Namespaces with a manifest on this pod |
-| `kosha_instr_layout_l0_segments` / `kosha_instr_layout_l0_segments_max` | gauge | none | Level-0 segments, summed / of the namespace with most (0 with layout compaction off: every segment is `legacy`) |
-| `kosha_instr_layout_overlapping_pairs` | gauge | none | Pairs of segments in one sorted run (epoch, level >= 1) with overlapping key ranges (expected 0) |
-| `kosha_instr_compaction_backlog_segments` | gauge | none | Mergeable segments of namespaces that need compaction now (`needs_compaction`) |
-| `kosha_instr_namespace_segments` | gauge | `namespace`, `level` | Segments per level (`legacy`, `L0`, `L1`, ...) of prefix-matched namespaces |
-| `kosha_instr_namespace_overlapping_pairs` | gauge | `namespace` | Per prefix-matched namespace |
-| `kosha_instr_namespace_compaction_backlog_segments` | gauge | `namespace` | Per prefix-matched namespace |
-| `kosha_instr_search_segments_total` | counter | `outcome` | Segments of scored searches: `opened_cold`, `opened_cached`, `pruned_by_time` (manifest `time_bounds`), `pruned_by_key` (G3 key bounds or footer column stats), `pruned_by_bloom` (filter or term bloom), `pruned_knn`, `skipped_topk`, `skipped_unopened` (G5b/G5c), `no_filter_match`, `id_order`, `id_lookup`, `page` |
-| `kosha_instr_search_duration_seconds` | histogram | `kind`, `consistency` | Searches answered 200 by shape: `keyword`, `filter_only`, `knn`, `hybrid`, `id_page` (leading sort on `id`/`_id`), `get` (`ids` or `term(s)` on `id`/`_id`); `eventual` / `strong` |
-| `kosha_instr_time_to_searchable_seconds` | histogram | `path` | From the oldest change acknowledged on this pod (`write_ack`) or applied from the WAL on an indexer (`wal_apply`, WAL read lag not included) to the commit of the manifest publishing its flushed segment. A change acknowledged during a flush is counted from the flush's start |
-| `kosha_instr_compaction_group_duration_seconds` | histogram | `kind` | Merge wall time per compaction group: `plain`, `move`, `merge`, `rewrite` |
-| `kosha_instr_compaction_groups_total` | counter | `kind` | Groups that published |
-| `kosha_instr_compaction_groups_failed_total` | counter | none | Groups whose merge or publish failed, or merged nothing |
-| `kosha_instr_compaction_input_segments_total` / `kosha_instr_compaction_input_bytes_total` | counter | `kind` | Inputs of published groups |
-| `kosha_instr_compaction_output_segments_total` / `kosha_instr_compaction_output_bytes_total` | counter | `kind` | Outputs; `sum(output_bytes) / kosha_instr_flushed_segment_bytes_total` = write amplification |
-| `kosha_instr_compaction_job_duration_seconds` | histogram | none | One whole compaction job (pass) |
-| `kosha_instr_compaction_jobs_total` | counter | `outcome` | `ok` / `error` |
-| `kosha_instr_flushed_segment_bytes_total` / `kosha_instr_flushed_segments_total` | counter | none | Segments finalized by flushes on this pod and their bytes |
-| `kosha_instr_layout_rewrite_groups_total` / `kosha_instr_layout_rewrite_legacy_bytes_total` | counter | none | Groups that rewrote legacy segments, and legacy bytes |
-| `kosha_instr_layout_rewrite_duration_seconds` | histogram | none | Merge wall time of those groups |
-| `kosha_instr_g4_build_duration_seconds` | histogram | none | Namespace IVF (G4) builds, ok or failed |
-| `kosha_instr_g4_builds_total` | counter | none | Builds observed |
-| `kosha_instr_g4_build_spill_bytes_total` / `kosha_instr_g4_build_written_bytes_total` / `kosha_instr_g4_build_fetched_bytes_total` | counter | none | Sum of per-build peak spill, index bytes written, vector bytes fetched |
-| `kosha_instr_g4_build_rss_growth_bytes_total` | counter | none | Sum of (peak RSS during build - RSS at start) |
-| `kosha_instr_g4_build_max_spill_bytes` / `kosha_instr_g4_build_max_rss_bytes` | gauge | none | Largest single-build spill; highest RSS during any build |
-| `kosha_instr_in_progress` | gauge | `work` | Running now: `flush`, `merge`, `rewrite`, `g4_build`, `publish` |
-| `kosha_instr_s3_objects_total` / `kosha_instr_s3_bytes_total` | counter | `op`, `purpose` | Logical transfers through the storage wrappers (`op`: `get`, `put`; `purpose`: `hydrate`, `sidecar`, `term_maxima`, `page`, `postings_span`, `compaction_input`, `compaction_output`, `flush_upload`, `wal`, `warm`, `g4_build`, `other`). Not SDK attempts; `kosha_s3_requests_total` stays the costing series |
-
-Log lines (prefix `instr: event=`): `compaction_job` (one per group: ns, job, kind, level,
-layout_mode, outcome, planned_inputs, inputs, input_bytes, outputs, output_bytes, legacy_bytes,
-memory_reserved, memory_budget, admission_wait_ms, hydrate_ms, merge_ms, publish_ms,
-write_amp_group), `layout_rewrite` (groups with legacy inputs: legacy_bytes, merge_ms, mb_per_s),
-`g4_build` (outcome, wall/build/upload ms, docs, segments, peak_spill_bytes, bytes,
-fetched_vector_bytes, rss_start/end/peak_bytes). The `search timing:` line gains `kind=`,
-`consistency=`, `pruned_by_time/key/bloom=`, `wand_skipped_unopened=`, `wand_ceiling_summaries=`,
-`id_order_segments=`, `id_lookup_segments=`, `page_segments=` and the work in progress at log time
-(`wip_flushes`, `wip_merges`, `wip_rewrites`, `wip_g4_builds`, `wip_publishes`).
-
 ## Filtered-search segments (G3 learned-key evidence)
 
 | Metric | Type | Description |
@@ -451,8 +349,15 @@ fetched_vector_bytes, rss_start/end/peak_bytes). The `search timing:` line gains
 | `kosha_layout_keys_applied_total` | counter | Learned clustering keys this pod applied (only with `KOSHA_LAYOUT_COMPACTION` on, as every `kosha_layout_*` family) |
 | `kosha_layout_rewrite_bytes_total` | counter | Legacy segment bytes rewritten into the current layout epoch |
 | `kosha_layout_evaluations_total{outcome}` | counter | Learned-key evaluations by outcome (`apply`, `keep`, `no_evidence`, `no_margin`, `pending`, `dwell`, `debt`, `no_cost`, `no_payback`, `override`) |
-| `kosha_layout_compaction_jobs_total{kind}` | counter | Layout compaction groups by kind (`plain`, `move`, `merge`, `rewrite`) |
+| `kosha_layout_compaction_jobs_total{kind}` | counter | Layout compaction groups by kind (`plain`, `move`, `merge`, `rewrite`; with `KOSHA_LAYOUT_COMPACTION=bulk`: `tier`, `bulk`, `runs-merge`, `move`, `purge`, `rewrite`) |
 | `kosha_layout_compaction_written_bytes_total{kind}` | counter | Bytes those groups wrote; over flushed bytes, the measured write amplification |
+| `kosha_layout_bulk_flushed_bytes_total` | counter | `KOSHA_LAYOUT_COMPACTION=bulk` only, on the pod running compaction: flush bytes seen arriving in bulk-mode namespaces, each flush counted once when first seen (the write-amplification denominator; flushes merged away before a scheduler tick saw them are missed) |
+| `kosha_layout_bulk_write_amplification` | gauge | (`kosha_layout_bulk_flushed_bytes_total` + every `kosha_layout_compaction_written_bytes_total`) / flushed bytes, since the pod started |
+| `kosha_layout_bulk_unsorted_bytes{namespace}` | gauge | Level-0 (unsorted) bytes of a bulk-mode namespace at the last scheduler tick |
+| `kosha_layout_bulk_range_unsorted_bytes_max{namespace}` | gauge | Unsorted bytes of its largest key range (level-0 overlap component): what the size trigger compares with `KOSHA_LAYOUT_BULK_SIZE_BYTES` |
+| `kosha_layout_bulk_ranges{namespace}` | gauge | Key ranges (level-0 overlap components) waiting to be sorted |
+| `kosha_layout_bulk_generations{namespace}` | gauge | Sorted generations (levels >= 1): segments a key point filter opens at rest |
+| `kosha_layout_bulk_segments{namespace,level}` | gauge | Segments per level (`0` = unsorted runs). Namespaces not seen for an hour are dropped |
 | `kosha_layout_evidence_flushed_rows_total` | counter | Learner evidence rows this pod flushed to the control store (additive upserts) |
 | `kosha_layout_evidence_flush_failures_total` | counter | Evidence flushes that failed (deltas kept for the next flush) |
 | `kosha_layout_evidence_dropped_observations_total` | counter | Searches not recorded because the pod's pending map was full (more than 10,000 namespaces within one flush interval) |

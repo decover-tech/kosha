@@ -9,6 +9,7 @@ pub mod namespace_ivf;
 pub mod reorder;
 pub mod span_cache;
 mod span_filter;
+pub mod stream_input;
 pub mod term_maxima;
 mod token_filter;
 pub use inverted_prefix::{
@@ -185,6 +186,10 @@ pub struct SegmentWriter {
     /// from, by field name, one group per input (#253). See
     /// [`Self::seed_vector_postings`].
     vector_seeds: HashMap<String, Vec<SeedGroup>>,
+    /// Start centroids for a column built by
+    /// [`kosha_vector_spfresh::ClusterIndex::build_from_centroids`] (G2
+    /// clustered merges), by field name. See [`Self::seed_vector_centroids`].
+    vector_centroid_seeds: HashMap<String, CentroidSeed>,
     /// When a seeded column is rebuilt from scratch instead (#464). See
     /// [`VectorRebuildTrigger`].
     vector_rebuild_trigger: VectorRebuildTrigger,
@@ -346,6 +351,7 @@ impl SegmentWriter {
             vector_reassign_radius: vector_reassign_radius(),
             doc_vector_entries: Vec::new(),
             vector_seeds: HashMap::new(),
+            vector_centroid_seeds: HashMap::new(),
             vector_rebuild_trigger: VectorRebuildTrigger::from_env(),
             record_radius_reference: false,
             vector_index_builds: Arc::new(Mutex::new(Vec::new())),
@@ -674,6 +680,22 @@ impl SegmentWriter {
                 postings: postings.into_iter().collect(),
                 reference,
             });
+    }
+
+    /// Build `field`'s index from start centroids instead of from its
+    /// inputs' posting memberships (`KOSHA_VECTOR_COMPACTION=centroids`):
+    /// every
+    /// vector goes to its exact nearest of `start`, then the build's own
+    /// refinement rounds and a rebalance
+    /// ([`kosha_vector_spfresh::ClusterIndex::build_from_centroids`]).
+    /// `covered` is how many of the column's vectors the inputs that gave
+    /// `start` hold; under half of the column, or no start centroid, the
+    /// column is built as without this call (membership seeds from
+    /// [`Self::seed_vector_postings`] if any, else from scratch). Otherwise
+    /// it takes precedence over those seeds.
+    pub fn seed_vector_centroids(&mut self, field: &str, start: Vec<Vec<f32>>, covered: usize) {
+        self.vector_centroid_seeds
+            .insert(field.to_string(), CentroidSeed { start, covered });
     }
 
     /// Override when seeded vector columns are rebuilt from scratch
@@ -1943,6 +1965,9 @@ impl SegmentWriter {
             };
             let metric = self.distance_metric_for(&column.name);
             let seeds = self.vector_seeds.get(&column.name);
+            // Moved, not cloned: the start set is only read by this build.
+            let centroid_seed = self.vector_centroid_seeds.remove(&column.name);
+            let has_centroid_seed = centroid_seed.is_some();
             let mut meta = VectorFieldMeta {
                 name: column.name.clone(),
                 dim: column.dim as u32,
@@ -1959,29 +1984,36 @@ impl SegmentWriter {
                 radius_reference: None,
                 distance_metric: metric,
             };
+            let build_started = std::time::Instant::now();
             let (offsets_bytes, build) = self.write_streamed(&meta.idx_file(), |out| {
                 Self::encode_vector_column(
                     column.vectors,
                     seeds,
+                    centroid_seed,
                     quantization,
                     write_version,
                     metric,
                     self.vector_rebuild_trigger,
                     self.vector_reassign_radius,
                     self.profile_vector_compaction,
+                    // Compaction outputs only (logged on the compaction
+                    // line); a flush skips the extra pass.
+                    self.record_radius_reference || seeds.is_some() || has_centroid_seed,
                     out,
                 )
             })?;
             // Compaction outputs only: a flush segment's footer stays as it
             // was before #464.
-            meta.radius_reference = (self.record_radius_reference || seeds.is_some())
-                .then_some(build.radius_reference)
-                .flatten();
+            meta.radius_reference =
+                (self.record_radius_reference || seeds.is_some() || has_centroid_seed)
+                    .then_some(build.radius_reference)
+                    .flatten();
             self.vector_index_builds
                 .lock()
                 .unwrap()
                 .push(VectorIndexBuild {
                     field: column.name,
+                    build_ms: build_started.elapsed().as_millis() as u64,
                     ..build
                 });
             self.backend.write(&meta.offsets_file(), &offsets_bytes)?;
@@ -2005,12 +2037,14 @@ impl SegmentWriter {
     fn encode_vector_column(
         mut column: Vec<(u32, Vec<f32>)>,
         seeds: Option<&Vec<SeedGroup>>,
+        centroid_seed: Option<CentroidSeed>,
         quantization: VectorQuantization,
         write_version: u32,
         metric: DistanceMetric,
         trigger: VectorRebuildTrigger,
         reassign_radius: Option<usize>,
         profile_compaction: bool,
+        measure_cohesion: bool,
         idx_out: &mut impl Write,
     ) -> Result<(Vec<u8>, VectorIndexBuild), KoshaError> {
         let dim = column[0].1.len();
@@ -2030,8 +2064,29 @@ impl SegmentWriter {
         }
         let mut config = vector_cluster_config_with(dim, reassign_radius);
         config.metric = spfresh_metric(metric);
+        // Start centroids replace membership seeding when they cover at
+        // least half the column; otherwise the membership seeds (if any)
+        // or a from-scratch build, as without them.
+        let centroid_seed = centroid_seed
+            .filter(|c| !c.start.is_empty() && c.covered * 2 >= len)
+            .map(|c| c.start);
+        let centroid_built = match centroid_seed {
+            Some(start) => {
+                let n_start = start.len();
+                let rounds = config.build_refine_rounds;
+                let index = kosha_vector_spfresh::ClusterIndex::build_from_centroids(
+                    std::mem::take(&mut column),
+                    start,
+                    rounds,
+                    config.clone(),
+                )
+                .map_err(vector_index_build_error)?;
+                Some((index.into_snapshot(), n_start))
+            }
+            None => None,
+        };
         let seeded = match seeds {
-            Some(seeds) if !seeds.is_empty() => {
+            Some(seeds) if !seeds.is_empty() && centroid_built.is_none() => {
                 seed_cluster_index(&mut column, seeds, config.clone())?
             }
             _ => None,
@@ -2040,8 +2095,19 @@ impl SegmentWriter {
             kosha_vector_spfresh::ClusterIndex::build_owned(vectors, config)
                 .map_err(vector_index_build_error)
         };
-        let (mut postings, mut build) = match seeded {
-            Some((index, mut build)) => {
+        let (mut postings, mut build) = match (centroid_built, seeded) {
+            (Some((postings, start_centroids)), _) => {
+                let fresh = radius_profile(&postings, len);
+                let build = VectorIndexBuild {
+                    start_centroids,
+                    radius_p50: fresh.p50,
+                    radius_p90: fresh.p90,
+                    radius_reference: Some(fresh),
+                    ..VectorIndexBuild::default()
+                };
+                (postings, build)
+            }
+            (None, Some((index, mut build))) => {
                 let postings = index.into_snapshot();
                 build.measure_staleness(&postings, len);
                 match trigger.evaluate(&build) {
@@ -2064,7 +2130,7 @@ impl SegmentWriter {
                     }
                 }
             }
-            None => {
+            (None, None) => {
                 let postings = build_from_scratch(column, config)?.into_snapshot();
                 let fresh = radius_profile(&postings, len);
                 let build = VectorIndexBuild {
@@ -2077,6 +2143,9 @@ impl SegmentWriter {
             }
         };
         build.postings = postings.len();
+        if measure_cohesion {
+            build.cohesion = posting_cohesion(&postings);
+        }
         build.imbalance_factor = kosha_vector_spfresh::posting_imbalance_factor(
             postings.iter().map(|p| p.entries.len()),
         );
@@ -2297,6 +2366,13 @@ pub struct VectorSeedPosting {
     pub dropped: usize,
 }
 
+/// Start centroids for one column ([`SegmentWriter::seed_vector_centroids`]).
+#[derive(Debug, Clone, Default)]
+struct CentroidSeed {
+    start: Vec<Vec<f32>>,
+    covered: usize,
+}
+
 /// One compaction input's seeds for a column, with the radius reference
 /// its column carried (see
 /// [`SegmentWriter::seed_vector_postings_with_reference`]).
@@ -2370,6 +2446,54 @@ pub struct VectorIndexBuild {
     /// from scratch; the signals above are the discarded build's (radii
     /// excepted).
     pub rebuild: Option<VectorRebuildReason>,
+    /// Built from start centroids (`KOSHA_VECTOR_COMPACTION=centroids`):
+    /// how many were given. 0 = not that path.
+    pub start_centroids: usize,
+    /// Partition-purity proxy: mean cosine similarity of every vector to
+    /// its posting's centroid (higher = tighter postings). Cheap (one dot
+    /// per vector); ranks builds of the same data, not across corpora.
+    /// Measured on compaction outputs only (0 on a flush).
+    pub cohesion: f32,
+    /// Wall time of the column's index build and encode, single thread
+    /// (milliseconds).
+    pub build_ms: u64,
+}
+
+impl VectorIndexBuild {
+    /// How the column was built: `centroids`, `lire`, `rebuild` (a
+    /// discarded LIRE build) or `scratch`.
+    pub fn path(&self) -> &'static str {
+        if self.start_centroids > 0 {
+            "centroids"
+        } else if self.lire {
+            "lire"
+        } else if self.rebuild.is_some() {
+            "rebuild"
+        } else {
+            "scratch"
+        }
+    }
+}
+
+/// [`VectorIndexBuild::cohesion`] of `postings`.
+fn posting_cohesion(postings: &[kosha_vector_spfresh::PostingSnapshot]) -> f32 {
+    let (mut sum, mut n) = (0.0f64, 0usize);
+    for p in postings {
+        let mut c = p.centroid.clone();
+        kosha_vector_spfresh::normalize_in_place(&mut c);
+        for (_, v) in &p.entries {
+            let norm = kosha_vector_spfresh::dot(v, v).sqrt();
+            if norm > 0.0 {
+                sum += (kosha_vector_spfresh::dot(v, &c) / norm) as f64;
+                n += 1;
+            }
+        }
+    }
+    if n == 0 {
+        0.0
+    } else {
+        (sum / n as f64) as f32
+    }
 }
 
 /// #463 baseline: unchanged membership is not proof of byte-for-byte reuse.
@@ -2640,13 +2764,17 @@ pub const LIRE_ADOPT_MIN_VECTORS: usize = 1024;
 /// How compaction builds a merged segment's vector indexes (#253):
 /// `KOSHA_VECTOR_COMPACTION=lire` (the default) seeds each column from its
 /// inputs' postings and repairs them with LIRE; `rebuild` clusters every
-/// vector from scratch, as before. Either way the output is the same
-/// on-disk format every reader already reads.
+/// vector from scratch, as before; `centroids` (opt-in) starts from the
+/// inputs' centroids and assigns every vector to its exact nearest one
+/// ([`SegmentWriter::seed_vector_centroids`]), falling back to `lire` when
+/// the inputs large enough to offer centroids hold under half the column.
+/// Every mode writes the same on-disk format every reader already reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VectorCompactionMode {
     #[default]
     Lire,
     Rebuild,
+    Centroids,
 }
 
 impl VectorCompactionMode {
@@ -2660,8 +2788,11 @@ impl VectorCompactionMode {
         match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
             None | Some("") | Some("lire") => Self::Lire,
             Some("rebuild") => Self::Rebuild,
+            Some("centroids") => Self::Centroids,
             Some(other) => {
-                eprintln!("WARN: KOSHA_VECTOR_COMPACTION={other} not lire|rebuild — using lire");
+                eprintln!(
+                    "WARN: KOSHA_VECTOR_COMPACTION={other} not lire|rebuild|centroids — using lire"
+                );
                 Self::Lire
             }
         }
@@ -4683,11 +4814,13 @@ mod vector_index_v2_tests {
             let (old_offsets, _) = SegmentWriter::encode_vector_column(
                 column.clone(),
                 None,
+                None,
                 quantization,
                 4,
                 DistanceMetric::Cosine,
                 VectorRebuildTrigger::default(),
                 None,
+                false,
                 false,
                 &mut std::io::sink(),
             )
@@ -4696,11 +4829,13 @@ mod vector_index_v2_tests {
             let (new_offsets, _) = SegmentWriter::encode_vector_column(
                 column.clone(),
                 None,
+                None,
                 quantization,
                 5,
                 DistanceMetric::Cosine,
                 VectorRebuildTrigger::default(),
                 None,
+                false,
                 false,
                 &mut idx,
             )
@@ -6615,8 +6750,15 @@ impl DocVectors {
     /// [`Self::visit_field_vectors`] reading each of
     /// [`Self::field_vector_ranges`] from the sparse span cache instead of
     /// the whole file (#245). Same vectors, same order, same arithmetic for
-    /// the caller. `Err` when a range is not cached (never fetched, or
-    /// evicted since).
+    /// the caller. `Err` when a range is in neither the span cache nor a
+    /// complete whole file (never fetched, or evicted since).
+    ///
+    /// A range `spans` does not serve is looked up again through
+    /// [`span_cache::read_local_range_reusing`] (whole file, a fresh
+    /// listing, whole file again): the doc-store promoter can land the
+    /// whole file and drop these spans after `spans` was listed, or before
+    /// it was. Without that look the read failed and exact kNN fell back
+    /// to the vector postings — a 503 on a quantized column.
     pub fn visit_field_vectors_cached(
         &self,
         spans: &span_cache::SpanIndex,
@@ -6625,13 +6767,26 @@ impl DocVectors {
         visit: impl FnMut(u32, &[f32]),
     ) -> Result<usize, KoshaError> {
         let plan = self.field_vector_runs(field, doc_seqs);
+        // Listed at most once for all the runs that miss, not per run.
+        let mut fresh: Option<span_cache::SpanIndex> = None;
         self.visit_runs(&plan, visit, |start, end, buf| {
-            *buf = spans.read(start, end).ok_or_else(|| {
-                KoshaError::NotFound(format!(
-                    "{DOC_VECTORS_FILE} bytes {start}..{end} are not cached in segment {:?}",
-                    self.segment_dir
-                ))
-            })?;
+            *buf = match spans.read(start, end) {
+                Some(bytes) => bytes,
+                None => span_cache::read_local_range_reusing(
+                    &self.segment_dir,
+                    DOC_VECTORS_FILE,
+                    self.file_len,
+                    start,
+                    end - start,
+                    &mut fresh,
+                )
+                .ok_or_else(|| {
+                    KoshaError::NotFound(format!(
+                        "{DOC_VECTORS_FILE} bytes {start}..{end} are not cached in segment {:?}",
+                        self.segment_dir
+                    ))
+                })?,
+            };
             Ok(())
         })
     }
@@ -6979,6 +7134,12 @@ fn cosine_against_unit_query(unit_q: &[f32], v: &[f32]) -> f64 {
         return 0.0;
     }
     (d / nv).clamp(-1.0, 1.0) as f64
+}
+
+/// Target posting size of a vector column's clustered index (members per
+/// posting the build aims for).
+pub fn vector_target_posting_size(dim: usize) -> usize {
+    vector_cluster_config_with(dim.max(1), None).target_posting_size
 }
 
 /// The clustering config every vector column's index is built with, as
@@ -10330,6 +10491,15 @@ impl DocIndex {
         Some((start, end))
     }
 
+    /// `doc_seq`'s record as `(offset, length)` in `doc_store.bin`, for
+    /// every reader of one record (the one place that knows how entries
+    /// are held).
+    fn record_span(&self, doc_seq: u32) -> Result<Option<(u64, u64)>, KoshaError> {
+        Ok(self
+            .span(doc_seq as usize)?
+            .map(|(offset, length)| (offset, u64::from(length))))
+    }
+
     fn id(&self, doc_seq: usize) -> Option<&str> {
         let (start, end) = self.id_range(doc_seq)?;
         match &self.ids {
@@ -10465,8 +10635,9 @@ pub struct DocMetaRef<'a> {
 /// Columnar segments (#244, `Footer::filter_columns` is `Some`) follow the
 /// same rule per file: `filters.toc` and each `filters-NNN.col` is cached
 /// only once a read found it present. A query node hydrates only the
-/// columns its queries touch, so [`Self::store_for`] adds columns to the
-/// cached compatibility [`FilterStore`] as they land.
+/// columns its queries touch, so columns are decoded and cached one at a
+/// time as they land; the row-shaped [`FilterStore`] is built per call
+/// and never kept (see [`Self::store_for`]).
 ///
 /// A filter file the footer says exists but that is not on local disk
 /// (never hydrated, or evicted from the disk cache) is an error, never "no
@@ -10489,10 +10660,10 @@ struct FilterState {
     legacy: Option<Arc<FilterStore>>,
     /// Columnar: parsed `filters.toc`, once seen present.
     toc: Option<Arc<filter_columns::FiltersToc>>,
-    /// Columnar: the compatibility store built from the columns loaded so
-    /// far, and their ids.
-    merged: Arc<FilterStore>,
-    merged_ids: std::collections::BTreeSet<u32>,
+    /// Columnar: how many times [`LazyFilters::store_for`] built a row
+    /// store. No query path should (OS5); see
+    /// [`SegmentReader::columnar_row_store_builds`].
+    columnar_row_store_builds: u64,
     /// `filter_column` cache, by column id (columnar) or `(name, kind)`
     /// position in the legacy store.
     columns: HashMap<(String, kosha_core::FilterColumnKind), Arc<filter_columns::FilterColumn>>,
@@ -10597,72 +10768,141 @@ impl LazyFilters {
         filter_columns::decode_column(&bytes, meta.kind, self.doc_count, &what)
     }
 
-    /// The compatibility [`FilterStore`] holding at least every column
-    /// named in `fields` (all columns for `None`); an error when one of
-    /// them is not local. Legacy segments ignore `fields`: `filters.bin`
-    /// holds every column.
+    /// The compatibility [`FilterStore`] holding every column named in
+    /// `fields` (all columns for `None`); an error when one of them is not
+    /// local. Legacy segments ignore `fields`: `filters.bin` holds every
+    /// column, parsed once and shared.
+    ///
+    /// A columnar segment builds the store per call and keeps nothing: row
+    /// form holds a `(u32, String)` per entry, ~35-50 B against about a
+    /// byte on disk, and the segment cache's ledger does not charge it
+    /// (OS5). A column already decoded for filter evaluation
+    /// ([`Self::column`]) is reused; any other is decoded for this call
+    /// only and dropped once appended, so building the store adds nothing
+    /// to the reader's cache. No query path reads this on a columnar
+    /// segment (`rank_by` reads the candidates' rows of the cached columns,
+    /// sorts and aggregations read the columns); admin rewrites and tests do.
     fn store_for(
         &self,
         fields: Option<&std::collections::BTreeSet<String>>,
     ) -> Result<Arc<FilterStore>, KoshaError> {
-        let mut state = self.state.lock().unwrap();
-        if !self.columnar {
-            return self.legacy(&mut state);
-        }
-        let toc = self.toc(&mut state)?;
-        let wanted: Vec<&kosha_core::FilterColumnMeta> = toc
+        let toc = {
+            let mut state = self.state.lock().unwrap();
+            if !self.columnar {
+                return self.legacy(&mut state);
+            }
+            let toc = self.toc(&mut state)?;
+            state.columnar_row_store_builds += 1;
+            toc
+        };
+        let mut store = FilterStore::default();
+        let mut pack_handle: Option<(fs::File, u64)> = None;
+        for meta in toc
             .columns
             .iter()
-            .filter(|c| !state.merged_ids.contains(&c.id))
             .filter(|c| fields.is_none_or(|f| f.contains(&c.name)))
-            .collect();
-        if wanted.is_empty() {
-            return Ok(Arc::clone(&state.merged));
+        {
+            self.column_uncached(meta, &mut pack_handle)?
+                .append_to(&meta.name, &mut store);
         }
-        let mut pack_handle: Option<(fs::File, u64)> = None;
-        let mut loaded = Vec::with_capacity(wanted.len());
-        for meta in wanted {
-            let col = if let Some(offset) = meta.pack_offset {
-                let what = format!(
-                    "{}/{} ({:?})",
-                    self.segment_dir.display(),
-                    kosha_core::FILTERS_PACK_FILE,
-                    meta.name
-                );
-                if pack_handle.is_none() {
-                    let path = self.segment_dir.join(kosha_core::FILTERS_PACK_FILE);
-                    let file = match fs::File::open(&path) {
-                        Ok(f) => f,
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                            return Err(self.not_local(kosha_core::FILTERS_PACK_FILE));
-                        }
-                        Err(e) => return Err(e.into()),
-                    };
-                    let len = file.metadata()?.len();
-                    if len == 0 {
-                        return Err(self.not_local(kosha_core::FILTERS_PACK_FILE));
-                    }
-                    pack_handle = Some((file, len));
+        Ok(Arc::new(store))
+    }
+
+    /// `meta`'s column for a one-off read: the decode cache's copy when
+    /// filter evaluation already holds it, otherwise decoded now and *not*
+    /// cached, so the caller's drop frees it. `pack_handle` keeps one open
+    /// `filters.pack` handle across the calls of one pass.
+    fn column_uncached(
+        &self,
+        meta: &kosha_core::FilterColumnMeta,
+        pack_handle: &mut Option<(fs::File, u64)>,
+    ) -> Result<Arc<filter_columns::FilterColumn>, KoshaError> {
+        let cached = self
+            .state
+            .lock()
+            .unwrap()
+            .columns
+            .get(&(meta.name.clone(), meta.kind))
+            .cloned();
+        if let Some(column) = cached {
+            return Ok(column);
+        }
+        let Some(offset) = meta.pack_offset else {
+            return Ok(Arc::new(self.read_column(meta)?));
+        };
+        let what = format!(
+            "{}/{} ({:?})",
+            self.segment_dir.display(),
+            kosha_core::FILTERS_PACK_FILE,
+            meta.name
+        );
+        if pack_handle.is_none() {
+            let path = self.segment_dir.join(kosha_core::FILTERS_PACK_FILE);
+            let file = match fs::File::open(&path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(self.not_local(kosha_core::FILTERS_PACK_FILE));
                 }
-                let (file, file_len) = pack_handle.as_mut().unwrap();
-                let bytes = filter_columns::read_range_from_file(
-                    file, *file_len, offset, meta.bytes, &what,
-                )?;
-                filter_columns::decode_column(&bytes, meta.kind, self.doc_count, &what)?
-            } else {
-                self.read_column(meta)?
+                Err(e) => return Err(e.into()),
             };
-            loaded.push((meta, col));
+            let len = file.metadata()?.len();
+            if len == 0 {
+                return Err(self.not_local(kosha_core::FILTERS_PACK_FILE));
+            }
+            *pack_handle = Some((file, len));
         }
-        // Copy-on-grow: readers holding the previous Arc keep it. Rare —
-        // only when a query touches a column this segment has not loaded.
-        let mut store = (*state.merged).clone();
-        for (meta, column) in loaded {
-            column.append_to(&meta.name, &mut store);
-            state.merged_ids.insert(meta.id);
+        let (file, file_len) = pack_handle.as_mut().unwrap();
+        let bytes =
+            filter_columns::read_range_from_file(file, *file_len, offset, meta.bytes, &what)?;
+        Ok(Arc::new(filter_columns::decode_column(
+            &bytes,
+            meta.kind,
+            self.doc_count,
+            &what,
+        )?))
+    }
+
+    /// Columnar only: every string column's filter bloom, read straight
+    /// from the columns one at a time. The bloom is a function of the set
+    /// of values ([`kosha_core::build_filter_bloom`]), which is the column's
+    /// dictionary terms that some entry uses, so no row is materialised:
+    /// the peak is one decoded column plus its distinct terms, where the
+    /// row store this replaces held every column's `(u32, String)` per
+    /// entry at once (~34 B/entry; ~100 MB for 10 columns x 284K docs).
+    /// Numeric columns are not read (they have no bloom). A string column
+    /// that is not local is an error, as with the row store: a rebuilt
+    /// bloom must not silently drop a field.
+    fn string_column_blooms(&self) -> Result<HashMap<String, kosha_core::BloomFilter>, KoshaError> {
+        let toc = {
+            let mut state = self.state.lock().unwrap();
+            self.toc(&mut state)?
+        };
+        let mut out = HashMap::new();
+        let mut pack_handle: Option<(fs::File, u64)> = None;
+        for meta in toc
+            .columns
+            .iter()
+            .filter(|c| c.kind == kosha_core::FilterColumnKind::String)
+        {
+            let column = self.column_uncached(meta, &mut pack_handle)?;
+            let filter_columns::FilterColumn::String(c) = &*column else {
+                continue;
+            };
+            // Only terms some entry uses: the row store held exactly those.
+            let mut used = vec![false; c.term_count()];
+            for ord in c.ords().iter() {
+                used[ord as usize] = true;
+            }
+            let terms = used
+                .iter()
+                .enumerate()
+                .filter(|(_, &u)| u)
+                .map(|(ord, _)| c.term(ord as u32));
+            if let Some(bloom) = kosha_core::build_filter_bloom(terms) {
+                out.insert(meta.name.clone(), bloom);
+            }
         }
-        state.merged = Arc::new(store);
-        Ok(Arc::clone(&state.merged))
+        Ok(out)
     }
 
     /// `name`'s column of `kind` when an earlier call already decoded it;
@@ -12402,11 +12642,11 @@ pub struct SegmentReader {
     /// Per-field document lengths decoded from the norms lists (#249),
     /// dense by doc_seq, for the fields queries have asked about.
     field_lengths: Mutex<HashMap<String, Arc<Vec<u32>>>>,
+    /// Whether [`Self::doc_span`] has logged a sidecar read failure.
+    doc_span_failure_logged: AtomicBool,
     /// Bytes of `field_lengths` reported to `postings_account` (4 per
     /// document per field kept), released when the reader drops (RC4).
     field_lengths_bytes: AtomicU64,
-    /// Whether [`Self::doc_span`] has logged a sidecar read failure.
-    doc_span_failure_logged: AtomicBool,
     /// i8 columns rescore their best `k * vector_rescore_factor` probe
     /// candidates at full precision (#210); `0` disables. See
     /// [`vector_rescore_factor`].
@@ -12936,15 +13176,29 @@ impl SegmentReader {
                 self.segment_dir
             ))
         };
-        let dv = match DocVectors::open(path) {
+        let not_found = |e: &KoshaError| match e {
+            KoshaError::Io(io) => io.kind() == std::io::ErrorKind::NotFound,
+            _ => false,
+        };
+        let dv = match DocVectors::open(path.clone()) {
             Ok(dv) => dv,
             // No whole file: the header may be in the sparse span cache
             // (#245), fetched by a ranged read for page materialization.
-            Err(KoshaError::Io(io)) if io.kind() == std::io::ErrorKind::NotFound => {
-                let prefix = span_cache::SpanIndex::load(&self.segment_dir, DOC_VECTORS_FILE)
-                    .read_prefix()
-                    .ok_or_else(missing)?;
-                DocVectors::from_prefix(self.segment_dir.clone(), &prefix)?.ok_or_else(missing)?
+            Err(e) if not_found(&e) => {
+                match span_cache::SpanIndex::load(&self.segment_dir, DOC_VECTORS_FILE).read_prefix()
+                {
+                    Some(prefix) => DocVectors::from_prefix(self.segment_dir.clone(), &prefix)?
+                        .ok_or_else(missing)?,
+                    // The doc-store promoter can land the whole file and
+                    // drop the header span between the two looks (as
+                    // `span_cache::read_local_range` allows for): look at
+                    // the whole file once more.
+                    None => match DocVectors::open(path) {
+                        Ok(dv) => dv,
+                        Err(e) if not_found(&e) => return Err(missing()),
+                        Err(other) => return Err(other),
+                    },
+                }
             }
             Err(other) => return Err(other),
         };
@@ -12966,6 +13220,24 @@ impl SegmentReader {
             .into_iter()
             .find(|(name, _)| *name == field)
             .map(|(_, vector)| vector))
+    }
+
+    /// [`DocVectors::visit_field_vectors`] over this segment's cached
+    /// sidecar header, only when the whole `doc_vectors.bin` is on local
+    /// disk: `Ok(None)` otherwise (inline vectors, or a file that is not
+    /// local). Never fetches, so a background reader (the namespace index
+    /// shadow) cannot add object-store traffic or cache churn through it.
+    pub fn visit_local_field_vectors(
+        &self,
+        field: &str,
+        doc_seqs: &[u32],
+        visit: impl FnMut(u32, &[f32]),
+    ) -> Result<Option<usize>, KoshaError> {
+        if !self.footer.doc_vectors || !self.segment_dir.join(DOC_VECTORS_FILE).is_file() {
+            return Ok(None);
+        }
+        let dv = self.doc_vectors()?;
+        dv.visit_field_vectors(field, doc_seqs, visit).map(Some)
     }
 
     /// The sidecar header if it is available locally (whole file or cached
@@ -14900,13 +15172,24 @@ impl SegmentReader {
             }
             let ranges: Vec<(u64, u64)> = spans.iter().map(|&(_, span)| span).collect();
             let bytes = local.read_many(&ranges);
+            // Whether the whole file landed after `whole_local` was
+            // decided: checked on each range the listing does not cover
+            // until it has (a `stat` each), then remembered.
+            let mut landed = false;
             for ((doc_seq, (start, end)), buf) in spans.into_iter().zip(bytes) {
                 // A span evicted between the listing and the read (its
                 // whole file may have been promoted meanwhile): the
-                // per-document read checks both. A span never cached is
-                // just unavailable, with no further listing.
+                // per-document read checks both. So does a range the
+                // listing never covered once the whole file has landed (the
+                // promoter dropped the spans before the listing). Otherwise
+                // a span never cached is just unavailable, with no further
+                // listing.
                 let buf = buf.or_else(|| {
-                    if !local.covers(start, end) {
+                    if !local.covers(start, end) && !landed {
+                        landed = fs::metadata(&whole)
+                            .is_ok_and(|m| m.is_file() && m.len() == dv.file_len());
+                    }
+                    if !local.covers(start, end) && !landed {
                         return None;
                     }
                     span_cache::read_local_range(
@@ -15001,7 +15284,9 @@ impl SegmentReader {
                 source: ExactKnnSource::Sidecar,
             }));
         }
-        if let Some(result) = self.knn_exact_from_sidecar(field, query, k, candidates, fetch) {
+        if let Some(result) =
+            self.knn_exact_from_sidecar(field, query, k, candidates, vi.quantized, fetch)
+        {
             return Some(Ok(result));
         }
         // No usable sidecar: every posting, filtered while it is scored.
@@ -15048,14 +15333,16 @@ impl SegmentReader {
     /// index) to answer exactly.
     ///
     /// `None` sends the caller to the postings: the segment stores vectors
-    /// inline, the sidecar holds no `field`, its header is not local, or a
-    /// read failed (logged).
+    /// inline, the sidecar holds no `field`, its header is not local (and,
+    /// for a `quantized` column, could not be fetched), or a read failed
+    /// (logged).
     fn knn_exact_from_sidecar(
         &self,
         field: &str,
         query: &[f32],
         k: usize,
         candidates: &[u32],
+        quantized: bool,
         fetch: Option<VectorSpanFetch<'_>>,
     ) -> Option<ExactKnnResult> {
         if !self.footer.doc_vectors {
@@ -15074,12 +15361,27 @@ impl SegmentReader {
                 }
             }
         } else {
-            match self.local_doc_vectors() {
+            let on_demand = || {
+                // A quantized column's postings hold estimates, not exact
+                // scores, so the caller cannot use them (the query layer
+                // fails the segment): fetch the header now rather than
+                // give up. Only when the footer lists the columns, so the
+                // estimate bounds the header and the span fetched from 0
+                // holds all of it (the server takes any span from 0 as the
+                // header).
+                let fetch = fetch.filter(|_| quantized && self.footer.vector_fields.is_some())?;
+                let len = doc_vectors_header_estimate(&self.footer);
+                // Held until the header is parsed (and cached in memory).
+                let _held = fetch(&self.segment_dir, DOC_VECTORS_FILE, &[(0, len)]);
+                self.local_doc_vectors()
+            };
+            match self.local_doc_vectors().or_else(on_demand) {
                 Some(dv) => dv,
                 None => {
                     // Rare: the scoring hydration fetches the header for a
                     // filtered kNN (best-effort), so this is a shed or
-                    // failed fetch, or a caller without hydration.
+                    // failed fetch (on demand too, for a quantized column),
+                    // or a caller without hydration.
                     eprintln!(
                         "WARN: exact kNN on '{field}' in {}: {DOC_VECTORS_FILE} header not local \
                          (not hydrated, or its fetch failed) — scoring all {} vector postings \
@@ -15626,8 +15928,8 @@ impl SegmentReader {
     /// The compatibility store with at least the columns named in
     /// `fields` (#244) — see `SearchQuery::filter_column_fields`. On a
     /// columnar segment this reads only those columns, which is all a
-    /// query node hydrated for the query; a legacy segment returns all of
-    /// `filters.bin`. Columns loaded by earlier calls stay in the store.
+    /// query node hydrated for the query, and builds a store the reader
+    /// does not keep; a legacy segment returns all of `filters.bin`.
     pub fn filter_store_for(
         &self,
         fields: &std::collections::BTreeSet<String>,
@@ -15635,11 +15937,13 @@ impl SegmentReader {
         self.filters.store_for(Some(fields))
     }
 
-    /// How many columns of a columnar segment have been merged into the
-    /// row-shaped compatibility store ([`Self::filter_store_for`]); `0` for
-    /// a legacy segment. Diagnostics and tests.
-    pub fn merged_filter_store_columns(&self) -> usize {
-        self.filters.state.lock().unwrap().merged_ids.len()
+    /// How many times a row-shaped [`FilterStore`] was built from this
+    /// columnar segment's columns ([`Self::filter_store_for`] /
+    /// [`Self::try_filter_store`]); `0` for a legacy segment. No query path
+    /// builds one (OS5): each costs ~35-50 B per entry of every column it
+    /// names. Diagnostics and tests, so a new caller is visible.
+    pub fn columnar_row_store_builds(&self) -> u64 {
+        self.filters.state.lock().unwrap().columnar_row_store_builds
     }
 
     /// One filter column, decoded on first use and cached (#244). Works on
@@ -16292,13 +16596,13 @@ impl SegmentReader {
                 index,
                 decoder,
             } => {
-                let Some((offset, length)) = index.span(doc_seq as usize)? else {
+                let Some((offset, length)) = index.record_span(doc_seq)? else {
                     return Ok(None);
                 };
                 let reader = spans.doc_store_reader.get_or_insert_with(|| {
                     span_cache::LocalRangeReader::new(&self.segment_dir, DOC_STORE_FILE)
                 });
-                if let Some(buf) = reader.read(index.complete_len(), offset, length as u64) {
+                if let Some(buf) = reader.read(index.complete_len(), offset, length) {
                     return parse_stored_doc_record_keeping(decoder.as_deref(), buf, doc_seq, keep)
                         .map(Some);
                 }
@@ -16329,7 +16633,7 @@ impl SegmentReader {
                 index,
                 decoder,
             } => {
-                let Some((offset, length)) = index.span(doc_seq as usize)? else {
+                let Some((offset, length)) = index.record_span(doc_seq)? else {
                     return Ok(None);
                 };
                 // The whole file when it is complete, else the sparse span
@@ -16340,7 +16644,7 @@ impl SegmentReader {
                     DOC_STORE_FILE,
                     index.complete_len(),
                     offset,
-                    length as u64,
+                    length,
                     spans,
                 ) {
                     Some(buf) => buf,
@@ -17138,8 +17442,11 @@ impl SegmentReader {
     /// Used to unlock segment pruning on segments written before blooms existed.
     pub fn rewrite_filter_blooms(segment_dir: &Path) -> Result<Footer, KoshaError> {
         let mut footer = Self::read_footer(segment_dir)?;
-        let store = Self::read_filters_any(segment_dir, &footer)?;
-        footer.filter_blooms = Some(build_filter_blooms(&store.string_fields));
+        footer.filter_blooms = Some(if footer.filter_columns.is_some() {
+            Self::lazy_filters(segment_dir, &footer).string_column_blooms()?
+        } else {
+            build_filter_blooms(&Self::read_filters_any(segment_dir, &footer)?.string_fields)
+        });
         let json = serde_json::to_string_pretty(&footer)?;
         atomic_write(&segment_dir.join("footer.json"), json.as_bytes())?;
         Ok(footer)
@@ -17500,20 +17807,27 @@ impl SegmentReader {
     }
 
     /// Eagerly read every filter column, in whichever format `footer`
-    /// says the segment uses — for the bloom-rewrite admin path, which
-    /// always needs the parsed form. Every filter file must be local; a
+    /// says the segment uses, as one row store. Its admin callers (bloom
+    /// rewrite, columnar conversion) call it on legacy segments only: a
+    /// columnar bloom rewrite reads the columns directly
+    /// ([`LazyFilters::string_column_blooms`]). Every filter file must be local; a
     /// missing one is an error here (a rebuilt bloom must not silently
     /// drop a field, or prune the segment from every filtered query).
     fn read_filters_any(segment_dir: &Path, footer: &Footer) -> Result<FilterStore, KoshaError> {
-        let filters = LazyFilters {
+        let filters = Self::lazy_filters(segment_dir, footer);
+        let store = filters.store_for(None)?;
+        drop(filters);
+        Ok(Arc::unwrap_or_clone(store))
+    }
+
+    /// A throwaway [`LazyFilters`] for an admin pass over `segment_dir`.
+    fn lazy_filters(segment_dir: &Path, footer: &Footer) -> LazyFilters {
+        LazyFilters {
             segment_dir: segment_dir.to_path_buf(),
             doc_count: footer.doc_count,
             columnar: footer.filter_columns.is_some(),
             state: Mutex::new(FilterState::default()),
-        };
-        let store = filters.store_for(None)?;
-        drop(filters);
-        Ok(Arc::unwrap_or_clone(store))
+        }
     }
 
     /// Parse filter columns from raw `filters.bin` bytes. Empty/short input
@@ -18694,7 +19008,11 @@ mod tests {
         // postings (doc ids, tfs, positions, order) the writer held in
         // memory — for every term, plus sorted all_terms and negative
         // lookups.
-        let dir = std::env::temp_dir().join("kosha-test-inverted-v2-roundtrip");
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-inverted-v2-roundtrip-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let expected = write_inverted_fixture(&dir);
 
         // Sanity: the file on disk really is the split layout, at the
@@ -18738,7 +19056,11 @@ mod tests {
 
     #[test]
     fn fixed_split_v3_inverted_still_opens() {
-        let dir = std::env::temp_dir().join("kosha-test-inverted-v3-fallback");
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-inverted-v3-fallback-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let expected = write_inverted_fixture(&dir);
         write_fixed_split_inverted(&dir, &expected);
 
@@ -18779,7 +19101,11 @@ mod tests {
 
     #[test]
     fn inline_v2_inverted_still_opens_via_lazy_fallback() {
-        let dir = std::env::temp_dir().join("kosha-test-inverted-v2-fallback");
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-inverted-v2-fallback-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let expected = write_inverted_fixture(&dir);
 
         fs::write(
@@ -18808,7 +19134,11 @@ mod tests {
         // The zstd wrapper applies independently to the TOC and to each
         // posting blob shard; the reader must unwrap both transparently
         // and serve identical postings.
-        let dir = std::env::temp_dir().join("kosha-test-inverted-compressed");
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-inverted-compressed-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let expected = write_inverted_fixture(&dir);
 
         // Force-wrap every artifact, bypassing maybe_compress_inverted's
@@ -18852,7 +19182,11 @@ mod tests {
         // same answer. A KIZC-wrapped TOC must still read as a split
         // index — returning false made hydration skip every posting blob
         // and cold searches silently scored zero hits.
-        let dir = std::env::temp_dir().join("kosha-test-posting-blob-gate");
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-posting-blob-gate-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         write_inverted_fixture(&dir);
         assert!(
             inverted_uses_posting_blobs(&dir),
@@ -18879,7 +19213,11 @@ mod tests {
         // (batched blob decode used to emit in HashMap iteration order)
         // and once fully cache-warm (hits used to jump the queue) — and
         // both must come back exactly as requested.
-        let dir = std::env::temp_dir().join("kosha-test-postings-order");
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-postings-order-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let expected = write_inverted_fixture(&dir);
         let r = SegmentReader::open(dir.clone()).unwrap();
         assert!(
@@ -19033,7 +19371,11 @@ mod tests {
         // returns, so cache-hits-first / HashMap-iteration-order output
         // would let two runs of the same query swap docs tied at a page
         // boundary. Request terms out of TOC order, cold then warm.
-        let dir = std::env::temp_dir().join("kosha-test-scoring-postings-order");
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-scoring-postings-order-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let expected = write_inverted_fixture(&dir);
         let r = SegmentReader::open(dir.clone()).unwrap();
 
@@ -19057,7 +19399,11 @@ mod tests {
 
     #[test]
     fn postings_for_terms_matches_individual_lookup() {
-        let dir = std::env::temp_dir().join("kosha-test-postings-batch");
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-postings-batch-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let expected = write_inverted_fixture(&dir);
         let r = SegmentReader::open(dir.clone()).unwrap();
 
@@ -19084,7 +19430,11 @@ mod tests {
         // Segments already on disk/S3 keep the v1 stream layout — the
         // reader must detect the missing magic and fall back to the eager
         // parse with identical query results.
-        let dir = std::env::temp_dir().join("kosha-test-inverted-v1-fallback");
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-inverted-v1-fallback-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let expected = write_inverted_fixture(&dir);
 
         // Overwrite the v2 file with the same index serialized as v1.
@@ -19126,7 +19476,11 @@ mod tests {
     fn v2_inverted_with_truncated_table_is_a_clean_corrupt_error() {
         // A v2 header whose term table extends past EOF must fail open
         // with CorruptSegment — never a panic, never silent garbage.
-        let dir = std::env::temp_dir().join("kosha-test-inverted-v2-truncated");
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-inverted-v2-truncated-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         write_inverted_fixture(&dir);
 
         let raw = fs::read(dir.join("inverted.idx")).unwrap();
@@ -19150,7 +19504,11 @@ mod tests {
         // Repeated lookups of the same term must return the same shared
         // decode (pointer-equal Arc — the warm-path amortization the cache
         // exists for), and the byte budget must actually evict.
-        let dir = std::env::temp_dir().join("kosha-test-postings-cache");
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-postings-cache-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         write_inverted_fixture(&dir);
         let r = SegmentReader::open(dir.clone()).unwrap();
 
@@ -19219,7 +19577,11 @@ mod tests {
         // the postings region would be the eager parse v2 exists to avoid).
         // A corrupt postings span must therefore surface at decode time as
         // a bounds-checked None — not a panic inside a scoring thread.
-        let dir = std::env::temp_dir().join("kosha-test-inverted-v2-bad-postings");
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-inverted-v2-bad-postings-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let expected = write_inverted_fixture(&dir);
 
         fs::write(
@@ -19258,8 +19620,11 @@ mod tests {
         // Opening a segment must not parse filters.bin — only a query that
         // actually filters/aggregates/sorts-by-value pays that cost (the
         // eager parse was ~529ms/segment on the worst staging namespace).
-        let dir = std::env::temp_dir().join("kosha-test-lazy-filters");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-lazy-filters-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         // The legacy `filters.bin` path; columnar segments have their own
         // tests in `filter_column_format_tests`.
         let mut w =
@@ -19296,8 +19661,11 @@ mod tests {
         // cached reader. Snapshotting filters.bin's bytes at open would
         // freeze that reader's filters as empty forever — silently matching
         // nothing. The reader must read the file at first *use* instead.
-        let dir = std::env::temp_dir().join("kosha-test-filters-hydrated-late");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-filters-hydrated-late-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         // The legacy `filters.bin` path; columnar segments have their own
         // tests in `filter_column_format_tests`.
         let mut w =
@@ -19342,8 +19710,11 @@ mod tests {
         // silently matching zero documents. Confirmed live on staging:
         // `filters.bin` byte-verified correct on disk, yet the cached
         // reader's query still returned zero hits.
-        let dir = std::env::temp_dir().join("kosha-test-filters-first-use-races-hydration");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-filters-first-use-races-hydration-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         // The legacy `filters.bin` path; columnar segments have their own
         // tests in `filter_column_format_tests`.
         let mut w =
@@ -19683,8 +20054,11 @@ mod tests {
     fn doc_meta_ids_come_from_the_arena_correctly() {
         // The offsets sidecar's per-doc ids live in one contiguous pool —
         // every doc's id must slice back out exactly, in order.
-        let dir = std::env::temp_dir().join("kosha-test-docid-arena");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-docid-arena-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let mut w = SegmentWriter::new(SegmentId("s1".into()), dir.clone());
         for i in 0..50 {
             w.add_document(
@@ -19720,7 +20094,11 @@ mod tests {
         // doc past the truncation point ("failed to fill whole buffer"),
         // permanently. The offsets sidecar knows the expected file size —
         // presence must be validated against it.
-        let dir = std::env::temp_dir().join("kosha-test-doc-store-truncation");
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-doc-store-truncation-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         write_inverted_fixture(&dir);
         let r = SegmentReader::open(dir.clone()).unwrap();
         assert!(r.has_local_doc_store(), "intact file must read as present");
@@ -19756,8 +20134,11 @@ mod tests {
         // `doc_record_from_bytes` must equal `doc_record_full`'s local
         // read — this is what page materialization fetches over a ranged
         // S3 GET instead of the whole doc store.
-        let dir = std::env::temp_dir().join("kosha-test-doc-span-ranged");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-doc-span-ranged-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let mut w = SegmentWriter::new(SegmentId("s1".into()), dir.clone());
         for i in 0..20 {
             w.add_document(
@@ -19843,8 +20224,11 @@ mod tests {
 
     #[test]
     fn write_and_read_segment_with_positions() {
-        let dir = std::env::temp_dir().join("kosha-test-seg-positions");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-seg-positions-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let seg_id = SegmentId("test".into());
         let mut w = SegmentWriter::new(seg_id.clone(), dir.clone());
         w.add_document(
@@ -19876,8 +20260,11 @@ mod tests {
     /// without touching anything else.
     #[test]
     fn iter_doc_records_surfaces_read_failures_instead_of_dropping_them() {
-        let dir = std::env::temp_dir().join("kosha-test-iter-doc-records-error");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-iter-doc-records-error-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let seg_id = SegmentId("test".into());
         let mut w = SegmentWriter::new(seg_id.clone(), dir.clone());
         for i in 0..5 {
@@ -19932,8 +20319,11 @@ mod tests {
         // `load_vectors=false` contract: a lexical-only open must skip
         // *all* vector work — neither the legacy fields nor the lazy index
         // get populated — while lexical data stays fully readable.
-        let dir = std::env::temp_dir().join("kosha-test-seg-lazy-vectors");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-seg-lazy-vectors-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let seg_id = SegmentId("test".into());
         let mut w = SegmentWriter::new(seg_id.clone(), dir.clone());
         w.add_document(
@@ -19996,7 +20386,11 @@ mod tests {
 
     #[test]
     fn warm_knn_serves_postings_from_cache_without_touching_vector_idx() {
-        let dir = std::env::temp_dir().join("kosha-test-vector-v2-posting-cache");
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-vector-v2-posting-cache-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         write_v2_fixture(
             &dir,
             &[
@@ -20031,7 +20425,11 @@ mod tests {
 
     #[test]
     fn v2_vector_index_opens_lazily_and_knn_search_finds_nearest() {
-        let dir = std::env::temp_dir().join("kosha-test-vector-v2-lazy");
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-vector-v2-lazy-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         write_v2_fixture(
             &dir,
             &[
@@ -20080,7 +20478,11 @@ mod tests {
         // 16-byte header, even on this — the common — path, where the
         // real `LazyVectorIndex` is built from the small `vector.offsets`
         // sidecar and the rest of `vector.idx`'s body is never consulted.
-        let dir = std::env::temp_dir().join("kosha-test-vecidx-header-only-read");
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-vecidx-header-only-read-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         write_v2_fixture(&dir, &[("d0", vec![1.0, 0.0]), ("d1", vec![0.0, 1.0])]);
 
         // Balloon vector.idx well past anything a header-only read would
@@ -20127,7 +20529,11 @@ mod tests {
         // `parse_vector_idx_header` must see exactly what it saw when this
         // read the whole file — `data.len() < VECTOR_IDX_HEADER_LEN` — and
         // fall through to the legacy path, not treat this as a hard error.
-        let dir = std::env::temp_dir().join("kosha-test-vecidx-short-file");
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-vecidx-short-file-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         // Build a full, valid segment scaffold (footer/inverted/doc_store/
         // offsets) via the shared fixture, then overwrite just vector.idx —
         // `open_with_options` needs the rest of the segment to exist.
@@ -20157,7 +20563,11 @@ mod tests {
         // the first place) and must route to `Self::read_vectors`, which
         // re-reads the file independently — unaffected by how much of it
         // the header check above already consumed.
-        let dir = std::env::temp_dir().join("kosha-test-vecidx-legacy-v1");
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-vecidx-legacy-v1-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         // Same reasoning as the short-file test above: need a full, valid
         // segment scaffold before overwriting vector.idx.
         write_v2_fixture(&dir, &[("d0", vec![1.0, 0.0])]);
@@ -20195,7 +20605,11 @@ mod tests {
         // one case that legitimately needs the second, fallback full-file
         // `fs::read` this fix adds; must still mark `degraded`, not silently
         // report "no vectors" the way a segment that never had any would.
-        let dir = std::env::temp_dir().join("kosha-test-vecidx-corrupt-body");
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-vecidx-corrupt-body-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         write_v2_fixture(&dir, &[("d0", vec![1.0, 0.0]), ("d1", vec![0.0, 1.0])]);
         fs::remove_file(dir.join("vector.offsets")).unwrap();
         assert!(vector_index_needs_offsets(&dir), "clustered format");
@@ -20218,7 +20632,11 @@ mod tests {
 
     #[test]
     fn v2_vector_index_falls_back_to_eager_parse_when_sidecar_missing() {
-        let dir = std::env::temp_dir().join("kosha-test-vector-v2-eager-fallback");
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-vector-v2-eager-fallback-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         write_v2_fixture(&dir, &[("d0", vec![1.0, 0.0]), ("d1", vec![0.0, 1.0])]);
 
         // Simulate a lost/corrupt sidecar — the writer always emits both,
@@ -20242,8 +20660,11 @@ mod tests {
 
     #[test]
     fn segment_with_no_vector_fields_has_no_vector_index_at_all() {
-        let dir = std::env::temp_dir().join("kosha-test-vector-v2-no-vectors");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-vector-v2-no-vectors-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let mut w = SegmentWriter::new(SegmentId("test".into()), dir.clone());
         w.add_document(
             DocumentId("d1".into()),
@@ -20279,7 +20700,11 @@ mod tests {
         // are unreadable. `vector_index_degraded()` is the only thing that
         // tells the two apart, and it's what the query layer checks before
         // deciding whether to count the segment in `knn_degraded_segments`.
-        let dir = std::env::temp_dir().join("kosha-test-vector-v2-corrupt-body");
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-vector-v2-corrupt-body-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         write_v2_fixture(
             &dir,
             &[
@@ -20321,8 +20746,11 @@ mod tests {
 
     #[test]
     fn finalize_writes_filter_blooms() {
-        let dir = std::env::temp_dir().join("kosha-test-seg-blooms");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-seg-blooms-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let mut w = SegmentWriter::new(SegmentId("test".into()), dir.clone());
         w.add_document(
             DocumentId("d1".into()),
@@ -20353,8 +20781,11 @@ mod tests {
     /// verbatim from the doc store.
     #[test]
     fn long_text_values_skip_filter_columns() {
-        let dir = std::env::temp_dir().join("kosha-test-seg-text-ignore-above");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-seg-text-ignore-above-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let body = "contract dispute ".repeat(40); // 680 chars
         let mut w = SegmentWriter::new(SegmentId("test".into()), dir.clone())
             .with_text_filter_ignore_above(Some(256));
@@ -20415,8 +20846,11 @@ mod tests {
 
     #[test]
     fn text_filter_cap_off_copies_every_value() {
-        let dir = std::env::temp_dir().join("kosha-test-seg-text-ignore-above-off");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-seg-text-ignore-above-off-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let body = "y".repeat(5000);
         let mut w = SegmentWriter::new(SegmentId("test".into()), dir.clone())
             .with_text_filter_ignore_above(None);
@@ -20457,8 +20891,11 @@ mod tests {
     fn footer_without_text_cap_field_deserializes_as_uncapped() {
         // Footers written before #243 (and every manifest row carrying one)
         // have no `text_filter_ignore_above` key.
-        let dir = std::env::temp_dir().join("kosha-test-seg-text-cap-legacy-footer");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-seg-text-cap-legacy-footer-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let mut w = SegmentWriter::new(SegmentId("test".into()), dir.clone());
         w.add_document(DocumentId("d1".into()), vec![Field::text("t", "a")]);
         w.finalize(Bm25Params::default()).unwrap();
@@ -20474,8 +20911,11 @@ mod tests {
 
     #[test]
     fn rewrite_term_bloom_updates_legacy_footer() {
-        let dir = std::env::temp_dir().join("kosha-test-seg-rewrite-term-bloom");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-seg-rewrite-term-bloom-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let mut w = SegmentWriter::new(SegmentId("test".into()), dir.clone());
         w.add_document(
             DocumentId("d1".into()),
@@ -20602,8 +21042,11 @@ mod tests {
 
     #[test]
     fn rewrite_filter_blooms_updates_legacy_footer() {
-        let dir = std::env::temp_dir().join("kosha-test-seg-rewrite-blooms");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-seg-rewrite-blooms-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let mut w = SegmentWriter::new(SegmentId("test".into()), dir.clone());
         w.add_document(
             DocumentId("d1".into()),
@@ -20634,10 +21077,101 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A columnar bloom rewrite reads the string columns directly instead of
+    /// a row store; the blooms must be exactly those the row-store path
+    /// (`build_filter_blooms` over every entry) and the writer produce, for
+    /// per-file (v2) and packed (v3) columns.
+    #[test]
+    fn rewrite_filter_blooms_on_columnar_matches_row_store_blooms() {
+        for version in [2u32, 3] {
+            let dir = std::env::temp_dir().join(format!(
+                "kosha-test-seg-rewrite-blooms-columnar-v{version}-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            let mut w = SegmentWriter::new(SegmentId("test".into()), dir.clone())
+                .with_filters_write_version(version);
+            for d in 0..300u32 {
+                let mut fields = vec![
+                    Field::text("content", "hello"),
+                    Field::keyword("matterId", format!("m{}", d % 7)),
+                    Field::integer("votes", d as i64),
+                    Field::float_val("score", d as f64 / 3.0),
+                ];
+                // List values: elements go into the bloom as well.
+                fields.push(Field::keyword(
+                    "tags",
+                    format!("[\"t{}\", \"t{}\", 5]", d % 4, d % 9),
+                ));
+                // Sparse, multi-valued, and one name in two kinds.
+                if d % 5 == 0 {
+                    fields.push(Field::keyword("custodian", format!("c{}", d % 3)));
+                    fields.push(Field::keyword("custodian", "shared"));
+                }
+                if d % 11 == 0 {
+                    fields.push(Field::keyword("votes", format!("v{d}")));
+                }
+                w.add_document(DocumentId(format!("d{d}")), fields);
+            }
+            w.finalize(Bm25Params::default()).unwrap();
+            let written = SegmentReader::read_footer(&dir).unwrap();
+            assert!(written.filter_columns.is_some());
+            let row_store_blooms = {
+                let reader = SegmentReader::open(dir.clone()).unwrap();
+                build_filter_blooms(&reader.try_filter_store().unwrap().string_fields)
+            };
+            let mut names: Vec<&str> = row_store_blooms.keys().map(String::as_str).collect();
+            names.sort_unstable();
+            // Text fields get a string column too.
+            assert_eq!(names, ["content", "custodian", "matterId", "tags", "votes"]);
+
+            let mut footer = written.clone();
+            footer.filter_blooms = None;
+            fs::write(
+                dir.join("footer.json"),
+                serde_json::to_string_pretty(&footer).unwrap(),
+            )
+            .unwrap();
+            let rewritten = SegmentReader::rewrite_filter_blooms(&dir).unwrap();
+            let blooms = rewritten.filter_blooms.clone().expect("blooms rebuilt");
+            assert_eq!(blooms, row_store_blooms, "v{version}");
+            assert_eq!(Some(&blooms), written.filter_blooms.as_ref(), "v{version}");
+            assert!(blooms["tags"].may_contain("t8") && blooms["tags"].may_contain("5"));
+            assert_eq!(
+                SegmentReader::read_footer(&dir).unwrap().filter_blooms,
+                Some(blooms.clone())
+            );
+
+            // A string column that is not local fails the rewrite rather
+            // than dropping the field's bloom. Numeric columns are not read.
+            if version == 2 {
+                let toc = filter_columns::FiltersToc::decode(
+                    &fs::read(dir.join(kosha_core::FILTERS_TOC_FILE)).unwrap(),
+                )
+                .unwrap();
+                let numeric = toc
+                    .find("score", kosha_core::FilterColumnKind::Float)
+                    .unwrap();
+                fs::remove_file(dir.join(numeric.file_name())).unwrap();
+                SegmentReader::rewrite_filter_blooms(&dir).unwrap();
+                let string = toc
+                    .find("matterId", kosha_core::FilterColumnKind::String)
+                    .unwrap();
+                fs::remove_file(dir.join(string.file_name())).unwrap();
+                let err = SegmentReader::rewrite_filter_blooms(&dir).unwrap_err();
+                assert!(matches!(err, KoshaError::NotFound(_)), "{err:?}");
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
     #[test]
     fn backfill_offset_tables_upgrades_legacy_segment() {
-        let dir = std::env::temp_dir().join("kosha-test-seg-backfill-offsets");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-seg-backfill-offsets-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let mut w = SegmentWriter::new(SegmentId("test".into()), dir.clone());
         w.add_document(
             DocumentId("d1".into()),
@@ -20706,8 +21240,11 @@ mod tests {
     /// every single read across many racing iterations to succeed.
     #[test]
     fn concurrent_footer_rewrite_never_yields_truncated_read() {
-        let dir = std::env::temp_dir().join("kosha-test-seg-atomic-footer-race");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-seg-atomic-footer-race-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let seg_id = SegmentId("test".into());
         let mut w = SegmentWriter::new(seg_id, dir.clone());
         w.add_document(
@@ -20766,8 +21303,11 @@ mod tests {
     /// file, complementing the lower-level `kosha-core` write/read test.
     #[test]
     fn concurrent_segment_finalize_never_yields_truncated_read() {
-        let dir = std::env::temp_dir().join("kosha-test-seg-finalize-race");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-seg-finalize-race-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
 
         // Publish an initial, fully-valid segment at this path so the
         // reader thread always has something parseable from the start.
@@ -20988,7 +21528,11 @@ mod tests {
         // Segments written by the previous (v4) writer: full postings
         // still decode, and the scoring API degrades to the Decoded
         // variant instead of pretending there's a skip table.
-        let dir = std::env::temp_dir().join("kosha-test-inverted-v4-fallback");
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-inverted-v4-fallback-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let expected = write_inverted_fixture(&dir);
         write_varint_split_inverted(&dir, &expected);
 
@@ -21017,7 +21561,11 @@ mod tests {
 
     #[test]
     fn skip_split_v5_scoring_is_blocked_and_matches_full_decode() {
-        let dir = std::env::temp_dir().join("kosha-test-inverted-v5-scoring");
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-inverted-v5-scoring-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let expected = write_inverted_fixture(&dir);
 
         // The freshly-written segment is v5 — and it must pass the posting
@@ -23209,7 +23757,7 @@ mod filter_column_format_tests {
 
         // A later query touches `pages`, whose column lands afterwards: the
         // read while it is not local is an error (never "no values"), is
-        // not cached, and the store grows once it is local.
+        // not cached, and reads once it is local.
         assert!(matches!(
             r.filter_store_for(&fields(&["matterId", "pages"])),
             Err(KoshaError::NotFound(_))
@@ -23229,10 +23777,11 @@ mod filter_column_format_tests {
         fs::copy(v2.join(pages.file_name()), dir.join(pages.file_name())).unwrap();
         let grown = r.filter_store_for(&fields(&["pages"])).unwrap();
         assert_eq!(grown.integer_fields["pages"].len(), 20);
-        assert!(
-            grown.string_fields.contains_key("matterId"),
-            "earlier columns stay"
-        );
+        // The row store is built per call, never accumulated (OS5).
+        assert!(grown.string_fields.is_empty());
+        let both = r.filter_store_for(&fields(&["matterId", "pages"])).unwrap();
+        assert_eq!(both.string_fields["matterId"].len(), 24);
+        assert_eq!(both.integer_fields["pages"].len(), 20);
         assert!(r
             .filter_column("pages", FilterColumnKind::Integer)
             .unwrap()

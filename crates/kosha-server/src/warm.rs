@@ -1448,6 +1448,34 @@ mod tests {
         })
     }
 
+    /// RC7 tester note: a shed is one search of demand, and the warm set
+    /// (persisted, boot-warmed) keeps only namespaces at
+    /// `KOSHA_WARMSET_MIN_HITS` (1.0) decayed searches — the same threshold
+    /// a namespace searched once and served never passes either. So one
+    /// counted shed is not persisted; with retries continuing, the next
+    /// counted shed (one `KOSHA_WARM_HINT_TTL_SECS` later) lifts it over.
+    #[test]
+    fn a_shed_namespace_enters_the_warm_set_on_its_second_counted_shed() {
+        let t = tracker();
+        let limits = WarmSetLimits::default();
+        t.record_classes("shed", [true, false, false, false], [0; 4]);
+        t.advance(Duration::from_secs(1));
+        assert!(
+            t.warm_set("query", &limits).namespaces.is_empty(),
+            "one decayed search is under the threshold"
+        );
+        t.advance(Duration::from_secs(59));
+        t.record_classes("shed", [true, false, false, false], [0; 4]);
+        t.advance(Duration::from_secs(1));
+        let set = t.warm_set("query", &limits);
+        assert_eq!(set.namespaces.len(), 1);
+        assert_eq!(set.namespaces[0].namespace, "shed");
+        assert!(
+            set.namespaces[0].segments.is_empty(),
+            "namespace-level only"
+        );
+    }
+
     /// RC7: a namespace known only from shed searches has heat and no
     /// segment entries; its segments must still rate at that heat (not 0,
     /// which sorts them below every other namespace's in `plan`), and the

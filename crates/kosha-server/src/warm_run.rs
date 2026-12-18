@@ -1029,13 +1029,11 @@ impl AppState {
                 .get(&ns.0)
                 .is_some_and(|at| now.duration_since(*at) < ttl)
             {
-                crate::instr_metrics::record_shed_access(false);
                 return;
             }
             counted.retain(|_, at| now.duration_since(*at) < ttl);
             counted.insert(ns.0.clone(), now);
         }
-        crate::instr_metrics::record_shed_access(true);
         let (reads_postings, reads_vectors) = search_reads(query, hydration);
         // Index order of `FileClass`: scoring, postings, doc store, vectors.
         let mut classes = [false; 4];
@@ -1298,7 +1296,6 @@ impl AppState {
     ) -> Result<(), KoshaError> {
         let failures = &self.warming.failures;
         let now = Instant::now();
-        let backed_off_start = summary.backed_off_segments;
         let mut try_now: HashSet<String> = HashSet::new();
         for entry in &manifest.segments {
             let seg = &entry.segment_id.0;
@@ -1317,22 +1314,12 @@ impl AppState {
                 try_now.insert(seg.clone());
             }
         }
-        let backed_off_before = summary.backed_off_segments - backed_off_start;
         if try_now.is_empty() {
-            crate::instr_obs::record_warm_segments(0, 0, 0, 0, 0, backed_off_before);
             return Ok(());
         }
         let outcome = self
             .searcher
             .warm_segments(ns, manifest, load_vectors, Some(&try_now))?;
-        crate::instr_obs::record_warm_segments(
-            outcome.opened,
-            outcome.already_cached,
-            outcome.bytes,
-            outcome.incomplete.len(),
-            outcome.failed.len() + outcome.unreadable.len(),
-            backed_off_before,
-        );
         let not_ok: HashSet<&str> = outcome
             .incomplete
             .iter()
@@ -1398,7 +1385,6 @@ impl AppState {
         class_mask: [bool; 4],
     ) -> WarmReport {
         let started = Instant::now();
-        let _purpose = crate::instr_obs::s3_purpose_if_unset(crate::instr_obs::S3Purpose::Warm);
         let mut report = WarmReport::new(trigger, self.warming.cfg.budget_bytes, available);
         let mut candidates = Vec::new();
         let mut manifests: HashMap<String, Arc<kosha_core::Manifest>> = HashMap::new();
@@ -1678,7 +1664,6 @@ impl AppState {
             }
         }
         report.duration_ms = started.elapsed().as_millis() as u64;
-        crate::instr_obs::record_warm_pass(&report);
         report.log();
         report
     }

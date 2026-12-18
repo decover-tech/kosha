@@ -11,3 +11,8 @@ workspace = true
 [dependencies]
 kosha-core = { path = "../kosha-core" }
 serde = { workspace = true }
+
+[dev-dependencies]
+# Unique, self-removing scratch dirs for tests (concurrent `cargo test` runs
+# must not share a fixed temp-dir name).
+tempfile = "3"

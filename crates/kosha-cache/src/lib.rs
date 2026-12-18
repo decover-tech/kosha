@@ -370,6 +370,29 @@ impl Recency {
         };
     }
 
+    /// [`Self::touch`] every tracked key that is `key` itself or lies under
+    /// directory `key`, never adding one. Returns how many were touched.
+    fn touch_tracked_under(&mut self, key: &str) -> usize {
+        let dir = format!("{}/", key.trim_end_matches('/'));
+        let mut keys: Vec<Arc<str>> = self
+            .pos
+            .range::<str, _>((
+                std::ops::Bound::Included(dir.as_str()),
+                std::ops::Bound::Unbounded,
+            ))
+            .map(|(k, _)| k)
+            .take_while(|k| k.starts_with(dir.as_str()))
+            .cloned()
+            .collect();
+        if let Some((k, _)) = self.pos.get_key_value(key) {
+            keys.push(Arc::clone(k));
+        }
+        for k in &keys {
+            self.touch(k);
+        }
+        keys.len()
+    }
+
     /// Drop `key`; true when it was present.
     fn remove(&mut self, key: &str) -> bool {
         let Some(tick) = self.pos.remove(key) else {
@@ -496,6 +519,11 @@ pub struct Cache {
     pressure: Mutex<bool>,
     pressure_cv: Condvar,
     pressure_pending: AtomicBool,
+    /// Set when a pin is released while the cache is over its bound
+    /// ([`Self::wait_for_unpin`]): bytes an eviction pass found pinned may
+    /// be evictable now.
+    unpinned: Mutex<bool>,
+    unpinned_cv: Condvar,
 }
 
 impl Cache {
@@ -595,6 +623,8 @@ impl Cache {
             pressure: Mutex::new(false),
             pressure_cv: Condvar::new(),
             pressure_pending: AtomicBool::new(false),
+            unpinned: Mutex::new(false),
+            unpinned_cv: Condvar::new(),
         };
         // Never evict here (#854): construction runs before the server
         // knows which local files are durable in S3 (an ingest pod's own
@@ -841,6 +871,16 @@ impl Cache {
         self.recency.lock().unwrap().touch(key);
     }
 
+    /// Move every tracked file at or under `key` (a file or a directory
+    /// such as a segment) to the most-recently-used end, without adding
+    /// keys: a write about to read files that are already local marks them
+    /// used, as a fetch marks the files it lands, so the least recently
+    /// used files evicted around it are not the ones it just read.
+    /// Returns how many files were touched.
+    pub fn touch_tree(&self, key: &str) -> usize {
+        self.recency.lock().unwrap().touch_tracked_under(key)
+    }
+
     /// Mark `key` as in-use by an in-flight operation — `enforce_limit_protecting`
     /// skips pinned entries regardless of age. Ref-counted: nested or
     /// concurrent pins on the same key (e.g. two hydration batches that
@@ -869,16 +909,40 @@ impl Cache {
 
     /// `unpin` each of `keys`, under one lock.
     pub fn unpin_all(&self, keys: impl IntoIterator<Item = impl AsRef<str>>) {
-        let mut pinned = self.pinned.lock().unwrap();
-        for key in keys {
-            let key = key.as_ref();
-            if let Some(count) = pinned.get_mut(key) {
-                *count -= 1;
-                if *count == 0 {
-                    pinned.remove(key);
+        let mut released = false;
+        {
+            let mut pinned = self.pinned.lock().unwrap();
+            for key in keys {
+                let key = key.as_ref();
+                if let Some(count) = pinned.get_mut(key) {
+                    *count -= 1;
+                    if *count == 0 {
+                        pinned.remove(key);
+                        released = true;
+                    }
                 }
             }
         }
+        if released && self.over_budget_bytes() > 0 {
+            *self.unpinned.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            self.unpinned_cv.notify_all();
+        }
+    }
+
+    /// Block until a pin is released while the cache is over its bound, or
+    /// `timeout` passes; returns at once when one was since the last call.
+    /// The background evictor waits here after a pass that found only
+    /// pinned (or not yet durable) bytes over the bound, instead of a fixed
+    /// sleep: a write that holds segments one at a time releases each in
+    /// well under that sleep, and the cache grew by a segment per hold
+    /// until the evictor woke.
+    pub fn wait_for_unpin(&self, timeout: Duration) {
+        let released = self.unpinned.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut released, _) = self
+            .unpinned_cv
+            .wait_timeout_while(released, timeout, |released| !*released)
+            .unwrap_or_else(|e| e.into_inner());
+        *released = false;
     }
 
     /// Release one pin taken by `pin`. A mismatched call (unpinning a key
@@ -1273,6 +1337,13 @@ impl Cache {
     /// Waits for a pass already running to finish.
     pub fn evict_over_budget(&self, max_files: u64) -> EvictionPass {
         self.enforce_limit_protecting(None, Some(max_files.max(1)), true)
+    }
+
+    /// [`Self::evict_over_budget`] that never waits: while another pass
+    /// runs it returns at once, having done nothing (that pass does the
+    /// work). For a caller that may hold other locks.
+    pub fn try_evict_over_budget(&self, max_files: u64) -> EvictionPass {
+        self.enforce_limit_protecting(None, Some(max_files.max(1)), false)
     }
 
     /// Block until a write leaves the cache over its bound, or `timeout`
@@ -2211,8 +2282,11 @@ mod tests {
 
     #[test]
     fn cache_miss_returns_none() {
-        let dir = std::env::temp_dir().join("kosha-test-cache-miss");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-cache-miss-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let cache = Cache::new(dir.clone());
         assert!(cache.get("nonexistent-key").is_none());
         let _ = fs::remove_dir_all(&dir);
@@ -2220,8 +2294,11 @@ mod tests {
 
     #[test]
     fn cache_put_and_get_preserves_hierarchy() {
-        let dir = std::env::temp_dir().join("kosha-test-cache-put");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-cache-put-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let cache = Cache::new(dir.clone());
 
         let src = dir.join("source.txt");
@@ -2243,8 +2320,11 @@ mod tests {
 
     #[test]
     fn rejects_path_traversal() {
-        let dir = std::env::temp_dir().join("kosha-test-cache-trav");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-cache-trav-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let cache = Cache::new(dir.clone());
         assert!(cache.path_for("../etc/passwd").is_err());
         let _ = fs::remove_dir_all(&dir);
@@ -2252,8 +2332,11 @@ mod tests {
 
     #[test]
     fn cache_evict() {
-        let dir = std::env::temp_dir().join("kosha-test-cache-evict");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-cache-evict-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let cache = Cache::new(dir.clone());
 
         let src = dir.join("src.txt");
@@ -2293,8 +2376,11 @@ mod tests {
 
     #[test]
     fn cache_clear() {
-        let dir = std::env::temp_dir().join("kosha-test-cache-clear");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-cache-clear-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let cache = Cache::new(dir.clone());
 
         let src = dir.join("src.txt");
@@ -2312,8 +2398,11 @@ mod tests {
 
     #[test]
     fn total_size_is_incremental_not_a_directory_walk() {
-        let dir = std::env::temp_dir().join("kosha-test-cache-incremental");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-cache-incremental-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let cache = Cache::new(dir.clone());
 
         cache.put_bytes("a/b.bin", &[0u8; 100]).unwrap();
@@ -2328,8 +2417,11 @@ mod tests {
 
     #[test]
     fn eviction_bounds_total_size_lru_first() {
-        let dir = std::env::temp_dir().join("kosha-test-cache-lru");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-cache-lru-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let cache = Cache::with_max_bytes(dir.clone(), Some(100));
 
         cache.put_bytes("first", &[0u8; 60]).unwrap();
@@ -2343,6 +2435,33 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// `touch_tree` moves the files under a directory (already local, not
+    /// re-written) to the most-recently-used end, so the next eviction
+    /// takes an older file instead; it never touches a sibling that only
+    /// shares the name's prefix, and never adds a key.
+    #[test]
+    fn touch_tree_marks_files_under_a_directory_as_recently_used() {
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-cache-touch-tree-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
+        let cache = Cache::with_max_bytes(dir.clone(), Some(200));
+
+        cache.put_bytes("ns/seg/a", &[0u8; 40]).unwrap();
+        cache.put_bytes("ns/seg/b", &[0u8; 40]).unwrap();
+        cache.put_bytes("ns/segment2/c", &[0u8; 40]).unwrap();
+        assert_eq!(cache.touch_tree("ns/seg"), 2);
+        assert_eq!(cache.touch_tree("ns/missing"), 0);
+        // 120 + 100 > 200: the least recently used file goes, which is now
+        // `segment2/c`, not the older but touched `seg/a`.
+        cache.put_bytes("ns/seg3/new", &[0u8; 100]).unwrap();
+        assert!(cache.total_size() <= 200);
+        assert!(!dir.join("ns/segment2/c").exists());
+        assert!(dir.join("ns/seg/a").exists());
+        assert!(dir.join("ns/seg/b").exists());
+    }
+
     /// `eviction_generation` must bump for an automatic LRU eviction
     /// (`enforce_limit_protecting`'s internal `evict` call), not just an explicit
     /// `Cache::evict` from outside — callers that snapshot this counter to
@@ -2351,8 +2470,11 @@ mod tests {
     /// which are exactly the LRU path, not the explicit one.
     #[test]
     fn eviction_generation_bumps_on_automatic_lru_eviction() {
-        let dir = std::env::temp_dir().join("kosha-test-cache-eviction-gen-lru");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-cache-eviction-gen-lru-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let cache = Cache::with_max_bytes(dir.clone(), Some(100));
 
         cache.put_bytes("first", &[0u8; 60]).unwrap();
@@ -2425,8 +2547,11 @@ mod tests {
     /// evict anything at all.
     #[test]
     fn pinned_entries_are_skipped_in_favor_of_the_next_oldest_unpinned_entry() {
-        let dir = std::env::temp_dir().join("kosha-test-cache-pin");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-cache-pin-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let cache = Cache::with_max_bytes(dir.clone(), Some(200));
 
         cache.put_bytes("first", &[0u8; 60]).unwrap();
@@ -2466,8 +2591,11 @@ mod tests {
 
     #[test]
     fn a_pinned_directory_holds_every_file_under_it() {
-        let dir = std::env::temp_dir().join("kosha-test-cache-pin-dir");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-cache-pin-dir-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let cache = Cache::with_max_bytes(dir.clone(), Some(200));
 
         cache
@@ -2783,8 +2911,11 @@ mod tests {
     /// fallback as a single file bigger than the whole bound.
     #[test]
     fn enforce_limit_stops_when_every_remaining_entry_is_pinned() {
-        let dir = std::env::temp_dir().join("kosha-test-cache-pin-all");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-cache-pin-all-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let cache = Cache::with_max_bytes(dir.clone(), Some(100));
 
         // Pin both keys *before* writing them — `pin` doesn't require the
@@ -2805,8 +2936,11 @@ mod tests {
 
     #[test]
     fn pin_is_ref_counted_and_unpin_is_safe_on_an_unpinned_key() {
-        let dir = std::env::temp_dir().join("kosha-test-cache-pin-refcount");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-cache-pin-refcount-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let cache = Cache::with_max_bytes(dir.clone(), Some(100));
 
         cache.put_bytes("first", &[0u8; 60]).unwrap();
@@ -2833,8 +2967,11 @@ mod tests {
 
     #[test]
     fn cache_eviction_never_removes_recovery_log_or_sequence() {
-        let dir = std::env::temp_dir().join("kosha-test-cache-wal-safety");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-cache-wal-safety-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         fs::create_dir_all(dir.join("_wal")).unwrap();
         fs::write(dir.join("_wal/sequence"), b"100").unwrap();
         fs::write(dir.join("_wal/record.wal"), [1u8; 100]).unwrap();
@@ -3029,8 +3166,11 @@ mod tests {
 
     #[test]
     fn scan_existing_accounts_for_pre_populated_cache_dir() {
-        let dir = std::env::temp_dir().join("kosha-test-cache-prescan");
-        let _ = fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-cache-prescan-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         fs::create_dir_all(dir.join("ns/seg")).unwrap();
         fs::write(dir.join("ns/seg/doc_store.bin"), [0u8; 42]).unwrap();
 

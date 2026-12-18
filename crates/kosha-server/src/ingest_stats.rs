@@ -328,12 +328,6 @@ impl WriteObserver for IngestStats {
     }
 
     fn flush_pass(&self, namespace: &NamespaceId, pass: &FlushPass) {
-        crate::instr_obs::note_flushed(
-            &namespace.0,
-            std::time::Instant::now()
-                .checked_sub(pass.elapsed)
-                .unwrap_or_else(std::time::Instant::now),
-        );
         let m = &self.metrics;
         m.flush_pass.observe_secs(pass.elapsed.as_secs_f64());
         m.flushed_segments.inc_by(pass.segments as u64);

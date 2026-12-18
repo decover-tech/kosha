@@ -1,9 +1,10 @@
 mod clustered_merge;
 pub mod compaction;
 mod id_index;
-pub mod instr;
+pub mod layout_bulk;
 pub mod layout_compaction;
 pub mod object_wal;
+pub mod stream_merge;
 pub mod wal;
 pub mod write_stats;
 
@@ -13,6 +14,7 @@ mod bulk_tests;
 pub use compaction::{
     is_fully_deleted, needs_compaction, plan_merge_group, tombstone_heavy_segments,
     tombstone_ratio, CompactMode, CompactOptions, CompactResult, CompactionPolicy, MergePlan,
+    VectorSeeding,
 };
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -79,7 +81,8 @@ struct UnpublishedFlush {
 /// What a partial replacement patches, looked up under the state lock so
 /// the write never needs a copy of the namespace state.
 enum MergeBase {
-    /// The fields of the newest buffered copy.
+    /// The fields of the newest buffered copy, or of the flushed copy
+    /// once [`Indexer::read_flushed_bases`] has read it.
     Buffered(Vec<kosha_core::Field>),
     /// The segment directory and doc seq of the newest live flushed copy.
     Flushed(PathBuf, u32),
@@ -591,6 +594,13 @@ pub fn approx_document_bytes(doc: &Document) -> u64 {
 /// buffer's memory.
 pub const DEFAULT_FLUSH_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Default documents per namespace buffer that trigger a flush (the
+/// server's `KOSHA_FLUSH_THRESHOLD` default is this value). 10,000 (G2/G3
+/// phase F, user decision D7, was 1,000): fewer, larger flush segments;
+/// visibility stays bounded by the idle-flush age timer, memory by
+/// [`DEFAULT_FLUSH_BYTES`].
+pub const DEFAULT_FLUSH_THRESHOLD: usize = 10_000;
+
 /// What [`Indexer::rebase_onto`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RebaseOutcome {
@@ -945,7 +955,96 @@ pub trait DocIdFetcher: Send + Sync {
         namespace: &NamespaceId,
         segment_dirs: &[PathBuf],
     ) -> Result<(), KoshaError>;
+
+    /// Keep the id files of every one of `segment_dirs` local until the
+    /// returned guard is dropped, those already local included, fetching
+    /// what is not ([`Self::fetch_doc_ids`] on the dirs whose ids are not
+    /// readable), so a disk cache over its bound cannot evict them between
+    /// the fetch (or the readability check) and the read. The default only
+    /// fetches.
+    fn hold_doc_ids(
+        &self,
+        namespace: &NamespaceId,
+        segment_dirs: &[PathBuf],
+    ) -> Result<SegmentHold, KoshaError> {
+        let remote: Vec<PathBuf> = segment_dirs
+            .iter()
+            .filter(|dir| !kosha_segment::doc_ids_readable(dir))
+            .cloned()
+            .collect();
+        if !remote.is_empty() {
+            self.fetch_doc_ids(namespace, &remote)?;
+        }
+        Ok(Box::new(()))
+    }
 }
+
+/// Makes one remote segment local and keeps it local while a write reads
+/// it: the segment-by-segment counterpart of making every segment local
+/// before the write, which a namespace larger than the node's disk cache
+/// could never finish (the cache evicted the first segments to fit the
+/// last, and the write failed on them). The server installs one
+/// ([`Indexer::set_segment_fetcher`]); without one, segments must already
+/// be local.
+pub trait SegmentFetcher: Send + Sync {
+    /// Make `segment_dir` readable (its vector indexes excepted: no write
+    /// path reads them) and keep it in place until the returned guard is
+    /// dropped. `Err(KoshaError::SegmentNotFound)` when it cannot be
+    /// fetched.
+    fn hold_segment(
+        &self,
+        namespace: &NamespaceId,
+        segment_dir: &Path,
+    ) -> Result<SegmentHold, KoshaError>;
+}
+
+/// Snapshots a delete by filter takes before it gives up (retryably) on
+/// compactions that keep removing the segments it scanned
+/// ([`Indexer::delete_by_query_measured`]).
+const DELETE_SCAN_ATTEMPTS: u32 = 3;
+
+/// Segments whose id files an id index build fetches and holds local at
+/// once ([`DocIdFetcher::hold_doc_ids`]): bounds what the build adds to the
+/// disk cache to this many segments' `doc_store.offsets`.
+const ID_READ_BATCH_SEGMENTS: usize = 32;
+
+/// One segment of a delete by filter's snapshot
+/// ([`Indexer::delete_by_query_measured`]), read after `state` is released.
+struct DeleteCandidate {
+    segment_id: SegmentId,
+    time_bounds: Option<[i64; 2]>,
+    dir: PathBuf,
+    footer: Option<Arc<kosha_core::Footer>>,
+    /// How many tombstones the segment had at the snapshot (a scan result
+    /// stays valid only while that is unchanged: see the locks it holds).
+    dead_len: usize,
+}
+
+/// A delete by filter's result for one segment
+/// ([`Indexer::delete_by_query_measured`]), kept across its rescans while
+/// the segment and its tombstones are unchanged.
+struct SegmentScan {
+    /// How many tombstones the segment had when it was scanned. Its
+    /// tombstones only grow (compaction moves them to its output with the
+    /// segment, retiring this one), so an unchanged count is an unchanged
+    /// set. Not the set itself: one copy per scanned segment, held to the
+    /// apply, was a copy of every tombstone of the namespace.
+    dead_len: usize,
+    /// `None` when the segment's time bounds or column stats rule the
+    /// filter out (pruned, never opened).
+    result: Option<SegmentMatches>,
+}
+
+/// The live documents of one segment a delete by filter matches.
+struct SegmentMatches {
+    matching: Vec<u32>,
+    ids: Vec<DocumentId>,
+    stored_bytes: u64,
+}
+
+/// What [`SegmentFetcher::hold_segment`] returns: the segment stays local
+/// until this is dropped.
+pub type SegmentHold = Box<dyn Send>;
 
 /// An `index_documents` write queued in the WAL whose documents are not
 /// applied yet (#785): its LSN in [`NamespaceState::inflight`], removed (and
@@ -1262,10 +1361,17 @@ pub struct Indexer {
     /// Fetches the id files of remote segments for id index builds; unset
     /// when every segment is local (tests, tools, local storage).
     doc_id_fetcher: OnceLock<Arc<dyn DocIdFetcher>>,
+    /// Holds remote segments local while a write reads them, one at a
+    /// time ([`SegmentFetcher`]); unset when every segment is local.
+    segment_fetcher: OnceLock<Arc<dyn SegmentFetcher>>,
     adaptive_flush: bool,
     adaptive_flush_max_docs: usize,
     deletes_loader: Mutex<Option<Arc<DeletesLoader>>>,
     post_durable_lease_check: Mutex<Option<Arc<PostDurableLeaseCheck>>>,
+    /// G2/G3 phase G: streamed inputs and upload-before-publish for
+    /// bulk-mode clustered merges ([`stream_merge`]); unset = every input
+    /// is read hydrated and outputs stay local until the publish.
+    merge_streams: Mutex<Option<Arc<dyn stream_merge::MergeStreams>>>,
     deletes_loads: std::sync::atomic::AtomicU64,
     /// Server-wide fallback cap on distinct field names per namespace when
     /// `NamespaceSchema::total_fields_limit` is unset (#704). `None` = unlimited.
@@ -1462,7 +1568,7 @@ impl Indexer {
     ) -> Self {
         let idx = Self {
             data_dir,
-            flush_threshold: 1000,
+            flush_threshold: DEFAULT_FLUSH_THRESHOLD,
             flush_bytes: DEFAULT_FLUSH_BYTES,
             bm25_params: Bm25Params::default(),
             wal,
@@ -1472,7 +1578,7 @@ impl Indexer {
             max_concurrent_flush_writers: 4,
             // Matches `flush_threshold`'s default: a threshold flush is one
             // segment; only a >= 2x backlog splits (#241).
-            min_docs_per_flush_writer: 1000,
+            min_docs_per_flush_writer: DEFAULT_FLUSH_THRESHOLD,
             segment_builds: None,
             local_retired: Mutex::new(Vec::new()),
             instance: uuid::Uuid::new_v4().simple().to_string(),
@@ -1481,10 +1587,12 @@ impl Indexer {
             buffered_upserts: false,
             observer: write_stats::ObserverSlot::default(),
             doc_id_fetcher: OnceLock::new(),
+            segment_fetcher: OnceLock::new(),
             adaptive_flush: adaptive_flush_from_env(),
             adaptive_flush_max_docs: adaptive_flush_max_docs_from_env(),
             deletes_loader: Mutex::new(None),
             post_durable_lease_check: Mutex::new(None),
+            merge_streams: Mutex::new(None),
             deletes_loads: std::sync::atomic::AtomicU64::new(0),
             default_total_fields_limit: default_total_fields_limit_from_env(),
             versioned_tombstone_grace: versioned_tombstone_grace_from_env(),
@@ -1862,6 +1970,18 @@ impl Indexer {
         *self.deletes_loader.lock().unwrap() = Some(loader);
     }
 
+    /// G2/G3 phase G: stream the sorted inputs of bulk-mode clustered
+    /// merges through `streams` and hand each finished output to it before
+    /// the publish ([`stream_merge`]). `None` turns it off.
+    pub fn set_merge_streams(&self, streams: Option<Arc<dyn stream_merge::MergeStreams>>) {
+        *self.merge_streams.lock().unwrap() = streams;
+    }
+
+    /// The streams set by [`Self::set_merge_streams`].
+    pub fn merge_streams(&self) -> Option<Arc<dyn stream_merge::MergeStreams>> {
+        self.merge_streams.lock().unwrap().clone()
+    }
+
     /// Install a lease verification hook executed after `wal.wait_durable`
     /// returns and before the write is applied to memory or acknowledged
     /// (sharding v2 P2-4).
@@ -2008,62 +2128,156 @@ impl Indexer {
             // it first, through the fetcher, not under `state`.
             self.ensure_id_index(namespace, &handle)?;
         }
+        // `mutation` (with `writes`) keeps the tombstones this writer adds
+        // as they are until the delete applies: no flush, retention expiry
+        // or other delete or upsert runs meanwhile. `state` itself is held
+        // only to snapshot and to apply, not while the segments are read:
+        // reading a segment may fetch it from remote storage first
+        // ([`SegmentFetcher`]), and a delete across hundreds of remote
+        // segments held `state` for minutes, stalling the namespace's
+        // publication, stats and reads behind it.
+        //
+        // Neither `compact` nor anything else stops the two operations
+        // that change the segment set without `mutation`: a compaction
+        // commit (so a delete by filter still lands while a compaction
+        // merges, minutes on a large group; the commit carries it onto the
+        // output) and a rebase onto a remote manifest (`rebase_onto` takes
+        // `compact` and `state`). Either can retire a segment this scan
+        // read, or (a rebase) bring a remote segment's tombstones. A
+        // segment is therefore taken as scanned only while it is still in
+        // the manifest with the tombstones it was scanned under; at the
+        // apply (under `state`, held from the check to the end) every other
+        // segment is scanned again, and only those: a scan's per-segment
+        // result stays valid while its segment and tombstones are unchanged.
         let _mutation = handle.mutation.lock().unwrap();
-        let mut state = handle.state.lock().unwrap();
-        // Include buffered documents in the deletion's snapshot.
-        Self::flush_namespace_in(
-            &mut state,
-            namespace,
-            &self.data_dir,
-            self.wal_enabled,
-            self.wal.stripe_for(namespace),
-            self.segment_format_defaults.as_ref(),
-            &self.compaction_policy.layout,
-        )?;
-        // First compute every match; read failure must not leave a partial
-        // deletion in memory that the caller was told failed.
-        let mut changes = Vec::new();
-        let mut deleted_ids = HashSet::new();
-        let mut stored_bytes = 0u64;
-        let mut segments_pruned = 0usize;
-        let time_field = state.manifest.effective_time_field().to_string();
-        for entry in &state.manifest.segments {
-            if !kosha_core::manifest_entry_may_match(filter, &time_field, entry) {
-                segments_pruned += 1;
-                continue;
-            }
-            let seg_dir = state
-                .manifest
-                .segment_dir(&self.data_dir, namespace, &entry.segment_id);
-            // A segment whose column stats rule the filter out is never
-            // opened. A missing or unreadable footer keeps the segment.
-            let footer = state.manifest.footer_or_read(&entry.segment_id, || {
-                kosha_segment::SegmentReader::read_footer(&seg_dir).ok()
+        let mut scanned: HashMap<SegmentId, SegmentScan> = HashMap::new();
+        let mut attempt = 0;
+        let (mut state, changes, deleted_ids, stored_bytes, segments_pruned) = loop {
+            attempt += 1;
+            let (time_field, candidates) = {
+                let mut state = handle.state.lock().unwrap();
+                // Include buffered documents in the deletion's snapshot.
+                Self::flush_namespace_in(
+                    &mut state,
+                    namespace,
+                    &self.data_dir,
+                    self.wal_enabled,
+                    self.wal.stripe_for(namespace),
+                    self.segment_format_defaults.as_ref(),
+                    &self.compaction_policy.layout,
+                )?;
+                let candidates: Vec<DeleteCandidate> = state
+                    .manifest
+                    .segments
+                    .iter()
+                    .map(|entry| DeleteCandidate {
+                        segment_id: entry.segment_id.clone(),
+                        time_bounds: entry.time_bounds,
+                        dir: state.manifest.segment_dir(
+                            &self.data_dir,
+                            namespace,
+                            &entry.segment_id,
+                        ),
+                        footer: state.manifest.segment_footer_arc(&entry.segment_id),
+                        dead_len: state
+                            .tombstones
+                            .get(&entry.segment_id)
+                            .map_or(0, HashSet::len),
+                    })
+                    .collect();
+                (
+                    state.manifest.effective_time_field().to_string(),
+                    candidates,
+                )
+            };
+            // Results of segments no longer in the snapshot, or whose
+            // tombstones changed since they were scanned, are dropped.
+            scanned.retain(|segment, scan| {
+                candidates
+                    .iter()
+                    .any(|c| &c.segment_id == segment && c.dead_len == scan.dead_len)
             });
-            if footer.is_some_and(|footer| !kosha_core::footer_stats_may_match(filter, &footer)) {
-                segments_pruned += 1;
-                continue;
-            }
-            let reader = kosha_segment::SegmentReader::open(seg_dir)?;
-            // The search path's evaluator (columnar or `filters.bin`), so a
-            // delete matches exactly the documents a search would.
-            let mut matching_set = reader.evaluate_filter(filter)?;
-            if let Some(dead) = state.tombstones.get(&entry.segment_id) {
-                matching_set.remove_all(dead);
-            }
-            let matching: Vec<u32> = matching_set.iter().collect();
-            for seq in &matching {
-                let meta = reader
-                    .doc_meta(*seq)
-                    .ok_or_else(|| KoshaError::NotFound("delete doc metadata missing".into()))?;
-                deleted_ids.insert(DocumentId(meta.doc_id.to_owned()));
-                // `None` for a legacy segment without `doc_store.offsets`.
-                if let Some((_, length)) = reader.try_doc_span(*seq)? {
-                    stored_bytes = stored_bytes.saturating_add(u64::from(length));
+            // First compute every match; read failure must not leave a
+            // partial deletion in memory that the caller was told failed.
+            let mut failed = None;
+            for candidate in candidates {
+                if scanned.contains_key(&candidate.segment_id) {
+                    continue;
+                }
+                let segment_id = candidate.segment_id.clone();
+                match self.scan_delete_candidate(
+                    namespace,
+                    &handle.state,
+                    filter,
+                    &time_field,
+                    candidate,
+                ) {
+                    Ok(scan) => {
+                        scanned.insert(segment_id, scan);
+                    }
+                    Err(error) => {
+                        failed = Some((segment_id, error));
+                        break;
+                    }
                 }
             }
-            changes.push((entry.segment_id.clone(), matching));
-        }
+            let state = handle.state.lock().unwrap();
+            let current = |segment: &SegmentId, dead_len: usize| {
+                state
+                    .manifest
+                    .segments
+                    .iter()
+                    .any(|e| &e.segment_id == segment)
+                    && state.tombstones.get(segment).map_or(0, HashSet::len) == dead_len
+            };
+            if let Some((segment, error)) = failed {
+                // A segment that could not be read because a compaction or
+                // rebase retired it meanwhile: scan what changed again.
+                // Anything else fails the delete.
+                if state
+                    .manifest
+                    .segments
+                    .iter()
+                    .any(|e| e.segment_id == segment)
+                {
+                    return Err(error);
+                }
+                if attempt < DELETE_SCAN_ATTEMPTS {
+                    continue;
+                }
+                return Err(KoshaError::SegmentNotFound(segment));
+            }
+            // Refuse (retryably) rather than apply to a segment that is gone
+            // or whose tombstones moved: scan those again.
+            if let Some(stale) = scanned
+                .iter()
+                .find(|(segment, scan)| !current(segment, scan.dead_len))
+                .map(|(segment, _)| segment.clone())
+            {
+                if attempt < DELETE_SCAN_ATTEMPTS {
+                    continue;
+                }
+                return Err(KoshaError::SegmentNotFound(stale));
+            }
+            // Every live segment has a result (the snapshot was taken under
+            // `mutation`, and anything added since came from a compaction or
+            // rebase of scanned segments, which the check above caught).
+            let mut changes = Vec::new();
+            let mut deleted_ids = HashSet::new();
+            let mut stored_bytes = 0u64;
+            let mut segments_pruned = 0usize;
+            for (segment, scan) in scanned.drain() {
+                match scan.result {
+                    None => segments_pruned += 1,
+                    Some(found) => {
+                        stored_bytes = stored_bytes.saturating_add(found.stored_bytes);
+                        deleted_ids.extend(found.ids);
+                        changes.push((segment, found.matching));
+                    }
+                }
+            }
+            break (state, changes, deleted_ids, stored_bytes, segments_pruned);
+        };
         let total = changes.iter().map(|(_, ids)| ids.len()).sum();
         // Crash-point seam (#257): the matches are known, nothing of the
         // delete is durable or applied yet.
@@ -2632,6 +2846,7 @@ impl Indexer {
         // Condition field lookups read filter columns / doc_store only and
         // never touch inverted postings.
         for (_seg_id, (path, targets)) in by_segment {
+            let _held = self.hold_segment(namespace, &path)?;
             let reader = kosha_segment::SegmentReader::open_with_arc_footer_lazy(
                 path, false, None, None, false, true,
             )?;
@@ -2931,17 +3146,19 @@ impl Indexer {
         missing: &[(SegmentId, PathBuf)],
         tombstones: &HashMap<SegmentId, HashSet<u32>>,
     ) -> Result<(), KoshaError> {
-        if let Some(fetcher) = self.doc_id_fetcher.get() {
-            let remote: Vec<PathBuf> = missing
-                .iter()
-                .filter(|(_, dir)| !kosha_segment::doc_ids_readable(dir))
-                .map(|(_, dir)| dir.clone())
-                .collect();
-            if !remote.is_empty() {
-                fetcher.fetch_doc_ids(namespace, &remote)?;
-            }
+        let Some(fetcher) = self.doc_id_fetcher.get() else {
+            return Self::index_segments(index, missing, tombstones);
+        };
+        // A batch at a time, each batch's id files held local from its
+        // fetch to its read and released before the next: fetched all at
+        // once and unpinned, a disk cache over its bound evicted some
+        // before they were read and the write failed (`SegmentNotFound`).
+        for batch in missing.chunks(ID_READ_BATCH_SEGMENTS) {
+            let dirs: Vec<PathBuf> = batch.iter().map(|(_, dir)| dir.clone()).collect();
+            let _held = fetcher.hold_doc_ids(namespace, &dirs)?;
+            Self::index_segments(index, batch, tombstones)?;
         }
-        Self::index_segments(index, missing, tombstones)
+        Ok(())
     }
 
     /// Number of distinct ids currently held in `namespace`'s in-memory
@@ -3347,9 +3564,11 @@ impl Indexer {
                     .filter(|dir| !dir.join("footer.json").is_file())
                     .collect()
             };
-            if !footerless.is_empty() {
-                fetcher.fetch_doc_ids(namespace, &footerless)?;
-            }
+            let _held = if footerless.is_empty() {
+                None
+            } else {
+                Some(fetcher.hold_doc_ids(namespace, &footerless)?)
+            };
             let mut guard = handle.vector_dims.lock().unwrap();
             if guard.is_none() {
                 let (dims, unread) = self.known_vector_dims(namespace, &handle);
@@ -3409,6 +3628,105 @@ impl Indexer {
     /// call is ignored.
     pub fn set_doc_id_fetcher(&self, fetcher: Arc<dyn DocIdFetcher>) {
         let _ = self.doc_id_fetcher.set(fetcher);
+    }
+
+    /// Hold remote segments local through `fetcher` while a write reads
+    /// them ([`SegmentFetcher`]). Set at most once; a second call is
+    /// ignored.
+    pub fn set_segment_fetcher(&self, fetcher: Arc<dyn SegmentFetcher>) {
+        let _ = self.segment_fetcher.set(fetcher);
+    }
+
+    /// Whether writes fetch the segments they read one at a time
+    /// ([`Self::set_segment_fetcher`]), so a caller need not make them all
+    /// local first.
+    pub fn fetches_segments(&self) -> bool {
+        self.segment_fetcher.get().is_some()
+    }
+
+    /// One segment of a delete by filter: pruned by its time bounds or
+    /// column stats, or held local ([`Self::hold_segment`]) while the
+    /// filter is evaluated on it and its matches' ids and stored sizes are
+    /// read, then released.
+    fn scan_delete_candidate(
+        &self,
+        namespace: &NamespaceId,
+        state: &Mutex<NamespaceState>,
+        filter: &FilterClause,
+        time_field: &str,
+        candidate: DeleteCandidate,
+    ) -> Result<SegmentScan, KoshaError> {
+        let pruned = SegmentScan {
+            dead_len: candidate.dead_len,
+            result: None,
+        };
+        if let Some(bounds) = candidate.time_bounds {
+            if !kosha_core::manifest_entry_may_match_range(filter, time_field, bounds) {
+                return Ok(pruned);
+            }
+        }
+        let seg_dir = candidate.dir;
+        // A segment whose column stats rule the filter out is never
+        // opened. A missing or unreadable footer keeps the segment.
+        let footer = candidate.footer.or_else(|| {
+            kosha_segment::SegmentReader::read_footer(&seg_dir)
+                .ok()
+                .map(Arc::new)
+        });
+        if footer.is_some_and(|footer| !kosha_core::footer_stats_may_match(filter, &footer)) {
+            return Ok(pruned);
+        }
+        // One segment local at a time, released before the next: the
+        // segments a delete reads need not fit the disk cache together.
+        let _held = self.hold_segment(namespace, &seg_dir)?;
+        let reader = kosha_segment::SegmentReader::open(seg_dir)?;
+        // The search path's evaluator (columnar or `filters.bin`), so a
+        // delete matches exactly the documents a search would.
+        let mut matching_set = reader.evaluate_filter(filter)?;
+        // The segment's tombstones read in place, under `state` for just
+        // this, and the count they had recorded with the result.
+        let dead_len = {
+            let state = state.lock().unwrap();
+            let dead = state.tombstones.get(&candidate.segment_id);
+            if let Some(dead) = dead {
+                matching_set.remove_all(dead);
+            }
+            dead.map_or(0, HashSet::len)
+        };
+        let matching: Vec<u32> = matching_set.iter().collect();
+        let mut ids = Vec::with_capacity(matching.len());
+        let mut stored_bytes = 0u64;
+        for seq in &matching {
+            let meta = reader
+                .doc_meta(*seq)
+                .ok_or_else(|| KoshaError::NotFound("delete doc metadata missing".into()))?;
+            ids.push(DocumentId(meta.doc_id.to_owned()));
+            // `None` for a legacy segment without `doc_store.offsets`.
+            if let Some((_, length)) = reader.try_doc_span(*seq)? {
+                stored_bytes = stored_bytes.saturating_add(u64::from(length));
+            }
+        }
+        Ok(SegmentScan {
+            dead_len,
+            result: Some(SegmentMatches {
+                matching,
+                ids,
+                stored_bytes,
+            }),
+        })
+    }
+
+    /// Make `segment_dir` local and keep it so while the returned guard
+    /// lives; `None` (nothing to hold) without a [`SegmentFetcher`].
+    fn hold_segment(
+        &self,
+        namespace: &NamespaceId,
+        segment_dir: &Path,
+    ) -> Result<Option<SegmentHold>, KoshaError> {
+        self.segment_fetcher
+            .get()
+            .map(|fetcher| fetcher.hold_segment(namespace, segment_dir))
+            .transpose()
     }
 
     /// Whether an id index build fetches the id files of segments that are
@@ -3873,27 +4191,16 @@ impl Indexer {
                     );
                     bases.insert(doc.id.clone(), base);
                 }
-                // G2 phase B: the flush sort key, not a manifest copy.
-                let flush_spec = layout_compaction::flush_sort_spec(
-                    &state.manifest,
-                    self.compaction_policy
-                        .layout
-                        .active(&namespace.0, &state.manifest),
-                );
                 drop(buffered);
                 drop(state);
-                break (
-                    writes,
-                    compact,
-                    mutation,
-                    (params, locations, bases, flush_spec),
-                );
+                break (writes, compact, mutation, (params, locations, bases));
             }
         };
-        let (params, locations, mut bases, flush_spec) = lookups;
+        let (params, locations, mut bases) = lookups;
         // Same seam as the merge upsert's: old locations and merge bases are
         // read, no segment opened yet.
         fail::fail_point!("upsert.before_io");
+        self.read_flushed_bases(&namespace, bases.values_mut())?;
 
         let mut in_batch: HashMap<DocumentId, Vec<kosha_core::Field>> = HashMap::new();
         let mut applied_order: Vec<DocumentId> = Vec::new();
@@ -3942,7 +4249,21 @@ impl Indexer {
             .collect();
         // G2 phase B: a clustered namespace's segment is written in key
         // order (no-op with the switch off).
-        layout_compaction::sort_flush_docs_by(flush_spec.as_ref(), &mut replacements);
+        {
+            // G2 phase B sort reads the manifest under a short state hold
+            // (main no longer copies the state for a write; `writes`,
+            // `compact` and `mutation` are still held, so the layout key
+            // cannot change before the segment is written).
+            let state = handle.state.lock().unwrap();
+            layout_compaction::sort_flush_docs(
+                &state.manifest,
+                self.compaction_policy
+                    .layout
+                    .active(&namespace.0, &state.manifest),
+                &mut replacements,
+                None,
+            );
+        }
 
         if replacements.is_empty() {
             return Ok((0, results));
@@ -4076,6 +4397,8 @@ impl Indexer {
                 })
                 .collect()
         };
+        let mut bases = bases;
+        self.read_flushed_bases(namespace, bases.iter_mut().flatten())?;
         items
             .into_iter()
             .zip(bases)
@@ -4155,7 +4478,41 @@ impl Indexer {
         }
     }
 
-    /// The fields of a flushed copy, read from its segment.
+    /// Read every [`MergeBase::Flushed`] of `bases` into
+    /// [`MergeBase::Buffered`]: each segment once, held local
+    /// ([`SegmentFetcher`]) from before its fetch until its last read, and
+    /// released before the next. Holding a segment per document instead
+    /// released it after every document, and at a full disk cache each
+    /// release could evict the segment the next document needed.
+    fn read_flushed_bases<'a>(
+        &self,
+        namespace: &NamespaceId,
+        bases: impl IntoIterator<Item = &'a mut MergeBase>,
+    ) -> Result<(), KoshaError> {
+        let mut by_segment: HashMap<PathBuf, Vec<&'a mut MergeBase>> = HashMap::new();
+        for base in bases {
+            if let MergeBase::Flushed(path, _) = base {
+                by_segment.entry(path.clone()).or_default().push(base);
+            }
+        }
+        for (path, bases) in by_segment {
+            let _held = self.hold_segment(namespace, &path)?;
+            let reader = kosha_segment::SegmentReader::open_with_options(path, false)?;
+            for base in bases {
+                if let MergeBase::Flushed(_, seq) = *base {
+                    let fields = reader
+                        .doc_record_full(seq)?
+                        .ok_or_else(|| KoshaError::NotFound("replacement document missing".into()))?
+                        .fields;
+                    *base = MergeBase::Buffered(fields);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The fields of a flushed copy, read from its segment (a base
+    /// [`Self::read_flushed_bases`] has not read).
     fn flushed_fields(path: PathBuf, seq: u32) -> Result<Vec<kosha_core::Field>, KoshaError> {
         let reader = kosha_segment::SegmentReader::open_with_options(path, false)?;
         Ok(reader
@@ -4289,26 +4646,15 @@ impl Indexer {
                         ));
                     }
                 }
-                // G2 phase B: the flush sort key, not a manifest copy.
-                let flush_spec = layout_compaction::flush_sort_spec(
-                    &state.manifest,
-                    self.compaction_policy
-                        .layout
-                        .active(&namespace.0, &state.manifest),
-                );
                 drop(buffered);
                 drop(state);
-                break (
-                    writes,
-                    compact,
-                    mutation,
-                    (params, locations, bases, flush_spec),
-                );
+                break (writes, compact, mutation, (params, locations, bases));
             }
         };
-        let (params, locations, bases, flush_spec) = lookups;
+        let (params, locations, mut bases) = lookups;
         before_io();
         fail::fail_point!("upsert.before_io");
+        self.read_flushed_bases(&namespace, bases.iter_mut())?;
         let mut replacements = Vec::with_capacity(count);
         let mut bases = bases.into_iter();
         for mut doc in documents {
@@ -4317,7 +4663,21 @@ impl Indexer {
             }
             replacements.push(doc);
         }
-        layout_compaction::sort_flush_docs_by(flush_spec.as_ref(), &mut replacements);
+        {
+            // G2 phase B sort reads the manifest under a short state hold
+            // (main no longer copies the state for a write; `writes`,
+            // `compact` and `mutation` are still held, so the layout key
+            // cannot change before the segment is written).
+            let state = handle.state.lock().unwrap();
+            layout_compaction::sort_flush_docs(
+                &state.manifest,
+                self.compaction_policy
+                    .layout
+                    .active(&namespace.0, &state.manifest),
+                &mut replacements,
+                None,
+            );
+        }
         // WAL fsync and segment I/O happen with state unlocked. The operation
         // lock orders writes; compaction cannot move the old doc locations.
         let sequence = if self.wal_enabled {
@@ -4776,9 +5136,7 @@ impl Indexer {
     ) -> Result<(), KoshaError> {
         let started = Instant::now();
         let mut planned = (0usize, 0usize);
-        let in_progress = instr::FlushInProgress::start();
         let result = self.flush_pass_inner(namespace, handle, wal_through, &mut planned);
-        drop(in_progress);
         if let (Ok(()), Some(observer)) = (&result, self.observer.get()) {
             let (segments, documents) = planned;
             if segments > 0 {
@@ -5147,9 +5505,6 @@ impl Indexer {
         let result = writer
             .finalize(bm25_params)
             .map(|footer| (footer, segment_dir_bytes(&seg_dir)));
-        if let Ok((_, Some(bytes))) = &result {
-            instr::record_flushed_segment(*bytes);
-        }
         (seg_id, docs, result)
     }
 
@@ -5646,6 +6001,8 @@ impl Indexer {
             output: live.output,
             outputs: live.outputs,
             keep_local: live.keep_local,
+            vector_seeding: live.vector_seeding,
+            vector_build_paths: live.vector_build_paths,
         })
     }
 
@@ -5663,6 +6020,7 @@ impl Indexer {
         namespace: &NamespaceId,
         plan: &MergePlan,
     ) -> Result<CompactResult, KoshaError> {
+        let streams = self.merge_streams();
         self.compact_with_selector(
             namespace,
             |manifest, seg_dir| {
@@ -5673,6 +6031,8 @@ impl Indexer {
                 // the caller retries.
                 if let Some(pl) = plan.layout.as_ref() {
                     let relabel = pl.kind == layout_compaction::PlanKind::Move;
+                    // Phase G: an input the merge streams needs no local copy.
+                    let streams = streams.is_some() && pl.bulk.as_ref().is_some_and(|b| b.streamed);
                     let mut inputs = Vec::with_capacity(plan.inputs.len());
                     for planned in &plan.inputs {
                         let entry = manifest
@@ -5682,6 +6042,12 @@ impl Indexer {
                         if !relabel
                             && !is_fully_deleted(entry, manifest.tombstones.get(&entry.segment_id))
                             && !seg_dir(&entry.segment_id).exists()
+                            && !(streams
+                                && stream_merge::streams_input(
+                                    &self.compaction_policy,
+                                    manifest,
+                                    entry,
+                                ))
                         {
                             return None;
                         }
@@ -5965,9 +6331,27 @@ impl Indexer {
         }
         let mut any_docs = false;
         let old_segment_ids = plan.input_ids();
-        let seed_vectors = vector_index
-            .unwrap_or_else(kosha_segment::VectorCompactionMode::from_env)
-            == kosha_segment::VectorCompactionMode::Lire;
+        let vector_mode =
+            vector_index.unwrap_or_else(kosha_segment::VectorCompactionMode::from_env);
+        // `lire` and `centroids` both hand the inputs' postings to the
+        // writer: `centroids` falls back to them when the inputs large
+        // enough to offer centroids hold under half the column.
+        let seed_vectors = vector_mode != kosha_segment::VectorCompactionMode::Rebuild;
+        let seed_centroids = vector_mode == kosha_segment::VectorCompactionMode::Centroids;
+        // `centroids`: start centroids gathered per input right after it is
+        // copied (its remap is final then), bounded per column by 2 x nlist
+        // x dim floats; nlist from the planned live docs, re-cut to the
+        // actual output size before the build.
+        let mut centroid_acc: HashMap<String, OutputCentroids> = HashMap::new();
+        let planned_live_docs: usize = plan
+            .inputs
+            .iter()
+            .filter(|e| !dead_inputs.contains(&e.segment_id))
+            .map(|e| {
+                let dead = tombstones.get(&e.segment_id).map_or(0, |t| t.len());
+                (e.doc_count as usize).saturating_sub(dead)
+            })
+            .sum();
         let vector_profile = if seed_vectors
             && std::env::var("KOSHA_VECTOR_COMPACTION_PROFILE").as_deref() == Ok("1")
         {
@@ -6096,6 +6480,16 @@ impl Indexer {
             if seed_vectors {
                 for (input, reader) in &readers {
                     seed_merged_vector_index(reader, &input_maps[*input], &mut writer);
+                    if seed_centroids {
+                        collect_output_centroids(
+                            reader,
+                            &input_maps[*input],
+                            0,
+                            u32::MAX,
+                            planned_live_docs,
+                            &mut centroid_acc,
+                        );
+                    }
                 }
             }
         } else if sort_by_time {
@@ -6177,6 +6571,16 @@ impl Indexer {
             if seed_vectors {
                 for (input, _, reader) in &live_inputs {
                     seed_merged_vector_index(reader, &input_maps[*input], &mut writer);
+                    if seed_centroids {
+                        collect_output_centroids(
+                            reader,
+                            &input_maps[*input],
+                            0,
+                            u32::MAX,
+                            planned_live_docs,
+                            &mut centroid_acc,
+                        );
+                    }
                 }
             }
         } else {
@@ -6217,6 +6621,16 @@ impl Indexer {
                 }
                 if seed_vectors {
                     seed_merged_vector_index(&reader, &input_maps[input], &mut writer);
+                    if seed_centroids {
+                        collect_output_centroids(
+                            &reader,
+                            &input_maps[input],
+                            0,
+                            u32::MAX,
+                            planned_live_docs,
+                            &mut centroid_acc,
+                        );
+                    }
                 }
             }
         }
@@ -6224,18 +6638,33 @@ impl Indexer {
         // No input held a live document: there is no output segment, and
         // the publish below only drops the inputs from the manifest. The
         // writer's `Drop` removes its empty output directory.
+        let mut vector_build_paths = Vec::new();
         let footer = if any_docs {
+            let mut centroids_offered: HashMap<String, usize> = HashMap::new();
+            for (field, c) in centroid_acc.drain() {
+                let (start, covered) = c.finish(next_new_seq as usize);
+                centroids_offered.insert(field.clone(), start.len());
+                writer.seed_vector_centroids(&field, start, covered);
+            }
             let vector_builds = writer.vector_index_builds();
             let footer = writer.finalize(bm25_params)?;
-            // Staleness signals of every seeded column (#464), one line
-            // each: what a KOSHA_VECTOR_REBUILD_* threshold is tuned from.
+            // One line per vector column: the staleness signals of a seeded
+            // column (#464, what a KOSHA_VECTOR_REBUILD_* threshold is tuned
+            // from), the build path and the partition-purity proxy.
             for build in vector_builds.lock().unwrap().iter() {
-                if build.lire || build.rebuild.is_some() {
-                    eprintln!(
-                        "INFO: compaction {}/{} vector field '{}': {build}",
-                        namespace.0, seg_id.0, build.field
-                    );
-                }
+                vector_build_paths.push(build.path());
+                eprintln!(
+                    "INFO: compaction {}/{} vector field '{}': {build} build_path={} \
+                     start_centroids={} centroids_offered={} cohesion={:.4} build_ms={}",
+                    namespace.0,
+                    seg_id.0,
+                    build.field,
+                    build.path(),
+                    build.start_centroids,
+                    centroids_offered.get(&build.field).copied().unwrap_or(0),
+                    build.cohesion,
+                    build.build_ms,
+                );
             }
             Some(footer)
         } else {
@@ -6396,6 +6825,8 @@ impl Indexer {
             outputs: output_segment_id.iter().cloned().collect(),
             output: output_segment_id,
             keep_local: Vec::new(),
+            vector_seeding: None,
+            vector_build_paths,
         })
     }
 
@@ -8190,18 +8621,10 @@ impl Indexer {
         // segment the rebase just dropped.
         let _compact = handle.compact.lock().unwrap();
         let mut state = handle.state.lock().unwrap();
-        let conflict = |state: &NamespaceState, code: instr::RebaseAbortReason, reason: String| {
-            instr::record_rebase_abort(code);
+        let conflict = |state: &NamespaceState, reason: String| {
             eprintln!(
-                "WARN: manifest rebase of namespace {} onto version {} aborted: {reason} \
-                 [instr: event=rebase_abort namespace={} reason={} remote_version={} \
-                 published_version={}]",
-                namespace.0,
-                remote.version,
-                namespace.0,
-                code.as_str(),
-                remote.version,
-                state.published_version
+                "WARN: manifest rebase of namespace {} onto version {} aborted: {reason}",
+                namespace.0, remote.version
             );
             KoshaError::ManifestConflict {
                 namespace: namespace.clone(),
@@ -8214,11 +8637,7 @@ impl Indexer {
                 "remote version is older than this writer's published version {}",
                 state.published_version
             );
-            return Err(conflict(
-                &state,
-                instr::RebaseAbortReason::RemoteOlder,
-                reason,
-            ));
+            return Err(conflict(&state, reason));
         }
         let remote_tombstones = std::mem::take(&mut remote.tombstones);
         let remote_ids: HashSet<SegmentId> = remote
@@ -8260,11 +8679,7 @@ impl Indexer {
                         "segment {} was compacted away both locally and remotely",
                         id.0
                     );
-                    return Err(conflict(
-                        &state,
-                        instr::RebaseAbortReason::CompactedBothSides,
-                        reason,
-                    ));
+                    return Err(conflict(&state, reason));
                 }
                 if base.new_deletes(id, &remote_tombstones) > 0 {
                     match Self::carry_compacted_deletes(
@@ -8276,19 +8691,12 @@ impl Indexer {
                         &mut carried,
                     ) {
                         Ok(moved) => carried_count += moved,
-                        Err(reason) => {
-                            return Err(conflict(
-                                &state,
-                                instr::RebaseAbortReason::RemoteDeleteInCompactedSegment,
-                                reason,
-                            ))
-                        }
+                        Err(reason) => return Err(conflict(&state, reason)),
                     }
                 }
                 removed.insert(id.clone());
             }
             if carried_count > 0 {
-                instr::record_rebase_carry(carried_count as u64);
                 println!(
                     "manifest rebase of namespace {} onto version {}: carried {carried_count} \
                      remote delete(s) on locally compacted segment(s) onto {} merge output(s)",
@@ -8336,11 +8744,7 @@ impl Indexer {
                              and they could not be re-applied: {error}",
                             orphaned[0].0
                         );
-                        return Err(conflict(
-                            &state,
-                            instr::RebaseAbortReason::RetargetFailed,
-                            reason,
-                        ));
+                        return Err(conflict(&state, reason));
                     }
                 }
             };
@@ -9275,6 +9679,142 @@ fn seed_merged_vector_index(
     }
 }
 
+/// A compaction input contributes start centroids
+/// (`KOSHA_VECTOR_COMPACTION=centroids`) only when its vector column holds
+/// at least this many vectors (8 x
+/// [`kosha_segment::LIRE_ADOPT_MIN_VECTORS`], >= ~64 postings). A
+/// flush-sized input's postings each mix many of the data's clusters, so
+/// its centroids are poor starts (harness, 100K, 256 clusters: L0 -> L1
+/// from 1-1.5K-vector flushes seeded by their centroids 0.53 recall@5%,
+/// from scratch 0.68; diag-layout-knn-recall / G2 phase E 64fb67ba). An
+/// output mostly fed by such inputs keeps the `lire` build.
+pub(crate) const CENTROID_SEED_MIN_SOURCE_VECTORS: u64 =
+    8 * kosha_segment::LIRE_ADOPT_MIN_VECTORS as u64;
+
+/// Start centroids for one vector column of one merge output, gathered
+/// over its inputs ([`collect_output_centroids`]).
+#[derive(Debug, Default)]
+pub(crate) struct OutputCentroids {
+    /// (members of the posting in this output, its centroid), pruned to
+    /// the `nlist` heaviest.
+    candidates: Vec<(usize, Vec<f32>)>,
+    nlist: usize,
+    /// The column's target posting size (members per posting).
+    target: usize,
+    /// Vectors of this output held by the contributing (large enough)
+    /// inputs' postings.
+    covered: usize,
+}
+
+impl OutputCentroids {
+    fn prune(&mut self) {
+        self.candidates
+            .sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.len().cmp(&b.1.len())));
+        self.candidates.truncate(self.nlist);
+    }
+
+    /// The start centroids (heaviest first, `ceil(output_docs / target
+    /// posting size)` of them at most) and the covered count.
+    pub(crate) fn finish(mut self, output_docs: usize) -> (Vec<Vec<f32>>, usize) {
+        self.nlist = output_docs.div_ceil(self.target).max(1);
+        self.prune();
+        (
+            self.candidates.into_iter().map(|(_, c)| c).collect(),
+            self.covered,
+        )
+    }
+}
+
+/// Start centroids for one merge output from one input
+/// (`KOSHA_VECTOR_COMPACTION=centroids`). `global[old_doc_seq]` is the
+/// doc's position in the merge's output sequence (`u32::MAX` = not
+/// copied); the output holds `start..end`, about `output_docs` documents.
+///
+/// Each of the input's postings with members in this output offers its
+/// centroid, weighted by those members; per column only the `nlist =
+/// ceil(output_docs / target_posting_size)` heaviest are kept (bounded:
+/// at most 2 x nlist x dim floats held while gathering). The writer then
+/// assigns every output vector to its exact nearest start centroid and
+/// refines ([`kosha_segment::SegmentWriter::seed_vector_centroids`]).
+/// Inputs under [`CENTROID_SEED_MIN_SOURCE_VECTORS`] offer nothing.
+pub(crate) fn collect_output_centroids(
+    reader: &kosha_segment::SegmentReader,
+    global: &[u32],
+    start: u32,
+    end: u32,
+    output_docs: usize,
+    acc: &mut HashMap<String, OutputCentroids>,
+) {
+    let Some(fields) = reader.footer().vector_fields.clone() else {
+        return;
+    };
+    for meta in fields {
+        if !offers_centroids(&meta) {
+            continue;
+        }
+        let layout = match reader.vector_posting_layout(&meta.name) {
+            Ok(Some(layout)) => layout,
+            Ok(None) => continue,
+            Err(e) => {
+                eprintln!(
+                    "WARN: compaction: cannot read the vector postings of {} field '{}' ({e}) \
+                     — its centroids are not used",
+                    reader.segment_dir().display(),
+                    meta.name
+                );
+                continue;
+            }
+        };
+        add_layout_centroids(&meta.name, &layout, global, start, end, output_docs, acc);
+    }
+}
+
+/// Whether an input's column offers its centroids to a merge output
+/// ([`collect_output_centroids`]).
+pub(crate) fn offers_centroids(meta: &kosha_core::VectorFieldMeta) -> bool {
+    meta.offsets && (meta.count as u64) >= CENTROID_SEED_MIN_SOURCE_VECTORS
+}
+
+/// The body of [`collect_output_centroids`] for one column's `layout`
+/// (phase G: a streamed input's layout is read once and kept).
+pub(crate) fn add_layout_centroids(
+    field: &str,
+    layout: &kosha_segment::VectorPostingLayout,
+    global: &[u32],
+    start: u32,
+    end: u32,
+    // About how many documents the output holds: `end - start` for a
+    // clustered output cut by key; the planned live docs for a plain merge
+    // (re-cut to the actual size in [`OutputCentroids::finish`]).
+    output_docs: usize,
+    acc: &mut HashMap<String, OutputCentroids>,
+) {
+    let target = kosha_segment::vector_target_posting_size(layout.dim).max(1);
+    let slot = acc
+        .entry(field.to_string())
+        .or_insert_with(|| OutputCentroids {
+            nlist: output_docs.div_ceil(target).max(1),
+            target,
+            ..OutputCentroids::default()
+        });
+    for p in &layout.postings {
+        let inside = p
+            .doc_seqs
+            .iter()
+            .filter_map(|&old| global.get(old as usize).copied())
+            .filter(|&g| g != u32::MAX && g >= start && g < end)
+            .count();
+        if inside == 0 {
+            continue;
+        }
+        slot.covered += inside;
+        slot.candidates.push((inside, p.centroid.clone()));
+        if slot.candidates.len() >= 2 * slot.nlist {
+            slot.prune();
+        }
+    }
+}
+
 /// Row ids of one compaction's output, in output `doc_seq` order (G4
 /// step 1). Built from each input's span: implicit (`lo + doc_seq`), or
 /// its [`kosha_core::row_ids::ROW_IDS_FILE`]. A document from an input
@@ -9388,19 +9928,6 @@ impl MergedRowIds {
     }
 }
 
-impl MergedRowIds {
-    /// [`Self::write`] for one output of a multi-output (clustered, G2
-    /// phase B) merge, then start the next output empty.
-    fn write_output(
-        &mut self,
-        seg_dir: &Path,
-    ) -> Result<Option<kosha_core::row_ids::RowIdSpan>, KoshaError> {
-        let span = self.write(seg_dir);
-        self.out.clear();
-        span
-    }
-}
-
 /// After `committed` (a manifest this writer published, or adopted) is
 /// durable: copy the row-id spans `prepare_publication` assigned on the
 /// committed snapshot into the writer's state, by segment id, and raise
@@ -9509,6 +10036,31 @@ pub fn apply_filter_delete(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `centroids` mode: the gathered start centroids are the heaviest
+    /// (most members in the output), cut to `ceil(output docs / target
+    /// posting size)` at the end; `covered` counts every member offered.
+    #[test]
+    fn output_centroids_keep_the_heaviest_nlist() {
+        let mut c = OutputCentroids {
+            nlist: 2,
+            target: 64,
+            ..OutputCentroids::default()
+        };
+        for (w, x) in [(5usize, 1.0f32), (50, 2.0), (7, 3.0), (40, 4.0), (1, 5.0)] {
+            c.covered += w;
+            c.candidates.push((w, vec![x]));
+            if c.candidates.len() >= 2 * c.nlist {
+                c.prune();
+            }
+        }
+        // Pruned at 2 x nlist while gathering: (50, 40) survive the first
+        // cut, then (1) joins. 100 output docs / 64 -> 2 kept, heaviest
+        // first.
+        let (start, covered) = c.finish(100);
+        assert_eq!(start, vec![vec![2.0], vec![4.0]]);
+        assert_eq!(covered, 103);
+    }
     use kosha_core::{DocumentId, Field, FilterClause};
 
     fn live_records(
@@ -10412,8 +10964,11 @@ mod tests {
 
     #[test]
     fn independent_writers_never_reuse_segment_object_keys() {
-        let base = std::env::temp_dir().join("kosha-independent-writer-ids");
-        let _ = std::fs::remove_dir_all(&base);
+        let base_guard = tempfile::Builder::new()
+            .prefix("kosha-independent-writer-ids-")
+            .tempdir()
+            .unwrap();
+        let base = base_guard.path().to_path_buf();
         let ns = NamespaceId("ns".into());
         let mut ids = HashSet::new();
         for writer in ["a", "b"] {
@@ -10437,8 +10992,11 @@ mod tests {
 
     #[test]
     fn regression_delete_survives_manifest_restore_and_covers_buffer() {
-        let dir = std::env::temp_dir().join("kosha-regression-delete-durable");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-regression-delete-durable-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let idx = Indexer::new(dir.clone());
         let ns = NamespaceId("ns".into());
         for id in ["flushed", "buffered"] {
@@ -10476,8 +11034,11 @@ mod tests {
 
     #[test]
     fn delete_before_publication_survives_crash_and_later_reinsert() {
-        let dir = std::env::temp_dir().join("kosha-delete-wal-recovery");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-delete-wal-recovery-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("ns".into());
         let doc = |id: &str| Document {
             id: DocumentId(id.into()),
@@ -11035,8 +11596,11 @@ mod tests {
 
     #[test]
     fn regression_recovered_upsert_replaces_committed_version() {
-        let dir = std::env::temp_dir().join("kosha-regression-replay-upsert");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-regression-replay-upsert-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let idx = Indexer::new(dir.clone());
         let ns = NamespaceId("ns".into());
         let doc = |text: &str| Document {
@@ -11314,7 +11878,13 @@ mod tests {
                 .map(|p| (p.centroid, p.doc_seqs))
                 .collect()
         }
-        for mode in [VectorCompactionMode::Lire, VectorCompactionMode::Rebuild] {
+        // `centroids` with a 2,000-vector input (< CENTROID_SEED_MIN_SOURCE_VECTORS)
+        // offers no centroid and keeps the `lire` build.
+        for mode in [
+            VectorCompactionMode::Lire,
+            VectorCompactionMode::Rebuild,
+            VectorCompactionMode::Centroids,
+        ] {
             let dir = std::env::temp_dir().join(format!(
                 "kosha-lire-compact-{mode:?}-{}",
                 std::process::id()
@@ -11369,8 +11939,13 @@ mod tests {
                 .iter()
                 .filter(|(c, _)| merged.iter().any(|(m, _)| same(m, c)))
                 .count();
+            let expected_path = match mode {
+                VectorCompactionMode::Rebuild => "scratch",
+                _ => "lire",
+            };
+            assert_eq!(result.vector_build_paths, vec![expected_path], "{mode:?}");
             match mode {
-                VectorCompactionMode::Lire => assert!(
+                VectorCompactionMode::Lire | VectorCompactionMode::Centroids => assert!(
                     reused * 2 >= input.len(),
                     "lire reused only {reused} of {} input postings",
                     input.len()
@@ -11847,8 +12422,11 @@ mod tests {
 
     #[test]
     fn regression_fresh_disk_advances_wal_past_remote_checkpoint() {
-        let dir = std::env::temp_dir().join("kosha-regression-fresh-wal");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-regression-fresh-wal-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let idx = Indexer::new(dir.clone());
         let ns = NamespaceId("a".into());
         let mut manifest = NamespaceState::new().manifest;
@@ -11872,8 +12450,11 @@ mod tests {
 
     #[test]
     fn regression_published_checkpoint_preserves_later_writes_and_replay() {
-        let dir = std::env::temp_dir().join("kosha-regression-checkpoint");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-regression-checkpoint-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let idx = Indexer::new(dir.clone());
         let ns = NamespaceId("a".into());
         let doc = |id: &str| Document {
@@ -11914,8 +12495,11 @@ mod tests {
 
     #[test]
     fn regression_flush_preserves_other_namespace_wal() {
-        let dir = std::env::temp_dir().join("kosha-regression-wal-isolation");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-regression-wal-isolation-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let idx = Indexer::new(dir.clone());
         for ns in ["a", "b"] {
             idx.index_documents(
@@ -11992,8 +12576,11 @@ mod tests {
 
     #[test]
     fn regression_failed_wal_append_rejects_write() {
-        let dir = std::env::temp_dir().join("kosha-regression-wal-error");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-regression-wal-error-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let idx = Indexer::new(dir.clone());
         std::fs::remove_dir_all(dir.join("_wal")).unwrap();
         std::fs::write(dir.join("_wal"), b"blocked").unwrap();
@@ -12011,8 +12598,11 @@ mod tests {
 
     #[test]
     fn delete_by_query_with_token_filters() {
-        let dir = std::env::temp_dir().join("kosha-test-delete-token-filter");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-delete-token-filter-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let idx = Indexer::new(dir.clone());
         let doc = |id: &str, title: &str, status: &str| Document {
@@ -12057,8 +12647,11 @@ mod tests {
 
     #[test]
     fn delete_by_query_tombstones() {
-        let dir = std::env::temp_dir().join("kosha-test-delete");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-delete-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
 
         let ns = NamespaceId("test".into());
         let idx = Indexer::new(dir.clone());
@@ -12115,8 +12708,11 @@ mod tests {
     /// since blooms of older segments miss list elements.
     #[test]
     fn delete_by_query_opens_row_format_segments() {
-        let dir = std::env::temp_dir().join("kosha-test-delete-row-format");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-delete-row-format-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let idx = Indexer::new(dir.clone());
         for (id, status) in [("d1", "active"), ("d2", "active"), ("d3", "deleted")] {
@@ -12354,8 +12950,11 @@ mod tests {
 
     #[test]
     fn existing_ids_sees_buffer_and_flushed_docs() {
-        let dir = std::env::temp_dir().join("kosha-test-exists");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-exists-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
 
         let ns = NamespaceId("exists".into());
         let idx = Indexer::new(dir.clone()).with_wal(false);
@@ -12396,8 +12995,11 @@ mod tests {
 
     #[test]
     fn restore_manifest_recovers_namespace_without_segment_collisions() {
-        let dir = std::env::temp_dir().join("kosha-test-restore");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-restore-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
 
         // Index + flush, producing one persisted segment.
         let ns = NamespaceId("tenant/idx".into());
@@ -12460,8 +13062,11 @@ mod tests {
 
     #[test]
     fn index_documents_upserts_by_id_without_duplicates() {
-        let dir = std::env::temp_dir().join("kosha-test-index-upsert");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-index-upsert-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let idx = Indexer::new(dir.clone()).with_wal(false);
         idx.index_documents(
@@ -12515,8 +13120,11 @@ mod tests {
 
     #[test]
     fn index_documents_dedupes_buffer_before_flush() {
-        let dir = std::env::temp_dir().join("kosha-test-index-buffer-dedupe");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-index-buffer-dedupe-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let idx = Indexer::new(dir.clone()).with_wal(false);
         idx.index_documents(
@@ -12571,8 +13179,11 @@ mod tests {
     /// for the same namespace.
     #[test]
     fn writer_slots_fully_occupied_does_not_block_concurrent_state_access() {
-        let dir = std::env::temp_dir().join("kosha-test-flush-io-independent");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-flush-io-independent-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let idx =
             std::sync::Arc::new(Indexer::new(dir.clone()).with_max_concurrent_flush_writers(3));
@@ -12628,8 +13239,11 @@ mod tests {
     /// avoid blocking `state`).
     #[test]
     fn concurrent_flush_calls_coalesce_into_fewer_segment_writes() {
-        let dir = std::env::temp_dir().join("kosha-test-flush-coalescing");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-flush-coalescing-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let idx = std::sync::Arc::new(Indexer::new(dir.clone()));
 
@@ -12689,8 +13303,11 @@ mod tests {
     /// data committed.
     #[test]
     fn piggybacked_flush_waits_for_the_leaders_round_to_actually_finish() {
-        let dir = std::env::temp_dir().join("kosha-test-flush-piggyback");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-flush-piggyback-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let idx = std::sync::Arc::new(Indexer::new(dir.clone()));
 
@@ -12796,8 +13413,11 @@ mod tests {
 
     #[test]
     fn replace_documents_rewrites_old_versions_durably() {
-        let dir = std::env::temp_dir().join("kosha-test-replace");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-replace-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let idx = Indexer::new(dir.clone());
         idx.index_documents(
@@ -12853,8 +13473,11 @@ mod tests {
 
     #[test]
     fn replace_documents_merges_partial_field_patches() {
-        let dir = std::env::temp_dir().join("kosha-test-replace-merge");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-replace-merge-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let idx = Indexer::new(dir.clone());
         idx.index_documents(
@@ -12895,8 +13518,11 @@ mod tests {
 
     #[test]
     fn compact_merges_segments() {
-        let dir = std::env::temp_dir().join("kosha-test-compact");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-compact-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
 
         let ns = NamespaceId("test".into());
         let idx = Indexer::new(dir.clone()).with_flush_threshold(2);
@@ -13079,8 +13705,11 @@ mod tests {
     /// publishing a smaller merged segment.
     #[test]
     fn compact_aborts_instead_of_silently_losing_docs_on_read_failure() {
-        let dir = std::env::temp_dir().join("kosha-test-compact-read-failure");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-compact-read-failure-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
 
         let ns = NamespaceId("test".into());
         let idx = Indexer::new(dir.clone()).with_flush_threshold(2);
@@ -13131,6 +13760,154 @@ mod tests {
     /// lands the delete deterministically instead of racing real threads
     /// against merge I/O timing that's too fast in a test fixture to hit
     /// reliably.
+    /// G2/G3 phase F: a bulk sort (cold key range, every level-0 run into
+    /// one new generation) while deletes land on its inputs: each delete
+    /// follows its document into the output it was copied to, and every
+    /// other document stays live exactly once. (An in-process upsert waits
+    /// for the job on the namespace's compact lock; upserts from the ingest
+    /// writer while the indexer runs the job are
+    /// `bulk_planned_job_publishes_through_rebase_under_upserts_and_deletes`.)
+    #[test]
+    fn bulk_sort_carries_mid_job_deletes() {
+        let dir =
+            std::env::temp_dir().join(format!("kosha-test-bulk-carry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ns = NamespaceId("bk".into());
+        let policy = CompactionPolicy {
+            max_mergeable_docs: 0,
+            max_segments_per_merge: 32,
+            min_mergeable_segments: 2,
+            trigger_mergeable_segments: 8,
+            max_merged_segment_bytes: 0,
+            tombstone_ratio_bp: None,
+            layout: crate::layout_compaction::LayoutPolicy::bulk_on(),
+        };
+        let idx = Indexer::new(dir.clone())
+            .with_wal(false)
+            .with_compaction_policy(policy.clone());
+        idx.set_initial_schema(
+            &ns,
+            kosha_core::NamespaceSchema {
+                layout: Some(kosha_core::LayoutConfig {
+                    key: vec!["k".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let docs = |flush: i64, version: &str| -> Vec<Document> {
+            (0..25i64)
+                .map(|i| Document {
+                    id: DocumentId(format!("d{flush}-{i}")),
+                    fields: vec![
+                        Field::text("title", "hello"),
+                        Field::integer("k", i * 6 + flush),
+                        Field::keyword("odd", if (i * 6 + flush) % 7 == 0 { "y" } else { "n" }),
+                        Field::keyword("v", version),
+                    ],
+                })
+                .collect()
+        };
+        // Six flushes, each spanning the whole key range: one key range.
+        for flush in 0..6i64 {
+            idx.index_documents(ns.clone(), docs(flush, "1")).unwrap();
+            idx.flush_namespace(&ns).unwrap();
+        }
+        let before = idx.manifest(&ns).unwrap();
+        assert!(before
+            .segments
+            .iter()
+            .all(|e| e.level.as_ref().is_some_and(|t| t.level == 0)));
+        // Cap a third of the data (not a small namespace; ~3 outputs);
+        // everything flushed before now is cold.
+        let total: u64 = before.segments.iter().filter_map(|e| e.size_bytes).sum();
+        let mut policy = CompactionPolicy {
+            max_merged_segment_bytes: total / 3,
+            ..policy
+        };
+        policy.layout.bulk.cold_before_version = Some(before.version + 1);
+        let plan = crate::compaction::plan_merge_group(
+            &before,
+            &CompactOptions::tiered(policy.clone()),
+            |id| {
+                before
+                    .segments
+                    .iter()
+                    .find(|e| &e.segment_id == id)
+                    .and_then(|e| e.size_bytes)
+            },
+        )
+        .unwrap();
+        let job = plan.layout.as_ref().unwrap().bulk.clone().unwrap();
+        assert_eq!(
+            (job.kind, job.trigger),
+            (
+                crate::layout_bulk::BulkKind::Bulk,
+                crate::layout_bulk::BulkTrigger::Cold
+            )
+        );
+        assert_eq!(plan.inputs.len(), 6);
+        let filter: FilterClause = serde_json::from_str(r#"{"term": {"odd": "y"}}"#).unwrap();
+        let deleted = std::cell::Cell::new(0usize);
+        let result = idx
+            .compact_namespace_with_options_impl(&ns, CompactOptions::tiered(policy), || {
+                deleted.set(idx.delete_by_query(&ns, &before, &filter).unwrap());
+            })
+            .unwrap();
+        assert_eq!(deleted.get(), 22, "k in 0..150 divisible by 7");
+        assert!(result.merged);
+        assert!(result.outputs.len() >= 2, "{:?}", result.outputs);
+        let after = idx.manifest(&ns).unwrap();
+        assert_eq!(after.segments.len(), result.outputs.len());
+        let tombstones = idx.ns_handle(&ns).state.lock().unwrap().tombstones.clone();
+        let mut live = Vec::new();
+        let mut dead = Vec::new();
+        let mut prev_hi: Option<Vec<u8>> = None;
+        let mut outs: Vec<&ManifestEntry> = after.segments.iter().collect();
+        outs.sort_by(|a, b| {
+            a.level
+                .as_ref()
+                .unwrap()
+                .lo
+                .cmp(&b.level.as_ref().unwrap().lo)
+        });
+        for e in outs {
+            let tag = e.level.as_ref().unwrap();
+            assert_eq!(tag.level, 1, "one new generation");
+            if let Some(h) = &prev_hi {
+                assert!(*h < tag.lo, "outputs of a generation do not overlap");
+            }
+            prev_hi = Some(tag.hi.clone());
+            let reader =
+                kosha_segment::SegmentReader::open(dir.join("bk").join(&e.segment_id.0)).unwrap();
+            for rec in reader.iter_doc_records_raw() {
+                let rec = rec.unwrap().record;
+                let k: i64 = rec
+                    .fields
+                    .iter()
+                    .find(|f| f.name == "k")
+                    .unwrap()
+                    .value
+                    .parse()
+                    .unwrap();
+                if tombstones
+                    .get(&e.segment_id)
+                    .is_some_and(|t| t.contains(&rec.doc_seq))
+                {
+                    dead.push(k);
+                } else {
+                    live.push(k);
+                }
+            }
+        }
+        dead.sort();
+        assert_eq!(dead, (0..150).filter(|k| k % 7 == 0).collect::<Vec<_>>());
+        live.sort();
+        assert_eq!(live, (0..150).filter(|k| k % 7 != 0).collect::<Vec<_>>());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// G2 phase B: a clustered merge cuts several outputs; a delete that
     /// lands mid-merge must follow each document into the output it was
     /// copied to (the global-sequence map partitioned by output), and every
@@ -13239,8 +14016,11 @@ mod tests {
 
     #[test]
     fn compact_carries_forward_a_delete_that_lands_mid_merge() {
-        let dir = std::env::temp_dir().join("kosha-test-compact-tombstone-race");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-compact-tombstone-race-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
 
         let ns = NamespaceId("test".into());
         let idx = Indexer::new(dir.clone()).with_flush_threshold(2);
@@ -13486,8 +14266,11 @@ mod tests {
         use std::thread;
         use std::time::{Duration, Instant};
 
-        let dir = std::env::temp_dir().join("kosha-test-compact-isolation");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-compact-isolation-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
 
         let idx = std::sync::Arc::new(Indexer::new(dir.clone()).with_flush_threshold(2));
         let ns_a = NamespaceId("ns-a".into());
@@ -13557,8 +14340,11 @@ mod tests {
     /// namespace (indexer log: `merged=false segments 283→283`).
     #[test]
     fn compact_tiered_drops_a_group_with_no_live_document() {
-        let dir = std::env::temp_dir().join("kosha-test-compact-all-dead");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-compact-all-dead-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let policy = CompactionPolicy {
             max_segments_per_merge: 2,
@@ -13725,8 +14511,11 @@ mod tests {
 
     #[test]
     fn compact_tiered_leaves_large_segments_untouched() {
-        let dir = std::env::temp_dir().join("kosha-test-compact-tiered");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-compact-tiered-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
 
         let ns = NamespaceId("test".into());
         let policy = CompactionPolicy {
@@ -13804,11 +14593,14 @@ mod tests {
     #[test]
     fn tombstone_ratio_trigger_rewrites_a_large_deleted_segment() {
         for trigger in [None, Some(3_000u32)] {
-            let dir = std::env::temp_dir().join(format!(
-                "kosha-test-compact-tombstone-ratio-{}",
-                trigger.is_some()
-            ));
-            let _ = std::fs::remove_dir_all(&dir);
+            let dir_guard = tempfile::Builder::new()
+                .prefix(&format!(
+                    "kosha-test-compact-tombstone-ratio-{}-",
+                    trigger.is_some()
+                ))
+                .tempdir()
+                .unwrap();
+            let dir = dir_guard.path().to_path_buf();
             let ns = NamespaceId("test".into());
             let policy = CompactionPolicy {
                 max_mergeable_docs: 3,
@@ -13876,8 +14668,11 @@ mod tests {
     /// sustained concurrent ingest) neither #177 nor #178 alone fixed.
     #[test]
     fn large_backlog_flush_uses_multiple_concurrent_segment_writers() {
-        let dir = std::env::temp_dir().join("kosha-test-parallel-writer-backlog");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-parallel-writer-backlog-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let idx = Indexer::new(dir.clone())
             .with_flush_threshold(10_000) // avoid auto-flush interfering
@@ -13986,8 +14781,11 @@ mod tests {
     /// `create_dir_all` inside `finalize()` errors for that chunk only.
     #[test]
     fn partial_writer_failure_preserves_documents_and_wal_safety() {
-        let dir = std::env::temp_dir().join("kosha-test-parallel-writer-partial-failure");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-parallel-writer-partial-failure-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let idx = Indexer::new(dir.clone())
             .with_flush_threshold(10_000)
@@ -14066,8 +14864,11 @@ mod tests {
     /// covers.
     #[test]
     fn concurrent_writes_to_one_namespace_no_data_loss_under_sustained_load() {
-        let dir = std::env::temp_dir().join("kosha-test-parallel-writer-stress");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = tempfile::Builder::new()
+            .prefix("kosha-test-parallel-writer-stress-")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let ns = NamespaceId("test".into());
         let idx = std::sync::Arc::new(
             Indexer::new(dir.clone())
@@ -14339,81 +15140,6 @@ mod tests {
         let remerged = publish(&idx, &ns);
         assert_eq!(remerged.segments.len(), 1);
         assert_eq!(row_ids_of(&dir, &ns, &remerged), ids);
-        kosha_core::row_ids::set_namespace_ivf_enabled_for_tests(None);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// G2 x G4 (combined branch): a clustered merge (several key-range
-    /// outputs) keeps every document's row id, one `row_ids.bin` per output,
-    /// as a plain merge does; nothing is reissued.
-    #[test]
-    fn a_clustered_merge_keeps_row_ids_in_every_output() {
-        let _switch = ROW_ID_SWITCH.lock().unwrap_or_else(|e| e.into_inner());
-        kosha_core::row_ids::set_namespace_ivf_enabled_for_tests(Some(true));
-        let dir = rebase_dir("rowids-clustered");
-        let ns = NamespaceId("cl".into());
-        let policy = CompactionPolicy {
-            max_mergeable_docs: 0,
-            max_segments_per_merge: 32,
-            min_mergeable_segments: 2,
-            trigger_mergeable_segments: 4,
-            max_merged_segment_bytes: 0,
-            tombstone_ratio_bp: None,
-            layout: crate::layout_compaction::LayoutPolicy::on(),
-        };
-        let idx = Indexer::new(dir.clone()).with_compaction_policy(policy.clone());
-        idx.set_schema(
-            &ns,
-            kosha_core::NamespaceSchema {
-                layout: Some(kosha_core::LayoutConfig {
-                    key: vec!["k".into()],
-                    ..Default::default()
-                }),
-                vector_index: Some(kosha_core::row_ids::VectorIndexSetting {
-                    mode: kosha_core::row_ids::VectorIndexMode::Shadow,
-                }),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        for flush in 0..4i64 {
-            let docs = (0..25i64)
-                .map(|i| Document {
-                    id: DocumentId(format!("d{flush}-{i}")),
-                    fields: vec![
-                        Field::text("title", "hello"),
-                        Field::integer("k", i * 4 + flush),
-                    ],
-                })
-                .collect();
-            idx.index_documents(ns.clone(), docs).unwrap();
-            idx.flush_namespace(&ns).unwrap();
-        }
-        let first = publish(&idx, &ns);
-        let before = row_ids_of(&dir, &ns, &first);
-        assert_eq!(before.len(), 100);
-        let total: u64 = first.segments.iter().filter_map(|e| e.size_bytes).sum();
-        let policy = CompactionPolicy {
-            max_merged_segment_bytes: total / 3,
-            ..policy
-        };
-        let result = idx
-            .compact_namespace_with_options_impl(&ns, CompactOptions::tiered(policy), || {})
-            .unwrap();
-        assert!(result.merged);
-        assert!(result.outputs.len() >= 2, "{:?}", result.outputs);
-        let merged = publish(&idx, &ns);
-        assert_eq!(merged.segments.len(), result.outputs.len());
-        for e in &merged.segments {
-            assert!(e.level.is_some(), "{} not clustered", e.segment_id.0);
-            assert!(
-                e.row_ids.is_some_and(|s| s.f),
-                "{} lost its row ids",
-                e.segment_id.0
-            );
-        }
-        assert_eq!(row_ids_of(&dir, &ns, &merged), before);
-        assert_eq!(merged.next_row_id, first.next_row_id, "no ids reissued");
         kosha_core::row_ids::set_namespace_ivf_enabled_for_tests(None);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -14934,6 +15660,111 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A rebase onto a remote compaction that lands while a delete by
+    /// filter is reading its segments (`rebase_onto` takes `compact` and
+    /// `state`, not `mutation`, so the scan does not exclude it). The
+    /// delete must neither tombstone the retired inputs nor lose a match:
+    /// it scans again, and only what the rebase changed (the merge output),
+    /// keeping its result for the local segment the rebase kept.
+    #[test]
+    fn a_rebase_mid_delete_scan_rescans_only_the_segments_it_changed() {
+        struct Hook {
+            held: Mutex<Vec<PathBuf>>,
+            first: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        }
+        impl SegmentFetcher for Hook {
+            fn hold_segment(
+                &self,
+                _namespace: &NamespaceId,
+                segment_dir: &Path,
+            ) -> Result<SegmentHold, KoshaError> {
+                self.held.lock().unwrap().push(segment_dir.to_path_buf());
+                let first = self.first.lock().unwrap().take();
+                if let Some(first) = first {
+                    first();
+                }
+                Ok(Box::new(()))
+            }
+        }
+
+        let ingest_dir = rebase_dir("delete-scan-ingest");
+        let compactor_dir = rebase_dir("delete-scan-compactor");
+        let ns = NamespaceId("ns".into());
+        let ingest = Arc::new(Indexer::new(ingest_dir.clone()));
+        write_docs(&ingest, &ns, &["a"]);
+        write_docs(&ingest, &ns, &["b"]);
+        write_docs(&ingest, &ns, &["c"]);
+        let base = commit(&ingest, &ns);
+        copy_dir(&ingest_dir.join(&ns.0), &compactor_dir.join(&ns.0));
+        let compactor = Indexer::new(compactor_dir.clone());
+        compactor.restore_manifest(ns.clone(), base.clone());
+        assert!(
+            compactor
+                .compact_namespace_with_options(&ns, CompactOptions::full())
+                .unwrap()
+                .merged
+        );
+        let remote = commit(&compactor, &ns);
+        for entry in &remote.segments {
+            copy_dir(
+                &remote.segment_dir(&compactor_dir, &ns, &entry.segment_id),
+                &remote.segment_dir(&ingest_dir, &ns, &entry.segment_id),
+            );
+        }
+        // Local and unpublished: the rebase keeps it.
+        write_docs(&ingest, &ns, &["d"]);
+        let local = ingest.publication_snapshot(&ns).unwrap().1;
+        let kept = segment_ids(&local)
+            .difference(&segment_ids(&base))
+            .next()
+            .unwrap()
+            .clone();
+        let kept_dir = local.segment_dir(&ingest_dir, &ns, &kept);
+
+        let hook = Arc::new(Hook {
+            held: Mutex::new(Vec::new()),
+            first: Mutex::new(None),
+        });
+        let weak = Arc::downgrade(&ingest);
+        let (rebase_ns, rebase_to) = (ns.clone(), remote.clone());
+        *hook.first.lock().unwrap() = Some(Box::new(move || {
+            let ingest = weak.upgrade().unwrap();
+            assert_eq!(
+                ingest.rebase_onto(&rebase_ns, rebase_to).unwrap(),
+                RebaseOutcome::Rebased
+            );
+        }));
+        ingest.set_segment_fetcher(hook.clone());
+
+        let filter: FilterClause =
+            serde_json::from_value(serde_json::json!({"terms": {"id": ["b", "d"]}})).unwrap();
+        let manifest = ingest.manifest(&ns).unwrap();
+        assert_eq!(ingest.delete_by_query(&ns, &manifest, &filter).unwrap(), 2);
+
+        assert!(hook.first.lock().unwrap().is_none(), "the rebase ran");
+        let held = hook.held.lock().unwrap().clone();
+        let output_dir = remote.segment_dir(&ingest_dir, &ns, &remote.segments[0].segment_id);
+        assert_eq!(
+            held.iter().filter(|dir| **dir == kept_dir).count(),
+            1,
+            "the kept segment is scanned once: {held:?}"
+        );
+        assert_eq!(
+            held.iter().filter(|dir| **dir == output_dir).count(),
+            1,
+            "the merge output is scanned on the rescan: {held:?}"
+        );
+        let rebased = ingest.publication_snapshot(&ns).unwrap().1;
+        let mut live: Vec<String> = live_docs(&ingest_dir, &ns, &rebased)
+            .into_iter()
+            .map(|(_, id)| id)
+            .collect();
+        live.sort();
+        assert_eq!(live, vec!["a".to_string(), "c".to_string()]);
+        let _ = std::fs::remove_dir_all(ingest_dir);
+        let _ = std::fs::remove_dir_all(compactor_dir);
     }
 
     /// The rebase above when this writer holds only the id files of the
@@ -15743,6 +16574,121 @@ mod tests {
         assert_eq!(live_versions(&compactor_dir, &ns, &rebased), expected);
         let published = commit(&compactor, &ns);
         assert_eq!(live_versions(&compactor_dir, &ns, &published), expected);
+        let _ = std::fs::remove_dir_all(ingest_dir);
+        let _ = std::fs::remove_dir_all(compactor_dir);
+    }
+
+    /// G2/G3 phase F on the production path: the indexer plans a bulk sort
+    /// of a cold key range from remote sizes, merges it with
+    /// `compact_planned` into several outputs of one new generation, and
+    /// loses the CAS to the ingest writer, which meanwhile upserted
+    /// documents inside the job's inputs, deleted one, and flushed new rows.
+    /// The rebase carries every remote delete and upsert tombstone onto the
+    /// output that holds the document; nothing is lost or resurrected.
+    #[test]
+    fn bulk_planned_job_publishes_through_rebase_under_upserts_and_deletes() {
+        let ingest_dir = rebase_dir("bk-ingest");
+        let compactor_dir = rebase_dir("bk-compactor");
+        let ns = NamespaceId("ns".into());
+        let policy = |cap: u64, cold: Option<u64>| {
+            let mut p = CompactionPolicy {
+                max_mergeable_docs: 0,
+                max_segments_per_merge: 32,
+                min_mergeable_segments: 2,
+                trigger_mergeable_segments: 8,
+                max_merged_segment_bytes: cap,
+                tombstone_ratio_bp: None,
+                layout: crate::layout_compaction::LayoutPolicy::bulk_on(),
+            };
+            p.layout.bulk.cold_before_version = cold;
+            p
+        };
+        let ingest = Indexer::new(ingest_dir.clone()).with_compaction_policy(policy(0, None));
+        ingest
+            .set_initial_schema(
+                &ns,
+                kosha_core::NamespaceSchema {
+                    layout: Some(kosha_core::LayoutConfig {
+                        key: vec!["id".into()],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let ids = |r: std::ops::Range<u32>, step: u32, off: u32| -> Vec<(String, u32)> {
+            r.map(|i| (format!("k{:03}", i * step + off), 1)).collect()
+        };
+        for f in 0..6 {
+            write_versioned(&ingest, &ns, &ids(0..20, 6, f));
+        }
+        let base = commit(&ingest, &ns);
+        assert!(base
+            .segments
+            .iter()
+            .all(|e| e.level.as_ref().is_some_and(|t| t.level == 0)));
+        let total: u64 = base.segments.iter().filter_map(|e| e.size_bytes).sum();
+
+        copy_dir(&ingest_dir.join(&ns.0), &compactor_dir.join(&ns.0));
+        let cold = policy(total / 3, Some(base.version + 1));
+        let compactor = Indexer::new(compactor_dir.clone()).with_compaction_policy(cold.clone());
+        compactor.restore_manifest(ns.clone(), base.clone());
+        let m = compactor.manifest(&ns).unwrap();
+        let sz: HashMap<SegmentId, u64> = m
+            .segments
+            .iter()
+            .map(|e| (e.segment_id.clone(), e.size_bytes.unwrap()))
+            .collect();
+        // Not cold yet: nothing (6 runs, under every trigger).
+        assert!(
+            plan_merge_group(&m, &CompactOptions::tiered(policy(total / 3, None)), |id| {
+                sz.get(id).copied()
+            })
+            .is_none()
+        );
+        let plan =
+            plan_merge_group(&m, &CompactOptions::tiered(cold), |id| sz.get(id).copied()).unwrap();
+        let l = plan.layout.as_ref().unwrap();
+        assert_eq!(
+            (l.kind, l.target_level),
+            (crate::layout_compaction::PlanKind::Merge, 1)
+        );
+        assert_eq!(
+            l.bulk.as_ref().map(|b| b.kind),
+            Some(crate::layout_bulk::BulkKind::Bulk)
+        );
+        assert_eq!(plan.inputs.len(), 6);
+        let r = compactor.compact_planned(&ns, &plan).unwrap();
+        assert!(r.merged && r.outputs.len() >= 2, "{r:?}");
+
+        write_versioned(
+            &ingest,
+            &ns,
+            &(0..12)
+                .map(|i| (format!("k{:03}", i * 10), 2))
+                .collect::<Vec<_>>(),
+        );
+        delete_id(&ingest, &ns, "k055");
+        write_versioned(&ingest, &ns, &ids(0..5, 1, 500));
+        let remote = commit(&ingest, &ns);
+        let expected = live_versions(&ingest_dir, &ns, &remote);
+        assert_eq!(expected.len(), 124, "120 + 5 new - 1 deleted");
+
+        assert_eq!(
+            compactor.rebase_onto(&ns, remote.clone()).unwrap(),
+            RebaseOutcome::Rebased
+        );
+        hydrate_from(&ingest_dir, &compactor_dir, &ns, &remote);
+        let published = commit(&compactor, &ns);
+        assert_eq!(live_versions(&compactor_dir, &ns, &published), expected);
+        for o in &r.outputs {
+            let e = published
+                .segments
+                .iter()
+                .find(|e| &e.segment_id == o)
+                .expect("output published");
+            assert_eq!(e.level.as_ref().unwrap().level, 1);
+        }
         let _ = std::fs::remove_dir_all(ingest_dir);
         let _ = std::fs::remove_dir_all(compactor_dir);
     }

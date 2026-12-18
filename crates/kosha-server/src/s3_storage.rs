@@ -164,20 +164,6 @@ fn read_body_failed(message: String) -> KoshaError {
 /// Join a configured key prefix with a logical (unprefixed) path, the same
 /// way for every call site — `S3Storage::s3_key` and the concurrent fetch
 /// path in `read_many` both delegate here so they can't drift apart.
-/// instr: bytes of the regular files directly in `dir` (segment dirs are flat).
-fn instr_local_dir_bytes(dir: &Path) -> u64 {
-    std::fs::read_dir(dir)
-        .map(|entries| {
-            entries
-                .flatten()
-                .filter_map(|e| e.metadata().ok())
-                .filter(|m| m.is_file())
-                .map(|m| m.len())
-                .sum()
-        })
-        .unwrap_or(0)
-}
-
 pub(crate) fn join_s3_key(prefix: &str, path: &str) -> String {
     let path = path.trim_start_matches('/');
     if prefix.is_empty() {
@@ -1421,18 +1407,8 @@ impl S3Storage {
     pub(crate) fn read_uncached(&self, path: &str) -> Result<Vec<u8>, KoshaError> {
         let store = self.store();
         let key = self.s3_key(path);
-        let r = self
-            .rt
-            .block_on(async move { Self::read_remote_bytes(&store, &key).await });
-        if let Ok(b) = &r {
-            crate::instr_obs::record_s3(
-                false,
-                crate::instr_obs::S3Purpose::Other,
-                1,
-                b.len() as u64,
-            );
-        }
-        r
+        self.rt
+            .block_on(async move { Self::read_remote_bytes(&store, &key).await })
     }
 
     pub(crate) fn namespace_centroid_source(
@@ -1495,29 +1471,6 @@ impl S3Storage {
     ///
     /// Every segment is attempted; the first error is returned.
     pub fn sync_segment_dirs(
-        &self,
-        logical_dirs: &[PathBuf],
-        committed: impl FnMut(usize),
-    ) -> Result<(), KoshaError> {
-        let result = self.sync_segment_dirs_inner(logical_dirs, committed);
-        if result.is_ok() {
-            // instr: bytes handed to the upload (a resumed segment's files
-            // already in S3 are counted again).
-            let bytes: u64 = logical_dirs
-                .iter()
-                .map(|d| instr_local_dir_bytes(&Path::new(&self.local.root).join(d)))
-                .sum();
-            crate::instr_obs::record_s3(
-                true,
-                crate::instr_obs::S3Purpose::FlushUpload,
-                logical_dirs.len() as u64,
-                bytes,
-            );
-        }
-        result
-    }
-
-    fn sync_segment_dirs_inner(
         &self,
         logical_dirs: &[PathBuf],
         mut committed: impl FnMut(usize),
@@ -1766,30 +1719,6 @@ impl S3Storage {
         logical_paths: &[String],
         mut uploaded: impl FnMut(usize),
     ) -> Result<(), KoshaError> {
-        let sizes: Vec<u64> = logical_paths
-            .iter()
-            .map(|p| std::fs::metadata(Path::new(&self.local.root).join(p)).map_or(0, |m| m.len()))
-            .collect();
-        let (mut objects, mut bytes) = (0u64, 0u64);
-        let result = self.put_local_files_inner(logical_paths, |i| {
-            objects += 1;
-            bytes += sizes.get(i).copied().unwrap_or(0);
-            uploaded(i)
-        });
-        crate::instr_obs::record_s3(
-            true,
-            crate::instr_obs::S3Purpose::FlushUpload,
-            objects,
-            bytes,
-        );
-        result
-    }
-
-    fn put_local_files_inner(
-        &self,
-        logical_paths: &[String],
-        mut uploaded: impl FnMut(usize),
-    ) -> Result<(), KoshaError> {
         let count = Arc::new(tokio::sync::Semaphore::new(upload_concurrency()));
         let part_slots = Arc::new(tokio::sync::Semaphore::new(multipart_part_concurrency()));
         let mut first_error = None;
@@ -1856,18 +1785,13 @@ impl S3Storage {
         let key = self.s3_key(logical_path);
         let path = local_path.to_path_buf();
         let part_slots = Arc::new(tokio::sync::Semaphore::new(multipart_part_concurrency()));
-        let size = std::fs::metadata(&path).map_or(0, |m| m.len());
-        let r = self.rt.block_on(async move {
+        self.rt.block_on(async move {
             store
                 .put_file(&key, path, sse, part_slots)
                 .await
                 .map(|_| ())
                 .map_err(crate::object_store::ObjectStoreError::into_kosha_error)
-        });
-        if r.is_ok() {
-            crate::instr_obs::record_s3(true, crate::instr_obs::S3Purpose::Other, 1, size);
-        }
-        r
+        })
     }
 
     /// Upload bytes to object storage at `logical_path` (unprefixed), with its
@@ -1885,8 +1809,7 @@ impl S3Storage {
     ) -> Result<(), KoshaError> {
         let store = self.store();
         let key = self.s3_key(logical_path);
-        let size = data.len() as u64;
-        let r = self.rt.block_on(async move {
+        self.rt.block_on(async move {
             store
                 .put_bytes(
                     &key,
@@ -1899,11 +1822,7 @@ impl S3Storage {
                 .await
                 .map(|_| ())
                 .map_err(crate::object_store::ObjectStoreError::into_kosha_error)
-        });
-        if r.is_ok() {
-            crate::instr_obs::record_s3(true, crate::instr_obs::S3Purpose::Other, 1, size);
-        }
-        r
+        })
     }
 
     /// Download multiple logical paths concurrently, bounded by
@@ -1931,27 +1850,6 @@ impl S3Storage {
     /// once for the batch's whole lifetime (this function doesn't return
     /// until every spawned fetch has completed).
     pub fn read_many(
-        &self,
-        paths: &[String],
-        max_concurrent: usize,
-        budget: Option<&Arc<HydrationBudget>>,
-        request: &Arc<RequestHydration>,
-    ) -> Vec<(String, Result<FetchStats, KoshaError>)> {
-        let results = self.read_many_inner(paths, max_concurrent, budget, request);
-        let (mut objects, mut bytes) = (0u64, 0u64);
-        for (_, r) in &results {
-            if let Ok(f) = r {
-                if !f.cached {
-                    objects += 1;
-                    bytes += f.bytes;
-                }
-            }
-        }
-        crate::instr_obs::record_s3(false, crate::instr_obs::S3Purpose::Other, objects, bytes);
-        results
-    }
-
-    fn read_many_inner(
         &self,
         paths: &[String],
         max_concurrent: usize,
@@ -2045,24 +1943,6 @@ impl S3Storage {
         budget: Option<&Arc<HydrationBudget>>,
         request: &Arc<RequestHydration>,
     ) -> Vec<Result<Vec<u8>, KoshaError>> {
-        let results = self.read_ranges_inner(ranges, max_concurrent, budget, request);
-        let (mut objects, mut bytes) = (0u64, 0u64);
-        for b in results.iter().flatten() {
-            objects += 1;
-            bytes += b.len() as u64;
-        }
-        // Ranges served from a whole local file are counted too.
-        crate::instr_obs::record_s3(false, crate::instr_obs::S3Purpose::Page, objects, bytes);
-        results
-    }
-
-    fn read_ranges_inner(
-        &self,
-        ranges: &[(String, u64, u64)],
-        max_concurrent: usize,
-        budget: Option<&Arc<HydrationBudget>>,
-        request: &Arc<RequestHydration>,
-    ) -> Vec<Result<Vec<u8>, KoshaError>> {
         if ranges.is_empty() {
             return Vec::new();
         }
@@ -2097,16 +1977,24 @@ impl S3Storage {
             }))
     }
 
+    /// The whole object at logical `path`, into memory only (nothing is
+    /// written to the disk cache): the small files a streamed merge input
+    /// reads whole (G2/G3 phase G: `footer.json`, `doc_store.offsets`,
+    /// `vector.offsets`). A whole file already on local disk is read there.
+    pub fn read_object(&self, path: &str) -> Result<Vec<u8>, KoshaError> {
+        let local = self.local.root.join(path);
+        if local.is_file() {
+            return Ok(std::fs::read(local)?);
+        }
+        let store = self.store();
+        let key = join_s3_key(&self.prefix, path);
+        self.rt.block_on(Self::read_remote_bytes(&store, &key))
+    }
+
     /// Download a file from object storage to local cache.
     fn download_from_s3(&self, s3_key: &str, local_path: &Path) -> Result<Vec<u8>, KoshaError> {
         let store = self.store();
         let data = self.rt.block_on(Self::read_remote_bytes(&store, s3_key))?;
-        crate::instr_obs::record_s3(
-            false,
-            crate::instr_obs::S3Purpose::Other,
-            1,
-            data.len() as u64,
-        );
         if let Some(parent) = local_path.parent() {
             kosha_core::create_dir_named(parent)?;
         }
@@ -2469,14 +2357,6 @@ impl S3Storage {
     /// Stream one object into a local file (created or truncated), without
     /// going through the segment cache. Returns its length.
     pub fn get_object_to_file(&self, logical_path: &str, dest: &Path) -> Result<u64, KoshaError> {
-        let r = self.get_object_to_file_inner(logical_path, dest);
-        if let Ok(n) = &r {
-            crate::instr_obs::record_s3(false, crate::instr_obs::S3Purpose::Other, 1, *n);
-        }
-        r
-    }
-
-    fn get_object_to_file_inner(&self, logical_path: &str, dest: &Path) -> Result<u64, KoshaError> {
         use tokio::io::AsyncWriteExt;
         let store = self.store();
         let key = self.s3_key(logical_path);
@@ -2792,18 +2672,8 @@ impl S3Storage {
     pub fn read_remote(&self, path: &str) -> Result<Vec<u8>, KoshaError> {
         let store = self.store();
         let key = self.s3_key(path);
-        let r = self
-            .rt
-            .block_on(async move { Self::read_remote_bytes(&store, &key).await });
-        if let Ok(b) = &r {
-            crate::instr_obs::record_s3(
-                false,
-                crate::instr_obs::S3Purpose::Other,
-                1,
-                b.len() as u64,
-            );
-        }
-        r
+        self.rt
+            .block_on(async move { Self::read_remote_bytes(&store, &key).await })
     }
 
     /// Like the `StorageBackend::list` trait method (same remote-first,

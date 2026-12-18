@@ -37,6 +37,7 @@
 
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use kosha_core::layout::{LevelTag, QuantileSampler, SortKeySpec};
 use kosha_core::{Bm25Params, KoshaError, ManifestEntry, NamespaceId, SegmentId};
@@ -57,10 +58,112 @@ pub(crate) struct Snapshot {
     pub layout: Option<kosha_core::LayoutConfig>,
 }
 
+/// Where an input's records come from.
+enum Records {
+    /// The local segment (hydrated, or local-only storage).
+    Local(Box<kosha_segment::SegmentReader>),
+    /// Phase G: ranged reads, front to back ([`crate::stream_merge`]).
+    Streamed(Box<Streamed>),
+}
+
+/// A streamed input and its vector posting layouts, read once on first
+/// use (a hydrated reader keeps its centroids resident the same way).
+struct Streamed {
+    segment: kosha_segment::stream_input::StreamedSegment,
+    layouts: std::cell::RefCell<HashMap<String, Option<kosha_segment::VectorPostingLayout>>>,
+}
+
+impl Records {
+    fn footer(&self) -> &kosha_core::Footer {
+        match self {
+            Records::Local(r) => r.footer(),
+            Records::Streamed(s) => s.segment.footer(),
+        }
+    }
+
+    fn doc_count(&self) -> u32 {
+        match self {
+            Records::Local(r) => r.doc_count(),
+            Records::Streamed(s) => s.segment.doc_count(),
+        }
+    }
+
+    fn doc_record_raw(&mut self, seq: u32) -> Result<kosha_segment::RawDocRecord, KoshaError> {
+        match self {
+            Records::Local(r) => r.doc_record_raw(seq),
+            Records::Streamed(s) => s.segment.record(seq),
+        }
+    }
+
+    fn local(&self) -> Result<&kosha_segment::SegmentReader, KoshaError> {
+        match self {
+            Records::Local(r) => Ok(r),
+            Records::Streamed(s) => Err(KoshaError::Io(std::io::Error::other(format!(
+                "compaction: streamed input {} would be read out of order (only sorted inputs \
+                 stream); nothing published",
+                s.segment.describe()
+            )))),
+        }
+    }
+
+    /// [`crate::collect_output_centroids`] for this input.
+    fn offer_centroids(
+        &self,
+        global: &[u32],
+        start: u32,
+        end: u32,
+        acc: &mut HashMap<String, crate::OutputCentroids>,
+    ) {
+        let s = match self {
+            Records::Local(r) => {
+                return crate::collect_output_centroids(
+                    r,
+                    global,
+                    start,
+                    end,
+                    (end - start) as usize,
+                    acc,
+                )
+            }
+            Records::Streamed(s) => s,
+        };
+        for meta in s.segment.footer().vector_fields.iter().flatten() {
+            if !crate::offers_centroids(meta) {
+                continue;
+            }
+            let mut layouts = s.layouts.borrow_mut();
+            let layout = layouts.entry(meta.name.clone()).or_insert_with(|| {
+                s.segment
+                    .vector_posting_layout(&meta.name)
+                    .unwrap_or_else(|e| {
+                        eprintln!(
+                            "WARN: compaction: cannot read the vector postings of {} field '{}' \
+                             ({e}) — its centroids are not used",
+                            s.segment.describe(),
+                            meta.name
+                        );
+                        None
+                    })
+            });
+            if let Some(layout) = layout {
+                crate::add_layout_centroids(
+                    &meta.name,
+                    layout,
+                    global,
+                    start,
+                    end,
+                    (end - start) as usize,
+                    acc,
+                );
+            }
+        }
+    }
+}
+
 /// One live input being merged.
 struct Input {
     entry: ManifestEntry,
-    reader: kosha_segment::SegmentReader,
+    reader: Records,
     /// `Some`: the live doc_seqs in key order (sorted view). `None`: the
     /// input is already sorted under the epoch and streams in doc_seq order.
     order: Option<Vec<u32>>,
@@ -90,8 +193,6 @@ struct Output {
     last_key: Vec<u8>,
     footer: kosha_core::Footer,
     size_bytes: Option<u64>,
-    /// G4 step 1: the output's row-id span (its documents keep their ids).
-    row_ids: Option<kosha_core::row_ids::RowIdSpan>,
 }
 
 /// The key of `fields` under `spec`, reusing `buf`.
@@ -231,13 +332,49 @@ impl crate::Indexer {
             return Ok(CompactResult::unchanged(snap.segments_before));
         }
 
+        // Phase G: a bulk job streams every input sorted under this epoch
+        // (the inputs it would not re-sort) when streams are set.
+        let streams = pl
+            .bulk
+            .as_ref()
+            .is_some_and(|b| b.streamed)
+            .then(|| self.merge_streams())
+            .flatten();
+        let stream_stats = Arc::new(kosha_segment::stream_input::StreamStats::default());
+        let stream_started = std::time::Instant::now();
+        let resampling = self.compaction_policy.layout.quantiles && spec.wants_quantiles();
         let mut inputs: Vec<Input> = Vec::new();
         for entry in &plan.inputs {
             if snap.dead_inputs.contains(&entry.segment_id) {
                 continue;
             }
-            let reader =
-                kosha_segment::SegmentReader::open(snap.input_dirs[&entry.segment_id].clone())?;
+            let dir = snap.input_dirs[&entry.segment_id].clone();
+            let sorted = !resampling && entry.level.as_ref().is_some_and(|t| t.epoch == spec.epoch);
+            let mut streamed = None;
+            if let Some(streams) = streams.as_ref().filter(|_| sorted) {
+                let source = streams.source(namespace, &entry.segment_id, &dir);
+                streamed = kosha_segment::stream_input::StreamedSegment::open_with_window(
+                    source,
+                    Arc::clone(&stream_stats),
+                    streams.window_bytes(),
+                )?;
+                if streamed.is_none() {
+                    // No usable doc_store.offsets: read it hydrated.
+                    eprintln!(
+                        "INFO: compaction {}: input {} cannot stream (no usable \
+                         doc_store.offsets); hydrating it",
+                        namespace.0, entry.segment_id.0
+                    );
+                    streams.hydrate(namespace, &dir)?;
+                }
+            }
+            let reader = match streamed {
+                Some(segment) => Records::Streamed(Box::new(Streamed {
+                    segment,
+                    layouts: Default::default(),
+                })),
+                None => Records::Local(Box::new(kosha_segment::SegmentReader::open(dir)?)),
+            };
             inputs.push(Input {
                 remap: vec![u32::MAX; reader.doc_count() as usize],
                 entry: entry.clone(),
@@ -273,7 +410,7 @@ impl crate::Indexer {
                 None
             } else {
                 Some(read_images(
-                    &input.reader,
+                    input.reader.local()?,
                     &spec,
                     snap.tombstones.get(&input.entry.segment_id),
                 )?)
@@ -322,9 +459,14 @@ impl crate::Indexer {
                     metrics.insert(vf.name.clone(), vf.distance_metric);
                 }
             }
-            input_bytes += crate::segment_dir_bytes(&snap.input_dirs[&input.entry.segment_id])
-                .or(input.entry.size_bytes)
-                .unwrap_or(0);
+            let local = || crate::segment_dir_bytes(&snap.input_dirs[&input.entry.segment_id]);
+            input_bytes += match input.reader {
+                // Phase G: a streamed input's local directory is absent or
+                // partial; the manifest has its whole size.
+                Records::Streamed(_) => input.entry.size_bytes.or_else(local),
+                Records::Local(_) => local().or(input.entry.size_bytes),
+            }
+            .unwrap_or(0);
             let dead = snap
                 .tombstones
                 .get(&input.entry.segment_id)
@@ -343,7 +485,7 @@ impl crate::Indexer {
         let _ = live_docs;
         let seed_vectors = vector_index
             .unwrap_or_else(kosha_segment::VectorCompactionMode::from_env)
-            == kosha_segment::VectorCompactionMode::Lire;
+            != kosha_segment::VectorCompactionMode::Rebuild;
         let ns_dir = self.data_dir.join(&namespace.0);
         let new_writer = |seg_id: &SegmentId| {
             let mut w = self.apply_segment_format(
@@ -378,6 +520,9 @@ impl crate::Indexer {
             }
         }
         let mut cleanup = Cleanup(Vec::new());
+        // Outputs uploaded before the publish (phase G): reported as
+        // orphans unless the publish lands.
+        let uploads = Uploads::new(namespace);
 
         let mut outputs: Vec<Output> = Vec::new();
         let mut heap: BinaryHeap<std::cmp::Reverse<(Vec<u8>, usize)>> = BinaryHeap::new();
@@ -393,10 +538,7 @@ impl crate::Indexer {
         let mut global: u32 = 0;
         let mut cur: Option<OpenOutput> = None;
         let mut contributors: HashSet<usize> = HashSet::new();
-        // G4 step 1: the outputs keep their documents' row ids (one
-        // row-id file per output), as a plain merge does.
-        let mut row_ids =
-            crate::MergedRowIds::for_inputs(&plan.inputs, &snap.input_dirs, &snap.dead_inputs);
+        let mut seeding = crate::VectorSeeding::default();
 
         let finalize = |cur: OpenOutput,
                         end: u32,
@@ -404,32 +546,73 @@ impl crate::Indexer {
                         inputs: &[Input],
                         outputs: &mut Vec<Output>,
                         cleanup: &mut Cleanup,
-                        row_ids: &mut Option<crate::MergedRowIds>|
+                        seeding: &mut crate::VectorSeeding|
          -> Result<(), KoshaError> {
             let (seg_id, mut writer, start, first_key, last_key) = cur;
+            // Phase E: start centroids from the contributors (see
+            // `collect_output_centroids`), never membership seeds.
+            let mut offered = 0usize;
             if seed_vectors {
-                for &i in contributors {
-                    let local: Vec<u32> = inputs[i]
-                        .remap
-                        .iter()
-                        .map(|&g| {
-                            if g != u32::MAX && g >= start && g < end {
-                                g - start
-                            } else {
-                                u32::MAX
-                            }
-                        })
-                        .collect();
-                    crate::seed_merged_vector_index(&inputs[i].reader, &local, &mut writer);
+                let mut acc: HashMap<String, crate::OutputCentroids> = HashMap::new();
+                // In input order: equal-weight candidates then keep the same
+                // order on every run (a HashSet's order is per process).
+                let mut order: Vec<usize> = contributors.iter().copied().collect();
+                order.sort_unstable();
+                for i in order {
+                    inputs[i]
+                        .reader
+                        .offer_centroids(&inputs[i].remap, start, end, &mut acc);
+                }
+                for (field, c) in acc {
+                    let (start_centroids, covered) = c.finish((end - start) as usize);
+                    offered += start_centroids.len();
+                    writer.seed_vector_centroids(&field, start_centroids, covered);
                 }
             }
+            let vector_builds = writer.vector_index_builds();
             let dir = ns_dir.join(&seg_id.0);
+            let started = std::time::Instant::now();
             let footer = writer.finalize(snap.bm25_params.clone())?;
+            let finalize_ms = started.elapsed().as_millis();
+            // The plain merge's line (one per column), for every column of
+            // a clustered output, plus its build path and purity proxy.
+            for build in vector_builds.lock().unwrap().iter() {
+                match build.path() {
+                    "centroids" => seeding.centroids += 1,
+                    "scratch" => seeding.scratch += 1,
+                    _ => seeding.other += 1,
+                }
+                eprintln!(
+                    "INFO: compaction {}/{} vector field '{}': {build} clustered_output=1 \
+                     build_path={} start_centroids={} centroids_offered={} postings={} \
+                     cohesion={:.4} contributors={} finalize_ms={}",
+                    namespace.0,
+                    seg_id.0,
+                    build.field,
+                    build.path(),
+                    build.start_centroids,
+                    offered,
+                    build.postings,
+                    build.cohesion,
+                    contributors.len(),
+                    finalize_ms
+                );
+            }
             cleanup.0.push(dir.clone());
-            let row_id_span = match row_ids.as_mut() {
-                Some(ids) => ids.write_output(&dir)?,
-                None => None,
-            };
+            let size_bytes = crate::segment_dir_bytes(&dir);
+            // Phase G: upload the finished output and drop its local copy
+            // now, not after the publish (one output on local disk at a
+            // time). Until the publish it is an orphan in object storage.
+            if let Some(streams) = &streams {
+                if streams.output_finished(namespace, &seg_id, &dir)? {
+                    uploads.note(&seg_id, size_bytes.unwrap_or(0));
+                    fail::fail_point!("compaction.stream.output_uploaded", |_| {
+                        Err(KoshaError::Io(std::io::Error::other(
+                            "failpoint compaction.stream.output_uploaded",
+                        )))
+                    });
+                }
+            }
             outputs.push(Output {
                 seg_id,
                 start,
@@ -437,8 +620,7 @@ impl crate::Indexer {
                 first_key,
                 last_key,
                 footer,
-                size_bytes: crate::segment_dir_bytes(&dir),
-                row_ids: row_id_span,
+                size_bytes,
             });
             Ok(())
         };
@@ -457,7 +639,7 @@ impl crate::Indexer {
                     &inputs,
                     &mut outputs,
                     &mut cleanup,
-                    &mut row_ids,
+                    &mut seeding,
                 )?;
                 contributors.clear();
             }
@@ -471,9 +653,6 @@ impl crate::Indexer {
                 vectors,
             } = heads[i].take().expect("heap entry has a head");
             inputs[i].remap[doc_rec.doc_seq as usize] = global;
-            if let Some(ids) = row_ids.as_mut() {
-                ids.push(&inputs[i].entry.segment_id, doc_rec.doc_seq);
-            }
             contributors.insert(i);
             global += 1;
             writer.add_document_with_vectors(doc_rec.doc_id, doc_rec.fields, vectors);
@@ -492,7 +671,7 @@ impl crate::Indexer {
                 &inputs,
                 &mut outputs,
                 &mut cleanup,
-                &mut row_ids,
+                &mut seeding,
             )?;
         }
         fail::fail_point!("compaction.output_written");
@@ -503,6 +682,49 @@ impl crate::Indexer {
                 "failpoint compaction.clustered.before_publish",
             )))
         });
+
+        // Phase G: an output uploaded longer ago than the deadline may be
+        // deleted by segment GC as an orphan any moment now; publishing a
+        // manifest that names it could lose it. The job is redone instead.
+        if let (Some(limit), Some(age)) = (
+            streams.as_ref().and_then(|s| s.publish_deadline()),
+            uploads.age(),
+        ) {
+            if age > limit {
+                return Err(KoshaError::storage_unavailable(
+                    format!(
+                        "compaction {}: streamed job ran {} s past its first upload, over the \
+                         {} s publish deadline (half of KOSHA_GC_ORPHAN_GRACE); nothing published",
+                        namespace.0,
+                        age.as_secs(),
+                        limit.as_secs()
+                    ),
+                    false,
+                ));
+            }
+        }
+        if streams.is_some() {
+            let st = &stream_stats;
+            use std::sync::atomic::Ordering::Relaxed;
+            eprintln!(
+                "INFO: compaction {}: streamed bulk inputs={} bytes_read={} reads={} retries={} \
+                 peak_window_bytes={} uploaded_outputs={} elapsed_ms={} read_mb_per_s={:.1}",
+                namespace.0,
+                inputs
+                    .iter()
+                    .filter(|i| matches!(i.reader, Records::Streamed(_)))
+                    .count(),
+                st.bytes_read.load(Relaxed),
+                st.reads.load(Relaxed),
+                st.retries.load(Relaxed),
+                st.peak_resident_bytes.load(Relaxed),
+                uploads.count(),
+                stream_started.elapsed().as_millis(),
+                st.bytes_read.load(Relaxed) as f64
+                    / 1e6
+                    / stream_started.elapsed().as_secs_f64().max(1e-3),
+            );
+        }
 
         // ── CAS publish under state lock ─────────────────────────────────
         let old_ids = plan.input_ids();
@@ -600,7 +822,6 @@ impl crate::Indexer {
                 .with_key_bounds(&o.footer, &key_columns)
                 .with_size_bytes(o.size_bytes);
             entry.arrival = arrival;
-            entry.row_ids = o.row_ids;
             entry.level = Some(LevelTag {
                 epoch: spec.epoch,
                 level: pl.target_level,
@@ -642,7 +863,16 @@ impl crate::Indexer {
         let segments_after = state.manifest.segments.len();
         drop(state);
         cleanup.0.clear();
-        let keep_local = if pl.target_level < deepest {
+        uploads.published();
+        // Phase F (bulk mode): a generation is not the next job's input the
+        // way an upper level is; only a level-0 tier output waits for its
+        // bulk, so only that one stays local.
+        let keeps = match pl.bulk {
+            Some(_) => pl.target_level == 0,
+            None => pl.target_level < deepest,
+        };
+        // An uploaded output (phase G) is no longer local.
+        let keep_local = if keeps && uploads.count() == 0 {
             produced.clone()
         } else {
             Vec::new()
@@ -656,6 +886,9 @@ impl crate::Indexer {
             output: produced.first().cloned(),
             outputs: produced,
             keep_local,
+            vector_seeding: seed_vectors.then_some(seeding),
+            // Clustered outputs report their builds through `vector_seeding`.
+            vector_build_paths: Vec::new(),
         })
     }
 
@@ -702,6 +935,71 @@ impl crate::Indexer {
             output: None,
             outputs: Vec::new(),
             keep_local: Vec::new(),
+            vector_seeding: None,
+            vector_build_paths: Vec::new(),
+        }
+    }
+}
+
+/// The outputs of one job uploaded before its publish (phase G), and when
+/// the first one went. Dropped unpublished (a failed or abandoned job), it
+/// logs them: unreferenced objects that segment GC removes after
+/// `KOSHA_GC_ORPHAN_GRACE`.
+struct Uploads<'a> {
+    namespace: &'a NamespaceId,
+    ids: std::cell::RefCell<Vec<SegmentId>>,
+    bytes: std::cell::Cell<u64>,
+    first: std::cell::Cell<Option<std::time::Instant>>,
+    published: std::cell::Cell<bool>,
+}
+
+impl<'a> Uploads<'a> {
+    fn new(namespace: &'a NamespaceId) -> Self {
+        Self {
+            namespace,
+            ids: Default::default(),
+            bytes: Default::default(),
+            first: Default::default(),
+            published: Default::default(),
+        }
+    }
+
+    fn note(&self, id: &SegmentId, bytes: u64) {
+        self.bytes.set(self.bytes.get() + bytes);
+        if self.first.get().is_none() {
+            self.first.set(Some(std::time::Instant::now()));
+        }
+        self.ids.borrow_mut().push(id.clone());
+    }
+
+    fn count(&self) -> usize {
+        self.ids.borrow().len()
+    }
+
+    fn age(&self) -> Option<std::time::Duration> {
+        self.first.get().map(|t| t.elapsed())
+    }
+
+    fn published(&self) {
+        self.published.set(true);
+    }
+}
+
+impl Drop for Uploads<'_> {
+    fn drop(&mut self) {
+        let ids = self.ids.borrow();
+        if !self.published.get() && !ids.is_empty() {
+            eprintln!(
+                "WARN: compaction {}: {} uploaded output(s) left unpublished, orphan_bytes={} \
+                 ({}); segment GC removes them after KOSHA_GC_ORPHAN_GRACE",
+                self.namespace.0,
+                ids.len(),
+                self.bytes.get(),
+                ids.iter()
+                    .map(|i| i.0.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
         }
     }
 }
