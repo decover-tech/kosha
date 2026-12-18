@@ -3939,6 +3939,16 @@ fn f32_posting_resident_bytes(count: usize, dim: usize) -> usize {
     std::mem::size_of::<VectorPosting>() + count * 4 + count * dim * 4
 }
 
+/// Cost of a complete vector range before decoding. Only f16 expands on
+/// decode. Quantized postings retain their codes and per-entry metadata.
+fn posting_resident_bytes(length: usize, dim: usize, version: u32) -> usize {
+    if is_f16_vector_index_version(version) {
+        f32_posting_resident_bytes(length / vector_entry_size(dim as u32, version), dim)
+    } else {
+        std::mem::size_of::<VectorPosting>() + length
+    }
+}
+
 /// One vector posting's decoded live entries, in the encoding its
 /// `vector.idx` stores (#210). Cached as-is, so an i8 column's posting
 /// cache holds ~4x more postings in the same bytes.
@@ -7949,6 +7959,11 @@ struct CacheEntry<V> {
     account: Option<SharedAccount>,
 }
 
+struct PostingMiss {
+    stamp: u64,
+    bytes: usize,
+}
+
 struct PostingsCacheState<K, V> {
     entries: HashMap<K, CacheEntry<V>>,
     recency: StampedFifo<K>,
@@ -7956,7 +7971,8 @@ struct PostingsCacheState<K, V> {
     /// Keys missed recently and not yet admitted, with their stamp in
     /// `miss_order` — the second-touch history ("ghost list"), see
     /// [`PostingsCache::admit_on_miss_within`].
-    misses: HashMap<K, u64>,
+    misses: HashMap<K, PostingMiss>,
+    miss_bytes: usize,
     miss_order: StampedFifo<K>,
 }
 
@@ -8013,9 +8029,7 @@ impl<K: Copy> StampedFifo<K> {
 /// nothing.
 const POSTINGS_CACHE_MISS_RING: usize = 256;
 
-/// Upper bound on the vector cache's second-touch history (see
-/// [`PostingsCache::vector_miss_window`]): 2^18 keys, ~20 MiB of map and
-/// queue at the worst case of tiny postings and a large budget.
+/// Also bound ghost metadata when the vector budget holds many tiny postings.
 const VECTOR_MISS_WINDOW_MAX: usize = 1 << 18;
 
 impl<K: Copy + Eq + std::hash::Hash, V: Clone> PostingsCache<K, V> {
@@ -8031,6 +8045,7 @@ impl<K: Copy + Eq + std::hash::Hash, V: Clone> PostingsCache<K, V> {
                 recency: StampedFifo::new(),
                 total_bytes: 0,
                 misses: HashMap::new(),
+                miss_bytes: 0,
                 miss_order: StampedFifo::new(),
             })),
             account,
@@ -8062,76 +8077,48 @@ impl<K: Copy + Eq + std::hash::Hash, V: Clone> PostingsCache<K, V> {
         self.max_bytes != 0 && self.state.read().unwrap().entries.contains_key(&key)
     }
 
-    /// Second-touch admission for the text caches: see
-    /// [`Self::admit_on_miss_within`], with a history of
-    /// [`POSTINGS_CACHE_MISS_RING`] keys.
+    /// Text caches use a fixed number of keys, independent of entry size.
     fn admit_on_miss(&self, key: K) -> bool {
-        self.admit_on_miss_within(key, POSTINGS_CACHE_MISS_RING)
+        self.admit_on_miss_within(key, 0, POSTINGS_CACHE_MISS_RING)
     }
 
-    /// Second-touch admission, recorded on a cache miss: returns whether
-    /// `key` was *already* missed within the last `window` distinct missed
-    /// keys (→ the caller should cache the decode), and remembers the miss
-    /// either way. O(1) amortized.
-    ///
-    /// Why not cache every decode: a wildcard query expanding to thousands
-    /// of terms, or a kNN probe of a namespace scanned once, would write
-    /// its entire one-shot working set through the cache each time —
-    /// evicting the genuinely hot entries and paying insert/evict churn
-    /// for entries that are never reused. Requiring a second miss within
-    /// the window filters exactly that traffic: recurring keys get
-    /// admitted on their second lookup; one-shot ones age out of the
-    /// history without disturbing anything.
-    fn admit_on_miss_within(&self, key: K, window: usize) -> bool {
+    /// Remember one cache budget of recently missed postings. Using the
+    /// resident mean here lets a few large postings in one namespace prevent
+    /// a whole working set of smaller postings in another from getting in.
+    fn admit_vector_miss(&self, key: K, bytes: usize) -> bool {
+        self.admit_on_miss_within(key, bytes, VECTOR_MISS_WINDOW_MAX)
+    }
+
+    /// A second miss consumes its history entry and admits the decode.
+    /// A scan larger than the budget ages out its own keys before reuse.
+    fn admit_on_miss_within(&self, key: K, bytes: usize, max_keys: usize) -> bool {
         self.counters.misses.fetch_add(1, Ordering::Relaxed);
+        if bytes > self.max_bytes {
+            return false;
+        }
         let mut guard = self.state.write().unwrap();
         let st = &mut *guard;
-        if st.misses.remove(&key).is_some() {
-            return true;
-        }
-        let stamp = st.miss_order.stamp(key);
-        st.misses.insert(key, stamp);
-        while st.misses.len() > window {
-            let misses = &st.misses;
-            match st.miss_order.pop_oldest(|k| misses.get(k).copied()) {
-                Some(oldest) => {
-                    st.misses.remove(&oldest);
-                }
-                None => break,
+        let admit = if let Some(previous) = st.misses.remove(&key) {
+            st.miss_bytes -= previous.bytes;
+            true
+        } else {
+            while st.misses.len() >= max_keys || st.miss_bytes > self.max_bytes - bytes {
+                let misses = &st.misses;
+                let oldest = st
+                    .miss_order
+                    .pop_oldest(|k| misses.get(k).map(|m| m.stamp))
+                    .expect("each live miss has a FIFO stamp");
+                st.miss_bytes -= st.misses.remove(&oldest).unwrap().bytes;
             }
-        }
+            let stamp = st.miss_order.stamp(key);
+            st.misses.insert(key, PostingMiss { stamp, bytes });
+            st.miss_bytes += bytes;
+            false
+        };
         let misses = &st.misses;
         st.miss_order
-            .compact(misses.len(), |k| misses.get(k).copied());
-        false
-    }
-
-    /// The vector cache's second-touch window: as many keys as the budget
-    /// holds entries of the current mean size (`estimate` bytes while the
-    /// cache is empty), between [`POSTINGS_CACHE_MISS_RING`] and
-    /// [`VECTOR_MISS_WINDOW_MAX`].
-    ///
-    /// This is a 2Q-style ghost list sized to the cache's own reach. A
-    /// posting missed again before that many other postings were missed
-    /// would also have stayed resident had it been cached, so it is
-    /// admitted — however many postings one query probes, and however
-    /// many segments share the cache. A posting that recurs only after
-    /// more misses than the cache can hold would be evicted before its
-    /// reuse anyway (one query probing more than the budget holds, run
-    /// again: the LRU loop), so it is not admitted and does not churn.
-    /// A fixed 256-key window admitted nothing once one query probed more
-    /// than 256 postings (1,610 per segment on staging), and every warm
-    /// query re-read and re-decoded ~700 MB.
-    fn vector_miss_window(&self, estimate: usize) -> usize {
-        let mean = {
-            let st = self.state.read().unwrap();
-            if st.entries.is_empty() {
-                estimate
-            } else {
-                st.total_bytes / st.entries.len()
-            }
-        };
-        (self.max_bytes / mean.max(1)).clamp(POSTINGS_CACHE_MISS_RING, VECTOR_MISS_WINDOW_MAX)
+            .compact(misses.len(), |k| misses.get(k).map(|m| m.stamp));
+        admit
     }
 
     /// Whether [`Self::insert`] would keep an entry of `bytes` at all.
@@ -13398,56 +13385,35 @@ impl SegmentReader {
             }
         };
         scan.stats.read_nanos += lap_nanos(&mut clock);
-        // Second-touch admission, as for text postings, over a history as
-        // long as the cache's reach (see `vector_miss_window`): one-shot
-        // probes (a cold namespace scanned once) pass through without
-        // evicting a hot working set; probes that recur across queries get
-        // cached on their second hydration, however many one query makes.
-        let admit = match admission {
-            Some(admit) => admit,
-            None => self.admit_vector_miss(key, bytes.len()),
-        };
-        if !vi.quantized {
-            let count = bytes.len() / vector_entry_size(vi.dim as u32, vi.version);
-            let keep = admit
-                && self
-                    .vector_cache
-                    .accepts(f32_posting_resident_bytes(count, vi.dim));
-            if !keep {
-                // f16 entries are never f32 words: decoded below.
-                let in_place = (!is_f16_vector_index_version(vi.version))
-                    .then(|| f32_entries_in_place(bytes, vi.dim))
-                    .flatten();
-                if let Some(words) = in_place {
-                    for_each_f32_similarity_in_place(
-                        words,
-                        vi.dim,
-                        scan.accept,
-                        f32_similarity,
-                        emit,
-                    );
-                    scan.stats.postings_scanned += 1;
-                    scan.stats.score_nanos += lap_nanos(&mut clock);
-                    return Ok(());
-                }
-                if is_f16_vector_index_version(vi.version) {
-                    decode_f16_entries_into(bytes, vi.dim, &mut scan.ids, &mut scan.vectors);
-                } else {
-                    decode_f32_entries_into(bytes, vi.dim, &mut scan.ids, &mut scan.vectors);
-                }
-                scan.stats.decode_nanos += lap_nanos(&mut clock);
-                for_each_f32_similarity(
-                    &scan.ids,
-                    &scan.vectors,
-                    vi.dim,
-                    scan.accept,
-                    f32_similarity,
-                    emit,
-                );
+        let admit = admission.unwrap_or_else(|| self.admit_vector_miss(vi, key, bytes.len()));
+        if !vi.quantized && !admit {
+            // f16 entries are never f32 words: decoded below.
+            let in_place = (!is_f16_vector_index_version(vi.version))
+                .then(|| f32_entries_in_place(bytes, vi.dim))
+                .flatten();
+            if let Some(words) = in_place {
+                for_each_f32_similarity_in_place(words, vi.dim, scan.accept, f32_similarity, emit);
                 scan.stats.postings_scanned += 1;
                 scan.stats.score_nanos += lap_nanos(&mut clock);
                 return Ok(());
             }
+            if is_f16_vector_index_version(vi.version) {
+                decode_f16_entries_into(bytes, vi.dim, &mut scan.ids, &mut scan.vectors);
+            } else {
+                decode_f32_entries_into(bytes, vi.dim, &mut scan.ids, &mut scan.vectors);
+            }
+            scan.stats.decode_nanos += lap_nanos(&mut clock);
+            for_each_f32_similarity(
+                &scan.ids,
+                &scan.vectors,
+                vi.dim,
+                scan.accept,
+                f32_similarity,
+                emit,
+            );
+            scan.stats.postings_scanned += 1;
+            scan.stats.score_nanos += lap_nanos(&mut clock);
+            return Ok(());
         }
         let decoded = Arc::new(decode_posting_entries(bytes, vi.dim as u32, vi.version));
         if admit {
@@ -13466,11 +13432,10 @@ impl SegmentReader {
         Ok(())
     }
 
-    /// Second-touch admission of a missed vector posting of `length`
-    /// bytes (see [`PostingsCache::vector_miss_window`]).
-    fn admit_vector_miss(&self, key: (u64, usize), length: usize) -> bool {
-        let window = self.vector_cache.vector_miss_window(length);
-        self.vector_cache.admit_on_miss_within(key, window)
+    /// Serial and parallel probes charge the same decoded size.
+    fn admit_vector_miss(&self, vi: &LazyVectorIndex, key: (u64, usize), length: usize) -> bool {
+        self.vector_cache
+            .admit_vector_miss(key, posting_resident_bytes(length, vi.dim, vi.version))
     }
 
     /// The second-touch decision for each of `postings`, taken in their
@@ -13496,7 +13461,7 @@ impl SegmentReader {
                 let range_idx = range_idx as usize;
                 let key = self.vector_cache_key(vi.slot, range_idx);
                 (held.pinned(range_idx).is_none() && !self.vector_cache.contains(key))
-                    .then(|| self.admit_vector_miss(key, vi.ranges[range_idx].1 as usize))
+                    .then(|| self.admit_vector_miss(vi, key, vi.ranges[range_idx].1 as usize))
             })
             .collect()
     }
