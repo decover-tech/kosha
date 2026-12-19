@@ -54,6 +54,15 @@ fn main() {
                     && !m.segments.is_empty()
             );
             m.rebuild_tombstone_bitmaps();
+            for entry in m.segments.clone() {
+                let footer = kosha_segment::SegmentReader::read_footer(
+                    &dir.join(&ns.0).join(&entry.segment_id.0),
+                )
+                .unwrap();
+                assert_eq!(footer.doc_count, entry.doc_count);
+                assert_eq!(footer.segment_id, entry.segment_id);
+                m.remember_segment_footer(footer);
+            }
             if let Some(idx) = &indexer {
                 compact(idx, ns, &mut m, blocks, cap, &dir);
                 std::fs::write(file, serde_json::to_vec(&m).unwrap()).unwrap();
@@ -117,17 +126,26 @@ fn main() {
     if mode == "reference" {
         assert!(parts.iter().all(Option::is_some));
     }
+    let schema = parts.iter().flatten().next().unwrap().schema.clone();
     let whole = sharding::merge_shard_manifests_for(
         Some(&root),
         &Manifest {
             version: 1,
             shards: Some(count),
+            schema,
             ..Default::default()
         },
         &parts,
     );
     let capacity = std::env::var("LAB_ENTRIES").unwrap().parse().unwrap();
-    let se = Searcher::with_segment_cache_capacity(dir, capacity);
+    let se = match std::env::var("LAB_CACHE_MIB") {
+        Ok(value) => {
+            let mib: u64 = value.parse().expect("invalid LAB_CACHE_MIB");
+            assert!((1..=1_048_576).contains(&mib));
+            Searcher::with_segment_cache_limits(dir, capacity, mib * 1024 * 1024)
+        }
+        Err(_) => Searcher::with_segment_cache_capacity(dir, capacity),
+    };
     println!("@reply {}", json!({"ready":snapshot}));
     for line in io::stdin().lock().lines() {
         let req: Value = serde_json::from_str(&line.unwrap()).unwrap();
@@ -139,6 +157,7 @@ fn main() {
         assert_eq!(op == "reference", mode == "reference");
         let mut q: SearchQuery = serde_json::from_value(json!({
             "query_text": req["text"],
+            "source_includes": [],
             "max_results": req["k"],
             "exact_total_hits": true,
             "filter": req["filter"],
