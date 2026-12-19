@@ -11,6 +11,7 @@ pub mod analysis;
 mod batch_norms;
 pub use batch_norms::BatchNorms;
 pub mod bitpack;
+mod block_pruning;
 mod compact_vectors;
 #[cfg(feature = "packed-replay")]
 pub mod packed_term;
@@ -4014,7 +4015,10 @@ fn for_each_f32_similarity(
 /// What [`VectorPosting::resident_bytes`] reports for an f32 posting of
 /// `count` entries, known before it is decoded.
 fn f32_posting_resident_bytes(count: usize, dim: usize) -> usize {
-    std::mem::size_of::<VectorPosting>() + count * 4 + count * dim * 4
+    std::mem::size_of::<VectorPosting>()
+        + count * 4
+        + count * dim * 4
+        + block_pruning::reserve(count, dim)
 }
 
 /// Cost of a complete vector range before decoding. Only f16 expands on
@@ -4023,7 +4027,12 @@ fn posting_resident_bytes(length: usize, dim: usize, version: u32) -> usize {
     if is_f16_vector_index_version(version) {
         f32_posting_resident_bytes(length / vector_entry_size(dim as u32, version), dim)
     } else {
-        std::mem::size_of::<VectorPosting>() + length
+        let extra = if is_rabitq_vector_index_version(version) {
+            0
+        } else {
+            block_pruning::reserve(length / vector_entry_size(dim as u32, version), dim)
+        };
+        std::mem::size_of::<VectorPosting>() + length + extra
     }
 }
 
@@ -4311,20 +4320,30 @@ fn rabitq_query_for(
     })
 }
 
+struct RowPruning<'a> {
+    screen: Option<&'a i8_screen::Screen>,
+    blocks: Option<block_pruning::Cutoff>,
+    stats: &'a mut KnnScanStats,
+}
+
 impl VectorPosting {
     /// Approximate heap + inline bytes, for the posting cache's budget.
     fn resident_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
             + match self {
-                VectorPosting::F32 { ids, vectors, .. } => ids.len() * 4 + vectors.len() * 4,
+                VectorPosting::F32 {
+                    dim, ids, vectors, ..
+                } => ids.len() * 4 + vectors.len() * 4 + block_pruning::reserve(ids.len(), *dim),
                 VectorPosting::I8 {
+                    dim,
                     ids,
                     scales,
                     norm_sqs,
                     codes,
                     ..
                 } => {
-                    ids.len() * 4
+                    block_pruning::reserve(ids.len(), *dim)
+                        + ids.len() * 4
                         + scales.len() * 4
                         + norm_sqs.as_ref().map_or(0, |n| n.len() * 4)
                         + codes.len()
@@ -4348,22 +4367,35 @@ impl VectorPosting {
     /// lets through (all of them when `None`). Rank scores are higher-is-better
     /// in the column's metric (`cos` for `Cosine`, `-d²` for `EuclideanSquared`,
     /// `dot` for `DotProduct`) with additive error bounds.
-    /// Returns the number of i8 entries rejected before the float dot.
     fn for_each_similarity(
         &self,
         accept: Option<KnnAccept<'_>>,
         f32_similarity: impl Fn(&[f32]) -> f32,
         probe: &ProbeQuery<'_>,
         centroid: &[f32],
-        screen: Option<&i8_screen::Screen>,
+        pruning: RowPruning<'_>,
         mut emit: impl FnMut(u32, f32, f32),
-    ) -> usize {
+    ) {
+        let RowPruning {
+            screen,
+            blocks,
+            stats,
+        } = pruning;
         let mut skipped = 0;
         match self {
             VectorPosting::F32 {
                 dim, ids, vectors, ..
             } => {
-                for_each_f32_similarity(ids, vectors, *dim, accept, f32_similarity, emit);
+                block_pruning::visit(self, blocks, probe, &f32_similarity, screen, stats, |run| {
+                    for_each_f32_similarity(
+                        &ids[run.clone()],
+                        &vectors[run.start * dim..run.end * dim],
+                        *dim,
+                        accept,
+                        &f32_similarity,
+                        &mut emit,
+                    );
+                });
             }
             VectorPosting::I8 {
                 dim,
@@ -4373,38 +4405,41 @@ impl VectorPosting {
                 codes,
                 ..
             } => {
-                for (i, (&id, &scale)) in ids.iter().zip(scales).enumerate() {
-                    if accept.is_some_and(|accept| !accept(id)) {
-                        continue;
-                    }
-                    let entry = &codes[i * dim..(i + 1) * dim];
-                    match probe.metric {
-                        DistanceMetric::Cosine => {
-                            let error = scale * probe.i8_error_per_scale;
-                            if screen.is_some_and(|s| s.reject(entry, scale, error)) {
-                                skipped += 1;
-                                continue;
+                block_pruning::visit(self, blocks, probe, &f32_similarity, screen, stats, |run| {
+                    for i in run {
+                        let (id, scale) = (ids[i], scales[i]);
+                        if accept.is_some_and(|accept| !accept(id)) {
+                            continue;
+                        }
+                        let entry = &codes[i * dim..(i + 1) * dim];
+                        match probe.metric {
+                            DistanceMetric::Cosine => {
+                                let error = scale * probe.i8_error_per_scale;
+                                if screen.is_some_and(|s| s.reject(entry, scale, error)) {
+                                    skipped += 1;
+                                    continue;
+                                }
+                                let sim = kosha_vector_spfresh::dot_i8(&probe.unit, entry, scale);
+                                emit(id, sim.clamp(-1.0, 1.0), error);
                             }
-                            let sim = kosha_vector_spfresh::dot_i8(&probe.unit, entry, scale);
-                            emit(id, sim.clamp(-1.0, 1.0), error);
-                        }
-                        DistanceMetric::EuclideanSquared => {
-                            let v_norm_sq = norm_sqs.as_ref().map_or(1.0, |n| n[i]);
-                            let d2 = kosha_vector_spfresh::l2_squared_i8(
-                                &probe.unit,
-                                probe.query_norm_sq,
-                                entry,
-                                scale,
-                                v_norm_sq,
-                            );
-                            emit(id, -d2, 2.0 * scale * probe.i8_error_per_scale);
-                        }
-                        DistanceMetric::DotProduct => {
-                            let sim = kosha_vector_spfresh::dot_i8(&probe.unit, entry, scale);
-                            emit(id, sim, scale * probe.i8_error_per_scale);
+                            DistanceMetric::EuclideanSquared => {
+                                let v_norm_sq = norm_sqs.as_ref().map_or(1.0, |n| n[i]);
+                                let d2 = kosha_vector_spfresh::l2_squared_i8(
+                                    &probe.unit,
+                                    probe.query_norm_sq,
+                                    entry,
+                                    scale,
+                                    v_norm_sq,
+                                );
+                                emit(id, -d2, 2.0 * scale * probe.i8_error_per_scale);
+                            }
+                            DistanceMetric::DotProduct => {
+                                let sim = kosha_vector_spfresh::dot_i8(&probe.unit, entry, scale);
+                                emit(id, sim, scale * probe.i8_error_per_scale);
+                            }
                         }
                     }
-                }
+                });
             }
             VectorPosting::RaBitQ {
                 code_bytes,
@@ -4414,7 +4449,7 @@ impl VectorPosting {
                 bits,
             } => {
                 let Some(query) = probe.rabitq.as_ref() else {
-                    return 0;
+                    return;
                 };
                 match probe.metric {
                     DistanceMetric::Cosine => {
@@ -4456,7 +4491,7 @@ impl VectorPosting {
                 }
             }
         }
-        skipped
+        stats.i8_dot_skips += skipped;
     }
 
     /// The entries as f32 vectors (an i8 posting dequantized). RaBitQ
@@ -11851,6 +11886,10 @@ pub struct KnnScanStats {
     pub bound_skips: usize,
     /// Individual i8 cosine estimates certified below the candidate floor.
     pub i8_dot_skips: usize,
+    /// Warm 16-row blocks whose center was scored for a certificate.
+    pub block_checks: usize,
+    /// Certified blocks bypassed before row filtering and scoring.
+    pub block_skips: usize,
     /// Quantized candidates rescored exactly from `doc_vectors.bin`.
     pub rescored: usize,
     /// Quantized probes whose estimates were returned as final scores:
@@ -11869,6 +11908,8 @@ impl KnnScanStats {
         self.postings_scanned += other.postings_scanned;
         self.bound_skips += other.bound_skips;
         self.i8_dot_skips += other.i8_dot_skips;
+        self.block_checks += other.block_checks;
+        self.block_skips += other.block_skips;
     }
 }
 
@@ -11917,6 +11958,7 @@ struct PostingScan<'a> {
     stats: KnnScanStats,
     // A fixed, certified candidate cutoff shared by all suffix workers.
     adaptive_floor: Option<f64>,
+    block_cutoff: Option<block_pruning::Cutoff>,
     screen: Option<Arc<i8_screen::Screen>>,
     /// Inside a [`with_knn_scan_stats`] scope: time the phases.
     timed: bool,
@@ -11953,6 +11995,7 @@ impl<'a> PostingScan<'a> {
             stats: KnnScanStats::default(),
             adaptive_floor: None,
             global_floor: None,
+            block_cutoff: None,
             screen: None,
             timed,
         }
@@ -13670,34 +13713,39 @@ impl SegmentReader {
                     }
                 }
             }
-            scan.stats.i8_dot_skips += if let Some((g, mut sample)) = oracle {
-                // Count passing rows in the actual scan, without calling the
-                // filter a second time or counting integer rejects twice.
+            let before = scan.stats.i8_dot_skips;
+            let pruning = RowPruning {
+                screen: scan.screen.as_deref(),
+                blocks: scan.block_cutoff,
+                stats: &mut scan.stats,
+            };
+            if let Some((g, mut sample)) = oracle {
+                // Count only the work left after block pruning. A skipped
+                // block never visits its filter or scores individual rows.
                 let mut emit = emit;
-                let skipped = hit.for_each_similarity(
+                hit.for_each_similarity(
                     scan.accept,
                     f32_similarity,
                     scan.probe,
                     centroid,
-                    scan.screen.as_deref(),
+                    pruning,
                     |id, score, error| {
                         sample.rows += 1;
                         emit(id, score, error);
                     },
                 );
-                sample.rows += skipped;
+                sample.rows += scan.stats.i8_dot_skips - before;
                 g.record(sample);
-                skipped
             } else {
                 hit.for_each_similarity(
                     scan.accept,
                     f32_similarity,
                     scan.probe,
                     centroid,
-                    scan.screen.as_deref(),
+                    pruning,
                     emit,
-                )
-            };
+                );
+            }
             scan.stats.postings_cached += 1;
             scan.stats.score_nanos += lap_nanos(&mut clock);
             return Ok(());
@@ -13784,12 +13832,16 @@ impl SegmentReader {
             Arc::new(decoded)
         };
         scan.stats.decode_nanos += lap_nanos(&mut clock);
-        scan.stats.i8_dot_skips += decoded.for_each_similarity(
+        decoded.for_each_similarity(
             scan.accept,
             f32_similarity,
             scan.probe,
             centroid,
-            scan.screen.as_deref(),
+            RowPruning {
+                screen: scan.screen.as_deref(),
+                blocks: None,
+                stats: &mut scan.stats,
+            },
             emit,
         );
         scan.stats.postings_decoded += 1;
@@ -13891,6 +13943,7 @@ impl SegmentReader {
         let empty = sink.empty_like();
         let adaptive_floor = scan.adaptive_floor;
         let global_floor = scan.global_floor;
+        let block_cutoff = scan.block_cutoff;
         let screen = scan.screen.clone();
         let admissions = self.second_touch_admissions(vi, held, postings);
         // While this thread waits for the runs it may run other rayon jobs
@@ -13908,6 +13961,7 @@ impl SegmentReader {
                         PostingScan::with_timing(&self.segment_dir, vi, probe, accept, timed);
                     scan.adaptive_floor = adaptive_floor;
                     scan.global_floor = global_floor;
+                    scan.block_cutoff = block_cutoff;
                     scan.screen = screen.clone();
                     (scan, empty.empty_like(), None::<KoshaError>)
                 },
@@ -15712,10 +15766,24 @@ impl SegmentReader {
                 && (pinned || shared.is_some())
                 && adaptive_probes::eligible(vi, remaining, k, unit.as_deref());
             let integers = global_candidates && i8_screen::eligible(vi, remaining.len(), k);
-            if clusters || integers {
+            // A loose whole-posting radius can still hide tight subclusters.
+            let blocks = global_candidates
+                && k > 0
+                && remaining.len() >= 2 * KNN_PARALLEL_MIN_POSTINGS
+                && block_pruning::eligible(vi)
+                // Local files do not populate prefetch pins. Sample the
+                // suffix without affecting cache recency or hit counts.
+                && (integers || pinned
+                    || remaining.last().is_some_and(|&i| {
+                        self.contains_vector(self.vector_cache_key(vi.slot, i as usize))
+                    }));
+            if clusters || integers || blocks {
                 let (prefix, tail) = remaining.split_at(KNN_PARALLEL_MIN_POSTINGS);
                 self.scan_budgeted_postings(&mut scan, &held, &mut sink, prefix, &similarity)?;
                 if let Some(floor) = adaptive_probes::floor(&sink) {
+                    if blocks {
+                        scan.block_cutoff = block_pruning::Cutoff::new(vi, unit.as_deref(), floor);
+                    }
                     if clusters {
                         scan.adaptive_floor = pinned.then_some(floor);
                         // The prefix has k *local* accepted hits. Skipping
@@ -15732,6 +15800,7 @@ impl SegmentReader {
             self.scan_budgeted_postings(&mut scan, &held, &mut sink, remaining, &similarity)?;
             scan.adaptive_floor = None;
             scan.global_floor = None;
+            scan.block_cutoff = None;
             scan.screen = None;
             budgeted - scan.stats.bound_skips
         };
