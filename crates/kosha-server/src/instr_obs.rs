@@ -580,14 +580,56 @@ pub(crate) fn compaction_job() -> String {
     })
 }
 
-/// Compaction modes (`CompactionGroup::mode`).
-pub(crate) const COMPACTION_MODES: [&str; 5] = ["plain", "arrival", "clustered", "bulk", "move"];
+/// Compaction modes (`CompactionGroup::mode`): the job's real kind. No
+/// layout plan: `plain` (main's levelled / tiered compaction). A layout plan
+/// outside bulk mode: `arrival`, `clustered`, `move`. A bulk-mode plan
+/// (`KOSHA_LAYOUT_COMPACTION=bulk`) by its [`BulkKind`] and trigger:
+/// `tier` (level-0 fan-in), `tiered` (main's tiered rule: small namespace or
+/// no free level), `bulk-size` / `bulk-cold` / `bulk-other` (a key range
+/// sorted into a generation on θ, on the cold timer, or on another
+/// trigger), `runs-merge`, `bulk-move`, `purge`, `rewrite`.
+///
+/// [`BulkKind`]: kosha_write::layout_bulk::BulkKind
+pub(crate) const COMPACTION_MODES: [&str; 13] = [
+    "plain",
+    "arrival",
+    "clustered",
+    "move",
+    "tier",
+    "tiered",
+    "bulk-size",
+    "bulk-cold",
+    "bulk-other",
+    "runs-merge",
+    "bulk-move",
+    "purge",
+    "rewrite",
+];
+
+/// The [`COMPACTION_MODES`] name of a bulk-mode job.
+pub(crate) fn bulk_job_mode(job: &kosha_write::layout_bulk::BulkJob) -> &'static str {
+    use kosha_write::layout_bulk::{BulkKind, BulkTrigger};
+    match (job.kind, job.trigger) {
+        (BulkKind::Tier, BulkTrigger::SmallNamespace | BulkTrigger::NoLevel) => "tiered",
+        (BulkKind::Tier, _) => "tier",
+        (BulkKind::Bulk, BulkTrigger::Size) => "bulk-size",
+        (BulkKind::Bulk, BulkTrigger::Cold) => "bulk-cold",
+        (BulkKind::Bulk, _) => "bulk-other",
+        (BulkKind::RunsMerge, _) => "runs-merge",
+        (BulkKind::Move, _) => "bulk-move",
+        (BulkKind::Purge, _) => "purge",
+        (BulkKind::Rewrite, _) => "rewrite",
+    }
+}
+
+const N_MODES: usize = COMPACTION_MODES.len();
 
 /// Per mode: `[groups, input segments, input bytes, output segments,
 /// output bytes, admission wait us, memory reserved bytes, hydrate us,
 /// merge us, publish us, failed]`.
-static MODE_FIGURES: [[AtomicU64; 11]; 5] = [const { [const { AtomicU64::new(0) }; 11] }; 5];
-static MODE_DURATION: LazyLock<[AtomicHistogram; 5]> =
+static MODE_FIGURES: [[AtomicU64; 11]; N_MODES] =
+    [const { [const { AtomicU64::new(0) }; 11] }; N_MODES];
+static MODE_DURATION: LazyLock<[AtomicHistogram; N_MODES]> =
     LazyLock::new(|| std::array::from_fn(|_| AtomicHistogram::default()));
 
 fn record_compaction_mode(g: &CompactionGroup<'_>) {
@@ -761,7 +803,7 @@ pub(crate) enum S3Purpose {
     Other = 11,
 }
 
-const PURPOSES: [&str; 12] = [
+pub(crate) const PURPOSES: [&str; 12] = [
     "hydrate",
     "sidecar",
     "term_maxima",
@@ -786,11 +828,19 @@ pub(crate) struct PurposeScope(Option<S3Purpose>);
 impl Drop for PurposeScope {
     fn drop(&mut self) {
         PURPOSE.with(|p| p.set(self.0));
+        kosha_cache::instr::set_purpose(cache_slot(self.0));
     }
+}
+
+/// The disk cache's admission slot for `purpose` (instr: bytes the cache
+/// admits on this thread count under it; 0 = untagged).
+fn cache_slot(purpose: Option<S3Purpose>) -> u8 {
+    purpose.map_or(0, |p| p as u8 + 1)
 }
 
 /// Tag S3 transfers on this thread with `purpose` until the guard drops.
 pub(crate) fn s3_purpose(purpose: S3Purpose) -> PurposeScope {
+    kosha_cache::instr::set_purpose(cache_slot(Some(purpose)));
     PurposeScope(PURPOSE.with(|p| p.replace(Some(purpose))))
 }
 
@@ -801,6 +851,7 @@ pub(crate) fn s3_purpose_if_unset(purpose: S3Purpose) -> PurposeScope {
         let prev = p.get();
         if prev.is_none() {
             p.set(Some(purpose));
+            kosha_cache::instr::set_purpose(cache_slot(Some(purpose)));
         }
         prev
     }))
@@ -1528,7 +1579,7 @@ impl Collector for ObsCollector {
         )?;
         {
             let names = [
-                ("kosha_instr_compaction_mode_groups", "instr: compaction groups published, by mode (plain, arrival, clustered, bulk, move)."),
+                ("kosha_instr_compaction_mode_groups", "instr: compaction groups published, by mode (plain, arrival, clustered, move; bulk mode by job: tier, tiered, bulk-size, bulk-cold, bulk-other, runs-merge, bulk-move, purge, rewrite)."),
                 ("kosha_instr_compaction_mode_input_segments", "instr: input segments (runs) of published groups, by mode."),
                 ("kosha_instr_compaction_mode_input_bytes", "instr: input bytes of published groups, by mode."),
                 ("kosha_instr_compaction_mode_output_segments", "instr: output segments of published groups, by mode."),
@@ -1560,6 +1611,31 @@ impl Collector for ObsCollector {
                 "mode",
                 &hs,
             )?;
+        }
+        {
+            let rows = kosha_write::instr::flushes_by_trigger();
+            for (i, (name, help)) in [
+                (
+                    "kosha_instr_flush_passes_by_trigger",
+                    "instr: flush passes that wrote segments, by trigger (threshold, age, \
+                     wal_round, delete_by_filter, recovery, quiesce, explicit, other).",
+                ),
+                (
+                    "kosha_instr_flushed_segments_by_trigger",
+                    "instr: segments those passes wrote, by trigger.",
+                ),
+                (
+                    "kosha_instr_flushed_documents_by_trigger",
+                    "instr: documents those passes wrote, by trigger.",
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let values: Vec<(&str, u64)> =
+                    rows.iter().map(|r| (r.0, [r.1, r.2, r.3][i])).collect();
+                counters(&mut e, name, help, "trigger", &values)?;
+            }
         }
         let (flushing, flushed_segments, flushed_bytes) = kosha_write::instr::flush_figures();
         counter(

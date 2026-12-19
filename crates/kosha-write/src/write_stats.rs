@@ -140,6 +140,57 @@ pub struct WriteTrace {
     /// compaction or rebase between its lookup and its locks) and resolved
     /// again.
     pub resolve_retries: u32,
+    /// instr (perf branch): of `lock_hold`, the time in each
+    /// [`HoldStage`] (exclusive: a nested stage's time is its own). The
+    /// rest of the hold is `lock_hold` minus their sum.
+    pub hold_stages: [Duration; HoldStage::ALL.len()],
+    /// Segments a lookup under the lock opened or scanned.
+    pub hold_segments: u32,
+}
+
+/// instr: what a write does while it holds a namespace write lock (see
+/// [`hold_stage`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HoldStage {
+    /// Resolving the request's ids: the id index, buffered copies, the
+    /// conditional lookup of stored versions.
+    IdLookup = 0,
+    /// Opening or scanning segments for the request's documents (delete
+    /// candidates, stored byte spans).
+    SegmentScan = 1,
+    /// Appending the request's record to the WAL (group commit included).
+    WalAppend = 2,
+    /// Applying the change to the namespace state (buffer, tombstones,
+    /// manifest).
+    Apply = 3,
+    /// Publishing the manifest (waiting for the publication lock, uploads,
+    /// compare-and-swap) while a write lock is still held.
+    Publish = 4,
+    /// Writing the request's documents as a segment of their own (a patch,
+    /// an upsert of already-flushed ids with buffered upserts off).
+    SegmentWrite = 5,
+}
+
+impl HoldStage {
+    pub const ALL: [HoldStage; 6] = [
+        Self::IdLookup,
+        Self::SegmentScan,
+        Self::WalAppend,
+        Self::Apply,
+        Self::Publish,
+        Self::SegmentWrite,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::IdLookup => "id_lookup",
+            Self::SegmentScan => "segment_scan",
+            Self::WalAppend => "wal_append",
+            Self::Apply => "apply",
+            Self::Publish => "publish",
+            Self::SegmentWrite => "segment_write",
+        }
+    }
 }
 
 impl WriteTrace {
@@ -159,6 +210,58 @@ thread_local! {
     static LOCK_DEPTH: Cell<u32> = const { Cell::new(0) };
     /// When the first of them was taken.
     static HOLD_SINCE: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// The innermost [`HoldStage`] running on this thread, and since when
+    /// its time was last credited.
+    static STAGE: Cell<Option<(HoldStage, Instant)>> = const { Cell::new(None) };
+}
+
+/// Credit `d` to `stage` on the current trace, if a namespace write lock is
+/// held now (time outside the hold is not part of it).
+fn credit(stage: HoldStage, d: Duration) {
+    if holds_write_lock() {
+        with_trace(|trace| trace.hold_stages[stage as usize] += d);
+    }
+}
+
+/// instr: the time until the returned guard drops is `stage`'s, on the
+/// current write request's trace, for the part of it a namespace write lock
+/// is held. Stages nest: the inner one's time is not also the outer one's.
+/// Without a trace (no write request on this thread) it records nothing.
+#[must_use]
+pub struct HoldStageScope {
+    stage: HoldStage,
+    outer: Option<HoldStage>,
+}
+
+pub fn hold_stage(stage: HoldStage) -> HoldStageScope {
+    let now = Instant::now();
+    let outer = STAGE
+        .with(|s| s.replace(Some((stage, now))))
+        .map(|(outer, since)| {
+            credit(outer, now - since);
+            outer
+        });
+    HoldStageScope { stage, outer }
+}
+
+impl Drop for HoldStageScope {
+    fn drop(&mut self) {
+        let now = Instant::now();
+        let current = STAGE.with(|s| s.replace(self.outer.map(|outer| (outer, now))));
+        if let Some((stage, since)) = current {
+            debug_assert_eq!(stage, self.stage);
+            credit(stage, now - since);
+        }
+    }
+}
+
+/// instr: a lookup under the write lock opened or scanned `n` segments.
+pub fn note_hold_segments(n: usize) {
+    with_trace(|trace| {
+        trace.hold_segments = trace
+            .hold_segments
+            .saturating_add(u32::try_from(n).unwrap_or(u32::MAX))
+    });
 }
 
 /// Collects a [`WriteTrace`] for the write request on this thread until

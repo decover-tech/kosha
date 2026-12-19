@@ -45,8 +45,10 @@ const KINDS: [&str; 7] = [
 /// Stages, in `kosha_instr_query_stage_seconds{stage}` order. `wall` and the
 /// view/queue/admit/pool/hydrate/bm25_stats/knn_plan/score/materialize/
 /// knn_rescore stages are wall-clock and disjoint (hybrid plan and stats
-/// overlap); the rest are summed over scoring threads (inside `score`).
-pub(crate) const STAGES: [&str; 18] = [
+/// overlap); the `segment_*` / `filter_eval` / `lexical` / `knn` stages are
+/// summed over scoring threads (inside `score`); the `hydrate_*` stages are
+/// the request thread's share of `hydrate` (see [`HydrateSplit`]).
+pub(crate) const STAGES: [&str; 22] = [
     "wall",
     "view",
     "publication_wait",
@@ -66,6 +68,12 @@ pub(crate) const STAGES: [&str; 18] = [
     "filter_eval",
     "lexical",
     "knn",
+    // inside `hydrate`, on the request thread (disjoint; the rest of
+    // `hydrate` is local checks and bookkeeping)
+    "hydrate_s3",
+    "hydrate_wait",
+    "hydrate_cache_lock",
+    "hydrate_evict",
 ];
 
 static STAGE_HIST: LazyLock<Vec<AtomicHistogram>> = LazyLock::new(|| {
@@ -114,6 +122,94 @@ impl QueryFetch {
     }
 }
 
+// ─── hydrate split (request thread) ─────────────────────────────────────────
+
+thread_local! {
+    /// Nanoseconds this thread spent inside S3 calls (outermost only).
+    static S3_NS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static S3_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Nanoseconds this thread waited on another request's fetch of the
+    /// same segments (single flight) or for a hydration slot.
+    static WAIT_NS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Times one S3 storage call on this thread; nested calls (a listing that
+/// calls another) count once, in the outermost.
+pub(crate) struct S3Timer(Option<std::time::Instant>);
+
+impl S3Timer {
+    pub(crate) fn start() -> Self {
+        let outermost = S3_DEPTH.with(|d| {
+            let n = d.get();
+            d.set(n + 1);
+            n == 0
+        });
+        Self(outermost.then(std::time::Instant::now))
+    }
+}
+
+impl Drop for S3Timer {
+    fn drop(&mut self) {
+        S3_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        if let Some(t) = self.0 {
+            let ns = t.elapsed().as_nanos() as u64;
+            S3_NS.with(|c| c.set(c.get().wrapping_add(ns)));
+        }
+    }
+}
+
+/// A hydration on this thread waited `d` behind another request's fetch of
+/// the same segments, or for a slot of `KOSHA_MAX_CONCURRENT_HYDRATIONS`.
+pub(crate) fn add_hydrate_wait(d: std::time::Duration) {
+    let ns = d.as_nanos() as u64;
+    WAIT_NS.with(|c| c.set(c.get().wrapping_add(ns)));
+}
+
+/// What a search's `hydrate` stage spent, on its own thread: S3 calls
+/// (GET / list wall time, the per-request byte-budget wait inside them
+/// included), waits on another request's in-flight fetch of the same
+/// segments (a warmer's or another search's) and on a hydration slot, the
+/// disk cache's contended locks (pins, accounting, LRU), and disk-cache
+/// eviction passes run inline. Disjoint; `hydrate` minus their sum is local
+/// existence checks and bookkeeping.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct HydrateSplit {
+    pub s3_ms: f64,
+    pub wait_ms: f64,
+    pub cache_lock_ms: f64,
+    pub evict_ms: f64,
+}
+
+/// This thread's clocks at the start of a search's `hydrate` stage.
+pub(crate) struct HydrateClock([u64; 4]);
+
+impl HydrateClock {
+    fn now() -> [u64; 4] {
+        let (lock, evict) = kosha_cache::instr::thread_clock();
+        [
+            S3_NS.with(|c| c.get()),
+            WAIT_NS.with(|c| c.get()),
+            lock,
+            evict,
+        ]
+    }
+
+    pub(crate) fn start() -> Self {
+        Self(Self::now())
+    }
+
+    pub(crate) fn finish(&self) -> HydrateSplit {
+        let now = Self::now();
+        let ms = |i: usize| now[i].wrapping_sub(self.0[i]) as f64 / 1e6;
+        HydrateSplit {
+            s3_ms: ms(0),
+            wait_ms: ms(1),
+            cache_lock_ms: ms(2),
+            evict_ms: ms(3),
+        }
+    }
+}
+
 /// One answered (or shed after scoring) search.
 pub(crate) struct QueryRecord<'a> {
     pub ns: &'a str,
@@ -126,6 +222,7 @@ pub(crate) struct QueryRecord<'a> {
     pub wall_ms: f64,
     pub total_ms: f64,
     pub fetch: QueryFetch,
+    pub hydrate_split: HydrateSplit,
 }
 
 /// `KOSHA_QUERY_TRACE_MS`: unset (default) = no trace line; a number = log
@@ -204,7 +301,7 @@ pub(crate) fn record_query(r: &QueryRecord<'_>) {
     }
 }
 
-fn stage_values(r: &QueryRecord<'_>) -> [f64; 18] {
+fn stage_values(r: &QueryRecord<'_>) -> [f64; 22] {
     let p = r.phases;
     let i = &p.instr;
     [
@@ -226,6 +323,10 @@ fn stage_values(r: &QueryRecord<'_>) -> [f64; 18] {
         i.filter_eval_ms,
         i.lexical_ms,
         i.knn_ms,
+        r.hydrate_split.s3_ms,
+        r.hydrate_split.wait_ms,
+        r.hydrate_split.cache_lock_ms,
+        r.hydrate_split.evict_ms,
     ]
 }
 
@@ -271,7 +372,7 @@ pub(crate) fn plan_json(p: &kosha_query::SearchPhaseStats) -> serde_json::Value 
     })
 }
 
-fn trace_json(r: &QueryRecord<'_>, kind: &str, stages: &[f64; 18]) -> String {
+fn trace_json(r: &QueryRecord<'_>, kind: &str, stages: &[f64; 22]) -> String {
     let p = r.phases;
     let stage_map: serde_json::Map<String, serde_json::Value> = STAGES
         .iter()
@@ -330,6 +431,117 @@ fn trace_json(r: &QueryRecord<'_>, kind: &str, stages: &[f64; 18]) -> String {
     v.to_string()
 }
 
+// ─── disk (nvme) cache by caller, kind and purpose ──────────────────────────
+
+static NVME: std::sync::Mutex<Option<kosha_cache::instr::CacheInstrSnapshot>> =
+    std::sync::Mutex::new(None);
+
+/// The disk cache's instr figures, read at scrape time (`handle_metrics`).
+pub(crate) fn set_nvme(snapshot: kosha_cache::instr::CacheInstrSnapshot) {
+    *NVME.lock().unwrap_or_else(|e| e.into_inner()) = Some(snapshot);
+}
+
+/// Admission purpose slot names: 0 = untagged, then the S3 purposes.
+fn purpose_slot_name(slot: usize) -> Option<&'static str> {
+    match slot {
+        0 => Some("untagged"),
+        s => crate::instr_obs::PURPOSES.get(s - 1).copied(),
+    }
+}
+
+fn encode_nvme(
+    e: &mut DescriptorEncoder,
+    n: &kosha_cache::instr::CacheInstrSnapshot,
+) -> std::fmt::Result {
+    use kosha_cache::instr::{CALLERS, EVICTION_PATHS, FILE_KINDS};
+    {
+        let mut f = e.encode_descriptor(
+            "kosha_instr_nvme_evictions",
+            "instr: disk-cache (nvme) files or directories evicted, by path (pass = a budget \
+             eviction pass chose it; explicit = removed by name), caller (the thread's tag: \
+             search, warmer, evictor = background pass, writer, other) and file kind. Only \
+             non-zero series. Sums to kosha_cache_evictions_total{cache=\"nvme\"}.",
+            None,
+            MetricType::Counter,
+        )?;
+        for (p, path) in EVICTION_PATHS.iter().enumerate() {
+            for (c, caller) in CALLERS.iter().enumerate() {
+                for (k, kind) in FILE_KINDS.iter().enumerate() {
+                    let v = n.evictions[p][c][k];
+                    if v > 0 {
+                        ConstCounter::new(v).encode(f.encode_family(&[
+                            ("path", *path),
+                            ("caller", *caller),
+                            ("kind", *kind),
+                        ])?)?;
+                    }
+                }
+            }
+        }
+    }
+    {
+        let mut f = e.encode_descriptor(
+            "kosha_instr_nvme_resident_bytes",
+            "instr: bytes the disk cache tracks now, by file kind.",
+            None,
+            MetricType::Gauge,
+        )?;
+        for (k, kind) in FILE_KINDS.iter().enumerate() {
+            ConstGauge::new(n.resident[k] as i64).encode(f.encode_family(&[("kind", *kind)])?)?;
+        }
+    }
+    {
+        let mut f = e.encode_descriptor(
+            "kosha_instr_nvme_admitted_bytes",
+            "instr: bytes the disk cache counted in (new files and growth), by the S3 purpose \
+             of the thread that reported them (untagged = none set).",
+            None,
+            MetricType::Counter,
+        )?;
+        for (slot, v) in n.admitted.iter().enumerate() {
+            if let Some(name) = purpose_slot_name(slot) {
+                ConstCounter::new(*v).encode(f.encode_family(&[("purpose", name)])?)?;
+            }
+        }
+    }
+    let by_caller =
+        |e: &mut DescriptorEncoder, name: &str, help: &str, values: [f64; 5]| -> std::fmt::Result {
+            let mut f = e.encode_descriptor(name, help, None, MetricType::Counter)?;
+            for (caller, v) in CALLERS.iter().zip(values) {
+                ConstCounter::new(v).encode(f.encode_family(&[("caller", *caller)])?)?;
+            }
+            Ok(())
+        };
+    by_caller(
+        e,
+        "kosha_instr_nvme_eviction_passes",
+        "instr: disk-cache eviction passes that removed or forgot something, by the caller \
+         whose thread ran them (evictor = the background loop; writer = a write releasing its \
+         holds; search would be a search's own thread).",
+        n.passes.map(|v| v as f64),
+    )?;
+    by_caller(
+        e,
+        "kosha_instr_nvme_eviction_pass_seconds",
+        "instr: time in those passes, by caller.",
+        n.pass_ns.map(|v| v as f64 / 1e9),
+    )?;
+    by_caller(
+        e,
+        "kosha_instr_nvme_lock_waits",
+        "instr: contended disk-cache lock acquisitions (recency, pinned, tracked, policy \
+         state, eviction log), by caller.",
+        n.lock_waits.map(|(c, _)| c as f64),
+    )?;
+    by_caller(
+        e,
+        "kosha_instr_nvme_lock_wait_seconds",
+        "instr: time waiting for those locks, by caller.",
+        n.lock_waits.map(|(_, ns)| ns as f64 / 1e9),
+    )?;
+    Ok(())
+}
+
 // ─── page faults (/proc/self/stat) ──────────────────────────────────────────
 
 /// `(minor, major)` page faults of this process since it started, from
@@ -375,7 +587,9 @@ impl Collector for AttrCollector {
                 "instr: time per search stage, by search kind. Wall-clock stages (wall, view, \
                  queue, query_pool_wait, admit, hydrate, bm25_stats, knn_plan, score, \
                  materialize, knn_rescore) are disjoint; segment_open_*, segment_cache_lookup, \
-                 filter_eval, lexical and knn are summed over scoring threads.",
+                 filter_eval, lexical and knn are summed over scoring threads; hydrate_s3, \
+                 hydrate_wait, hydrate_cache_lock and hydrate_evict are the request thread's \
+                 share of hydrate.",
                 None,
                 MetricType::Histogram,
             )?;
@@ -544,6 +758,8 @@ impl Collector for AttrCollector {
                 ConstCounter::new(ns as f64 / 1e9).encode(f.encode_family(&[("mode", mode)])?)?;
             }
         }
+        let nvme = *NVME.lock().unwrap_or_else(|e| e.into_inner());
+        encode_nvme(&mut e, &nvme.unwrap_or_default())?;
         if let Some((minor, major)) = page_faults() {
             let mut f = e.encode_descriptor(
                 "kosha_instr_process_page_faults",
@@ -632,6 +848,10 @@ mod tests {
             wall_ms: 2.0,
             total_ms: 1.0,
             fetch: QueryFetch::default(),
+            hydrate_split: HydrateSplit {
+                s3_ms: 0.5,
+                ..Default::default()
+            },
         });
         assert!(load_all(&SEGMENT_PATHS)[1] >= before.0[1] + 2);
         assert!(load_all(&KEY_PRUNES)[0] >= before.1[0] + 2);

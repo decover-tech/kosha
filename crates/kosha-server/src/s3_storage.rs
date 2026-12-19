@@ -1419,6 +1419,8 @@ impl S3Storage {
     }
 
     pub(crate) fn read_uncached(&self, path: &str) -> Result<Vec<u8>, KoshaError> {
+        // instr: request-thread S3 time (hydrate split); outermost call only.
+        let _instr_s3 = crate::instr_attr::S3Timer::start();
         let store = self.store();
         let key = self.s3_key(path);
         let r = self
@@ -1937,6 +1939,8 @@ impl S3Storage {
         budget: Option<&Arc<HydrationBudget>>,
         request: &Arc<RequestHydration>,
     ) -> Vec<(String, Result<FetchStats, KoshaError>)> {
+        // instr: request-thread S3 time (hydrate split); outermost call only.
+        let _instr_s3 = crate::instr_attr::S3Timer::start();
         let results = self.read_many_inner(paths, max_concurrent, budget, request);
         let (mut objects, mut bytes) = (0u64, 0u64);
         for (_, r) in &results {
@@ -2018,6 +2022,7 @@ impl S3Storage {
     /// Run an async future to completion on this storage backend's Tokio
     /// runtime.
     pub fn block_on<F: std::future::Future>(&self, fut: F) -> F::Output {
+        let _instr_s3 = crate::instr_attr::S3Timer::start();
         self.rt.block_on(fut)
     }
 
@@ -2045,6 +2050,8 @@ impl S3Storage {
         budget: Option<&Arc<HydrationBudget>>,
         request: &Arc<RequestHydration>,
     ) -> Vec<Result<Vec<u8>, KoshaError>> {
+        // instr: request-thread S3 time (hydrate split); outermost call only.
+        let _instr_s3 = crate::instr_attr::S3Timer::start();
         let results = self.read_ranges_inner(ranges, max_concurrent, budget, request);
         let (mut objects, mut bytes) = (0u64, 0u64);
         for b in results.iter().flatten() {
@@ -2102,6 +2109,8 @@ impl S3Storage {
     /// reads whole (G2/G3 phase G: `footer.json`, `doc_store.offsets`,
     /// `vector.offsets`). A whole file already on local disk is read there.
     pub fn read_object(&self, path: &str) -> Result<Vec<u8>, KoshaError> {
+        // instr: request-thread S3 time (hydrate split); outermost call only.
+        let _instr_s3 = crate::instr_attr::S3Timer::start();
         let local = self.local.root.join(path);
         if local.is_file() {
             return Ok(std::fs::read(local)?);
@@ -2155,6 +2164,8 @@ impl S3Storage {
         &self,
         path: &str,
     ) -> Result<Vec<(String, u64)>, KoshaError> {
+        // instr: request-thread S3 time (hydrate split); outermost call only.
+        let _instr_s3 = crate::instr_attr::S3Timer::start();
         let mut prefix = self.s3_key(path);
         if !prefix.is_empty() && !prefix.ends_with('/') {
             prefix.push('/');
@@ -2207,6 +2218,8 @@ impl S3Storage {
         paths: &[String],
         concurrency: usize,
     ) -> Vec<DirSizeListing> {
+        // instr: request-thread S3 time (hydrate split); outermost call only.
+        let _instr_s3 = crate::instr_attr::S3Timer::start();
         self.list_many_remote_with_sizes(paths, concurrency)
             .into_iter()
             .map(|(path, res)| match res {
@@ -2232,6 +2245,8 @@ impl S3Storage {
         paths: &[String],
         concurrency: usize,
     ) -> Vec<DirSizeListing> {
+        // instr: request-thread S3 time (hydrate split); outermost call only.
+        let _instr_s3 = crate::instr_attr::S3Timer::start();
         if paths.is_empty() {
             return Vec::new();
         }
@@ -2483,6 +2498,8 @@ impl S3Storage {
     /// Stream one object into a local file (created or truncated), without
     /// going through the segment cache. Returns its length.
     pub fn get_object_to_file(&self, logical_path: &str, dest: &Path) -> Result<u64, KoshaError> {
+        // instr: request-thread S3 time (hydrate split); outermost call only.
+        let _instr_s3 = crate::instr_attr::S3Timer::start();
         let r = self.get_object_to_file_inner(logical_path, dest);
         if let Ok(n) = &r {
             crate::instr_obs::record_s3(false, crate::instr_obs::S3Purpose::Other, 1, *n);
@@ -2804,6 +2821,8 @@ impl S3Storage {
     /// populating) the local cache. For small control objects such as `_COMMIT`,
     /// where a stale local copy would defeat the point of asking remote storage.
     pub fn read_remote(&self, path: &str) -> Result<Vec<u8>, KoshaError> {
+        // instr: request-thread S3 time (hydrate split); outermost call only.
+        let _instr_s3 = crate::instr_attr::S3Timer::start();
         let store = self.store();
         let key = self.s3_key(path);
         let r = self
@@ -2835,6 +2854,8 @@ impl S3Storage {
     /// size before fetching anything, so the batch can be chunked to a byte
     /// budget instead of firing off every file at once regardless of size.
     pub fn list_with_sizes(&self, path: &str) -> Result<Vec<(String, u64)>, KoshaError> {
+        // instr: request-thread S3 time (hydrate split); outermost call only.
+        let _instr_s3 = crate::instr_attr::S3Timer::start();
         // Prefer remote listing so cold nodes (empty local disk) can discover
         // segment files after a restart. Fall back to local on list failure.
         match self.list_remote_with_sizes(path) {

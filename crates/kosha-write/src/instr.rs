@@ -118,6 +118,129 @@ pub fn flush_figures() -> (u64, u64, u64) {
     )
 }
 
+// ─── attribution: flushed segments by trigger ───────────────────────────────
+
+/// Why a flush pass ran, as the thread that ran it (the flush leader) was
+/// tagged. Flush requests that piggyback on a running pass count under the
+/// leader's trigger.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlushTrigger {
+    /// Not tagged.
+    Other = 0,
+    /// A buffer at its document / byte trigger: the background worker, or
+    /// the writing request itself (`flush_for_write`).
+    Threshold = 1,
+    /// The idle-flush timer (`KOSHA_FLUSH_MAX_AGE_MS`): the buffer was not
+    /// at its trigger.
+    Age = 2,
+    /// An indexer applied one WAL round (`index_wal_records`): every round
+    /// ends in a flush pass.
+    WalRound = 3,
+    /// A delete by filter flushed the buffer into its snapshot.
+    DeleteByFilter = 4,
+    /// A write that found WAL recovery pending resolved it with a flush.
+    Recovery = 5,
+    /// `flush_and_quiesce_many` (shard split, migration).
+    Quiesce = 6,
+    /// `/flush`, or the server shutting down.
+    Explicit = 7,
+    /// Not a flush pass: a `/replace` (patch) wrote its replacements as a
+    /// segment of their own.
+    Patch = 8,
+    /// Not a flush pass: an upsert whose ids are already flushed, with
+    /// buffered upserts off, wrote its documents as a segment of their own.
+    UpsertRewrite = 9,
+}
+
+/// Label values of [`FlushTrigger`], in its order.
+pub const FLUSH_TRIGGERS: [&str; 10] = [
+    "other",
+    "threshold",
+    "age",
+    "wal_round",
+    "delete_by_filter",
+    "recovery",
+    "quiesce",
+    "explicit",
+    "patch",
+    "upsert_rewrite",
+];
+
+thread_local! {
+    static FLUSH_TRIGGER: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Restores the thread's previous flush trigger when dropped.
+#[must_use]
+pub struct FlushTriggerScope(u8);
+
+impl Drop for FlushTriggerScope {
+    fn drop(&mut self) {
+        FLUSH_TRIGGER.with(|t| t.set(self.0));
+    }
+}
+
+/// Count flush passes this thread leads under `trigger` until dropped.
+pub fn flush_trigger(trigger: FlushTrigger) -> FlushTriggerScope {
+    FlushTriggerScope(FLUSH_TRIGGER.with(|t| t.replace(trigger as u8)))
+}
+
+/// [`flush_trigger`] unless an enclosing scope already set one.
+pub fn flush_trigger_if_unset(trigger: FlushTrigger) -> FlushTriggerScope {
+    FlushTriggerScope(FLUSH_TRIGGER.with(|t| {
+        let prev = t.get();
+        if prev == 0 {
+            t.set(trigger as u8);
+        }
+        prev
+    }))
+}
+
+/// `[trigger] -> [passes, segments, documents]`.
+static FLUSHED_BY_TRIGGER: [[AtomicU64; 3]; FLUSH_TRIGGERS.len()] =
+    [const { [const { AtomicU64::new(0) }; 3] }; FLUSH_TRIGGERS.len()];
+
+/// A flush pass led by this thread wrote `segments` segments of
+/// `documents` documents.
+pub(crate) fn record_flush_by_trigger(segments: usize, documents: usize) {
+    if segments == 0 {
+        return;
+    }
+    let t = FLUSH_TRIGGER.with(|t| t.get()) as usize;
+    record_flush_as(t, segments, documents);
+}
+
+/// [`record_flush_by_trigger`] under `trigger`, whatever this thread's tag.
+pub(crate) fn record_flush_with(trigger: FlushTrigger, segments: usize, documents: usize) {
+    record_flush_as(trigger as usize, segments, documents);
+}
+
+fn record_flush_as(t: usize, segments: usize, documents: usize) {
+    if segments == 0 {
+        return;
+    }
+    let f = &FLUSHED_BY_TRIGGER[t.min(FLUSH_TRIGGERS.len() - 1)];
+    f[0].fetch_add(1, Ordering::Relaxed);
+    f[1].fetch_add(segments as u64, Ordering::Relaxed);
+    f[2].fetch_add(documents as u64, Ordering::Relaxed);
+}
+
+/// `(trigger, passes, segments, documents)` for every trigger.
+pub fn flushes_by_trigger() -> Vec<(&'static str, u64, u64, u64)> {
+    FLUSH_TRIGGERS
+        .iter()
+        .zip(&FLUSHED_BY_TRIGGER)
+        .map(|(name, f)| {
+            (
+                *name,
+                f[0].load(Ordering::Relaxed),
+                f[1].load(Ordering::Relaxed),
+                f[2].load(Ordering::Relaxed),
+            )
+        })
+        .collect()
+}
+
 // ─── attribution: per-namespace write amplification ─────────────────────────
 
 /// `KOSHA_INSTR_NAMESPACE_PREFIX` (read once; unset or empty = off):
@@ -179,6 +302,36 @@ pub fn namespace_bytes() -> Vec<(String, [u64; 3])> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn by_trigger(name: &str) -> (u64, u64, u64) {
+        flushes_by_trigger()
+            .into_iter()
+            .find(|r| r.0 == name)
+            .map(|r| (r.1, r.2, r.3))
+            .unwrap()
+    }
+
+    #[test]
+    fn flushes_count_under_the_innermost_tag_and_restore_it() {
+        let (p0, s0, d0) = by_trigger("wal_round");
+        let (q0, ..) = by_trigger("age");
+        {
+            let _outer = flush_trigger(FlushTrigger::WalRound);
+            {
+                // An inner "if unset" keeps the outer tag.
+                let _inner = flush_trigger_if_unset(FlushTrigger::Age);
+                record_flush_by_trigger(2, 30);
+            }
+            record_flush_by_trigger(0, 0); // nothing written: not a pass
+        }
+        let (p1, s1, d1) = by_trigger("wal_round");
+        assert!(p1 > p0 && s1 >= s0 + 2 && d1 >= d0 + 30);
+        assert_eq!(FLUSH_TRIGGER.with(|t| t.get()), 0, "restored");
+        record_flush_with(FlushTrigger::Patch, 1, 5);
+        assert!(by_trigger("patch").1 >= 1);
+        // Other tests may flush meanwhile, but not under `age` from here.
+        let _ = q0;
+    }
 
     #[test]
     fn flush_figures_count_segments_and_in_progress() {

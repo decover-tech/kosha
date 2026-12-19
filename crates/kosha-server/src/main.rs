@@ -947,6 +947,7 @@ impl Semaphore {
         *permits -= 1;
         drop(permits);
         if let Some(waited) = started.map(|t| t.elapsed()) {
+            instr_attr::add_hydrate_wait(waited);
             if waited >= SLOW_HYDRATION_WAIT {
                 eprintln!(
                     "WARN: hydration slot wait: phase={phase} waited_ms={} \
@@ -995,6 +996,9 @@ pub(crate) struct OverCeiling {
 /// zeroed hydration fields through the same code path.
 #[derive(Default)]
 struct HydrationOutcome {
+    /// instr (perf branch): the request thread's split of the search's
+    /// `hydrate` stage; set once that stage ends.
+    instr_split: instr_attr::HydrateSplit,
     /// Late kNN offset fetches. Bytes are included in bytes_fetched.
     knn_offsets: Option<KnnOffsetStats>,
     missing: Vec<String>,
@@ -1537,6 +1541,7 @@ fn wait_for(waiting: &[Arc<SegmentFetch>]) {
         }
     }
     let waited = started.elapsed();
+    instr_attr::add_hydrate_wait(waited);
     if let Some((_, entry)) = slowest.filter(|_| waited >= SLOW_HYDRATION_WAIT) {
         eprintln!(
             "WARN: hydrate waited on other requests' fetches: waited_ms={} segments={} \
@@ -4024,9 +4029,27 @@ impl AppState {
             std::thread::Builder::new()
                 .name(format!("kosha-flush-{worker}"))
                 .spawn(move || loop {
+                    let _instr_caller =
+                        kosha_cache::instr::caller(kosha_cache::instr::Caller::Writer);
                     let (ns, pass) = state.flush_queue.pop();
                     match pass {
                         bg_flush::Pass::Flush => {
+                            // instr: a buffer still at its trigger was queued
+                            // for it (or grew past it since); otherwise the
+                            // idle-flush timer queued it for its age.
+                            let (docs, bytes) = state.indexer.unindexed_usage(&ns);
+                            let _instr_trigger = kosha_write::instr::flush_trigger(
+                                if bg_flush::over_backlog_with_factor(
+                                    docs,
+                                    bytes,
+                                    state.indexer.effective_flush_triggers(&ns),
+                                    1,
+                                ) {
+                                    kosha_write::instr::FlushTrigger::Threshold
+                                } else {
+                                    kosha_write::instr::FlushTrigger::Age
+                                },
+                            );
                             // A panic in one namespace must not kill the
                             // worker or leave `ns` stuck in `flushing` forever.
                             let outcome =
@@ -4545,6 +4568,7 @@ impl AppState {
     /// [`Self::spawn_cache_evictor`]'s loop; returns once `until` says so
     /// (tests), never in the server.
     fn run_cache_evictor(&self, until: Option<&dyn Fn() -> bool>) {
+        let _instr_caller = kosha_cache::instr::caller(kosha_cache::instr::Caller::Evictor);
         let mut backlog: Option<(Instant, u64, u64)> = None;
         let mut last_log = Instant::now();
         loop {
@@ -6063,6 +6087,10 @@ impl AppState {
     /// false` returns `Ok(false)` instead of waiting for a running
     /// publication of `ns`.
     fn publish_pass(&self, ns: &NamespaceId, fenced: bool, wait: bool) -> Result<bool, KoshaError> {
+        // instr: a publish under a caller's namespace write lock (the
+        // conditional-write lock of a delete, patch or conditional upsert).
+        let _instr_stage =
+            kosha_write::write_stats::hold_stage(kosha_write::write_stats::HoldStage::Publish);
         if !wait && self.publication_running(ns) {
             return Ok(false);
         }
@@ -11526,6 +11554,8 @@ struct DocumentsHold {
 /// the work: the callers may hold a namespace's write locks.
 #[cfg(feature = "s3")]
 fn evict_if_over_budget(cache: &Cache) {
+    // instr: only write paths call this (their holds' release).
+    let _instr_caller = kosha_cache::instr::caller_if_unset(kosha_cache::instr::Caller::Writer);
     if cache.over_budget_bytes() > 0 {
         cache.try_evict_over_budget(CACHE_EVICTOR_PASS_FILES);
     }
@@ -13245,6 +13275,7 @@ fn handle_metrics(state: &AppState, headers: &HashMap<String, String>) -> String
     #[cfg(not(feature = "s3"))]
     let segment_checksum_failures = 0u64;
     instr_metrics::set_ledger(state.searcher.ledger_figures());
+    instr_attr::set_nvme(state.cache.instr_snapshot());
     instr_obs::on_scrape(state);
     let body = state.metrics.render(&metrics::Scrape {
         search_queue_depth: state.search_semaphore.waiters() as u64,
@@ -16444,6 +16475,8 @@ pub(crate) fn apply_condition_in(
     documents: &mut Vec<kosha_core::Document>,
     held: Option<&kosha_write::HeldDocuments>,
 ) -> Result<Vec<kosha_core::WriteItemResult>, String> {
+    let _instr_stage =
+        kosha_write::write_stats::hold_stage(kosha_write::write_stats::HoldStage::IdLookup);
     let mut latest: HashMap<kosha_core::DocumentId, Vec<kosha_core::Field>> = HashMap::new();
     let mut full_latest: HashMap<kosha_core::DocumentId, Vec<kosha_core::Field>> = HashMap::new();
     let ids: Vec<kosha_core::DocumentId> = documents.iter().map(|d| d.id.clone()).collect();
@@ -17756,9 +17789,12 @@ fn handle_flush(body: &[u8], state: &AppState) -> String {
         }
     }
 
+    let instr_trigger =
+        kosha_write::instr::flush_trigger(kosha_write::instr::FlushTrigger::Explicit);
     if let Err(e) = state.indexer.flush_all() {
         return server_error("flush error", &e);
     }
+    drop(instr_trigger);
 
     // Publish manifest(s) to the control store and upload segments to S3.
     for ns_id in &state.indexer.namespaces() {
@@ -17853,7 +17889,11 @@ fn run_idle_flush_tick(
             }
             continue;
         }
-        match flush_and_publish(state, &ns, false) {
+        let instr_trigger =
+            kosha_write::instr::flush_trigger_if_unset(kosha_write::instr::FlushTrigger::Age);
+        let published = flush_and_publish(state, &ns, false);
+        drop(instr_trigger);
+        match published {
             Ok(true) => {
                 pending_since.remove(&ns);
                 flushed.push(ns);
@@ -18236,7 +18276,10 @@ pub(crate) fn delete_ids_in(
     let _trace = state.indexer.trace_write(ns, WriteKind::Delete);
     let lock = conditional_write_mutex(ns);
     let _guard = lock_conditional_write(state, ns, &lock, ids, false);
+    let instr_stage =
+        kosha_write::write_stats::hold_stage(kosha_write::write_stats::HoldStage::IdLookup);
     let _ = existing_ids_in(state, ns, ids)?;
+    drop(instr_stage);
     let outcome = state
         .indexer
         .delete_by_ids_measured(ns, ids, Vec::new())
@@ -18280,6 +18323,8 @@ pub(crate) fn delete_versioned_in(
     let lock = conditional_write_mutex(ns);
     let guard = lock_conditional_write(state, ns, &lock, &ids, true);
 
+    let instr_stage =
+        kosha_write::write_stats::hold_stage(kosha_write::write_stats::HoldStage::IdLookup);
     let mut latest: HashMap<kosha_core::DocumentId, Vec<kosha_core::Field>> = HashMap::new();
     let mut tombstones = state.indexer.versioned_tombstones_for(ns, &ids);
     let skip_lookup =
@@ -18337,6 +18382,7 @@ pub(crate) fn delete_versioned_in(
         }
     }
 
+    drop(instr_stage);
     if applied_by_id.is_empty() {
         return Ok((0, 0, results));
     }
@@ -19005,6 +19051,10 @@ fn search_post_in(
     let cache_read_at = state.begin_cache_read();
     // Footer-first hydrate: bloom-prune before downloading full segments.
     let t_hydrate = Instant::now();
+    // instr: this thread's cache calls count as the search's; its hydrate
+    // stage is split into S3, waits, cache locks and inline evictions.
+    let _instr_caller = kosha_cache::instr::caller(kosha_cache::instr::Caller::Search);
+    let instr_hydrate = instr_attr::HydrateClock::start();
     #[cfg(feature = "s3")]
     let defer_knn_metadata = state.defer_knn_metadata
         && state.s3_storage.is_some()
@@ -19185,6 +19235,10 @@ fn search_post_in(
         }
     }
     let hydrate_ms = t_hydrate.elapsed().as_secs_f64() * 1e3;
+    let hydration = HydrationOutcome {
+        instr_split: instr_attr::HydrateClock::finish(&instr_hydrate),
+        ..hydration
+    };
 
     let inline_tail = view.has_inline_docs();
     let orig_from = search_query.from;
@@ -20312,6 +20366,8 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
 
     let cache_read_at = state.begin_cache_read();
     let t_hydrate = Instant::now();
+    let _instr_caller = kosha_cache::instr::caller(kosha_cache::instr::Caller::Search);
+    let instr_hydrate = instr_attr::HydrateClock::start();
     #[cfg(feature = "s3")]
     let hydration = {
         // Same cached-verdict short-circuit as `handle_search_post` —
@@ -20383,6 +20439,10 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
     #[cfg(not(feature = "s3"))]
     let hydration = HydrationOutcome::default();
     let hydrate_ms = t_hydrate.elapsed().as_secs_f64() * 1e3;
+    let hydration = HydrationOutcome {
+        instr_split: instr_attr::HydrateClock::finish(&instr_hydrate),
+        ..hydration
+    };
 
     // Queue place, then memory, then the slot (RC5) — see
     // `handle_search_post`.
@@ -24928,13 +24988,11 @@ fn compaction_pass_with(
                 },
                 mode: match plan.layout.as_ref() {
                     None => "plain",
-                    Some(l) => match l.kind {
-                        kosha_write::layout_compaction::PlanKind::Arrival => "arrival",
-                        kosha_write::layout_compaction::PlanKind::Move => "move",
-                        kosha_write::layout_compaction::PlanKind::Merge if l.bulk.is_some() => {
-                            "bulk"
-                        }
-                        kosha_write::layout_compaction::PlanKind::Merge => "clustered",
+                    Some(l) => match (&l.bulk, l.kind) {
+                        (Some(job), _) => instr_obs::bulk_job_mode(job),
+                        (None, kosha_write::layout_compaction::PlanKind::Arrival) => "arrival",
+                        (None, kosha_write::layout_compaction::PlanKind::Move) => "move",
+                        (None, kosha_write::layout_compaction::PlanKind::Merge) => "clustered",
                     },
                 },
                 planned_inputs,
@@ -26367,6 +26425,7 @@ fn log_search_timing(
             s3_rounds: hydration.s3_rounds(),
             s3_bytes: hydration.s3_bytes(),
         },
+        hydrate_split: hydration.instr_split,
     });
     // Decided before any of the line is formatted: a fast search allocates
     // nothing here.
@@ -26888,6 +26947,8 @@ fn percent_decode(input: &str, plus_is_space: bool) -> String {
 
 impl Drop for AppState {
     fn drop(&mut self) {
+        let _instr_trigger =
+            kosha_write::instr::flush_trigger(kosha_write::instr::FlushTrigger::Explicit);
         let _ = self.indexer.flush_all();
     }
 }

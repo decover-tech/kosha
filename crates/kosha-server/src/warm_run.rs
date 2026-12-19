@@ -1415,6 +1415,7 @@ impl AppState {
     ) -> WarmReport {
         let started = Instant::now();
         let _purpose = crate::instr_obs::s3_purpose_if_unset(crate::instr_obs::S3Purpose::Warm);
+        let _instr_caller = kosha_cache::instr::caller(kosha_cache::instr::Caller::Warmer);
         let mut report = WarmReport::new(trigger, self.warming.cfg.budget_bytes, available);
         let mut candidates = Vec::new();
         let mut manifests: HashMap<String, Arc<kosha_core::Manifest>> = HashMap::new();

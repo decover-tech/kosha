@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use kosha_core::{KoshaError, NamespaceId};
 use kosha_write::write_stats::{
-    FlushPass, WalGroup, WriteKind, WriteObserver, WriteStage, WriteTrace,
+    FlushPass, HoldStage, WalGroup, WriteKind, WriteObserver, WriteStage, WriteTrace,
 };
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
@@ -76,6 +76,10 @@ struct RequestMetrics {
     fetches_locked: [Counter; WriteKind::ALL.len()],
     segments_hydrated: [Counter; WriteKind::ALL.len()],
     resolve_retries: [Counter; WriteKind::ALL.len()],
+    /// instr: `[kind][stage]`, the stages of [`HoldStage`] then `other`
+    /// (the rest of the hold).
+    hold_stages: [[AtomicHistogram; HoldStage::ALL.len() + 1]; WriteKind::ALL.len()],
+    hold_segments: [Counter; WriteKind::ALL.len()],
     /// A request whose total, lock wait, lock hold or fetch time reaches
     /// this, or that fetched under a lock, is logged on one line
     /// (`KOSHA_WRITE_TRACE_MS`, default 1000; `0` logs every request).
@@ -159,6 +163,35 @@ impl RequestMetrics {
             "Times a write request let go of its locks to fetch what a flush, compaction or \
              rebase moved since its lookup, and resolved again, by kind",
         );
+        let stage_family = Histograms::default();
+        registry.register(
+            "kosha_write_lock_hold_stage_seconds",
+            "instr: what a write request did while it held a namespace write lock, by kind and \
+             stage (id_lookup, segment_scan, wal_append, apply, publish, segment_write, other = \
+             the rest of kosha_write_lock_hold_seconds). Exclusive; they sum to the hold",
+            stage_family.clone(),
+        );
+        let stage_names: Vec<&'static str> = HoldStage::ALL
+            .iter()
+            .map(|s| s.as_str())
+            .chain(["other"])
+            .collect();
+        let hold_stages = WriteKind::ALL.map(|k| {
+            std::array::from_fn(|i| {
+                stage_family
+                    .get_or_create(&vec![
+                        ("kind", k.as_str().to_string()),
+                        ("stage", stage_names[i].to_string()),
+                    ])
+                    .clone()
+            })
+        });
+        let hold_segments = counter(
+            registry,
+            "kosha_write_lock_hold_segments",
+            "instr: segments a write request opened or scanned while it held a namespace write \
+             lock, by kind",
+        );
         let trace_ms = std::env::var("KOSHA_WRITE_TRACE_MS")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
@@ -172,6 +205,8 @@ impl RequestMetrics {
             fetches_locked,
             segments_hydrated,
             resolve_retries,
+            hold_stages,
+            hold_segments,
             trace_threshold: Duration::from_millis(trace_ms),
         }
     }
@@ -193,6 +228,19 @@ impl RequestMetrics {
         self.fetches_locked[k].inc_by(u64::from(trace.fetches_locked));
         self.segments_hydrated[k].inc_by(u64::from(trace.segments_hydrated));
         self.resolve_retries[k].inc_by(u64::from(trace.resolve_retries));
+        if !trace.lock_hold.is_zero() {
+            let staged: Duration = trace.hold_stages.iter().sum();
+            for (h, d) in self.hold_stages[k].iter().zip(
+                trace
+                    .hold_stages
+                    .iter()
+                    .copied()
+                    .chain([trace.lock_hold.saturating_sub(staged)]),
+            ) {
+                h.observe_secs(d.as_secs_f64());
+            }
+        }
+        self.hold_segments[k].inc_by(u64::from(trace.hold_segments));
         let threshold = self.trace_threshold;
         if trace.fetches_locked > 0
             || trace.elapsed >= threshold
@@ -211,7 +259,9 @@ fn trace_line(namespace: &NamespaceId, kind: WriteKind, trace: &WriteTrace) -> S
     format!(
         "write-trace ns={} kind={} total_ms={} lock_wait_ms={} lock_hold_ms={} fetch_ms={} \
          fetch_bytes={} fetch_locked_ms={} fetch_locked_bytes={} fetches_locked={} \
-         segments_hydrated={} resolve_retries={}{}",
+         segments_hydrated={} resolve_retries={} hold_id_lookup_ms={} hold_segment_scan_ms={} \
+         hold_wal_append_ms={} hold_apply_ms={} hold_publish_ms={} hold_segment_write_ms={} \
+         hold_other_ms={} hold_segments={}{}",
         namespace.0,
         kind.as_str(),
         ms(trace.elapsed),
@@ -224,6 +274,16 @@ fn trace_line(namespace: &NamespaceId, kind: WriteKind, trace: &WriteTrace) -> S
         trace.fetches_locked,
         trace.segments_hydrated,
         trace.resolve_retries,
+        ms(trace.hold_stages[0]),
+        ms(trace.hold_stages[1]),
+        ms(trace.hold_stages[2]),
+        ms(trace.hold_stages[3]),
+        ms(trace.hold_stages[4]),
+        ms(trace.hold_stages[5]),
+        ms(trace
+            .lock_hold
+            .saturating_sub(trace.hold_stages.iter().sum())),
+        trace.hold_segments,
         crate::api_error::log_rid(),
     )
 }

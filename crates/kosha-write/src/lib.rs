@@ -2262,6 +2262,7 @@ impl Indexer {
             }
             let writes = Self::lock_writes(&handle);
             if self.needs_recovery_hydration(namespace) {
+                let _instr = instr::flush_trigger_if_unset(instr::FlushTrigger::Recovery);
                 self.flush_namespace(namespace)?;
             }
             if handle.state.lock().unwrap().buffered_upserts_pending {
@@ -2271,6 +2272,7 @@ impl Indexer {
             let (time_field, candidates) = {
                 let mut state = handle.state.lock().unwrap();
                 // Include buffered documents in the deletion's snapshot.
+                let _instr = instr::flush_trigger_if_unset(instr::FlushTrigger::DeleteByFilter);
                 Self::flush_namespace_in(
                     &mut state,
                     namespace,
@@ -2291,10 +2293,12 @@ impl Indexer {
             // partial deletion in memory that the caller was told failed.
             let mut failed = None;
             let mut not_local = Vec::new();
+            let instr_scan = write_stats::hold_stage(write_stats::HoldStage::SegmentScan);
             for candidate in candidates {
                 if scanned.contains_key(&candidate.segment_id) {
                     continue;
                 }
+                write_stats::note_hold_segments(1);
                 match self.scan_delete_candidate(
                     namespace,
                     filter,
@@ -2312,6 +2316,7 @@ impl Indexer {
                     }
                 }
             }
+            drop(instr_scan);
             if !not_local.is_empty() && failed.is_none() {
                 // Fetched and scanned with the locks released, never under
                 // them; the next attempt takes them again.
@@ -2399,6 +2404,7 @@ impl Indexer {
         // Crash-point seam (#257): the matches are known, nothing of the
         // delete is durable or applied yet.
         fail::fail_point!("delete.persist.before");
+        let instr_stage = write_stats::hold_stage(write_stats::HoldStage::WalAppend);
         if total > 0 && self.wal_enabled {
             let lsn = self
                 .wal
@@ -2408,6 +2414,8 @@ impl Indexer {
             let origin = self.wal.origin_for(namespace).to_owned();
             state.manifest.record_wal_checkpoint(origin, seq);
         }
+        drop(instr_stage);
+        let _instr_stage = write_stats::hold_stage(write_stats::HoldStage::Apply);
         for (segment, matching) in changes {
             if !matching.is_empty() {
                 state
@@ -2457,11 +2465,13 @@ impl Indexer {
             let writes = Self::lock_writes(&handle);
             Self::refuse_sharded_root(&handle, namespace)?;
             if self.needs_recovery_hydration(namespace) {
+                let _instr = instr::flush_trigger_if_unset(instr::FlushTrigger::Recovery);
                 self.flush_namespace(namespace)?;
             }
             let compact = write_stats::lock_timed(&handle.compact);
             let mutation = write_stats::lock_timed(&handle.mutation);
             let state = handle.state.lock().unwrap();
+            let _instr_stage = write_stats::hold_stage(write_stats::HoldStage::IdLookup);
             if state.id_index.is_some() {
                 // The deleted ids' buffered copies and flushed locations,
                 // read under this lock hold instead of from a copy of the
@@ -2501,6 +2511,8 @@ impl Indexer {
 
         let mut flushed_bytes = 0u64;
         let mut changes: Vec<(SegmentId, Vec<u32>)> = Vec::with_capacity(flushed_by_seg.len());
+        let instr_scan = write_stats::hold_stage(write_stats::HoldStage::SegmentScan);
+        write_stats::note_hold_segments(flushed_by_seg.len());
         for (seg_id, (seg_dir, targets)) in flushed_by_seg {
             let mut seqs: Vec<u32> = Vec::with_capacity(targets.len());
             if seg_dir.exists() {
@@ -2539,6 +2551,7 @@ impl Indexer {
             }
         }
 
+        drop(instr_scan);
         let mut live_deleted_ids: Vec<DocumentId> = buffered_live_ids
             .union(&flushed_live_ids)
             .cloned()
@@ -2549,6 +2562,7 @@ impl Indexer {
 
         fail::fail_point!("delete.persist.before");
 
+        let instr_stage = write_stats::hold_stage(write_stats::HoldStage::WalAppend);
         let wal_lsn = if self.wal_enabled && (live_deleted_count > 0 || !versioned.is_empty()) {
             let lsn = if versioned.is_empty() {
                 self.wal.append_delete(namespace, live_deleted_ids)?
@@ -2561,6 +2575,8 @@ impl Indexer {
             None
         };
 
+        drop(instr_stage);
+        let _instr_stage = write_stats::hold_stage(write_stats::HoldStage::Apply);
         let origin = self.wal.origin_for(namespace).to_owned();
         let mut state = handle.state.lock().unwrap();
         if let Some(lsn) = wal_lsn {
@@ -3781,6 +3797,7 @@ impl Indexer {
             // A WAL replay still has to delete the flushed copies of the
             // ids it brought back. That reads only the id index, built
             // above: resolve it with the flush the next write would run.
+            let _instr = instr::flush_trigger_if_unset(instr::FlushTrigger::Recovery);
             self.flush_namespace(namespace)?;
         }
         let ready = self.append_ready(namespace);
@@ -4141,6 +4158,7 @@ impl Indexer {
     /// The flush a write runs (or joins) because its namespace crossed a
     /// flush trigger, timed as the write's `flush` stage.
     pub fn flush_for_write(&self, namespace: &NamespaceId) -> Result<(), KoshaError> {
+        let _instr = instr::flush_trigger_if_unset(instr::FlushTrigger::Threshold);
         let flushing = Instant::now();
         let flushed = self.flush_namespace(namespace);
         self.observe_stage(namespace, write_stats::WriteStage::Flush, flushing);
@@ -4226,6 +4244,7 @@ impl Indexer {
             lock_wait += waited.elapsed();
             Self::refuse_sharded_root(&handle, &namespace)?;
             if self.needs_recovery_hydration(&namespace) {
+                let _instr = instr::flush_trigger_if_unset(instr::FlushTrigger::Recovery);
                 self.flush_namespace(&namespace)?;
             }
             self.check_vector_dims(&namespace, &handle, &documents)?;
@@ -4522,6 +4541,7 @@ impl Indexer {
             let writes = Self::lock_writes(&handle);
             Self::refuse_sharded_root(&handle, &namespace)?;
             if self.needs_recovery_hydration(&namespace) {
+                let _instr = instr::flush_trigger_if_unset(instr::FlushTrigger::Recovery);
                 self.flush_namespace(&namespace)?;
             }
             let compact = write_stats::lock_timed(&handle.compact);
@@ -4646,11 +4666,14 @@ impl Indexer {
         self.check_total_fields_limit(&namespace, &handle, &replacements)?;
 
         let count = replacements.len();
+        let instr_stage = write_stats::hold_stage(write_stats::HoldStage::WalAppend);
         let sequence = if self.wal_enabled {
             self.wal.append(&namespace, &replacements)?
         } else {
             params.wal_sequence
         };
+        drop(instr_stage);
+        let _instr_stage = write_stats::hold_stage(write_stats::HoldStage::SegmentWrite);
         let seg_id = SegmentId(format!(
             "{}-upsert-{}",
             namespace.0.replace('/', "_"),
@@ -4668,6 +4691,12 @@ impl Indexer {
         }
         let footer = writer.finalize(params.bm25)?;
         let size_bytes = segment_dir_bytes(&seg_dir);
+        // instr: a segment this request wrote itself (not a flush pass).
+        if let Some(bytes) = size_bytes {
+            instr::record_flushed_segment(bytes);
+        }
+        instr::record_flush_with(instr::FlushTrigger::Patch, 1, replacements.len());
+        let _instr_apply = write_stats::hold_stage(write_stats::HoldStage::Apply);
         let origin = self.wal.origin_for(&namespace).to_owned();
         let mut state = handle.state.lock().unwrap();
         let ids: HashSet<_> = replacements.iter().map(|doc| &doc.id).collect();
@@ -5042,6 +5071,7 @@ impl Indexer {
             Self::refuse_sharded_root(&handle, &namespace)?;
             // Recovery must be resolved before assigning a new operation order.
             if self.needs_recovery_hydration(&namespace) {
+                let _instr = instr::flush_trigger_if_unset(instr::FlushTrigger::Recovery);
                 self.flush_namespace(&namespace)?;
             }
             self.check_vector_dims(&namespace, &handle, &documents)?;
@@ -5123,11 +5153,14 @@ impl Indexer {
         }
         // WAL fsync and segment I/O happen with state unlocked. The operation
         // lock orders writes; compaction cannot move the old doc locations.
+        let instr_stage = write_stats::hold_stage(write_stats::HoldStage::WalAppend);
         let sequence = if self.wal_enabled {
             self.wal.append(&namespace, &replacements)?
         } else {
             params.wal_sequence
         };
+        drop(instr_stage);
+        let _instr_stage = write_stats::hold_stage(write_stats::HoldStage::SegmentWrite);
         let seg_id = SegmentId(format!(
             "{}-upsert-{}",
             namespace.0.replace('/', "_"),
@@ -5145,6 +5178,20 @@ impl Indexer {
         }
         let footer = writer.finalize(params.bm25)?;
         let size_bytes = segment_dir_bytes(&seg_dir);
+        // instr: a segment this request wrote itself (not a flush pass).
+        if let Some(bytes) = size_bytes {
+            instr::record_flushed_segment(bytes);
+        }
+        instr::record_flush_with(
+            if merge {
+                instr::FlushTrigger::Patch
+            } else {
+                instr::FlushTrigger::UpsertRewrite
+            },
+            1,
+            replacements.len(),
+        );
+        let _instr_apply = write_stats::hold_stage(write_stats::HoldStage::Apply);
         // Crash-point seam (#257): the replacement segment is on disk; the
         // old copies are not tombstoned yet.
         fail::fail_point!("upsert.segment_written");
@@ -5480,6 +5527,7 @@ impl Indexer {
         };
         let (count, through) = count;
         // The checkpoint this flush records is the last LSN applied here.
+        let _instr = instr::flush_trigger_if_unset(instr::FlushTrigger::WalRound);
         self.run_one_flush_pass_with_origin(namespace, handle, Some((wal_origin, through)))?;
         Ok(Some(count))
     }
@@ -5588,6 +5636,9 @@ impl Indexer {
         let in_progress = instr::FlushInProgress::start();
         let result = self.flush_pass_inner(namespace, handle, wal_through, &mut planned);
         drop(in_progress);
+        if result.is_ok() {
+            instr::record_flush_by_trigger(planned.0, planned.1);
+        }
         if let (Ok(()), Some(observer)) = (&result, self.observer.get()) {
             let (segments, documents) = planned;
             if segments > 0 {
@@ -6246,6 +6297,12 @@ impl Indexer {
             }
         };
         let size_bytes = segment_dir_bytes(&seg_dir);
+        // instr: a segment this synchronous flush wrote (under the caller's
+        // trigger; a delete by filter tags its own).
+        if let Some(bytes) = size_bytes {
+            instr::record_flushed_segment(bytes);
+        }
+        instr::record_flush_by_trigger(1, docs.len());
 
         fail::fail_point!("flush.segment_written");
 
@@ -8050,6 +8107,7 @@ impl Indexer {
 
         // Flush bulk pending buffers before pausing writes so the pause window
         // only flushes stragglers that arrived during precomputation.
+        let _instr = instr::flush_trigger_if_unset(instr::FlushTrigger::Quiesce);
         for ns in &ordered {
             self.ensure_deletes(ns);
             self.flush_namespace(ns)?;
@@ -16574,6 +16632,43 @@ mod tests {
             .rev()
             .find(|f| f.name == name)
             .map(|f| f.value.clone())
+    }
+
+    /// instr: a delete by ids reports what it did under its namespace
+    /// write locks: the segments it opened for the deleted copies' bytes,
+    /// and stage times that never add up to more than the hold.
+    #[test]
+    fn a_delete_by_ids_trace_splits_its_lock_hold_into_stages() {
+        let dir = rebase_dir("delete-hold-stages");
+        let ns = NamespaceId("ns".into());
+        let idx = Arc::new(Indexer::new(dir.clone()));
+        write_docs(&idx, &ns, &["a", "b"]);
+        write_docs(&idx, &ns, &["c"]);
+        write_docs(&idx, &ns, &["d"]);
+        let traces = Arc::new(Traces::default());
+        idx.set_write_observer(traces.clone());
+        let ids: Vec<DocumentId> = ["a", "c", "d"]
+            .iter()
+            .map(|id| DocumentId((*id).into()))
+            .collect();
+        let deleted = idx.delete_by_ids_measured(&ns, &ids, Vec::new()).unwrap();
+        assert_eq!(deleted.documents, 3);
+        let traces = traces.0.lock().unwrap().clone();
+        let (_, trace) = traces
+            .iter()
+            .find(|(kind, _)| *kind == write_stats::WriteKind::Delete)
+            .expect("a delete trace");
+        assert_eq!(
+            trace.hold_segments, 3,
+            "one open per segment holding a target"
+        );
+        let staged: std::time::Duration = trace.hold_stages.iter().sum();
+        assert!(staged <= trace.lock_hold, "{trace:?}");
+        assert!(
+            !trace.hold_stages[write_stats::HoldStage::SegmentScan as usize].is_zero(),
+            "{trace:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A partial replacement fetches its merge bases with no namespace

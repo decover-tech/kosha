@@ -81,6 +81,7 @@ fn tenant_of_dir_key(key: &str) -> &str {
     }
 }
 
+pub mod instr;
 mod policy;
 
 /// Whether `key` holds a pin, either itself or through a directory that
@@ -270,6 +271,8 @@ struct Tracked {
     /// it twice, and a file the cache never saw is never subtracted.
     sizes: HashMap<String, u64>,
     tenants: TenantLedger,
+    /// instr: tracked bytes by [`instr::FILE_KINDS`].
+    kind_bytes: [u64; instr::FILE_KINDS.len()],
 }
 
 impl Tracked {
@@ -278,12 +281,16 @@ impl Tracked {
         let prev = self.sizes.insert(key.to_string(), len).unwrap_or(0);
         self.tenants.sub_bytes(tenant, prev);
         self.tenants.add_bytes(tenant, len);
+        let kind = &mut self.kind_bytes[instr::file_kind(key)];
+        *kind = kind.saturating_sub(prev).saturating_add(len);
         prev
     }
 
     fn forget(&mut self, key: &str) -> u64 {
         let len = self.sizes.remove(key).unwrap_or(0);
         self.tenants.sub_bytes(tenant_of_file_key(key), len);
+        let kind = &mut self.kind_bytes[instr::file_kind(key)];
+        *kind = kind.saturating_sub(len);
         len
     }
 }
@@ -524,6 +531,9 @@ pub struct Cache {
     /// be evictable now.
     unpinned: Mutex<bool>,
     unpinned_cv: Condvar,
+    /// instr: evictions by caller and kind, admissions by purpose, pass
+    /// time (perf branch; see [`instr`]).
+    instr: instr::CacheInstr,
 }
 
 impl Cache {
@@ -625,6 +635,7 @@ impl Cache {
             pressure_pending: AtomicBool::new(false),
             unpinned: Mutex::new(false),
             unpinned_cv: Condvar::new(),
+            instr: instr::CacheInstr::default(),
         };
         // Never evict here (#854): construction runs before the server
         // knows which local files are durable in S3 (an ingest pod's own
@@ -688,7 +699,9 @@ impl Cache {
 
     /// The configured opt-in policy, if any (`None` = per-tenant LRU).
     pub fn policy(&self) -> Option<CachePolicy> {
-        self.policies.as_ref().map(|p| p.lock().unwrap().kind)
+        self.policies
+            .as_ref()
+            .map(|p| instr::timed_lock(p).unwrap().kind)
     }
 
     /// Always true since #342: the running total counts each tracked key
@@ -730,7 +743,7 @@ impl Cache {
                 .or_default()
                 .push(*hint);
         }
-        let mut policies = policies.lock().unwrap();
+        let mut policies = instr::timed_lock(policies).unwrap();
         for (tenant, hints) in by_tenant {
             if let Some(state) = policies.by_tenant.get_mut(tenant) {
                 state.note_reads(started_at, &hints);
@@ -757,7 +770,7 @@ impl Cache {
     /// alone (no other cache lock held).
     fn policy_forget<'k>(&self, keys: impl IntoIterator<Item = &'k str>) {
         if let Some(policies) = &self.policies {
-            let mut policies = policies.lock().unwrap();
+            let mut policies = instr::timed_lock(policies).unwrap();
             for key in keys {
                 let tenant = tenant_of_file_key(key);
                 if let Some(state) = policies.by_tenant.get_mut(tenant) {
@@ -868,7 +881,7 @@ impl Cache {
 
     /// Move `key` to the most-recently-used end of the recency list.
     fn touch(&self, key: &str) {
-        self.recency.lock().unwrap().touch(key);
+        instr::timed_lock(&self.recency).unwrap().touch(key);
     }
 
     /// Move every tracked file at or under `key` (a file or a directory
@@ -878,7 +891,9 @@ impl Cache {
     /// used files evicted around it are not the ones it just read.
     /// Returns how many files were touched.
     pub fn touch_tree(&self, key: &str) -> usize {
-        self.recency.lock().unwrap().touch_tracked_under(key)
+        instr::timed_lock(&self.recency)
+            .unwrap()
+            .touch_tracked_under(key)
     }
 
     /// Mark `key` as in-use by an in-flight operation — `enforce_limit_protecting`
@@ -901,7 +916,7 @@ impl Cache {
 
     /// `pin` each of `keys`, under one lock.
     pub fn pin_all(&self, keys: impl IntoIterator<Item = impl AsRef<str>>) {
-        let mut pinned = self.pinned.lock().unwrap();
+        let mut pinned = instr::timed_lock(&self.pinned).unwrap();
         for key in keys {
             *pinned.entry(key.as_ref().to_string()).or_insert(0) += 1;
         }
@@ -911,7 +926,7 @@ impl Cache {
     pub fn unpin_all(&self, keys: impl IntoIterator<Item = impl AsRef<str>>) {
         let mut released = false;
         {
-            let mut pinned = self.pinned.lock().unwrap();
+            let mut pinned = instr::timed_lock(&self.pinned).unwrap();
             for key in keys {
                 let key = key.as_ref();
                 if let Some(count) = pinned.get_mut(key) {
@@ -956,7 +971,7 @@ impl Cache {
     /// directory (`pin("ns/segment")`) also holds every file under it
     /// against eviction; see [`held`].
     pub fn is_pinned(&self, key: &str) -> bool {
-        self.pinned.lock().unwrap().contains_key(key)
+        instr::timed_lock(&self.pinned).unwrap().contains_key(key)
     }
 
     /// Choose up to `want` eviction victims, enough to bring the cache
@@ -990,9 +1005,9 @@ impl Cache {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let recency = self.recency.lock().unwrap();
-        let pinned = self.pinned.lock().unwrap();
-        let tracked = self.tracked.lock().unwrap();
+        let recency = instr::timed_lock(&self.recency).unwrap();
+        let pinned = instr::timed_lock(&self.pinned).unwrap();
+        let tracked = instr::timed_lock(&self.tracked).unwrap();
         let held_since = Instant::now();
         let deferred = std::cell::RefCell::new(Vec::new());
         let held = |key: &str| {
@@ -1075,7 +1090,7 @@ impl Cache {
                     .into_iter()
                     .find(|(t, _)| *t == tenant)
                     .map_or(max, |(_, share)| share.max(1));
-                let mut policies = policies.lock().unwrap();
+                let mut policies = instr::timed_lock(policies).unwrap();
                 if let Some(state) = policies.by_tenant.get_mut(tenant.as_str()) {
                     state.set_budget(share);
                     let held_or_chosen = |key: &str| held(key) || chosen.contains(key);
@@ -1172,7 +1187,7 @@ impl Cache {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let unlinked = {
-            let pinned = self.pinned.lock().unwrap();
+            let pinned = instr::timed_lock(&self.pinned).unwrap();
             if held(&pinned, key) || evictable.as_ref().is_some_and(|ok| !ok(key)) {
                 return Ok(None);
             }
@@ -1193,7 +1208,7 @@ impl Cache {
         let removed = match unlinked {
             // A directory key: removed whole, as `evict` does.
             None => {
-                let (_, freed) = self.evict_counted(key)?;
+                let (_, freed) = self.evict_counted(key, false)?;
                 return Ok(Some(freed));
             }
             Some(removed) => removed,
@@ -1201,7 +1216,7 @@ impl Cache {
         if removed.as_ref().is_ok_and(|removed| *removed) {
             // After the pin lock is released (see `evict_files_unless_pinned`).
             kosha_core::note_local_removal(&path);
-            self.note_eviction(tenant_of_file_key(key), key);
+            self.note_eviction(tenant_of_file_key(key), key, false);
         }
         removed?;
         Ok(Some(self.forget_gone_under("evict", key.trim_matches('/'))))
@@ -1231,6 +1246,7 @@ impl Cache {
         let Some(max) = self.max_bytes else {
             return pass;
         };
+        let instr_started = Instant::now();
         // Removed files still held open (mapped) occupy disk the tracked
         // total no longer counts: they count against the budget until
         // released. Re-read each round, as this pass's own evictions can
@@ -1275,7 +1291,7 @@ impl Cache {
                     // forever, and evict other files to make room for it.
                     Err(e) => {
                         failed += 1;
-                        self.recency.lock().unwrap().remove(&key);
+                        instr::timed_lock(&self.recency).unwrap().remove(&key);
                         self.policy_forget([&*key]);
                         eprintln!(
                             "WARN: disk cache eviction of {key} failed: {e}; \
@@ -1302,6 +1318,9 @@ impl Cache {
             // Let a lookup or write that queued behind this batch in.
             std::thread::yield_now();
         }
+        if pass.files > 0 || pass.forgotten > 0 {
+            self.instr.pass(instr_started);
+        }
         let now = self.total_bytes.load(Ordering::Relaxed);
         let over = now > budget();
         // "Over budget" is reported once nothing more could go; a pass
@@ -1321,7 +1340,7 @@ impl Cache {
                 },
                 now as f64 / 1048576.0,
                 max as f64 / 1048576.0,
-                self.pinned.lock().unwrap().len()
+                instr::timed_lock(&self.pinned).unwrap().len()
             );
         }
         pass
@@ -1417,7 +1436,7 @@ impl Cache {
         if hits == 0 && misses == 0 {
             return;
         }
-        let mut tracked = self.tracked.lock().unwrap();
+        let mut tracked = instr::timed_lock(&self.tracked).unwrap();
         tracked.tenants.hits(tenant, hits);
         tracked.tenants.misses(tenant, misses);
     }
@@ -1522,7 +1541,7 @@ impl Cache {
     /// to never forget a file written back after its removal.
     fn record_size(&self, key: &str, new_len: u64) {
         self.touch(key);
-        let old_len = self.tracked.lock().unwrap().set(key, new_len);
+        let old_len = instr::timed_lock(&self.tracked).unwrap().set(key, new_len);
         if let Some(policies) = &self.policies {
             let clock = self.read_clock.load(Ordering::Relaxed);
             policies
@@ -1532,6 +1551,7 @@ impl Cache {
                 .upsert(key, new_len, clock, false);
         }
         if new_len >= old_len {
+            self.instr.admitted(new_len - old_len);
             self.total_bytes
                 .fetch_add(new_len - old_len, Ordering::Relaxed);
         } else {
@@ -1598,11 +1618,11 @@ impl Cache {
     /// Remove a file, or a whole directory such as a segment, from the
     /// cache. Returns the bytes removed.
     pub fn evict(&self, key: &str) -> Result<u64, KoshaError> {
-        self.evict_counted(key).map(|(removed, _)| removed)
+        self.evict_counted(key, true).map(|(removed, _)| removed)
     }
 
     /// [`Self::evict`], also returning the counted bytes it freed.
-    fn evict_counted(&self, key: &str) -> Result<(u64, u64), KoshaError> {
+    fn evict_counted(&self, key: &str, explicit: bool) -> Result<(u64, u64), KoshaError> {
         let path = self.path_for(key)?;
         let mut removed = 0;
         let mut tenant = None;
@@ -1622,7 +1642,7 @@ impl Cache {
             tenant = Some(tenant_of_dir_key(key));
         }
         if let Some(tenant) = tenant {
-            self.note_eviction(tenant, key);
+            self.note_eviction(tenant, key, explicit);
         }
         // Only bytes the cache counted leave the totals: a directory can
         // hold files written by something that never reported them (an
@@ -1645,11 +1665,15 @@ impl Cache {
     /// between outlives the generation it was taken under.
     /// `key` (the file or directory removed) goes to the eviction log for
     /// [`Self::evicted_since`], under the generation it bumped to.
-    fn note_eviction(&self, tenant: &str, key: &str) {
-        self.tracked.lock().unwrap().tenants.evicted(tenant);
+    fn note_eviction(&self, tenant: &str, key: &str, explicit: bool) {
+        self.instr.eviction(explicit, key);
+        instr::timed_lock(&self.tracked)
+            .unwrap()
+            .tenants
+            .evicted(tenant);
         // Bumped under the log's lock, so the log's generations are
         // consecutive and `evicted_since` can tell what fell off it.
-        let mut log = self.eviction_log.lock().unwrap();
+        let mut log = instr::timed_lock(&self.eviction_log).unwrap();
         let generation = self.eviction_generation.fetch_add(1, Ordering::Relaxed) + 1;
         log.push(generation, key.trim_matches('/'));
     }
@@ -1691,7 +1715,7 @@ impl Cache {
             // The next keys, with the tick of each one's last touch (`None`:
             // sized but not in the LRU order).
             let batch: Vec<(Arc<str>, Option<u64>)> = {
-                let recency = self.recency.lock().unwrap();
+                let recency = instr::timed_lock(&self.recency).unwrap();
                 let keys = next_batch(&recency);
                 if keys.is_empty() {
                     return freed;
@@ -1730,8 +1754,8 @@ impl Cache {
         if keys.is_empty() {
             return (0, 0);
         }
-        let mut recency = self.recency.lock().unwrap();
-        let mut tracked = self.tracked.lock().unwrap();
+        let mut recency = instr::timed_lock(&self.recency).unwrap();
+        let mut tracked = instr::timed_lock(&self.tracked).unwrap();
         let held_since = Instant::now();
         let mut freed = 0u64;
         let mut dropped = Vec::with_capacity(keys.len());
@@ -1868,12 +1892,12 @@ impl Cache {
         let mut result: Result<(), KoshaError> = Ok(());
         let mut moved: Vec<(PathBuf, String, u64)> = Vec::new();
         {
-            let pinned = self.pinned.lock().unwrap();
+            let pinned = instr::timed_lock(&self.pinned).unwrap();
             let held_since = Instant::now();
             if Self::pinned_at_or_under(&pinned, &key) {
                 return Ok(None);
             }
-            let tracked = self.tracked.lock().unwrap();
+            let tracked = instr::timed_lock(&self.tracked).unwrap();
             let doomed: Vec<(PathBuf, String, u64)> = std::fs::read_dir(&dir)
                 .into_iter()
                 .flatten()
@@ -1930,7 +1954,7 @@ impl Cache {
             result = Err(e.into());
         }
         if !moved.is_empty() {
-            self.note_eviction(tenant_of_dir_key(&key), &key);
+            self.note_eviction(tenant_of_dir_key(&key), &key, true);
             let keys: Vec<Arc<str>> = moved
                 .iter()
                 .map(|(_, rel, _)| Arc::from(rel.as_str()))
@@ -1955,7 +1979,7 @@ impl Cache {
         // `Ok` once the directory is in the tombstone; `Err` with what a
         // removal in place left when it could not be moved.
         let moved: Result<(), (u64, std::io::Result<()>)> = {
-            let pinned = self.pinned.lock().unwrap();
+            let pinned = instr::timed_lock(&self.pinned).unwrap();
             let held_since = Instant::now();
             if Self::pinned_at_or_under(&pinned, &key) {
                 return Ok(None);
@@ -2006,7 +2030,7 @@ impl Cache {
             Some(removed) => removed,
         };
         if is_eviction {
-            self.note_eviction(tenant_of_dir_key(&key), &key);
+            self.note_eviction(tenant_of_dir_key(&key), &key, true);
         }
         self.forget_gone_under("evict_dir_unless_pinned", &key);
         removed?;
@@ -2039,7 +2063,7 @@ impl Cache {
         } else {
             Ok(())
         };
-        self.note_eviction(tenant_of_namespace(prefix), prefix);
+        self.note_eviction(tenant_of_namespace(prefix), prefix, true);
         self.forget_gone_under("evict_prefix", prefix);
         result?;
         Ok(())
@@ -2075,7 +2099,7 @@ impl Cache {
     /// `cursor` already fell off it, and the caller must re-check
     /// everything.
     pub fn evicted_since(&self, cursor: u64) -> EvictedSince {
-        let log = self.eviction_log.lock().unwrap();
+        let log = instr::timed_lock(&self.eviction_log).unwrap();
         let generation = self.eviction_generation.load(Ordering::Relaxed);
         let complete = generation <= cursor
             || log
@@ -2098,7 +2122,7 @@ impl Cache {
     /// Change the eviction log's bound (tests: overflow it cheaply).
     #[doc(hidden)]
     pub fn set_eviction_log_capacity(&self, capacity: usize) {
-        let mut log = self.eviction_log.lock().unwrap();
+        let mut log = instr::timed_lock(&self.eviction_log).unwrap();
         log.capacity = capacity.max(1);
         while log.entries.len() > log.capacity {
             log.entries.pop_front();
@@ -2113,15 +2137,16 @@ impl Cache {
             removed?;
             std::fs::create_dir_all(&self.cache_dir)?;
         }
-        let mut recency = self.recency.lock().unwrap();
-        let mut tracked = self.tracked.lock().unwrap();
+        let mut recency = instr::timed_lock(&self.recency).unwrap();
+        let mut tracked = instr::timed_lock(&self.tracked).unwrap();
         recency.clear();
         tracked.sizes.clear();
         tracked.tenants.clear_bytes();
+        tracked.kind_bytes = Default::default();
         drop(tracked);
         drop(recency);
         if let Some(policies) = &self.policies {
-            policies.lock().unwrap().by_tenant.clear();
+            instr::timed_lock(policies).unwrap().by_tenant.clear();
         }
         self.total_bytes.store(0, Ordering::Relaxed);
         Ok(())
@@ -2133,15 +2158,26 @@ impl Cache {
         self.total_bytes.load(Ordering::Relaxed)
     }
 
+    /// instr (perf branch): evictions by path, caller and file kind, bytes
+    /// admitted by purpose, eviction pass time by caller, and tracked bytes
+    /// by file kind now.
+    pub fn instr_snapshot(&self) -> instr::CacheInstrSnapshot {
+        let resident = instr::timed_lock(&self.tracked).unwrap().kind_bytes;
+        self.instr.snapshot(resident)
+    }
+
     /// Bytes `tenant` holds in the cache.
     pub fn tenant_bytes(&self, tenant: &str) -> u64 {
-        self.tracked.lock().unwrap().tenants.bytes(tenant)
+        instr::timed_lock(&self.tracked)
+            .unwrap()
+            .tenants
+            .bytes(tenant)
     }
 
     /// Bytes, hits, misses and evictions for every tenant seen, sorted by
     /// tenant id.
     pub fn tenant_stats(&self) -> Vec<TenantCacheStats> {
-        self.tracked.lock().unwrap().tenants.stats()
+        instr::timed_lock(&self.tracked).unwrap().tenants.stats()
     }
 }
 
