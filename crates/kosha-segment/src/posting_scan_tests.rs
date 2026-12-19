@@ -2790,3 +2790,26 @@ fn concurrent_probes_evicting_each_others_skipped_postings_stay_exact() {
     );
     assert_eq!(held.load(Ordering::Relaxed), 0, "holds released");
 }
+
+#[test]
+fn semantic_packing_preserves_budgeted_search_from_spans() {
+    vector_packing::TEST_PACKING.set(Some(false));
+    let original = Fixture::with_docs("unpacked", 4096);
+    vector_packing::TEST_PACKING.set(Some(true));
+    let packed = Fixture::with_docs("packed", 4096);
+    assert!(original.idx != packed.idx);
+    packed.move_idx_to_spans(3);
+    for query in queries() {
+        for (distance, probes) in BUDGETS {
+            let search = |f: &Fixture| {
+                let (hits, count) = f
+                    .reader
+                    .knn_search_within_filtered(FIELD, &query, 10, distance, probes, None)
+                    .unwrap()
+                    .unwrap();
+                (bits(&hits), count)
+            };
+            assert_eq!(search(&original), search(&packed));
+        }
+    }
+}
