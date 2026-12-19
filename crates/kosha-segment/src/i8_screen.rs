@@ -79,24 +79,28 @@ impl Screen {
 
     #[inline]
     pub(super) fn reject(&self, entry: &[i8], scale: f32, error: f32) -> bool {
-        if entry.len() != self.codes.len()
-            || !(0.0..=1.0).contains(&scale)
-            || !error.is_finite()
-            || error < 0.0
-        {
-            return false;
+        error.is_finite()
+            && error >= 0.0
+            && self.upper(entry, scale) + f64::from(error) < self.floor
+    }
+
+    /// Upper bound on the computed, clamped estimate. Block centers and
+    /// individual rows can then add their own separate error terms.
+    #[inline]
+    pub(super) fn upper(&self, entry: &[i8], scale: f32) -> f64 {
+        if entry.len() != self.codes.len() || !(0.0..=1.0).contains(&scale) {
+            return f64::INFINITY;
         }
         let dot = f64::from(dot_i16_i8(&self.codes, entry)) * self.step;
         let upper = (dot + self.radius) * f64::from(scale) + 1e-8;
-        // Match the original clamp BEFORE adding the original f32 error.
-        upper.clamp(-1.0, 1.0) + f64::from(error) < self.floor
+        upper.clamp(-1.0, 1.0)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{adaptive_probes, i8_error_per_scale, ProbeQuery, VectorPosting};
+    use crate::{adaptive_probes, i8_error_per_scale, ProbeQuery, RowPruning, VectorPosting};
     use kosha_vector_spfresh::{dot_i8, normalize_in_place, DeterministicRng};
 
     #[test]
@@ -193,7 +197,11 @@ mod tests {
             |_| unreachable!(),
             probe,
             &[],
-            screen,
+            RowPruning {
+                screen,
+                blocks: None,
+                stats: &mut Default::default(),
+            },
             |id, score, error| sink.push(id, score, error),
         );
         sink

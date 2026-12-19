@@ -1685,7 +1685,7 @@ fn admission_cost_matches_decoded_postings() {
         RABITQ_VECTOR_INDEX_VERSION,
         RAW_RABITQ_QUANTILE_VECTOR_INDEX_VERSION,
     ] {
-        let bytes = vec![0; 7 * vector_entry_size(128, version)];
+        let bytes = vec![0; 67 * vector_entry_size(128, version)];
         assert_eq!(
             posting_resident_bytes(bytes.len(), 128, version),
             decode_posting_entries(&bytes, 128, version).resident_bytes(),

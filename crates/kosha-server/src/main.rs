@@ -24557,6 +24557,12 @@ fn search_timing_line(
             floor.ready_after, floor.postings, floor.oracle_rows, floor.oracle_bytes
         )),
     }
+    if phases.knn_block_checks != 0 {
+        knn_rescore.push_str(&format!(
+            " knn_block_checks={} knn_block_skips={}",
+            phases.knn_block_checks, phases.knn_block_skips
+        ));
+    }
     if phases.knn_i8_dot_skips != 0 {
         knn_rescore.push_str(&format!(" knn_i8_dot_skips={}", phases.knn_i8_dot_skips));
     }
@@ -31974,6 +31980,8 @@ mod tests {
                 oracle_bytes: 768,
             },
             knn_i8_dot_skips: 310,
+            knn_block_checks: 12,
+            knn_block_skips: 7,
             knn_compact_scans: 12,
             knn_compact_builds: 3,
             ..Default::default()
@@ -31994,6 +32002,10 @@ mod tests {
         assert!(line.contains(" knn_floor_ready_after=2 knn_oracle_postings=5 knn_oracle_rows=6 knn_oracle_bytes=768"), "{line}");
         assert!(!line.contains(" knn_floor_skips="));
         assert!(line.contains(" knn_i8_dot_skips=310"), "{line}");
+        assert!(
+            line.contains(" knn_block_checks=12 knn_block_skips=7"),
+            "{line}"
+        );
         assert!(
             line.contains(" knn_compact_scans=12 knn_compact_builds=3"),
             "{line}"

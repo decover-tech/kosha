@@ -8857,6 +8857,9 @@ pub struct SearchPhaseStats {
     pub knn_i8_dot_skips: usize,
     /// Work certified beyond the segment-local warm posting bound.
     pub knn_floor: kosha_segment::KnnFloorStats,
+    /// Cached 16-row blocks checked and certified below the candidate floor.
+    pub knn_block_checks: usize,
+    pub knn_block_skips: usize,
     /// Wall time of `knn_plan` (segment opens plus the centroid scan and
     /// budget cutoff), the part of a kNN query that is paid per segment
     /// before any posting is read. Zero for non-kNN queries. Hybrid
@@ -9070,6 +9073,12 @@ impl OpenStatsCollector {
             .fetch_add(scan.postings_cached, Ordering::Relaxed);
         self.knn_bound_skips
             .fetch_add(scan.bound_skips, Ordering::Relaxed);
+        if scan.block_checks != 0 {
+            self.knn_block_checks
+                .fetch_add(scan.block_checks, Ordering::Relaxed);
+            self.knn_block_skips
+                .fetch_add(scan.block_skips, Ordering::Relaxed);
+        }
         if scan.i8_dot_skips != 0 {
             self.knn_i8_dot_skips
                 .fetch_add(scan.i8_dot_skips, Ordering::Relaxed);
@@ -9107,6 +9116,8 @@ struct OpenStatsCollector {
     knn_postings_cached: AtomicUsize,
     knn_bound_skips: AtomicUsize,
     knn_i8_dot_skips: AtomicUsize,
+    knn_block_checks: AtomicUsize,
+    knn_block_skips: AtomicUsize,
     /// See [`SearchPhaseStats::wand_docs_scored`].
     wand_docs_scored: AtomicUsize,
     /// See [`SearchPhaseStats::wand_segments_skipped`].
@@ -17804,6 +17815,8 @@ impl Searcher {
         phase_stats.knn_compact_builds = open_stats.compact_builds.load(Ordering::Relaxed);
         phase_stats.knn_postings_cached = open_stats.knn_postings_cached.load(Ordering::Relaxed);
         phase_stats.knn_bound_skips = open_stats.knn_bound_skips.load(Ordering::Relaxed);
+        phase_stats.knn_block_checks = open_stats.knn_block_checks.load(Ordering::Relaxed);
+        phase_stats.knn_block_skips = open_stats.knn_block_skips.load(Ordering::Relaxed);
         phase_stats.knn_i8_dot_skips = open_stats.knn_i8_dot_skips.load(Ordering::Relaxed);
         phase_stats.knn_exact_vectors = open_stats.knn_exact_vectors.load(Ordering::Relaxed);
         if self.hint_exact_sidecars {

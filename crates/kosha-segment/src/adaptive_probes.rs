@@ -6,7 +6,11 @@ use super::*;
 
 /// Computed lazily from the actual cached payload and its immutable centroid.
 /// An unsupported posting remembers that decision too.
-pub(super) type Envelope = OnceLock<Option<(f32, f32)>>;
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Envelope {
+    whole: OnceLock<Option<(f32, f32)>>,
+    pub(super) blocks: OnceLock<Box<[block_pruning::Block]>>,
+}
 
 pub(super) fn eligible(
     vi: &LazyVectorIndex,
@@ -87,7 +91,10 @@ pub(super) fn margin(
         VectorPosting::F32 { envelope, .. } | VectorPosting::I8 { envelope, .. } => envelope,
         _ => return None,
     };
-    let &(max_distance, max_scale) = cache.get_or_init(|| measure(posting, centroid)).as_ref()?;
+    let &(max_distance, max_scale) = cache
+        .whole
+        .get_or_init(|| measure(posting, centroid))
+        .as_ref()?;
     // |clamp(q·x) - clamp(q·c)| <= ||q|| ||x-c||. Use ||q|| < 1.5
     // from eligible, plus a conservative absolute roundoff allowance.
     // Both dot products have at most 4096 terms. Even a serial f32 dot
@@ -331,7 +338,63 @@ mod tests {
                     );
                 }
             }
+            // Same hot payloads, deliberately loose whole-list radii.
+            // This forces the second level to prove every skip itself.
+            let loose = LazyVectorIndex::from_parsed(
+                &vi.vector_idx_path,
+                vi.slot,
+                dim as u32,
+                vi.version,
+                vi.ranges
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &(offset, length))| VectorPostingIndex {
+                        centroid: vi.centroid(i).to_vec(),
+                        offset,
+                        length,
+                        radius: 1.0,
+                        radius_quantiles: None,
+                    })
+                    .collect(),
+                Some("emb".into()),
+            );
+            for fetch in [None, Some(&no_fetch as VectorSpanFetch<'_>)] {
+                let (rows, blocks) = with_knn_scan_stats(|| {
+                    reader
+                        .probe_candidates(
+                            &loose,
+                            &query,
+                            10,
+                            KnnProbeBudget::Planned {
+                                ranking: &ranking,
+                                refill: KnnRefill::Always,
+                            },
+                            Some(&|doc| doc.is_multiple_of(2)),
+                            fetch,
+                            CandidateMode::Global(None),
+                        )
+                        .unwrap()
+                });
+                assert_eq!(rows.postings, expected.postings);
+                assert_eq!(blocks.bound_skips, 0);
+                assert_eq!(
+                    blocks.block_skips > 0,
+                    block_pruning::enabled(),
+                    "{encoding:?} {blocks:?}"
+                );
+                if vi.quantized {
+                    assert_eq!(rows.shortlist(10), expected.candidates);
+                } else {
+                    let scores: Vec<_> = expected
+                        .candidates
+                        .iter()
+                        .map(|c| (c.doc_seq, c.estimate))
+                        .collect();
+                    assert_eq!(top_k_by_score(rows.scored, 10), scores);
+                }
+            }
             let (got, stats) = run(6401, Some(&no_fetch));
+            assert_eq!(stats.block_checks, 0);
             assert_eq!(got.candidates, short.candidates);
             assert_eq!(stats.bound_skips, 0);
         }
