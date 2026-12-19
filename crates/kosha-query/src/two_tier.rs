@@ -246,12 +246,9 @@ pub(crate) fn certify_segment(
             if rejected(posting.doc_id) {
                 continue;
             }
-            let dl = reader
-                .doc_meta(posting.doc_id)
-                .ok_or_else(|| {
-                    KoshaError::CorruptSegment("tier head document metadata missing".into())
-                })?
-                .field_length;
+            let dl = reader.doc_field_length(posting.doc_id).ok_or_else(|| {
+                KoshaError::CorruptSegment("tier head document metadata missing".into())
+            })?;
             *scores.entry(posting.doc_id).or_default() +=
                 scorer.score_term(posting.term_frequency, *df, dl);
         }
@@ -290,7 +287,7 @@ pub(crate) fn certify_segment(
     let winning_docs: std::collections::HashSet<_> =
         top.entries.iter().map(|&(_, doc, _)| doc).collect();
     for (&doc, &score) in &scores {
-        let dl = reader.doc_meta(doc).unwrap().field_length;
+        let dl = reader.doc_field_length(doc).unwrap();
         let mut missing = 0.0;
         for (df, head) in &heads {
             if let Some(tf) = frontier_tf(head.frontier, dl) {
@@ -392,7 +389,7 @@ impl Segment {
             ));
         }
         let lengths = (0..reader.doc_count())
-            .map(|seq| reader.doc_meta(seq).map_or(0, |m| m.field_length))
+            .map(|seq| reader.doc_field_length(seq).unwrap_or(0))
             .collect();
         Ok(Self {
             id,

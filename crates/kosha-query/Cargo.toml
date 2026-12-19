@@ -68,6 +68,10 @@ name = "filtered_broad_query"
 harness = false
 
 [[bench]]
+name = "doc_ids_scan"
+harness = false
+
+[[bench]]
 name = "vector_segment_open"
 harness = false
 

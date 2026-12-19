@@ -5186,7 +5186,7 @@ fn evaluate_synonym_slot(
     for (doc_seq, tf) in doc_tfs {
         let Some(doc_len) = (match lengths {
             Some(lens) => Some(lens.get(doc_seq as usize).copied().unwrap_or(0)),
-            None => reader.doc_meta(doc_seq).map(|m| m.field_length),
+            None => reader.doc_field_length(doc_seq),
         }) else {
             continue;
         };
@@ -5528,12 +5528,12 @@ fn score_fuzzy_query(
                     if !union.wanted(doc_seq) || rejected(doc_seq) {
                         return;
                     }
-                    let Some(meta) = reader.doc_meta(doc_seq) else {
+                    let Some(field_length) = reader.doc_field_length(doc_seq) else {
                         return;
                     };
                     let length = match lengths {
                         Some(ref lengths) => lengths.get(doc_seq as usize).copied().unwrap_or(0),
-                        None => meta.field_length,
+                        None => field_length,
                     };
                     union.add(doc_seq, tier + scorer.tf_norm(tf, length));
                 })?;
@@ -6071,7 +6071,7 @@ fn score_match_bool_prefix_query(
         let length_of = |field: &FieldScoring, doc_seq: u32| -> Option<u32> {
             match field.lengths {
                 Some(ref lengths) => Some(lengths.get(doc_seq as usize).copied().unwrap_or(0)),
-                None => reader.doc_meta(doc_seq).map(|meta| meta.field_length),
+                None => reader.doc_field_length(doc_seq),
             }
         };
 
@@ -6340,10 +6340,10 @@ fn score_match_bool_prefix_query(
                         if !union.wanted(doc_seq) || rejected(doc_seq) {
                             return;
                         }
-                        let Some(meta) = reader.doc_meta(doc_seq) else {
+                        let Some(field_length) = reader.doc_field_length(doc_seq) else {
                             return;
                         };
-                        union.add(doc_seq, combined.score_term(tf, df, meta.field_length));
+                        union.add(doc_seq, combined.score_term(tf, df, field_length));
                     })?;
                 }
             } else {
@@ -6418,10 +6418,10 @@ fn score_match_bool_prefix_query(
                     if !union.wanted(doc_seq) || rejected(doc_seq) {
                         return;
                     }
-                    let Some(meta) = reader.doc_meta(doc_seq) else {
+                    let Some(field_length) = reader.doc_field_length(doc_seq) else {
                         return;
                     };
-                    field_prefix_acc.max(doc_seq, tier + combined.tf_norm(tf, meta.field_length));
+                    field_prefix_acc.max(doc_seq, tier + combined.tf_norm(tf, field_length));
                 })?;
             }
             field_prefix_acc.for_each(|doc_seq, s| union.add(doc_seq, s));
@@ -6465,7 +6465,7 @@ fn score_one_phrase_prefix(
     let length_of = |doc_seq: u32| -> Option<u32> {
         match lengths {
             Some(lens) => Some(lens.get(doc_seq as usize).copied().unwrap_or(0)),
-            None => reader.doc_meta(doc_seq).map(|m| m.field_length),
+            None => reader.doc_field_length(doc_seq),
         }
     };
     let expand_params = kosha_core::fuzzy::ExpandParams {
@@ -7132,7 +7132,7 @@ fn count_field_union(
             return;
         }
         let (word, mask) = (d >> 6, 1u64 << (d & 63));
-        if bits[word] & mask == 0 && reader.doc_meta(doc).is_some() {
+        if bits[word] & mask == 0 && reader.has_doc(doc) {
             bits[word] |= mask;
             count += 1;
         }
@@ -7587,7 +7587,7 @@ fn score_field_query(
     let length_of = |field: &FieldScoring, doc_seq: u32| -> Option<u32> {
         match field.lengths {
             Some(ref lengths) => Some(lengths.get(doc_seq as usize).copied().unwrap_or(0)),
-            None => reader.doc_meta(doc_seq).map(|meta| meta.field_length),
+            None => reader.doc_field_length(doc_seq),
         }
     };
     if let (kosha_core::QueryOperator::Or, Some(top)) = (operator, top_k.filter(|t| t.k > 0)) {
@@ -14817,7 +14817,7 @@ impl Searcher {
                             }
                             let word = d >> 6;
                             let mask = 1u64 << (d & 63);
-                            if (bits[word] & mask) == 0 && reader.doc_meta(doc).is_some() {
+                            if (bits[word] & mask) == 0 && reader.has_doc(doc) {
                                 bits[word] |= mask;
                                 count += 1;
                             }
@@ -14864,7 +14864,7 @@ impl Searcher {
                     vector_fetch,
                     field_top_k,
                 )?;
-                seg_hits.retain(|&doc_seq, _| reader.doc_meta(doc_seq).is_some());
+                seg_hits.retain(|&doc_seq, _| reader.has_doc(doc_seq));
                 // The merge path (filter clauses, `max`) scores every match
                 // of a segment it does not skip: that is not counted as WAND
                 // scoring, so explain reports "wand" for it only when the
@@ -14885,7 +14885,7 @@ impl Searcher {
                 )?;
                 // Taken whole, not re-hashed into another map (same below).
                 seg_hits = scored;
-                seg_hits.retain(|&doc_seq, _| reader.doc_meta(doc_seq).is_some());
+                seg_hits.retain(|&doc_seq, _| reader.has_doc(doc_seq));
             } else if let Some(ref mbp) = query.match_bool_prefix {
                 if let Some(output) = try_score_single_slot_prefix_topk(
                     &reader,
@@ -14918,7 +14918,7 @@ impl Searcher {
                 )?;
                 prefix_expansions_truncated |= truncated;
                 seg_hits = scored;
-                seg_hits.retain(|&doc_seq, _| reader.doc_meta(doc_seq).is_some());
+                seg_hits.retain(|&doc_seq, _| reader.has_doc(doc_seq));
             } else if let Some(mp) = query.match_phrase.as_ref().filter(|mp| mp.last_as_prefix) {
                 let (scored, truncated) = score_match_phrase_prefix_query(
                     &reader,
@@ -14933,7 +14933,7 @@ impl Searcher {
                 )?;
                 prefix_expansions_truncated |= truncated;
                 seg_hits = scored;
-                seg_hits.retain(|&doc_seq, _| reader.doc_meta(doc_seq).is_some());
+                seg_hits.retain(|&doc_seq, _| reader.has_doc(doc_seq));
             } else if let Some(fields) = field_query {
                 if field_floor_skip {
                     let total = count_field_union(
@@ -14958,7 +14958,7 @@ impl Searcher {
                     field_top_k,
                 )?;
                 seg_hits = scored;
-                seg_hits.retain(|&doc_seq, _| reader.doc_meta(doc_seq).is_some());
+                seg_hits.retain(|&doc_seq, _| reader.has_doc(doc_seq));
             } else if multi_reading
                 || ((!effective_terms.is_empty() || phrase_tokenized.is_some())
                     && !missing_required_term)
@@ -15930,8 +15930,8 @@ impl Searcher {
                                 if restricted && !accept(doc_seq) {
                                     return None;
                                 }
-                                let meta = reader.doc_meta(doc_seq)?;
-                                Some(weights[term].score(tf, length_of(doc_seq, meta.field_length)))
+                                let field_length = reader.doc_field_length(doc_seq)?;
+                                Some(weights[term].score(tf, length_of(doc_seq, field_length)))
                             },
                         )?;
                     } else {
@@ -15987,8 +15987,8 @@ impl Searcher {
                         }
 
                         for doc_seq in and_candidates {
-                            if let Some(meta) = reader.doc_meta(doc_seq) {
-                                let field_length = length_of(doc_seq, meta.field_length);
+                            if let Some(field_length) = reader.doc_field_length(doc_seq) {
+                                let field_length = length_of(doc_seq, field_length);
                                 // Summed in query-term order, as the WAND join does,
                                 // so both paths round identically.
                                 let mut total_score = 0.0;
@@ -16249,7 +16249,7 @@ impl Searcher {
                 // re-hashing every hit into another.
                 debug_assert!(seg_hits.is_empty());
                 seg_hits = scored;
-                seg_hits.retain(|&doc_seq, _| reader.doc_meta(doc_seq).is_some());
+                seg_hits.retain(|&doc_seq, _| reader.has_doc(doc_seq));
             } else if has_only_filter {
                 let set = filter_set
                     .as_ref()
@@ -16320,11 +16320,11 @@ impl Searcher {
                     // multi-day log scans (#701).
                     filter_only_count = Some(set.count());
                     for doc_seq in selected {
-                        if let Some(meta) = reader.doc_meta(doc_seq) {
+                        if let Some(field_length) = reader.doc_field_length(doc_seq) {
                             let score = scorer.score_term(
                                 1,
                                 scorer.match_all_doc_frequency(),
-                                meta.field_length,
+                                field_length,
                             );
                             seg_hits.insert(doc_seq, score);
                         }
@@ -16335,11 +16335,11 @@ impl Searcher {
                         if !accept(doc_seq) {
                             continue;
                         }
-                        if let Some(meta) = reader.doc_meta(doc_seq) {
+                        if let Some(field_length) = reader.doc_field_length(doc_seq) {
                             let score = scorer.score_term(
                                 1,
                                 scorer.match_all_doc_frequency(),
-                                meta.field_length,
+                                field_length,
                             );
                             seg_hits.insert(doc_seq, score);
                         }
@@ -16854,7 +16854,7 @@ impl Searcher {
                         if filter_keys.defer_knn_metadata {
                             *doc_seq < reader.doc_count()
                         } else {
-                            reader.doc_meta(*doc_seq).is_some()
+                            reader.has_doc(*doc_seq)
                         }
                     })
                     .take(keep_k);
@@ -21077,8 +21077,8 @@ fn block_bounds(
     let mut min_fl = u32::MAX;
     for sp in block {
         max_tf = max_tf.max(sp.term_frequency);
-        if let Some(meta) = reader.doc_meta(sp.doc_id) {
-            min_fl = min_fl.min(meta.field_length);
+        if let Some(field_length) = reader.doc_field_length(sp.doc_id) {
+            min_fl = min_fl.min(field_length);
         }
     }
     (min_fl != u32::MAX).then_some((max_tf, min_fl))
@@ -23728,22 +23728,26 @@ fn select_filter_only_id_topk(
     use std::cmp::Reverse;
     use std::collections::BinaryHeap;
 
-    let after = |id: &str| match cursor {
+    // Ids compared as bytes (`str` order is byte order): a mapped doc index
+    // (`KOSHA_DOC_IDS_MMAP=1`) would otherwise re-check every matched id as
+    // UTF-8 just to order it.
+    let cursor = cursor.map(str::as_bytes);
+    let after = |id: &[u8]| match cursor {
         None => true,
         Some(c) if descending => id < c,
         Some(c) => id > c,
     };
     if descending {
         // Keep the `k` largest: a min-heap whose top is the first to drop.
-        let mut heap: BinaryHeap<Reverse<(&str, Reverse<u32>)>> = BinaryHeap::with_capacity(k + 1);
+        let mut heap: BinaryHeap<Reverse<(&[u8], Reverse<u32>)>> = BinaryHeap::with_capacity(k + 1);
         for doc_seq in set.iter() {
-            let Some(meta) = reader.doc_meta(doc_seq) else {
+            let Some(id) = reader.doc_id_bytes(doc_seq) else {
                 continue;
             };
-            if !after(meta.doc_id) {
+            if !after(id) {
                 continue;
             }
-            let item = Reverse((meta.doc_id, Reverse(doc_seq)));
+            let item = Reverse((id, Reverse(doc_seq)));
             if heap.len() < k {
                 heap.push(item);
             } else if heap.peek().is_some_and(|top| item < *top) {
@@ -23753,15 +23757,15 @@ fn select_filter_only_id_topk(
         }
         heap.into_iter().map(|Reverse((_, Reverse(d)))| d).collect()
     } else {
-        let mut heap: BinaryHeap<(&str, u32)> = BinaryHeap::with_capacity(k + 1);
+        let mut heap: BinaryHeap<(&[u8], u32)> = BinaryHeap::with_capacity(k + 1);
         for doc_seq in set.iter() {
-            let Some(meta) = reader.doc_meta(doc_seq) else {
+            let Some(id) = reader.doc_id_bytes(doc_seq) else {
                 continue;
             };
-            if !after(meta.doc_id) {
+            if !after(id) {
                 continue;
             }
-            let item = (meta.doc_id, doc_seq);
+            let item = (id, doc_seq);
             if heap.len() < k {
                 heap.push(item);
             } else if heap.peek().is_some_and(|top| item < *top) {

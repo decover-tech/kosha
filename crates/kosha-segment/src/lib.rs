@@ -16861,6 +16861,29 @@ impl SegmentReader {
         }
     }
 
+    /// Zero-I/O: `doc_meta(doc_seq).map(|m| m.field_length)` without
+    /// reading the document's id. Scoring and filter scans that visit every
+    /// match need only the length; on a mapped doc index
+    /// (`KOSHA_DOC_IDS_MMAP=1`) reading the id touches the sidecar's page
+    /// holding it and re-checks it as UTF-8, per document. `Some` for
+    /// exactly the documents `doc_meta` answers (every id of a parsed index
+    /// is in its map and valid UTF-8).
+    pub fn doc_field_length(&self, doc_seq: u32) -> Option<u32> {
+        match self.doc_store_loaded().ok()? {
+            DocStoreAccess::Eager(records) => records.get(doc_seq as usize).map(|r| r.field_length),
+            DocStoreAccess::Lazy { index, .. } => {
+                index.id_range(doc_seq as usize)?;
+                index.field_length(doc_seq as usize)
+            }
+        }
+    }
+
+    /// Zero-I/O: `doc_meta(doc_seq).is_some()`, without reading the id
+    /// (see [`Self::doc_field_length`]).
+    pub fn has_doc(&self, doc_seq: u32) -> bool {
+        self.doc_field_length(doc_seq).is_some()
+    }
+
     /// Zero-I/O: the document's id as bytes, for comparators that only
     /// order ids (byte order is `str` order). Same answer as
     /// `doc_meta(doc_seq).doc_id.as_bytes()`, without re-checking UTF-8 on
