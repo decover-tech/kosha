@@ -30,7 +30,7 @@ fn main() {
         .collect();
     assert!(matches!(
         mode.as_str(),
-        "build" | "compact" | "serve" | "reference"
+        "build" | "compact" | "serve" | "reference" | "paired"
     ));
     let indexer = (mode == "compact").then(|| kosha_write::Indexer::new(dir.clone()));
     assert!((2..=256).contains(&count) && docs >= 100);
@@ -123,7 +123,7 @@ fn main() {
     if build || indexer.is_some() {
         return;
     }
-    if mode == "reference" {
+    if mode == "reference" || mode == "paired" {
         assert!(parts.iter().all(Option::is_some));
     }
     let schema = parts.iter().flatten().next().unwrap().schema.clone();
@@ -146,6 +146,56 @@ fn main() {
         }
         Err(_) => Searcher::with_segment_cache_capacity(dir, capacity),
     };
+    if mode == "paired" {
+        let limit: usize = std::env::var("LAB_COLUMN_MIB").unwrap().parse().unwrap();
+        assert!((1..=1_048_576).contains(&limit));
+        let mut replay =
+            kosha_query::packed_replay::Replay::new(se, &root, &whole, limit * 1024 * 1024);
+        println!("@reply {}", json!({"ready":snapshot}));
+        for line in io::stdin().lock().lines() {
+            let req: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            assert_eq!(req["snapshot"], snapshot);
+            assert_eq!(req["op"], "pair");
+            let mut q: SearchQuery = serde_json::from_value(json!({
+                "query_text": req["text"], "max_results": req["k"],
+                "source_includes": [], "filter": req["filter"],
+                "operator": req["operator"], "exact_total_hits": req["exact_total_hits"],
+                "total_hits_cap": req["total_hits_cap"],
+            }))
+            .unwrap();
+            q.bm25_params.stats = Some(Bm25StatsScope::Namespace);
+            let first = req["packed_first"].as_bool().unwrap();
+            let a = replay.run(&q, first).expect("first arm failed");
+            let b = replay.run(&q, !first).expect("second arm failed");
+            let ((base, reference), (candidate, packed)) = if first { (b, a) } else { (a, b) };
+            // Never emit document IDs, scores, filters or query text from paired mode.
+            let equal = base.total_hits == candidate.total_hits
+                && base.total_hits_relation == candidate.total_hits_relation
+                && base
+                    .results
+                    .iter()
+                    .map(|d| (&d.doc_id, d.score.to_bits()))
+                    .eq(candidate
+                        .results
+                        .iter()
+                        .map(|d| (&d.doc_id, d.score.to_bits())));
+            let size = if base.total_hits >= 10_000 {
+                "10k-plus"
+            } else if base.total_hits_relation == kosha_core::TotalHitsRelation::Eq {
+                "under-10k"
+            } else {
+                "lower-cap"
+            };
+            let pair = json!({
+                "part":0, "equal":equal, "baseline":reference, "packed":packed, "size":size
+            });
+            println!(
+                "@reply {}",
+                json!({"op":"pair","snapshot":snapshot,"id":req["id"],"parts":[pair],"bytes":0})
+            );
+        }
+        return;
+    }
     println!("@reply {}", json!({"ready":snapshot}));
     for line in io::stdin().lock().lines() {
         let req: Value = serde_json::from_str(&line.unwrap()).unwrap();

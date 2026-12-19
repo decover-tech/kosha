@@ -19,6 +19,8 @@ mod msearch_records;
 pub use msearch_records::MsearchRecords;
 #[cfg(test)]
 mod id_order_tests;
+#[cfg(feature = "shard-replay")]
+pub mod packed_replay;
 mod quantile;
 pub mod rerank;
 mod term_counts;
@@ -9135,6 +9137,8 @@ struct OpenStatsCollector {
 }
 
 pub struct Searcher {
+    #[cfg(feature = "shard-replay")]
+    packed: Option<Box<packed_replay::Index>>,
     object_pool: Option<Arc<kosha_segment::ObjectPool>>,
     data_dir: PathBuf,
     segment_cache: SegmentCache,
@@ -9458,6 +9462,8 @@ impl Searcher {
     ) -> Self {
         Self {
             data_dir,
+            #[cfg(feature = "shard-replay")]
+            packed: None,
             segment_cache: SegmentCache::new(capacity, max_bytes),
             ledger: Arc::new(MemoryLedger::new(max_live_bytes, admission_timeout)),
             object_pool: std::env::var("KOSHA_OBJECT_CACHE_MAX_BYTES")
@@ -13078,6 +13084,21 @@ impl Searcher {
                 // would let a release build silently drop hits).
                 && reader.has_ordered_postings();
                 if can_block_max_wand {
+                    #[cfg(feature = "shard-replay")]
+                    if let Some(index) = self.packed.as_ref().filter(|i| i.enabled) {
+                        let output = index.score(packed_replay::Scan {
+                            reader: &reader,
+                            terms: terms_for_bm25,
+                            scorer: &scorer,
+                            and: operator == kosha_core::QueryOperator::And,
+                            k: query.collect_depth(),
+                            global: shared_wand.map(|w| w.floor),
+                            rejected: &rejected,
+                            restricted,
+                            stats: open_stats,
+                        })?;
+                        return Ok(LexicalStep::Early(output));
+                    }
                     // The whole WAND attempt is fallible: a corrupt v5 block
                     // detected mid-walk yields `None`, and the query falls
                     // through to the general path below, whose full decode
