@@ -42,9 +42,9 @@ pub use centroid_probe::{
 };
 pub use error::VectorIndexError;
 pub use point::{
-    cosine_distance, cosine_similarity, dot, dot_lanes, l2_distance, l2_squared, l2_squared_lanes,
-    maxsim, mean_vector, metric_distance, metric_radius_distance, metric_similarity,
-    normalize_in_place, DistanceMetric,
+    cosine_distance, cosine_similarity, dot, dot_four, dot_lanes, l2_distance, l2_squared,
+    l2_squared_lanes, maxsim, mean_vector, metric_distance, metric_radius_distance,
+    metric_similarity, normalize_in_place, DistanceMetric,
 };
 pub use quant::{
     dequantize_i8, dot_i16_i8, dot_i8, l2_squared_i8, max_i16_query_code, quantize_i16,
