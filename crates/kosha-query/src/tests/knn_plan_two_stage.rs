@@ -539,12 +539,13 @@ fn two_stage_plan_is_the_single_stage_plan_on_real_segments() {
         let (mut scored_two, mut scored_single) = (0usize, 0usize);
         for (q, query) in queries(&corpus, &mut rng, 40).iter().enumerate() {
             for alpha in [0.0f32, 0.5, 1.0] {
+                let prepared = kosha_segment::CentroidQuery::new(query);
                 let sources: Vec<ColumnPlanSource<'_>> = readers
                     .iter()
                     .map(|reader| ColumnPlanSource {
                         reader,
                         field: FIELD,
-                        query,
+                        query: &prepared,
                         alpha,
                         postings: reader.knn_centroid_count(FIELD, corpus.dim).unwrap(),
                     })
