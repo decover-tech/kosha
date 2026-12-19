@@ -2,6 +2,10 @@
 
 Run exact lexical top-K queries on a frozen, fully hydrated snapshot. This opt-in research tool runs outside the serving API. It makes no changes to the writer, query server, deployed namespace or live routing. Use one tenant and one already authorized corpus per snapshot. No authorization layer, concurrent writes, ACL resolution, synonyms, aggregations, sparse or dense vector retrieval, or document hydration is provided. Output contains IDs. Keep all inputs, hosts and outputs inside the authorized environment.
 
+For a single-process comparison of the existing BM25 scorer with bit-sliced
+term blocks, see the [paired replay and isolated Kubernetes Job](PACKED.md).
+That mode emits aggregate timings and keeps result IDs inside the worker.
+
 ## Build and verify
 
 From the Kosha repository root with Python 3.10+, Rust and Cargo dependencies installed, run the following. Use a high file descriptor limit for hundreds of segments. All commands use new output paths.

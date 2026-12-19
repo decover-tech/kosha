@@ -1,0 +1,8 @@
+{"text":"contract","operator":"and","k":10}
+{"text":"contract order","operator":"and","k":60}
+{"text":"contract payment","operator":"or","k":60}
+{"text":"order filing appeal","operator":"or","k":10,"exact_total_hits":true}
+{"text":"payment order","operator":"and","k":10,"filter":{"term":{"team":"blue"}}}
+{"text":"appeal filing","operator":"or","k":60,"filter":{"term":{"team":"gold"}}}
+{"text":"code3","operator":"and","k":10}
+{"text":"uncommon contract","operator":"and","k":10}

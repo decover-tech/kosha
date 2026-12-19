@@ -9,7 +9,7 @@ license.workspace = true
 workspace = true
 
 [features]
-shard-replay = []
+shard-replay = ["kosha-segment/packed-replay"]
 default = []
 cjk = ["kosha-core/cjk", "kosha-segment/cjk"]
 

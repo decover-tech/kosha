@@ -9,6 +9,7 @@ license.workspace = true
 workspace = true
 
 [features]
+packed-replay = []
 default = []
 # Dictionary-backed Chinese (cc-cedict), Japanese (ipadic), and Korean (ko-dic)
 # morphological tokenizers (#814). Enabled in the server container image.

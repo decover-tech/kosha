@@ -10,6 +10,8 @@ mod batch_norms;
 pub use batch_norms::BatchNorms;
 pub mod bitpack;
 mod compact_vectors;
+#[cfg(feature = "packed-replay")]
+pub mod packed_term;
 mod placeholder_i8;
 pub use compact_vectors::CompactVectors;
 pub mod doc_store_zstd;

@@ -1,0 +1,67 @@
+# Template for an isolated namespace. Render the image digest and PVC name
+# as described in PACKED.md. This file is outside the deployment overlays.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: packed-bm25-isolation
+spec:
+  podSelector:
+    matchLabels:
+      app: packed-bm25-replay
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress: []
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: packed-bm25-replay
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 3600
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels:
+        app: packed-bm25-replay
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: replay
+          image: REPLAY_IMAGE_DIGEST
+          args:
+            - /input/snapshot
+            - /input/queries.jsonl
+            - --threads
+            - "2"
+            - --rounds
+            - "4"
+            - --cache-mib
+            - "2048"
+            - --column-mib
+            - "512"
+          resources:
+            requests: {cpu: "2", memory: 6Gi}
+            limits: {cpu: "2", memory: 6Gi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: input
+              mountPath: /input
+              readOnly: true
+      volumes:
+        - name: input
+          persistentVolumeClaim:
+            claimName: REPLAY_INPUT_PVC
+            readOnly: true

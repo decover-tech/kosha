@@ -21,7 +21,7 @@ criterion = { version = "0.5", features = ["html_reports"] }
 # Bench-only, one-directional: lets benches/build_query_cost.rs compare
 # against kosha's *real* build_hnsw/CosinePoint/flat_knn. src/ never depends
 # on kosha-segment or kosha-query.
-kosha-segment = { path = "../kosha-segment" }
+kosha-segment = { path = "../kosha-segment", features = ["packed-replay"] }
 kosha-query = { path = "../kosha-query" }
 instant-distance = "0.6"
 
