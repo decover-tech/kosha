@@ -1,6 +1,8 @@
 mod adaptive_probes;
 mod centroid_query;
 pub use centroid_query::CentroidQuery;
+mod global_floor;
+pub use global_floor::{KnnFloorMode, KnnFloorStats, KnnGlobalFloor};
 mod i8_screen;
 mod object_cache;
 mod probe_memory;
@@ -11892,11 +11894,18 @@ pub fn with_knn_scan_stats<R>(f: impl FnOnce() -> R) -> (R, KnnScanStats) {
     (result, stats)
 }
 
+#[derive(Clone, Copy)]
+enum CandidateMode<'a> {
+    Local,
+    Global(Option<&'a KnnGlobalFloor>),
+}
+
 /// One probe's reusable state for scanning postings of one column of one
 /// segment (#435): the idx file (or span files) opened once, one byte
 /// buffer every posting is read into, and one decode scratch. Dropped
 /// when the probe returns, so none of it outlives the segment visit.
 struct PostingScan<'a> {
+    global_floor: Option<&'a KnnGlobalFloor>,
     vi: &'a LazyVectorIndex,
     probe: &'a ProbeQuery<'a>,
     accept: Option<KnnAccept<'a>>,
@@ -11943,6 +11952,7 @@ impl<'a> PostingScan<'a> {
             vectors: Vec::new(),
             stats: KnnScanStats::default(),
             adaptive_floor: None,
+            global_floor: None,
             screen: None,
             timed,
         }
@@ -13637,31 +13647,57 @@ impl SegmentReader {
             }
         };
         if let Some(hit) = hit {
-            if let Some(floor) = scan.adaptive_floor {
+            let mut oracle = None;
+            if scan.adaptive_floor.is_some() || scan.global_floor.is_some() {
                 let radius = vi.radii[range_idx];
-                if (0.0..0.5).contains(&radius)
-                    && adaptive_probes::below_floor(
-                        hit,
-                        centroid,
-                        radius,
-                        f32_similarity(centroid),
-                        scan.probe.i8_error_per_scale,
-                        floor,
-                    )
-                {
-                    scan.stats.bound_skips += 1;
-                    scan.stats.score_nanos += lap_nanos(&mut clock);
-                    return Ok(());
+                if (0.0..0.5).contains(&radius) {
+                    let center = f32_similarity(centroid);
+                    let error = scan.probe.i8_error_per_scale;
+                    if scan.adaptive_floor.is_some_and(|floor| {
+                        adaptive_probes::below_floor(hit, centroid, radius, center, error, floor)
+                    }) || scan
+                        .global_floor
+                        .is_some_and(|g| g.skip(hit, centroid, radius, center, error))
+                    {
+                        scan.stats.bound_skips += 1;
+                        scan.stats.score_nanos += lap_nanos(&mut clock);
+                        return Ok(());
+                    }
+                    if let Some(g) = scan.global_floor {
+                        oracle = g
+                            .sample(hit, centroid, radius, center, error)
+                            .map(|s| (g, s));
+                    }
                 }
             }
-            scan.stats.i8_dot_skips += hit.for_each_similarity(
-                scan.accept,
-                f32_similarity,
-                scan.probe,
-                centroid,
-                scan.screen.as_deref(),
-                emit,
-            );
+            scan.stats.i8_dot_skips += if let Some((g, mut sample)) = oracle {
+                // Count passing rows in the actual scan, without calling the
+                // filter a second time or counting integer rejects twice.
+                let mut emit = emit;
+                let skipped = hit.for_each_similarity(
+                    scan.accept,
+                    f32_similarity,
+                    scan.probe,
+                    centroid,
+                    scan.screen.as_deref(),
+                    |id, score, error| {
+                        sample.rows += 1;
+                        emit(id, score, error);
+                    },
+                );
+                sample.rows += skipped;
+                g.record(sample);
+                skipped
+            } else {
+                hit.for_each_similarity(
+                    scan.accept,
+                    f32_similarity,
+                    scan.probe,
+                    centroid,
+                    scan.screen.as_deref(),
+                    emit,
+                )
+            };
             scan.stats.postings_cached += 1;
             scan.stats.score_nanos += lap_nanos(&mut clock);
             return Ok(());
@@ -13854,6 +13890,7 @@ impl SegmentReader {
         let (vi, probe, accept, timed) = (scan.vi, scan.probe, scan.accept, scan.timed);
         let empty = sink.empty_like();
         let adaptive_floor = scan.adaptive_floor;
+        let global_floor = scan.global_floor;
         let screen = scan.screen.clone();
         let admissions = self.second_touch_admissions(vi, held, postings);
         // While this thread waits for the runs it may run other rayon jobs
@@ -13870,6 +13907,7 @@ impl SegmentReader {
                     let mut scan =
                         PostingScan::with_timing(&self.segment_dir, vi, probe, accept, timed);
                     scan.adaptive_floor = adaptive_floor;
+                    scan.global_floor = global_floor;
                     scan.screen = screen.clone();
                     (scan, empty.empty_like(), None::<KoshaError>)
                 },
@@ -14735,7 +14773,7 @@ impl SegmentReader {
             refill,
             fetch,
             Some(ranking),
-            false,
+            CandidateMode::Local,
         ) {
             Ok(probed) => probed,
             Err(e) => return Some(Err(e)),
@@ -14775,6 +14813,22 @@ impl SegmentReader {
         accept: Option<KnnAccept<'_>>,
         fetch: Option<VectorSpanFetch<'_>>,
     ) -> Option<Result<KnnCandidates, KoshaError>> {
+        self.knn_candidates_with_floor(field, query, k, budget, accept, fetch, None)
+    }
+
+    /// Global pass only. All calls sharing a floor must belong to one
+    /// query, with disjoint live segments and the same k and metric.
+    #[allow(clippy::too_many_arguments)]
+    pub fn knn_candidates_with_floor(
+        &self,
+        field: &str,
+        query: &[f32],
+        k: usize,
+        budget: KnnProbeBudget<'_>,
+        accept: Option<KnnAccept<'_>>,
+        fetch: Option<VectorSpanFetch<'_>>,
+        floor: Option<&KnnGlobalFloor>,
+    ) -> Option<Result<KnnCandidates, KoshaError>> {
         let index = match self.vector_field(field) {
             Ok(index) => index?,
             Err(e) => return Some(Err(e)),
@@ -14783,32 +14837,43 @@ impl SegmentReader {
         if let Err(e) = Self::check_query_dim(vi, field, query) {
             return Some(Err(e));
         }
-        let probed = match self.probe_candidates(vi, query, k, budget, accept, fetch, true) {
+        let floor = floor.filter(|f| {
+            f.depth() == k && vi.metric == DistanceMetric::Cosine && vi.unit_norm && !vi.rabitq
+        });
+        let probed = match self.probe_candidates(
+            vi,
+            query,
+            k,
+            budget,
+            accept,
+            fetch,
+            CandidateMode::Global(floor),
+        ) {
             Ok(probed) => probed,
             Err(e) => return Some(Err(e)),
         };
         let postings = probed.postings;
-        if !vi.quantized {
-            let candidates = top_k_by_score(probed.scored, k)
+        let candidates = if !vi.quantized {
+            top_k_by_score(probed.scored, k)
                 .into_iter()
                 .map(|(doc_seq, estimate)| KnnCandidate {
                     doc_seq,
                     estimate,
                     error: 0.0,
                 })
-                .collect();
-            return Some(Ok(KnnCandidates {
-                candidates,
-                postings,
-                exact: true,
-            }));
-        }
-        let candidates = probed.shortlist(k);
-        Some(Ok(KnnCandidates {
+                .collect()
+        } else {
+            probed.shortlist(k)
+        };
+        let found = KnnCandidates {
             candidates,
             postings,
-            exact: false,
-        }))
+            exact: !vi.quantized,
+        };
+        if let Some(floor) = floor {
+            floor.publish(&found);
+        }
+        Some(Ok(found))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -14820,7 +14885,7 @@ impl SegmentReader {
         budget: KnnProbeBudget<'_>,
         accept: Option<KnnAccept<'_>>,
         fetch: Option<VectorSpanFetch<'_>>,
-        global_candidates: bool,
+        mode: CandidateMode<'_>,
     ) -> Result<ProbedCandidates, KoshaError> {
         match budget {
             KnnProbeBudget::Within {
@@ -14837,7 +14902,7 @@ impl SegmentReader {
                 refill,
                 fetch,
                 None,
-                global_candidates,
+                mode,
             ),
             KnnProbeBudget::Planned { ranking, refill } => self.probe_within_lazy(
                 vi,
@@ -14849,7 +14914,7 @@ impl SegmentReader {
                 refill,
                 fetch,
                 Some(ranking),
-                global_candidates,
+                mode,
             ),
             KnnProbeBudget::Nprobe(nprobe) => {
                 let mut unit = query.to_vec();
@@ -14882,7 +14947,8 @@ impl SegmentReader {
         let vi = index.lazy.as_ref()?;
         Some((|| {
             Self::check_query_dim(vi, field, query)?;
-            let probed = self.probe_candidates(vi, query, k, budget, accept, fetch, false)?;
+            let probed =
+                self.probe_candidates(vi, query, k, budget, accept, fetch, CandidateMode::Local)?;
             self.rescore_probed_shortlist(
                 field,
                 query,
@@ -15521,7 +15587,7 @@ impl SegmentReader {
             refill,
             fetch,
             None,
-            false,
+            CandidateMode::Local,
         )?;
         let postings = probed.postings;
         Ok((self.finish_probe(vi, query, probed, k, fetch)?, postings))
@@ -15547,7 +15613,7 @@ impl SegmentReader {
         refill: KnnRefill,
         fetch: Option<VectorSpanFetch<'_>>,
         planned: Option<&KnnSegmentRanking>,
-        global_candidates: bool,
+        mode: CandidateMode<'_>,
     ) -> Result<ProbedCandidates, KoshaError> {
         // This segment's postings inside the budget, nearest-first (by
         // rank score, not raw centroid distance — see
@@ -15633,15 +15699,28 @@ impl SegmentReader {
             // strictly below the kth lower bound. Local shortlist expansion
             // may still need those estimates, even for a strict i8 bound.
             let mut remaining = ranking.budgeted.as_slice();
+            let global_candidates = matches!(mode, CandidateMode::Global(_));
+            let shared = match mode {
+                CandidateMode::Global(floor) => floor,
+                CandidateMode::Local => None,
+            };
+            // Whole local files bypass prefetch pinning, even when all
+            // postings are cached. Preserve the original local gate. The
+            // opt-in global check also accepts direct decoded-cache hits.
+            let pinned = held.decoded.len() >= 2 * KNN_PARALLEL_MIN_POSTINGS;
             let clusters = global_candidates
-                && adaptive_probes::eligible(vi, &held, remaining, k, unit.as_deref());
+                && (pinned || shared.is_some())
+                && adaptive_probes::eligible(vi, remaining, k, unit.as_deref());
             let integers = global_candidates && i8_screen::eligible(vi, remaining.len(), k);
             if clusters || integers {
                 let (prefix, tail) = remaining.split_at(KNN_PARALLEL_MIN_POSTINGS);
                 self.scan_budgeted_postings(&mut scan, &held, &mut sink, prefix, &similarity)?;
                 if let Some(floor) = adaptive_probes::floor(&sink) {
                     if clusters {
-                        scan.adaptive_floor = Some(floor);
+                        scan.adaptive_floor = pinned.then_some(floor);
+                        // The prefix has k *local* accepted hits. Skipping
+                        // a suffix posting cannot change the refill decision.
+                        scan.global_floor = shared;
                     }
                     if integers {
                         scan.screen =
@@ -15652,6 +15731,7 @@ impl SegmentReader {
             }
             self.scan_budgeted_postings(&mut scan, &held, &mut sink, remaining, &similarity)?;
             scan.adaptive_floor = None;
+            scan.global_floor = None;
             scan.screen = None;
             budgeted - scan.stats.bound_skips
         };
@@ -24335,7 +24415,7 @@ mod global_rescore_tests {
         let index = reader.vector_field("emb").unwrap().unwrap();
         let vi = index.lazy.as_ref().unwrap();
         let probed = reader
-            .probe_candidates(vi, &query, k, ALL, None, None, false)
+            .probe_candidates(vi, &query, k, ALL, None, None, CandidateMode::Local)
             .unwrap();
         let expanded_len = exact_shortlist_len(&probed.scored, &probed.errors, k, k, true);
         let mut expanded: Vec<_> = top_k_by_score(probed.scored, expanded_len)
