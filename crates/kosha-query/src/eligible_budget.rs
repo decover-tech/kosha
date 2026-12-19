@@ -86,7 +86,7 @@ fn confident(sources: &[ColumnPlanSource<'_>], ranked: &KnnRankedPostings) -> bo
     // lists have been removed. A query close to e1 may have an apparently
     // strong match to that posting even when the real neighbors are weak.
     if let Some(source) = sources.first() {
-        let q = source.query;
+        let q = source.query.raw();
         let cosine_e1 =
             q.first().copied().unwrap_or_default() / q.iter().map(|x| x * x).sum::<f32>().sqrt();
         if !cosine_e1.is_finite() || cosine_e1 >= 1.0 - MAX_DISTANCE {
@@ -101,8 +101,8 @@ fn confident(sources: &[ColumnPlanSource<'_>], ranked: &KnnRankedPostings) -> bo
                 return false;
             };
             source
-                .reader
-                .knn_centroid_scores_for(source.field, source.query, &[first], 0.0)
+                .query
+                .scores_for(source.reader, source.field, &[first], 0.0)
                 .is_some_and(|scores| scores.first().is_some_and(|&d| d <= MAX_DISTANCE))
         })
 }
@@ -126,7 +126,7 @@ fn population(
             let mut postings = source.postings;
             let mut nearest_placeholder = None;
             if let Some(p) = infer_placeholders
-                .then(|| reader.knn_placeholder_estimate(source.field, source.query.len()))
+                .then(|| reader.knn_placeholder_estimate(source.field, source.query.raw().len()))
                 .flatten()
             {
                 entries = entries.checked_sub(p.entries)?;
@@ -276,9 +276,10 @@ mod tests {
         let copies = 25_000_usize.div_ceil(postings - p.postings);
         let full = 8192 - p.entries;
         let plan = |query: &[f32], k, passing, enabled| {
+            let prepared = kosha_segment::CentroidQuery::new(query);
             let source = ColumnPlanSource {
                 reader: &reader,
-                query,
+                query: &prepared,
                 field: "vector",
                 alpha: 0.0,
                 postings,

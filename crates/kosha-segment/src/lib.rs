@@ -1,6 +1,9 @@
 mod adaptive_probes;
+mod centroid_query;
+pub use centroid_query::CentroidQuery;
 mod i8_screen;
 mod object_cache;
+mod probe_memory;
 pub use object_cache::ObjectPool;
 pub mod analysis;
 mod batch_norms;
@@ -2936,7 +2939,7 @@ const VECTOR_REFETCH_MAX: usize = 8;
 #[must_use = "the prefetched postings are readable only while their holds live"]
 struct PrefetchHolds<'f> {
     spans: span_cache::SpanHolds,
-    decoded: HashMap<usize, SharedVectorPosting>,
+    decoded: probe_memory::Pins,
     fetch: Option<VectorSpanFetch<'f>>,
     refetches: std::sync::atomic::AtomicUsize,
 }
@@ -2945,7 +2948,7 @@ impl<'f> PrefetchHolds<'f> {
     fn new(fetch: Option<VectorSpanFetch<'f>>) -> Self {
         Self {
             spans: span_cache::SpanHolds::new(),
-            decoded: HashMap::new(),
+            decoded: probe_memory::Pins::default(),
             fetch,
             refetches: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -2953,7 +2956,7 @@ impl<'f> PrefetchHolds<'f> {
 
     /// The decoded posting `range_idx` the prefetch pinned, if any.
     fn pinned(&self, range_idx: usize) -> Option<&SharedVectorPosting> {
-        self.decoded.get(&range_idx)
+        self.decoded.get(range_idx)
     }
 
     /// Fetch `[start, end)` of `file` once more, for a posting that is not
@@ -10910,9 +10913,12 @@ const CENTROID_CODES_MAX_DIM: usize = 1 << 16;
 /// ```
 #[derive(Debug)]
 struct CentroidCodes {
-    /// Row-major, `dim` codes per centroid, parallel to
-    /// [`LazyVectorIndex::centroids`].
+    /// Row-major, `dim` codes per centroid except those in [`Self::e1_rows`].
     codes: Vec<i8>,
+    /// Posting indices, in order, whose codes are exactly [127, 0, ..., 0].
+    /// They share an integer dot product even when the original f32 rows
+    /// differ. All scales, error coefficients and radii stay per posting.
+    e1_rows: Vec<usize>,
     /// One scale per centroid.
     scales: Vec<f32>,
     err_l2: Vec<f32>,
@@ -10935,6 +10941,7 @@ impl CentroidCodes {
         let rows = centroids.len() / dim;
         let mut out = CentroidCodes {
             codes: Vec::with_capacity(rows * dim),
+            e1_rows: Vec::new(),
             scales: Vec::with_capacity(rows),
             err_l2: Vec::with_capacity(rows),
             err_linf: Vec::with_capacity(rows),
@@ -10944,7 +10951,7 @@ impl CentroidCodes {
         // Rounds a non-negative f64 up to an f32 with room to spare for
         // the f32 arithmetic the coefficient is later used in.
         let up = |x: f64| (x * (1.0 + 1e-5)) as f32;
-        for row in centroids.chunks_exact(dim) {
+        for (i, row) in centroids.chunks_exact(dim).enumerate() {
             if row.iter().any(|x| !x.is_finite()) {
                 return None;
             }
@@ -10963,16 +10970,30 @@ impl CentroidCodes {
                 return None;
             }
             let fp = (dim + 8) as f64 * f64::from(f32::EPSILON) * (norm2.sqrt() + approx2.sqrt());
-            out.codes.extend_from_slice(&row_codes);
+            // Match the complete integer code, independent of whether the
+            // posting contains placeholders. Keep short rows dense when
+            // an index would cost as much as storing the code itself.
+            if dim > std::mem::size_of::<usize>()
+                && row_codes[0] == i8::MAX
+                && row_codes[1..].iter().all(|&x| x == 0)
+            {
+                out.e1_rows.push(i);
+            } else {
+                out.codes.extend_from_slice(&row_codes);
+            }
             out.scales.push(scale);
             out.err_l2.push(up(res2.sqrt() + fp));
             out.err_linf.push(up(res_inf + fp));
             out.max_code_norm = out.max_code_norm.max(up(approx2.sqrt()));
         }
+        if !out.e1_rows.is_empty() {
+            out.codes.shrink_to_fit();
+            out.e1_rows.shrink_to_fit();
+        }
         Some(out)
     }
 
-    /// Posting `i`'s codes.
+    /// Row `i` of the dense codes, excluding [`Self::e1_rows`].
     fn row(&self, i: usize, dim: usize) -> &[i8] {
         &self.codes[i * dim..(i + 1) * dim]
     }
@@ -11158,7 +11179,8 @@ impl CentroidCap {
 ///
 /// The codes are derived at load and have no file of their own, so the
 /// on-disk sizes the query layer's `approx_segment_bytes` sums do not see
-/// them; it adds this. Only the sidecar's 16-byte header is read.
+/// them; it adds this. Only the sidecar's 16-byte header is read, so
+/// charge the full matrix even if shared e1 codes reduce its size.
 pub fn vector_centroid_code_bytes(offsets_path: &Path) -> u64 {
     if !knn_plan_i8_from_env() {
         return 0;
@@ -11715,7 +11737,30 @@ pub fn kth_lower_bound(candidates: &[KnnCandidate], k: usize) -> Option<f64> {
     if k == 0 || candidates.len() < k {
         return None;
     }
-    let mut lower: Vec<f64> = candidates.iter().map(KnnCandidate::lower).collect();
+    select_lower(candidates.iter().map(KnnCandidate::lower).collect(), k)
+}
+
+/// Count the global candidates and find their k-th lower bound. Only
+/// copy the scores needed for selection, in segment and candidate order.
+pub fn global_lower_bound<'a>(
+    segments: impl Iterator<Item = &'a KnnCandidates> + Clone,
+    k: usize,
+) -> (usize, Option<f64>) {
+    let count = segments.clone().map(|s| s.candidates.len()).sum();
+    if k == 0 || count < k {
+        return (count, None);
+    }
+    let mut lower = Vec::with_capacity(count);
+    for segment in segments {
+        lower.extend(segment.candidates.iter().map(KnnCandidate::lower));
+    }
+    (count, select_lower(lower, k))
+}
+
+fn select_lower(mut lower: Vec<f64>, k: usize) -> Option<f64> {
+    if k == 0 || lower.len() < k {
+        return None;
+    }
     let (_, kth, _) = lower.select_nth_unstable_by(k - 1, |a, b| {
         b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal)
     });
@@ -13579,16 +13624,22 @@ impl SegmentReader {
         let key = self.vector_cache_key(vi.slot, range_idx);
         let mut clock = scan.clock();
         // The prefetch's pin first: the cache may have evicted it since.
+        // A prefetch pin lives through the entire scan. Borrow it directly
+        // instead of updating the Arc refcount on every visited posting.
+        let cached;
         let hit = match held.pinned(range_idx) {
-            Some(pinned) => Some(Arc::clone(pinned)),
-            None => self.cached_vector(key),
+            Some(pinned) => Some(pinned),
+            None => {
+                cached = self.cached_vector(key);
+                cached.as_ref()
+            }
         };
         if let Some(hit) = hit {
             if let Some(floor) = scan.adaptive_floor {
                 let radius = vi.radii[range_idx];
                 if (0.0..0.5).contains(&radius)
                     && adaptive_probes::below_floor(
-                        &hit,
+                        hit,
                         centroid,
                         radius,
                         f32_similarity(centroid),
@@ -13924,7 +13975,9 @@ impl SegmentReader {
         let Some(fetch) = fetch else {
             return holds;
         };
-        let missing = self.missing_vector_postings(vi, range_idxs, Some(&mut holds.decoded));
+        let ranges = range_idxs.into_iter();
+        holds.decoded = probe_memory::Pins::new(vi.ranges.len(), ranges.size_hint().0);
+        let missing = self.missing_vector_postings(vi, ranges, Some(&mut holds.decoded));
         if !missing.is_empty() {
             holds.spans = fetch(&self.segment_dir, &vi.idx_file, &missing);
         }
@@ -13993,7 +14046,7 @@ impl SegmentReader {
         &self,
         vi: &LazyVectorIndex,
         range_idxs: impl IntoIterator<Item = usize>,
-        mut decoded: Option<&mut HashMap<usize, SharedVectorPosting>>,
+        mut decoded: Option<&mut probe_memory::Pins>,
     ) -> Vec<(u64, u64)> {
         let whole_len = fs::metadata(&vi.vector_idx_path)
             .ok()
@@ -14060,19 +14113,21 @@ impl SegmentReader {
 
     /// [`Self::centroid_lower_bounds`] at an explicit radius weight.
     fn centroid_scores(vi: &LazyVectorIndex, query: &[f32], alpha: f32) -> Vec<f32> {
-        let unit = Self::unit_query(vi, query);
+        Self::prepared_centroid_scores(vi, &CentroidQuery::new(query), alpha)
+    }
+
+    fn prepared_centroid_scores(
+        vi: &LazyVectorIndex,
+        prepared: &CentroidQuery<'_>,
+        alpha: f32,
+    ) -> Vec<f32> {
+        let unit = vi.unit_norm.then(|| prepared.unit());
+        let query = prepared.raw();
         vi.probe_radii()
             .iter()
             .enumerate()
             .map(|(i, &radius)| {
-                Self::centroid_score(
-                    vi.metric,
-                    vi.centroid(i),
-                    unit.as_deref(),
-                    query,
-                    radius,
-                    alpha,
-                )
+                Self::centroid_score(vi.metric, vi.centroid(i), unit, query, radius, alpha)
             })
             .collect()
     }
@@ -14121,20 +14176,23 @@ impl SegmentReader {
         postings: &[u32],
         alpha: f32,
     ) -> Vec<f32> {
-        let unit = Self::unit_query(vi, query);
+        Self::prepared_centroid_scores_at(vi, &CentroidQuery::new(query), postings, alpha)
+    }
+
+    fn prepared_centroid_scores_at(
+        vi: &LazyVectorIndex,
+        prepared: &CentroidQuery<'_>,
+        postings: &[u32],
+        alpha: f32,
+    ) -> Vec<f32> {
+        let unit = vi.unit_norm.then(|| prepared.unit());
+        let query = prepared.raw();
         let radii = vi.probe_radii();
         postings
             .iter()
             .map(|&i| {
                 let i = i as usize;
-                Self::centroid_score(
-                    vi.metric,
-                    vi.centroid(i),
-                    unit.as_deref(),
-                    query,
-                    radii[i],
-                    alpha,
-                )
+                Self::centroid_score(vi.metric, vi.centroid(i), unit, query, radii[i], alpha)
             })
             .collect()
     }
@@ -14174,51 +14232,42 @@ impl SegmentReader {
         query: &[f32],
         alpha: f32,
     ) -> Option<KnnCentroidScoreBounds> {
+        Self::prepared_centroid_bounds(vi, &CentroidQuery::new(query), alpha)
+    }
+
+    fn prepared_centroid_bounds(
+        vi: &LazyVectorIndex,
+        query: &CentroidQuery<'_>,
+        alpha: f32,
+    ) -> Option<KnnCentroidScoreBounds> {
         /// Absolute slack for the handful of f32 roundings in step 2.
         const PAD: f32 = 2e-6;
         let codes = vi.centroid_codes.as_ref()?;
         if !(alpha.is_finite() && alpha >= 0.0) {
             return None;
         }
-        let unit = Self::unit_query(vi, query)?;
-        if unit.iter().any(|x| !x.is_finite()) {
+        if !vi.unit_norm || vi.dim != query.raw().len() {
             return None;
         }
-        // The query's norms, rounded up. A unit query's L2 norm is 1 to
-        // within rounding; it is measured rather than assumed (a zero
-        // query stays zero).
-        let (l1, l2sq) = unit.iter().fold((0f64, 0f64), |(l1, l2sq), &x| {
-            let x = f64::from(x);
-            (l1 + x.abs(), l2sq + x * x)
-        });
-        let up = |x: f64| (x * (1.0 + 1e-5)) as f32;
-        let (l1, l2) = (up(l1), up(l2sq.sqrt()));
-        // The query's codes, and what quantizing it can cost against any
-        // row: `||r_q||_2 * max ||c^||_2`, plus three f32 roundings of an
-        // estimate no larger than `||q^||_2 * max ||c^||_2`.
-        let (query_codes, query_scale) = kosha_vector_spfresh::quantize_i16(
-            &unit,
-            kosha_vector_spfresh::max_i16_query_code(vi.dim),
-        );
-        let query_residual = unit
-            .iter()
-            .zip(&query_codes)
-            .map(|(&x, &k)| {
-                let r = f64::from(x) - f64::from(query_scale) * f64::from(k);
-                r * r
-            })
-            .sum::<f64>()
-            .sqrt();
-        let query_err = codes.max_code_norm
-            * up(query_residual + 4.0 * f64::from(f32::EPSILON) * (l2sq.sqrt() + query_residual));
+        let prepared = query.codes()?;
+        let query_codes = &prepared.codes;
+        let (query_scale, l1, l2) = (prepared.scale, prepared.l1, prepared.l2);
+        let query_err = codes.max_code_norm * prepared.error;
         let n = vi.ranges.len();
         let mut bounds = KnnCentroidScoreBounds {
             lower: Vec::with_capacity(n),
             upper: Vec::with_capacity(n),
         };
         let mut finite = true;
+        let e1_sum = i32::from(*query_codes.first()?) * i32::from(i8::MAX);
+        let mut skipped = 0;
         for (i, &r) in vi.probe_radii().iter().enumerate() {
-            let sum = kosha_vector_spfresh::dot_i16_i8(&query_codes, codes.row(i, vi.dim));
+            let sum = if codes.e1_rows.get(skipped) == Some(&i) {
+                skipped += 1;
+                e1_sum
+            } else {
+                kosha_vector_spfresh::dot_i16_i8(query_codes, codes.row(i - skipped, vi.dim))
+            };
             let estimate = sum as f32 * (query_scale * codes.scales[i]);
             let e = (codes.err_l2[i] * l2).min(codes.err_linf[i] * l1) + query_err + PAD;
             finite &= estimate.is_finite() && e.is_finite();
@@ -14726,24 +14775,7 @@ impl SegmentReader {
                 exact: true,
             }));
         }
-        let mut candidates: Vec<KnnCandidate> = probed
-            .scored
-            .iter()
-            .zip(probed.errors.iter().chain(std::iter::repeat(&0.0)))
-            .map(|(&(doc_seq, estimate), &error)| KnnCandidate {
-                doc_seq,
-                estimate,
-                error: error as f64,
-            })
-            .collect();
-        if let Some(threshold) = kth_lower_bound(&candidates, k) {
-            candidates.retain(|c| c.upper() >= threshold);
-        }
-        candidates.sort_by(|a, b| {
-            b.estimate
-                .partial_cmp(&a.estimate)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        let candidates = probed.shortlist(k);
         Some(Ok(KnnCandidates {
             candidates,
             postings,
