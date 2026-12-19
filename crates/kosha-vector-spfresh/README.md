@@ -318,6 +318,10 @@ offline segment build log, per vector field; it is not stored on disk.
 
 ## Tests and benchmarks
 
+- [Packed resident index experiment](../../docs/packed-index.md) compares
+  bit-sliced term filters, transposed RaBitQ codes and progressive
+  refinement against decoded postings, row-wise scoring and exact search.
+
 - `tests/compaction_merge.rs`: compaction-shaped merges (one big input plus
   flush-sized updates, four equal inputs, six churn cycles) compared against a
   from-scratch build at the same relative probe budget. Recall@10 must not be

@@ -27,6 +27,9 @@
 
 use crate::DeterministicRng;
 
+#[cfg(test)]
+mod packed;
+
 /// Confidence parameter of the estimator's error bound, in units of the
 /// estimator's standard deviation `√((1 - ⟨ō,o'⟩²) / ⟨ō,o'⟩²) / √(D - 1)`.
 /// The error is close to Gaussian, so `1.9` covers ~94% of estimates; the
