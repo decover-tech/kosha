@@ -24546,6 +24546,9 @@ fn search_timing_line(
     {
         knn_rescore.push_str(&format!(" knn_bound_skips={}", phases.knn_bound_skips));
     }
+    if phases.knn_i8_dot_skips != 0 {
+        knn_rescore.push_str(&format!(" knn_i8_dot_skips={}", phases.knn_i8_dot_skips));
+    }
     if phases.knn_segments_pruned > 0 {
         knn_rescore.push_str(&format!(
             " knn_segments_pruned={}",
@@ -31952,6 +31955,7 @@ mod tests {
         let phases = kosha_query::SearchPhaseStats {
             knn_mode: Some(kosha_query::KnnMode::Ann),
             knn_bound_skips: 48,
+            knn_i8_dot_skips: 310,
             knn_compact_scans: 12,
             knn_compact_builds: 3,
             ..Default::default()
@@ -31969,6 +31973,7 @@ mod tests {
             1.0,
         );
         assert!(line.contains(" knn_bound_skips=48"), "{line}");
+        assert!(line.contains(" knn_i8_dot_skips=310"), "{line}");
         assert!(
             line.contains(" knn_compact_scans=12 knn_compact_builds=3"),
             "{line}"

@@ -1,4 +1,5 @@
 mod adaptive_probes;
+mod i8_screen;
 mod object_cache;
 pub use object_cache::ObjectPool;
 pub mod analysis;
@@ -4340,14 +4341,17 @@ impl VectorPosting {
     /// lets through (all of them when `None`). Rank scores are higher-is-better
     /// in the column's metric (`cos` for `Cosine`, `-d²` for `EuclideanSquared`,
     /// `dot` for `DotProduct`) with additive error bounds.
+    /// Returns the number of i8 entries rejected before the float dot.
     fn for_each_similarity(
         &self,
         accept: Option<KnnAccept<'_>>,
         f32_similarity: impl Fn(&[f32]) -> f32,
         probe: &ProbeQuery<'_>,
         centroid: &[f32],
+        screen: Option<&i8_screen::Screen>,
         mut emit: impl FnMut(u32, f32, f32),
-    ) {
+    ) -> usize {
+        let mut skipped = 0;
         match self {
             VectorPosting::F32 {
                 dim, ids, vectors, ..
@@ -4369,8 +4373,13 @@ impl VectorPosting {
                     let entry = &codes[i * dim..(i + 1) * dim];
                     match probe.metric {
                         DistanceMetric::Cosine => {
+                            let error = scale * probe.i8_error_per_scale;
+                            if screen.is_some_and(|s| s.reject(entry, scale, error)) {
+                                skipped += 1;
+                                continue;
+                            }
                             let sim = kosha_vector_spfresh::dot_i8(&probe.unit, entry, scale);
-                            emit(id, sim.clamp(-1.0, 1.0), scale * probe.i8_error_per_scale);
+                            emit(id, sim.clamp(-1.0, 1.0), error);
                         }
                         DistanceMetric::EuclideanSquared => {
                             let v_norm_sq = norm_sqs.as_ref().map_or(1.0, |n| n[i]);
@@ -4398,7 +4407,7 @@ impl VectorPosting {
                 bits,
             } => {
                 let Some(query) = probe.rabitq.as_ref() else {
-                    return;
+                    return 0;
                 };
                 match probe.metric {
                     DistanceMetric::Cosine => {
@@ -4440,6 +4449,7 @@ impl VectorPosting {
                 }
             }
         }
+        skipped
     }
 
     /// The entries as f32 vectors (an i8 posting dequantized). RaBitQ
@@ -11790,6 +11800,8 @@ pub struct KnnScanStats {
     pub postings_scanned: usize,
     /// Budgeted postings skipped by an adaptive certificate or #384.
     pub bound_skips: usize,
+    /// Individual i8 cosine estimates certified below the candidate floor.
+    pub i8_dot_skips: usize,
     /// Quantized candidates rescored exactly from `doc_vectors.bin`.
     pub rescored: usize,
     /// Quantized probes whose estimates were returned as final scores:
@@ -11807,6 +11819,7 @@ impl KnnScanStats {
         self.postings_decoded += other.postings_decoded;
         self.postings_scanned += other.postings_scanned;
         self.bound_skips += other.bound_skips;
+        self.i8_dot_skips += other.i8_dot_skips;
     }
 }
 
@@ -11848,6 +11861,7 @@ struct PostingScan<'a> {
     stats: KnnScanStats,
     // A fixed, certified candidate cutoff shared by all suffix workers.
     adaptive_floor: Option<f64>,
+    screen: Option<Arc<i8_screen::Screen>>,
     /// Inside a [`with_knn_scan_stats`] scope: time the phases.
     timed: bool,
 }
@@ -11882,6 +11896,7 @@ impl<'a> PostingScan<'a> {
             vectors: Vec::new(),
             stats: KnnScanStats::default(),
             adaptive_floor: None,
+            screen: None,
             timed,
         }
     }
@@ -13586,7 +13601,14 @@ impl SegmentReader {
                     return Ok(());
                 }
             }
-            hit.for_each_similarity(scan.accept, f32_similarity, scan.probe, centroid, emit);
+            scan.stats.i8_dot_skips += hit.for_each_similarity(
+                scan.accept,
+                f32_similarity,
+                scan.probe,
+                centroid,
+                scan.screen.as_deref(),
+                emit,
+            );
             scan.stats.postings_cached += 1;
             scan.stats.score_nanos += lap_nanos(&mut clock);
             return Ok(());
@@ -13673,7 +13695,14 @@ impl SegmentReader {
             Arc::new(decoded)
         };
         scan.stats.decode_nanos += lap_nanos(&mut clock);
-        decoded.for_each_similarity(scan.accept, f32_similarity, scan.probe, centroid, emit);
+        scan.stats.i8_dot_skips += decoded.for_each_similarity(
+            scan.accept,
+            f32_similarity,
+            scan.probe,
+            centroid,
+            scan.screen.as_deref(),
+            emit,
+        );
         scan.stats.postings_decoded += 1;
         scan.stats.score_nanos += lap_nanos(&mut clock);
         Ok(())
@@ -13772,6 +13801,7 @@ impl SegmentReader {
         let (vi, probe, accept, timed) = (scan.vi, scan.probe, scan.accept, scan.timed);
         let empty = sink.empty_like();
         let adaptive_floor = scan.adaptive_floor;
+        let screen = scan.screen.clone();
         let admissions = self.second_touch_admissions(vi, held, postings);
         // While this thread waits for the runs it may run other rayon jobs
         // (a run of this probe, another segment, another query). Those
@@ -13787,6 +13817,7 @@ impl SegmentReader {
                     let mut scan =
                         PostingScan::with_timing(&self.segment_dir, vi, probe, accept, timed);
                     scan.adaptive_floor = adaptive_floor;
+                    scan.screen = screen.clone();
                     (scan, empty.empty_like(), None::<KoshaError>)
                 },
                 |(mut scan, mut sink, mut failed), (&range_idx, &admission)| {
@@ -15542,16 +15573,26 @@ impl SegmentReader {
             // strictly below the kth lower bound. Local shortlist expansion
             // may still need those estimates, even for a strict i8 bound.
             let mut remaining = ranking.budgeted.as_slice();
-            if global_candidates
-                && adaptive_probes::eligible(vi, &held, remaining, k, unit.as_deref())
-            {
+            let clusters = global_candidates
+                && adaptive_probes::eligible(vi, &held, remaining, k, unit.as_deref());
+            let integers = global_candidates && i8_screen::eligible(vi, remaining.len(), k);
+            if clusters || integers {
                 let (prefix, tail) = remaining.split_at(KNN_PARALLEL_MIN_POSTINGS);
                 self.scan_budgeted_postings(&mut scan, &held, &mut sink, prefix, &similarity)?;
-                scan.adaptive_floor = adaptive_probes::floor(&sink);
+                if let Some(floor) = adaptive_probes::floor(&sink) {
+                    if clusters {
+                        scan.adaptive_floor = Some(floor);
+                    }
+                    if integers {
+                        scan.screen =
+                            i8_screen::Screen::from_prefix(&probe.unit, floor, &sink).map(Arc::new);
+                    }
+                }
                 remaining = tail;
             }
             self.scan_budgeted_postings(&mut scan, &held, &mut sink, remaining, &similarity)?;
             scan.adaptive_floor = None;
+            scan.screen = None;
             budgeted - scan.stats.bound_skips
         };
         // Past the budget. Without a restriction this is where the probe
