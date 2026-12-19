@@ -25,9 +25,9 @@ def rendezvous(n, workers):
 
 
 class Worker:
-    def __init__(self, cmd, snap):
+    def __init__(self, cmd, snap, *, env=None):
         self.proc = subprocess.Popen(
-            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0
+            cmd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0
         )
         try:
             require(
