@@ -18,7 +18,37 @@ replay benchmark; it does not change the writer, query planner, or S3 client.
   1.40 GB before sidecars. This is at least 84 16 MiB GETs if packed into one
   object, not necessarily 130 in Kosha: each segment/column is its own object.
 
-## What Kosha writes and reads today
+## Semantic packing in the segment writer
+
+The original replay study below describes the default layout. Set
+`KOSHA_VECTOR_PACKING=semantic` on writers before starting a build, flush
+or compaction to try a different physical order. Existing objects stay
+unchanged. Set it back to `off` and restart writers to stop packing future
+segments. Readers use the absolute offsets already stored in the sidecar.
+
+For normalized cosine columns with at least three postings, the writer
+recursively splits centroids at the median along a line between a centroid
+and its farthest neighbour. It streams each group together without padding.
+The extra work for P postings of dimension D is O(D P log P) with O(P)
+scratch space. The offsets table stays in logical order, so offsets can
+decrease between records. Consumers must seek by offset. Posting membership,
+probe tie order, document IDs and `doc_vectors.bin` stay unchanged. The
+standalone RaBitQ rewrite emits logical order and can undo packing.
+
+To compare layouts, build the same corpus twice with the flag off and on.
+Run identical cold queries with result caching bypassed, fixed probe budgets
+and the same range settings. Compare physical vector GETs, transferred bytes,
+p95 latency, recall and build time. Include seeded compactions and scratch
+builds separately. Scratch builds can already have locality, and packing
+can spread out some queries. The test below checks a deliberately interleaved
+fixture with eight ranges merging into one at the same byte count. It does
+not measure S3 latency.
+
+```sh
+cargo test --locked -p kosha-segment --lib packing
+```
+
+## What Kosha writes and reads by default
 
 [`SegmentWriter::encode_vector_column`](../../crates/kosha-segment/src/lib.rs)
 uses the same [`ClusterIndexConfig::new`](../../crates/kosha-vector-spfresh/src/lib.rs)
