@@ -265,6 +265,7 @@ mod tests {
             format_version: crate::SEGMENT_FORMAT_VERSION,
             text_filter_ignore_above: None,
             doc_vectors: false,
+            pruned_i8_placeholders: Default::default(),
             posting_blobs_raw: false,
             posting_blob_shards: None,
             inverted_prefix_index: false,

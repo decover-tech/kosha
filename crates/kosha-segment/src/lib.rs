@@ -6,6 +6,7 @@ mod batch_norms;
 pub use batch_norms::BatchNorms;
 pub mod bitpack;
 mod compact_vectors;
+mod placeholder_i8;
 pub use compact_vectors::CompactVectors;
 pub mod doc_store_zstd;
 pub mod filter_columns;
@@ -210,6 +211,8 @@ pub struct SegmentWriter {
     /// positions of consecutive `Text` values (#249). See
     /// [`field_index_enabled`].
     field_index: bool,
+    /// Row exclusions inherited from pruned compaction inputs.
+    pruned_i8_placeholders: roaring::RoaringBitmap,
     /// Store-only fields (`indexed: false`, #727): their values go to the
     /// doc store and nowhere else.
     unindexed_fields: std::collections::BTreeSet<String>,
@@ -357,6 +360,7 @@ impl SegmentWriter {
             analyzed_fields: BTreeMap::new(),
             default_analyzer_used: false,
             field_index: field_index_enabled(),
+            pruned_i8_placeholders: Default::default(),
             unindexed_fields: Default::default(),
             field_stats: BTreeMap::new(),
             multi_vectors: multivec::MultiVectorBuilder::default(),
@@ -1230,6 +1234,18 @@ impl SegmentWriter {
         self.unindexed_vectors.len()
     }
 
+    /// Carry an input segment's proven exclusions across compaction, using
+    /// the same row remap as vector seeds and concurrent deletes.
+    pub fn inherit_pruned_vectors(&mut self, input: &Footer, remap: &[u32]) {
+        for seq in input.pruned_i8_placeholders.iter() {
+            if let Some(&new) = remap.get(seq as usize) {
+                if new != u32::MAX {
+                    self.pruned_i8_placeholders.insert(new);
+                }
+            }
+        }
+    }
+
     /// Number of sorted posting runs spilled so far.
     pub fn spilled_runs(&self) -> usize {
         self.runs.len()
@@ -1316,6 +1332,14 @@ impl SegmentWriter {
         self.backend.create_dir_all("")?;
         self.write_doc_store()?;
         self.write_doc_vectors()?;
+        // Retain the stored value for document reads. Do this only after
+        // writing the sidecar, which references the original column offsets.
+        if !self.pruned_i8_placeholders.is_empty() {
+            if let Some(col) = self.vector_columns.iter_mut().find(|c| c.name == "vector") {
+                col.vectors
+                    .retain(|(seq, _)| !self.pruned_i8_placeholders.contains(*seq));
+            }
+        }
         if self.two_tier_head_fraction.is_some() {
             self.posting_blobs_raw = true;
             self.tier_build_params = bm25_params.clone();
@@ -2133,6 +2157,7 @@ impl SegmentWriter {
             format_version: kosha_core::SEGMENT_FORMAT_VERSION,
             text_filter_ignore_above: self.text_filter_ignore_above,
             doc_vectors: !self.doc_vector_entries.is_empty(),
+            pruned_i8_placeholders: self.pruned_i8_placeholders.clone(),
             posting_blobs_raw: self.posting_blobs_raw,
             posting_blob_shards: (self.posting_blob_shards != POSTING_BLOB_SHARDS)
                 .then_some(self.posting_blob_shards as u32),
@@ -3495,8 +3520,12 @@ pub fn doc_vectors_header_estimate(footer: &Footer) -> u64 {
     let Some(cols) = footer.vector_fields.as_ref() else {
         return DOC_VECTORS_HEADER_PROBE;
     };
-    let names: u64 = cols.iter().map(|c| 4 + c.name.len() as u64).sum();
-    let entries = footer.doc_count as u64 * cols.len() as u64;
+    // A fully pruned vector column still exists in the stored document.
+    let stored_only =
+        !footer.pruned_i8_placeholders.is_empty() && !cols.iter().any(|c| c.name == "vector");
+    let names = cols.iter().map(|c| 4 + c.name.len() as u64).sum::<u64>()
+        + u64::from(stored_only) * (4 + "vector".len() as u64);
+    let entries = footer.doc_count as u64 * (cols.len() as u64 + u64::from(stored_only));
     (12 + names + 12 * entries).max(DOC_VECTORS_HEADER_PROBE)
 }
 
@@ -3601,10 +3630,11 @@ pub struct PlaceholderPrunePlan {
     pub metric: DistanceMetric,
     pub total_postings: usize,
     pub pure_placeholder_postings: usize,
-    /// Byte spans `(start, end)` in `idx_file` of postings that are NOT pure
-    /// `e1` placeholder postings and must be inspected for real vectors.
+    /// Byte spans in `idx_file` needed to verify and copy survivors. For i8
+    /// these include the header and every posting, even pure e1 clusters.
     pub candidate_ranges: Vec<(u64, u64)>,
     candidates: Vec<VectorPostingIndex>,
+    i8: Option<placeholder_i8::Evidence>,
 }
 
 /// Outcome of [`SegmentReader::apply_prune_placeholder_vectors`].
@@ -3614,11 +3644,10 @@ pub struct PrunePlaceholderResult {
     pub kept_vectors: u32,
     pub old_postings: usize,
     pub kept_postings: usize,
-    /// New immutable slot holding the pruned column, or `None` when zero real
-    /// vectors remained and the column was removed from `footer.vector_fields`.
+    /// New immutable slot, or `None` for an empty column or a no-op.
     pub new_slot: Option<u32>,
     /// Files written under the segment directory, in safe upload order (new
-    /// slot files before `footer.json`).
+    /// slot files before `footer.json`). Empty when no i8 removals were verified.
     pub written_files: Vec<String>,
 }
 
@@ -4482,6 +4511,46 @@ mod vector_index_v2_tests {
                 radius: 0.0,
             },
         ]
+    }
+
+    #[test]
+    fn placeholder_estimate_uses_only_consistent_i8_cosine_metadata() {
+        let build = |version, metric, radius| {
+            let mut postings = sample_postings();
+            postings[0].entries[1].1 = vec![1.0, 0.0];
+            postings[0].radius = radius;
+            let (_, offsets) = encode_vector_index_v2(2, &postings, version);
+            let parsed = parse_vector_offsets(&offsets, 2, version).unwrap();
+            LazyVectorIndex::from_parsed_with_metric(
+                Path::new("vector.idx"),
+                0,
+                2,
+                version,
+                parsed,
+                Some("vector".into()),
+                metric,
+            )
+        };
+        let i8 = I8_VECTOR_INDEX_VERSION;
+        let cosine = DistanceMetric::Cosine;
+        let index = build(i8, cosine, 0.0);
+        assert_eq!(
+            index.placeholder_estimate(3),
+            Some(KnnPlaceholderEstimate {
+                entries: 2,
+                postings: 1,
+                nearest: 0,
+            })
+        );
+        assert!(index.placeholders.get().is_some());
+        for index in [
+            build(i8, cosine, 0.01),
+            build(i8, DistanceMetric::DotProduct, 0.0),
+            build(RADIUS_AWARE_VECTOR_INDEX_VERSION, cosine, 0.0),
+        ] {
+            assert_eq!(index.placeholder_estimate(3), None);
+        }
+        assert_eq!(build(i8, cosine, 0.0).placeholder_estimate(2), None);
     }
 
     #[test]
@@ -10551,6 +10620,8 @@ impl std::ops::Deref for CachedVector {
 /// exclusive with [`VectorFieldIndex::flat`] being populated — see
 /// `load_vector_index`'s doc comment for the four-way dispatch.
 struct LazyVectorIndex {
+    /// Built only when the opt-in eligibility estimator first queries this column.
+    placeholders: OnceLock<Option<KnnPlaceholderEstimate>>,
     vector_idx_path: PathBuf,
     /// Basename of `vector_idx_path` (`vector.idx` or `vector.<n>.idx`):
     /// the file the span cache and [`VectorSpanFetch`] name (#245).
@@ -10670,6 +10741,7 @@ impl LazyVectorIndex {
             .then(|| CentroidCap::build(&centroids, dim, &radii))
             .flatten();
         LazyVectorIndex {
+            placeholders: OnceLock::new(),
             vector_idx_path: idx_path.to_path_buf(),
             idx_file: idx_path.file_name().map_or_else(
                 || VECTOR_IDX_FILE.to_string(),
@@ -10714,6 +10786,58 @@ impl LazyVectorIndex {
     /// Every centroid, in posting order.
     fn centroid_rows(&self) -> impl Iterator<Item = &[f32]> {
         (0..self.ranges.len()).map(|i| self.centroid(i))
+    }
+}
+
+/// Statistics for probe sizing only. A matching centroid and a tiny radius
+/// do not prove that any particular document lacks a genuine embedding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KnnPlaceholderEstimate {
+    pub entries: usize,
+    pub postings: usize,
+    /// An e1 posting with the largest probe radius. All these centroids
+    /// have identical direction, so this one scores best for any alpha >= 0.
+    pub nearest: u32,
+}
+
+impl LazyVectorIndex {
+    fn placeholder_estimate(&self, count: usize) -> Option<KnnPlaceholderEstimate> {
+        if !is_i8_vector_index_version(self.version) || !self.unit_norm {
+            return None;
+        }
+        *self.placeholders.get_or_init(|| {
+            let width = vector_entry_size(self.dim as u32, self.version);
+            let probe = self.probe_radii();
+            let (mut entries, mut postings, mut total) = (0, 0, 0);
+            let mut nearest = None;
+            for (i, &(_, length)) in self.ranges.iter().enumerate() {
+                if length == 0 || !(length as usize).is_multiple_of(width) {
+                    return None;
+                }
+                let n = length as usize / width;
+                total += n;
+                if (0.0..=1e-6).contains(&self.radii[i]) && is_e1_placeholder(self.centroid(i)) {
+                    if !(0.0..=self.radii[i]).contains(&probe[i]) {
+                        return None;
+                    }
+                    entries += n;
+                    postings += 1;
+                    if nearest.is_none_or(|j| probe[i] > probe[j]) {
+                        nearest = Some(i);
+                    }
+                }
+            }
+            // A footer count can differ from the sum of the posting sizes
+            // (e.g. replicated entries). Never subtract an ambiguous count.
+            if total != count {
+                return None;
+            }
+            Some(KnnPlaceholderEstimate {
+                entries,
+                postings,
+                nearest: nearest? as u32,
+            })
+        })
     }
 }
 
@@ -14166,6 +14290,17 @@ impl SegmentReader {
         self.with_knn_plan_index(field, dim, |vi| Some(vi.ranges.len()))
     }
 
+    /// Estimate pure e1 postings from resident cosine i8 metadata, once
+    /// per column. No posting bytes or document data are fetched.
+    pub fn knn_placeholder_estimate(
+        &self,
+        field: &str,
+        dim: usize,
+    ) -> Option<KnnPlaceholderEstimate> {
+        let count = self.vector_field_count(field)? as usize;
+        self.with_knn_plan_index(field, dim, |vi| vi.placeholder_estimate(count))
+    }
+
     /// What a probe and an exact scan of `field`'s column read, for the
     /// filtered-kNN cost model (#465); `None` exactly when
     /// [`Self::knn_centroid_count`] is `None`.
@@ -14199,6 +14334,24 @@ impl SegmentReader {
             .map(|(cost, _)| cost)
     }
 
+    fn indexed_vector_candidates<'a>(
+        &self,
+        field: &str,
+        candidates: &'a [u32],
+    ) -> std::borrow::Cow<'a, [u32]> {
+        let excluded = &self.footer.pruned_i8_placeholders;
+        if field != "vector" || excluded.is_empty() {
+            return std::borrow::Cow::Borrowed(candidates);
+        }
+        std::borrow::Cow::Owned(
+            candidates
+                .iter()
+                .copied()
+                .filter(|seq| !excluded.contains(*seq))
+                .collect(),
+        )
+    }
+
     /// Whole files keep their optimized local scoring path. Sparse files
     /// retain only offsets and the shared immutable header until execution.
     pub fn plan_exact_vectors(
@@ -14217,7 +14370,8 @@ impl SegmentReader {
             return Some(((0, 0), None));
         }
         let local = span_cache::SpanIndex::load(&self.segment_dir, DOC_VECTORS_FILE);
-        let runs = dv.field_vector_runs(field, candidates);
+        let candidates = self.indexed_vector_candidates(field, candidates);
+        let runs = dv.field_vector_runs(field, &candidates);
         let ranges = runs
             .ranges
             .iter()
@@ -14879,7 +15033,7 @@ impl SegmentReader {
         fetch: Option<VectorSpanFetch<'_>>,
         score: impl Fn(&[f32], &[f32]) -> f64,
     ) -> ExactRescore {
-        let mut wanted: Vec<u32> = doc_seqs.to_vec();
+        let mut wanted = self.indexed_vector_candidates(field, doc_seqs).into_owned();
         wanted.sort_unstable();
         wanted.dedup();
         let mut out = ExactRescore::default();
@@ -15072,6 +15226,8 @@ impl SegmentReader {
         if let Err(e) = Self::check_query_dim(vi, field, query) {
             return Some(Err(e));
         }
+        let eligible = self.indexed_vector_candidates(field, candidates);
+        let candidates = eligible.as_ref();
         if candidates.is_empty() || k == 0 {
             return Some(Ok(ExactKnnResult {
                 hits: Vec::new(),
@@ -16304,11 +16460,12 @@ impl SegmentReader {
     /// lists none cannot say, so it reads them. `false` without a sidecar.
     pub fn page_reads_doc_vectors(&self, returns: impl Fn(&str) -> bool) -> bool {
         self.footer.doc_vectors
-            && self
-                .footer
-                .vector_fields
-                .as_ref()
-                .is_none_or(|cols| cols.iter().any(|c| returns(&c.name)))
+            && ((!self.footer.pruned_i8_placeholders.is_empty() && returns("vector"))
+                || self
+                    .footer
+                    .vector_fields
+                    .as_ref()
+                    .is_none_or(|cols| cols.iter().any(|c| returns(&c.name))))
     }
 
     /// The record as stored in `doc_store.bin`, vector placeholders and all.
@@ -16852,17 +17009,10 @@ impl SegmentReader {
         Ok(Some(written_files))
     }
 
-    /// Inspects `<offsets_file>` (without downloading `vector.idx`) to plan
-    /// online removal of `e1 = [1.0, 0.0, ...]` placeholder vectors from
-    /// `field`'s clustered f32 vector column.
-    ///
-    /// Pure placeholder postings (`is_e1_placeholder(&p.centroid) && p.radius <= 1e-6`)
-    /// are dropped without reading a single byte of `vector.idx`. Only the
-    /// remaining candidate postings' byte spans are returned in
-    /// `candidate_ranges` so the server can fetch them via ranged GETs.
-    ///
-    /// Returns `Ok(None)` when the column is absent, non-f32, lacks an offsets
-    /// sidecar, or has zero pure-placeholder postings (unless `force` is true).
+    /// Plan an immutable-slot rewrite of a clustered vector column. Legacy
+    /// f32 jobs skip pure e1 clusters without reading their IDs. For i8,
+    /// every removal requires a pure e1 cluster, a matching code and an
+    /// explicit false marker. Force never bypasses those checks.
     pub fn plan_prune_placeholder_vectors(
         segment_dir: &Path,
         field: &str,
@@ -16877,7 +17027,11 @@ impl SegmentReader {
         else {
             return Ok(None);
         };
-        if meta.quantization != VectorQuantization::F32 || !meta.offsets {
+        let i8 = meta.quantization == VectorQuantization::I8;
+        if !meta.offsets
+            || (i8 && field != "vector")
+            || (!i8 && meta.quantization != VectorQuantization::F32)
+        {
             return Ok(None);
         }
         let offsets_file = meta.offsets_file();
@@ -16901,23 +17055,43 @@ impl SegmentReader {
             ))
         })?;
 
-        let mut pure_placeholder_postings = 0usize;
-        let mut candidates = Vec::new();
-        for p in postings {
-            if is_e1_placeholder(&p.centroid) && p.radius <= 1e-6 {
-                pure_placeholder_postings += 1;
-            } else {
-                candidates.push(p);
-            }
+        if dim == 0 || dim != meta.dim || i8 != is_i8_vector_index_version(version) {
+            return Err(KoshaError::CorruptSegment(
+                "inconsistent vector offsets".into(),
+            ));
         }
-        if pure_placeholder_postings == 0 && !force {
+        let total_postings = postings.len();
+        let pure = |p: &VectorPostingIndex| {
+            is_e1_placeholder(&p.centroid) && (0.0..=1e-6).contains(&p.radius)
+        };
+        let pure_placeholder_postings = postings.iter().filter(|p| pure(p)).count();
+        if pure_placeholder_postings == 0 && (i8 || !force) {
             return Ok(None);
         }
-        let candidate_ranges: Vec<(u64, u64)> = candidates
-            .iter()
-            .filter(|p| p.length > 0)
-            .map(|p| (p.offset, p.offset + u64::from(p.length)))
+        let i8 = if i8 {
+            let Some(evidence) =
+                placeholder_i8::Evidence::load(segment_dir, &footer, meta, version, &postings)?
+            else {
+                return Ok(None);
+            };
+            Some(evidence)
+        } else {
+            None
+        };
+        let candidates: Vec<_> = postings
+            .into_iter()
+            .filter(|p| i8.is_some() || !pure(p))
             .collect();
+        let mut candidate_ranges = Vec::new();
+        if i8.is_some() {
+            candidate_ranges.push((0, VECTOR_IDX_HEADER_LEN as u64));
+        }
+        for p in candidates.iter().filter(|p| p.length > 0) {
+            let end = p.offset.checked_add(u64::from(p.length)).ok_or_else(|| {
+                KoshaError::CorruptSegment("vector posting range overflow".into())
+            })?;
+            candidate_ranges.push((p.offset, end));
+        }
         let max_slot = footer
             .vector_fields
             .iter()
@@ -16928,7 +17102,6 @@ impl SegmentReader {
         let new_slot = max_slot
             .checked_add(1)
             .ok_or_else(|| KoshaError::InvalidQuery("vector slot overflow".into()))?;
-        let total_postings = pure_placeholder_postings + candidates.len();
         Ok(Some(PlaceholderPrunePlan {
             field: field.to_string(),
             old_slot: meta.slot,
@@ -16942,6 +17115,7 @@ impl SegmentReader {
             pure_placeholder_postings,
             candidate_ranges,
             candidates,
+            i8,
         }))
     }
 
@@ -16977,6 +17151,10 @@ impl SegmentReader {
                 plan.old_slot
             )));
         };
+
+        if let Some(evidence) = &plan.i8 {
+            return evidence.apply(segment_dir, footer, plan, fetch_range);
+        }
 
         let dim = plan.dim as usize;
         let mut kept_snapshots: Vec<kosha_vector_spfresh::PostingSnapshot> = Vec::new();

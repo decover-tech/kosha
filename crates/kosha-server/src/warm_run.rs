@@ -2424,6 +2424,7 @@ mod tests {
             format_version: 2,
             text_filter_ignore_above: None,
             doc_vectors: false,
+            pruned_i8_placeholders: Default::default(),
             analysis: Default::default(),
             field_index: Default::default(),
             filter_columns: Default::default(),
