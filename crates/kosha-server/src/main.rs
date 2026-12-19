@@ -18275,7 +18275,7 @@ pub(crate) fn delete_ids_in(
     }
     let _trace = state.indexer.trace_write(ns, WriteKind::Delete);
     let lock = conditional_write_mutex(ns);
-    let _guard = lock_conditional_write(state, ns, &lock, ids, false);
+    let guard = lock_conditional_write(state, ns, &lock, ids, false);
     let instr_stage =
         kosha_write::write_stats::hold_stage(kosha_write::write_stats::HoldStage::IdLookup);
     let _ = existing_ids_in(state, ns, ids)?;
@@ -18284,6 +18284,12 @@ pub(crate) fn delete_ids_in(
         .indexer
         .delete_by_ids_measured(ns, ids, Vec::new())
         .map_err(|e| server_error("delete error", &e))?;
+    // The delete is applied (and in the WAL): a conditional write that takes
+    // the lock now reads it, as it would after the publication. Publishing
+    // under the lock made every conditional write, replace and delete by
+    // ids to the namespace wait for this publication (the publication-lock
+    // wait, the uploads and the CAS: 73 % of a delete's hold, 12-19 repro).
+    drop(guard);
     if outcome.documents > 0 {
         if let Some(meter) = state.usage.as_ref() {
             meter.record_delete(metered_as, outcome.documents as u64, outcome.stored_bytes);
@@ -18406,6 +18412,9 @@ pub(crate) fn delete_versioned_in(
         .indexer
         .delete_by_ids_measured(ns, &applied_ids, applied_tombstones)
         .map_err(|e| server_error("delete error", &e))?;
+    // Applied with its versioned tombstones: published without the lock
+    // (see `delete_ids_in`).
+    drop(guard);
     if outcome.documents > 0 {
         if let Some(meter) = state.usage.as_ref() {
             meter.record_delete(metered_as, outcome.documents as u64, outcome.stored_bytes);

@@ -505,3 +505,82 @@ fn finish_shutdown_releases_writer_leases_even_when_a_flush_panics() {
         1
     );
 }
+
+/// A delete by ids publishes after it lets go of the namespace's
+/// conditional-write lock. While its publication waits (here behind the
+/// publication lock another pass holds), the delete is already applied, the
+/// lock is free for the next conditional write, replace or delete by ids,
+/// and a plain upsert completes. Before (perf 12-18) the delete held the
+/// lock through the whole publication: 73 % of its hold in the 12-19 repro.
+#[test]
+fn a_delete_by_ids_publishes_without_holding_the_conditional_write_lock() {
+    let (state, _s3, ns) = writer_with_backlog(3);
+    state.publish_namespace(&ns).unwrap();
+    let version = state.indexer.manifest_version(&ns).unwrap();
+    let publication = state.publication_lock(&ns);
+    let held = publication.lock().unwrap();
+    let deleter = {
+        let (state, ns) = (Arc::clone(&state), ns.clone());
+        std::thread::spawn(move || {
+            delete_ids_in(&state, &ns, &ns, false, &[DocumentId("d0".into())], None)
+        })
+    };
+    // Applied (the manifest moved), its publication waiting on the lock.
+    let start = Instant::now();
+    while state.indexer.manifest_version(&ns) == Some(version) {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "delete never applied"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        !deleter.is_finished(),
+        "the delete waits for its publication"
+    );
+    // The conditional-write lock is free while the delete publishes.
+    let conditional = conditional_write_mutex(&ns);
+    let start = Instant::now();
+    loop {
+        if conditional.try_lock().is_ok() {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "the delete holds the conditional-write lock through its publication"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!deleter.is_finished());
+    // A plain upsert to the namespace does not wait for the delete either.
+    let upsert = {
+        let (state, ns) = (Arc::clone(&state), ns.clone());
+        std::thread::spawn(move || {
+            index_into(
+                &state,
+                &ns,
+                vec![Document {
+                    id: DocumentId("u1".into()),
+                    fields: vec![Field::text("text", "upserted while a delete publishes")],
+                }],
+            )
+        })
+    };
+    let start = Instant::now();
+    while !upsert.is_finished() {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "an upsert waited behind the delete's publication"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(upsert.join().unwrap().unwrap(), 1);
+    assert!(!deleter.is_finished());
+    drop(held);
+    assert_eq!(deleter.join().unwrap().unwrap().0, 1);
+    assert!(state
+        .indexer
+        .existing_ids(&ns, &[DocumentId("d0".into())])
+        .map(|ids| ids.is_empty())
+        .unwrap_or(true));
+}
