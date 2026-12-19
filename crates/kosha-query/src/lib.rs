@@ -21,6 +21,7 @@ pub use msearch_records::MsearchRecords;
 mod id_order_tests;
 mod quantile;
 pub mod rerank;
+mod term_counts;
 /// Offline head/tail analysis (research #387); not on the query path.
 pub mod two_tier;
 
@@ -434,6 +435,7 @@ pub struct MemoryLedger {
     compact_limit: u64,
     compact_bytes: AtomicU64,
     summary_bytes: AtomicU64,
+    term_set_bytes: AtomicU64,
     state: Mutex<LedgerState>,
     cv: Condvar,
     max_live_bytes: u64,
@@ -451,6 +453,7 @@ impl MemoryLedger {
             compact_limit: compact_index::limit(max_live_bytes),
             compact_bytes: AtomicU64::new(0),
             summary_bytes: AtomicU64::new(0),
+            term_set_bytes: AtomicU64::new(0),
             state: Mutex::new(LedgerState {
                 live: 0,
                 reserved: 0,
@@ -782,6 +785,7 @@ pub struct TrackedSegment {
     /// Filter clause (as canonical JSON) → the documents of this segment
     /// that pass it. See [`Self::filter_set`].
     filter_sets: Mutex<HashMap<String, Arc<DocSet>>>,
+    term_sets: term_counts::Cache,
     agg_cache: Mutex<agg_plan::SegmentCache>,
     summary: agg_summary::Cache,
     compact: compact_index::Index,
@@ -888,6 +892,7 @@ impl TrackedSegment {
             ledger,
             tenant: tenant.to_string(),
             filter_sets: Mutex::new(HashMap::new()),
+            term_sets: Default::default(),
             agg_cache: Mutex::default(),
             summary: Default::default(),
             compact: Default::default(),
@@ -1114,6 +1119,8 @@ impl TrackedSegment {
 impl Drop for TrackedSegment {
     fn drop(&mut self) {
         self.summary.release(&self.ledger);
+        self.term_sets
+            .release(&self.ledger, self.reader.doc_count());
         self.compact.release(&self.ledger);
         self.ledger
             .release_live(&self.tenant, *self.bytes.get_mut());
@@ -7500,7 +7507,7 @@ fn knn_rabitq_preflight(
         .filter_map(|((source, ranking), _)| {
             source.reader.knn_postings_bytes(
                 source.field,
-                source.query.len(),
+                source.query.raw().len(),
                 ranking.as_ref()?.budgeted(),
             )
         })
@@ -7944,6 +7951,9 @@ impl KnnMode {
 /// says rather than deciding alone.
 #[derive(Debug, Default)]
 struct KnnPlan {
+    // The plan already opened these immutable columns for this snapshot.
+    // Weak handles never pin readers past eviction or extend a filter's life.
+    resident: HashMap<kosha_core::SegmentId, PlannedColumn>,
     exact_candidate_us: u64,
     exact_range_us: u64,
     exact_reads: Vec<(kosha_core::SegmentId, kosha_segment::ExactVectorPlan)>,
@@ -7973,6 +7983,14 @@ struct KnnPlan {
     /// when they have no ranking: unscorable RaBitQ segments under the
     /// codes-scan depth, which take the RaBitQ cut.
     fallback_cutoffs: HashMap<kosha_core::SegmentId, (f32, usize)>,
+}
+
+#[derive(Debug)]
+struct PlannedColumn {
+    reader: std::sync::Weak<TrackedSegment>,
+    filter: Option<std::sync::Weak<DocSet>>,
+    knn_filter: Option<std::sync::Weak<DocSet>>,
+    passing: usize,
 }
 
 impl KnnPlan {
@@ -8018,7 +8036,7 @@ trait KnnPlanSource: Sync {
 struct ColumnPlanSource<'a> {
     reader: &'a SegmentReader,
     field: &'a str,
-    query: &'a [f32],
+    query: &'a kosha_segment::CentroidQuery<'a>,
     alpha: f32,
     postings: usize,
 }
@@ -8033,9 +8051,7 @@ impl KnnPlanSource for ColumnPlanSource<'_> {
     // That segment must still be searched: it leaves the plan and ranks its
     // own postings, rather than taking no posting at all.
     fn scores(&self) -> Option<Vec<f32>> {
-        let scores = self
-            .reader
-            .knn_centroid_distances_with_alpha(self.field, self.query, self.alpha);
+        let scores = self.query.scores(self.reader, self.field, self.alpha);
         match scores {
             Some(scores) if scores.len() == self.postings => Some(scores),
             Some(scores) => {
@@ -8055,8 +8071,8 @@ impl KnnPlanSource for ColumnPlanSource<'_> {
 
     fn scores_for(&self, postings: &[u32]) -> Option<Vec<f32>> {
         let scores = self
-            .reader
-            .knn_centroid_scores_for(self.field, self.query, postings, self.alpha);
+            .query
+            .scores_for(self.reader, self.field, postings, self.alpha);
         match scores {
             Some(scores) if scores.len() == postings.len() => Some(scores),
             _ => {
@@ -8070,13 +8086,11 @@ impl KnnPlanSource for ColumnPlanSource<'_> {
     }
 
     fn score_bounds(&self) -> Option<kosha_segment::KnnCentroidScoreBounds> {
-        self.reader
-            .knn_centroid_score_bounds(self.field, self.query, self.alpha)
+        self.query.bounds(self.reader, self.field, self.alpha)
     }
 
     fn score_floor(&self) -> Option<f32> {
-        self.reader
-            .knn_centroid_score_floor(self.field, self.query, self.alpha)
+        self.query.score_floor(self.reader, self.field, self.alpha)
     }
 }
 
@@ -8836,6 +8850,8 @@ pub struct SearchPhaseStats {
     /// Budgeted postings skipped by a certified warm bound or the
     /// experimental `KOSHA_KNN_BOUND_STOP_ALPHA` (#384).
     pub knn_bound_skips: usize,
+    /// Individual i8 cosine entries screened before the float dot.
+    pub knn_i8_dot_skips: usize,
     /// Wall time of `knn_plan` (segment opens plus the centroid scan and
     /// budget cutoff), the part of a kNN query that is paid per segment
     /// before any posting is read. Zero for non-kNN queries. Hybrid
@@ -9049,6 +9065,10 @@ impl OpenStatsCollector {
             .fetch_add(scan.postings_cached, Ordering::Relaxed);
         self.knn_bound_skips
             .fetch_add(scan.bound_skips, Ordering::Relaxed);
+        if scan.i8_dot_skips != 0 {
+            self.knn_i8_dot_skips
+                .fetch_add(scan.i8_dot_skips, Ordering::Relaxed);
+        }
     }
 }
 
@@ -9081,6 +9101,7 @@ struct OpenStatsCollector {
     compact_builds: AtomicUsize,
     knn_postings_cached: AtomicUsize,
     knn_bound_skips: AtomicUsize,
+    knn_i8_dot_skips: AtomicUsize,
     /// See [`SearchPhaseStats::wand_docs_scored`].
     wand_docs_scored: AtomicUsize,
     /// See [`SearchPhaseStats::wand_segments_skipped`].
@@ -10609,9 +10630,20 @@ impl Searcher {
                 return None;
             }
             let seg_dir = manifest.segment_dir(&self.data_dir, namespace, &entry.segment_id);
+            let resident = plan
+                .resident
+                .get(&entry.segment_id)
+                .and_then(|p| p.reader.upgrade().map(|r| (r, p)));
             if query.has_prunable_filter() {
-                let footer = manifest.footer_or_read(&entry.segment_id, || {
-                    SegmentReader::read_footer(&seg_dir).ok()
+                // Prefer the manifest, then the same immutable reader that
+                // planning used. Disk remains the fallback on eviction.
+                let cached = manifest
+                    .segment_footer(&entry.segment_id)
+                    .or_else(|| resident.as_ref().map(|(r, _)| r.footer()));
+                let footer = cached.map(std::borrow::Cow::Borrowed).or_else(|| {
+                    SegmentReader::read_footer(&seg_dir)
+                        .ok()
+                        .map(std::borrow::Cow::Owned)
                 });
                 if footer
                     .as_deref()
@@ -10623,19 +10655,24 @@ impl Searcher {
             if !seg_dir.exists() {
                 return None;
             }
-            let reader = self
-                .open_segment_lazy(
-                    &namespace.0,
-                    &entry.segment_id.0,
-                    seg_dir,
-                    true,
-                    filter_keys.need_inverted,
-                    !filter_keys.defer_knn_metadata,
-                    manifest.segment_footer_arc(&entry.segment_id),
-                    Some(permit),
-                    Some(open_stats),
-                )
-                .ok()?;
+            let (reader, planned) = match resident {
+                Some((reader, column)) => (reader, Some(column)),
+                None => (
+                    self.open_segment_lazy(
+                        &namespace.0,
+                        &entry.segment_id.0,
+                        seg_dir,
+                        true,
+                        filter_keys.need_inverted,
+                        !filter_keys.defer_knn_metadata,
+                        manifest.segment_footer_arc(&entry.segment_id),
+                        Some(permit),
+                        Some(open_stats),
+                    )
+                    .ok()?,
+                    None,
+                ),
+            };
             if segment_embedding_model_mismatch(reader.footer(), knn) {
                 return None;
             }
@@ -10655,20 +10692,40 @@ impl Searcher {
             // which the kNN plan and the scoring pass also use. An
             // unreadable filter leaves the segment to the scoring pass,
             // which fails it with the same error.
-            let filter_set = match (&query.filter, &filter_keys.query) {
-                (Some(clause), Some(key)) => Some(reader.filter_set(key, clause).ok()?),
-                _ => None,
+            let resolve = |clause: Option<&FilterClause>,
+                           key: Option<&String>,
+                           set: Option<&std::sync::Weak<DocSet>>| {
+                match (clause, key) {
+                    (Some(clause), Some(key)) => set
+                        .and_then(std::sync::Weak::upgrade)
+                        .map_or_else(|| reader.filter_set(key, clause), Ok)
+                        .map(Some),
+                    _ => Ok(None),
+                }
             };
-            let knn_filter_set = match (&knn.filter, &filter_keys.knn) {
-                (Some(clause), Some(key)) => Some(reader.filter_set(key, clause).ok()?),
-                _ => None,
-            };
+            let filter_set = resolve(
+                query.filter.as_ref(),
+                filter_keys.query.as_ref(),
+                planned.and_then(|p| p.filter.as_ref()),
+            )
+            .ok()?;
+            let knn_filter_set = resolve(
+                knn.filter.as_ref(),
+                filter_keys.knn.as_ref(),
+                planned.and_then(|p| p.knn_filter.as_ref()),
+            )
+            .ok()?;
             if (filter_set.is_some() || knn_filter_set.is_some())
-                && knn_passing_count(
-                    filter_set.as_deref(),
-                    knn_filter_set.as_deref(),
-                    dead,
-                    reader.doc_count(),
+                && planned.map_or_else(
+                    || {
+                        knn_passing_count(
+                            filter_set.as_deref(),
+                            knn_filter_set.as_deref(),
+                            dead,
+                            reader.doc_count(),
+                        )
+                    },
+                    |p| p.passing,
                 ) == 0
             {
                 // A probe that refills until `k` pass would walk every
@@ -10815,13 +10872,8 @@ impl Searcher {
         }
 
         // 2. The global k-th lower bound.
-        let all: Vec<kosha_segment::KnnCandidate> = probed
-            .iter()
-            .flat_map(|(_, _, found)| found.candidates.iter().copied())
-            .collect();
-        let mut threshold = kosha_segment::kth_lower_bound(&all, fetch_k);
-        let candidates = all.len();
-        drop(all);
+        let (candidates, mut threshold) =
+            kosha_segment::global_lower_bound(probed.iter().map(|(_, _, found)| found), fetch_k);
         permit.check_deadline("after probing global kNN candidates")?;
         // If many quantized scores overlap the cutoff, resolve the best k
         // estimates first. Their *minimum exact score* is a new lower bound
@@ -11047,6 +11099,7 @@ impl Searcher {
             probeable: bool,
             /// `(passing documents, doc_count)`, for a filtered query.
             passing: Option<(usize, u32)>,
+            resident: Option<PlannedColumn>,
         }
 
         // Every segment's centroid count for `knn.field`, gathered in
@@ -11058,7 +11111,7 @@ impl Searcher {
         // it. A segment that fails to open or has no lazy index
         // contributes nothing, and simply takes the per-segment fallback
         // path later.
-        let per_segment: Vec<SegmentInfo<'_>> = manifest
+        let mut per_segment: Vec<SegmentInfo<'_>> = manifest
             .segments
             .par_iter()
             .with_min_len(vector_segment_min_len(manifest.segments.len()))
@@ -11097,6 +11150,7 @@ impl Searcher {
                                 reader: None,
                                 probeable: false,
                                 passing: Some((0, footer.doc_count)),
+                                resident: None,
                             });
                         }
                     }
@@ -11133,6 +11187,7 @@ impl Searcher {
                 } else {
                     None
                 };
+                let mut resident = None;
                 let passing = if restricted {
                     let doc_count = reader.doc_count();
                     let filter = filter_clauses
@@ -11154,6 +11209,19 @@ impl Searcher {
                                 deleted,
                                 doc_count,
                             );
+                            if probeable
+                                && query.is_pure_knn()
+                                && self.knn_filtered_global_rescore
+                                && !knn.exact
+                                && query.limit_per.is_none()
+                            {
+                                resident = Some(PlannedColumn {
+                                    reader: Arc::downgrade(&reader),
+                                    filter: filter.as_ref().map(Arc::downgrade),
+                                    knn_filter: knn_filter.as_ref().map(Arc::downgrade),
+                                    passing,
+                                });
+                            }
                             Some((passing, doc_count))
                         }
                         // An unreadable filter fails this segment's scoring
@@ -11169,6 +11237,7 @@ impl Searcher {
                     centroids,
                     reader: Some(reader),
                     probeable,
+                    resident,
                     passing,
                 })
             })
@@ -11422,7 +11491,16 @@ impl Searcher {
                     .collect();
             }
         }
+        let resident = per_segment
+            .iter_mut()
+            .filter_map(|info| {
+                let column = info.resident.take()?;
+                (!exact_segments.contains(info.segment_id))
+                    .then(|| (info.segment_id.clone(), column))
+            })
+            .collect();
         let mut plan = KnnPlan {
+            resident,
             exact_reads,
             exact_candidate_us: candidate_us.into_inner(),
             exact_range_us: range_us.into_inner(),
@@ -11698,13 +11776,14 @@ impl Searcher {
             per_segment.iter().filter_map(|info| info.centroids).sum(),
             Ordering::Relaxed,
         );
+        let centroid_query = kosha_segment::CentroidQuery::new(&knn.vector);
         let sources: Vec<ColumnPlanSource<'_>> = probed
             .iter()
             .filter_map(|info| {
                 Some(ColumnPlanSource {
                     reader: info.reader.as_deref()?,
                     field: &knn.field,
-                    query: &knn.vector,
+                    query: &centroid_query,
                     alpha,
                     postings: info.centroids?,
                 })
@@ -11779,6 +11858,7 @@ impl Searcher {
                         &sources,
                         self.knn_eligible_budget,
                         |i| probed[i].passing.map(|(n, _)| n),
+                        knn.k,
                         requested,
                         budgets.0,
                         |budget| rank(&sources, budget),
@@ -12381,14 +12461,32 @@ impl Searcher {
             return Ok(None);
         }
 
+        let need_inverted = filter_keys.need_inverted;
+        let need_doc_store = !filter_keys.defer_knn_metadata
+            && !count_only_segment
+            && query_reads_doc_offsets(query);
+        // Only reuse the exact reader used by this query's vector plan.
+        // A changed manifest gets its own plan. Locality and pruning are
+        // still checked below and a dropped reader goes through normal admission.
+        let resident = knn_global
+            .and_then(|_| knn_plan.resident.get(&entry.segment_id))
+            .and_then(|p| p.reader.upgrade())
+            .filter(|r| {
+                (!need_inverted || r.is_inverted_loaded())
+                    && (!need_doc_store || r.is_doc_store_loaded())
+            });
+
         // Prune via footer blooms before opening inverted/filters/vectors.
         // A pruned segment needs nothing local: a query node never
         // hydrates it.
         if query.has_prunable_filter() || term_prune.is_some() {
-            if manifest_footer.is_none() {
+            if manifest_footer.is_none() && resident.is_none() {
                 manifest_footer = SegmentReader::read_footer(&seg_dir).ok().map(Arc::new);
             }
-            if let Some(footer) = manifest_footer.as_deref() {
+            if let Some(footer) = manifest_footer
+                .as_deref()
+                .or_else(|| resident.as_ref().map(|r| r.footer()))
+            {
                 if !query.segment_may_match_filters(footer) {
                     if query.segment_pruned_by_range(footer) {
                         open_stats
@@ -12422,21 +12520,20 @@ impl Searcher {
         // need no vector columns (see `query_reads_vector_columns`).
         // Filter/agg-only queries (#701) likewise skip `inverted.idx` and (for
         // zero-hit or count-only sorted segments) `doc_store.offsets`.
-        let need_inverted = filter_keys.need_inverted;
-        let need_doc_store = !filter_keys.defer_knn_metadata
-            && !count_only_segment
-            && query_reads_doc_offsets(query);
-        let reader = self.open_segment_lazy(
-            &namespace.0,
-            &entry.segment_id.0,
-            seg_dir,
-            query_reads_vector_columns(query),
-            need_inverted,
-            need_doc_store,
-            manifest_footer,
-            Some(permit),
-            Some(open_stats),
-        )?;
+        let reader = match resident {
+            Some(reader) => reader,
+            None => self.open_segment_lazy(
+                &namespace.0,
+                &entry.segment_id.0,
+                seg_dir,
+                query_reads_vector_columns(query),
+                need_inverted,
+                need_doc_store,
+                manifest_footer,
+                Some(permit),
+                Some(open_stats),
+            )?,
+        };
 
         let segment_tombstones = tombstones
             .and_then(|t| t.get(&entry.segment_id))
@@ -12707,8 +12804,8 @@ impl Searcher {
             .then(|| query.from.saturating_add(query.max_results));
 
         // Pure count-only OR / wildcard query (size=0, no aggs/knn/cursor/rank_by):
-        // union posting doc_ids into a tiny L1-resident bitset instead of computing
-        // BM25 scores and allocating DocScores (#987).
+        // union document sets without computing BM25 scores or allocating
+        // DocScores (#987). Only raw per-term membership is reusable.
         let lexical_count_only = query.from.saturating_add(query.max_results) == 0
             && query.aggs.is_empty()
             && query.knn.is_none()
@@ -12749,39 +12846,17 @@ impl Searcher {
             let mut filter_only_count: Option<usize> = None;
 
             if lexical_count_only && has_query && !missing_required_term {
-                let terms_for_bm25 = effective_terms.as_slice();
-                let or_postings = reader.read_scoring_postings_for_terms(terms_for_bm25)?;
-                if !reader.is_tiered() && reader.take_blob_read_failure() {
-                    return Err(KoshaError::CorruptSegment(format!(
-                        "segment {}: posting blob unreadable for a present term \
-                         (evicted or corrupt) — retry after rehydration",
-                        entry.segment_id.0
-                    )));
-                }
-                let doc_count = reader.doc_count() as usize;
-                let mut bits = vec![0u64; doc_count.div_ceil(64)];
-                let mut count = 0usize;
-                let mut block: Vec<ScoringPosting> = Vec::with_capacity(SCORING_BLOCK_LEN);
-                for (_, postings) in &or_postings {
-                    for_each_scoring_posting(
-                        postings,
-                        &mut block,
-                        &entry.segment_id.0,
-                        |doc, _| {
-                            let d = doc as usize;
-                            if d >= doc_count || (restricted && !accept(doc)) {
-                                return;
-                            }
-                            let word = d >> 6;
-                            let mask = 1u64 << (d & 63);
-                            if (bits[word] & mask) == 0 && reader.doc_meta(doc).is_some() {
-                                bits[word] |= mask;
-                                count += 1;
-                            }
-                        },
-                    )?;
-                }
-                filter_only_count = Some(count);
+                filter_only_count = Some(term_counts::count(
+                    &reader,
+                    &entry.segment_id.0,
+                    effective_terms,
+                    filter_set.as_deref(),
+                    segment_tombstones,
+                    |growth| {
+                        let key = (namespace.0.clone(), entry.segment_id.0.clone());
+                        self.segment_cache.grow(&key, &reader, growth);
+                    },
+                )?);
                 return Ok(LexicalStep::Scored {
                     seg_hits,
                     prefix_expansions_truncated,
@@ -17685,6 +17760,7 @@ impl Searcher {
         phase_stats.knn_compact_builds = open_stats.compact_builds.load(Ordering::Relaxed);
         phase_stats.knn_postings_cached = open_stats.knn_postings_cached.load(Ordering::Relaxed);
         phase_stats.knn_bound_skips = open_stats.knn_bound_skips.load(Ordering::Relaxed);
+        phase_stats.knn_i8_dot_skips = open_stats.knn_i8_dot_skips.load(Ordering::Relaxed);
         phase_stats.knn_exact_vectors = open_stats.knn_exact_vectors.load(Ordering::Relaxed);
         if self.hint_exact_sidecars {
             phase_stats.exact_sidecars =
@@ -31205,6 +31281,57 @@ mod tests {
         assert_eq!(r.results.len(), 10);
         assert!(searcher.cached_segment_reader("test", "seg0-i8").is_some());
         assert!(searcher.cached_segment_reader("test", "seg1-i8").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filtered_knn_reuses_readers_only_within_one_plan() {
+        use kosha_core::VectorQuantization::{F32, I8};
+        let (dir, ns, manifest, _) = filtered_rescore_corpus(
+            "resident-plan",
+            &[I8, F32, I8],
+            200,
+            |_, i| Some(if i % 2 == 0 { "even" } else { "odd" }),
+            |s, i| global_rescore_vector(s as u64 * 1000 + i),
+        );
+        let searcher = Searcher::new(dir.clone())
+            .with_knn_filtered_global_rescore(true)
+            .with_knn_exact_policy(0, 0.0);
+        let control = Searcher::new(dir.clone())
+            .with_knn_global_rescore(true)
+            .with_knn_filtered_global_rescore(false)
+            .with_knn_exact_policy(0, 0.0);
+        let deleted: HashMap<_, HashSet<u32>> = manifest
+            .segments
+            .iter()
+            .map(|e| (e.segment_id.clone(), (0..180).collect()))
+            .collect();
+        for (i, scope) in ["even", "odd", "even"].into_iter().enumerate() {
+            let q = filtered_rescore_query(
+                global_rescore_vector(960_000),
+                10,
+                10_000,
+                FilterAt::Both(scope, scope),
+            );
+            let dead = (i == 2).then_some(&deleted);
+            let (result, stats) = searcher
+                .search_with_stats(&ns, &manifest, &q, dead)
+                .unwrap();
+            let (expected, before) = control.search_with_stats(&ns, &manifest, &q, dead).unwrap();
+            assert!(stats.knn_global_rescore);
+            assert_eq!(
+                stats.open_cold + stats.open_cached + 6,
+                before.open_cold + before.open_cached
+            );
+            let page = |r: &SearchResult| {
+                r.results
+                    .iter()
+                    .map(|h| (h.doc_id.0.clone(), h.score.to_bits()))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(result.results.len(), 10);
+            assert_eq!(page(&result), page(&expected));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -48674,12 +48801,13 @@ mod knn_rabitq_depth_tests {
             .map(|s| SegmentReader::open(mixed_dir.join("ns").join(format!("seg{s}"))).unwrap())
             .collect();
         let q = vector(2 * 800 + 5);
+        let centroid_query = kosha_segment::CentroidQuery::new(&q);
         let sources: Vec<ColumnPlanSource<'_>> = readers
             .iter()
             .map(|reader| ColumnPlanSource {
                 reader,
                 field: "emb",
-                query: &q,
+                query: &centroid_query,
                 alpha: kosha_segment::knn_probe_radius_alpha(),
                 postings: reader.knn_centroid_count("emb", DIM).unwrap(),
             })

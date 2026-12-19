@@ -144,6 +144,133 @@ fn adversarial_queries(dim: usize, centroids: &[Vec<f32>], rng: &mut Lcg) -> Vec
 
 const ALPHAS: [f32; 5] = [0.0, 0.5, 1.0, 2.5, 1e9];
 
+/// Rebuild the original uncompressed matrix independently of e1 detection.
+fn expand_codes(vi: &mut LazyVectorIndex) {
+    let codes = vi.centroid_codes.as_mut().unwrap();
+    codes.e1_rows.clear();
+    codes.codes.clear();
+    codes.codes.reserve(vi.centroids.len());
+    let mut row = Vec::new();
+    for centroid in vi.centroids.chunks_exact(vi.dim) {
+        kosha_vector_spfresh::quantize_i8(centroid, &mut row);
+        codes.codes.extend_from_slice(&row);
+    }
+}
+
+#[test]
+fn sharing_e1_integer_dots_preserves_every_bound_bit() {
+    for dim in [9, 1536] {
+        let axis = |x, tail| {
+            let mut v = vec![0.0; dim];
+            v[0] = x;
+            v[dim - 1] = tail;
+            v
+        };
+        let e1 = axis(1.0, 0.0);
+        let mixed = vec![
+            e1.clone(),
+            axis(1.0, 0.004), // last code rounds to 1
+            axis(0.5, 0.0),   // same codes as e1, different scale
+            axis(1.0, 0.003), // same codes as e1, different error
+            axis(-1.0, 0.0),
+            axis(0.0, 0.0),
+            axis(0.0, 1.0),
+            e1.clone(),
+        ];
+        for (rows, shared) in [
+            (mixed, vec![0, 2, 3, 7]),
+            (vec![e1.clone(); 8], (0..8).collect()),
+        ] {
+            let radii = [0.0, 0.1, 0.25, 0.3, 0.4, 1.2, 0.0, 0.75];
+            let grouped = index(dim, rows.clone(), &radii);
+            let codes = grouped.centroid_codes.as_ref().unwrap();
+            assert_eq!(codes.e1_rows, shared);
+            assert_eq!(codes.codes.len(), dim * (rows.len() - shared.len()));
+            let mut dense = index(dim, rows, &radii);
+            expand_codes(&mut dense);
+            for query in [
+                e1.clone(),
+                axis(-1.0, 0.0),
+                axis(0.0, 0.0),
+                axis(0.6, 0.8),
+                vec![1.0; dim],
+            ] {
+                for alpha in ALPHAS {
+                    let bits = |vi| {
+                        let b = SegmentReader::centroid_score_bounds(vi, &query, alpha).unwrap();
+                        b.lower
+                            .into_iter()
+                            .chain(b.upper)
+                            .map(f32::to_bits)
+                            .collect::<Vec<_>>()
+                    };
+                    assert_eq!(bits(&grouped), bits(&dense));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "release microbenchmark of the first-pass centroid bounds"]
+fn bench_e1_centroid_bounds() {
+    use std::time::Instant;
+    const DIM: usize = 1536;
+    const ROWS: usize = 2688;
+    let mut rng = Lcg(17);
+    let mut e1 = vec![0.0; DIM];
+    e1[0] = 1.0;
+    let queries: Vec<Vec<_>> = (0..16)
+        .map(|_| (0..DIM).map(|_| rng.coord()).collect())
+        .collect();
+    // The middle case has ~85.3% shared codes, randomly interleaved.
+    for shared_rows in [0, 2292, ROWS] {
+        let mut remaining = shared_rows;
+        let rows: Vec<_> = (0..ROWS)
+            .map(|i| {
+                if rng.below(ROWS - i) < remaining {
+                    remaining -= 1;
+                    e1.clone()
+                } else {
+                    unit((0..DIM).map(|_| rng.coord()).collect())
+                }
+            })
+            .collect();
+        let radii = vec![0.0; ROWS];
+        let grouped = index(DIM, rows.clone(), &radii);
+        let mut dense = index(DIM, rows, &radii);
+        expand_codes(&mut dense);
+        let mut samples = [Vec::new(), Vec::new()];
+        for i in 0..256 {
+            let query = &queries[i % queries.len()];
+            let mut measure = |slot: usize, vi: &LazyVectorIndex| {
+                let start = Instant::now();
+                let bounds = SegmentReader::centroid_score_bounds(vi, query, 0.0).unwrap();
+                if i >= queries.len() {
+                    samples[slot].push(start.elapsed().as_nanos());
+                }
+                bounds
+            };
+            let pair = if i % 2 == 0 {
+                (measure(0, &dense), measure(1, &grouped))
+            } else {
+                (measure(1, &grouped), measure(0, &dense))
+            };
+            assert_eq!(pair.0, pair.1);
+        }
+        let [before, after] = samples.map(|mut xs| {
+            xs.sort_unstable();
+            xs[xs.len() / 2] as f64 / 1e3
+        });
+        let shared = grouped.centroid_codes.as_ref().unwrap().e1_rows.len();
+        assert_eq!(shared, shared_rows);
+        println!(
+            "{shared}/{ROWS} shared x {DIM} dims, p50 dense {before:.1} µs, grouped {after:.1} µs ({:.2}x)",
+            before / after
+        );
+    }
+}
+
 #[test]
 fn the_bounds_hold_on_adversarial_centroids_and_queries() {
     let mut rng = Lcg(0x18);

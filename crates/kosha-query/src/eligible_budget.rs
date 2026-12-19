@@ -24,6 +24,8 @@ pub(super) fn required(clause: &FilterClause) -> bool {
     }
 }
 
+const BASE: usize = 10_000;
+
 #[derive(Default)]
 struct Population {
     passing: u64,
@@ -34,7 +36,7 @@ struct Population {
 }
 
 impl Population {
-    fn budget(&self, requested: usize, physical: usize) -> Option<Estimate> {
+    fn budget(&self, k: usize, requested: usize, physical: usize) -> Option<Estimate> {
         let nearest = match self.nearest_placeholder {
             Some(score) => score,
             None if self.pruned => f32::INFINITY,
@@ -44,7 +46,17 @@ impl Population {
             return None;
         }
         let selectivity = self.passing as f64 / self.entries as f64;
-        let budget = filtered_f32_knn_budget(requested, self.postings, Some(selectivity));
+        let mut budget = filtered_f32_knn_budget(requested, self.postings, Some(selectivity));
+        // Preserve the original policy on small plans. On large ones a
+        // fraction of eligible lists alone can starve the reranker pool.
+        // Start at 10k and keep 100 lists per result beyond top 100.
+        // Ignore <1% tombstone noise only on the extra floor. The ordinary
+        // budget above always widens for the actual filter.
+        if physical >= BASE || self.postings >= BASE {
+            let floor = BASE.max(k.saturating_mul(100)).min(knn_budget_max_cap());
+            let scope = (selectivity < 0.99).then_some(selectivity);
+            budget = budget.max(filtered_f32_knn_budget(floor, self.postings, scope));
+        }
         (budget < physical && budget < self.postings).then_some(Estimate { budget, nearest })
     }
 }
@@ -74,7 +86,7 @@ fn confident(sources: &[ColumnPlanSource<'_>], ranked: &KnnRankedPostings) -> bo
     // lists have been removed. A query close to e1 may have an apparently
     // strong match to that posting even when the real neighbors are weak.
     if let Some(source) = sources.first() {
-        let q = source.query;
+        let q = source.query.raw();
         let cosine_e1 =
             q.first().copied().unwrap_or_default() / q.iter().map(|x| x * x).sum::<f32>().sqrt();
         if !cosine_e1.is_finite() || cosine_e1 >= 1.0 - MAX_DISTANCE {
@@ -89,8 +101,8 @@ fn confident(sources: &[ColumnPlanSource<'_>], ranked: &KnnRankedPostings) -> bo
                 return false;
             };
             source
-                .reader
-                .knn_centroid_scores_for(source.field, source.query, &[first], 0.0)
+                .query
+                .scores_for(source.reader, source.field, &[first], 0.0)
                 .is_some_and(|scores| scores.first().is_some_and(|&d| d <= MAX_DISTANCE))
         })
 }
@@ -100,6 +112,7 @@ fn confident(sources: &[ColumnPlanSource<'_>], ranked: &KnnRankedPostings) -> bo
 /// reduce the numerator, preserving selectivity widening for narrow scopes.
 fn population(
     sources: &[ColumnPlanSource<'_>],
+    infer_placeholders: bool,
     passing: impl Fn(usize) -> Option<usize> + Sync,
 ) -> Option<Population> {
     // The first invocation inspects resident centroids in parallel.
@@ -112,7 +125,10 @@ fn population(
             let mut entries = reader.vector_field_count(source.field)? as usize;
             let mut postings = source.postings;
             let mut nearest_placeholder = None;
-            if let Some(p) = reader.knn_placeholder_estimate(source.field, source.query.len()) {
+            if let Some(p) = infer_placeholders
+                .then(|| reader.knn_placeholder_estimate(source.field, source.query.raw().len()))
+                .flatten()
+            {
                 entries = entries.checked_sub(p.entries)?;
                 postings = postings.checked_sub(p.postings)?;
                 let score = *source.scores_for(&[p.nearest])?.first()?;
@@ -164,6 +180,7 @@ pub(super) fn rank(
     sources: &[ColumnPlanSource<'_>],
     infer_placeholders: bool,
     passing: impl Fn(usize) -> Option<usize> + Sync,
+    k: usize,
     requested: usize,
     physical: usize,
     rank_at: impl Fn(usize) -> KnnRankedPostings,
@@ -174,11 +191,13 @@ pub(super) fn rank(
     if !pruned && !infer_placeholders {
         return (rank_at(physical), physical);
     }
-    let fallback = fallback(pruned, sources.iter().map(|s| s.postings).sum(), physical);
-    // A physical rewrite already reduced the planner's ordinary budget.
-    // Guard it even if inference on legacy lists has been turned off.
-    let estimate = if infer_placeholders {
-        population(sources, passing).and_then(|p| p.budget(requested, fallback))
+    let postings = sources.iter().map(|s| s.postings).sum();
+    let fallback = fallback(pruned, postings, physical);
+    // A rewrite removes the original physical floor. For large rewritten
+    // indexes apply the same safeguards even when inference is disabled.
+    let estimate = if infer_placeholders || postings >= BASE {
+        population(sources, infer_placeholders, passing)
+            .and_then(|p| p.budget(k, requested, fallback))
     } else {
         (physical < fallback).then_some(Estimate {
             budget: physical,
@@ -229,6 +248,64 @@ mod tests {
     }
 
     #[test]
+    fn large_i8_plan_widens_for_weak_matches_deep_results_and_filters() {
+        use kosha_core::{Bm25Params, DocumentId, Field, SegmentId, VectorQuantization};
+        use kosha_segment::{
+            SegmentReader, SegmentWriter, VectorQuantizationConfig, VectorStoreMode,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("seg");
+        let mut writer = SegmentWriter::new(SegmentId("seg".into()), path.clone())
+            .with_vector_store_mode(VectorStoreMode::Sidecar)
+            .with_vector_quantization(VectorQuantizationConfig::all(VectorQuantization::I8));
+        for id in 0..8192 {
+            let v = if id % 2 == 0 {
+                vec![1.0, 0.0, 0.0, 0.0]
+            } else {
+                vec![0.0, 1.0, (id % 97) as f32 / 200.0, 0.0]
+            };
+            writer.add_document(DocumentId(id.to_string()), vec![Field::vector("vector", v)]);
+        }
+        writer.finalize(Bm25Params::default()).unwrap();
+        let reader = SegmentReader::open(path).unwrap();
+        let postings = reader.knn_centroid_count("vector", 4).unwrap();
+        let p = reader.knn_placeholder_estimate("vector", 4).unwrap();
+        // Reuse a real column as independent plan inputs to exercise the
+        // global cutoff without writing millions of rows to disk in CI.
+        let copies = 25_000_usize.div_ceil(postings - p.postings);
+        let full = 8192 - p.entries;
+        let plan = |query: &[f32], k, passing, enabled| {
+            let prepared = kosha_segment::CentroidQuery::new(query);
+            let source = ColumnPlanSource {
+                reader: &reader,
+                query: &prepared,
+                field: "vector",
+                alpha: 0.0,
+                postings,
+            };
+            let sources = vec![source; copies];
+            let (_, budget) = rank(
+                &sources,
+                enabled,
+                |_| Some(passing),
+                k,
+                k * 10,
+                20_000,
+                |n| crate::knn_rank_postings(&sources, n, None, false),
+            );
+            budget
+        };
+        let strong = &[0.0, 1.0, 0.0, 0.0];
+        assert_eq!(plan(strong, 60, full, true), 10_000);
+        assert_eq!(plan(strong, 160, full, true), 16_000);
+        assert_eq!(plan(strong, 60, full / 2, true), 20_000);
+        assert_eq!(plan(strong, 60, full, false), 20_000);
+        assert_eq!(plan(&[0.0, 0.1, 0.0, 1.0], 60, full, true), 20_000);
+        assert_eq!(plan(&[1.0, 0.0, 0.0, 0.0], 60, full, true), 20_000);
+    }
+
+    #[test]
     fn eligible_budget_counts_both_lists_and_entries_and_keeps_scope_widening() {
         let mut pop = Population {
             passing: 2_182_987,
@@ -237,16 +314,23 @@ mod tests {
             nearest_placeholder: Some(1.0),
             pruned: false,
         };
-        let estimate = pop.budget(600, 20_000).unwrap();
-        assert_eq!(estimate.budget, 1_243);
+        let estimate = pop.budget(60, 600, 20_000).unwrap();
+        assert_eq!(estimate.budget, 10_000);
         assert!(estimate.accepts(0.999));
         assert!(!estimate.accepts(1.0));
         assert!(!estimate.accepts(1.1));
         assert!(!estimate.accepts(f32::NAN));
+        assert_eq!(pop.budget(160, 1600, 20_000).unwrap().budget, 16_000);
+        assert!(pop.budget(200, 2000, 20_000).is_none());
+        assert!(pop.budget(usize::MAX, 600, 20_000).is_none());
+        assert!(pop.budget(60, 600, 9_000).is_none());
+        assert!(pop.budget(60, 600, 10_000).is_none());
+        assert!(pop.budget(60, 20_001, 20_001).is_none());
         pop.passing = 1_143_393;
-        assert_eq!(pop.budget(2000, 20_000).unwrap().budget, 3822);
+        assert_eq!(pop.budget(60, 600, 20_000).unwrap().budget, 19_106);
+        assert!(pop.budget(160, 1600, 20_000).is_none());
         pop.passing = 100;
-        assert_eq!(pop.budget(600, 20_000).unwrap().budget, 9936);
+        assert!(pop.budget(60, 600, 20_000).is_none());
     }
 
     #[test]
@@ -260,7 +344,7 @@ mod tests {
         };
         let depth = fallback(true, pop.postings, 1_243);
         assert_eq!(depth, 20_000);
-        assert_eq!(pop.budget(600, depth).unwrap().budget, 1_243);
+        assert_eq!(pop.budget(60, 600, depth).unwrap().budget, 10_000);
         assert_eq!(fallback(false, pop.postings, 1_243), 1_243);
         assert_eq!(fallback(true, 200, 100), 200);
         assert_eq!(fallback(true, 100_000, 40_000), 40_000);
@@ -275,11 +359,12 @@ mod tests {
             nearest_placeholder: None,
             pruned: false,
         };
-        assert!(pop.budget(1, 20).is_none());
+        assert!(pop.budget(1, 1, 20).is_none());
         pop.nearest_placeholder = Some(1.0);
-        assert!(pop.budget(10, 20).is_none());
-        assert!(pop.budget(5, 5).is_none());
+        assert_eq!(pop.budget(1, 1, 20).unwrap().budget, 1);
+        assert!(pop.budget(1, 10, 20).is_none());
+        assert!(pop.budget(1, 5, 5).is_none());
         pop.passing = 0;
-        assert!(pop.budget(1, 20).is_none());
+        assert!(pop.budget(1, 1, 20).is_none());
     }
 }

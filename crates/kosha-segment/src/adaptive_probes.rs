@@ -249,8 +249,14 @@ mod tests {
             let mut writer = SegmentWriter::new(SegmentId("seg".into()), dir.clone())
                 .with_vector_store_mode(VectorStoreMode::Sidecar)
                 .with_vector_quantization(VectorQuantizationConfig::all(encoding));
+            // Exercise the integer screen as well as the cluster bound.
+            let dim = if encoding == VectorQuantization::I8 {
+                257
+            } else {
+                65
+            };
             let axis = |i: usize| {
-                let mut v = vec![0.0; 65];
+                let mut v = vec![0.0; dim];
                 v[i % 64] = 1.0;
                 v[64] = (i % 5) as f32 * 0.001;
                 v
@@ -290,11 +296,23 @@ mod tests {
                         .unwrap()
                 })
             };
-            let (expected, _) = run(10, None);
+            let (expected, cold) = run(10, None);
             assert_eq!(expected.postings, vi.ranges.len());
             let (second, _) = run(10, None);
             assert_eq!(second.candidates, expected.candidates);
-            let (short, _) = run(6401, None);
+            let (short, uncut) = run(6401, None);
+            assert_eq!(uncut.i8_dot_skips, 0);
+            if encoding == VectorQuantization::I8 {
+                assert!(cold.i8_dot_skips > 0, "{cold:?}");
+                // No prefix can meet k=6401. Apply the standard filter
+                // to that independent, unscreened list to get the oracle.
+                let floor = kth_lower_bound(&short.candidates, 10).unwrap();
+                let mut reference = short.candidates.clone();
+                reference.retain(|c| c.upper() >= floor);
+                assert_eq!(expected.candidates, reference);
+            } else {
+                assert_eq!(cold.i8_dot_skips, 0);
+            }
             // Force the ranged prefetch to pin the warm cache for the tail.
             fs::remove_file(&vi.vector_idx_path).unwrap();
             let no_fetch = |_: &Path, _: &str, _: &[(u64, u64)]| -> span_cache::SpanHolds {

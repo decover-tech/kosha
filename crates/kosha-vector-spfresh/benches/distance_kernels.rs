@@ -18,8 +18,9 @@
 
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use kosha_vector_spfresh::{
-    dot, dot_i8, dot_lanes, encode_rabitq, l2_squared, l2_squared_lanes, normalize_in_place,
-    quantize_i8, DeterministicRng, RaBitQCode, RaBitQEstimator, RaBitQQuery, RaBitQRotation,
+    dot, dot_i16_i8, dot_i8, dot_lanes, encode_rabitq, l2_squared, l2_squared_lanes,
+    max_i16_query_code, normalize_in_place, quantize_i16, quantize_i8, DeterministicRng,
+    RaBitQCode, RaBitQEstimator, RaBitQQuery, RaBitQRotation,
 };
 
 const DIM: usize = 1024;
@@ -97,13 +98,23 @@ fn bench_dot(c: &mut Criterion) {
     l2_group.finish();
 }
 
+/// The original integer dot used by centroid planning and i8 screening.
+/// Like the library call, keep the dimension unknown in this loop.
+#[inline(never)]
+fn dot_i16_i8_reference(q: &[i16], codes: &[i8]) -> i32 {
+    q.iter()
+        .zip(codes)
+        .map(|(&x, &c)| i32::from(x) * i32::from(c))
+        .sum()
+}
+
 /// Run this same harness on both versions of the library. Quantize once
 /// outside the measured loop, as when scanning cached posting lists.
 fn bench_postings(c: &mut Criterion) {
     let mut rng = DeterministicRng::new(21);
     let mut group = c.benchmark_group("posting_scores");
     group.throughput(Throughput::Elements(POSTING as u64));
-    for dim in [64, 384, 1024, 1536, 3072] {
+    for dim in [64, 384, 1024, 1536, 1537, 3072] {
         let q = unit(&mut rng, dim);
         let rows: Vec<f32> = (0..POSTING).flat_map(|_| unit(&mut rng, dim)).collect();
         let mut codes = Vec::with_capacity(rows.len());
@@ -112,6 +123,21 @@ fn bench_postings(c: &mut Criterion) {
         for row in rows.chunks_exact(dim) {
             scales.push(quantize_i8(row, &mut scratch));
             codes.extend_from_slice(&scratch);
+        }
+        let (query_codes, _) = quantize_i16(&q, max_i16_query_code(dim));
+        for (name, kernel) in [
+            ("dot_i16_i8", dot_i16_i8 as fn(&[i16], &[i8]) -> i32),
+            ("dot_i16_i8_reference", dot_i16_i8_reference),
+        ] {
+            group.bench_function(BenchmarkId::new(name, dim), |b| {
+                b.iter(|| {
+                    let query = black_box(&query_codes);
+                    codes
+                        .chunks_exact(dim)
+                        .map(|row| i64::from(kernel(query, row)))
+                        .sum::<i64>()
+                })
+            });
         }
         group.bench_function(BenchmarkId::new("dot_i8", dim), |b| {
             b.iter(|| {

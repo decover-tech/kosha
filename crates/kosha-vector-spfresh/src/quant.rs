@@ -106,10 +106,33 @@ pub fn max_i16_query_code(dim: usize) -> i16 {
 /// The caller keeps `|q_i| <= max_i16_query_code(dim)` so the sum fits.
 pub fn dot_i16_i8(q: &[i16], codes: &[i8]) -> i32 {
     debug_assert_eq!(q.len(), codes.len(), "dot_i16_i8: dimension mismatch");
+    // On baseline x86-64, the plain iterator zero-pads half the inputs
+    // to each SSE2 pmaddwd. Blocks let LLVM use both products per pair.
+    // Keep the plain loop for AVX2 and NEON, where it already vectorizes well.
+    if cfg!(all(target_arch = "x86_64", not(target_feature = "avx2"))) {
+        return dot_i16_i8_blocks(q, codes);
+    }
     q.iter()
         .zip(codes)
         .map(|(&x, &c)| i32::from(x) * i32::from(c))
         .sum()
+}
+
+fn dot_i16_i8_blocks(q: &[i16], codes: &[i8]) -> i32 {
+    let n = q.len().min(codes.len());
+    let (cq, rq) = q[..n].as_chunks::<32>();
+    let (cc, rc) = codes[..n].as_chunks::<32>();
+    let mut sums = [0i32; 32];
+    for (x, c) in cq.iter().zip(cc) {
+        for i in 0..32 {
+            sums[i] += i32::from(x[i]) * i32::from(c[i]);
+        }
+    }
+    let mut sum = sums.iter().sum::<i32>();
+    for (&x, &c) in rq.iter().zip(rc) {
+        sum += i32::from(x) * i32::from(c);
+    }
+    sum
 }
 
 #[cfg(test)]
@@ -196,6 +219,40 @@ mod tests {
         assert_eq!(quantize_i16(&[0.0; 3], 100), (vec![0; 3], 0.0));
         assert_eq!(quantize_i16(&[1.0, f32::NAN], 100), (vec![0; 2], 0.0));
         assert_eq!(quantize_i16(&[0.5, -1.0], 100), (vec![50, -100], 0.01));
+    }
+
+    #[test]
+    fn blocked_integer_dot_matches_wide_sum_for_unaligned_rows_and_all_tails() {
+        // Exercise the blocked path directly, including on non-x86 CI.
+        // The screening kernel permits -128 and caps the query accordingly.
+        for dim in (0..=96).chain([383, 384, 1536, 1537, 4095, 4096]) {
+            let max = (i32::MAX as usize / (128 * dim.max(1))).min(i16::MAX as usize) as i16;
+            let mut q = vec![max; dim + 1];
+            let mut codes = vec![i8::MIN; dim + 3];
+            for mixed in [false, true] {
+                if mixed {
+                    for (i, x) in q.iter_mut().enumerate() {
+                        *x = [max, 0, -max, 1, -7][i % 5];
+                    }
+                    for (i, c) in codes.iter_mut().enumerate() {
+                        *c = (i * 73) as i8;
+                    }
+                }
+                let row = &codes[3..];
+                let query = &q[1..];
+                let expected: i64 = query
+                    .iter()
+                    .zip(row)
+                    .map(|(&x, &c)| i64::from(x) * i64::from(c))
+                    .sum();
+                assert_eq!(
+                    i64::from(dot_i16_i8_blocks(query, row)),
+                    expected,
+                    "dim {dim}"
+                );
+                assert_eq!(i64::from(dot_i16_i8(query, row)), expected, "dim {dim}");
+            }
+        }
     }
 
     #[test]
