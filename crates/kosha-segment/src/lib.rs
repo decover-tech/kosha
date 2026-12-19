@@ -16,6 +16,7 @@ pub mod reorder;
 pub mod span_cache;
 mod span_filter;
 mod token_filter;
+mod vector_packing;
 pub use inverted_prefix::{
     blocked_inverted_prefix_bytes, inverted_prefix_block_spans, is_blocked_inverted_local,
     read_local_inverted_prefix, rewrite_inverted_to_blocked, DictBlockSpan, InvertedPrefixIndex,
@@ -2090,8 +2091,9 @@ impl SegmentWriter {
                 _ => VECTOR_INDEX_VERSION,
             }
         };
+        let pack = unit_norm && postings.len() > 2 && vector_packing::enabled();
         let (idx_len, offsets) =
-            write_vector_index_v2(dim as u32, &postings, format_version, metric, idx_out)?;
+            write_vector_index_v2(dim as u32, &postings, format_version, metric, pack, idx_out)?;
         if profile_compaction {
             build.rewrite_profile = Some(VectorPostingRewriteProfile::measure(
                 seeds.map_or(&[], Vec::as_slice),
@@ -2814,8 +2816,8 @@ pub struct VectorPostingMembers {
 // comment (above `is_split_inverted_version`) uses for `inverted.idx`.
 //
 // Layout:
-//   vector.idx:     [magic][version][dim][total_count] then, per posting in
-//                    the same order `vector.offsets` lists them, that
+//   vector.idx:     [magic][version][dim][total_count] then, per posting
+//                    in physical order (which may differ from slot order), that
 //                    posting's live entries concatenated: [id:u32][f32×dim]
 //                    each. Self-parseable as one flat (id, vector) list even
 //                    without the sidecar (see `parse_vector_idx_eager`) —
@@ -3212,6 +3214,7 @@ fn write_vector_index_v2(
     postings: &[kosha_vector_spfresh::PostingSnapshot],
     version: u32,
     metric: DistanceMetric,
+    pack: bool,
     idx_out: &mut impl Write,
 ) -> std::io::Result<(usize, Vec<u8>)> {
     let total_count: u32 = postings.iter().map(|p| p.entries.len() as u32).sum();
@@ -3222,11 +3225,30 @@ fn write_vector_index_v2(
         vector_file_header(VECTOR_OFFSETS_MAGIC, version, dim, postings.len() as u32);
     let mut encoder = VectorPostingEncoder::new(dim, version, metric);
     let mut body = Vec::new();
-    for p in postings {
+    let mut emit = |p: &kosha_vector_spfresh::PostingSnapshot, offsets: &mut Vec<u8>| {
         body.clear();
-        encoder.encode(p, written as u64, &mut body, &mut offsets_buf);
+        encoder.encode(p, written as u64, &mut body, offsets);
         idx_out.write_all(&body)?;
         written += body.len();
+        Ok::<_, std::io::Error>(())
+    };
+    if pack {
+        // Each version has fixed-width records. Use the encoder's actual
+        // record size so new formats need no packing-specific arithmetic.
+        let mut record = Vec::new();
+        for slot in vector_packing::order(postings) {
+            record.clear();
+            emit(&postings[slot], &mut record)?;
+            if offsets_buf.len() == VECTOR_OFFSETS_HEADER_LEN {
+                offsets_buf.resize(VECTOR_OFFSETS_HEADER_LEN + postings.len() * record.len(), 0);
+            }
+            let start = VECTOR_OFFSETS_HEADER_LEN + slot * record.len();
+            offsets_buf[start..start + record.len()].copy_from_slice(&record);
+        }
+    } else {
+        for p in postings {
+            emit(p, &mut offsets_buf)?;
+        }
     }
     Ok((written, offsets_buf))
 }
@@ -3239,9 +3261,15 @@ fn encode_vector_index_v2(
     version: u32,
 ) -> (Vec<u8>, Vec<u8>) {
     let mut idx = Vec::new();
-    let (_, offsets) =
-        write_vector_index_v2(dim, postings, version, DistanceMetric::Cosine, &mut idx)
-            .expect("writing to a Vec cannot fail");
+    let (_, offsets) = write_vector_index_v2(
+        dim,
+        postings,
+        version,
+        DistanceMetric::Cosine,
+        false,
+        &mut idx,
+    )
+    .expect("writing to a Vec cannot fail");
     (idx, offsets)
 }
 

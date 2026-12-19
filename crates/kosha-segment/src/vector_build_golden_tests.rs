@@ -154,6 +154,7 @@ fn encode_vector_column_writes_the_golden_bytes() {
     let column = column();
     let good = seed_groups(&column, Seeds::Good);
     let sparse = seed_groups(&column, Seeds::Sparse);
+    vector_packing::TEST_PACKING.set(Some(false));
     let mut got = Vec::new();
     for write_version in 2..=5 {
         for quantization in QUANTIZATIONS {
@@ -282,6 +283,7 @@ fn finalize_hash(
 
 #[test]
 fn finalize_writes_the_golden_vector_files() {
+    vector_packing::TEST_PACKING.set(Some(false));
     let mut got = Vec::new();
     for version in 1..=5 {
         TEST_VECTOR_WRITE_VERSION.with(|v| v.set(Some(version)));
