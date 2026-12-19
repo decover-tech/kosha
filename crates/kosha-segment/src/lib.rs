@@ -14123,6 +14123,32 @@ impl SegmentReader {
     ) -> Vec<f32> {
         let unit = vi.unit_norm.then(|| prepared.unit());
         let query = prepared.raw();
+        if let (DistanceMetric::Cosine, Some(q)) = (vi.metric, unit) {
+            let radii = vi.probe_radii();
+            let mut scores = Vec::with_capacity(radii.len());
+            let mut groups = radii.chunks_exact(4);
+            for group in &mut groups {
+                let base = scores.len();
+                let rows = std::array::from_fn(|j| vi.centroid(base + j));
+                for (dot, &radius) in kosha_vector_spfresh::dot_four(q, rows)
+                    .into_iter()
+                    .zip(group)
+                {
+                    scores.push(centroid_probe_score(
+                        1.0 - dot.clamp(-1.0, 1.0),
+                        radius,
+                        alpha,
+                    ));
+                }
+            }
+            for &radius in groups.remainder() {
+                let row = vi.centroid(scores.len());
+                scores.push(Self::centroid_score(
+                    vi.metric, row, unit, query, radius, alpha,
+                ));
+            }
+            return scores;
+        }
         vi.probe_radii()
             .iter()
             .enumerate()

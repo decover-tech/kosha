@@ -56,6 +56,33 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     s
 }
 
+/// Score four rows together, sharing query loads and keeping four independent
+/// dependency chains. Each row uses exactly the lane and tail order of [`dot`].
+#[inline]
+pub fn dot_four(query: &[f32], rows: [&[f32]; 4]) -> [f32; 4] {
+    let (chunks, tail) = query.as_chunks::<8>();
+    let blocks = rows.map(|row| {
+        assert_eq!(row.len(), query.len());
+        row.as_chunks::<8>()
+    });
+    let mut sums = [[0.0; 8]; 4];
+    for (i, q) in chunks.iter().enumerate() {
+        for (sum, (row, _)) in sums.iter_mut().zip(&blocks) {
+            let values = &row[i];
+            for lane in 0..8 {
+                sum[lane] += q[lane] * values[lane];
+            }
+        }
+    }
+    let mut scores = sums.map(reduce8);
+    for (score, (_, rest)) in scores.iter_mut().zip(blocks) {
+        for (x, y) in tail.iter().zip(rest) {
+            *score += x * y;
+        }
+    }
+    scores
+}
+
 /// [`dot`] with `L` independent accumulator lanes (`L` a power of two),
 /// reduced pairwise. Experimental (#382): used only when
 /// `KOSHA_VECTOR_DOT_LANES` is set to 16/32/64 (kosha-segment's posting
@@ -335,6 +362,21 @@ mod tests {
                     "i8 {dim}, scale {scale}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn dot_four_preserves_bits() {
+        for dim in [0, 1, 7, 8, 9, 31, 128, 256, 385, 768, 1536] {
+            let data: Vec<f32> = (0..5 * dim)
+                .map(|i| ((i * 37 % 101) as f32 - 50.0) / 13.0)
+                .collect();
+            let q = &data[..dim];
+            let rows = std::array::from_fn(|i| &data[(i + 1) * dim..(i + 2) * dim]);
+            assert_eq!(
+                super::dot_four(q, rows).map(f32::to_bits),
+                rows.map(|row| super::dot(q, row).to_bits())
+            );
         }
     }
 
