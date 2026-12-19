@@ -10,19 +10,17 @@ pub(super) type Envelope = OnceLock<Option<(f32, f32)>>;
 
 pub(super) fn eligible(
     vi: &LazyVectorIndex,
-    held: &PrefetchHolds<'_>,
     postings: &[u32],
     k: usize,
     unit: Option<&[f32]>,
 ) -> bool {
-    // Leave cold probes, tiny segments and unsupported encodings alone.
+    // Only cached hits in the tail can ultimately be skipped.
     k > 0
         && vi.unit_norm
         && !vi.rabitq
         && vi.version >= RADIUS_AWARE_VECTOR_INDEX_VERSION
         && (32..=4096).contains(&vi.dim)
         && postings.len() >= 2 * KNN_PARALLEL_MIN_POSTINGS
-        && held.decoded.len() >= 2 * KNN_PARALLEL_MIN_POSTINGS
         && unit.is_some_and(|q| kosha_vector_spfresh::dot(q, q) <= 2.0)
         // A tiny number of tight clusters cannot justify a serial prefix.
         && postings[KNN_PARALLEL_MIN_POSTINGS..]
@@ -70,23 +68,26 @@ pub(super) fn below_floor(
     floor: f64,
 ) -> bool {
     let gap = floor - f64::from(centroid_score);
-    if !gap.is_finite()
-        || gap <= 0.0
-        || !error_per_scale.is_finite()
-        || error_per_scale < 0.0
-        || gap * gap <= 2.0 * f64::from(radius)
-    {
-        return false;
+    can_check(gap, radius) && margin(posting, centroid, error_per_scale).is_some_and(|m| gap > m)
+}
+
+pub(super) fn can_check(gap: f64, radius: f32) -> bool {
+    gap.is_finite() && gap > 0.0 && gap * gap > 2.0 * f64::from(radius)
+}
+
+pub(super) fn margin(
+    posting: &VectorPosting,
+    centroid: &[f32],
+    error_per_scale: f32,
+) -> Option<f64> {
+    if !error_per_scale.is_finite() || error_per_scale < 0.0 {
+        return None;
     }
     let cache = match posting {
         VectorPosting::F32 { envelope, .. } | VectorPosting::I8 { envelope, .. } => envelope,
-        _ => return false,
+        _ => return None,
     };
-    let Some(&(max_distance, max_scale)) =
-        cache.get_or_init(|| measure(posting, centroid)).as_ref()
-    else {
-        return false;
-    };
+    let &(max_distance, max_scale) = cache.get_or_init(|| measure(posting, centroid)).as_ref()?;
     // |clamp(q·x) - clamp(q·c)| <= ||q|| ||x-c||. Use ||q|| < 1.5
     // from eligible, plus a conservative absolute roundoff allowance.
     // Both dot products have at most 4096 terms. Even a serial f32 dot
@@ -94,7 +95,7 @@ pub(super) fn below_floor(
     // Combined error < 0.002, including i8's final scale multiply and
     // the f64 residual computation rounded once to f32. Keep ties.
     let error = max_scale * error_per_scale;
-    gap > 1.5 * f64::from(max_distance) + 0.003 + f64::from(error)
+    Some(1.5 * f64::from(max_distance) + 0.003 + f64::from(error))
 }
 
 fn measure(posting: &VectorPosting, centroid: &[f32]) -> Option<(f32, f32)> {

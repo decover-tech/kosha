@@ -24546,6 +24546,17 @@ fn search_timing_line(
     {
         knn_rescore.push_str(&format!(" knn_bound_skips={}", phases.knn_bound_skips));
     }
+    let floor = phases.knn_floor;
+    match floor.mode {
+        kosha_segment::KnnFloorMode::Off => {}
+        kosha_segment::KnnFloorMode::Progressive => knn_rescore.push_str(&format!(
+            " knn_floor_ready_after={} knn_floor_skips={}", floor.ready_after, floor.postings
+        )),
+        kosha_segment::KnnFloorMode::Oracle => knn_rescore.push_str(&format!(
+            " knn_floor_ready_after={} knn_oracle_postings={} knn_oracle_rows={} knn_oracle_bytes={}",
+            floor.ready_after, floor.postings, floor.oracle_rows, floor.oracle_bytes
+        )),
+    }
     if phases.knn_i8_dot_skips != 0 {
         knn_rescore.push_str(&format!(" knn_i8_dot_skips={}", phases.knn_i8_dot_skips));
     }
@@ -31955,6 +31966,13 @@ mod tests {
         let phases = kosha_query::SearchPhaseStats {
             knn_mode: Some(kosha_query::KnnMode::Ann),
             knn_bound_skips: 48,
+            knn_floor: kosha_segment::KnnFloorStats {
+                mode: kosha_segment::KnnFloorMode::Oracle,
+                ready_after: 2,
+                postings: 5,
+                oracle_rows: 6,
+                oracle_bytes: 768,
+            },
             knn_i8_dot_skips: 310,
             knn_compact_scans: 12,
             knn_compact_builds: 3,
@@ -31973,6 +31991,8 @@ mod tests {
             1.0,
         );
         assert!(line.contains(" knn_bound_skips=48"), "{line}");
+        assert!(line.contains(" knn_floor_ready_after=2 knn_oracle_postings=5 knn_oracle_rows=6 knn_oracle_bytes=768"), "{line}");
+        assert!(!line.contains(" knn_floor_skips="));
         assert!(line.contains(" knn_i8_dot_skips=310"), "{line}");
         assert!(
             line.contains(" knn_compact_scans=12 knn_compact_builds=3"),

@@ -7043,6 +7043,7 @@ struct GlobalKnnSegment {
 #[derive(Debug, Default)]
 struct GlobalKnnOutcome {
     segments: HashMap<kosha_core::SegmentId, GlobalKnnSegment>,
+    floor: kosha_segment::KnnFloorStats,
     /// Candidates segments returned after their local bound prune.
     candidates: usize,
     /// Quantized candidates whose upper bound reached the global `k`-th
@@ -8854,6 +8855,8 @@ pub struct SearchPhaseStats {
     pub knn_bound_skips: usize,
     /// Individual i8 cosine entries screened before the float dot.
     pub knn_i8_dot_skips: usize,
+    /// Work certified beyond the segment-local warm posting bound.
+    pub knn_floor: kosha_segment::KnnFloorStats,
     /// Wall time of `knn_plan` (segment opens plus the centroid scan and
     /// budget cutoff), the part of a kNN query that is paid per segment
     /// before any posting is read. Zero for non-kNN queries. Hybrid
@@ -9172,6 +9175,7 @@ pub struct Searcher {
     /// [`Searcher::with_knn_global_rescore`]. Default from
     /// `KOSHA_KNN_GLOBAL_RESCORE`, off.
     knn_global_rescore: bool,
+    knn_floor: kosha_segment::KnnFloorMode,
     knn_filtered_global_rescore: bool,
     hint_exact_sidecars: bool,
     /// Cap on the candidates global rescoring reads exact vectors for: see
@@ -9490,6 +9494,7 @@ impl Searcher {
                     .map(str::trim),
                 Ok("1" | "true" | "on")
             ),
+            knn_floor: kosha_segment::KnnFloorMode::from_env(),
             knn_filtered_global_rescore: matches!(
                 std::env::var("KOSHA_KNN_FILTERED_GLOBAL_RESCORE")
                     .as_deref()
@@ -9682,6 +9687,12 @@ impl Searcher {
     /// rescore every surviving i8 candidate, regardless of the legacy cap.
     pub fn with_knn_filtered_global_rescore(mut self, enabled: bool) -> Self {
         self.knn_filtered_global_rescore = enabled;
+        self
+    }
+
+    /// Optional within-query floor for the strict filtered global pass.
+    pub fn with_knn_global_floor(mut self, mode: kosha_segment::KnnFloorMode) -> Self {
+        self.knn_floor = mode;
         self
     }
 
@@ -10584,6 +10595,11 @@ impl Searcher {
         // deleted documents alone do not.
         let filtered = query.filter.is_some() || knn.filter.is_some();
         let strict = self.knn_filtered_global_rescore && filtered;
+        let shared_floor = if strict {
+            kosha_segment::KnnGlobalFloor::new(self.knn_floor, fetch_k)
+        } else {
+            None
+        };
         let refill = if filtered {
             kosha_segment::KnnRefill::Always
         } else {
@@ -10789,13 +10805,14 @@ impl Searcher {
                 }
             }
             let (found, scan) = kosha_segment::with_knn_scan_stats(|| {
-                reader.knn_candidates_fetching(
+                reader.knn_candidates_with_floor(
                     &knn.field,
                     &knn.vector,
                     fetch_k,
-                    budget_for(id),
+                    budget,
                     accept_dyn,
                     fetch,
+                    shared_floor.as_ref(),
                 )
             });
             open_stats.add_knn_scan(&scan);
@@ -10880,6 +10897,10 @@ impl Searcher {
         // 2. The global k-th lower bound.
         let (candidates, mut threshold) =
             kosha_segment::global_lower_bound(probed.iter().map(|(_, _, found)| found), fetch_k);
+        let floor_stats = shared_floor
+            .as_ref()
+            .map(|g| g.stats(threshold))
+            .unwrap_or_default();
         permit.check_deadline("after probing global kNN candidates")?;
         // If many quantized scores overlap the cutoff, resolve the best k
         // estimates first. Their *minimum exact score* is a new lower bound
@@ -11045,6 +11066,7 @@ impl Searcher {
             .collect();
 
         let mut outcome = GlobalKnnOutcome {
+            floor: floor_stats,
             candidates,
             ..GlobalKnnOutcome::default()
         };
@@ -17554,6 +17576,7 @@ impl Searcher {
                 // Nothing to decide (every segment planned exact, e.g.
                 // `knn.exact`, or pruned): not reported as a global pass.
                 phase_stats.knn_global_rescore = !outcome.segments.is_empty();
+                phase_stats.knn_floor = outcome.floor;
                 phase_stats.knn_rescore_candidates = outcome.candidates;
                 phase_stats.knn_rescore_selected = outcome.selected;
                 phase_stats.knn_rescored = outcome.rescored;
@@ -30848,6 +30871,101 @@ mod tests {
         } else {
             None
         }
+    }
+
+    #[test]
+    fn global_floor_skips_only_noncompetitive_warm_postings() {
+        use kosha_core::VectorQuantization::{F32, I8};
+        use kosha_segment::KnnFloorMode::{Off, Oracle, Progressive};
+        // One strong segment, then two with tied, orthogonal centroids.
+        // Those ties defeat a local cutoff but cannot beat the first segment.
+        let axis = |i: usize| {
+            let mut v = vec![0.0; 66];
+            v[i] = 1.0;
+            v
+        };
+        let (dir, ns, manifest, _) = filtered_rescore_corpus(
+            "competitive-floor",
+            &[F32, I8, F32],
+            6400,
+            |_, i| (i % 2 == 0).then_some("broad"),
+            |seg, i| {
+                let mut v = axis(usize::from(seg != 0) + i as usize % 64);
+                v[65] = (i % 5) as f32 * 0.001;
+                v
+            },
+        );
+        let q = filtered_rescore_query(axis(0), 60, 10_000, FilterAt::Knn("broad"));
+        let fetch =
+            |_: &Path, _: &str, _: &[(u64, u64)]| kosha_segment::span_cache::SpanHolds::new();
+        let run = |mode, workers, q: &SearchQuery| {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .unwrap();
+            let searcher = Searcher::new(dir.clone())
+                .with_knn_exact_policy(0, 0.0)
+                .with_knn_filtered_global_rescore(true)
+                .with_knn_global_floor(mode);
+            let search = || {
+                searcher
+                    .search_with_hydrators(&ns, &manifest, q, None, None, Some(&fetch))
+                    .unwrap()
+            };
+            pool.install(|| {
+                let _ = search();
+                let _ = search();
+                let (r, stats) = search();
+                assert_eq!(r.knn_degraded_segments, Some(0));
+                let hits: Vec<_> = r
+                    .results
+                    .into_iter()
+                    .map(|h| (h.doc_id, h.score.to_bits()))
+                    .collect();
+                eprintln!(
+                    "{mode:?} workers={workers} visits={} cached={} local+global={} floor={:?}",
+                    stats.knn_postings_probed,
+                    stats.knn_postings_cached,
+                    stats.knn_bound_skips,
+                    stats.knn_floor
+                );
+                (hits, stats)
+            })
+        };
+        let (expected, baseline) = run(Off, 1, &q);
+        let (shadow, oracle) = run(Oracle, 1, &q);
+        let (actual, live) = run(Progressive, 1, &q);
+        assert_eq!(expected.len(), 60);
+        assert_eq!(shadow, expected);
+        assert_eq!(actual, expected);
+        assert_eq!(oracle.knn_postings_probed, baseline.knn_postings_probed);
+        assert_eq!(live.knn_floor.ready_after, 1);
+        assert!(live.knn_floor.postings > 0);
+        assert!(oracle.knn_floor.postings >= live.knn_floor.postings);
+        assert!(oracle.knn_floor.oracle_rows > 0);
+        assert!(oracle.knn_floor.oracle_bytes >= 66 * oracle.knn_floor.oracle_rows as u64);
+        assert_eq!(
+            live.knn_postings_probed + live.knn_floor.postings,
+            baseline.knn_postings_probed
+        );
+        // With multiple workers the floor can arrive too late. That can
+        // change the amount of work but must never change the winning ties.
+        let (parallel, stats) = run(Progressive, 4, &q);
+        assert_eq!(parallel, expected);
+        assert!(stats.knn_floor.postings <= oracle.knn_floor.postings);
+        assert_eq!(
+            stats.knn_postings_probed + stats.knn_floor.postings,
+            baseline.knn_postings_probed
+        );
+
+        // A tiny budget forces filtered refills in other segments.
+        let thin = filtered_rescore_query(axis(0), 60, 1, FilterAt::Top("broad"));
+        let (expected, before) = run(Off, 1, &thin);
+        let (actual, after) = run(Progressive, 1, &thin);
+        assert_eq!(actual, expected);
+        assert_eq!(after.knn_floor.postings, 0);
+        assert_eq!(after.knn_postings_probed, before.knn_postings_probed);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
