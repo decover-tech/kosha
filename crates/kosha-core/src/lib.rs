@@ -8,6 +8,7 @@ pub mod fuzzy;
 pub mod gc;
 pub mod geo;
 pub mod prefix;
+mod pruned_vector_bitmap;
 pub mod rank;
 pub mod reindex;
 pub mod schema_evolution;
@@ -4806,6 +4807,15 @@ pub struct Footer {
     /// before #243) means vectors are inline JSON in the doc store.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub doc_vectors: bool,
+    /// Doc sequences removed by the opt-in i8 backfill for the "vector"
+    /// field. The original document and full precision sidecar are immutable.
+    /// Exact searches and future index rebuilds must skip the same entries.
+    #[serde(
+        default,
+        with = "pruned_vector_bitmap",
+        skip_serializing_if = "roaring::RoaringBitmap::is_empty"
+    )]
+    pub pruned_i8_placeholders: roaring::RoaringBitmap,
     /// `true` when every `postings-*.bin` shard was written raw, never
     /// zstd-wrapped (#245). A raw shard's bytes are exactly the logical
     /// layout the `inverted.idx` TOC points into, so a query node can fetch
@@ -10251,6 +10261,7 @@ mod tests {
             format_version: SEGMENT_FORMAT_VERSION,
             text_filter_ignore_above: Some(256),
             doc_vectors: false,
+            pruned_i8_placeholders: Default::default(),
             posting_blobs_raw: false,
             posting_blob_shards: None,
             inverted_prefix_index: false,

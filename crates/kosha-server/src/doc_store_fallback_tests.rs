@@ -1222,3 +1222,76 @@ fn cold_filter_agg_and_desc_sort_skip_inverted_and_older_doc_offsets() {
     assert_eq!(body["total_hits"].as_u64(), Some(expected_timeout as u64));
     assert_eq!(s3_sort.gets_ending_with("/doc_store.offsets").len(), 4);
 }
+
+#[test]
+fn prune_i8_placeholder_vectors_streams_verified_rows() {
+    use kosha_core::{Manifest, ManifestEntry, SegmentId, VectorQuantization};
+    use kosha_segment::{SegmentWriter, VectorQuantizationConfig, VectorStoreMode};
+
+    let ns = NamespaceId(NS.into());
+    let id = SegmentId("s-001".into());
+    let root = temp_dir("prune-i8");
+    let dir = root.join(NS).join(&id.0);
+    let mut writer = SegmentWriter::new(id.clone(), dir.clone())
+        .with_vector_store_mode(VectorStoreMode::Sidecar)
+        .with_filters_write_version(2)
+        .with_vector_quantization(VectorQuantizationConfig::all(VectorQuantization::I8));
+    for flag in ["true", "false"] {
+        writer.add_document(
+            DocumentId(flag.into()),
+            vec![
+                Field::keyword("__hasVector", flag),
+                Field::vector("vector", vec![1., 0., 0., 0., 0., 0., 0., 0.]),
+            ],
+        );
+    }
+    writer.finalize(Default::default()).unwrap();
+    let mut manifest = Manifest::empty(1);
+    manifest.segments.push(ManifestEntry::new(id.clone(), 2));
+    let s3 = FakeS3::start(root);
+    let node = cold_node(&s3, NS, manifest.clone());
+    node.import_manifest(&ns, manifest).unwrap();
+    let run = |mode| {
+        let body = serde_json::json!({"namespace": NS, "mode": mode, "wait": true});
+        let response =
+            handle_backfill_offset_tables(body.to_string().as_bytes(), SERVICE_TENANT, &node);
+        let (_, json) = response.split_once("\r\n\r\n").unwrap();
+        serde_json::from_str::<serde_json::Value>(json).unwrap()
+    };
+    assert_eq!(run("prune_placeholder_vectors")["converted"], 0);
+    let original = fs::read(dir.join("footer.json")).unwrap();
+    s3.fail(
+        "PUT",
+        "vector.1.offsets",
+        Fault::Status("403 Forbidden", "AccessDenied"),
+        usize::MAX,
+    );
+    let failed = run("prune_i8_placeholder_vectors");
+    assert_eq!(failed["failed"], 1, "{failed}");
+    assert_eq!(failed["published_shards"], 0);
+    assert_eq!(fs::read(dir.join("footer.json")).unwrap(), original);
+    assert_eq!(
+        fs::read(node.data_dir.join(NS).join(&id.0).join("footer.json")).unwrap(),
+        original
+    );
+    s3.clear_faults();
+    let done = run("prune_i8_placeholder_vectors");
+    assert_eq!(done["converted"], 1, "{done}");
+    assert_eq!(done["published_shards"], 1);
+    assert_eq!(done["vectors_before"], 2);
+    assert_eq!(done["vectors_after"], 1);
+    assert!(dir.join("vector.idx").is_file());
+    assert!(dir.join("vector.1.idx").is_file());
+    assert!(dir.join("vector.1.offsets").is_file());
+    let updated = node.indexer.manifest_cloned(&ns).unwrap();
+    assert_eq!(
+        updated.footer_crc32[&id],
+        crc32fast::hash(&fs::read(dir.join("footer.json")).unwrap())
+    );
+    let footer = SegmentReader::read_footer(&dir).unwrap();
+    assert_eq!(
+        footer.pruned_i8_placeholders.iter().collect::<Vec<_>>(),
+        [1]
+    );
+    assert_eq!(run("prune_i8_placeholder_vectors")["converted"], 0);
+}

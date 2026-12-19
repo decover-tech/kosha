@@ -12,6 +12,7 @@ mod agg_hits_tests;
 mod agg_plan;
 mod agg_summary;
 mod compact_index;
+mod eligible_budget;
 mod exact_windows;
 mod hll;
 mod msearch_records;
@@ -62,6 +63,17 @@ fn execution_width(workers: usize, active: usize) -> usize {
     workers.max(1).div_ceil(active.max(1))
 }
 fn segment_batch_size(segments: usize) -> usize {
+    segment_grain(segments, usize::div_ceil)
+}
+
+// Rayon bisects indexed iterators. With two workers a minimum of ceil(95/2)
+// prevents *any* split, since the smaller half has only 47 elements.
+// Round down for vector planning and page reads, preserving explicit overrides.
+fn vector_segment_min_len(segments: usize) -> usize {
+    segment_grain(segments, |n, workers| n / workers)
+}
+
+fn segment_grain(segments: usize, divide: fn(usize, usize) -> usize) -> usize {
     static SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let configured = *SIZE.get_or_init(|| {
         std::env::var("KOSHA_SEARCH_SEGMENT_BATCH_SIZE")
@@ -78,7 +90,7 @@ fn segment_batch_size(segments: usize) -> usize {
         if segments <= 2 {
             segments.max(1)
         } else {
-            segments.div_ceil(workers).max(1)
+            divide(segments, workers).max(1)
         }
     } else {
         configured
@@ -9145,6 +9157,7 @@ pub struct Searcher {
     /// Two-stage kNN planning over i8 centroid codes; see
     /// [`Searcher::with_knn_plan_i8`]. Default from `KOSHA_KNN_PLAN_I8`.
     knn_plan_i8: bool,
+    knn_eligible_budget: bool,
     /// How long an admitted search may run; see
     /// [`Searcher::with_search_deadline`]. Default `None`.
     search_deadline: Option<Duration>,
@@ -9459,6 +9472,10 @@ impl Searcher {
             knn_global_rescore_max: knn_global_rescore_max_from_env(),
             rrf_shortlist_hydration_limit: ShortlistHydrationLimit::UNLIMITED,
             knn_plan_i8: kosha_segment::knn_plan_i8_from_env(),
+            knn_eligible_budget: matches!(
+                std::env::var("KOSHA_KNN_ELIGIBLE_BUDGET").as_deref(),
+                Ok("1" | "true")
+            ),
             search_deadline: None,
             knn_segment_nprobe: std::env::var("KOSHA_KNN_SEGMENT_NPROBE")
                 .ok()
@@ -9693,6 +9710,15 @@ impl Searcher {
     /// `evalruns/exp-codes-rerank/RESULTS.md` (kosha-port-patches).
     pub fn with_knn_rabitq_budget_fraction(mut self, fraction: Option<f64>) -> Self {
         self.knn_rabitq_budget_fraction = fraction.filter(|f| *f > 0.0 && *f <= 1.0);
+        self
+    }
+
+    /// Size filtered ANN probes using active vectors and postings after
+    /// discounting likely i8 placeholder lists. Only for cosine on `vector`
+    /// with mandatory `__hasVector=true`. The smaller budget may change
+    /// approximate recall. Opt in with `KOSHA_KNN_ELIGIBLE_BUDGET=1`.
+    pub fn with_knn_eligible_budget(mut self, on: bool) -> Self {
+        self.knn_eligible_budget = on;
         self
     }
 
@@ -10727,7 +10753,7 @@ impl Searcher {
                 permit.check_deadline("before kNN posting batch")?;
                 let inputs: Vec<_> = window
                     .par_iter()
-                    .with_min_len(segment_batch_size(window.len()))
+                    .with_min_len(vector_segment_min_len(window.len()))
                     .filter_map(prepare)
                     .collect();
                 let reads: Vec<_> = inputs
@@ -10782,7 +10808,7 @@ impl Searcher {
             probed.par_extend(
                 entries
                     .par_iter()
-                    .with_min_len(segment_batch_size(entries.len()))
+                    .with_min_len(vector_segment_min_len(entries.len()))
                     .filter_map(prepare)
                     .filter_map(|input| probe(input, vector_fetch)),
             );
@@ -11035,7 +11061,7 @@ impl Searcher {
         let per_segment: Vec<SegmentInfo<'_>> = manifest
             .segments
             .par_iter()
-            .with_min_len(segment_batch_size(manifest.segments.len()))
+            .with_min_len(vector_segment_min_len(manifest.segments.len()))
             .filter(|entry| pruned.is_empty() || !pruned.contains(&entry.segment_id))
             .filter_map(|entry| {
                 let seg_dir = manifest.segment_dir(&self.data_dir, namespace, &entry.segment_id);
@@ -11743,8 +11769,24 @@ impl Searcher {
         };
         let (ranked, cutoffs) = match &rabitq {
             None => {
-                let ranked = rank(&sources, budgets.0);
-                let cutoff = (ranked.cutoff, budgets.0);
+                let eligible = restricted
+                    && all_cosine
+                    && knn.field == "vector"
+                    && (query.filter.as_ref().is_some_and(eligible_budget::required)
+                        || knn.filter.as_ref().is_some_and(eligible_budget::required));
+                let (ranked, budget) = if eligible {
+                    eligible_budget::rank(
+                        &sources,
+                        self.knn_eligible_budget,
+                        |i| probed[i].passing.map(|(n, _)| n),
+                        requested,
+                        budgets.0,
+                        |budget| rank(&sources, budget),
+                    )
+                } else {
+                    (rank(&sources, budgets.0), budgets.0)
+                };
+                let cutoff = (ranked.cutoff, budget);
                 (ranked, [Some(cutoff), None])
             }
             Some(depth) => knn_rank_by_encoding(&sources, &depth.columns, budgets, rank),
@@ -18004,17 +18046,11 @@ impl Searcher {
         // hydrator for them once (ranged spans or whole files — its call,
         // see `DocStoreHydrator`). Whatever it fetched is persisted, so a
         // warm repeat finds every document local and never gets here.
-        for cand in candidates {
-            let dir = cand.reader.segment_dir();
-            if !phase_stats.page_segments.iter().any(|d| d == dir) {
-                phase_stats.page_segments.push(dir.to_path_buf());
-            }
-        }
         // Per page segment: whether the page returns its sidecar vectors,
         // and its span listings, taken once per segment rather than per
         // document (see `kosha_segment::PageSpans`).
-        let mut page_readers: Vec<(&Arc<TrackedSegment>, bool, kosha_segment::PageSpans)> =
-            Vec::new();
+        type PageReader<'a> = (&'a Arc<TrackedSegment>, bool, kosha_segment::PageSpans);
+        let mut page_readers: Vec<PageReader<'_>> = Vec::new();
         let mut page_idx: Vec<usize> = Vec::with_capacity(candidates.len());
         for cand in candidates {
             let reader = &cand.reader;
@@ -18024,6 +18060,12 @@ impl Searcher {
             {
                 Some(i) => i,
                 None => {
+                    // Check paths only once per distinct reader, including
+                    // segments visited by earlier aggregation pages.
+                    let dir = reader.segment_dir();
+                    if !phase_stats.page_segments.iter().any(|d| d == dir) {
+                        phase_stats.page_segments.push(dir.to_path_buf());
+                    }
                     let vectors = reader.page_reads_doc_vectors(|f| query.returns_field(f));
                     page_readers.push((reader, vectors, Default::default()));
                     page_readers.len() - 1
@@ -18040,18 +18082,57 @@ impl Searcher {
                 .map(|(cand, &i)| cache.get(&cand.reader, cand.doc_seq, page_readers[i].1))
                 .collect::<Vec<_>>()
         });
+        // Each reader owns its span listings. Parallelize substantial vector
+        // pages by reader in the existing query pool, keeping the same work
+        // width as scoring. Small pages and single-worker queries stay inline.
+        let batch = if query.is_pure_knn() && candidates.len() >= 16 {
+            vector_segment_min_len(page_readers.len())
+        } else {
+            page_readers.len()
+        };
+        let parallel = batch < page_readers.len();
+        // Group disjoint output slots with their rank. Keep the caller's
+        // order even when readers finish out of order or several reads fail.
+        let mut slots = Vec::new();
+        let mut groups = Vec::new();
+        if parallel {
+            slots.resize_with(candidates.len(), || None);
+            groups.resize_with(page_readers.len(), Vec::new);
+            for (pos, (slot, &i)) in slots.iter_mut().zip(&page_idx).enumerate() {
+                groups[i].push((pos, slot));
+            }
+        }
+
         // Page segments handed to the hydrator.
         let mut hydrated: Vec<usize> = Vec::new();
         if let Some(ensure_doc_store) = doc_store_hydrator {
+            let missing = |pos: usize, (reader, vectors, spans): &mut PageReader<'_>| {
+                !cached.as_ref().is_some_and(|hits| hits[pos].is_some())
+                    && !reader.page_doc_is_local(candidates[pos].doc_seq, *vectors, spans)
+            };
+            let positions: Vec<usize> = if parallel {
+                let mut positions: Vec<_> = page_readers
+                    .par_iter_mut()
+                    .with_min_len(batch)
+                    .zip(&groups)
+                    .flat_map_iter(|(reader, group)| {
+                        group
+                            .iter()
+                            .filter_map(move |&(pos, _)| missing(pos, reader).then_some(pos))
+                    })
+                    .collect();
+                // Preserve first-miss order for the shared hydration call.
+                positions.sort_unstable();
+                positions
+            } else {
+                (0..candidates.len())
+                    .filter(|&pos| missing(pos, &mut page_readers[page_idx[pos]]))
+                    .collect()
+            };
             let mut page_segs: Vec<(usize, Vec<u32>)> = Vec::new();
-            for (pos, (cand, &i)) in candidates.iter().zip(&page_idx).enumerate() {
-                if cached.as_ref().is_some_and(|hits| hits[pos].is_some()) {
-                    continue;
-                }
-                let (reader, vectors, spans) = &mut page_readers[i];
-                if reader.page_doc_is_local(cand.doc_seq, *vectors, spans) {
-                    continue;
-                }
+            for pos in positions {
+                let cand = &candidates[pos];
+                let i = page_idx[pos];
                 match page_segs.iter_mut().find(|(seg, _)| *seg == i) {
                     Some((_, seqs)) => {
                         if !seqs.contains(&cand.doc_seq) {
@@ -18091,9 +18172,8 @@ impl Searcher {
         // from disk (one seek+read per document, not the whole segment).
         // Every page document is now local — whole file or cached span —
         // so reading it needs no further S3 round trip.
-        let mut page = Vec::with_capacity(candidates.len());
-        for (pos, (cand, &i)) in candidates.iter().zip(&page_idx).enumerate() {
-            let (reader, vectors, spans) = &mut page_readers[i];
+        let materialize = |pos: usize, (reader, vectors, spans): &mut PageReader<'_>| {
+            let cand = &candidates[pos];
             // A hit's `doc_seq` came from this segment's own postings or
             // vectors, so a record that is not there is a damaged segment,
             // not a hit to leave off the page.
@@ -18148,10 +18228,28 @@ impl Searcher {
             if query.source_includes.is_some() || query.source_excludes.is_some() {
                 doc.fields.retain(|field| query.returns_field(&field.name));
             }
-            page.push(doc);
+            Ok(doc)
+        };
+        if !parallel {
+            return page_idx
+                .iter()
+                .enumerate()
+                .map(|(pos, &i)| materialize(pos, &mut page_readers[i]))
+                .collect();
         }
-
-        Ok(page)
+        page_readers
+            .par_iter_mut()
+            .with_min_len(batch)
+            .zip(groups)
+            .for_each(|(reader, group)| {
+                for (pos, slot) in group {
+                    *slot = Some(materialize(pos, reader));
+                }
+            });
+        slots
+            .into_iter()
+            .map(|s| s.expect("one slot per candidate"))
+            .collect()
     }
 }
 
@@ -24451,6 +24549,7 @@ mod tests {
 
     mod knn_plan_prune;
     mod knn_plan_two_stage;
+    mod vector_page;
 
     #[test]
     fn namespace_centroid_cache_evicts_by_bytes_and_expires_misses() {
@@ -49512,6 +49611,7 @@ mod unseen_bm25_pruning_tests {
             format_version: kosha_core::SEGMENT_FORMAT_VERSION,
             text_filter_ignore_above: None,
             doc_vectors: false,
+            pruned_i8_placeholders: Default::default(),
             posting_blobs_raw: true,
             posting_blob_shards: None,
             inverted_prefix_index: true,

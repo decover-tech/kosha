@@ -10659,10 +10659,9 @@ impl AppState {
             .map_err(|e| format!("read {rel}/{}: {e}", segment_commit::COMMIT_FILE))?;
         let mut entries = Vec::new();
         for file_name in file_names {
+            // The footer can reference newly created files. A missing
+            // predecessor must fail the upload before we publish the footer.
             let path = seg_dir.join(file_name);
-            if !path.is_file() {
-                continue;
-            }
             let s3_path = format!("{rel}/{file_name}");
             let data = std::fs::read(&path)
                 .map_err(|e| format!("failed to read {s3_path} for upload: {e}"))?;
@@ -21089,10 +21088,10 @@ fn handle_backfill_offset_tables(body: &[u8], tenant: &str, state: &AppState) ->
     if filter_columns_mode {
         return handle_backfill_filter_columns(&req, ns, &manifest, state);
     }
-    let prune_placeholders_mode = req
-        .get("mode")
-        .and_then(|v| v.as_str())
-        .is_some_and(|m| m.eq_ignore_ascii_case("prune_placeholder_vectors"));
+    let prune_placeholders_mode = req.get("mode").and_then(|v| v.as_str()).is_some_and(|m| {
+        m.eq_ignore_ascii_case("prune_placeholder_vectors")
+            || m.eq_ignore_ascii_case("prune_i8_placeholder_vectors")
+    });
     if prune_placeholders_mode {
         return handle_backfill_prune_placeholder_vectors(&req, ns, &manifest, state);
     }
@@ -21836,7 +21835,12 @@ fn handle_backfill_filter_columns(
 /// (`POST /v1/admin/backfill-offset-tables` with
 /// `{"namespace": "...", "mode": "prune_placeholder_vectors"}`).
 ///
-/// Expands sharded namespaces automatically across all `_shard-XXXX` shards,
+/// For quantized indexes use `"mode": "prune_i8_placeholder_vectors"`.
+/// This separate job only handles the mirror's `vector` column. It verifies
+/// the explicit false marker on each removed row and streams all posting
+/// bytes in bounded ranges. Force cannot disable these checks.
+///
+/// Legacy f32 mode expands sharded namespaces automatically across all `_shard-XXXX` shards,
 /// downloads only `footer.json` and `<offsets_file>` per segment, drops pure
 /// `e1 = [1.0, 0.0, ...]` placeholder postings without reading `vector.idx`,
 /// fetches only the remaining candidate posting byte spans via coalesced ranged
@@ -21850,6 +21854,21 @@ fn handle_backfill_prune_placeholder_vectors(
     root_manifest: &kosha_core::Manifest,
     state: &AppState,
 ) -> String {
+    let i8 = req
+        .get("mode")
+        .and_then(|v| v.as_str())
+        .is_some_and(|m| m.eq_ignore_ascii_case("prune_i8_placeholder_vectors"));
+    let (mode, encoding) = if i8 {
+        (
+            "prune_i8_placeholder_vectors",
+            kosha_core::VectorQuantization::I8,
+        )
+    } else {
+        (
+            "prune_placeholder_vectors",
+            kosha_core::VectorQuantization::F32,
+        )
+    };
     let concurrency = req
         .get("concurrency")
         .and_then(|v| v.as_u64())
@@ -21860,6 +21879,12 @@ fn handle_backfill_prune_placeholder_vectors(
         .and_then(|v| v.as_str())
         .unwrap_or("vector")
         .to_string();
+    if i8 && field != "vector" {
+        return api_error(
+            ErrorCode::InvalidArgument,
+            "i8 marker pruning requires the vector field",
+        );
+    }
     let force = req.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
     let wait = req.get("wait").and_then(|v| v.as_bool()).unwrap_or(false);
 
@@ -21880,13 +21905,14 @@ fn handle_backfill_prune_placeholder_vectors(
         .sum();
 
     let ns_name = ns.0.clone();
-    let job_key = format!("ppv:{ns_name}:{field}");
+    // All columns allocate from the same slot sequence in each segment.
+    let job_key = format!("ppv:{ns_name}");
     {
         let mut jobs = state.backfill_jobs.lock().unwrap();
         if !jobs.insert(job_key.clone()) {
             return json_ok(&serde_json::json!({
                 "namespace": ns_name,
-                "mode": "prune_placeholder_vectors",
+                "mode": mode,
                 "field": field,
                 "status": "already_running",
                 "shards": targets.len(),
@@ -21933,11 +21959,11 @@ fn handle_backfill_prune_placeholder_vectors(
                             continue;
                         }
                         // Fast skip if manifest's cached footer already shows no
-                        // matching f32 vector field.
+                        // matching vector field.
                         if let Some(footer) = manifest.segment_footer(&entry.segment_id) {
                             let has_col = footer.vector_fields.iter().flatten().any(|m| {
                                 m.name == run_field
-                                    && m.quantization == kosha_core::VectorQuantization::F32
+                                    && m.quantization == encoding
                                     && m.offsets
                             });
                             if !has_col {
@@ -21969,7 +21995,7 @@ fn handle_backfill_prune_placeholder_vectors(
                             .flatten()
                             .find(|m| {
                                 m.name == run_field
-                                    && m.quantization == kosha_core::VectorQuantization::F32
+                                    && m.quantization == encoding
                                     && m.offsets
                             })
                             .map(|m| m.offsets_file())
@@ -21989,6 +22015,14 @@ fn handle_backfill_prune_placeholder_vectors(
                             );
                         }
 
+                        #[cfg(feature = "s3")]
+                        if i8 {
+                            let req = RequestHydration::unlimited();
+                            let markers = ["__hasVector".to_string()].into();
+                            for name in footer.filter_files_for(Some(&markers)) {
+                                state.ensure_files_local(std::slice::from_ref(&seg_path), &name, &req);
+                            }
+                        }
                         let plan = match SegmentReader::plan_prune_placeholder_vectors(
                             &seg_path,
                             &run_field,
@@ -22017,15 +22051,14 @@ fn handle_backfill_prune_placeholder_vectors(
                             }
                         };
 
-                        // Fetch only candidate posting byte ranges (zero S3 GETs
-                        // when every posting in the segment is a pure placeholder).
+                        if kosha_segment::is_i8_vector_index_version(plan.version) != i8 {
+                            failed.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        // Legacy f32 can prefetch sparse candidate ranges. An i8
+                        // rewrite requests one contiguous read window at a time.
                         type FetchedSpan = ((u64, u64), Vec<u8>);
-                        let merged_ranges = kosha_segment::span_cache::coalesce_capped(
-                            plan.candidate_ranges.clone(),
-                            64 * 1024,
-                            posting_spans::MAX_RANGE_BYTES,
-                        );
-                        let fetched_spans: Result<Vec<FetchedSpan>, KoshaError> =
+                        let fetch = |merged_ranges: &[(u64, u64)]| -> Result<Vec<FetchedSpan>, KoshaError> {
                             if merged_ranges.is_empty() {
                                 Ok(Vec::new())
                             } else if seg_path.join(&plan.idx_file).is_file() {
@@ -22033,7 +22066,7 @@ fn handle_backfill_prune_placeholder_vectors(
                                 (|| -> Result<Vec<FetchedSpan>, KoshaError> {
                                     let mut f = std::fs::File::open(seg_path.join(&plan.idx_file))?;
                                     let mut out = Vec::with_capacity(merged_ranges.len());
-                                    for &(s, e) in &merged_ranges {
+                                    for &(s, e) in merged_ranges {
                                         let mut buf = vec![0u8; (e - s) as usize];
                                         f.seek(SeekFrom::Start(s))?;
                                         f.read_exact(&mut buf)?;
@@ -22080,9 +22113,18 @@ fn handle_backfill_prune_placeholder_vectors(
                                         plan.idx_file
                                     )))
                                 }
-                            };
-
-                        let fetched_spans = match fetched_spans {
+                            }
+                        };
+                        let prefetched = if i8 {
+                            Ok(Vec::new())
+                        } else {
+                            fetch(&kosha_segment::span_cache::coalesce_capped(
+                                plan.candidate_ranges.clone(),
+                                64 * 1024,
+                                posting_spans::MAX_RANGE_BYTES,
+                            ))
+                        };
+                        let fetched_spans = match prefetched {
                             Ok(v) => v,
                             Err(e) => {
                                 #[cfg(feature = "s3")]
@@ -22099,6 +22141,11 @@ fn handle_backfill_prune_placeholder_vectors(
                         };
 
                         let lookup_range = |start: u64, end: u64| -> Result<Vec<u8>, KoshaError> {
+                            if i8 {
+                                return fetch(&[(start, end)])?.pop()
+                                    .map(|(_, bytes)| bytes)
+                                    .ok_or_else(|| KoshaError::CorruptSegment("missing i8 range".into()));
+                            }
                             for ((s, e), bytes) in &fetched_spans {
                                 if start >= *s && end <= *e {
                                     let lo = (start - *s) as usize;
@@ -22111,6 +22158,13 @@ fn handle_backfill_prune_placeholder_vectors(
                             )))
                         };
 
+                        // A failed upload must be retryable from the original
+                        // slot, including when the new slot removed the column.
+                        #[cfg(feature = "s3")]
+                        let Ok(previous_footer) = std::fs::read(seg_path.join("footer.json")) else {
+                            failed.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        };
                         let res = match SegmentReader::apply_prune_placeholder_vectors(
                             &seg_path,
                             &plan,
@@ -22131,12 +22185,21 @@ fn handle_backfill_prune_placeholder_vectors(
                             }
                         };
                         drop(fetched_spans);
+                        if res.written_files.is_empty() {
+                            skipped.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
 
                         #[cfg(feature = "s3")]
-                        {
+                        if state.s3_storage.is_some() {
                             let file_refs: Vec<&str> =
                                 res.written_files.iter().map(String::as_str).collect();
                             if let Err(e) = state.sync_files_to_s3(&seg_path, &file_refs) {
+                                if let Err(restore) = kosha_core::atomic_write(
+                                    &seg_path.join("footer.json"), &previous_footer,
+                                ) {
+                                    eprintln!("ERROR: prune-placeholder-vectors footer restore failed: {restore}");
+                                }
                                 failed.fetch_add(1, Ordering::Relaxed);
                                 eprintln!(
                                     "WARN: prune-placeholder-vectors S3 sync failed: ns={} segment={}: {e}",
@@ -22231,7 +22294,7 @@ fn handle_backfill_prune_placeholder_vectors(
         let (done, skip, fail, published_shards, vb, va) = run(state);
         return json_ok(&serde_json::json!({
             "namespace": ns_name,
-            "mode": "prune_placeholder_vectors",
+            "mode": mode,
             "field": field,
             "status": "completed",
             "shards": shards_count,
@@ -22258,7 +22321,7 @@ fn handle_backfill_prune_placeholder_vectors(
 
     json_ok(&serde_json::json!({
         "namespace": ns_name,
-        "mode": "prune_placeholder_vectors",
+        "mode": mode,
         "field": field,
         "status": "started",
         "shards": shards_count,
@@ -29983,6 +30046,7 @@ mod tests {
             format_version: kosha_core::SEGMENT_FORMAT_VERSION,
             text_filter_ignore_above: None,
             doc_vectors: false,
+            pruned_i8_placeholders: Default::default(),
             posting_blobs_raw: false,
             posting_blob_shards: None,
             filter_columns: None,
@@ -32871,6 +32935,7 @@ mod tests {
             format_version,
             text_filter_ignore_above: None,
             doc_vectors: false,
+            pruned_i8_placeholders: Default::default(),
             analysis: Default::default(),
             field_index: Default::default(),
             filter_columns: Default::default(),
@@ -40031,6 +40096,7 @@ mod tests {
             format_version: kosha_core::SEGMENT_FORMAT_VERSION,
             text_filter_ignore_above: None,
             doc_vectors: false,
+            pruned_i8_placeholders: Default::default(),
             posting_blobs_raw: false,
             posting_blob_shards: None,
             filter_columns: None,

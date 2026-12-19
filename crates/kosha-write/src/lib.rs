@@ -5888,8 +5888,9 @@ impl Indexer {
                 writer.add_document_with_vectors(doc_id, fields, vectors);
                 any_docs = true;
             }
-            if seed_vectors {
-                for (input, reader) in &readers {
+            for (input, reader) in &readers {
+                writer.inherit_pruned_vectors(reader.footer(), &input_maps[*input]);
+                if seed_vectors {
                     seed_merged_vector_index(reader, &input_maps[*input], &mut writer);
                 }
             }
@@ -5966,8 +5967,9 @@ impl Indexer {
                 }
             }
             drop(iters);
-            if seed_vectors {
-                for (input, _, reader) in &live_inputs {
+            for (input, _, reader) in &live_inputs {
+                writer.inherit_pruned_vectors(reader.footer(), &input_maps[*input]);
+                if seed_vectors {
                     seed_merged_vector_index(reader, &input_maps[*input], &mut writer);
                 }
             }
@@ -6004,6 +6006,7 @@ impl Indexer {
                     writer.add_document_with_vectors(doc_rec.doc_id, doc_rec.fields, vectors);
                     any_docs = true;
                 }
+                writer.inherit_pruned_vectors(reader.footer(), &input_maps[input]);
                 if seed_vectors {
                     seed_merged_vector_index(&reader, &input_maps[input], &mut writer);
                 }
@@ -10588,6 +10591,84 @@ mod tests {
             "new segment not cached yet"
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn compact_preserves_i8_exclusions_without_changing_stored_vectors() {
+        use kosha_segment::SegmentReader;
+        let tmp = tempfile::tempdir().unwrap();
+        let idx = Indexer::new(tmp.path().to_owned())
+            .with_segment_format_defaults(SegmentFormatDefaults::from_lookup(|_| None));
+        let ns = NamespaceId("pruned".into());
+        let e1 = vec![1., 0., 0., 0., 0., 0., 0., 0.];
+        let insert = |id: &str, embedded| {
+            idx.index_documents(
+                ns.clone(),
+                vec![Document {
+                    id: DocumentId(id.into()),
+                    fields: vec![
+                        Field::boolean("__hasVector", embedded),
+                        Field::vector("vector", e1.clone()),
+                    ],
+                }],
+            )
+            .unwrap();
+            idx.flush_namespace(&ns).unwrap();
+        };
+        insert("real", true);
+        insert("placeholder", false);
+
+        let m = idx.manifest(&ns).unwrap();
+        let path = m.segment_dir(tmp.path(), &ns, &m.segments[1].segment_id);
+        let plan = SegmentReader::plan_prune_placeholder_vectors(&path, "vector", false)
+            .unwrap()
+            .unwrap();
+        let bytes = std::fs::read(path.join(&plan.idx_file)).unwrap();
+        let result = SegmentReader::apply_prune_placeholder_vectors(&path, &plan, |s, e| {
+            Ok(bytes[s as usize..e as usize].to_vec())
+        })
+        .unwrap();
+        assert_eq!(result.kept_vectors, 0);
+        let before = SegmentReader::open(path).unwrap();
+        assert!(before.page_reads_doc_vectors(|f| f == "vector"));
+        assert_eq!(before.vector_field_count("vector"), None);
+        assert_eq!(
+            idx.replace_segment_footers(&ns, vec![(before.footer().clone(), 1)]),
+            1
+        );
+
+        for n in 2..=3 {
+            if n == 3 {
+                // Do not implicitly prune even an identical, unmarked input.
+                insert("unpruned", false);
+            }
+            assert!(
+                idx.compact_namespace_with_options(&ns, CompactOptions::full())
+                    .unwrap()
+                    .merged
+            );
+            let m = idx.manifest(&ns).unwrap();
+            let path = m.segment_dir(tmp.path(), &ns, &m.segments[0].segment_id);
+            let reader = SegmentReader::open(path).unwrap();
+            assert_eq!(reader.vector_field_count("vector"), Some(n - 1));
+            assert_eq!(reader.footer().pruned_i8_placeholders.len(), 1);
+            let excluded = reader.footer().pruned_i8_placeholders.min().unwrap();
+            assert_eq!(
+                reader.doc_record_full(excluded).unwrap().unwrap().doc_id.0,
+                "placeholder"
+            );
+            assert_eq!(
+                reader.stored_vector("vector", excluded).unwrap().unwrap(),
+                e1
+            );
+            let all = (0..n).collect::<Vec<_>>();
+            let exact = reader
+                .knn_exact_filtered("vector", &e1, 10, &all)
+                .unwrap()
+                .unwrap();
+            assert_eq!(exact.hits.len(), n as usize - 1);
+            assert!(exact.hits.iter().all(|(id, _)| *id != excluded));
+        }
     }
 
     /// #243: compaction reads every input doc through `iter_doc_records_raw`,
